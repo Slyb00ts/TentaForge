@@ -2983,6 +2983,10 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
 /// alone the first's, and the four drafting in one call the same drafts. Then three plain steps on one seat and a
 /// verify of eight rows kept at three on another leave the same context and the same next draft.
 ///
+/// A seat held plain 20 steps (asking no draft, its follows waiting) then drafting holds the context and drafts the draft
+/// of a seat that asked at every step; a seat held plain `DRAFTER_IDLE_PASSES` decode steps is let go (no ring, no
+/// context, its draft refused), the shared idle rule.
+///
 /// The drafter holds exactly two captures from its attach, the live one and the cut one: every completed cut pass swaps
 /// them (two or more in a row on one seat), an uncut pass keeps both, and after every road they are the attach's two.
 ///
@@ -2990,7 +2994,8 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
 /// not added: the wide road's context); a cut segment's taps landed as the engine's capture before its last segment
 /// (`cut_taps` not kept: the cut road's context); a packed pass not followed (`step_prompts`' `follow_drafter` dropped:
 /// the packed road's context); the live capture not handed to the cut slot at a completed cut pass (`take_kept` dropped:
-/// the swap's check). Which layer a tap reads is held by the draft's agreement with the text, printed (a
+/// the swap's check); a seat let go at 16 idle passes (the held seat's context); a seat let go at its first idle pass
+/// (the follow skipped once held plain: a verify's context); a seat never let go (the let-go check). Which layer a tap reads is held by the draft's agreement with the text, printed (a
 /// diagnostic), not by this rule: every road reads the same layer.
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_dflash_drafts_are_their_seats_own_on_every_road -- --ignored --nocapture`
 #[test]
@@ -3278,5 +3283,269 @@ fn qwen4_35b_a3b_dflash_drafts_are_their_seats_own_on_every_road() {
         next(&mut engine, wide),
         next(&mut engine, passes),
         "the draft after a verify kept at three is three plain steps'"
+    );
+    // **held plain, then drafting** (the shared idle rule): `wide` takes HELD plain steps asking nothing, its follows
+    // waiting in the stash; `passes` takes the same steps asking a draft at every one (the host's ask,
+    // `dflash_draft_one`), so it is followed every step. Both stand at the same position with the same context.
+    const HELD: usize = 20;
+    let from = prompt.len() + 3;
+    let held: &[u32] = &code[2_604..2_604 + HELD + 1];
+    for (offset, token) in held.iter().take(HELD).enumerate() {
+        plain_step(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            (wide, from + offset, *token),
+        );
+    }
+    for (offset, token) in held.iter().take(HELD).enumerate() {
+        plain_step(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            (passes, from + offset, *token),
+        );
+        engine
+            .dflash_draft_one(device, &arena, passes, held[offset + 1], DRAFTED)
+            .expect("a draft asked at every step");
+    }
+    assert!(
+        engine.dflash_context_bytes(device, wide) == engine.dflash_context_bytes(device, passes),
+        "a seat held plain {HELD} steps holds the context of one followed every step"
+    );
+    let ask = |engine: &mut HybridEngine, seat: usize| {
+        engine
+            .dflash_draft(
+                device,
+                &arena,
+                &[DflashRequest {
+                    seat,
+                    anchor: held[HELD],
+                }],
+                DRAFTED,
+            )
+            .expect("a draft")
+    };
+    assert_eq!(
+        ask(&mut engine, wide),
+        ask(&mut engine, passes),
+        "a seat held plain {HELD} steps drafts what one followed every step drafts"
+    );
+    eprintln!(
+        "a seat held plain {HELD} steps, then drafting: the context and draft of one followed every step"
+    );
+    // **let go past its idle passes**: `packed` held plain DRAFTER_IDLE_PASSES decode steps holds no context and no ring,
+    // so a pass of it alone captures nothing, and a draft asked of it is refused
+    let idle = tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize;
+    for offset in 0..idle {
+        plain_step(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            (packed, prompt.len() + offset, code[2_600 + offset]),
+        );
+    }
+    let (ring, _, context) = engine.dflash_ring_of(packed);
+    assert_eq!(
+        (ring, context),
+        (None, None),
+        "a seat held plain {idle} decode steps is let go"
+    );
+    assert!(
+        engine
+            .dflash_draft(
+                device,
+                &arena,
+                &[DflashRequest {
+                    seat: packed,
+                    anchor: code[2_600 + idle],
+                }],
+                DRAFTED,
+            )
+            .is_err(),
+        "a seat let go drafts nothing"
+    );
+}
+
+/// **Diagnostic, no bar: what the attached DFlash 2 drafter costs an eight-row plain decode pass of Qwen4-35B-A3B**, split
+/// into the taps the pass captures and the follow that projects them into the rings (TF-P02-140, the 0.6 % eight served
+/// clients pay with every seat held plain). Eight seats of 600-token prompts step together in blocks of 32 passes, each
+/// block one of: the drafter's whole work, the taps captured with no follow run, nothing captured; the three rotated
+/// six times so the load history is shared, every seat asking at every pass (so none is let go). Then the seats ask
+/// nothing: past `DRAFTER_IDLE_PASSES` passes every one is let go, and 64 passes more are timed. Times are each
+/// `step_batch` call's wall time (rested; a diagnostic).
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib diagnostic_qwen4_35b_a3b_dflash_plain_pass_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "diagnostic: opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release and its DFlash 2 drafter"]
+fn diagnostic_qwen4_35b_a3b_dflash_plain_pass_cost() {
+    use crate::hybrid::{DflashCost, DflashDrive as _};
+    const SEATS: usize = 8;
+    const BLOCK: usize = 32;
+    const ROUNDS: usize = 6;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+    )
+    .expect("the entry");
+    let drafter = std::path::PathBuf::from(tenta_test_models::path(&format!(
+        "drafter-cache/{}",
+        entry.id
+    )));
+    if !directory.is_dir() || !drafter.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: the release or its drafter is not under the test-models directory\n"
+        );
+        return;
+    }
+    let image = tenta_serving::dflash::load_pinned(entry, &drafter, 8).expect("the drafter");
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut engine = verify_engine(device, &landed, &arena, SEATS, Some(2_048));
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&image.bytes),
+            &image.shape,
+        )
+        .expect("the drafter attached");
+    engine
+        .keep_verify_partials(device)
+        .expect("the verify partials kept");
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut seats = Vec::new();
+    for index in 0..SEATS {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine.reserve(device, seat, 2_048).expect("the promise");
+        write_prompt(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            seat,
+            &code[index * 600..index * 600 + 600],
+        );
+        seats.push(seat);
+    }
+    let mut at = 600_usize;
+    let modes = [
+        DflashCost::Whole,
+        DflashCost::CaptureOnly,
+        DflashCost::Nothing,
+    ];
+    let mut times: [Vec<f64>; 3] = Default::default();
+    for round in 0..ROUNDS {
+        for turn in 0..modes.len() {
+            let which = (round + turn) % modes.len();
+            engine.drafter_cost(modes[which]);
+            for pass in 0..BLOCK {
+                let steps: Vec<(usize, usize, u32)> = seats
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &seat)| (seat, at, code[5_000 + index * 997 + at]))
+                    .collect();
+                let keys: Vec<_> = steps
+                    .iter()
+                    .map(|&(seat, at, token)| key(seat, token, at))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                // every seat asks, as a seat that drafts would: none is let go by the idle rule
+                for &seat in &seats {
+                    engine.drafter_note_asked(seat);
+                }
+                let started = std::time::Instant::now();
+                engine
+                    .step_batch(device, &arena, &steps, &[Pick::Greedy; SEATS])
+                    .expect("a decode pass");
+                let seconds = started.elapsed().as_secs_f64();
+                side.commit(histories);
+                // the first passes of a block carry the mode before it (a flush planned there)
+                if pass >= 2 {
+                    times[which].push(seconds);
+                }
+                at += 1;
+            }
+            // the drafter's book after passes that captured nothing: each seat's context starts again where it stands
+            engine.drafter_cost(DflashCost::Whole);
+            engine.drafter_flush(device);
+            if modes[which] == DflashCost::Nothing {
+                for &seat in &seats {
+                    engine.drafter_restart_at(seat, at);
+                }
+            }
+        }
+    }
+    // **held plain**: no seat asks; past the idle passes every seat is let go and a pass captures and follows nothing
+    engine.drafter_cost(DflashCost::Whole);
+    let idle = tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize;
+    let mut let_go = Vec::new();
+    for pass in 0..idle + 2 + BLOCK * 2 {
+        let steps: Vec<(usize, usize, u32)> = seats
+            .iter()
+            .enumerate()
+            .map(|(index, &seat)| (seat, at, code[5_000 + index * 997 + at]))
+            .collect();
+        let keys: Vec<_> = steps
+            .iter()
+            .map(|&(seat, at, token)| key(seat, token, at))
+            .collect();
+        let histories = staged(&mut side, &mut engine, &keys);
+        let started = std::time::Instant::now();
+        engine
+            .step_batch(device, &arena, &steps, &[Pick::Greedy; SEATS])
+            .expect("a decode pass");
+        let seconds = started.elapsed().as_secs_f64();
+        side.commit(histories);
+        if pass >= idle + 2 {
+            let_go.push(seconds);
+        }
+        at += 1;
+    }
+    assert!(
+        seats
+            .iter()
+            .all(|&seat| engine.dflash_ring_of(seat).2.is_none()),
+        "every seat held plain is let go"
+    );
+    let summary = |values: &[f64]| {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        (
+            sorted[sorted.len() / 2] * 1e3,
+            values.iter().sum::<f64>() / values.len() as f64 * 1e3,
+        )
+    };
+    let (whole, capture, nothing) = (summary(&times[0]), summary(&times[1]), summary(&times[2]));
+    let released = summary(&let_go);
+    eprintln!(
+        "eight seats let go after {idle} plain passes, ms (median, mean): {:.3} {:.3} (a later position than the blocks)",
+        released.0, released.1
+    );
+    eprintln!(
+        "eight-row plain pass, ms (median, mean): whole {:.3} {:.3}; taps only {:.3} {:.3}; nothing {:.3} {:.3}",
+        whole.0, whole.1, capture.0, capture.1, nothing.0, nothing.1
+    );
+    eprintln!(
+        "diagnostic split of the drafter's cost a pass (means): capture {:.3} ms ({:.2} %), follow {:.3} ms ({:.2} %)",
+        capture.1 - nothing.1,
+        (capture.1 - nothing.1) / nothing.1 * 100.0,
+        whole.1 - capture.1,
+        (whole.1 - capture.1) / nothing.1 * 100.0
     );
 }

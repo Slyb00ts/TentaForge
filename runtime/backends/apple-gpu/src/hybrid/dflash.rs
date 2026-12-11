@@ -272,11 +272,19 @@ pub(crate) struct DflashState {
     quiet: Vec<usize>,
     /// **The follows planned and not yet run** ([`DflashPending`]): `held` already counts them.
     pending: DflashPending,
+    /// **Each seat's feed note** (`tenta_pool_runtime::draft_contexts::FeedNote`, the shared idle rule AMD's drafters keep):
+    /// asked since its last pass, and the decode passes in a row it asked no draft. A seat held plain
+    /// [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes is let go
+    /// ([`HybridEngine::dflash_note_pass`]), so a pass of seats every one of which is let go captures nothing.
+    feed: Vec<tenta_pool_runtime::draft_contexts::FeedNote>,
     /// The rows short passes captured for the planned follows ([`DFLASH_STASH_ROWS`] a target
     /// layer), cut at the first such pass; `None` before it and while a pass holds it.
     stash: Option<MetalBuffer>,
     /// Tests: every follow runs at once, as before the stash.
     stash_off: bool,
+    /// Tests (diagnostic): what a pass's drafter work is cut to, so its parts can be timed apart ([`DflashCost`]).
+    #[cfg(test)]
+    pub(crate) cost: DflashCost,
     /// **The follow's and the draft pass's own buffers, kept from pass to pass** (in the order of
     /// `crate::dspine::dflash_follow_buffer_bytes` and `dflash_draft_buffer_bytes`): a pass takes each role's buffer
     /// where it is large enough and cuts a larger one where it is not, so a round allocates nothing once its widest
@@ -289,6 +297,30 @@ pub(crate) struct DflashState {
 }
 
 impl DflashState {
+    /// Whether a pass captures the drafter's taps (tests may cut it, [`DflashCost::Nothing`]).
+    #[cfg(test)]
+    fn captures(&self) -> bool {
+        self.cost != DflashCost::Nothing
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    const fn captures(&self) -> bool {
+        true
+    }
+
+    /// **Whether a run of `seat`'s from `first` feeds the drafter** (the shared idle rule,
+    /// `tenta_pool_runtime::draft_contexts::feeds_drafter`): a run from zero starts a context, any other continues one only
+    /// while the seat holds it and has not been let go.
+    pub(crate) fn feeds(&self, seat: usize, first: usize) -> bool {
+        first == 0
+            || tenta_pool_runtime::draft_contexts::feeds_drafter(
+                &self.feed,
+                seat,
+                self.held_at(seat),
+            )
+    }
+
     /// Positions of `seat`'s context the drafter holds (planned follows counted), `None` unknown.
     pub(crate) fn held_at(&self, seat: usize) -> Option<usize> {
         self.held.get(seat).copied().flatten()
@@ -486,6 +518,16 @@ impl DflashState {
     pub(crate) fn selected_mut(&mut self, seat: usize) -> Option<&mut Vec<(usize, u32)>> {
         self.selected.get_mut(seat)
     }
+}
+
+/// Tests (diagnostic): **the drafter's work a pass does**, cut so its parts can be timed apart: all of it, the taps
+/// captured with no follow run, or nothing captured.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DflashCost {
+    Whole,
+    CaptureOnly,
+    Nothing,
 }
 
 /// Draft passes a seat may go without asking before it is no longer fed ahead.
@@ -795,8 +837,11 @@ pub(crate) trait DflashDrive: DrafterHost {
             drafting: vec![false; seats],
             quiet: vec![0; seats],
             pending: DflashPending::for_seats(seats),
+            feed: vec![(false, false, 0); seats],
             stash,
             stash_off: false,
+            #[cfg(test)]
+            cost: DflashCost::Whole,
             pass_buffers,
             #[cfg(test)]
             made: Default::default(),
@@ -808,6 +853,7 @@ pub(crate) trait DflashDrive: DrafterHost {
     fn dflash_capture_layers(&self) -> Vec<usize> {
         self.dflash_slot()
             .as_ref()
+            .filter(|state| state.captures())
             .map(|state| {
                 state
                     .weights
@@ -904,6 +950,9 @@ pub(crate) trait DflashDrive: DrafterHost {
     fn dflash_reset(&mut self, seat: usize) {
         if let Some(state) = self.dflash_slot_mut().as_mut() {
             state.give_ring(seat);
+            if let Some(note) = state.feed.get_mut(seat) {
+                *note = (false, false, 0);
+            }
             if let Some(held) = state.held.get_mut(seat) {
                 *held = Some(0);
             }
@@ -964,6 +1013,8 @@ pub(crate) trait DflashDrive: DrafterHost {
             if let Some(quiet) = state.quiet.get_mut(seat) {
                 *quiet = 0;
             }
+            // the host asked this seat a draft (the drafts made ahead for the others below are no asks)
+            tenta_pool_runtime::draft_contexts::note_asked(&mut state.feed, seats, seat);
             if let Some(slot) = state.prefetched.get_mut(seat)
                 && let Some((at, token, tokens)) = slot.take()
                 && at == position
@@ -1329,6 +1380,12 @@ pub(crate) trait DflashDrive: DrafterHost {
             return;
         };
         if state.pending.rows == 0 {
+            return;
+        }
+        #[cfg(test)]
+        if state.cost == DflashCost::CaptureOnly {
+            let seats = state.pending.end.len();
+            state.pending = DflashPending::for_seats(seats);
             return;
         }
         let pending = std::mem::take(&mut state.pending);
@@ -2591,6 +2648,35 @@ impl HybridEngine {
         })
     }
 
+    /// Tests: `seat` asked a draft (the host's ask, as `dflash_draft_one` notes it), with no draft made.
+    #[cfg(test)]
+    pub(crate) fn drafter_note_asked(&mut self, seat: usize) {
+        let seats = self.drafter_seats();
+        if let Some(state) = self.dflash.as_mut() {
+            tenta_pool_runtime::draft_contexts::note_asked(&mut state.feed, seats, seat);
+        }
+    }
+
+    /// Tests: runs the DFlash drafter's planned follows now.
+    #[cfg(test)]
+    pub(crate) fn drafter_flush(&mut self, device: &MetalDevice) {
+        self.dflash_flush(device);
+    }
+
+    /// Tests (diagnostic): starts `seat`'s DFlash context again at `position` (after passes that captured nothing).
+    #[cfg(test)]
+    pub(crate) fn drafter_restart_at(&mut self, seat: usize, position: usize) {
+        self.dflash_start_at(seat, position);
+    }
+
+    /// Tests (diagnostic): what the attached DFlash drafter's work in a pass is cut to ([`DflashCost`]).
+    #[cfg(test)]
+    pub(crate) fn drafter_cost(&mut self, cost: DflashCost) {
+        if let Some(state) = self.dflash.as_mut() {
+            state.cost = cost;
+        }
+    }
+
     /// Tests: every follow of the attached drafter (DSpine or DFlash) runs at once.
     #[cfg(test)]
     pub(crate) fn drafter_stash_off(&mut self, off: bool) {
@@ -2680,6 +2766,51 @@ impl HybridEngine {
         }
     }
 
+    /// **A pass carried `runs`** (`(seat, first, count, row)`): each seat's feed note moves
+    /// (`tenta_pool_runtime::draft_contexts::after_pass`: an ask clears its idle passes, a one-row run counts one), and a
+    /// seat that went [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes without asking a draft is
+    /// let go: the host's gate held it plain, so its context is forgotten and its ring given back. Its follows still planned
+    /// are never run (the follow writes no row of a seat that holds nothing, and runs nothing where no row is written), and
+    /// a pass none of whose seats feeds captures no tap (`HybridEngine::dflash_pass_feeds`). A seat that is still fed keeps
+    /// every row: its follows run before its next draft (`dflash_draft`'s flush), bit for bit the follows a seat that asked
+    /// every step ran. A DSpine drafter keeps its own rule.
+    pub(super) fn dflash_note_pass(&mut self, runs: &[(usize, usize, usize, usize)]) {
+        let seats = self.drafter_seats();
+        let Some(state) = self.dflash.as_mut() else {
+            return;
+        };
+        if state.feed.len() != seats {
+            state.feed = vec![(false, false, 0); seats];
+        }
+        for &(seat, _, count, _) in runs {
+            let Some(note) = state.feed.get_mut(seat) else {
+                continue;
+            };
+            *note = tenta_pool_runtime::draft_contexts::after_pass(*note, count, false);
+            let idle = note.2;
+            if idle >= tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES
+                && state.held_at(seat).is_some()
+            {
+                state.forget(seat);
+                state.give_ring(seat);
+                if let Some(drafting) = state.drafting.get_mut(seat) {
+                    *drafting = false;
+                }
+                if let Some(slot) = state.prefetched.get_mut(seat) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// **Whether a pass of `runs` (`(seat, first)`) feeds the attached DFlash drafter**: one of its seats does
+    /// ([`DflashState::feeds`]); a pass none of whose seats does captures no tap. Any other drafter, or none, answers yes.
+    pub(super) fn dflash_pass_feeds(&self, mut runs: impl Iterator<Item = (usize, usize)>) -> bool {
+        self.dflash
+            .as_ref()
+            .is_none_or(|state| runs.any(|(seat, first)| state.feeds(seat, first)))
+    }
+
     /// **Lets the attached drafter's context follow a pass that just ran** (a DFlash or a DSpine
     /// drafter's), from the rows it captured; a context that cannot (the pass was out of order, or
     /// a command failed) is forgotten and the target is none the worse.
@@ -2688,6 +2819,7 @@ impl HybridEngine {
         device: &MetalDevice,
         runs: &[(usize, usize, usize, usize)],
     ) {
+        self.dflash_note_pass(runs);
         if let Some(at) = self.capture_stash.take() {
             if self.dspine.is_some() {
                 self.follow_dspine_stashed(device, runs, at);

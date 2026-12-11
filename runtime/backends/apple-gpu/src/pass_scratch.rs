@@ -129,6 +129,14 @@ impl PassScratch {
         Ok(())
     }
 
+    /// The bytes of the buffer kept as `role`'s, where one is.
+    pub(crate) fn role_bytes(&self, role: usize) -> Option<usize> {
+        self.kept
+            .get(role)
+            .and_then(Option::as_ref)
+            .map(MetalBuffer::byte_len)
+    }
+
     /// **Takes the buffer kept as `role`'s**, leaving none: a buffer another holder swaps in (the DFlash drafter's two
     /// captures beside a Stream program, `hybrid::stream`), never dropped or allocated here.
     pub(crate) fn take_kept(&mut self, role: usize) -> Option<MetalBuffer> {

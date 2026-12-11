@@ -3185,6 +3185,15 @@ mod imp {
             }
         }
 
+        /// Tests: `seat` asked a draft (the host's ask, which keeps a drafting seat fed past the shared idle rule's
+        /// passes), with no draft made.
+        #[cfg(test)]
+        pub(crate) fn note_dflash_asked(&mut self, seat: usize) {
+            if let Self::Hybrid(engine) = self {
+                engine.drafter_note_asked(seat);
+            }
+        }
+
         /// One draft pass over `(seat, anchor)` requests, bypassing the ahead-of-time draft.
         #[cfg(test)]
         pub(crate) fn dflash_batch(

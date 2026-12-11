@@ -553,6 +553,13 @@ impl HybridEngine {
                         own.byte_len() == walked.byte_len() && own.byte_len().is_multiple_of(16)
                     })
                 })
+            // a DFlash drafter's cut capture is held, as wide as the live one (else the pass runs whole, never refused)
+            && (self.dflash.is_none()
+                || program
+                    .cut_capture
+                    .as_ref()
+                    .or_else(|| program.pass_cut.as_ref().and_then(|cut| cut.capture.as_ref()))
+                    .is_some_and(|own| own.byte_len() as u64 >= self.capture_kept))
     }
 
     /// **The layers a lone prompt pass of `tokens` from `first` on `seat` runs before its cut** (ABI 80): where the
@@ -1078,7 +1085,11 @@ impl HybridEngine {
         // **The DFlash drafter's taps** (TF-P02-140): tap `k` is layer `target_layers[k] + 1`'s attention read (the mixed
         // stream that layer's mixer takes), copied inside the pass right after it, so every road feeds the drafter; a pass
         // the drafter passes over (ABI 48) captures nothing
-        let capture_layers: Vec<usize> = if std::mem::take(&mut self.pass_over) {
+        // (the shared idle rule) a pass none of whose seats feeds the drafter, every one held plain past its idle passes,
+        // captures nothing
+        let capture_layers: Vec<usize> = if std::mem::take(&mut self.pass_over)
+            || !self.dflash_pass_feeds(runs.iter().map(|run| (run.seat, self.pool.held(run.seat))))
+        {
             Vec::new()
         } else {
             self.dflash_capture_layers()
@@ -2550,6 +2561,13 @@ impl HybridEngine {
             Ok((answers, report.gpu_seconds))
         })();
         self.pass_encoded = encoded.get();
+        // **a cut capture the pass never reached is restored** (a refusal before it was set, an allocation of the
+        // scratch failing): the drafter's second capture is the attach's, never lost to a failed pass
+        if let Some(own) = cut_capture.take()
+            && let Some(program) = self.program.as_deref_mut()
+        {
+            program.cut_capture = Some(own);
+        }
         // (ABI 80) the seat's own record back in its places' slots, the walked copy back to the program
         if let Some(own) = own_at {
             let owns = set.split_off(own.min(set.len()));
@@ -2594,7 +2612,14 @@ impl HybridEngine {
                     // **the two captures swap** (TF-P02-140): the cut one, holding the last segment's taps, is the live
                     // one the follow reads and the scratch keeps; the live one the scratch held is the next cut pass's.
                     // Nothing is allocated or dropped: the attach's two buffers stay the only two
-                    let live = self.scratch.take_kept(CAPTURE);
+                    // (a live one the scratch did not hold as wide, none taken: the next cut pass then finds no cut
+                    // capture and runs whole, `cuts_prompt_passes`)
+                    let live = self
+                        .scratch
+                        .role_bytes(CAPTURE)
+                        .is_some_and(|bytes| bytes >= capture.byte_len())
+                        .then(|| self.scratch.take_kept(CAPTURE))
+                        .flatten();
                     if let Some(program) = self.program.as_deref_mut() {
                         program.cut_capture = live;
                     }

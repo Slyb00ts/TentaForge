@@ -651,6 +651,8 @@ mod transfer;
 use crate::dspine::DSPINE_STASH_ROWS;
 pub(crate) use dflash::DFLASH_STASH_ROWS;
 #[cfg(test)]
+pub(crate) use dflash::DflashCost;
+#[cfg(test)]
 pub(crate) use dflash::DflashRequest;
 pub(crate) use dflash::{
     DRAFTER_STASH_PASS_ROWS, DflashDrive, DflashImage, DflashRun, DflashState, DrafterHost,
@@ -3849,6 +3851,11 @@ impl HybridEngine {
     pub(crate) fn keep_verify_partials(&mut self, device: &MetalDevice) -> AppleResult<()> {
         self.verifies = true;
         self.partials_kept = self.verify_partials;
+        // a Stream program's attention keeps its partials in the program's own scratch, by its runs: the engine's role is
+        // never read there, so nothing is cut for it (TF-P02-140)
+        if self.program.is_some() {
+            return Ok(());
+        }
         self.scratch.cut(device, [(PARTIALS, self.partials_kept)])
     }
 
@@ -4080,7 +4087,12 @@ impl HybridEngine {
         let capture_layers = if std::mem::take(&mut self.pass_over) {
             Vec::new()
         } else if self.dflash.is_some() {
-            self.dflash_capture_layers()
+            // (the shared idle rule) a pass none of whose seats feeds the drafter captures nothing
+            if self.dflash_pass_feeds(runs.iter().map(|run| (run.seat, self.pool.held(run.seat)))) {
+                self.dflash_capture_layers()
+            } else {
+                Vec::new()
+            }
         } else if self.dspine.is_some() {
             self.dspine_capture_layers()
         } else {

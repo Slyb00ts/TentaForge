@@ -11635,6 +11635,10 @@ fn qwen38_27b_dflash_rings_are_a_pool_and_a_ring_moves_no_bit() {
                     next: &mut [u32; 3],
                     at: &mut [u64; 3],
                     tag: u64| {
+            // a drafting seat's host asks its drafts (the shared idle rule lets a seat that asks nothing go)
+            executor::backend()
+                .with_engine(model, |engine, _, _| engine.note_dflash_asked(seat))
+                .expect("an engine");
             let (event, token, _) = stepping
                 .seat_row(seat as u32, at[seat], &[next[seat]], tag)
                 .unwrap_or_else(|why| panic!("seat {seat} at {}: {why:?}", at[seat]));
@@ -11773,6 +11777,10 @@ fn qwen38_27b_dflash_planned_follows_draft_what_direct_follows_draft() {
         }
         for step in 0..300_u64 {
             let seat = (step % 2) as usize;
+            // a drafting seat's host asks its drafts (the shared idle rule lets a seat that asks nothing go)
+            executor::backend()
+                .with_engine(model, |engine, _, _| engine.note_dflash_asked(seat))
+                .expect("an engine");
             let (event, token, _) = stepping
                 .seat_row(seat as u32, at[seat], &[next[seat]], 9100 + step)
                 .expect("a step");
