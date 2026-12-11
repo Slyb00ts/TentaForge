@@ -43,7 +43,7 @@ use tenta_pool_runtime::{
 /// step 4b, which landed with it the calls that make the gap it opened close (`evidence/TF-P02-104/
 /// adr0069-step4a-record-pools-20261122.md`, sections "Step 4b, the engine side" and "Step 4b, the serving part"):
 /// `ServedModel::reserve_seat`'s and `promise_room`'s releases that expect a ring's bytes back give the spares back before
-/// their refit (`ServedModel::give_back_spare_rings`), `promise_room` gives them back before it answers a shortfall, a
+/// their refit (`ServedModel::give_back_spare_drafter_records`), `promise_room` gives them back before it answers a shortfall, a
 /// retire gives them back (the host's room road retires for bytes), `Engine::dflash_spare_ring_bytes()` is counted beside
 /// `idle_record_bytes` / `idle_room_beside` and as the shared demand's spare record bytes, and a workspace sharing its
 /// card trims the spares past the one kept. `false` gives a released ring's record back to `P` before

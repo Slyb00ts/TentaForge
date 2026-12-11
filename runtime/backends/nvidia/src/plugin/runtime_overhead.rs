@@ -129,9 +129,64 @@ pub fn registration_table_bytes(
     mapped.saturating_add(rule.lead) / rule.span * rule.page
 }
 
+/// **The most the page tables of every measured architecture grow when `pieces` are registered beside anything else**
+/// ([`REGISTRATION_TABLES`]): the pieces' map (each rounded up to its unit, and its own part) crosses at most one span
+/// boundary past its whole spans, so one page each whole span and one more. For a price that does not know its card's
+/// architecture (a drafter's own registrations); zero where nothing is registered.
+pub fn registration_growth_bytes(pieces: impl IntoIterator<Item = u64> + Clone) -> u64 {
+    REGISTRATION_TABLES
+        .iter()
+        .map(|(.., rule)| {
+            let mapped = pieces
+                .clone()
+                .into_iter()
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| {
+                    bytes
+                        .div_ceil(rule.unit)
+                        .saturating_mul(rule.unit)
+                        .saturating_add(rule.each)
+                })
+                .fold(0, u64::saturating_add);
+            if mapped == 0 {
+                0
+            } else {
+                (mapped / rule.span + 1) * rule.page
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A registration's growth bound is never under what the rule prices it beside anything else, and over by a page at
+    /// most**: a drafter's two 67 MB rotary tables and a 1.5 GiB piece, beside every whole and broken figure of registered
+    /// bytes from none to 40 GiB.
+    ///
+    /// **Mutation.** Drop the bound's one more page: the tables beside a figure just under a span are under-priced.
+    #[test]
+    fn a_registrations_growth_is_bounded() {
+        const GIB: u64 = 1024 * MIB;
+        for pieces in [vec![67_117_056_u64, 67_117_056], vec![3 * GIB / 2]] {
+            let bound = registration_growth_bytes(pieces.iter().copied());
+            for beside in (0..=40 * GIB)
+                .step_by((GIB / 8) as usize)
+                .chain([GIB - 1, 7 * GIB - MIB])
+            {
+                let grown = registration_table_bytes(Some((8, 6)), pieces.iter().copied(), beside)
+                    - registration_table_bytes(Some((8, 6)), [], beside);
+                assert!(
+                    grown <= bound,
+                    "{pieces:?} beside {beside}: {grown} over {bound}"
+                );
+                assert!(bound <= grown + 2 * (2 * MIB), "{pieces:?} beside {beside}");
+            }
+        }
+        assert_eq!(registration_growth_bytes([0_u64]), 0);
+    }
 
     /// **The page tables are priced as the card measured them** (`REGISTRATION_TABLES`' figures): every size of the fresh
     /// context in one piece and in 256 MiB pieces, the model's 17 pieces and the sizes on top of them, every step of the

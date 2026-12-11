@@ -45,7 +45,7 @@ mod placement;
 // the load series (ii) places through it; until then only its tests read it
 #[allow(dead_code)]
 mod placing;
-mod runtime_overhead;
+pub(crate) mod runtime_overhead;
 pub(crate) use placement::gemma4_engine_of;
 #[cfg(test)]
 pub(crate) use placement::planned_streamed_cut;

@@ -4080,6 +4080,30 @@ pub(crate) fn drafter_host_bytes(
     }
 }
 
+/// **The page-locked host bytes a drafter's tables take that the card reads in place, at a window of `window` positions**,
+/// on each card that holds a share of it: NVIDIA's DFlash drafters whose layers attend under their own windows keep their
+/// two rotary tables there (`tenta_backend_nvidia::dense::gemma4_drafter_table_bytes`, the target's angle tables' road);
+/// zero for every other drafter and backend. Registered memory, so a placement counts it on the host tier.
+pub(crate) fn drafter_mapped_host_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+    window: u64,
+) -> u64 {
+    match (backend, drafter) {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) if shape.has_layer_windows() => {
+            tenta_backend_nvidia::dense::gemma4_drafter_table_bytes(
+                shape,
+                usize::try_from(window).unwrap_or(usize::MAX),
+            )
+        }
+        _ => {
+            let _ = window;
+            0
+        }
+    }
+}
+
 /// **The weight bytes the weight split reads for `artifact`** (`tenta_serving::placement::weights_split_of_reports`'s
 /// `arena`, of which it keeps `working.host_resident_weight_bytes` off the card): the weights a backend answers it
 /// uploads (ABI 57, `WorkingSetRepr::device_weight_bytes` above zero, priced beside the model's manifest), the
@@ -6614,10 +6638,11 @@ pub(crate) mod drafter_sizing_tests {
 
     /// **Qwen4 35B-A3B's DFlash 2 drafter is priced as the stream program's child allocates it** (TF-P02-140): the shared
     /// drafter's allocations beside the program's head activations, not as the hybrid engine's drafter: on a GB10 (unified) beside 2,048-row passes over a 262,144-position window, its fixed
-    /// part under the one byte budget, the arenas beside a pool of seats only, and a seat's record its row's reach.
+    /// part under the one byte budget, the arenas and the prompt slots past the first beside a pool of seats only, and a
+    /// seat's record its row's reach.
     ///
-    /// **Mutation caught:** the stream head's activations left out, the arenas charged under the one byte budget, or a
-    /// seat's record taken from the hybrid engine's ring.
+    /// **Mutation caught:** the stream head's activations left out, the arenas or every prompt slot charged under the one
+    /// byte budget, or a seat's record taken from the hybrid engine's ring.
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn the_qwen4_drafter_is_priced_from_the_shared_tables() {
@@ -6654,10 +6679,13 @@ pub(crate) mod drafter_sizing_tests {
                 true
             )
         );
-        // the arenas: ten of 32 rings (a seat's each, 136 blocks) at a 256-wide f16 key row
+        // the arenas: ten of 32 rings (a seat's each, 136 blocks) at a 256-wide f16 key row; and the seven prompt slots past
+        // the first (five taps of 2,048 rows in half, the positions, 256 KiB of items, a slot rounded to 2 MiB), records of
+        // `P` under the one budget
+        let slot = (5 * 2048 * 2048 * 2 + 2048 * 4 + (256 << 10) as u64).next_multiple_of(2 << 20);
         assert_eq!(
             pooled - fixed,
-            10 * ((32 * 136) * 16 * 256 * 2_u64).div_ceil(64 << 10) * (64 << 10)
+            10 * ((32 * 136) * 16 * 256 * 2_u64).div_ceil(64 << 10) * (64 << 10) + 7 * slot
         );
         assert!(fixed < 1_000_000_000, "{fixed}");
         // the shared drafter's own allocations (the dense program's child's) and the stream head's activations beside them

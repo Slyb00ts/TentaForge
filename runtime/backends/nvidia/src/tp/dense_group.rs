@@ -355,10 +355,19 @@ impl TensorGroup<DenseEngine> {
                 .iter_mut()
                 .for_each(DenseEngine::gemma4_give_up_cut);
         }
-        let segment = self
+        let mut segment = self
             .ranks
             .first()
             .and_then(|rank| rank.gemma4_cut_segment(rows, per_seat, read, budget));
+        // (a cut that opens captures past every rank's drafter's first prompt slot, or the pass runs whole)
+        if segment.is_some_and(|(from, _)| from == 0)
+            && !self
+                .together(DenseEngine::gemma4_drafter_holds_a_kept_slot)?
+                .into_iter()
+                .all(|holds| holds)
+        {
+            segment = None;
+        }
         let rows: Arc<[StepRow]> = rows.into();
         let ended =
             self.together(move |rank| rank.step_prompt_layers(&rows, per_seat, read, segment))?;

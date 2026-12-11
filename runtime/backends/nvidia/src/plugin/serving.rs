@@ -3636,9 +3636,10 @@ impl<E: StepEngine> ServedModel<E> {
     ) -> NvidiaResult<(BlocksShort, Option<u64>)> {
         let mut shortfall = self.reserve_backed(seat, position(positions)?)?;
         let mut rings_short = None;
-        // **the drafter's spare rings give their records back before a promise is short** (ruling 2's hysteresis: a ring
-        // released stays mapped for the next take, never at a promise's cost)
-        if shortfall.is_some() && self.give_back_spare_rings() {
+        // **the drafter's spare records give their room back before a promise is short** (ruling 2's hysteresis: a ring
+        // released stays mapped for the next take, never at a promise's cost; so do Gemma 4's drafter's context extents
+        // and prompt slots a finished request left mapped)
+        if shortfall.is_some() && self.give_back_spare_drafter_records() {
             shortfall = self.reserve_backed(seat, position(positions)?)?;
         }
         // **and so does the pass scratch** (the coordinator's design of 2026-12-08): its spare first, then, between
@@ -3836,17 +3837,31 @@ impl<E: StepEngine> ServedModel<E> {
             })
     }
 
-    /// **Gives the drafter's spare rings back to `P`** (ruling 2's hysteresis, ADR-0069 step 4b's serving part): a ring a
-    /// road releases for its bytes, or a promise about to be refused while spares hold the room, must see those bytes at
-    /// its refit. Answers whether any came back; nothing outside the one budget.
-    fn give_back_spare_rings(&self) -> bool {
-        self.budget.is_some() && self.engine.dflash_give_back_spare_rings().unwrap_or(0) > 0
+    /// **Gives the drafter's spare records back to `P`** (ruling 2's hysteresis, ADR-0069 step 4b's serving part): its
+    /// spare rings, and Gemma 4's drafter's context extents no block holds and prompt slots no cut pass holds (its waiting
+    /// appends queued first). A ring a road releases for its bytes, or a promise about to be refused while spares hold
+    /// the room, must see those bytes at its refit. Answers whether any came back; nothing outside the one budget.
+    fn give_back_spare_drafter_records(&mut self) -> bool {
+        if self.budget.is_none() {
+            return false;
+        }
+        let rings = self.engine.dflash_give_back_spare_rings().unwrap_or(0);
+        let contexts = self
+            .engine
+            .give_back_drafter_contexts()
+            .unwrap_or_else(|refused| {
+                eprintln!(
+                    "tenta-backend-nvidia drafter_contexts_give_back=refused refusal={refused:?}"
+                );
+                0
+            });
+        rings + contexts > 0
     }
 
-    /// **Every spare record goes back**: the drafter's spare rings and the pass scratch a chunk run left mapped as the
+    /// **Every spare record goes back**: the drafter's spare records and the pass scratch a chunk run left mapped as the
     /// spare (`give_run_scratch`). A refused unmap of the scratch is said on stderr and counts nothing.
     fn give_back_spares(&mut self) -> bool {
-        let rings = self.give_back_spare_rings();
+        let rings = self.give_back_spare_drafter_records();
         let scratch = self
             .give_back_pass_scratch(false)
             .unwrap_or_else(|refused| {

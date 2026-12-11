@@ -14199,6 +14199,39 @@ pub fn request_blocks_of(
     }
 }
 
+/// **The key/value lanes a placement shape lays its pool out by on one card** (ADR-0069 amendment of 2026-12-05): a
+/// shape that states its layer kinds (ABI 75, a Gemma 4 load's, `tenta_pool_runtime::gemma4_of`) answers its rows grouped
+/// by window; `None` for any other shape, priced as one lane.
+#[must_use]
+pub fn placement_lanes(shape: &tenta_device::plugin::repr::ModelShapeRepr) -> Option<KvLanes> {
+    tenta_pool_runtime::gemma4_of(shape)
+        .ok()
+        .flatten()
+        .and_then(|(shape, _)| tenta_pool_runtime::KvRows::of(&shape))
+        .map(|rows| rows.lanes())
+}
+
+/// **The card bytes one lone request reaching `reach` positions takes in a pool** (the drafter's room beside it, the
+/// coordinator's prefill-first rule of 2026-12-11): every block it is promised ([`request_blocks_of`] over `lanes` with
+/// `word_rows` its prompt word: a pool of rings' full lanes and rings, one lane's every block otherwise) at one block's
+/// key and value bytes, a pool's block over every cached row shared by its lanes, as [`window_store_bytes`] prices one.
+#[must_use]
+pub fn lone_prompt_bytes(
+    lanes: Option<&KvLanes>,
+    word_rows: usize,
+    reach: usize,
+    blocks: &tenta_device::plugin::repr::KvBlockBytesRepr,
+) -> u64 {
+    let block = usize::try_from(blocks.block_positions.max(1)).unwrap_or(usize::MAX);
+    let asked = request_blocks_of(lanes, word_rows, reach, block).total() as u64;
+    let rows = blocks
+        .key_bytes_per_block
+        .saturating_add(blocks.value_bytes_per_block)
+        .saturating_mul(blocks.cache_layers);
+    let lanes = lanes.map_or(1, |lanes| lanes.lanes().len().max(1)) as u64;
+    asked.saturating_mul(rows) / lanes
+}
+
 /// **A model's key/value lanes** (`tenta_pool_runtime::KvLanes`), named here for the plan that sizes a store by them
 /// ([`window_store_bytes`]): the serving layer is the measured path's one entry to the pool's definitions.
 pub use tenta_pool_runtime::KvLanes;

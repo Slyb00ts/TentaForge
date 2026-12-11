@@ -85,7 +85,12 @@ pub(crate) fn stream_drafter_device_bytes(
         1,
     ) as u64;
     sizes.extend([region, region]);
-    Some(held::held_bytes(sizes, integrated))
+    // (the rotary tables are mapped host memory, [`crate::dense::gemma4_drafter_table_bytes`]: their registration's page
+    // tables)
+    Some(
+        held::held_bytes(sizes, integrated)
+            + crate::dense::drafter_table_registration_bytes(shape, window, integrated),
+    )
 }
 
 /// **The drafter of a stream program**: the shared drafter, its own staging of the appends' uploads, and the head's

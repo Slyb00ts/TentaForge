@@ -12557,11 +12557,12 @@ fn server_seats(
                 let budget = declared.budget.or(budget_of(declared_pool(arguments)?));
                 let arena = artifact.weight_arena_bytes();
                 let one = host.placement_reports(std::slice::from_ref(&question), encodings)?;
-                let (needed, room) = plugin_session::drafter_room(&one, arena, 1, at_one, budget)?;
+                let (needed, room) =
+                    plugin_session::drafter_room(&one, arena, 1, at_one, budget, 0)?;
                 set_host_embedding(arguments.backend, true);
                 let again = host.placement_reports(&[question], encodings)?;
                 let (needed_now, room_now) =
-                    plugin_session::drafter_room(&again, arena, 1, at_one, budget)?;
+                    plugin_session::drafter_room(&again, arena, 1, at_one, budget, 0)?;
                 let take = needed_now <= room_now;
                 set_host_embedding(arguments.backend, take);
                 if take {
@@ -12946,6 +12947,7 @@ fn counted_slots(
                     1,
                     drafter_parts(1).0,
                     drafter_budget,
+                    0,
                 )?;
                 Ok(needed <= room)
             })?;
@@ -13011,6 +13013,7 @@ fn counted_slots(
                     1,
                     at_one,
                     declared.budget.or(budget_of(declared_pool(arguments)?)),
+                    0,
                 )?;
                 needed > room
             };
@@ -13374,6 +13377,7 @@ fn one_card_count(
             slots,
             drafter_device(),
             card.budget,
+            0,
         )?;
         if needed > room {
             return Ok(CountProbe::DrafterRefuses);
@@ -14871,6 +14875,12 @@ fn execute_serve(
                         arguments.positions_named,
                     ),
                     |positions| {
+                        // (the drafter as its attach will build it at this window)
+                        host.reprice_drafter_at(
+                            &admitted[0].0.name,
+                            positions as u64,
+                            &admitted[0].2.shape(),
+                        );
                         let need = PlanNeed::serving(arguments, positions)?;
                         one_model_plan(arguments, &host, &admitted, seats, slots_on_card, &need)
                     },
@@ -14881,6 +14891,7 @@ fn execute_serve(
                 return Ok(planned);
             }
             let plan_reaching = |lane_reach: Option<usize>| {
+                host.reprice_drafter_at(&admitted[0].0.name, window as u64, &admitted[0].2.shape());
                 memory_ceiling::clear_store_defaults();
                 let need = PlanNeed {
                     lane_reach,
@@ -25136,10 +25147,11 @@ mod tests {
         assert!(
             admit_budget_at_its_floor(one_seat, "--vram-budget", &reports, 1024, None, 0).is_ok()
         );
-        let (needed, _) = plugin_session::drafter_room(&reports, 0, 1024, 0, None).expect("room");
+        let (needed, _) =
+            plugin_session::drafter_room(&reports, 0, 1024, 0, None, 0).expect("room");
         reports.on_demand_seats = false;
         let (provisioned, _) =
-            plugin_session::drafter_room(&reports, 0, 1024, 0, None).expect("room");
+            plugin_session::drafter_room(&reports, 0, 1024, 0, None, 0).expect("room");
         assert!(
             needed < provisioned,
             "the id range is charged to an on-demand backend's drafter"
@@ -25163,7 +25175,7 @@ mod tests {
         let granule = 2 << 20;
         let mut reports = qwen_reports();
         let (needed, room) =
-            plugin_session::drafter_room(&reports, arena, 2, drafter, None).expect("sized");
+            plugin_session::drafter_room(&reports, arena, 2, drafter, None, 0).expect("sized");
         let floor = budget_floor_of_reports(
             &reports.capabilities,
             &reports.models[0].0,
@@ -25179,15 +25191,15 @@ mod tests {
         assert_eq!(room, reports.capabilities.device_free);
         reports.capabilities.device_free = needed;
         let (needed, room) =
-            plugin_session::drafter_room(&reports, arena, 2, drafter, None).expect("sized");
+            plugin_session::drafter_room(&reports, arena, 2, drafter, None, 0).expect("sized");
         assert!(needed <= room, "exactly at the floor the drafter fits");
         reports.capabilities.device_free = needed - granule;
         let (needed, room) =
-            plugin_session::drafter_room(&reports, arena, 2, drafter, None).expect("sized");
+            plugin_session::drafter_room(&reports, arena, 2, drafter, None, 0).expect("sized");
         assert!(needed > room, "one granule below it does not");
         reports.capabilities.device_free = needed * 2;
         let (needed, room) =
-            plugin_session::drafter_room(&reports, arena, 2, drafter, Some(needed - 1))
+            plugin_session::drafter_room(&reports, arena, 2, drafter, Some(needed - 1), 0)
                 .expect("sized");
         assert!(needed > room, "a written budget is the room");
     }
@@ -33784,6 +33796,7 @@ mod ",
                 1,
                 rtx3090_drafter_bytes(1),
                 None,
+                0,
             )?;
             Ok(needed <= room)
         })
@@ -34060,6 +34073,7 @@ mod ",
                     slots,
                     rtx3090_drafter_bytes(slots),
                     None,
+                    0,
                 )
                 .expect("a room");
                 needed <= room
@@ -35211,7 +35225,9 @@ mod ",
             flat.contains("let declared_window = admitted[0].0.positions;")
                 && flat.contains(
                     "plan_at_the_widest_window( ( declared_window, backend::prefill_chunk_tokens(), \
-                     arguments.positions_named, ), |positions| { let need = PlanNeed::serving(arguments, positions)?;"
+                     arguments.positions_named, ), |positions| { // (the drafter as its attach will build it at this \
+                     window) host.reprice_drafter_at( &admitted[0].0.name, positions as u64, &admitted[0].2.shape(), ); \
+                     let need = PlanNeed::serving(arguments, positions)?;"
                 )
                 && flat.contains("match plan_at(declared) { Err(refusal) if !named && is_a_room_refusal(&refusal) => {"),
             "the one model's need is not asked at its declared positions"

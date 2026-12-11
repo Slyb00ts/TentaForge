@@ -1382,6 +1382,20 @@ impl BudgetFloor {
             .saturating_add(self.weights)
     }
 
+    /// **The floor with a cache of at least `cache` bytes** (a drafter's room beside a lone prompt the pool must still
+    /// hold, the coordinator's prefill-first rule of 2026-12-11): the larger of its own smallest cache and `cache`.
+    #[must_use]
+    pub const fn with_cache_at_least(self, cache: u64) -> Self {
+        Self {
+            cache: if cache > self.cache {
+                cache
+            } else {
+                self.cache
+            },
+            ..self
+        }
+    }
+
     /// **The floor's terms, as a clause a refusal can carry.**
     fn parts(self) -> String {
         let mut parts = format!(

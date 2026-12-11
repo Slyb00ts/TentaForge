@@ -85,9 +85,34 @@ use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_
 /// 170 ms against a plain step of 121, and the round gate stepped plain. A draft's proposals are the only thing that reads
 /// them: the target's bits never do.
 const SMALL_PRODUCT_ROWS: u32 = 64;
+/// **The proposal rows the head's logits hold at once** where no selector reads every row's logits behind the head (Gemma
+/// 4's drafter): the head runs over the proposals a piece at a time and each piece's rows are picked before the next, so
+/// its logits take 16 rows of the vocabulary (16.8 MB at Gemma 4's 262,144 words) where every proposal row's took 125.8
+/// MB (eight requests of fifteen rows), the one-card 31B's default start short of room for its drafter by 618 MB
+/// (2026-12-11). A whole number of the head's own launches (`ROWS_A_LAUNCH`), so every launch carries the rows it carried
+/// over the whole pass, and a row's pick is its own: the same picks, bit for bit.
+const HEAD_PIECE_ROWS: usize = 16;
+const _: () = assert!(HEAD_PIECE_ROWS.is_multiple_of(super::ROWS_A_LAUNCH as usize));
+
+/// **The proposal rows the head's logits buffer holds** for `shape`: every proposal row of a draft pass where a DFlash 2
+/// selector reads them all behind the head, else [`HEAD_PIECE_ROWS`].
+fn head_logit_rows(shape: &DFlashShape) -> usize {
+    let proposals = DRAFT_REQUESTS * shape.block_size.saturating_sub(1);
+    if shape.selector.is_some() {
+        proposals
+    } else {
+        HEAD_PIECE_ROWS.min(proposals)
+    }
+}
 /// **The prompt passes whose appends wait for the drafter's next use at most** (module doc): a slot each, its six taps in half
 /// precision, its positions and its append items (66 MB a slot at Gemma 4 31B's 1,024-row prompt pass). Eight hold a prompt
-/// of 8,192 positions whole; a longer prompt appends its oldest waiting pass before each pass past the eighth.
+/// of 8,192 positions whole; a longer prompt appends its oldest waiting pass before each pass past the eighth. **The slots
+/// lie in one reserved region** ([`slot_parts`]): the first is mapped at the attach and held beside the drafter's buffers;
+/// beside a target under the one byte budget every other is a record of `P`, mapped when a pass takes it and given back by
+/// the room road's give of the drafter's spare extents, and a pass that finds none mapped and none the budget maps appends
+/// its oldest waiting pass first, as a pass that finds every slot taken does (2026-12-11: the seven took 472 MB of the 618
+/// the one-card 31B's default start lacked for its drafter). Beside a target with no budget every slot is mapped at the
+/// attach.
 const DEFERRED_PROMPT_PASSES: usize = 8;
 /// The bytes of the append items of one append (32 bytes an item): every layer's keys and values of up to 256 block
 /// segments.
@@ -115,7 +140,7 @@ fn undivided(shape: &DFlashShape, ranks: usize) -> String {
 /// **What the drafter's attach allocates on its card besides its image**, for the card's share of the drafter (`shape`:
 /// the whole drafter on one card, a rank's heads and feed-forward on a tensor group, `DrafterShare`) and a target of
 /// passes of `rows` rows over a served window of `window` positions: the shared table's buffers (`DrafterBuffers`), the
-/// normed keys and queries, both rotary tables, the block table, the seats' records, the append items, the positions, the
+/// normed keys and queries, the block table, the seats' records, the append items, the positions, the
 /// ids and the half staging of the products on the matrix unit, and on the card that runs the head (`head`: one card,
 /// a group's rank zero) the logits and the picks. The pool's two
 /// arenas a layer (a full layer's over the pool, a sliding layer's over the rings, [`arena_reserved`]) are in it only where
@@ -132,8 +157,6 @@ pub fn gemma4_drafter_buffer_sizes(
     let draft_rows = DRAFT_REQUESTS * block;
     let rings = ring_count(shape, seats);
     let appended = rows.max(draft_rows);
-    let positions = window + 2 * DRAFT_BLOCK;
-    let rotary = (positions * shape.head_dim / 2 * 4) as u64;
     let seats_table = draft_contexts::geometry_blocks(window, 1) * 4;
     let mut sizes = Vec::new();
     if !contexts_in_p {
@@ -142,14 +165,17 @@ pub fn gemma4_drafter_buffer_sizes(
             sizes.extend([arena, arena]);
         }
     }
-    // the prompt slots: the six taps in half, the positions, the items
-    for _ in 0..DEFERRED_PROMPT_PASSES {
-        sizes.extend([
-            slot_capture_bytes(shape, rows) as u64,
-            (rows * 4) as u64,
-            ITEMS_BYTES as u64,
-        ]);
-    }
+    // the prompt slots' spans (the six taps in half, the positions, the items): the first held, every other a record of
+    // `P` where the contexts are (mapped at the attach beside a target with no budget)
+    let slots_held = if contexts_in_p {
+        1
+    } else {
+        DEFERRED_PROMPT_PASSES
+    };
+    sizes.extend(std::iter::repeat_n(
+        slot_parts(shape, rows).2 as u64,
+        slots_held,
+    ));
     sizes.extend(
         [
             b.capture,
@@ -181,7 +207,7 @@ pub fn gemma4_drafter_buffer_sizes(
     // the head's logits and picks
     if head {
         sizes.extend([
-            b.logits as u64,
+            (head_logit_rows(shape) * shape.vocabulary as usize * 4) as u64,
             (DRAFT_REQUESTS * (block - 1) * PICK_RECORD_BYTES) as u64,
         ]);
     }
@@ -195,8 +221,6 @@ pub fn gemma4_drafter_buffer_sizes(
     if b.candidates > 0 {
         sizes.extend([(b.candidates / 2) as u64; 2]);
     }
-    sizes.push(rotary);
-    sizes.push(rotary);
     // the half rows of the products on the matrix unit (which read the image's own steps)
     sizes.push(b.tile as u64);
     // the block table: a row of every seat's entries and one of every ring's (priced a row here: at most the pool's
@@ -221,7 +245,37 @@ pub fn gemma4_drafter_device_bytes(
     contexts_in_p: bool,
 ) -> R<u64> {
     let sizes = drafter_allocations(shape, (seats, rows, window), (rank, ranks), contexts_in_p)?;
-    Ok(held::held_bytes(sizes, integrated))
+    Ok(held::held_bytes(sizes, integrated)
+        + drafter_table_registration_bytes(shape, window, integrated))
+}
+
+/// **The host bytes a card's drafter's two rotary tables take** (cosine and sine of every position a draft over a window
+/// of `window` positions reaches, `f32`): mapped host memory the card reads in place (the target's angle tables' road,
+/// ADR-0067 amendment of 2026-12-08), held by every rank of a group alike. The same for a rank's share, whose heads keep
+/// the shape's width.
+#[must_use]
+pub fn gemma4_drafter_table_bytes(shape: &DFlashShape, window: usize) -> u64 {
+    2 * table_bytes(shape, window) as u64
+}
+
+/// One rotary table's bytes at `window` positions.
+fn table_bytes(shape: &DFlashShape, window: usize) -> usize {
+    (window + 2 * DRAFT_BLOCK) * shape.head_dim / 2 * 4
+}
+
+/// **What the page tables of the two rotary tables' registration can take on a discrete card**
+/// (`runtime_overhead::registration_growth_bytes`; a one-memory device charges its mappings by the host's rule): every
+/// card of the process pays for them.
+pub(crate) fn drafter_table_registration_bytes(
+    shape: &DFlashShape,
+    window: usize,
+    integrated: bool,
+) -> u64 {
+    if integrated {
+        return 0;
+    }
+    let table = table_bytes(shape, window) as u64;
+    crate::plugin::runtime_overhead::registration_growth_bytes([table, table])
 }
 
 /// **Every allocation a drafter's attach cuts on its card** ([`gemma4_drafter_device_bytes`]'s, before the card's
@@ -275,6 +329,23 @@ fn narrow_rows(rows: usize) -> usize {
 fn slot_capture_bytes(shape: &DFlashShape, rows: usize) -> usize {
     shape.target_layers.len() * rows * shape.model_dim * 2
 }
+
+/// **One prompt slot's place in the slots' region** at `rows` capture rows: its taps from the slot's first byte, then its
+/// positions and its items each at a 256-byte boundary (`(positions, items, span)`), the span rounded to the 2 MiB a
+/// slot is mapped in, so a slot maps whole and no two share a granule.
+fn slot_parts(shape: &DFlashShape, rows: usize) -> (usize, usize, usize) {
+    let positions = slot_capture_bytes(shape, rows).next_multiple_of(256);
+    let items = (positions + rows * 4).next_multiple_of(256);
+    (
+        positions,
+        items,
+        (items + ITEMS_BYTES).next_multiple_of(SLOT_GRANULE),
+    )
+}
+
+/// The granule a prompt slot's span is rounded to: the card's growable granule (2 MiB on every NVIDIA card this backend
+/// runs), a slot's region rounded to the card's own where it is larger.
+const SLOT_GRANULE: usize = 2 << 20;
 
 /// The drafter's kernels, loaded for its card's target.
 struct DrafterKernels {
@@ -460,8 +531,9 @@ pub(crate) struct Gemma4Drafter {
     layout: DFlashLayout,
     image: DeviceBuffer,
     kernels: DrafterKernels,
-    cos: DeviceBuffer,
-    sin: DeviceBuffer,
+    /// The rotary tables, mapped host memory the card reads in place ([`gemma4_drafter_table_bytes`]).
+    cos: super::AngleTable,
+    sin: super::AngleTable,
     /// The positions the rotary tables reach.
     table_positions: usize,
     /// Each layer's keys and values, `[blocks + 1][16][kv_width]` half precision (a sliding layer's `[ring blocks][16]
@@ -490,9 +562,13 @@ pub(crate) struct Gemma4Drafter {
     /// The rows one capture holds (the target's widest pass).
     capture_rows: usize,
     work: Work,
-    /// The prompt slots, and where the pass being queued captures.
+    /// The prompt slots (each part an alias into `slot_region`), and where the pass being queued captures.
     slots: Vec<PromptSlot>,
     capture_to: CaptureTo,
+    /// **The region the prompt slots lie in**, one slot each `slot_stride` bytes: the first mapped from the attach, every
+    /// other mapped as a pass takes it ([`DEFERRED_PROMPT_PASSES`]).
+    slot_region: GrowableBuffer,
+    slot_stride: usize,
     /// **The slot a prompt pass cut at a layer's end captures into** (ABI 80) from its first segment to its last: no
     /// other pass captures or packs there meanwhile.
     held: Option<usize>,
@@ -643,7 +719,7 @@ impl Gemma4Drafter {
             items: alloc(ITEMS_BYTES)?,
             head: if rank == 0 {
                 Some(HeadWork {
-                    logits: alloc(shared.logits)?,
+                    logits: alloc(head_logit_rows(shape) * shape.vocabulary as usize * 4)?,
                     picks: alloc(DRAFT_REQUESTS * (block - 1) * PICK_RECORD_BYTES)?,
                 })
             } else {
@@ -677,16 +753,28 @@ impl Gemma4Drafter {
                 None => None,
             },
         };
+        // the slots' region, the first slot mapped ([`Self::draw_contexts_on`] maps the others where no budget draws them)
+        let (positions_at, items_at, span) = slot_parts(shape, rows);
+        let granule = card.growable_granule().map_err(fail)?.max(1);
+        let slot_stride = span.div_ceil(granule) * granule;
+        let mut slot_region = card
+            .reserve_growable(slot_stride * DEFERRED_PROMPT_PASSES, slot_stride)
+            .map_err(fail)?;
+        slot_region.map(0, slot_stride).map_err(fail)?;
+        let region = slot_region.buffer();
         let mut slots = Vec::with_capacity(DEFERRED_PROMPT_PASSES);
-        for _ in 0..DEFERRED_PROMPT_PASSES {
+        for slot in 0..DEFERRED_PROMPT_PASSES {
+            let at = slot * slot_stride;
             slots.push(PromptSlot {
-                capture: alloc(slot_capture_bytes(shape, rows))?,
-                positions: alloc(rows * 4)?,
-                items: alloc(ITEMS_BYTES)?,
+                capture: region
+                    .alias(at, slot_capture_bytes(shape, rows))
+                    .map_err(fail)?,
+                positions: region.alias(at + positions_at, rows * 4).map_err(fail)?,
+                items: region.alias(at + items_at, ITEMS_BYTES).map_err(fail)?,
             });
         }
-        let cos = held::drafter_upload(card, &words(&cos))?;
-        let sin = held::drafter_upload(card, &words(&sin))?;
+        let cos = super::AngleTable::mapped(card, &words(&cos))?;
+        let sin = super::AngleTable::mapped(card, &words(&sin))?;
         let mut contexts = DraftContexts::new(seats, window, kv).map_err(fail)?;
         // the sliding layers keep their window in rings, whose rows follow the seats' in the table
         contexts.ring_windows(rings);
@@ -715,6 +803,8 @@ impl Gemma4Drafter {
             work,
             slots,
             capture_to: CaptureTo::Narrow,
+            slot_region,
+            slot_stride,
             held: None,
             waiting: std::collections::VecDeque::new(),
             defer: false,
@@ -722,7 +812,11 @@ impl Gemma4Drafter {
             verifying: HashMap::new(),
             asked_once: std::collections::HashSet::new(),
             _small: small,
-            _accounts: held::class_accounts(card, weights, bytes.saturating_sub(weights)),
+            _accounts: held::class_accounts(
+                card,
+                weights,
+                bytes.saturating_sub(weights) + slot_stride as u64,
+            ),
         })
     }
 
@@ -741,6 +835,17 @@ impl Gemma4Drafter {
         card: &Arc<Card>,
         account: Option<&Arc<tenta_cache::device_ledger::Account>>,
     ) -> R<()> {
+        if !self.waiting.is_empty() || self.held.is_some() {
+            return Err(refused(
+                "a drafter whose appends wait draws its contexts on another budget",
+            ));
+        }
+        // the slots past the first are mapped again below, or by the passes that take them
+        let past_the_first = self.slot_stride * (DEFERRED_PROMPT_PASSES - 1);
+        self.slot_region
+            .unmap(self.slot_stride, past_the_first)
+            .map_err(fail)?;
+        self.packing = None;
         if account.is_some() {
             self.contexts
                 .back_in_extents(CONTEXT_EXTENT_BLOCKS)
@@ -766,15 +871,21 @@ impl Gemma4Drafter {
                 }
             }
             let rings: Vec<usize> = (0..self.slots(true)).collect();
+            if let Err(error) = self.slot_region.map(self.slot_stride, past_the_first) {
+                self.unmap_extents(0..self.slots(false), false);
+                self.unmap_extents(0..self.slots(true), true);
+                return Err(fail(error));
+            }
             self.contexts.ring_backed(&rings);
             let mapped: usize = self.arenas.iter().map(GrowableBuffer::mapped_bytes).sum();
-            self.whole_pool = held::class_accounts(card, 0, mapped as u64);
+            self.whole_pool = held::class_accounts(card, 0, (mapped + past_the_first) as u64);
             return Ok(());
         };
-        // (nothing is mapped, so no attach is refused)
+        // (nothing is mapped, so no attach is refused; the first slot stays the drafter's own count)
         for arena in &mut self.arenas {
             arena.attach_account(Arc::clone(account)).map_err(fail)?;
         }
+        self.slot_region.charge_later_maps(Arc::clone(account));
         Ok(())
     }
 
@@ -938,6 +1049,19 @@ impl Gemma4Drafter {
     /// An extent left part mapped (one arena refused after another gave) is out of reach too, and its next map maps what it
     /// lacks.
     pub(crate) fn give_back_spare_extents(&mut self) -> usize {
+        // the prompt slots nothing reads first (their bytes count among the spare ones, [`Self::spare_context_bytes`])
+        for slot in self.spare_slots(false) {
+            if self
+                .slot_region
+                .unmap(slot * self.slot_stride, self.slot_stride)
+                .is_err()
+            {
+                break;
+            }
+            if self.packing.is_some_and(|(packing, ..)| packing == slot) {
+                self.packing = None;
+            }
+        }
         let mut given = 0;
         for ring in [false, true] {
             // (each group's spare extents from the top: the rings' as the shared plan orders them)
@@ -1023,10 +1147,13 @@ impl Gemma4Drafter {
         extents as u64 * self.extent_charge(false) + rings as u64 * self.extent_charge(true)
     }
 
-    /// The bytes of `P` the backed extents no block or ring holds take (a room road's to give back).
+    /// **The bytes of `P` a room road's give takes back**: the backed extents no block or ring holds, and the prompt slots
+    /// past the first no cut pass holds, a slot that waiting appends read among them (the give queues them first: a
+    /// request's last appends wait past its end, and the slots they pin are the room a next request is promised from).
     pub(crate) fn spare_context_bytes(&self) -> u64 {
         self.contexts.spare_extents(0) as u64 * self.extent_charge(false)
             + self.contexts.ring_spare_extents(0).len() as u64 * self.extent_charge(true)
+            + (self.spare_slots(true).len() * self.slot_stride) as u64
     }
 
     /// The drafter's shape.
@@ -1302,8 +1429,8 @@ impl Gemma4Drafter {
             0,
             &[
                 Arg::Ptr(buffer),
-                Arg::Ptr(&self.cos),
-                Arg::Ptr(&self.sin),
+                Arg::U64(self.cos.address),
+                Arg::U64(self.sin.address),
                 Arg::View(positions),
                 Arg::U32(heads),
                 Arg::U32(self.shape.head_dim as u32),
@@ -1484,7 +1611,9 @@ impl Gemma4Drafter {
     pub(crate) fn before_kept_pass(&mut self, stream: &Stream, stops: bool) -> R<()> {
         self.defer = false;
         self.held = None;
-        let slot = self.free_slot_from(stream, 1)?;
+        let slot = self
+            .free_slot_from(stream, 1)?
+            .ok_or_else(|| refused("no drafter prompt slot past the first is free"))?;
         self.capture_to = CaptureTo::Slot { slot, waits: true };
         if stops {
             self.held = Some(slot);
@@ -1547,25 +1676,87 @@ impl Gemma4Drafter {
         Ok(())
     }
 
-    /// **The lowest prompt slot no waiting append reads**, the oldest waiting appends queued on `stream` until one is.
+    /// **The lowest prompt slot no waiting append reads**, the oldest waiting appends queued on `stream` until one is (the
+    /// first slot is always mapped, so one is).
     fn free_slot(&mut self, stream: &Stream) -> R<usize> {
-        self.free_slot_from(stream, 0)
+        self.free_slot_from(stream, 0)?
+            .ok_or_else(|| refused("no drafter prompt slot is free"))
     }
 
-    /// **The lowest prompt slot from `lowest` that no waiting append reads and no cut prompt pass holds**
-    /// ([`Self::held`]), the oldest waiting appends queued on `stream` until one is.
-    fn free_slot_from(&mut self, stream: &Stream, lowest: usize) -> R<usize> {
+    /// **The lowest mapped prompt slot from `lowest` that no waiting append reads and no cut prompt pass holds**
+    /// ([`Self::held`]), else the lowest such slot the budget maps now, the oldest waiting appends queued on `stream` until
+    /// one is; `None` where none is and nothing waits.
+    fn free_slot_from(&mut self, stream: &Stream, lowest: usize) -> R<Option<usize>> {
         loop {
-            if let Some(slot) = (lowest..self.slots.len()).find(|slot| {
-                self.held != Some(*slot) && self.waiting.iter().all(|append| append.slot != *slot)
-            }) {
-                return Ok(slot);
+            let free: Vec<usize> = (lowest..self.slots.len())
+                .filter(|slot| {
+                    self.held != Some(*slot)
+                        && self.waiting.iter().all(|append| append.slot != *slot)
+                })
+                .collect();
+            if let Some(&slot) = free.iter().find(|slot| self.slot_mapped(**slot)) {
+                return Ok(Some(slot));
+            }
+            if let Some(&slot) = free.first()
+                && self.map_slot(slot)
+            {
+                return Ok(Some(slot));
             }
             if self.waiting.is_empty() {
-                return Err(refused("no drafter prompt slot is free"));
+                return Ok(None);
             }
             self.queue_oldest(stream)?;
         }
+    }
+
+    /// Whether prompt slot `slot`'s span is mapped.
+    fn slot_mapped(&self, slot: usize) -> bool {
+        self.slot_region
+            .is_mapped(slot * self.slot_stride, self.slot_stride)
+    }
+
+    /// **Maps prompt slot `slot`'s span**, a record of `P` where the region draws on a budget, taken only from the room the
+    /// account's promises and a granule beside them leave (`take_ring_room`, a ring's rule: a slot never takes a promised
+    /// block's bytes): `false`, nothing mapped, where the budget or the card has no room for it.
+    fn map_slot(&mut self, slot: usize) -> bool {
+        let (at, bytes) = (slot * self.slot_stride, self.slot_stride);
+        let account = self.slot_region.account().cloned();
+        let slack = account.as_ref().map_or(0, |account| account.granule());
+        let region = &mut self.slot_region;
+        crate::engine::take_ring_room(account.as_deref(), bytes as u64, slack, || {
+            let mapped = region.map(at, bytes).is_ok();
+            if !mapped {
+                let _ = region.take_budget_shortfall();
+            }
+            mapped
+        })
+    }
+
+    /// **The prompt slots past the first that are records of `P` and that nothing reads**: mapped and held by no cut pass,
+    /// beside a target under the one budget (none beside one with no budget, whose slots are the drafter's own); with
+    /// `queued` (the room road's count, whose give queues every waiting append first) a slot only waiting appends read is
+    /// one too, else it is not.
+    fn spare_slots(&self, queued: bool) -> Vec<usize> {
+        if self.slot_region.account().is_none() {
+            return Vec::new();
+        }
+        (1..self.slots.len())
+            .filter(|slot| {
+                self.slot_mapped(*slot)
+                    && self.held != Some(*slot)
+                    && (queued || self.waiting.iter().all(|append| append.slot != *slot))
+            })
+            .collect()
+    }
+
+    /// **Whether a prompt pass cut at a layer's end can capture past the first slot** (ABI 80,
+    /// [`Self::before_kept_pass`]): a free slot past it mapped or mapped now, the oldest waiting appends queued on `stream`
+    /// until one is. A pass that finds none runs whole.
+    ///
+    /// # Errors
+    /// A driver refusal of a waiting append queued.
+    pub(crate) fn holds_a_kept_slot(&mut self, stream: &Stream) -> R<bool> {
+        Ok(self.free_slot_from(stream, 1)?.is_some())
     }
 
     /// **Where a narrow pass of `rows` rows and `items` item bytes waits** (`(slot, first f32 row, first item byte)`): after
@@ -2802,6 +2993,24 @@ impl super::super::DenseEngine {
         }
     }
 
+    /// **Whether a prompt pass may open a cut at a layer's end beside Gemma 4's drafter** (ABI 80): no drafter, or one that
+    /// captures the cut pass past its first prompt slot ([`Gemma4Drafter::holds_a_kept_slot`]); a pass it cannot runs whole.
+    ///
+    /// # Errors
+    /// A driver refusal of a waiting append queued.
+    pub(crate) fn gemma4_drafter_holds_a_kept_slot(&mut self) -> R<bool> {
+        let Self {
+            program, stream, ..
+        } = self;
+        let super::super::DenseProgram::Gemma4(gemma) = program else {
+            return Ok(true);
+        };
+        match gemma.drafter.as_deref_mut() {
+            Some(drafter) => drafter.holds_a_kept_slot(stream),
+            None => Ok(true),
+        }
+    }
+
     /// **Queues every append that waits** on the engine's stream: before a draft,
     /// before extents are given back, and in a test before the drafter's context is read.
     ///
@@ -2974,25 +3183,36 @@ impl super::super::DenseEngine {
         drafter.compact(stream, requests, want)?;
         let read = (requests * want) as u32;
         let output_norm = drafter.vector(DFlashVector::OutputNorm, 0)?;
-        gemma.head_rows(
-            (Arg::Ptr(&w.compact), Arg::View(&output_norm), shape.epsilon),
-            &head.logits,
-            read,
-            stream,
-        )?;
         let k = &gemma.kernels;
-        let pick = greedy_pick::launch_config(read).ok_or("the drafter's pick launch")?;
-        k.greedy_pick.launch(
-            pick.grid,
-            pick.block,
-            0,
-            &[
-                Arg::Ptr(&head.logits),
-                Arg::Ptr(&head.picks),
-                Arg::U32(vocabulary),
-            ],
-            Some(stream),
-        )?;
+        // the head a piece of the proposals at a time, each piece's rows picked before the next takes the logits
+        let piece = head_logit_rows(shape) as u32;
+        for from in (0..read).step_by(piece as usize) {
+            let count = (read - from).min(piece);
+            let rows = super::rows_view(&w.compact, shape.model_dim as u32 * 4, from, count)?;
+            gemma.head_rows(
+                (Arg::View(&rows), Arg::View(&output_norm), shape.epsilon),
+                &head.logits,
+                count,
+                stream,
+            )?;
+            let picks = view(
+                &head.picks,
+                from as usize * PICK_RECORD_BYTES,
+                count as usize * PICK_RECORD_BYTES,
+            )?;
+            let pick = greedy_pick::launch_config(count).ok_or("the drafter's pick launch")?;
+            k.greedy_pick.launch(
+                pick.grid,
+                pick.block,
+                0,
+                &[
+                    Arg::Ptr(&head.logits),
+                    Arg::View(&picks),
+                    Arg::U32(vocabulary),
+                ],
+                Some(stream),
+            )?;
+        }
         stream.synchronize().map_err(fail)?;
         if let Some(rank) = group {
             rank.exchange.borrow().check()?;

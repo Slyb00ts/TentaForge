@@ -57,13 +57,16 @@ use tenta_schedule::shared_kv::RowsRead;
 mod gemma4;
 use gemma4::Gemma4Part;
 pub use gemma4::Gemma4Source;
+pub(crate) use gemma4::drafter_table_registration_bytes;
 #[cfg(test)]
 pub(crate) use gemma4::test_drafter;
 pub(crate) use gemma4::{
     GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, Gemma4Drafter, PROMPT_PASS_CUT,
     drafter_allocations, gemma4_angle_table_pieces, gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };
-pub use gemma4::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
+pub use gemma4::{
+    gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes, gemma4_drafter_table_bytes,
+};
 
 type R<T> = Result<T, EngineError>;
 

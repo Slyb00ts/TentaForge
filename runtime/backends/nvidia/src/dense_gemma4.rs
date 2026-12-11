@@ -270,10 +270,13 @@ enum PerLayerProjection {
 
 #[path = "dense_gemma4_dflash.rs"]
 mod dflash;
+pub(crate) use dflash::drafter_table_registration_bytes;
 #[cfg(test)]
 pub(crate) use dflash::test_drafter;
 pub(crate) use dflash::{Gemma4Drafter, drafter_allocations};
-pub use dflash::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
+pub use dflash::{
+    gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes, gemma4_drafter_table_bytes,
+};
 
 /// The step buffers of the program, `max_rows` rows each.
 struct Gemma4Buffers {
@@ -2960,7 +2963,11 @@ impl DenseEngine {
         read: RowsRead,
         budget: Option<std::time::Duration>,
     ) -> R<bool> {
-        let segment = self.gemma4_cut_segment(rows, per_seat, read, budget);
+        let mut segment = self.gemma4_cut_segment(rows, per_seat, read, budget);
+        // (a cut that opens captures past the drafter's first prompt slot, or the pass runs whole)
+        if segment.is_some_and(|(from, _)| from == 0) && !self.gemma4_drafter_holds_a_kept_slot()? {
+            segment = None;
+        }
         self.step_prompt_layers(rows, per_seat, read, segment)
     }
 

@@ -2733,7 +2733,9 @@ pub(crate) struct PluginHost {
 /// answers in, one prompt pass of window and one of padding per seat, each charged at the granule,
 /// and its weight arena `arena` resident) — plus the drafter and the slack its load is held to
 /// ([`DRAFTER_ALLOCATIONS`] granules), against the room: the card's free bytes, or the operator's
-/// budget when one was written and is smaller. Answers `(needed, room)`; the drafter fits when
+/// budget when one was written and is smaller. **The cache is at least `lone_prompt`**: the bytes a
+/// lone prompt the pool beside the drafter must still hold on the card ([`lone_prompt_on_the_card`];
+/// zero where no such prompt is asked). Answers `(needed, room)`; the drafter fits when
 /// `needed <= room`.
 pub(crate) fn drafter_room(
     reports: &PlacementReports,
@@ -2741,6 +2743,7 @@ pub(crate) fn drafter_room(
     seats: usize,
     drafter_bytes: u64,
     budget: Option<u64>,
+    lone_prompt: u64,
 ) -> io::Result<(u64, u64)> {
     let (blocks, working) = reports
         .models
@@ -2754,7 +2757,8 @@ pub(crate) fn drafter_room(
         reports.window()?,
         Some(arena),
         0,
-    )?;
+    )?
+    .with_cache_at_least(lone_prompt);
     let slack = reports
         .capabilities
         .allocation_granule
@@ -2767,6 +2771,40 @@ pub(crate) fn drafter_room(
     let free = reports.capabilities.device_free;
     let room = budget.map_or(free, |budget| budget.min(free));
     Ok((needed, room))
+}
+
+/// **The positions of the lone prompt an unwritten drafter leaves room for on the card** (the coordinator's prefill-first
+/// rule of 2026-12-11, every backend's): a drafter the operator did not write is planned only where the pool beside it
+/// still holds a 32K prompt (or the whole window, where it is shorter) on the card. Gemma 4 31B's default start on one
+/// 3090 attached its drafter into a pool of 1,160 blocks: an 8K prompt streamed through the host store at 2.4 times its
+/// time and a 32K one was refused, where the start without the drafter served them at 5.8 and 31.1 s.
+pub(crate) const LONE_PROMPT_ON_THE_CARD: u64 = 32_768;
+
+/// **The card bytes of the lone prompt an unwritten drafter leaves room for** ([`LONE_PROMPT_ON_THE_CARD`] positions, at
+/// most `window`, promised as a request is: its prefill padding and the top-up quantum, `crate::window_reach`): over the
+/// lanes of a pool of rings where the backend lays the model out by them (`prefix-at-own-end`), its prompt word the
+/// start's prefill chunk; one lane's every block otherwise (`tenta_serving::execute::lone_prompt_bytes`).
+///
+/// # Errors
+/// The backend's declaration unread.
+pub(crate) fn lone_prompt_on_the_card(
+    readings: &impl PlanReadings,
+    shape: &ModelShapeRepr,
+    blocks: &tenta_serving::plugin::KvBlockBytesRepr,
+    window: u64,
+) -> io::Result<u64> {
+    let positions = usize::try_from(window.min(LONE_PROMPT_ON_THE_CARD)).unwrap_or(usize::MAX);
+    let lanes = if readings.declares_prefix_at_own_end()? {
+        tenta_serving::execute::placement_lanes(shape)
+    } else {
+        None
+    };
+    Ok(tenta_serving::execute::lone_prompt_bytes(
+        lanes.as_ref(),
+        crate::backend::prefill_chunk_tokens(),
+        crate::window_reach(positions),
+        blocks,
+    ))
 }
 
 /// **What a drafter room needs where the target's weights may stream** (the review of 9e7e0dd2d, its High): `needed` (the
@@ -3226,6 +3264,9 @@ pub(crate) struct DrafterPlan {
     /// The host bytes it holds ([`crate::backend::drafter_host_bytes`]), which every placement
     /// report this host reads counts as held on the host.
     host_bytes: u64,
+    /// **Its page-locked tables the card reads in place** ([`crate::backend::drafter_mapped_host_bytes`], every rank's
+    /// own), at the window of `priced_at`: registered memory, counted on the host tier whichever way `host_bytes` is.
+    mapped_host_bytes: u64,
     /// **What its load holds on its card past `device_bytes` until the attach** and the plan keeps in the memory past
     /// the card's ceiling ([`crate::backend::drafter_load_peak_bytes`]: NVIDIA's sealed image on a unified card; an AMD split
     /// DSpine's whole drafter beside its share on the drafter's card, AMD's H4 of 2026-11-16), so
@@ -3238,6 +3279,8 @@ pub(crate) struct DrafterPlan {
     /// **One drafting seat's ring on the drafter's card**, a record of the one budget where the backend states one
     /// ([`crate::backend::drafter_seat_record_bytes`]), zero otherwise.
     seat_ring: u64,
+    /// **The window and the seats its device bytes were priced at** ([`PluginHost::reprice_drafter_at`]).
+    priced_at: (u64, u32),
 }
 
 impl DrafterPlan {
@@ -5020,6 +5063,83 @@ impl PluginHost {
         }
     }
 
+    /// **Prices the drafter planned for `name` at `window` positions** (a default start's window cut below the one its
+    /// drafter was planned at, `widest_planned_window`): its device bytes, and each rank's share, move by what the backend
+    /// prices the drafter at the two windows, and everything the plan added beside them stays, so every plan the cut asks
+    /// holds the drafter its attach will build. The 31B beside its drafter on one 3090 (2026-12-11), priced at 262,144
+    /// positions and attached at 2,560, held 147,922,944 B less than its `vram_parts` line priced. A DFlash drafter's
+    /// buffers alone follow the window (its block table on the card, its rotary tables in page-locked host memory where the
+    /// backend keeps them there); any other plan keeps its price.
+    pub(crate) fn reprice_drafter_at(
+        &self,
+        name: &str,
+        window: u64,
+        target: &tenta_serving::plugin::ModelShapeRepr,
+    ) {
+        let mut plans = self.drafter_plans.borrow_mut();
+        let Some((_, plan)) = plans.iter_mut().find(|(planned, _)| planned == name) else {
+            return;
+        };
+        let (priced, seats) = plan.priced_at;
+        if priced == window || plan.entry.kind != tenta_serving::dflash::DrafterKind::DFlash {
+            return;
+        }
+        let Some(shape) = plan
+            .directory
+            .as_ref()
+            .and_then(|directory| tenta_serving::dflash::pinned_shape(plan.entry, directory).ok())
+        else {
+            return;
+        };
+        let sizing = crate::backend::DrafterSizing::DFlash(&shape);
+        let seats = usize::try_from(seats).unwrap_or(usize::MAX);
+        let unified = crate::backend::card_shares_host_memory(self.chosen, self.drafter_card());
+        let at = |window| crate::backend::DrafterTarget {
+            window,
+            shape: target,
+            unified,
+        };
+        let moved = |old: u64, new: u64, bytes: u64| bytes.saturating_sub(old).saturating_add(new);
+        if plan.rank_bytes.is_empty() {
+            let price = |window| {
+                crate::backend::drafter_device_bytes(self.chosen, &sizing, seats, at(window))
+                    .and_then(Result::ok)
+            };
+            let (Some(old), Some(new)) = (price(priced), price(window)) else {
+                return;
+            };
+            plan.device_bytes = moved(old, new, plan.device_bytes);
+        } else {
+            let ranks = plan.rank_bytes.len();
+            let shares = |window| {
+                crate::backend::drafter_group_device_bytes(
+                    self.chosen,
+                    &sizing,
+                    seats,
+                    ranks,
+                    at(window),
+                )
+                .filter(|shares| shares.len() == ranks)
+            };
+            let (Some(old), Some(new)) = (shares(priced), shares(window)) else {
+                return;
+            };
+            for (share, (old, new)) in plan.rank_bytes.iter_mut().zip(old.into_iter().zip(new)) {
+                *share = moved(old, new, *share);
+            }
+            plan.device_bytes = plan.rank_bytes.iter().sum();
+        }
+        plan.mapped_host_bytes =
+            crate::backend::drafter_mapped_host_bytes(self.chosen, &sizing, window)
+                .saturating_mul(plan.rank_bytes.len().max(1) as u64);
+        plan.priced_at.0 = window;
+        println!(
+            "tenta drafter_priced model={name} window={window} device_bytes={} mapped_host_bytes={} \
+             priced_window={priced}",
+            plan.device_bytes, plan.mapped_host_bytes
+        );
+    }
+
     /// Whether a drafter is planned for the model called `name`.
     fn plans_a_drafter_for(&self, name: &str) -> bool {
         self.drafter_plans
@@ -5124,7 +5244,21 @@ impl PluginHost {
         self.drafter_plans
             .borrow()
             .iter()
-            .fold(0, |sum, (_, plan)| sum.saturating_add(plan.host_bytes))
+            .fold(0, |sum, (_, plan)| {
+                sum.saturating_add(plan.host_bytes)
+                    .saturating_add(plan.mapped_host_bytes)
+            })
+    }
+
+    /// **The page-locked host bytes of the planned drafters' tables the card reads in place**, part of
+    /// [`Self::planned_drafter_host`].
+    fn planned_drafter_mapped_host(&self) -> u64 {
+        self.drafter_plans
+            .borrow()
+            .iter()
+            .fold(0, |sum, (_, plan)| {
+                sum.saturating_add(plan.mapped_host_bytes)
+            })
     }
 
     /// **The device bytes a planned vision tower holds on card `ordinal` at `seats` seats**, zero
@@ -5331,12 +5465,14 @@ impl PluginHost {
         // **And their host tables are counted as held on the host** (TF-P02-095), whichever card a
         // drafter loads on: the host tier is one memory for every card. A backend that keeps them in
         // this process's heap has them held against the system's reading alone.
-        let host_tables = self.planned_drafter_host();
+        let mapped_tables = self.planned_drafter_mapped_host();
+        let host_tables = self.planned_drafter_host().saturating_sub(mapped_tables);
         if crate::backend::drafter_host_is_pageable(self.chosen) {
             reports.hold_pageable(host_tables);
         } else {
             reports.hold_on_host(host_tables);
         }
+        reports.hold_on_host(mapped_tables);
         // **And a planned vision tower, at the seats this reading asks for** (TF-P02-136): the
         // tower has a seat for every slot, so each count probed leaves it that count's regions.
         // Only the tower's own card counts it (rank zero's beside a tensor group).
@@ -6000,8 +6136,9 @@ impl PluginHost {
                 let Some(target) = target.as_ref() else {
                     continue;
                 };
-                match self.planned_drafter(entry, target, seats, question, arena, encodings, budget)
-                {
+                match self.planned_drafter(
+                    entry, target, seats, question, arena, encodings, budget, written,
+                ) {
                     Ok(Some(plan)) => {
                         println!(
                             "{}",
@@ -6270,7 +6407,9 @@ impl PluginHost {
     /// would not fit beside it. **Nothing is fetched for a backend that cannot run the drafter**:
     /// the kind is asked of the backend first, and only a DFlash entry has a download at all (a MTP
     /// head is cut from the target file `target` describes).
-    // Eight, as `plan_pinned_drafter`: the entry and its identity, plus that method's own.
+    /// A drafter the operator did not write (`written` false) is planned only where the pool beside it holds a lone
+    /// prompt of [`LONE_PROMPT_ON_THE_CARD`] positions on the card.
+    // Nine, as `plan_pinned_drafter`: the entry and its identity, plus that method's own and whether it was written.
     #[allow(clippy::too_many_arguments)]
     fn planned_drafter(
         &self,
@@ -6281,6 +6420,7 @@ impl PluginHost {
         arena: u64,
         encodings: (u32, u32),
         budget: Option<u64>,
+        written: bool,
     ) -> io::Result<Option<DrafterPlan>> {
         let name = question.0;
         if !crate::backend::runs_drafter_kind(self.chosen, entry.kind) {
@@ -6523,6 +6663,9 @@ impl PluginHost {
         let mut host_bytes = crate::backend::drafter_host_bytes(self.chosen, &sizing)
             .transpose()?
             .unwrap_or(0);
+        let mapped_host_bytes =
+            crate::backend::drafter_mapped_host_bytes(self.chosen, &sizing, window)
+                .saturating_mul(rank_bytes.len().max(1) as u64);
         // **The load's peak goes past the ceiling only where the memory past it holds it** (2026-11-16, as AMD's split
         // DSpine's): NVIDIA's sealed image stands from the drafter's seal through the target's load to the attach
         // beside everything the attach allocates, then it is given back; the plan charges the steady part to the
@@ -6575,14 +6718,23 @@ impl PluginHost {
                 rank_bytes,
                 attach_bytes,
                 host_bytes,
+                mapped_host_bytes,
                 load_peak,
                 snapshot_section,
                 seat_ring,
+                priced_at: (window, seats),
             }));
         }
         let reports = match reports {
             Some(reports) => reports,
             None => self.placement_reports(&[question], encodings)?,
+        };
+        // **an unwritten drafter leaves the pool a lone prompt on the card** (the prefill-first rule)
+        let lone_prompt = match (written, reports.models.first()) {
+            (false, Some((blocks, _))) => {
+                lone_prompt_on_the_card(self, &question.1, blocks, question.3)?
+            }
+            _ => 0,
         };
         // (where the target's weights may stream past a one-memory device beside a drafter, only what must stay)
         let kept = crate::backend::weights_a_drafter_room_keeps(
@@ -6599,6 +6751,7 @@ impl PluginHost {
             usize::try_from(seats).unwrap_or(usize::MAX),
             device_bytes,
             budget,
+            lone_prompt,
         )?;
         // **where the weights may stream, the room reads what the plan's unified arm keeps beside them** (the review of
         // 9e7e0dd2d, its High: the room counted the window and the resident tail alone, the plan then kept the
@@ -6617,7 +6770,8 @@ impl PluginHost {
         if needed > room {
             println!(
                 "tenta drafter=none reason=the-target-fills-the-card needed_bytes={needed} \
-                 room_bytes={room} drafter_bytes={device_bytes} beside={} model={name}",
+                 room_bytes={room} drafter_bytes={device_bytes} lone_prompt_bytes={lone_prompt} beside={} \
+                 model={name}",
                 self.drafter_beside.get()
             );
             return Ok(None);
@@ -6633,10 +6787,10 @@ impl PluginHost {
         } else {
             drafter_host_room(&reports, &memory)
         };
-        if host_bytes > host_room {
+        if host_bytes.saturating_add(mapped_host_bytes) > host_room {
             println!(
                 "tenta drafter=none reason=the-host-tier-cannot-hold-its-tables \
-                 host_bytes={host_bytes} host_room_bytes={host_room} model={name}"
+                 host_bytes={host_bytes} mapped_host_bytes={mapped_host_bytes} host_room_bytes={host_room} model={name}"
             );
             return Ok(None);
         }
@@ -6647,9 +6801,11 @@ impl PluginHost {
             rank_bytes,
             attach_bytes,
             host_bytes,
+            mapped_host_bytes,
             load_peak,
             snapshot_section,
             seat_ring,
+            priced_at: (window, seats),
         }))
     }
 
@@ -10354,9 +10510,11 @@ mod tests {
             rank_bytes: Vec::new(),
             attach_bytes: 0,
             host_bytes: 0,
+            mapped_host_bytes: 0,
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            priced_at: (0, 0),
         };
         let prefetch = || super::DrafterPrefetch {
             entry,
@@ -11136,9 +11294,11 @@ mod tests {
             rank_bytes,
             attach_bytes: 7,
             host_bytes: 0,
+            mapped_host_bytes: 0,
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            priced_at: (0, 0),
         };
         let shares = vec![1_000, 10, 20, 30];
         let group = plan(shares.clone(), 1_060);
@@ -11302,9 +11462,11 @@ mod tests {
             rank_bytes: Vec::new(),
             attach_bytes: 0,
             host_bytes: 0,
+            mapped_host_bytes: 0,
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            priced_at: (0, 0),
         };
         super::drop_drafter_prefetches_unnamed_by(&[("bielik".to_owned(), plan)]);
         assert_eq!(
@@ -11331,9 +11493,11 @@ mod tests {
             rank_bytes: Vec::new(),
             attach_bytes: 7,
             host_bytes,
+            mapped_host_bytes: 0,
             load_peak: 0,
             snapshot_section: 0,
             seat_ring: 0,
+            priced_at: (0, 0),
         };
         let _lock = behaviour_lock();
         refuse_only(None);

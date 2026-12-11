@@ -674,6 +674,7 @@ fn a_served_window_has_one_constructor_a_shipped_build_can_reach() {
             "pub const fn spilling(working_set: u64, headroom: u64, cache: u64) -> Self {",
             "pub const fn resident(working_set: u64, headroom: u64, cache: u64, weights: u64) -> Self {",
             "pub const fn bytes(self) -> u64 {",
+            "pub const fn with_cache_at_least(self, cache: u64) -> Self {",
             "pub fn admit(self, budget: u64, flag: &str) -> io::Result<()> {",
             "#[derive(Clone, Debug, PartialEq, Eq)]",
             "pub struct ModelDemand {",
@@ -2013,4 +2014,16 @@ fn a_gather_part_leaves_the_card_first_and_whole() {
         ),
         None
     );
+}
+
+/// **A floor's cache is raised to a lone prompt's bytes and never lowered** (a drafter's room beside a lone 32K prompt,
+/// the coordinator's prefill-first rule of 2026-12-11): the other terms stay.
+///
+/// **Mutation caught:** the cache replaced by a smaller prompt's bytes, or the prompt's bytes added to the cache.
+#[test]
+fn a_floors_cache_is_at_least_the_lone_prompt() {
+    let floor = BudgetFloor::resident(11, 13, 17, 19);
+    assert_eq!(floor.with_cache_at_least(5).bytes(), floor.bytes());
+    assert_eq!(floor.with_cache_at_least(17), floor);
+    assert_eq!(floor.with_cache_at_least(100).bytes(), 11 + 13 + 100 + 19);
 }
