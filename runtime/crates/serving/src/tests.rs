@@ -3052,6 +3052,8 @@ struct ScriptedSteps {
     break_even: Option<crate::concurrent::DraftBreakEven>,
     /// Every `stop_drafting` (`false`) and `resume_drafting` (`true`), as the seat and which.
     drafting_told: Vec<(u32, bool)>,
+    /// Every `imported_tokens`, as the seat and the tokens it was told it stands at.
+    imported: Vec<(u32, Vec<u32>)>,
     /// How many times the runtime asked for a coordinated probe ([`ModelStepExecutor::reprobe`]).
     reprobes: u32,
     /// Times the round clock was restarted ([`crate::execute::ModelStepExecutor::restart_round_clock`]).
@@ -3602,6 +3604,7 @@ impl ScriptedSteps {
             opened: Vec::new(),
             break_even: None,
             drafting_told: Vec::new(),
+            imported: Vec::new(),
             reprobes: 0,
             round_clock_restarts: 0,
             misses_publications: false,
@@ -4767,6 +4770,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn resume_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
         self.drafting_told.push((slot.get(), true));
+    }
+
+    fn imported_tokens(&mut self, slot: tenta_executor::slot::RequestSlotId, tokens: &[u32]) {
+        self.imported.push((slot.get(), tokens.to_vec()));
     }
 
     fn reprobe(&mut self) {
@@ -35574,4 +35581,21 @@ fn an_import_waiting_for_room_with_nothing_coming_is_given_up_after_its_patience
     assert!(!import_stalled_past_patience(started, at(29)));
     assert!(import_stalled_past_patience(started, at(30)));
     assert!(!import_stalled_past_patience(None, at(900)));
+}
+
+/// **An import's tokens the executor was too busy to take are told before the seat steps** (the review of 8ec23adf1): the
+/// seat is held from seating until the next boundary tells them, so a routed stream's n-gram history (ABI 78) never
+/// misses the positions an image brought back.
+///
+/// **Mutation caught:** the tokens dropped when the executor is borrowed, or the seat seated before they are told.
+#[test]
+fn an_imports_tokens_told_while_the_executor_was_busy_are_told_at_the_next_boundary() {
+    let world = cache_off_world(ScriptedSteps::new(vec![0; 64]));
+    assert!(
+        world
+            .runtime
+            .import_told_while_busy_for_test(0, vec![5, 6, 7]),
+        "the seat was not held until its tokens were told"
+    );
+    assert_eq!(world.steps.borrow().imported, vec![(0, vec![5, 6, 7])]);
 }

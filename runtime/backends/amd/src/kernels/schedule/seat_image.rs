@@ -198,6 +198,14 @@ pub(crate) fn part_segments(
     Ok((segments, kv, at - kv))
 }
 
+/// **The most bytes a seat image's page takes** ([`ScheduleEngine::part_of`]'s page): every layer's state and the
+/// windows' copy run, rounded up to whole granules as a snapshot's is (`snapshot::page_layout`). Qwen4-35B-A3B's rings
+/// end half a granule short, so a figure of the windows alone priced its page 4,096 bytes short, and a seat reaching its
+/// window's last block exported past `max_image_bytes` and could never be swapped or parked (the review of 8ec23adf1).
+fn image_page_bytes_most(layout: &super::RecordLayout) -> usize {
+    layout.states_bytes() + layout.windows_run_bytes()
+}
+
 impl ScheduleEngine {
     /// **This card's part of `seat`'s image** for every position it stands at, or why the seat
     /// cannot move as an image now (the reason a group 43 query's zero names,
@@ -283,7 +291,7 @@ impl ScheduleEngine {
         };
         let block = self.geometry.block_positions().max(1) as u64;
         let blocks = window.div_ceil(block);
-        let page = self.record_layout.states_bytes() + self.record_layout.windows_bytes();
+        let page = image_page_bytes_most(&self.record_layout);
         blocks
             .saturating_mul((key + value) as u64)
             .saturating_mul(layers as u64)
@@ -635,5 +643,32 @@ mod tests {
             true,
             "held".to_owned()
         )));
+    }
+
+    /// **A seat image's page is priced as its export copies it**: every state and the windows' run, rounded up to whole
+    /// granules, the page a snapshot of the same record lays out (Qwen4-35B-A3B's rings, its n-gram history past them).
+    ///
+    /// **Mutation caught:** the page priced as the windows alone, 4,096 bytes short of the run its export copies.
+    #[test]
+    fn an_image_page_is_priced_as_its_export_copies_it() {
+        use super::super::snapshot::{PageShape, page_layout};
+        let shape = PageShape {
+            slot: 2,
+            recurrent_layers: 30,
+            state_span: 32 * 128 * 128,
+            head_elements: 128 * 128,
+            window_span: 3 * 8_192,
+            history: 9 * 8_192 + 10 * 4 * 128,
+            owned: None,
+            ring: 0,
+            record_align: 0,
+        };
+        let layout = page_layout(shape).unwrap();
+        let records = super::super::RecordLayout::new(3, 30, 32 * 128 * 128, 3 * 8_192, 0)
+            .with_history(9 * 8_192 + 10 * 4 * 128);
+        let exported =
+            layout.states.iter().map(|run| run.bytes).sum::<usize>() + layout.window.bytes;
+        assert_eq!(image_page_bytes_most(&records), exported);
+        assert!(exported > records.states_bytes() + records.windows_bytes());
     }
 }

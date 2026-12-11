@@ -19640,6 +19640,10 @@ pub struct ExecutorFlowRuntime {
     /// The seats an import ended in without landing that the backend refused to empty
     /// ([`Self::empty_seat_after_an_import`]): held from seating until it does.
     unemptied_seats: RefCell<std::collections::BTreeSet<u32>>,
+    /// **The seats an import landed in whose executor was busy when it was to be told their tokens**
+    /// ([`Self::tell_imported_tokens`]): held from seating, and told again at every boundary, so no step of the seat runs
+    /// before its executor stands at the tokens (a routed stream's n-gram history, ABI 78; the review of 8ec23adf1).
+    untold_imports: RefCell<std::collections::BTreeMap<u32, Vec<u32>>>,
     /// **The seats whose spills are in flight** (ABI 54), by slot: the record it is spilled as, its tier entry and the
     /// blocks cutting it back frees.
     pending_spills: RefCell<
@@ -20530,6 +20534,7 @@ impl ExecutorFlowRuntime {
             room_clock: Cell::new(None),
             pending_spills: RefCell::new(std::collections::BTreeMap::new()),
             unemptied_seats: RefCell::new(std::collections::BTreeSet::new()),
+            untold_imports: RefCell::new(std::collections::BTreeMap::new()),
             demotion_streams: RefCell::new(std::collections::BTreeMap::new()),
             live_order: RefCell::new(Vec::new()),
             prompts_writing: std::cell::Cell::new(false),
@@ -22582,6 +22587,7 @@ impl ExecutorFlowRuntime {
             return Ok(());
         }
         self.empty_held_seats();
+        self.tell_untold_imports();
         self.collect_finished_moves()?;
         // a stream whose next window had no room at its last boundary asks again
         self.advance_demotion_streams()?;
@@ -23703,9 +23709,7 @@ impl ExecutorFlowRuntime {
             return;
         };
         let tokens: Vec<u32> = tokens.into_iter().take(positions).collect();
-        if let Ok(mut executor) = self.executor.try_borrow_mut() {
-            executor.imported_tokens(RequestSlotId::new(slot), &tokens);
-        }
+        self.tell_imported_tokens(slot, tokens.clone());
         if let Ok(mut residency) = self.residency.try_borrow_mut() {
             let index = slot as usize;
             if residency.len() <= index {
@@ -23742,6 +23746,45 @@ impl ExecutorFlowRuntime {
         }
     }
 
+    /// **Tells the executor that `slot` stands at `tokens` after an import landed**
+    /// ([`ModelStepExecutor::imported_tokens`]); an executor borrowed elsewhere is told at the next boundary
+    /// ([`Self::tell_untold_imports`]), and the seat is held from seating until it is ([`Self::seat_held_by_move`]).
+    fn tell_imported_tokens(&self, slot: u32, tokens: Vec<u32>) {
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            executor.imported_tokens(RequestSlotId::new(slot), &tokens);
+            if let Ok(mut untold) = self.untold_imports.try_borrow_mut() {
+                untold.remove(&slot);
+            }
+        } else if let Ok(mut untold) = self.untold_imports.try_borrow_mut() {
+            untold.insert(slot, tokens);
+        }
+    }
+
+    /// Tells the executor the tokens of the imports it was busy for ([`Self::tell_imported_tokens`]).
+    fn tell_untold_imports(&self) {
+        let untold = self
+            .untold_imports
+            .try_borrow_mut()
+            .map(|mut untold| std::mem::take(&mut *untold))
+            .unwrap_or_default();
+        for (slot, tokens) in untold {
+            self.tell_imported_tokens(slot, tokens);
+        }
+    }
+
+    /// An import landed in `slot` at `tokens` while the executor was busy, then a boundary passed: whether the seat was
+    /// held between the two, for a test.
+    #[cfg(test)]
+    pub(crate) fn import_told_while_busy_for_test(&self, slot: u32, tokens: Vec<u32>) -> bool {
+        {
+            let _busy = self.executor.borrow_mut();
+            self.tell_imported_tokens(slot, tokens);
+        }
+        let held = self.seat_held_by_move(RequestSlotId::new(slot));
+        self.tell_untold_imports();
+        held && !self.seat_held_by_move(RequestSlotId::new(slot))
+    }
+
     /// Asks the backend again to empty the seats it refused to empty ([`Self::empty_seat_after_an_import`]).
     fn empty_held_seats(&self) {
         let held: Vec<u32> = self
@@ -23760,6 +23803,10 @@ impl ExecutorFlowRuntime {
         self.unemptied_seats
             .try_borrow()
             .is_ok_and(|held| held.contains(&slot.get()))
+            || self
+                .untold_imports
+                .try_borrow()
+                .is_ok_and(|untold| untold.contains_key(&slot.get()))
             || self
                 .pending_imports
                 .try_borrow()
@@ -31627,6 +31674,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
                         }
                         for slot in released {
                             executor.resume_drafting(slot);
+                            // the executor settled the seat's chained step and holds it drafting: a lone chain naming
+                            // it is over (the review of 8ec23adf1), or the seat would be unchained a second time and
+                            // held off its drafts meanwhile
+                            if tally.lone_chained.get() == Some(slot) {
+                                tally.lone_chained.set(None);
+                            }
                         }
                     }
                     // an executor borrowed elsewhere is told at the next round: the seats are put back as they were
