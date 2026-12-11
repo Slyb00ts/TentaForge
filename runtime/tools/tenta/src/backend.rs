@@ -2684,8 +2684,11 @@ fn draft_break_even(
 /// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`); and the Apple GPU, whose Stream program (Qwen4-35B-A3B)
 /// cuts a lone prompt pass the same way and whose every other engine runs the pass whole
 /// (`evidence/TF-P02-140/apple-prompt-pass-cut-20261210.md`); and NVIDIA, whose `Stream` engine (Qwen4-35B-A3B) cuts a
-/// lone prompt pass with no drafter attached and whose every other engine runs the pass whole
-/// (`evidence/TF-P02-140/gb10-qwen4-prompt-pass-cut-20261211.md`). Elsewhere every pass runs whole, as before.
+/// lone prompt pass with no drafter attached (`evidence/TF-P02-140/gb10-qwen4-prompt-pass-cut-20261211.md`) and whose
+/// dense engine's Gemma 4 program cuts one on one card whose pool streams no host store and on a dense tensor group, every
+/// rank at the same layer, its drafter's capture held across the segments (the 3090 pair, eight own 64K prompts:
+/// `evidence/TF-P02-104/nvidia-gemma4-prompt-pass-cut-sm86-20261210.md`); every other engine runs the pass whole.
+/// Elsewhere every pass runs whole, as before.
 pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
     match backend {
         Backend::Amd => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),

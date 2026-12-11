@@ -636,8 +636,13 @@ struct Rings {
     /// names**: entries `written.0 .. written.1` were written over its slots' blocks.
     slots: Vec<Vec<Option<u32>>>,
     written: Vec<(usize, usize)>,
-    /// The pool's blocks a ring holds.
+    /// The pool's blocks a ring holds, and how many: every one lies inside the backed extents (a shrink forgets the
+    /// windows past them), so the backed blocks no ring holds are their count less this one.
     used: Vec<bool>,
+    in_use: usize,
+    /// **One past the highest block each ring holds** (zero for none): the seats' top is the highest of the seats' rings',
+    /// read without a walk of every slot.
+    ring_top: Vec<usize>,
     /// The ring each seat holds, and the first position its ring was written from (zero for a context from zero).
     of_seat: Vec<Option<usize>>,
     from: Vec<usize>,
@@ -701,11 +706,7 @@ impl Rings {
                 .count()
                 * RING_BLOCKS;
         }
-        self.used
-            .iter()
-            .take(self.backed_blocks())
-            .filter(|used| !**used)
-            .count()
+        self.backed_blocks().saturating_sub(self.in_use)
     }
 
     /// **The ring a new holder takes**: the lowest no one holds, where each ring has its own extent the lowest backed
@@ -720,6 +721,15 @@ impl Rings {
             return Some(ring);
         }
         (0..self.count).find(free)
+    }
+
+    /// **Whether ring `ring` can take `need` blocks**: where each ring has its own extent, that extent backed; where the
+    /// rings pack, the free blocks and the ring's own come to that many.
+    fn room_for(&self, ring: usize, need: usize) -> bool {
+        if self.pieces() {
+            return self.is_mapped(ring);
+        }
+        self.free_blocks() + self.slots_of(ring).iter().flatten().count() >= need
     }
 
     /// Whether a seat's ring holds a block in extent `extent`.
@@ -741,10 +751,9 @@ impl Rings {
     fn top(&self) -> usize {
         self.holder
             .iter()
-            .zip(&self.slots)
+            .zip(&self.ring_top)
             .filter(|(holder, _)| matches!(holder, Some(RingHolder::Seat(_))))
-            .flat_map(|(_, slots)| slots.iter().flatten())
-            .map(|block| *block as usize + 1)
+            .map(|(_, top)| *top)
             .max()
             .unwrap_or(0)
     }
@@ -803,6 +812,10 @@ impl Rings {
             for slot in fresh {
                 let block = ring * self.extent_blocks + slot;
                 put(&mut self.used, block, true);
+                self.in_use += 1;
+                if let Some(top) = self.ring_top.get_mut(ring) {
+                    *top = (*top).max(block + 1);
+                }
                 if let Some(slots) = self.slots.get_mut(ring) {
                     put(slots, slot, Some(block as u32));
                 }
@@ -833,6 +846,10 @@ impl Rings {
                 return false;
             };
             put(&mut self.used, block, true);
+            self.in_use += 1;
+            if let Some(top) = self.ring_top.get_mut(ring) {
+                *top = (*top).max(block + 1);
+            }
             if let Some(slots) = self.slots.get_mut(ring) {
                 put(slots, slot, Some(block as u32));
             }
@@ -845,8 +862,10 @@ impl Rings {
         if let Some(slots) = self.slots.get_mut(ring) {
             for block in slots.iter_mut().filter_map(Option::take) {
                 put(&mut self.used, block as usize, false);
+                self.in_use = self.in_use.saturating_sub(1);
             }
         }
+        put(&mut self.ring_top, ring, 0);
         put(&mut self.written, ring, (0, 0));
     }
 
@@ -998,6 +1017,8 @@ impl DraftContexts {
             slots: vec![vec![None; RING_BLOCKS]; rings],
             written: vec![(0, 0); rings],
             used: vec![false; rings * RING_BLOCKS],
+            in_use: 0,
+            ring_top: vec![0; rings],
             count: rings,
             of_seat: vec![None; seats],
             from: vec![0; seats],
@@ -1017,6 +1038,7 @@ impl DraftContexts {
         {
             rings.extent_blocks = blocks.max(1);
             rings.used = vec![false; rings.pool_blocks()];
+            rings.in_use = 0;
             rings.mapped = vec![false; rings.pool_extents()];
         }
     }
@@ -1738,8 +1760,8 @@ impl DraftContexts {
     /// **A pass carried `runs`** (`(seat, rows)`, `sequence` one seat's sequence): each seat's feed note moves
     /// ([`after_pass`]), and a seat that went [`DRAFTER_IDLE_PASSES`] decode steps without asking a draft is let go
     /// ([`Self::let_go`]): the host's gate held it plain, so it appends nothing more and its blocks go back. Answers the
-    /// seats let go.
-    pub fn note_pass(&mut self, runs: &[(usize, usize)], sequence: bool) -> usize {
+    /// seats let go (a device drops what of theirs waits to be appended).
+    pub fn note_pass(&mut self, runs: &[(usize, usize)], sequence: bool) -> Vec<usize> {
         let mut idle = Vec::new();
         for &(seat, rows) in runs {
             if let Some(note) = self.feed.get_mut(seat) {
@@ -1756,7 +1778,9 @@ impl DraftContexts {
         {
             self.verdict.lost_at(held);
         }
-        self.let_go(&idle)
+        idle.retain(|seat| self.held(*seat).is_some());
+        self.let_go(&idle);
+        idle
     }
 
     /// **Each seat's prompt end in the call under way** (ABI 48: `(seat, end)`, none outside a prompt call): what a run
@@ -1959,11 +1983,17 @@ impl DraftContexts {
         let rings = self.rings.as_ref()?;
         let from_ring = rings.of_seat.get(seat).copied().flatten()?;
         let from = rings.from.get(seat).copied().unwrap_or(0);
-        let free = rings.free_ring();
-        let ring = match free {
-            Some(ring) => ring,
+        // the window takes a block for each slot the seat's ring holds: a ring is taken, and an older window forgotten for
+        // it, only where it has room for that many
+        let need = rings.slots_of(from_ring).iter().flatten().count();
+        let ring = match rings.free_ring() {
+            Some(ring) if rings.room_for(ring, need) => ring,
+            Some(_) => return None,
             None => {
                 let (owner, ring) = self.oldest_window(Some(handle))?;
+                if !self.rings.as_ref()?.room_for(ring, need) {
+                    return None;
+                }
                 self.forget_window(owner);
                 ring
             }
@@ -2507,17 +2537,20 @@ mod tests {
             contexts.appended(&runs);
         }
         for _ in 0..2 * DRAFTER_IDLE_PASSES {
-            assert_eq!(contexts.note_pass(&[(0, 64)], true), 0);
-            assert_eq!(contexts.note_pass(&[(0, 4), (1, 4)], false), 0);
+            assert!(contexts.note_pass(&[(0, 64)], true).is_empty());
+            assert!(contexts.note_pass(&[(0, 4), (1, 4)], false).is_empty());
         }
         for pass in 1..DRAFTER_IDLE_PASSES {
             // seat 1 asks every other step
             if pass % 2 == 0 {
                 let _ = contexts.plan_draft(&[(1, 23, 5)], 3, &mut write);
             }
-            assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false), 0, "{pass}");
+            assert!(
+                contexts.note_pass(&[(0, 1), (1, 1)], false).is_empty(),
+                "{pass}"
+            );
         }
-        assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false), 1);
+        assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false).len(), 1);
         assert_eq!(contexts.held(0), None, "the idle seat kept its context");
         assert_eq!(contexts.held(1), Some(23), "the asking seat was let go");
     }

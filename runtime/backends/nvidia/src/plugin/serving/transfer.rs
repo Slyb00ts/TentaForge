@@ -705,6 +705,7 @@ impl<E: StepEngine> ServedModel<E> {
         transfer: &PrefixTransferRepr,
         source: &[u8],
     ) -> NvidiaResult<u64> {
+        self.drop_prompt_cut(transfer.share.slot);
         let share = &transfer.share;
         let seat = self.seat_admitted(share.slot)?;
         self.not_pending(seat)?;

@@ -63,6 +63,44 @@ impl StepEngine for DenseEngine {
         Self::step_reading(self, rows, per_seat, RowsRead::None)
     }
 
+    /// A kept pass on `seat` (ABI 80): its call goes on unprepared.
+    fn walks_a_cut(&self, seat: usize) -> bool {
+        self.cut_holds_seat(seat)
+    }
+
+    /// Gemma 4's program over a pool that streams no history; ring lanes are cut too.
+    fn cuts_prompt_passes(&self, _ring_lanes: bool) -> bool {
+        Self::cuts_prompt_passes(self)
+    }
+
+    /// Gemma 4's program cuts a lone prompt pass at a layer's end ([`DenseEngine::step_prompt_cut`]); a chunk wider than a
+    /// pass runs its passes whole, as the uncut road does.
+    fn step_prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        pass_rows: usize,
+        headless: bool,
+        budget: std::time::Duration,
+    ) -> Result<bool, EngineError> {
+        if rows.len() > pass_rows {
+            let passes = rows.len().div_ceil(pass_rows.max(1));
+            for (at, pass) in rows.chunks(pass_rows.max(1)).enumerate() {
+                StepEngine::step_prompt(self, pass, pass.len(), headless || at + 1 < passes)?;
+            }
+            return Ok(false);
+        }
+        let read = if headless {
+            RowsRead::None
+        } else {
+            RowsRead::Last
+        };
+        Self::step_prompt_cut(self, rows, rows.len(), read, Some(budget)).map(|whole| !whole)
+    }
+
+    fn drop_prompt_cut(&mut self, slot: usize) {
+        Self::drop_prompt_cut(self, slot);
+    }
+
     fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
         Self::logits(self, row)
     }
@@ -430,7 +468,7 @@ impl StepEngine for DenseEngine {
     /// A seat attached to a prefix the drafter never saw: its context starts where the seat stands.
     fn dflash_start_at(&mut self, slot: usize, position: usize) {
         if let Some(drafter) = self.gemma4_drafter_mut() {
-            drafter.contexts_mut().start_at(slot, position);
+            drafter.start_at(slot, position);
         }
     }
 

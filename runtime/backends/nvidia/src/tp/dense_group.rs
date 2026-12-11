@@ -324,6 +324,67 @@ impl TensorGroup<DenseEngine> {
             .map(drop)
     }
 
+    /// **A prompt chunk on every rank under a cut budget** (ABI 80; `budget` `None` runs a kept pass to its end and any
+    /// other pass whole): the segment is chosen once, by rank zero's layer time ([`DenseEngine::gemma4_cut_segment`]), and
+    /// every rank runs the same layers ([`DenseEngine::step_prompt_layers`]), so every rank stops at the same layer's
+    /// start and the exchanges of their segments meet. A kept pass the ranks do not agree on is given up on every rank
+    /// first. `true` where the pass ran to its end.
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    pub fn step_prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        headless: bool,
+        budget: Option<std::time::Duration>,
+    ) -> R<bool> {
+        self.live()?;
+        let read = if headless {
+            tenta_schedule::shared_kv::RowsRead::None
+        } else {
+            tenta_schedule::shared_kv::RowsRead::Last
+        };
+        let kept: Vec<Option<usize>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.gemma4_kept_layer(rows, read))
+            .collect();
+        if kept.windows(2).any(|pair| pair[0] != pair[1]) {
+            self.ranks
+                .iter_mut()
+                .for_each(DenseEngine::gemma4_give_up_cut);
+        }
+        let segment = self
+            .ranks
+            .first()
+            .and_then(|rank| rank.gemma4_cut_segment(rows, per_seat, read, budget));
+        let rows: Arc<[StepRow]> = rows.into();
+        let ended =
+            self.together(move |rank| rank.step_prompt_layers(&rows, per_seat, read, segment))?;
+        Ok(ended.first().copied().unwrap_or(true))
+    }
+
+    /// **Whether every rank keeps a cut pass on `seat`** (ABI 80): its call goes on unprepared; ranks that disagree give
+    /// it up at the next segment ([`Self::step_prompt_cut`]), the seat prepared again.
+    #[must_use]
+    pub fn walks_a_cut(&self, seat: usize) -> bool {
+        !self.ranks.is_empty() && self.ranks.iter().all(|rank| rank.cut_holds_seat(seat))
+    }
+
+    /// **Whether every rank may cut a lone prompt pass** (ABI 80, [`DenseEngine::cuts_prompt_passes`]).
+    #[must_use]
+    pub fn cuts_prompt_passes(&self) -> bool {
+        !self.ranks.is_empty() && self.ranks.iter().all(DenseEngine::cuts_prompt_passes)
+    }
+
+    /// **A word that moves seat `slot` gives up the pass a cut kept on it** on every rank (ABI 80).
+    pub fn drop_prompt_cut(&mut self, slot: usize) {
+        for rank in &mut self.ranks {
+            rank.drop_prompt_cut(slot);
+        }
+    }
+
     /// A decode step and its greedy picks: [`Self::step`], then rank zero's [`Self::greedy_picks`].
     ///
     /// # Errors
@@ -562,6 +623,31 @@ impl TensorGroup<DenseEngine> {
         }
     }
 
+    /// **The seats whose drafter contexts the ranks hold apart** (one rank holds none, or stands elsewhere): a rank that let
+    /// seats go alone (a waiting append its device refused) leaves them so.
+    fn drafter_seats_apart(&self) -> Vec<usize> {
+        let held = |rank: &DenseEngine, seat: usize| {
+            rank.gemma4_drafter()
+                .and_then(|drafter| drafter.contexts().held(seat))
+        };
+        let seats = self
+            .ranks
+            .iter()
+            .filter_map(|rank| {
+                rank.gemma4_drafter()
+                    .map(|drafter| drafter.contexts().seats())
+            })
+            .max()
+            .unwrap_or(0);
+        (0..seats)
+            .filter(|&seat| {
+                let mut ranks = self.ranks.iter().map(|rank| held(rank, seat));
+                let first = ranks.next().flatten();
+                ranks.any(|other| other != first)
+            })
+            .collect()
+    }
+
     /// **Whether every rank answers `ask` of its drafter** (a seat's context standing where a draft needs it).
     pub(crate) fn all_drafters(&self, ask: impl Fn(&DenseEngine) -> bool) -> bool {
         !self.ranks.is_empty() && self.ranks.iter().all(ask)
@@ -611,6 +697,7 @@ impl TensorGroup<DenseEngine> {
             return self.settled(plans).map(|_| Vec::new());
         }
         if ranks_apart(&plans).is_some() {
+            // a rank whose waiting appends failed to queue let their seats go on its own: those seats go on every rank
             let seats: Vec<usize> = std::iter::once(seat)
                 .chain(
                     plans
@@ -618,6 +705,7 @@ impl TensorGroup<DenseEngine> {
                         .flatten()
                         .flat_map(|(drafting, _)| drafting.iter().map(|run| run.0)),
                 )
+                .chain(self.drafter_seats_apart())
                 .collect();
             self.every_drafter(|rank| {
                 for &held in &seats {

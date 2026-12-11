@@ -565,6 +565,7 @@ impl<E: StepEngine> ServedModel<E> {
         segments: &[TransferSegmentRepr],
         ticket: u64,
     ) -> NvidiaResult<()> {
+        self.drop_prompt_cut(transfer.share.slot);
         self.advance_transfers();
         tenta_pool_runtime::transfer::enqueue_import_prefix(self, transfer, segments, ticket)
     }
@@ -587,6 +588,7 @@ impl<E: StepEngine> ServedModel<E> {
         segments: &[TransferSegmentRepr],
         ticket: u64,
     ) -> NvidiaResult<()> {
+        self.drop_prompt_cut(image.seat.slot);
         self.advance_transfers();
         tenta_pool_runtime::transfer::enqueue_import_seat(self, image, segments, ticket)
     }

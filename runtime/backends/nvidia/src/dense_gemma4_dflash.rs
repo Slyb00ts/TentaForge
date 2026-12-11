@@ -361,6 +361,24 @@ struct WaitingAppend {
     rows: usize,
     spans: Vec<LayerItems>,
     seats: Vec<usize>,
+    /// The items as put, and the byte of the slot's items they begin at.
+    items: (Vec<u8>, usize),
+    /// The seat each full and each ring segment writes, in the items' order ([`Gemma4Drafter::items`]).
+    segment_seats: (Vec<usize>, Vec<usize>),
+    /// **The seats let go while the append waits** beside seats that still hold their contexts: their segments' items
+    /// write no row when it is queued, since their blocks went back with their contexts.
+    dropped: Vec<usize>,
+}
+
+/// **What [`Gemma4Drafter::append`] staged inside its uploads**: the plan, each layer's items and the items, the seat of
+/// each segment, the seats, and where a narrow pass waits packed.
+struct StagedAppend {
+    planned: Vec<ContextAppend>,
+    spans: Vec<LayerItems>,
+    items: Vec<u8>,
+    segment_seats: (Vec<usize>, Vec<usize>),
+    seats: Vec<usize>,
+    packed: Option<(usize, usize, usize)>,
 }
 
 /// The drafter's pass buffers.
@@ -475,6 +493,9 @@ pub(crate) struct Gemma4Drafter {
     /// The prompt slots, and where the pass being queued captures.
     slots: Vec<PromptSlot>,
     capture_to: CaptureTo,
+    /// **The slot a prompt pass cut at a layer's end captures into** (ABI 80) from its first segment to its last: no
+    /// other pass captures or packs there meanwhile.
+    held: Option<usize>,
     /// **The appends that wait for the drafter's next use**, in the order they were planned.
     waiting: std::collections::VecDeque<WaitingAppend>,
     /// **Whether the narrow pass being queued waits** ([`Self::before_pass`]: no seat of it asked a draft), and the slot the
@@ -690,6 +711,7 @@ impl Gemma4Drafter {
             work,
             slots,
             capture_to: CaptureTo::Narrow,
+            held: None,
             waiting: std::collections::VecDeque::new(),
             defer: false,
             packing: None,
@@ -1047,11 +1069,59 @@ impl Gemma4Drafter {
     /// waiting append that writes no other seat is dropped, its launches never queued (its blocks went back with the seat's
     /// context; an append queued later is queued behind every one still waiting). A warm seat's next prompt so never runs
     /// the last prompt's appends, nor waits for them when the slots are full.
+    ///
+    /// An append that writes other seats too stays, `seat` among its dropped seats: its items of `seat`'s segments write
+    /// no row when it is queued ([`Self::queue_oldest`]).
     fn drop_waiting(&mut self, seat: usize) {
         for append in &mut self.waiting {
-            append.seats.retain(|held| *held != seat);
+            if append.seats.contains(&seat) {
+                append.seats.retain(|held| *held != seat);
+                append.dropped.push(seat);
+            }
         }
         self.waiting.retain(|append| !append.seats.is_empty());
+    }
+
+    /// **A seat that drafts nothing until it starts again** ([`DraftContexts::forget`]), and its waiting appends dropped.
+    fn forget(&mut self, seat: usize) {
+        self.contexts.forget(seat);
+        self.drop_waiting(seat);
+    }
+
+    /// **A seat attached to a prefix the drafter never saw** ([`DraftContexts::start_at`]): its context starts at
+    /// `position`, and its waiting appends, of a context it no longer holds, are dropped.
+    pub(crate) fn start_at(&mut self, seat: usize, position: usize) {
+        self.drop_waiting(seat);
+        self.contexts.start_at(seat, position);
+    }
+
+    /// **An append's items with the dropped seats' segments writing no row** (`rows`, the item's fourth word, zero), put
+    /// back over the slot's items before the append is queued (the uploads of the items run on the engine's blocking
+    /// stream, which the host's write waits for).
+    fn drop_items(&self, append: &WaitingAppend) -> R<()> {
+        let (items, at) = &append.items;
+        let mut items = items.clone();
+        let base = at / 32;
+        for (layer, &(first, count)) in append.spans.iter().enumerate() {
+            let seats = if self.ringed(layer) {
+                &append.segment_seats.1
+            } else {
+                &append.segment_seats.0
+            };
+            for kind in 0..2 {
+                for (index, seat) in seats.iter().enumerate().take(count) {
+                    if append.dropped.contains(seat) {
+                        let record = (first + kind * count + index - base) * 32;
+                        if let Some(rows) = items.get_mut(record + 12..record + 16) {
+                            rows.fill(0);
+                        }
+                    }
+                }
+            }
+        }
+        view(&self.slots[append.slot].items, *at, items.len())?
+            .write(&items)
+            .map_err(fail)
     }
 
     fn matrix(&self, kind: DFlashMatrix, index: usize) -> R<(DeviceView<'_>, u32, u32)> {
@@ -1372,6 +1442,46 @@ impl Gemma4Drafter {
         Ok(())
     }
 
+    /// **Before the first segment of a prompt pass cut at a layer's end** (ABI 80; `stops` where it stops before its last
+    /// layer): the pass captures into a free slot past slot 0 (a wide pass's that is not a prompt's, and a recorded decode
+    /// graph's), held while the pass is cut ([`Self::held`]) so no pass between its segments captures or packs there; the
+    /// append waits as a prompt pass's does once its last segment ran.
+    ///
+    /// # Errors
+    /// No slot past the first, or a driver refusal of a waiting append queued.
+    pub(crate) fn before_kept_pass(&mut self, stream: &Stream, stops: bool) -> R<()> {
+        self.defer = false;
+        self.held = None;
+        let slot = self.free_slot_from(stream, 1)?;
+        self.capture_to = CaptureTo::Slot { slot, waits: true };
+        if stops {
+            self.held = Some(slot);
+        }
+        Ok(())
+    }
+
+    /// **Before a later segment of a cut prompt pass** (ABI 80): it captures into the slot its first segment took, given up
+    /// to its append once it runs to the last layer (`stops` false).
+    ///
+    /// # Errors
+    /// No slot held.
+    pub(crate) fn resume_kept(&mut self, stops: bool) -> R<()> {
+        let slot = self
+            .held
+            .ok_or_else(|| refused("a cut prompt pass's segment with no drafter slot held"))?;
+        self.defer = false;
+        self.capture_to = CaptureTo::Slot { slot, waits: true };
+        if !stops {
+            self.held = None;
+        }
+        Ok(())
+    }
+
+    /// **A cut prompt pass given up** (ABI 80): the slot it held is free; its taps are read by nothing.
+    pub(crate) fn release_kept(&mut self) {
+        self.held = None;
+    }
+
     /// **Where a decode graph of `rows` rows being recorded captures** (a graph records the copies where a decode pass of as
     /// many rows puts them): behind every waiting append, into the narrow capture, or into slot 0 past
     /// [`SMALL_PRODUCT_ROWS`] rows. A pass whose append waits ([`Self::before_pass`]) captures into the narrow capture
@@ -1407,10 +1517,16 @@ impl Gemma4Drafter {
 
     /// **The lowest prompt slot no waiting append reads**, the oldest waiting appends queued on `stream` until one is.
     fn free_slot(&mut self, stream: &Stream) -> R<usize> {
+        self.free_slot_from(stream, 0)
+    }
+
+    /// **The lowest prompt slot from `lowest` that no waiting append reads and no cut prompt pass holds**
+    /// ([`Self::held`]), the oldest waiting appends queued on `stream` until one is.
+    fn free_slot_from(&mut self, stream: &Stream, lowest: usize) -> R<usize> {
         loop {
-            if let Some(slot) = (0..self.slots.len())
-                .find(|slot| self.waiting.iter().all(|append| append.slot != *slot))
-            {
+            if let Some(slot) = (lowest..self.slots.len()).find(|slot| {
+                self.held != Some(*slot) && self.waiting.iter().all(|append| append.slot != *slot)
+            }) {
                 return Ok(slot);
             }
             if self.waiting.is_empty() {
@@ -1443,7 +1559,12 @@ impl Gemma4Drafter {
                 .waiting
                 .iter()
                 .any(|append| append.slot == slot && append.packed.is_some());
-            if packed && !shared && row + rows <= room && item + items <= ITEMS_BYTES {
+            if packed
+                && !shared
+                && self.held != Some(slot)
+                && row + rows <= room
+                && item + items <= ITEMS_BYTES
+            {
                 return Ok(Some((slot, row, item)));
             }
         }
@@ -1463,6 +1584,17 @@ impl Gemma4Drafter {
             .all(|seat| self.contexts.held(*seat).is_none())
         {
             return Ok(());
+        }
+        if !append.dropped.is_empty()
+            && let Err(error) = self.drop_items(&append)
+        {
+            for seat in std::iter::once(append)
+                .chain(std::mem::take(&mut self.waiting))
+                .flat_map(|append| append.seats)
+            {
+                self.contexts.forget(seat);
+            }
+            return Err(error);
         }
         let slot = &self.slots[append.slot];
         let (capture, at) = match append.packed {
@@ -1503,7 +1635,7 @@ impl Gemma4Drafter {
     /// seat's consecutive positions together), `staging` the engine's uploads. A run that does not continue its seat's
     /// context leaves that seat drafting nothing (the shared plan); nothing is queued where no run continues. The plan, the
     /// table rows and the uploads are queued on `stream` now; the launches too, or, for a pass whose capture waits
-    /// ([`Self::before_pass`]), at the drafter's next use.
+    /// ([`Self::before_pass`]), at the drafter's next use. The uploads begun are sealed on every answer.
     pub(crate) fn append(
         &mut self,
         rows: &[StepRow],
@@ -1514,7 +1646,7 @@ impl Gemma4Drafter {
         if m == 0 || m > self.capture_rows {
             // a pass wider than the capture: its seats' contexts have a gap now
             for row in rows {
-                self.contexts.forget(row.slot as usize);
+                self.forget(row.slot as usize);
             }
             return Ok(());
         }
@@ -1545,6 +1677,83 @@ impl Gemma4Drafter {
         );
         self.back_blocks(wanted, rings);
         staging.begin(stream).map_err(fail)?;
+        let staged = self.stage_append(rows, &runs, staging, stream);
+        let sealed = staging.seal(stream).map_err(fail);
+        let Some(staged) = staged? else {
+            return sealed;
+        };
+        sealed?;
+        let StagedAppend {
+            planned,
+            spans: mut layer_spans,
+            items,
+            segment_seats,
+            seats,
+            packed,
+        } = staged;
+        let capture = self.capture_to;
+        if let Some((slot, row, item)) = packed {
+            // the narrow capture's taps behind the pass, into the slot's `f32` rows from `row`
+            let d = self.shape.model_dim;
+            let narrow = narrow_rows(self.capture_rows);
+            for tap in 0..self.shape.target_layers.len() {
+                let from = view(&self.work.capture, tap * narrow * d * 4, m * d * 4)?;
+                let to = view(
+                    &self.slots[slot].capture,
+                    tap * self.capture_rows * d * 2 + row * d * 4,
+                    m * d * 4,
+                )?;
+                from.copy_to_async(&to, stream).map_err(fail)?;
+            }
+            for span in &mut layer_spans {
+                span.0 += item / 32;
+            }
+            self.packing = Some((slot, row + m, item + items.len()));
+            self.waiting.push_back(WaitingAppend {
+                slot,
+                packed: Some(row),
+                rows: m,
+                spans: layer_spans,
+                seats,
+                items: (items, item),
+                segment_seats,
+                dropped: Vec::new(),
+            });
+        } else if let CaptureTo::Slot { slot, waits: true } = capture {
+            self.waiting.push_back(WaitingAppend {
+                slot,
+                packed: None,
+                rows: m,
+                spans: layer_spans,
+                seats,
+                items: (items, 0),
+                segment_seats,
+                dropped: Vec::new(),
+            });
+        } else {
+            let positions = view(&self.work.positions, 0, m * 4)?;
+            self.queue_append(
+                stream,
+                (capture, m as u32),
+                (&positions, &self.work.items),
+                &layer_spans,
+            )?;
+        }
+        self.contexts.appended(&planned);
+        Ok(())
+    }
+
+    /// **The part of [`Self::append`] inside its uploads** (`staging` begun, sealed by the caller on every answer): the
+    /// plan and its table rows, the positions and items put, and where a narrow pass whose seats asked no draft waits;
+    /// `None` where no run continues its seat's context.
+    fn stage_append(
+        &mut self,
+        rows: &[StepRow],
+        runs: &[(usize, usize, usize, usize)],
+        staging: &mut crate::row_staging::RowStaging,
+        stream: &Stream,
+    ) -> R<Option<StagedAppend>> {
+        let m = rows.len();
         let planned: Vec<ContextAppend> = {
             let Self {
                 contexts,
@@ -1552,13 +1761,12 @@ impl Gemma4Drafter {
                 mirror,
                 ..
             } = self;
-            contexts.plan_append(&runs, &mut |at, bytes| {
+            contexts.plan_append(runs, &mut |at, bytes| {
                 write_row((table, mirror), Some((&mut *staging, stream)), at, bytes)
             })
         };
         if planned.is_empty() {
-            staging.seal(stream).map_err(fail)?;
-            return Ok(());
+            return Ok(None);
         }
         // a sliding layer's rows go to the seat's ring: a long run's last rows only (`window_skip`), through its ring row.
         // Asked before the append's positions and items are put: a seat with no ring row leaves every planned seat
@@ -1580,9 +1788,8 @@ impl Gemma4Drafter {
             Ok(runs) => runs,
             Err(error) => {
                 for run in &planned {
-                    self.contexts.forget(run.seat);
+                    self.forget(run.seat);
                 }
-                staging.seal(stream).map_err(fail)?;
                 return Err(error);
             }
         };
@@ -1590,13 +1797,35 @@ impl Gemma4Drafter {
             .iter()
             .flat_map(|row| row.position.to_le_bytes())
             .collect();
-        let segments = Self::segments(
-            planned
-                .iter()
-                .map(|run| (run.row, run.rows, run.mapped.at() / 4, run.first)),
+        // the seat of each segment, full then ring, in the items' order: a seat let go while the append waits has its
+        // segments' items written no row ([`Self::queue_oldest`])
+        let seats_of = |runs: &mut dyn Iterator<Item = (usize, (usize, usize, usize, usize))>| {
+            runs.flat_map(|(seat, run)| {
+                std::iter::repeat_n(seat, Self::segments(std::iter::once(run)).len())
+            })
+            .collect::<Vec<usize>>()
+        };
+        let full_runs: Vec<(usize, usize, usize, usize)> = planned
+            .iter()
+            .map(|run| (run.row, run.rows, run.mapped.at() / 4, run.first))
+            .collect();
+        let segment_seats = (
+            seats_of(
+                &mut planned
+                    .iter()
+                    .map(|run| run.seat)
+                    .zip(full_runs.iter().copied()),
+            ),
+            seats_of(
+                &mut planned
+                    .iter()
+                    .map(|run| run.seat)
+                    .zip(ring_runs.iter().copied()),
+            ),
         );
+        let segments = Self::segments(full_runs);
         let ring_segments = Self::segments(ring_runs);
-        let (items, mut spans) = self.items(&segments, &ring_segments)?;
+        let (items, spans) = self.items(&segments, &ring_segments)?;
         let mut seats: Vec<usize> = planned.iter().map(|run| run.seat).collect();
         seats.dedup();
         // a narrow pass whose seats asked no draft waits packed in a slot; one no slot can hold runs now, behind every
@@ -1628,50 +1857,14 @@ impl Gemma4Drafter {
         staging
             .put(&view(items_buffer, items_at, items.len())?, &items, stream)
             .map_err(fail)?;
-        staging.seal(stream).map_err(fail)?;
-        if let Some((slot, row, item)) = packed {
-            // the narrow capture's taps behind the pass, into the slot's `f32` rows from `row`
-            let d = self.shape.model_dim;
-            let narrow = narrow_rows(self.capture_rows);
-            for tap in 0..self.shape.target_layers.len() {
-                let from = view(&self.work.capture, tap * narrow * d * 4, m * d * 4)?;
-                let to = view(
-                    &self.slots[slot].capture,
-                    tap * self.capture_rows * d * 2 + row * d * 4,
-                    m * d * 4,
-                )?;
-                from.copy_to_async(&to, stream).map_err(fail)?;
-            }
-            for span in &mut spans {
-                span.0 += item / 32;
-            }
-            self.packing = Some((slot, row + m, item + items.len()));
-            self.waiting.push_back(WaitingAppend {
-                slot,
-                packed: Some(row),
-                rows: m,
-                spans,
-                seats,
-            });
-        } else if let CaptureTo::Slot { slot, waits: true } = capture {
-            self.waiting.push_back(WaitingAppend {
-                slot,
-                packed: None,
-                rows: m,
-                spans,
-                seats,
-            });
-        } else {
-            let positions = view(&self.work.positions, 0, m * 4)?;
-            self.queue_append(
-                stream,
-                (capture, m as u32),
-                (&positions, &self.work.items),
-                &spans,
-            )?;
-        }
-        self.contexts.appended(&planned);
-        Ok(())
+        Ok(Some(StagedAppend {
+            planned,
+            spans,
+            items,
+            segment_seats,
+            seats,
+            packed,
+        }))
     }
 
     /// **The launches of an append** of `m` rows captured at `capture`, its positions and its items in `positions` and
@@ -1850,7 +2043,9 @@ impl Gemma4Drafter {
                 _ => runs.push((seat, 1)),
             }
         }
-        self.contexts.note_pass(&runs, false);
+        for seat in self.contexts.note_pass(&runs, false) {
+            self.drop_waiting(seat);
+        }
         // a seat that steps expects no draft until a verify's picks name one (`ServedModel::verify_kinds`, read after this
         // pass): a decode or prompt row, a chained row
         for seat in &seats {
@@ -2421,6 +2616,8 @@ impl super::super::DenseEngine {
     /// # Errors
     /// The refusals above, or a driver refusal.
     pub(crate) fn attach_gemma4_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
+        // a cut prompt pass captured its first segments for no drafter: it runs again from its first layer
+        self.gemma4_give_up_cut();
         let share = self
             .group
             .as_ref()
@@ -2503,6 +2700,7 @@ impl super::super::DenseEngine {
 
     /// **Takes Gemma 4's drafter away**: its captures leave the pass, so the recorded graphs (which name its buffers) go.
     pub(crate) fn detach_gemma4_drafter(&mut self) {
+        self.gemma4_give_up_cut();
         if let super::super::DenseProgram::Gemma4(gemma) = &mut self.program
             && gemma.drafter.take().is_some()
         {
@@ -2532,16 +2730,27 @@ impl super::super::DenseEngine {
     ///
     /// # Errors
     /// A driver refusal.
-    pub(crate) fn gemma4_drafter_before_pass(&mut self, rows: &[StepRow], prompt: bool) -> R<()> {
+    ///
+    /// A prompt pass cut at a layer's end (ABI 80, `segment` its layers) captures every segment's taps into one slot, held
+    /// from its first segment to its last ([`Gemma4Drafter::before_kept_pass`], [`Gemma4Drafter::resume_kept`]).
+    pub(crate) fn gemma4_drafter_before_pass(
+        &mut self,
+        rows: &[StepRow],
+        prompt: bool,
+        segment: Option<(usize, usize)>,
+    ) -> R<()> {
         let Self {
             program, stream, ..
         } = self;
         let super::super::DenseProgram::Gemma4(gemma) = program else {
             return Ok(());
         };
-        match gemma.drafter.as_deref_mut() {
-            Some(drafter) => drafter.before_pass(stream, rows, prompt),
-            None => Ok(()),
+        let layers = gemma.layers.len();
+        match (gemma.drafter.as_deref_mut(), segment) {
+            (None, _) => Ok(()),
+            (Some(drafter), None) => drafter.before_pass(stream, rows, prompt),
+            (Some(drafter), Some((0, to))) => drafter.before_kept_pass(stream, to < layers),
+            (Some(drafter), Some((_, to))) => drafter.resume_kept(to < layers),
         }
     }
 

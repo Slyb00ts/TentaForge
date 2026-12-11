@@ -60,8 +60,8 @@ pub use gemma4::Gemma4Source;
 #[cfg(test)]
 pub(crate) use gemma4::test_drafter;
 pub(crate) use gemma4::{
-    GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, Gemma4Drafter, drafter_allocations,
-    gemma4_angle_table_pieces, gemma4_step_buffer_sizes, gemma4_weight_sizes,
+    GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, Gemma4Drafter, PROMPT_PASS_CUT,
+    drafter_allocations, gemma4_angle_table_pieces, gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };
 pub use gemma4::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
 
@@ -1197,6 +1197,9 @@ pub struct DenseEngine {
     _class_accounts: Vec<tenta_cache::device_ledger::Account>,
     /// **The engine's place in a tensor group** ([`Self::cut_rank`]); `None` on one card.
     group: Option<DenseRank>,
+    /// **A lone prompt pass cut at a layer's end** (ABI 80, Gemma 4's program): the pass a cut left, the layers the pass
+    /// being queued runs, and one layer's time on the last cut ([`gemma4::PromptCut`]).
+    prompt_cut: gemma4::PromptCut,
 }
 
 /// The tiling of a product of `n` rows for `m` tokens: [`kquant_gemm::product_tiling`], except that a decode
@@ -1894,6 +1897,7 @@ impl DenseEngine {
             _small_steps: small_steps,
             _class_accounts: class_accounts,
             group: None,
+            prompt_cut: gemma4::PromptCut::default(),
         })
     }
 
@@ -1967,6 +1971,19 @@ impl DenseEngine {
     pub(crate) fn write_table_row(&mut self, region: usize, row: &[u32]) -> R<()> {
         self.check_region(region, row.len())?;
         let at = 4 * region * self.limits.max_blocks;
+        // a kept pass's seat whose row now names other blocks gives its cut up (ABI 80): what its first segments wrote
+        // lies in the blocks it named
+        if self.cut_holds_seat(region / self.lanes.max(1))
+            && (self.table_entries[region] != row.len()
+                || self.tables[at..at + 4 * row.len()]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(row)
+                    .any(|(cell, block)| u32::from_le_bytes(*cell) != *block))
+        {
+            self.gemma4_give_up_cut();
+        }
         self.table_entries[region] = row.len();
         for (cell, block) in self.tables[at..at + 4 * row.len()]
             .as_chunks_mut::<4>()
@@ -1987,6 +2004,9 @@ impl DenseEngine {
     /// A region past the seats' lanes.
     pub fn write_lane_origin(&mut self, region: usize, origin: u32) -> R<()> {
         self.check_region(region, 0)?;
+        if self.origins[region] != origin && self.cut_holds_seat(region / self.lanes.max(1)) {
+            self.gemma4_give_up_cut();
+        }
         self.origins[region] = origin;
         Ok(())
     }
@@ -2148,6 +2168,7 @@ impl DenseEngine {
     /// # Errors
     /// A driver refusal.
     pub fn zero_pass_scratch(&self) -> R<()> {
+        self.prompt_cut.scratch_moved();
         self.tails.zero_past_the_floor()
     }
 
@@ -2156,6 +2177,7 @@ impl DenseEngine {
     /// # Errors
     /// A driver refusal of the unmap's wait.
     pub fn unmap_pass_scratch(&mut self) -> R<u64> {
+        self.prompt_cut.scratch_moved();
         self.tails.unmap_to_the_floor()
     }
 
@@ -3180,8 +3202,15 @@ impl DenseEngine {
         // tier below its store, so no row names a deep slot
         let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
         let one_row_attention = self.one_row_attention().is_some();
+        // every road that queues a pass comes here (a decode step, its recorded graph, a chained or submitted step, a
+        // verify): one that is not a segment of the kept pass gives the cut up where it is a prompt's, of more than one row
+        // a seat, or names the kept seat (ABI 80); on a tensor group every rank queues the same rows
+        let segment = self.prompt_segment();
+        if self.pass_gives_up_cut(rows, per_seat, prompt) {
+            self.gemma4_give_up_cut();
+        }
         // Gemma 4's drafter: where the pass captures, and its waiting appends queued ahead of a pass that is not a prompt's
-        self.gemma4_drafter_before_pass(rows, prompt)?;
+        self.gemma4_drafter_before_pass(rows, prompt, segment)?;
         self.kv.begin_pass(
             rows,
             (&self.tables, self.limits.max_blocks),
@@ -3211,7 +3240,10 @@ impl DenseEngine {
             launched?;
         }
         // Gemma 4's drafter appends the pass's rows behind it, on the same stream (a prompt pass's launches at the drafter's
-        // next use)
+        // next use); a cut pass's once its last segment ran
+        if self.segment_stops() {
+            return Ok(());
+        }
         let chained = self.chained_pass;
         self.gemma4_drafter_follow(rows, chained)
     }

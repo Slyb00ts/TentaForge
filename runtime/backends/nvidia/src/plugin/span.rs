@@ -1592,13 +1592,18 @@ impl StepEngine for NvidiaResidentEngine {
     fn walks_a_cut(&self, seat: usize) -> bool {
         match self {
             Self::Stream(engine) => StepEngine::walks_a_cut(&**engine, seat),
+            Self::Dense(engine) => StepEngine::walks_a_cut(&**engine, seat),
+            Self::DenseGroup(group) => group.engine.walks_a_cut(seat),
             _ => false,
         }
     }
 
-    fn cuts_prompt_passes(&self) -> bool {
+    /// The `Stream` engine, and the dense engine's Gemma 4 program on one card or on a dense tensor group (ABI 80).
+    fn cuts_prompt_passes(&self, ring_lanes: bool) -> bool {
         match self {
-            Self::Stream(engine) => StepEngine::cuts_prompt_passes(&**engine),
+            Self::Stream(engine) => StepEngine::cuts_prompt_passes(&**engine, ring_lanes),
+            Self::Dense(engine) => StepEngine::cuts_prompt_passes(&**engine, ring_lanes),
+            Self::DenseGroup(group) => group.engine.cuts_prompt_passes(),
             _ => false,
         }
     }
@@ -1613,6 +1618,20 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Stream(engine) => {
                 StepEngine::step_prompt_cut(&mut **engine, rows, pass_rows, headless, budget)
+            }
+            Self::Dense(engine) => {
+                StepEngine::step_prompt_cut(&mut **engine, rows, pass_rows, headless, budget)
+            }
+            // a chunk wider than a pass is never cut: it runs its passes whole as the uncut road does
+            Self::DenseGroup(group) if rows.len() <= pass_rows => group
+                .told(|engine| engine.step_prompt_cut(rows, rows.len(), headless, Some(budget)))
+                .map(|whole| !whole),
+            Self::DenseGroup(_) => {
+                let passes = rows.len().div_ceil(pass_rows.max(1));
+                for (at, pass) in rows.chunks(pass_rows.max(1)).enumerate() {
+                    StepEngine::step_prompt(self, pass, pass.len(), headless || at + 1 < passes)?;
+                }
+                Ok(false)
             }
             _ => Err(EngineError("this engine cuts no prompt pass".into())),
         }
@@ -1760,6 +1779,14 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::step_runs(&mut **engine, runs, head_rows),
             Self::Group(group) => group.told(|engine| engine.step_runs(runs, head_rows)),
             _ => Err("this engine runs no mixed pass".into()),
+        }
+    }
+
+    fn drop_prompt_cut(&mut self, slot: usize) {
+        match self {
+            Self::Dense(engine) => engine.drop_prompt_cut(slot),
+            Self::DenseGroup(group) => group.engine.drop_prompt_cut(slot),
+            _ => {}
         }
     }
 

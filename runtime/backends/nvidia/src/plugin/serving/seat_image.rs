@@ -449,6 +449,7 @@ impl<E: StepEngine> ServedModel<E> {
         image: &SeatImageRepr,
         source: &[u8],
     ) -> NvidiaResult<SeatImageAnswerRepr> {
+        self.drop_prompt_cut(image.seat.slot);
         let seat = self.seat_image_seat(image.seat.slot)?;
         if !self.seat_images_served() {
             missed(if self.seats.lanes() > 1 {

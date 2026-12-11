@@ -217,6 +217,7 @@ impl<E: StepEngine> ServedModel<E> {
         positions: u64,
         handle: u64,
     ) -> NvidiaResult<bool> {
+        self.drop_prompt_cut(slot);
         let seat = self.seat_admitted(slot)?;
         self.not_pending(seat)?;
         // a seat holding image runs is not parked: its rotary positions and rows are not in the copy
@@ -310,6 +311,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// stood. Answers those positions, or 0 for a handle this model does not hold or a pool without the blocks
     /// (nothing moved, the copy kept). A seat that holds positions is refused.
     pub(crate) fn unpark_prefix(&mut self, slot: u32, handle: u64) -> NvidiaResult<u64> {
+        self.drop_prompt_cut(slot);
         let seat = self.seat_admitted(slot)?;
         self.not_pending(seat)?;
         if self.seat_has_images(seat) || self.engine.region_pooled() {

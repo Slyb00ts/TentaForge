@@ -1624,11 +1624,11 @@ const PAIR_BATCHES: [usize; 6] = [2, 3, 5, 8, 16, 32];
 const PAIR_SHAPE: (usize, usize, usize) = (PAIR_SEATS, PAIR_BLOCKS, PAIR_PROMPT);
 
 /// **The prompt of a pair's long pass**: past the 512 rows from which a pair runs a pass's exchanges beside its products
-/// (`tp::OVERLAP_FROM_ROWS`), cut into four uneven spans after each layer's attention (258, 258, 258 and 256 rows).
+/// (`tp::OVERLAP_FROM_ROWS`), cut into `tp::OVERLAP_SPANS` (two) spans after each layer's attention, of 515 rows each.
 const PAIR_LONG_PROMPT: usize = 1_030;
 
 /// **The cuts of the long prompt**: passes of 100 rows (no pass runs its exchanges beside its products), and of 700 (the
-/// first does, in spans of 175; the last 330 do not).
+/// first does, in two spans of 350; the last 330 do not).
 const PAIR_LONG_CUTS: [usize; 2] = [100, 700];
 
 /// **One seat holding the long prompt and two decode steps after it**, in blocks of 16 positions, and its longest pass.
@@ -1859,6 +1859,313 @@ fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
                 "{label}: a prompt of {PAIR_PROMPT} whole and in chunks of 16 and 48, and two seats' prompts in one pass: the same rows"
             );
         }
+    }
+}
+
+/// **The models a prompt pass cut at its layers is held on** (ABI 80): E2B (per-layer inputs kept across the cut) and
+/// the 31B where present, on one card and on a pair.
+const CUT_MODELS: [&str; 2] = [MODEL, MODEL_31B];
+
+/// **The prompt a cut pass runs**: a first chunk of [`CUT_CHUNKS`]`.0` rows reading none, then one of `.1` rows reading
+/// its last; the decoder beside it holds [`CUT_DECODER`] tokens of prompt.
+const CUT_CHUNKS: (usize, usize) = (100, 200);
+const CUT_DECODER: usize = 8;
+
+/// The segments after which a cut pass is given up and run again ([`a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`]).
+const CUT_GIVEN_UP_AFTER: usize = 3;
+
+/// The decode steps of seat 0 after its cut prompt.
+const CUT_AFTER: usize = 2;
+
+/// **The decoder's token at its `step`'th decode** (seat 1, between a cut pass's segments): a fixed token, so the
+/// uncut run steps the same rows.
+const fn cut_decoder_token(step: usize) -> u32 {
+    1_000 + step as u32 * 7
+}
+
+/// **What a cut run answered**: the last row of seat 0's prompt, its decode rows after it, the decoder's rows between the
+/// segments, and the segments each chunk ran in.
+struct CutAnswers {
+    last: Vec<u32>,
+    after: Vec<Vec<u32>>,
+    decoder: Vec<Vec<u32>>,
+    segments: Vec<usize>,
+}
+
+/// The bits of `got` that differ from `want`'s, summed over the rows.
+fn differing_bits(got: &[Vec<u32>], want: &[Vec<u32>]) -> u32 {
+    got.iter()
+        .zip(want)
+        .map(|(got, want)| {
+            got.iter()
+                .zip(want)
+                .map(|(a, b)| (a ^ b).count_ones())
+                .sum::<u32>()
+        })
+        .sum()
+}
+
+/// **The engine a cut test steps** (one card or a pair): a prompt chunk under a cut budget, a decode step, a row's bits
+/// and the word that gives a seat's cut up.
+trait CutRoad {
+    fn prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        headless: bool,
+        budget: Option<std::time::Duration>,
+    ) -> bool;
+    fn decode(&mut self, rows: &[StepRow]);
+    fn row_bits(&self, row: usize) -> Vec<u32>;
+    fn give_up(&mut self, slot: usize);
+    fn holds_cut(&self) -> bool;
+}
+
+impl CutRoad for DenseEngine {
+    fn prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        headless: bool,
+        budget: Option<std::time::Duration>,
+    ) -> bool {
+        let read = if headless {
+            RowsRead::None
+        } else {
+            RowsRead::Last
+        };
+        self.step_prompt_cut(rows, rows.len(), read, budget)
+            .expect("a prompt segment")
+    }
+    fn decode(&mut self, rows: &[StepRow]) {
+        self.step(rows, 1).expect("a decode step");
+    }
+    fn row_bits(&self, row: usize) -> Vec<u32> {
+        bits(&self.logits(row).expect("a row"))
+    }
+    fn give_up(&mut self, slot: usize) {
+        self.drop_prompt_cut(slot);
+    }
+    fn holds_cut(&self) -> bool {
+        self.holds_prompt_cut()
+    }
+}
+
+impl CutRoad for TensorGroup<DenseEngine> {
+    fn prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        headless: bool,
+        budget: Option<std::time::Duration>,
+    ) -> bool {
+        self.step_prompt_cut(rows, rows.len(), headless, budget)
+            .expect("a prompt segment of the pair")
+    }
+    fn decode(&mut self, rows: &[StepRow]) {
+        self.step(rows, 1).expect("a decode step of the pair");
+    }
+    fn row_bits(&self, row: usize) -> Vec<u32> {
+        pair_bits(self, row)
+    }
+    fn give_up(&mut self, slot: usize) {
+        self.drop_prompt_cut(slot);
+    }
+    fn holds_cut(&self) -> bool {
+        false
+    }
+}
+
+/// **One run of a cut test**: seat 1's prompt, then seat 0's two chunks ([`CUT_CHUNKS`]), each under a budget of a
+/// nanosecond (an eighth of the layers, then a layer a segment) with a decode step of seat 1 between every two segments
+/// where `cut`, else whole; with `given_up`, the first chunk's pass given up after [`CUT_GIVEN_UP_AFTER`] segments (the
+/// plugin's word on a seat that moves) and run again from its first layer. Then [`CUT_AFTER`] decode steps of seat 0 and,
+/// in the uncut run, as many of seat 1 as the cut run stepped (`decoder_steps`).
+fn cut_test_run(
+    road: &mut dyn CutRoad,
+    (prompt, decoder): (&[u32], &[u32]),
+    cut: bool,
+    given_up: bool,
+    decoder_steps: usize,
+) -> CutAnswers {
+    let budget = cut.then_some(std::time::Duration::from_nanos(1));
+    assert!(road.prompt_cut(&rows_of(1, decoder, 0), false, None));
+    let mut decoded = 0;
+    let mut decoder_rows = Vec::new();
+    let mut segments = Vec::new();
+    let (first, second) = CUT_CHUNKS;
+    for (at, (from, width)) in [(0, first), (first, second)].into_iter().enumerate() {
+        let rows = rows_of(0, &prompt[from..from + width], from);
+        let headless = at == 0;
+        let mut count = 0;
+        let mut give_up = given_up && at == 0;
+        loop {
+            count += 1;
+            if road.prompt_cut(&rows, headless, budget) {
+                break;
+            }
+            road.decode(&rows_of(
+                1,
+                &[cut_decoder_token(decoded)],
+                CUT_DECODER + decoded,
+            ));
+            decoder_rows.push(road.row_bits(0));
+            decoded += 1;
+            if give_up && count == CUT_GIVEN_UP_AFTER {
+                road.give_up(0);
+                assert!(!road.holds_cut(), "a cut given up is held no more");
+                give_up = false;
+                count = 0;
+            }
+        }
+        segments.push(count);
+    }
+    let last = road.row_bits(second - 1);
+    let mut after = Vec::with_capacity(CUT_AFTER);
+    for step in 0..CUT_AFTER {
+        road.decode(&rows_of(0, &[2_000 + step as u32], first + second + step));
+        after.push(road.row_bits(0));
+    }
+    while decoded < decoder_steps {
+        road.decode(&rows_of(
+            1,
+            &[cut_decoder_token(decoded)],
+            CUT_DECODER + decoded,
+        ));
+        decoder_rows.push(road.row_bits(0));
+        decoded += 1;
+    }
+    CutAnswers {
+        last,
+        after,
+        decoder: decoder_rows,
+        segments,
+    }
+}
+
+/// **A cut test over `road`**: the cut run, the uncut run stepping the same decoder rows, and the cut run given up part
+/// way; the prompt's last row, its decode rows after it and the decoder's rows between the segments the uncut run's bit
+/// for bit. Prints the segments and the differing bits.
+fn cut_test(road: &mut dyn CutRoad, label: &str) {
+    let prompt = prompt(91, CUT_CHUNKS.0 + CUT_CHUNKS.1);
+    let decoder = prompt_tokens_of_the_decoder();
+    let cut = cut_test_run(road, (&prompt, &decoder), true, false, 0);
+    let steps = cut.decoder.len();
+    let whole = cut_test_run(road, (&prompt, &decoder), false, false, steps);
+    let again = cut_test_run(road, (&prompt, &decoder), true, true, 0);
+    let prompt_bits = differing_bits(
+        std::slice::from_ref(&cut.last),
+        std::slice::from_ref(&whole.last),
+    );
+    let after_bits = differing_bits(&cut.after, &whole.after);
+    let decoder_bits = differing_bits(&cut.decoder, &whole.decoder[..steps]);
+    let again_prompt_bits = differing_bits(
+        std::slice::from_ref(&again.last),
+        std::slice::from_ref(&whole.last),
+    );
+    let again_decoder_bits = differing_bits(
+        &again.decoder,
+        &whole.decoder[..again.decoder.len().min(steps)],
+    );
+    println!(
+        "gemma4_prompt_cut {label} segments={:?} given_up_segments={:?} prompt_bits={prompt_bits} after_bits={after_bits} \
+         decoder_rows={steps} decoder_bits={decoder_bits} given_up_prompt_bits={again_prompt_bits} \
+         given_up_decoder_bits={again_decoder_bits}",
+        cut.segments, again.segments
+    );
+    assert!(
+        cut.segments.iter().all(|&count| count > 1),
+        "{label}: every chunk was cut"
+    );
+    assert_eq!(cut.last, whole.last, "{label}: the cut prompt's last row");
+    assert_eq!(
+        cut.after, whole.after,
+        "{label}: the decode rows after the cut prompt"
+    );
+    assert_eq!(
+        cut.decoder,
+        whole.decoder[..steps],
+        "{label}: the decoder's rows between the segments"
+    );
+    assert_eq!(
+        again.last, whole.last,
+        "{label}: the prompt's last row after a cut given up"
+    );
+    assert_eq!(
+        again.after, whole.after,
+        "{label}: the decode rows after a cut given up"
+    );
+    assert!(
+        again.decoder.len() > steps,
+        "{label}: the pass given up ran its first segments again"
+    );
+}
+
+/// The decoder's prompt ([`CUT_DECODER`] tokens).
+fn prompt_tokens_of_the_decoder() -> Vec<u32> {
+    prompt(92, CUT_DECODER)
+}
+
+/// **A prompt pass cut at its layers answers the uncut bits, one card** (ABI 80, ADR-0013 amendment of 2026-12-10;
+/// ignored: a card and the E2B file, the 31B where present): a chunk of [`CUT_CHUNKS`]`.0` rows reading none and one of
+/// `.1` reading its last, each cut after an eighth of the layers and then after every layer, a decode step of another
+/// seat between every two segments: the prompt's last row, the decode rows after it and the other seat's rows the bits of
+/// the run with no cut; a pass given up after [`CUT_GIVEN_UP_AFTER`] segments runs again from its first layer to the
+/// same bits, a decode row of the kept seat gives the cut up where another seat's keeps it, and a segment from a later
+/// layer that goes on with no kept pass is refused.
+#[test]
+#[ignore = "a card and the E2B file; the 31B where present"]
+fn a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    let card = card();
+    for model in present(&CUT_MODELS) {
+        let image = Image::of(model);
+        let mut engine = image.engine(&card, None);
+        cut_test(&mut engine, &format!("{} card", tag(model)));
+        // another seat's decode step keeps a kept pass, and a decode row of the kept seat gives it up (its keys would lie
+        // where the kept pass goes on)
+        let chunk = prompt(94, 64);
+        let budget = Some(std::time::Duration::from_nanos(1));
+        let whole = engine
+            .step_prompt_cut(&rows_of(0, &chunk, 0), 64, RowsRead::Last, budget)
+            .expect("a first segment");
+        assert!(!whole && engine.holds_prompt_cut(), "the pass was cut");
+        engine
+            .step(&rows_of(1, &[cut_decoder_token(0)], CUT_DECODER), 1)
+            .expect("another seat's decode");
+        assert!(
+            engine.holds_prompt_cut(),
+            "another seat's decode keeps the cut"
+        );
+        engine
+            .step(&rows_of(0, &[3_000], 64), 1)
+            .expect("the kept seat's decode");
+        assert!(
+            !engine.holds_prompt_cut(),
+            "the kept seat's decode gives the cut up"
+        );
+        // a segment from a later layer of a pass nobody kept is refused, and leaves no cut behind
+        let prompt = prompt(93, 64);
+        let refused =
+            engine.step_prompt_layers(&rows_of(0, &prompt, 0), 64, RowsRead::Last, Some((3, 4)));
+        assert!(refused.is_err(), "a segment that goes on with no kept pass");
+        assert!(!engine.holds_prompt_cut());
+    }
+}
+
+/// **A prompt pass cut at its layers answers the uncut bits, a pair** (ABI 80; ignored: two cards and the E2B file, the
+/// 31B where present): [`a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`]' runs on a tensor group under the BF16
+/// wire, every rank stopping at the same layer.
+#[test]
+#[ignore = "two cards and the E2B file; the 31B where present"]
+fn a_pairs_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    let cards = pair_cards();
+    for model in present(&CUT_MODELS) {
+        let image = Image::of(model);
+        let blocks = (CUT_CHUNKS.0 + CUT_CHUNKS.1 + 4 * CUT_AFTER + 200).div_ceil(16);
+        let mut group = pair_of(
+            &image,
+            &cards,
+            ExchangeWire::Bf16,
+            (2, blocks, CUT_CHUNKS.1),
+        );
+        cut_test(&mut group, &format!("{} pair", tag(model)));
     }
 }
 

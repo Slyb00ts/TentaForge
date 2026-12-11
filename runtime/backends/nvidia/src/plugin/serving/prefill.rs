@@ -253,15 +253,14 @@ impl<E: StepEngine> ServedModel<E> {
         if mixed {
             return self.prefill_mixed(chunks, &seats, &destination, rows, answers);
         }
-        // **a lone prompt chunk under a cut budget** (ABI 80): one chunk of prompt rows in one pass, no image and no ring
-        // lane, on an engine that cuts; every other call runs its passes whole
+        // **a lone prompt chunk under a cut budget** (ABI 80): one chunk of prompt rows, no image, on an engine that cuts
+        // over this pool's lanes; every other call runs its passes whole
         let cut = self.prompt_cut.filter(|_| {
             // a chunk from zero over a seat that holds positions resets it, an effect: such a chunk runs whole
             matches!(chunks, [chunk] if !chunk.decode_row
                 && (chunk.first != 0 || self.seats.held(chunk.slot as usize) == 0))
-                && self.seats.lanes() == 1
                 && !images_involved
-                && self.engine.cuts_prompt_passes()
+                && self.engine.cuts_prompt_passes(self.seats.lanes() > 1)
         });
         if let Some(budget) = cut {
             self.prefill_cut(&chunks[0], destination[0], budget, rows, answers)?;
@@ -465,9 +464,8 @@ impl<E: StepEngine> ServedModel<E> {
             Ok(Some((row, marks)))
         })?;
         let Some((row, marks)) = answered else {
-            return Err(NvidiaRefusal::StepInFlight(
-                tenta_device::plugin::repr::PROMPT_PASS_CUT,
-            ));
+            // the name after the step refusal's prefix: the record is the shared sentence the host matches whole
+            return Err(NvidiaRefusal::StepInFlight(crate::dense::PROMPT_PASS_CUT));
         };
         self.commit_ring_marks(marks);
         if let Some(row) = row {

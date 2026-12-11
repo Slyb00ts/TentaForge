@@ -54,11 +54,7 @@ pub(super) fn write(
             side.commit(staged.histories);
             Ok(true)
         }
-        Err(NvidiaRefusal::StepInFlight(why))
-            if why == tenta_device::plugin::repr::PROMPT_PASS_CUT =>
-        {
-            Ok(false)
-        }
+        Err(NvidiaRefusal::StepInFlight(why)) if why == crate::dense::PROMPT_PASS_CUT => Ok(false),
         Err(refusal) => Err(refusal),
     }
 }

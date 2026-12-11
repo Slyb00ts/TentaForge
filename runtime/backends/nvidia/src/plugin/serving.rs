@@ -278,14 +278,14 @@ pub(crate) trait StepEngine {
     fn step_headless(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
         self.step(rows, per_seat)
     }
-    /// **Whether the engine may stop a lone prompt pass at a layer's end** (ABI 80, [`Self::step_prompt_cut`]): none
-    /// but the `Stream` engine with no drafter.
     /// **Whether a prompt cut this engine holds walks `seat`** (ABI 80): its call goes on, the seat not prepared again.
     fn walks_a_cut(&self, _seat: usize) -> bool {
         false
     }
-
-    fn cuts_prompt_passes(&self) -> bool {
+    /// **Whether the engine may stop a lone prompt pass at a layer's end** (ABI 80, [`Self::step_prompt_cut`]) over a
+    /// pool of `ring_lanes` (a pool laid out by ring lanes, Gemma 4's): the `Stream` engine with no drafter on a pool of
+    /// one lane, and the dense engine's Gemma 4 program on a pool that streams no host store; none by default.
+    fn cuts_prompt_passes(&self, _ring_lanes: bool) -> bool {
         false
     }
     /// **One seat's prompt chunk under a cut budget** (ABI 80), in passes of `pass_rows` as the uncut road runs it:
@@ -307,6 +307,9 @@ pub(crate) trait StepEngine {
         }
         Ok(false)
     }
+    /// **A word that moves seat `slot` gives up the pass a cut left on it** (ABI 80): its next call runs from its first
+    /// layer. Nothing on an engine whose cut is given up by its own seat words alone.
+    fn drop_prompt_cut(&mut self, _slot: usize) {}
     /// Whether the engine can run runs of different lengths in one pass ([`Self::step_runs`]): a hybrid engine with
     /// no drafter attached (a drafter follows `step`'s rows only).
     fn mixed_pass(&self) -> bool {
@@ -3758,6 +3761,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// **`truncate_seat`**: cuts the seat to zero or at or past where it stands (nothing between),
     /// answering the blocks given back; a cut to zero zeroes the seat's state.
     pub(crate) fn truncate_seat(&mut self, slot: u32, positions: u64) -> NvidiaResult<u64> {
+        self.drop_prompt_cut(slot);
         self.ending_export_chain(
             slot,
             |served| served.not_verifying(index(slot)?),
@@ -4160,6 +4164,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// The room road's refusal; a spill refused after the table moved is the device's fencing class (the crate's word
     /// answers it through `DeviceErrors::torn`).
     pub(crate) fn spill_seat(&mut self, slot: u32, blocks: u64) -> NvidiaResult<u64> {
+        self.drop_prompt_cut(slot);
         let seat = index(slot)?;
         if !self.seats.card_spills() {
             return Ok(0);
@@ -4219,6 +4224,7 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     pub(crate) fn release_seat(&mut self, slot: u32) -> NvidiaResult<()> {
+        self.drop_prompt_cut(slot);
         self.ending_export_chain(slot, |_| Ok(()), |served| served.release_held_seat(slot))
     }
 
@@ -5380,6 +5386,7 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// **`attach_prefix`** (group 28).
     pub(crate) fn attach_prefix(&mut self, share: &PrefixShareRepr) -> NvidiaResult<u64> {
+        self.drop_prompt_cut(share.slot);
         let seat = index(share.slot)?;
         self.not_pending(seat)?;
         // and attaches nothing: a prefix carries no image rows
@@ -5634,6 +5641,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// **`retire_seat`**: gives an acquired seat back with its state page. `INVALID` for a seat nobody acquired,
     /// `BUSY` with no effect while it holds positions or blocks or waits for a verify's commit.
     pub(crate) fn retire_seat(&mut self, slot: u32) -> NvidiaResult<()> {
+        self.drop_prompt_cut(slot);
         self.ending_export_chain(
             slot,
             |served| served.seats.admit(index(slot)?),
@@ -5905,6 +5913,14 @@ impl<E: StepEngine> ServedModel<E> {
             .set_table_row(seat, &row)
             .map_err(engine_failed("engine-set-table-row"))?;
         self.prepared(seat, from_zero)
+    }
+
+    /// **A word that moves seat `slot` gives up the prompt pass a cut left on it** (ABI 80): the pass's next call runs from
+    /// its first layer. Nothing for a slot past the seats.
+    pub(crate) fn drop_prompt_cut(&mut self, slot: u32) {
+        if let Ok(seat) = index(slot) {
+            self.engine.drop_prompt_cut(seat);
+        }
     }
 
     /// **Writes lane rows to the engine** ([`write_lane_rows`]).

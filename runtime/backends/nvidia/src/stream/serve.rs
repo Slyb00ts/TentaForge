@@ -336,8 +336,9 @@ impl StepEngine for NvidiaStreamEngine {
         NvidiaStreamEngine::walks_a_cut(self, seat)
     }
 
-    fn cuts_prompt_passes(&self) -> bool {
-        NvidiaStreamEngine::cuts_prompt_passes(self)
+    /// A pool of one lane only: the cut walks the seat's page in a verify shadow page.
+    fn cuts_prompt_passes(&self, ring_lanes: bool) -> bool {
+        !ring_lanes && NvidiaStreamEngine::cuts_prompt_passes(self)
     }
 
     fn step_prompt_cut(
@@ -515,7 +516,7 @@ impl StepEngine for NvidiaStreamEngine {
     /// A seat attached to a prefix the drafter never saw: its context starts where the seat stands.
     fn dflash_start_at(&mut self, slot: usize, position: usize) {
         if let Some(drafter) = self.shared_drafter_mut() {
-            drafter.contexts_mut().start_at(slot, position);
+            drafter.start_at(slot, position);
         }
     }
 
