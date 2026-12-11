@@ -468,6 +468,26 @@ impl AmdBackend {
     }
 
     /// How many cards other than the primary one this backend holds a context for (group 23).
+    /// **The routed-stream record of `seat`'s seat at `positions` held** (a card test's view,
+    /// `ScheduleEngine::stream_record_for_a_test`).
+    #[cfg(test)]
+    pub(crate) fn stream_record_for_a_test(
+        &mut self,
+        seat: &SeatContextRepr,
+        positions: usize,
+    ) -> Vec<f32> {
+        let model = self
+            .resident_model(seat.model.0.raw)
+            .expect("the seat's resident model");
+        let index = model.seat_of(seat.slot).expect("the seat").index();
+        match &mut model.engine {
+            crate::plugin::resident::ResidentEngine::Mixed(engine) => engine
+                .stream_record_for_a_test(index, positions)
+                .expect("the record read back"),
+            _ => panic!("a routed stream runs on the mixed engine"),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn peer_context_count(&self) -> usize {
         self.peer_contexts.len()

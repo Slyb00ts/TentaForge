@@ -1381,6 +1381,59 @@ impl SavedLayout {
     }
 }
 
+/// **Where a routed stream's saved verify inputs sit** (ADR-0068), past every recurrent layer's
+/// [`SavedLayout`] blocks: per saved row, the n-gram convolution's input (its normed row,
+/// `branches · hidden` wide), then per sparse layer the row's raw index key (`index_head_dim`
+/// wide). A commit that keeps part of a run walks the history with the first and writes the open
+/// block's ring from the second; a whole run adopts the shadow and reads neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamSaved {
+    /// Rows the area holds, and the bytes of one normed row and of one key row.
+    pub rows: usize,
+    pub normed_row: usize,
+    pub key_row: usize,
+    /// The sparse layers whose keys are saved (none for a stream without an indexer).
+    pub sparse_layers: usize,
+}
+
+impl StreamSaved {
+    /// The area of `shape`'s stream for `rows` saved rows, `None` for a shape without one.
+    pub(crate) fn of(shape: &ModelShape, rows: usize) -> Option<Self> {
+        let stream = shape.stream.as_ref()?;
+        let sparse_layers = if stream.index_heads == 0 {
+            0
+        } else {
+            shape
+                .recurrence
+                .as_ref()
+                .map_or(shape.layers, |recurrence| {
+                    recurrence.attention_layers(shape.layers)
+                })
+        };
+        Some(Self {
+            rows,
+            normed_row: stream.branches * shape.hidden * 4,
+            key_row: stream.index_head_dim * 4,
+            sparse_layers,
+        })
+    }
+
+    /// Offset of saved row `row`'s normed row from the area's start.
+    pub(crate) const fn normed(&self, row: usize) -> usize {
+        row * self.normed_row
+    }
+
+    /// Offset of saved row `row`'s raw key of sparse layer `layer`.
+    pub(crate) const fn key(&self, layer: usize, row: usize) -> usize {
+        self.rows * self.normed_row + (layer * self.rows + row) * self.key_row
+    }
+
+    /// Bytes of the area.
+    pub(crate) const fn bytes(&self) -> usize {
+        self.rows * (self.normed_row + self.sparse_layers * self.key_row)
+    }
+}
+
 /// **Rows the saved verify inputs are cut for: two passes' worth, in whole chunks.** A seat's
 /// saved inputs stay put until its own commit, so a second pass may run while a seat of the first
 /// still waits; its inputs go to free chunks beside them ([`ScheduleEngine::verify_rows`]).
@@ -1703,7 +1756,13 @@ impl ScratchBytes {
             // chained greedy step its own batched step's tables a selection page past them all
             // (ABI 44 group 41), so the tables of a pass in flight are never rewritten under it.
             row_tables: device(chain_tables_at + chain_tables_bytes(slice_rows) * SELECTION_PAGES),
-            verify_saved: device(saved.layer_bytes * recurrent_layers),
+            // past the recurrent layers' inputs, a routed stream's n-gram rows and raw index keys
+            verify_saved: device(
+                saved.layer_bytes * recurrent_layers
+                    + StreamSaved::of(shape, saved.rows)
+                        .filter(|_| verify_rows > 0)
+                        .map_or(0, |stream| stream.bytes()),
+            ),
             // a prompt pass of a causal model is at most a chunk (its recurrence buffers' width)
             rope_positions: device(chunk * IMROPE_POSITION_ROW_BYTES),
             // **Cut by the rows of a pass, never by the id range** (ADR-0067 step 1): a batched step
@@ -4834,12 +4893,14 @@ fn set_argument(arguments: &mut [(usize, u64)], offset: usize, value: u64) {
     unreachable!("argument {offset} is one the builder writes");
 }
 
-/// One flat copy of `bytes`, a whole number of copy workgroups.
+/// **One flat copy of `bytes`, whole quads**: `Program::CopyFlat` stops at the quad count, so the last workgroup may
+/// be a part of one (a routed stream's record holds its sparse layers' rings past its windows, 20,480 bytes on
+/// Qwen4-35B-A3B: two workgroups and a half, whose half a count of whole workgroups left uncopied).
 fn copy_dispatch(destination: u64, source: u64, bytes: usize, barrier: bool) -> Dispatch {
     let quads = bytes / crate::kernels::chunk::COPY_QUAD_BYTES;
     Dispatch {
         program: Program::CopyFlat,
-        workgroups: (quads / crate::kernels::chunk::COPY_QUADS_PER_WORKGROUP) as u32,
+        workgroups: quads.div_ceil(crate::kernels::chunk::COPY_QUADS_PER_WORKGROUP) as u32,
         barrier,
         arguments: vec![(0, destination), (8, source), (16, quads as u64)],
     }
@@ -13185,6 +13246,24 @@ impl ScheduleEngine {
         )
     }
 
+    /// **The copy of a verify pass's shadow runs' n-gram convolution inputs into the saved area** (the normed rows the
+    /// n-gram layer just convolved, which the next read writes over), for a commit that keeps part of a run; nothing for
+    /// any other pass.
+    fn save_ngram_rows(
+        &self,
+        verify: Option<&VerifyPlan>,
+        scratch: &stream_layer::StreamScratch,
+    ) -> Option<Dispatch> {
+        let verify = verify.filter(|verify| verify.saved_rows > 0)?;
+        let (saved, layout) = self.stream_saved()?;
+        Some(copy_dispatch(
+            saved + layout.normed(verify.saved_base) as u64,
+            scratch.at(scratch.layout.normed),
+            verify.saved_rows * layout.normed_row,
+            true,
+        ))
+    }
+
     /// **The n-gram layer of the routed stream over `count` rows** (`stream_layer::ngram`), its products the engine's
     /// own over the layer's planes and each of `runs` walking its seat's history.
     fn stream_ngram_plan(
@@ -13446,21 +13525,44 @@ impl ScheduleEngine {
             return Ok(Vec::new());
         };
         let width = stream.figures.table_width as usize;
-        // a seat's consecutive rows: one run a sequence, a row a step, a run a packed chunk
+        // a seat's consecutive rows: one run a sequence, a row a step, a run a packed chunk or a verify's run of one
+        // seat's consecutive positions (a plain step names a seat once, so its rows stay runs of one)
         let spans: Vec<(usize, usize, usize)> = match (pass.runs(), pass.steps()) {
             (Some(runs), _) => runs
                 .iter()
                 .map(|run| (run.start, run.real, run.seat))
                 .collect(),
-            (None, Some(steps)) => (0..steps).map(|row| (row, 1, pass.seat(row))).collect(),
+            (None, Some(steps)) => {
+                let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+                for row in 0..steps {
+                    let seat = pass.seat(row);
+                    match spans.last_mut() {
+                        Some((first, rows, held))
+                            if *held == seat
+                                && pass.position(*first) + *rows == pass.position(row) =>
+                        {
+                            *rows += 1;
+                        }
+                        _ => spans.push((row, 1, seat)),
+                    }
+                }
+                spans
+            }
             (None, None) => vec![(0, real, pass.seat(0))],
         };
+        // **a verify's run of more than one row walks its seat's shadow** (the pass's prelude copied the history and
+        // the rings there with the windows), so the seat's own history stands until the commit; a run of one folds in
+        // place as a step does
         let runs = spans
             .iter()
             .map(|&(first, rows, seat)| stream_layer::NgramRun {
                 first,
                 rows,
-                history: self.record_address(seat, walked, |layout, slot| layout.history(slot)),
+                history: if rows > 1 && pass.steps().is_some() {
+                    self.shadow_address(seat, |layout, slot| layout.history(slot))
+                } else {
+                    self.record_address(seat, walked, |layout, slot| layout.history(slot))
+                },
             })
             .collect();
         // a step planned ahead names its runs only: its token's rows are written at its submission
@@ -14763,12 +14865,18 @@ impl ScheduleEngine {
                         .copied()
                         .ok_or_else(|| io::Error::other("a run past the pass's rows"))?;
                     let table_row = self.block_row_va(last, &[])?.attend.argument(0).1;
+                    // a verify's run of more than one row walks its seat's shadow ring, as its n-gram history does
+                    let history = if rows > 1 {
+                        self.shadow_address(last.seat(), |layout, slot| layout.history(slot))
+                    } else {
+                        history(self, last.seat())
+                    };
                     runs.push(sparse_index::IndexRun {
                         first_row,
                         rows,
                         first_position,
                         table_row,
-                        history: history(self, last.seat()),
+                        history,
                     });
                 }
             }
@@ -17887,6 +17995,68 @@ impl ScheduleEngine {
         }
     }
 
+    /// **A routed stream's saved verify inputs** ([`StreamSaved`]): the area's device address, past every recurrent
+    /// layer's saved inputs, and its layout; `None` on a model without a stream or that verifies nothing.
+    fn stream_saved(&self) -> Option<(u64, StreamSaved)> {
+        if self.verify_rows == 0 {
+            return None;
+        }
+        let rows = saved_capacity_rows(self.verify_rows);
+        let layer_bytes = SavedLayout::of(rows, self.recurrence.conv_channels()).layer_bytes;
+        StreamSaved::of(&self.shape, rows).map(|layout| {
+            (
+                self.working.verify_saved.va() + (layer_bytes * self.recurrent_layers) as u64,
+                layout,
+            )
+        })
+    }
+
+    /// **What later reads use of `seat`'s routed-stream record at `positions` held** (a card test's view): its n-gram
+    /// history whole, then each sparse layer's ring slots of the positions the open block holds, read back from the
+    /// card once the queue's work behind it is done.
+    #[cfg(test)]
+    pub(crate) fn stream_record_for_a_test(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> io::Result<Vec<f32>> {
+        let shape = self
+            .shape
+            .stream
+            .ok_or_else(|| io::Error::other("no routed stream"))?;
+        let history = stream_layer::ngram_history_elements(&shape, self.shape.hidden);
+        let bytes = stream_layer::shape_history_elements(&self.shape) * 4;
+        self.runner.wait_behind()?;
+        let context = self.runner.context().clone();
+        let staging = MemoryBuffer::allocate(&context, bytes as u64, MemoryKind::HostData)?;
+        let source = self.record_address(seat, None, |layout, slot| layout.history(slot));
+        self.runner
+            .submit(&[copy_dispatch(staging.va(), source, bytes, true)])?;
+        let mut raw = vec![0_u8; bytes];
+        staging.read(0, &mut raw)?;
+        let values: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        let mut kept = values[..history].to_vec();
+        let block = tenta_schedule::qsa::BLOCK_POSITIONS;
+        let width = shape.index_head_dim;
+        let sparse = (bytes / 4 - history) / (block * width).max(1);
+        for layer in 0..sparse {
+            let ring = history + layer * block * width;
+            kept.extend_from_slice(&values[ring..ring + (positions % block) * width]);
+        }
+        Ok(kept)
+    }
+
+    /// **The address of what `at` names in `seat`'s shadow record** (a verify run of more than one row walks it).
+    fn shadow_address(&self, seat: usize, at: impl Fn(&RecordLayout, usize) -> u64) -> u64 {
+        let layout = self.record_layout();
+        self.working.state_records.va() + at(&layout, self.recurrence_slot(seat, true))
+    }
+
     fn recurrence_slot(&self, seat: usize, shadow: bool) -> usize {
         if shadow {
             self.state_pages
@@ -18516,6 +18686,8 @@ impl ScheduleEngine {
         // A run kept whole left the shadow holding exactly the state its kept positions reach:
         // the shadow becomes the seat's state (`state_pages`) and nothing is replayed.
         let mut adopted = Vec::new();
+        // (seat, first position, kept, first saved row) of every run kept in part, for a routed stream's history
+        let mut stream_replays: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (seat, kept) in commits {
             let pending = self.pending[seat.index()].expect("admitted above");
             if !pending.shadow || *kept == 0 {
@@ -18531,6 +18703,7 @@ impl ScheduleEngine {
                 pending.saved_row,
                 out_row,
             ));
+            stream_replays.push((seat.index(), pending.first, *kept, pending.saved_row));
             out_row += *kept;
         }
         if out_row > self.pass {
@@ -18699,6 +18872,7 @@ impl ScheduleEngine {
         }
         let mut plan = convolutions;
         plan.extend(rules);
+        plan.extend(self.stream_replay(&stream_replays)?);
         // **The replay is left behind the queue's work** (TF-P02-095 S19 in the lossy decode
         // mode, S20 everywhere): the draft run ahead stays the one plan its reader waits for, the
         // host walks the draft and plans the next verify while the replay runs, and that verify's
@@ -18752,6 +18926,59 @@ impl ScheduleEngine {
             }
         }
         Ok(())
+    }
+
+    /// **A routed stream's part of a commit** (ADR-0068): for each run of `replays` (seat, first position, kept, first
+    /// saved row) kept in part, its seat's own n-gram history walked over the kept rows' saved normed rows by the
+    /// convolution the pass ran (`ple_conv`: its shift is the kernel's own; the stream rows it adds into are scratch the
+    /// next n-gram layer writes first), and each sparse layer's ring given the kept rows' raw keys that lie in the
+    /// block still open after them (`qsa_index_prep`'s ring rule: the positions of that block before the run are in the
+    /// ring already). The seat's own record then holds what `kept` plain steps leave in it; nothing for any other model.
+    fn stream_replay(&self, replays: &[(usize, usize, usize, usize)]) -> io::Result<Vec<Dispatch>> {
+        let (Some(stream), Some(scratch), Some((saved, layout)), Some(shape)) = (
+            self.stream.as_deref(),
+            self.working.stream.as_ref(),
+            self.stream_saved(),
+            self.shape.stream.as_ref(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let l = scratch.layout;
+        let block = tenta_schedule::qsa::BLOCK_POSITIONS;
+        let mut plan = Vec::new();
+        for (index, &(seat, first, kept, saved_row)) in replays.iter().enumerate() {
+            let history = self.record_address(seat, None, |layout, slot| layout.history(slot));
+            let mut conv = crate::kernels::stream::ple_conv(
+                scratch.at(l.ple_queries),
+                scratch.at(l.ple_gated),
+                saved + layout.normed(saved_row) as u64,
+                self.vector_va + stream.ngram.conv * 4,
+                history,
+                scratch.at(l.zeros),
+                kept,
+                l.width,
+            )
+            .and_then(|dispatch| dispatch.mixed())?;
+            // the replays' histories are apart, and the stream rows they add into are not read: they run side by side
+            conv.barrier = index == 0;
+            plan.push(conv);
+            let end = first + kept;
+            let open = (end / block * block).max(first);
+            if open == end {
+                continue;
+            }
+            for sparse in 0..layout.sparse_layers {
+                plan.push(copy_dispatch(
+                    history
+                        + stream_layer::ring_at(shape, self.shape.hidden, sparse)
+                        + ((open % block) * layout.key_row) as u64,
+                    saved + layout.key(sparse, saved_row + open - first) as u64,
+                    (end - open) * layout.key_row,
+                    false,
+                ));
+            }
+        }
+        Ok(plan)
     }
 
     /// **The end of an encode pass** ([`EncodeTail`]): the output norm of the last row into the
@@ -20538,7 +20765,13 @@ impl ScheduleEngine {
                         .transpose()
                         .and_then(|write| {
                             self.stream_ngram_plan(&stream.ngram, count, &ngram_runs)
-                                .map(|ngram| write.into_iter().chain(ngram).collect::<Vec<_>>())
+                                .map(|ngram| {
+                                    write
+                                        .into_iter()
+                                        .chain(ngram)
+                                        .chain(self.save_ngram_rows(verify, scratch))
+                                        .collect::<Vec<_>>()
+                                })
                         }),
                     _ => Ok(Vec::new()),
                 };
@@ -20709,6 +20942,18 @@ impl ScheduleEngine {
                             block_keys_at: (KV_BLOCK_POSITIONS * cache_row * 2) as u32,
                         },
                     ));
+                    // **a verify pass saves its shadow runs' raw keys for the commit** (the ring of a run kept in part)
+                    if let (Some(verify), Some((saved, stream_saved))) = (
+                        verify.filter(|verify| verify.saved_rows > 0),
+                        self.stream_saved(),
+                    ) {
+                        plan.push(copy_dispatch(
+                            saved + stream_saved.key(attention_index, verify.saved_base) as u64,
+                            at.keys,
+                            verify.saved_rows * stream_saved.key_row,
+                            true,
+                        ));
+                    }
                 }
                 // the readers' masks, every row's (ADR-0068 §9): none where no row selects, every block then read
                 let masks = index_pass

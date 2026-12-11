@@ -12,7 +12,8 @@ use super::executor;
 use super::vision_card_tests::{Host, Resident, argmax};
 use tenta_device::plugin::hosting::TrustedModelTransport;
 use tenta_device::plugin::repr::{
-    BatchedStepRepr, PrecisionRoleRepr, PrefillChunkInput, SideRowKey, precision_role,
+    BatchedStepRepr, CommitVerifiedRepr, PrecisionRoleRepr, PrefillChunkInput, SideRowKey,
+    VerifyRunInput, precision_role,
 };
 use tenta_pool_runtime::side_rows::NgramSideRows;
 use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
@@ -59,8 +60,8 @@ struct Loaded {
     prompts: Vec<Vec<u32>>,
 }
 
-/// The model loaded under `plan` (`None` loads with no plan: the exact delta rule).
-fn load(plan: Option<Vec<PrecisionRoleRepr>>) -> Option<Loaded> {
+/// The model loaded under `plan` (`None` loads with no plan: the exact delta rule) for a window of `context` positions.
+fn load(plan: Option<Vec<PrecisionRoleRepr>>, context: u64) -> Option<Loaded> {
     let file = std::path::PathBuf::from(tenta_test_models::path(
         "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
     ));
@@ -87,7 +88,7 @@ fn load(plan: Option<Vec<PrecisionRoleRepr>>) -> Option<Loaded> {
     let text = host.load_spanning(
         produced.manifest(),
         &snapshot,
-        2048,
+        context,
         vocabulary as u64 * 4,
         SEATS as u32,
         crate::kernels::working::CHUNK_TOKENS as u64,
@@ -275,7 +276,7 @@ impl Loaded {
 fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load(None) else {
+    let Some(mut loaded) = load(None, 2_048) else {
         return;
     };
     let lengths: Vec<usize> = loaded.prompts.iter().map(Vec::len).collect();
@@ -376,7 +377,7 @@ const PACKED_ORDER: [usize; SEATS] = [5, 2, 7, 0, 3, 6, 1, 4];
 fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes() {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load(None) else {
+    let Some(mut loaded) = load(None, 2_048) else {
         return;
     };
     let chunk = crate::kernels::working::CHUNK_TOKENS;
@@ -527,7 +528,7 @@ fn digest(row: &[f32]) -> u64 {
 fn qwen4_rows_under_the_acquire_walk_are_the_rows_with_every_acquire_kept() {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load(None) else {
+    let Some(mut loaded) = load(None, 2_048) else {
         return;
     };
     let lengths: Vec<usize> = loaded.prompts.iter().map(Vec::len).collect();
@@ -632,7 +633,7 @@ fn qwen4_greedy_picks_are_the_oracles() {
     let mut picks: Vec<Vec<u32>> = Vec::with_capacity(2 * ORACLE_PROMPTS);
     for (road, plan) in [("exact", None), ("split", Some(vec![split]))] {
         executor::reset();
-        let Some(mut loaded) = load(plan) else {
+        let Some(mut loaded) = load(plan, 2_048) else {
             return;
         };
         for slot in 0..ORACLE_PROMPTS {
@@ -829,7 +830,7 @@ fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         PrecisionRoleRepr::NATIVE,
         [0; 4],
     );
-    let Some(mut loaded) = load(Some(vec![split])) else {
+    let Some(mut loaded) = load(Some(vec![split]), 2_048) else {
         return;
     };
     let chunk: Vec<u32> = loaded.prompts[7]
@@ -928,3 +929,278 @@ const CUT_CHUNK: usize = 200;
 
 /// The decode steps of the seat beside the cut chunk: more than its segments.
 const CUT_DECODES: usize = 64;
+
+/// Tokens a verify run of [`qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record`] carries.
+const VERIFY_RUN: usize = 8;
+
+/// Plain steps that follow each commit there.
+const AFTER_COMMIT: usize = 3;
+
+/// Prompt lengths of the verify test's seats: one alone, three batched, their ends at every place of a four-position
+/// index block (the ring a commit writes), every row past the sparse attention's dense rows (`qsa::DENSE_LAST_POSITION`,
+/// 2,050), so every row selects its blocks by the keys the rings close.
+const VERIFY_PROMPTS: [usize; 3] = [2_101, 2_098, 2_107];
+
+impl Loaded {
+    /// Seat `slot` cut to nothing and `prompt` prefilled one chunk a call, answering the prompt's last row.
+    fn prompt_chunks(&mut self, slot: usize, prompt: &[u32]) -> Vec<f32> {
+        self.side.release(slot as u32);
+        self.host.fresh_seat(&self.text, slot as u32, 4_096);
+        let chunk = crate::kernels::working::CHUNK_TOKENS;
+        let mut last = Vec::new();
+        for (at, tokens) in prompt.chunks(chunk).enumerate() {
+            last = self.chunk_call(&[(
+                slot,
+                (at * chunk) as u64,
+                tokens.to_vec(),
+                prompt.len() as u64,
+            )]);
+        }
+        last.pop().expect("the prompt's row")
+    }
+
+    /// **One `verify_rows` word of `runs`** (slot, first position, tokens), its side rows staged as serving stages a
+    /// verify's, answering every row.
+    fn verify(&mut self, runs: &[(usize, u64, Vec<u32>)]) -> Vec<Vec<f32>> {
+        let keys: Vec<SideRowKey> = runs
+            .iter()
+            .flat_map(|(slot, first, tokens)| {
+                tokens
+                    .iter()
+                    .enumerate()
+                    .map(move |(at, token)| SideRowKey {
+                        slot: *slot as u32,
+                        token: *token,
+                        position: first + at as u64,
+                    })
+            })
+            .collect();
+        let staged = self.side.stage_verify(&keys).expect("the side rows");
+        let seat = self.host.seat(&self.text, 0);
+        self.host
+            .adapter
+            .stage_side_rows(&seat, &staged)
+            .expect("staged");
+        let inputs: Vec<VerifyRunInput<'_>> = runs
+            .iter()
+            .map(|(slot, first, tokens)| VerifyRunInput {
+                slot: *slot as u32,
+                first_position: *first,
+                tokens,
+            })
+            .collect();
+        let mut rows = vec![vec![0.0_f32; self.vocabulary]; keys.len()];
+        {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            self.host
+                .adapter
+                .verify_rows(self.text.executable, &seat, &inputs, &mut views)
+                .expect("a verify");
+        }
+        rows
+    }
+
+    /// What later reads use of seat `slot`'s routed-stream record at `positions` held: its n-gram history and its
+    /// sparse layers' open ring slots.
+    fn record(&mut self, slot: usize, positions: usize) -> Vec<f32> {
+        let seat = self.host.seat(&self.text, slot as u32);
+        executor::backend().stream_record_for_a_test(&seat, positions)
+    }
+
+    /// The verify's runs on `commits` (slot, kept) committed, and the side rows' records with them.
+    fn commit(&mut self, commits: &[(usize, usize)]) {
+        let reprs: Vec<CommitVerifiedRepr> = commits
+            .iter()
+            .map(|(slot, kept)| CommitVerifiedRepr {
+                struct_size: std::mem::size_of::<CommitVerifiedRepr>(),
+                slot: *slot as u32,
+                reserved: 0,
+                kept: *kept as u64,
+            })
+            .collect();
+        let seat = self.host.seat(&self.text, 0);
+        self.host
+            .adapter
+            .commit_verified(&seat, &reprs)
+            .expect("committed");
+        for (slot, kept) in commits {
+            self.side.commit_kept(*slot as u32, *kept);
+        }
+    }
+}
+
+/// **A routed stream's verify answers its plain steps' rows, and a commit of any part of its run leaves the record
+/// those plain steps leave** (group 22 on the routed stream: the n-gram history and the sparse layers' rings walk the
+/// shadow, and a commit of part of a run replays the history and writes the open block's ring).
+///
+/// Each seat holds a prompt of about 2,100 tokens (past the dense rows, its end at every place of a four-position index
+/// block) and is stepped
+/// plainly [`VERIFY_RUN`] + [`AFTER_COMMIT`] greedy tokens as the reference. Then, for every `kept` of 0 to
+/// [`VERIFY_RUN`], the seat is prefilled again and verifies a run of [`VERIFY_RUN`] tokens whose first `kept` are the
+/// reference's and the rest other tokens (a draft rejected after them), commits `kept`, and steps [`AFTER_COMMIT`]
+/// reference tokens on: every verify row of a kept token and every step after the commit is the reference's row, and
+/// the committed record's n-gram history and open ring slots are the record of `kept` plain steps, bit for bit (a
+/// ring's keys reach a row only through the blocks it selects, which a wrong key seldom moves). Alone on one seat, and three seats in one verify word (each keeping another count) and one step word.
+///
+/// **Mutation caught:** a verify run's n-gram rows each convolved alone over the seat's own history (its rows chain
+/// wrong and a rejected row stays in the history), a run's index keys written into the seat's own ring, a commit that
+/// keeps the n-gram history or the ring of the rows it did not keep, or keeps none of the ones it did.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None, 4_096) else {
+        return;
+    };
+    let vocabulary = loaded.vocabulary as u32;
+    let prompts: Vec<Vec<u32>> = VERIFY_PROMPTS
+        .iter()
+        .enumerate()
+        .map(|(slot, length)| {
+            (0..)
+                .flat_map(|at| loaded.prompts[(slot + at) % SEATS].clone())
+                .take(*length)
+                .collect()
+        })
+        .collect();
+    // ---- the reference: plain steps --------------------------------------------------------------
+    let mut tokens: Vec<Vec<u32>> = Vec::new();
+    let mut reference: Vec<Vec<Vec<f32>>> = Vec::new();
+    // each seat's record after its prompt and after each of the run's steps
+    let mut records: Vec<Vec<Vec<f32>>> = Vec::new();
+    for (slot, prompt) in prompts.iter().enumerate() {
+        let row = loaded.prompt_chunks(slot, prompt);
+        assert!(
+            row.iter().all(|value| value.is_finite()),
+            "a row of numbers"
+        );
+        let mut token = argmax(&row);
+        let mut seat_tokens = Vec::new();
+        let mut rows = Vec::new();
+        let mut seat_records = vec![loaded.record(slot, prompt.len())];
+        for step in 0..VERIFY_RUN + AFTER_COMMIT {
+            seat_tokens.push(token);
+            let row = loaded
+                .steps(&[(slot, token, (prompt.len() + step) as u64)])
+                .pop()
+                .expect("a row");
+            token = argmax(&row);
+            rows.push(row);
+            if step < VERIFY_RUN {
+                seat_records.push(loaded.record(slot, prompt.len() + step + 1));
+            }
+        }
+        tokens.push(seat_tokens);
+        reference.push(rows);
+        records.push(seat_records);
+    }
+    println!("qwen4 stream verify reference tokens={tokens:?}");
+    // a run whose first `kept` tokens are the reference's and the rest a draft rejected after them
+    let run_of = |slot: usize, kept: usize| -> Vec<u32> {
+        (0..VERIFY_RUN)
+            .map(|at| {
+                let token = tokens[slot][at];
+                if at < kept {
+                    token
+                } else {
+                    (token + 7_919 + at as u32) % vocabulary
+                }
+            })
+            .collect()
+    };
+    let mut verify_rows = 0;
+    let mut verify_differing = 0;
+    let mut after_rows = 0;
+    let mut after_differing = 0;
+    let mut record_values = 0;
+    let mut record_differing = 0;
+    for kept in 0..=VERIFY_RUN {
+        for seats in [1_usize, 3] {
+            // each seat of a batched word keeps another count
+            let kept_of = |slot: usize| (kept + 3 * slot) % (VERIFY_RUN + 1);
+            for (slot, prompt) in prompts.iter().enumerate().take(seats) {
+                loaded.prompt_chunks(slot, prompt);
+            }
+            let runs: Vec<(usize, u64, Vec<u32>)> = (0..seats)
+                .map(|slot| {
+                    (
+                        slot,
+                        prompts[slot].len() as u64,
+                        run_of(slot, kept_of(slot)),
+                    )
+                })
+                .collect();
+            let rows = loaded.verify(&runs);
+            for slot in 0..seats {
+                for at in 0..kept_of(slot) {
+                    verify_rows += 1;
+                    let difference = differing(&rows[slot * VERIFY_RUN + at], &reference[slot][at]);
+                    if difference > 0 {
+                        println!(
+                            "qwen4 stream verify seats={seats} slot={slot} kept={} row={at} differing={difference}",
+                            kept_of(slot)
+                        );
+                    }
+                    verify_differing += usize::from(difference > 0);
+                }
+            }
+            let commits: Vec<(usize, usize)> =
+                (0..seats).map(|slot| (slot, kept_of(slot))).collect();
+            loaded.commit(&commits);
+            for (slot, prompt) in prompts.iter().enumerate().take(seats) {
+                let kept = kept_of(slot);
+                let record = loaded.record(slot, prompt.len() + kept);
+                record_values += record.len();
+                let difference = differing(&record, &records[slot][kept]);
+                if difference > 0 {
+                    println!(
+                        "qwen4 stream verify seats={seats} slot={slot} kept={kept} record_differing={difference}"
+                    );
+                }
+                record_differing += usize::from(difference > 0);
+            }
+            for step in 0..AFTER_COMMIT {
+                let steps: Vec<(usize, u32, u64)> = (0..seats)
+                    .map(|slot| {
+                        let at = kept_of(slot) + step;
+                        (slot, tokens[slot][at], (prompts[slot].len() + at) as u64)
+                    })
+                    .collect();
+                let rows = loaded.steps(&steps);
+                for (slot, row) in rows.iter().enumerate() {
+                    after_rows += 1;
+                    let at = kept_of(slot) + step;
+                    let difference = differing(row, &reference[slot][at]);
+                    if difference > 0 {
+                        println!(
+                            "qwen4 stream verify seats={seats} slot={slot} kept={} after={step} differing={difference}",
+                            kept_of(slot)
+                        );
+                    }
+                    after_differing += usize::from(difference > 0);
+                }
+            }
+        }
+    }
+    println!(
+        "qwen4 stream verify rows={verify_rows} differing={verify_differing} after_commit rows={after_rows} \
+         differing={after_differing} records={} values={record_values} differing={record_differing}",
+        (VERIFY_RUN + 1) * 4
+    );
+    assert_eq!(
+        verify_differing, 0,
+        "a verify row differs from its plain step"
+    );
+    assert_eq!(
+        record_differing, 0,
+        "a committed record differs from the plain steps' record"
+    );
+    assert_eq!(
+        after_differing, 0,
+        "a step after a commit differs from the plain steps' step"
+    );
+    drop(loaded);
+    executor::reset();
+}
