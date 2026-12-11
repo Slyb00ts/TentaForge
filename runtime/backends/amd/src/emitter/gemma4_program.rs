@@ -1630,6 +1630,15 @@ pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
 pub(crate) const GEMMA4_DEEP_FROM_POSITIONS: u32 = 8192;
 /// gfx1201's units of the deep walk (kernel-forge's `GEMMA4_DEEP_UNITS`).
 pub(crate) const GEMMA4_DEEP_UNITS: u32 = 16;
+/// **gfx1201's units of the 31B's full layers' eight-bit prompt walk past the depth** (kernel-forge's
+/// `GEMMA4_PRODUCTS_DEEP_UNITS`, 2026-12-11): the FP8 prompt mode's walk
+/// ([`Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products`]) keeps its eight units past
+/// [`GEMMA4_DEEP_FROM_POSITIONS`], half the deep walk's workgroups a tile, each walking twice its ranges. One wave of one
+/// layer at 130,560 positions took 20.93 ms where sixteen units took 27.54, at 65,280 11.09 against 14.34, at 32,512 5.82
+/// against 6.07 (diagnostic, `evidence/TF-P02-104/amd-gemma4-prompt-walk-units-20261211.md`). A row's units are a
+/// function of its own length, so a row alone answers its bits in any wave; the decode programs and the exact walk keep
+/// [`GEMMA4_DEEP_UNITS`].
+pub(crate) const GEMMA4_PRODUCTS_DEEP_UNITS: u32 = 8;
 
 /// gfx1201's pairs (kernel-forge's `GEMMA4_FULL_WALK_PAIRS`, emitted into the program).
 pub(crate) const GEMMA4_FULL_WALK_PAIRS: u32 = 4;
@@ -1984,6 +1993,13 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
         };
         return match kernel.tiled_shape() {
             Some(shape) => shape.key_heads * groups,
+            None => 0,
+        };
+    }
+    // (the eight-bit prompt walk: its key heads times its own units)
+    if matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products) {
+        return match kernel.over_half().tiled_shape() {
+            Some(shape) => shape.key_heads * GEMMA4_PRODUCTS_DEEP_UNITS,
             None => 0,
         };
     }

@@ -3472,6 +3472,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GEMMA4_DEEP_UNITS",
         },
         HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_PRODUCTS_DEEP_UNITS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_PRODUCTS_DEEP_UNITS",
+        },
+        HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_FULL_GROUP_SEGMENT as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_FULL_GROUP_SEGMENT",

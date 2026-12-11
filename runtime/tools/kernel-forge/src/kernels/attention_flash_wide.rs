@@ -876,6 +876,21 @@ const _: () = assert!(
         && GEMMA4_DEEP_UNITS / GEMMA4_FULL_WALK_PAIRS <= 4
 );
 
+/// **Units of the 31B's full layers' eight-bit prompt walk past [`GEMMA4_DEEP_FROM_POSITIONS`]** (gfx1201's row of the
+/// AMD backend's `GEMMA4_PRODUCTS_DEEP_UNITS`, 2026-12-11): the FP8 prompt mode's walk keeps its eight units past the
+/// depth, so a 256-row prompt wave is half the workgroups of the deep walk's, each walking twice its ranges. One wave of
+/// one layer at 130,560 positions took 20.93 ms where sixteen units took 27.54 (65,280: 11.09 against 14.34; 32,512: 5.82
+/// against 6.07), diagnostic, `evidence/TF-P02-104/amd-gemma4-prompt-walk-units-20261211.md`. The decode programs and the
+/// exact walk keep [`GEMMA4_DEEP_UNITS`] (a lone decode row walks its keys by sixteen chains).
+pub const GEMMA4_PRODUCTS_DEEP_UNITS: usize = 8;
+const _: () = assert!(
+    (GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS)
+        .is_multiple_of(GEMMA4_PRODUCTS_DEEP_UNITS)
+        && GEMMA4_PRODUCTS_DEEP_UNITS
+            .is_multiple_of(GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS)
+        && GEMMA4_PRODUCTS_DEEP_UNITS <= GEMMA4_DEEP_UNITS
+);
+
 /// **Rows of a wave Gemma 4's spread walk publishes its workgroups' sums for** (the engine's `GEMMA4_WAVE_ROWS`).
 pub const GEMMA4_SPREAD_ROWS: usize = 256;
 
@@ -1010,7 +1025,14 @@ pub fn write_gemma4_shared_attention_fp8_products(shape: Gemma4Attention) -> Str
         shape == GEMMA4_SHARED_SHAPE,
         "the eight-bit shared walk is written for the 31B's full layers"
     );
-    emit_body(shape.geometry(), false, true, true, true, false, true)
+    // (its own units past the depth: [`GEMMA4_PRODUCTS_DEEP_UNITS`])
+    let mut geometry = shape.geometry();
+    if let Some(walk) = geometry.walk.as_mut()
+        && let Some(deep) = walk.deep.as_mut()
+    {
+        deep.units = GEMMA4_PRODUCTS_DEEP_UNITS;
+    }
+    emit_body(geometry, false, true, true, true, false, true)
 }
 
 /// The kernel-forge name and source file of [`write_gemma4_shared_attention_fp8_products`].
