@@ -182,6 +182,48 @@ impl Loaded {
         rows
     }
 
+    /// **One `prefill_rows` call of `chunks`** (slot, first position, tokens, prompt end), in the order given, their side
+    /// rows staged first: a chunk decides where it ends its prompt, and each deciding chunk's row is answered in order.
+    fn chunk_call(&mut self, chunks: &[(usize, u64, Vec<u32>, u64)]) -> Vec<Vec<f32>> {
+        let keys: Vec<SideRowKey> = chunks
+            .iter()
+            .flat_map(|(slot, first, tokens, _)| {
+                tokens
+                    .iter()
+                    .enumerate()
+                    .map(move |(at, token)| SideRowKey {
+                        slot: *slot as u32,
+                        token: *token,
+                        position: first + at as u64,
+                    })
+            })
+            .collect();
+        let histories = self.stage(&keys);
+        let inputs: Vec<PrefillChunkInput<'_>> = chunks
+            .iter()
+            .map(|(slot, first, tokens, end)| PrefillChunkInput {
+                slot: *slot as u32,
+                decides: first + tokens.len() as u64 == *end,
+                decode_row: false,
+                first_position: *first,
+                tokens,
+                prompt_end: *end,
+            })
+            .collect();
+        let deciding = inputs.iter().filter(|input| input.decides).count();
+        let mut rows = vec![vec![0.0_f32; self.vocabulary]; deciding];
+        let seat = self.host.seat(&self.text, 0);
+        {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            self.host
+                .adapter
+                .prefill_rows(self.text.executable, &seat, &inputs, &mut views)
+                .expect("a prefill");
+        }
+        self.side.commit(histories);
+        rows
+    }
+
     /// One `step_rows` word of `steps` (slot, token, position), its side rows staged first, answering every row.
     fn steps(&mut self, steps: &[(usize, u32, u64)]) -> Vec<Vec<f32>> {
         let keys: Vec<SideRowKey> = steps
@@ -306,6 +348,153 @@ fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
             "a decode row inside a step of {count} rows"
         );
     }
+    drop(loaded);
+    executor::reset();
+}
+
+/// Positions a long prompt of [`qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes`] takes, a seat a slot.
+const LONG_PROMPTS: [usize; SEATS] = [700, 300, 1_000, 520, 1_300, 260, 900, 600];
+
+/// The order the packed calls name the seats in: none in slot order.
+const PACKED_ORDER: [usize; SEATS] = [5, 2, 7, 0, 3, 6, 1, 4];
+
+/// **Several seats' whole prompt chunks run as one pass, each seat's rows its own** (the routed-stream model's packed
+/// pass, `schedule::PACKED_PROMPT_ROWS`): eight seats hold prompts of 260 to 1,300 tokens. Alone, each is prefilled one
+/// 256-token chunk a call and stepped [`STEPS`] greedy tokens. Then every seat is cut back and the prompts are prefilled
+/// round by round, each round one call of every seat's next chunk named out of slot order: the first round's eight
+/// whole chunks are one 2,048-row pass, the later rounds' whole chunks passes of four and two at positions 256 to 1,024
+/// beside tails of 4 to 276 tokens; then the same steps run. Every prompt row and every decode row after it is its lone
+/// run's, bit for bit.
+///
+/// **Mutation caught:** the routed block run in sub-passes of 256 rows under a wider pass (the shared expert gated by
+/// another sub-pass's logit: every prompt and decode row differed, 1,986,559 of 1,986,560 prompt values), a plan past
+/// one submission's arena (refused at the first round), a packed run read at another run's rows or positions, a
+/// recurrence or key cache written over a neighbour's (each seat's next decode rows read the state and keys its packed
+/// chunks left).
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None) else {
+        return;
+    };
+    let chunk = crate::kernels::working::CHUNK_TOKENS;
+    // a long prompt: the questions' tokens one after another, from the slot's own question on
+    let prompts: Vec<Vec<u32>> = (0..SEATS)
+        .map(|slot| {
+            (0..)
+                .flat_map(|at| loaded.prompts[(slot + at) % SEATS].clone())
+                .take(LONG_PROMPTS[slot])
+                .collect()
+        })
+        .collect();
+    let chunks_of = |slot: usize| -> Vec<(usize, u64, Vec<u32>, u64)> {
+        prompts[slot]
+            .chunks(chunk)
+            .enumerate()
+            .map(|(at, tokens)| {
+                (
+                    slot,
+                    (at * chunk) as u64,
+                    tokens.to_vec(),
+                    prompts[slot].len() as u64,
+                )
+            })
+            .collect()
+    };
+    let fresh = |loaded: &mut Loaded, slot: usize| {
+        loaded.side.release(slot as u32);
+        loaded.host.fresh_seat(&loaded.text, slot as u32, 2_048);
+    };
+    let run_steps = |loaded: &mut Loaded, slot: usize, first: u32| -> (Vec<u32>, Vec<Vec<f32>>) {
+        let mut token = first;
+        let mut tokens = Vec::with_capacity(STEPS);
+        let mut rows = Vec::with_capacity(STEPS);
+        for step in 0..STEPS {
+            tokens.push(token);
+            let row = loaded
+                .steps(&[(slot, token, (prompts[slot].len() + step) as u64)])
+                .into_iter()
+                .next()
+                .expect("a row");
+            token = argmax(&row);
+            rows.push(row);
+        }
+        (tokens, rows)
+    };
+    // ---- alone: one chunk a call --------------------------------------------------------------
+    let mut alone_prompt = Vec::with_capacity(SEATS);
+    let mut alone_decode = Vec::with_capacity(SEATS);
+    let mut alone_tokens = Vec::with_capacity(SEATS);
+    for slot in 0..SEATS {
+        fresh(&mut loaded, slot);
+        let mut last = Vec::new();
+        for piece in chunks_of(slot) {
+            last = loaded.chunk_call(std::slice::from_ref(&piece));
+        }
+        let row = last.into_iter().next().expect("the prompt's row");
+        assert!(
+            row.iter().all(|value| value.is_finite()),
+            "a row of numbers"
+        );
+        let (tokens, rows) = run_steps(&mut loaded, slot, argmax(&row));
+        alone_prompt.push(row);
+        alone_tokens.push(tokens);
+        alone_decode.push(rows);
+    }
+    println!("qwen4 packed-pass greedy tokens alone={alone_tokens:?}");
+    // ---- packed: one call a round, every seat's next chunk, out of slot order ------------------
+    for slot in 0..SEATS {
+        fresh(&mut loaded, slot);
+    }
+    let mut packed_prompt: Vec<Option<Vec<f32>>> = vec![None; SEATS];
+    let rounds = LONG_PROMPTS
+        .iter()
+        .map(|length| length.div_ceil(chunk))
+        .max()
+        .unwrap_or(0);
+    for round in 0..rounds {
+        let call: Vec<(usize, u64, Vec<u32>, u64)> = PACKED_ORDER
+            .iter()
+            .filter_map(|slot| chunks_of(*slot).into_iter().nth(round))
+            .collect();
+        let deciding: Vec<usize> = call
+            .iter()
+            .filter(|(_, first, tokens, end)| first + tokens.len() as u64 == *end)
+            .map(|(slot, ..)| *slot)
+            .collect();
+        let whole = call
+            .iter()
+            .filter(|(_, _, tokens, _)| tokens.len() == chunk)
+            .count();
+        println!(
+            "qwen4 packed round={round} chunks={} whole={whole} deciding={deciding:?}",
+            call.len()
+        );
+        for (slot, row) in deciding.iter().zip(loaded.chunk_call(&call)) {
+            packed_prompt[*slot] = Some(row);
+        }
+    }
+    let mut prompt_differing = 0;
+    let mut decode_differing = 0;
+    for slot in 0..SEATS {
+        let row = packed_prompt[slot].take().expect("every prompt decided");
+        prompt_differing += differing(&row, &alone_prompt[slot]);
+        for step in 0..STEPS {
+            let rows = loaded.steps(&[(
+                slot,
+                alone_tokens[slot][step],
+                (prompts[slot].len() + step) as u64,
+            )]);
+            decode_differing += differing(&rows[0], &alone_decode[slot][step]);
+        }
+    }
+    println!(
+        "qwen4 packed-pass prompt_differing={prompt_differing} decode_differing={decode_differing}"
+    );
+    assert_eq!(prompt_differing, 0, "a prompt row of a packed pass");
+    assert_eq!(decode_differing, 0, "a decode row after a packed pass");
     drop(loaded);
     executor::reset();
 }

@@ -3054,6 +3054,8 @@ struct ScriptedSteps {
     drafting_told: Vec<(u32, bool)>,
     /// How many times the runtime asked for a coordinated probe ([`ModelStepExecutor::reprobe`]).
     reprobes: u32,
+    /// Times the round clock was restarted ([`crate::execute::ModelStepExecutor::restart_round_clock`]).
+    round_clock_restarts: u32,
     /// **Prompt chunks written while the card lacked their room** (the backend's own spill of the live seat inside a
     /// step, which the scripted backend only counts).
     live_spills: usize,
@@ -3601,6 +3603,7 @@ impl ScriptedSteps {
             break_even: None,
             drafting_told: Vec::new(),
             reprobes: 0,
+            round_clock_restarts: 0,
             misses_publications: false,
             snapshot_pages: None,
             snapshot_grid: PREFILL_CHUNK,
@@ -4768,6 +4771,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn reprobe(&mut self) {
         self.reprobes += 1;
+    }
+
+    fn restart_round_clock(&mut self) {
+        self.round_clock_restarts += 1;
     }
 
     fn draft_break_even(&self) -> Option<crate::concurrent::DraftBreakEven> {
@@ -18244,6 +18251,40 @@ fn two_requests_are_in_flight_at_once_and_the_scheduler_alternates_them() {
 /// **Mutation.** Make `ExecutorFlowRuntime::declared_concurrency` return a constant `2` instead of
 /// reading `request_slots.end()`: the second seat is granted, both requests run on one cursor, and
 /// this test fails on the refusal it no longer gets.
+/// **A request seated after the loop had no live seat restarts the round clock, and one seated beside a live
+/// request does not** (a lone Gemma 4 31B request 10 s after the one before it, 2026-12-11: its first round's interval
+/// held the 10 s, verify was priced at seconds a token, and it drafted 14 rounds where a cold one drafted 121): two
+/// requests one after the other each restart it at their seating; a second seated while the first is live leaves the
+/// first's rounds as they run.
+///
+/// **Mutation caught.** No restart at the seating: the first count is zero. A restart at every seating: the seating
+/// beside a live request counts.
+#[test]
+fn a_seating_after_an_idle_loop_restarts_the_round_clock() {
+    let mut world = ConcurrentWorld::over(
+        ScriptedSteps::new(Vec::new()).holding(vec![vec![0, 1, 6], vec![0, 1, 6]]),
+    )
+    .expect("a two-seat world");
+    run_one(&mut world, &generation()).expect("the first request is answered");
+    run_one(&mut world, &generation()).expect("the second request is answered");
+    assert_eq!(
+        world.steps.borrow().round_clock_restarts,
+        2,
+        "a request seated after the loop had no live seat kept the idle round"
+    );
+    world.seat(&generation()).expect("a live request");
+    let restarts = world.steps.borrow().round_clock_restarts;
+    assert_eq!(restarts, 3, "the first seating of the pair restarts it");
+    world
+        .seat(&generation())
+        .expect("a second request beside the live one");
+    assert_eq!(
+        world.steps.borrow().round_clock_restarts,
+        restarts,
+        "a seating beside a live request restarted the round clock"
+    );
+}
+
 #[test]
 fn a_second_seat_is_refused_by_a_backend_that_declared_one() {
     let mut world =

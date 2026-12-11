@@ -1832,6 +1832,11 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// left (8 clients after 32 on one R9700 ran Gemma 4 31B plain at 213 tok/s where 8 alone drafted at 230 to 236).
     fn reprobe(&mut self) {}
 
+    /// **A request is seated after the loop had no live seat**: the round the last dispatch opened spans the idle time
+    /// before this request and is no price of a round, so it is dropped unrecorded and the next dispatch opens a fresh
+    /// one. Nothing by default.
+    fn restart_round_clock(&mut self) {}
+
     /// **Whether the plain price has gone [`PLAIN_REFRESH_ROUNDS`] verify rounds without a new
     /// sample**: the round gate then runs one plain round, which measures it again.
     fn plain_price_stale(&self) -> bool {
@@ -3747,6 +3752,15 @@ impl fmt::Debug for AdapterModelStepExecutor {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl AdapterModelStepExecutor {
+    /// The mean seconds of a plain round of `seats` seats, as the round clock priced it.
+    #[cfg(test)]
+    pub(crate) fn plain_round_seconds_for_test(&self, seats: usize) -> Option<f64> {
+        self.plain_costs
+            .get(&seats)
+            .and_then(CostFit::mean)
+            .map(|(_, seconds)| seconds)
+    }
+
     /// **[`ModelStepExecutor::decode_batched`]'s pass over `steps`**, none of which anything held answers: the
     /// device's picks or rows for every step, by the roads the backend offers.
     fn dispatch_batched(&mut self, steps: &[BatchedStep]) -> ServingResult<usize> {
@@ -9820,6 +9834,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 || self.plain_rounds_since_verify
                     >= (ROUND_PROBE_PLAIN_ROUNDS * self.probe_backoff)
                         .max(self.probe_budget_rounds()))
+    }
+
+    fn restart_round_clock(&mut self) {
+        // (the commits a verify round owed are still sent and timed with the next round; only the interval is forgotten)
+        self.round = None;
+        self.last_verify_key = None;
     }
 
     fn reprobe(&mut self) {
@@ -30037,6 +30057,14 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // chunk to `HEAD_TOKENS` — or the configured chunk for an engine that does not say. The first
         // version added a whole chunk to every prompt, and a one-shot run whose cache is cut for
         // exactly its reach was refused before it started.
+        // **a request seated after the loop had no live seat opens a fresh round clock**: the round the last dispatch
+        // opened spans the idle time, and recorded as a verify round it priced verify at seconds a token (a lone Gemma 4
+        // 31B hit 10 s after the request before it drafted 14 rounds where the cold one drafted 121)
+        if !self.any_seat_live()
+            && let Ok(mut executor) = self.executor.try_borrow_mut()
+        {
+            executor.restart_round_clock();
+        }
         self.set_active(plan.slot, true);
         // **the prefix this request comes back for is marked before any room is asked** (the review of b8564ebed: on
         // the warm-seat road the ring's drop ran before the mark, and a prompt diverging inside its prefix's last grid

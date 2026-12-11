@@ -10137,6 +10137,9 @@ mod chained_side_rows;
 /// ABI 49 group 43 seat images through the adapter: export, import, a miss and a dry pool.
 mod seat_images;
 
+/// The round clock restarts where a request is seated after the loop had no live seat.
+mod round_clock;
+
 /// **A capped draw is the device's where its picks apply the cap, and the host's from the row where they do not**
 /// (ABI 71, `sampled-soft-cap`; ADR-0016 amendment of 2026-12-02, decision 8): over a fixture that declares the
 /// predicate, a seat drawing under a soft-cap is answered the device's sampled pick, `SampledPickRepr::of_row` of the

@@ -197,19 +197,28 @@ pub(crate) fn graph_parts(
     };
     let mut parts =
         vec![priced(decode_graph_nodes(shape, counted, rows, plan_rows)); rows as usize];
-    // the verify graphs where the engine verifies, each at the widest verify graph's nodes: a verify pass is a decode
-    // pass of its rows to the products, the attention and the head, its recurrences and the indexer's opening one launch
-    // of each a run group, as a decode pass's of one piece
     if limits.verify_lanes > 0 {
-        let verify = priced(decode_graph_nodes(
-            shape,
-            counted,
-            VERIFY_GRAPH_ROWS,
-            plan_rows,
-        ));
+        let verify = priced(verify_graph_nodes(shape, limits, target));
         parts.extend(std::iter::repeat_n(verify, VERIFY_GRAPHS));
     }
     parts
+}
+
+/// **The nodes a verify graph is priced at**: the decode graph's of [`VERIFY_GRAPH_ROWS`] rows. A verify pass is a decode
+/// pass of its rows to the products, the attention and the head, its recurrences and the indexer's opening one launch of
+/// each a run group, as a decode pass's of one piece; the verify card test holds a recorded verify graph within it.
+#[must_use]
+pub(crate) fn verify_graph_nodes(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+    target: Option<Target>,
+) -> u64 {
+    let e = &shape.engine;
+    let counted = target.unwrap_or(Target::Sm86);
+    let plan_rows =
+        crate::engine::flash_decode_plan(counted, e.head_dim, e.q_heads, e.kv_heads, limits)
+            .map_or(1, |plan| plan.rows);
+    decode_graph_nodes(shape, counted, VERIFY_GRAPH_ROWS, plan_rows)
 }
 
 /// The engine's decode graph set: every recorded count pinned, none spare (`rows` counts, all priced).
@@ -503,6 +512,14 @@ impl NvidiaStreamEngine {
         (
             self.verify_graphs.recorded(),
             self.verify_graphs.eager_steps(),
+        )
+    }
+
+    /// `(the most nodes of a recorded verify graph, the nodes a verify graph is priced at)`.
+    pub(crate) fn verify_graph_nodes_figures(&self) -> (u64, u64) {
+        (
+            self.verify_graphs.most_nodes() as u64,
+            verify_graph_nodes(&self.shape, &self.limits, Some(self.target)),
         )
     }
 

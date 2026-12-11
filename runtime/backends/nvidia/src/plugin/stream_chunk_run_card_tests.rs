@@ -925,6 +925,12 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                         (1, 0),
                         "one verify graph, every lone run replayed it"
                     );
+                    // the recorded graph within the nodes the working set priced it at
+                    let (recorded, priced) = model.stream_engine().verify_graph_nodes_figures();
+                    assert!(
+                        recorded > 0 && recorded <= priced,
+                        "a verify graph of {recorded} nodes, priced at {priced}"
+                    );
                 }
                 // seats 10 to 12: one pass of runs of three, one and five rows
                 let first_seat = 1 + VERIFY_RUN as u32 + 1;

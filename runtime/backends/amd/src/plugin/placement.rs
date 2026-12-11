@@ -1316,7 +1316,7 @@ fn card_working_parts(
             };
             // **A routed-stream model's routed block and stream** (ADR-0068), cut after every other buffer
             if let (Some(moe), Some(_)) = (&shape.moe, &shape.stream) {
-                let rows = routed_rows(pass, row_seats);
+                let rows = routed_rows(pass, row_seats, true);
                 engine.extend(routed_working_bytes(moe, shape.hidden, rows));
                 engine.extend(crate::kernels::schedule::stream_working_bytes(
                     &shape,
@@ -1438,7 +1438,7 @@ fn card_working_parts(
             engine.extend(routed_working_bytes(
                 &moe,
                 shape.hidden,
-                routed_rows(pass, row_seats),
+                routed_rows(pass, row_seats, shape.stream.is_some()),
             ));
             let tables = ScheduleEngine::working_tables(
                 &shape,
@@ -3003,9 +3003,9 @@ mod tests {
             16_384 + 4_096 + 16_384 + 8_192 + 4_096 + (88 << 20)
         );
         for (seats, rows) in [(1, 256), (8, 256), (256, 256), (1_024, 256)] {
-            assert_eq!(routed_rows(CHUNK_TOKENS, seats), rows);
+            assert_eq!(routed_rows(CHUNK_TOKENS, seats, false), rows);
             assert_eq!(
-                routed_rows(8_192, seats),
+                routed_rows(8_192, seats, false),
                 rows,
                 "a long pass runs in sub-passes"
             );

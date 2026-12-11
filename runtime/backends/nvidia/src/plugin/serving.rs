@@ -2844,6 +2844,8 @@ impl<E: StepEngine> ServedModel<E> {
         // **the drafter's spare rings past the one kept go back to the card's budget** (ruling 2's trim,
         // `SPARE_RECORDS_KEPT`): another workspace of the card may want them
         let _ = self.engine.dflash_trim_spare_rings();
+        // and so does the pass scratch a chunk run left as the spare (`give_run_scratch`)
+        self.give_back_pass_scratch(false)?;
         self.trim_shared_tail()
     }
 
@@ -3362,7 +3364,7 @@ impl<E: StepEngine> ServedModel<E> {
         {
             self.engine.dflash_release(seat);
             // released for its bytes: the spare it leaves (ruling 2's hysteresis) goes back before the refit
-            self.give_back_spare_rings();
+            self.give_back_spares();
             eprintln!(
                 "tenta-backend-nvidia drafter_ring_given_back seat={seat} for_promise_of={seat}"
             );
@@ -3588,7 +3590,7 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // the promises' rings are priced and held, never made here: a promise that never streams takes no byte of `P`
         let mut rings = self.rings_for_the_promises(self.seats.longest_reach(), false, &[])?;
-        if rings.is_err() && self.give_back_spare_rings() {
+        if rings.is_err() && self.give_back_spares() {
             rings = self.rings_for_the_promises(self.seats.longest_reach(), false, &[])?;
         }
         match rings {
@@ -3646,7 +3648,7 @@ impl<E: StepEngine> ServedModel<E> {
                 // the ring is released for its bytes: its record goes back to `P` now, not left a spare (ruling 2's
                 // hysteresis would otherwise keep the refit below from seeing them, and the holder's context would end for
                 // nothing)
-                self.give_back_spare_rings();
+                self.give_back_spares();
                 eprintln!(
                     "tenta-backend-nvidia drafter_ring_given_back seat={holder} for_promise_of={seat}"
                 );
@@ -3662,7 +3664,7 @@ impl<E: StepEngine> ServedModel<E> {
         // (spare drafter rings give their records back first: a hold they alone refuse is no shortfall)
         if shortfall.is_none()
             && let Err(short) = self.hold_promises().or_else(|short| {
-                if self.give_back_spare_rings() {
+                if self.give_back_spares() {
                     self.hold_promises()
                 } else {
                     Err(short)
@@ -3772,6 +3774,21 @@ impl<E: StepEngine> ServedModel<E> {
     /// its refit. Answers whether any came back; nothing outside the one budget.
     fn give_back_spare_rings(&self) -> bool {
         self.budget.is_some() && self.engine.dflash_give_back_spare_rings().unwrap_or(0) > 0
+    }
+
+    /// **Every spare record goes back**: the drafter's spare rings and the pass scratch a chunk run left mapped as the
+    /// spare (`give_run_scratch`). A refused unmap of the scratch is said on stderr and counts nothing.
+    fn give_back_spares(&mut self) -> bool {
+        let rings = self.give_back_spare_rings();
+        let scratch = self
+            .give_back_pass_scratch(false)
+            .unwrap_or_else(|refused| {
+                eprintln!(
+                    "tenta-backend-nvidia pass_scratch_give_back=refused refusal={refused:?}"
+                );
+                false
+            });
+        rings || scratch
     }
 
     /// **The blocks a promise of `positions` asks**, at most one window's (as the seat pool caps a promise).
@@ -5586,7 +5603,7 @@ impl<E: StepEngine> ServedModel<E> {
         // road retires an id for its records' bytes (`seat_record_bytes`), so no spare is left behind (ruling 2's
         // hysteresis keeps a spare for the next take only on the roads that do not ask for the bytes)
         self.engine.dflash_release(seat);
-        self.give_back_spare_rings();
+        self.give_back_spares();
         let released = self.engine.release_slot(seat);
         released.map_err(engine_failed("engine-release-slot"))?;
         self.taken[seat] = SeatTaken::Free;
@@ -5645,7 +5662,7 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // the drafter's spare rings give their records back before the streaming rings are refused (ruling 2)
         let mut rings = self.rings_for_the_promises(longest, true, &writes)?;
-        if rings.is_err() && self.give_back_spare_rings() {
+        if rings.is_err() && self.give_back_spares() {
             rings = self.rings_for_the_promises(longest, true, &writes)?;
         }
         match rings {
@@ -5693,7 +5710,7 @@ impl<E: StepEngine> ServedModel<E> {
             let maps = map.saturating_mul(missing as u64);
             // the drafter's spare rings give their records back first (ruling 2), before the backed tail is asked
             if tenta_pool_runtime::budget_free(self.account()) < maps {
-                self.give_back_spare_rings();
+                self.give_back_spares();
             }
             if tenta_pool_runtime::budget_free(self.account()) < maps
                 && !self.plain_step_on_card()

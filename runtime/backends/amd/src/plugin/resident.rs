@@ -120,6 +120,29 @@ pub(crate) fn packed_groups_of(
     // narrower than it packs only into passes narrower than it
     split: Option<usize>,
 ) -> Vec<Vec<usize>> {
+    let lengths: Vec<usize> = lengths.into_iter().collect();
+    // **Whole chunks pack where the pass holds more than one** (a routed-stream model's packed pass,
+    // `schedule::PACKED_PROMPT_ROWS`): in powers of two of them, so a pass is never padded past its runs
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let whole_width = chunk.max(floor).next_power_of_two();
+    let whole_fits = match split {
+        Some(split) if whole_width < split => split / 2,
+        _ => pass,
+    } / whole_width.max(1);
+    if chunk > 0 && whole_fits >= 2 {
+        let whole: Vec<usize> = lengths
+            .iter()
+            .enumerate()
+            .filter(|(_, length)| **length == chunk)
+            .map(|(index, _)| index)
+            .collect();
+        let mut rest = whole.as_slice();
+        while rest.len() >= 2 {
+            let take = 1_usize << rest.len().min(whole_fits).ilog2();
+            groups.push(rest[..take].to_vec());
+            rest = &rest[take..];
+        }
+    }
     // (rows used, the pass's capacity, members)
     let mut open: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     for (index, length) in lengths.into_iter().enumerate() {
@@ -156,10 +179,12 @@ pub(crate) fn packed_groups_of(
             None => open.push((width, capacity, vec![index])),
         }
     }
-    open.into_iter()
-        .map(|(_, _, members)| members)
-        .filter(|members| members.len() > 1)
-        .collect()
+    groups.extend(
+        open.into_iter()
+            .map(|(_, _, members)| members)
+            .filter(|members| members.len() > 1),
+    );
+    groups
 }
 
 /// A little-endian `u32` at `at`, or the refusal that names what was being read.
@@ -15617,6 +15642,33 @@ mod packed_prefill_tests {
     ///
     /// **Mutation caught:** packing a full chunk with another, packing by real tokens rather than
     /// the chunk's own width (a 17-token chunk is a 32-row run), or keeping groups of one.
+    /// **Whole chunks pack in powers of two where a pass holds several** (a routed-stream model's 2,048-row pass of
+    /// 256-row chunks): eight are one pass, five a pass of four and one alone, three a pair and one alone, beside the
+    /// narrower chunks' own first fit; a pass of one chunk packs none.
+    ///
+    /// **Mutation caught:** a group of three or five whole chunks (a pass padded past its runs), a whole chunk packed
+    /// where the pass is the chunk, or a whole chunk lost from the call.
+    #[test]
+    fn whole_chunks_pack_in_powers_of_two_where_the_pass_holds_several() {
+        assert_eq!(
+            packed_groups_of([256; 8], 256, 2_048, 16, None),
+            vec![(0..8).collect::<Vec<_>>()]
+        );
+        assert_eq!(
+            packed_groups_of([256; 5], 256, 2_048, 16, None),
+            vec![vec![0, 1, 2, 3]]
+        );
+        assert_eq!(
+            packed_groups_of([256, 100, 256, 256, 40], 256, 2_048, 16, None),
+            vec![vec![0, 2], vec![1, 4]]
+        );
+        assert_eq!(
+            packed_groups_of([256; 16], 256, 2_048, 16, None),
+            vec![(0..8).collect::<Vec<_>>(), (8..16).collect::<Vec<_>>()]
+        );
+        assert!(packed_groups_of([256; 4], 256, 256, 16, None).is_empty());
+    }
+
     #[test]
     fn chunks_pack_first_fit_by_their_own_widths() {
         // widths 128, 64, -, 32, -, 128, 16, 64

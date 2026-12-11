@@ -698,6 +698,16 @@ impl DecodeGraphSet<CapturedGraph> {
         self.recorded.get(&m).map(|(graph, _)| graph.nodes())
     }
 
+    /// The most nodes of any graph recorded now (zero for none).
+    #[cfg(test)]
+    pub(crate) fn most_nodes(&self) -> usize {
+        self.recorded
+            .values()
+            .map(|(graph, _)| graph.nodes())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// **Uploads the recorded graph of `m` rows to the card on `stream`** (`cuGraphUpload`), so its next launch pays
     /// none of it; nothing where none is recorded.
     ///

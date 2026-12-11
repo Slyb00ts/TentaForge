@@ -161,8 +161,11 @@ impl<E: StepEngine> ServedModel<E> {
         self.scratch_room_for(rows)
     }
 
-    /// **The run's pass scratch given back to `P` whole** once its passes ran (never kept as a permanent part): the region
-    /// released and unmapped, back at the floor.
+    /// **The run's pass scratch released once its passes ran, kept mapped as the spare** (ruling 2's hysteresis, as
+    /// [`Self::settle_pass_scratch`] keeps it): the next run of the prompt takes it with no map. Unmapping it after every
+    /// run left the card idle 84 ms a 2,048-row pass of Qwen4-35B-A3B's 120K prompt on the GB10 (36 tails created, mapped,
+    /// unmapped and released). The spare goes back to `P` on every room road (`give_back_spares`, a promise's
+    /// [`Self::give_back_pass_scratch`]).
     ///
     /// # Errors
     /// A driver refusal of the unmap's wait.
@@ -178,7 +181,7 @@ impl<E: StepEngine> ServedModel<E> {
         };
         scratch
             .records
-            .give_pass_scratch(&mut device, false)
+            .give_pass_scratch(&mut device, true)
             .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
         Ok(())
     }

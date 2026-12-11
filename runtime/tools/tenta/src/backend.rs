@@ -1341,7 +1341,9 @@ pub(crate) struct DrafterTarget<'a> {
 /// 11.3 s to 14.1 s with calls of 512 rows and 16.0 s with 1,024 (`evidence/TF-P02-105/spark-baselines.md`). The other
 /// backends are bound by their matrix units at a chunk's width (ADR-0058 section 1: two full chunks gain about 2 %) and
 /// keep one chunk a call. Only a model whose seats cannot rewind (the hybrid engines, the ones measured) packs; a dense
-/// model's engine keeps one chunk a call.
+/// model's engine keeps one chunk a call. AMD's mixed engine packs a routed-stream model's whole chunks (Qwen4-35B-A3B
+/// on one card) into one pass of `PACKED_PROMPT_ROWS`, and a call carries that many rows
+/// (`evidence/TF-P02-140/amd-qwen4-packed-prompts-20261211.md`).
 pub(crate) fn packed_prefill_rows(
     backend: Backend,
     seats_rewind: bool,
@@ -1359,6 +1361,9 @@ pub(crate) fn packed_prefill_rows(
                 u64::from(cards),
             ))
             .unwrap_or(0)
+        }
+        Backend::Amd if !seats_rewind && shape.stream.stream_present == 1 && cards <= 1 => {
+            tenta_backend_amd::kernels::schedule::PACKED_PROMPT_ROWS
         }
         _ => 0,
     }
@@ -7612,6 +7617,30 @@ mod pass_rules_tests {
                     shape.stream.stream_present
                 );
             }
+        }
+    }
+
+    /// **AMD packs a routed-stream model's prompt chunks on one card alone** (TF-P02-140): a call carries the mixed
+    /// engine's packed pass there, and one chunk for a model without the stream block, a model whose seats rewind or a
+    /// model over two cards.
+    #[test]
+    fn amd_packs_a_routed_stream_models_chunks_on_one_card() {
+        let shape = qwen38_27b();
+        let mut stream = shape;
+        stream.stream.stream_present = 1;
+        let packed = tenta_backend_amd::kernels::schedule::PACKED_PROMPT_ROWS;
+        for (shape, rewinds, cards, rows) in [
+            (&stream, false, 1, packed),
+            (&stream, false, 2, 0),
+            (&stream, true, 1, 0),
+            (&shape, false, 1, 0),
+        ] {
+            assert_eq!(
+                packed_prefill_rows(Backend::Amd, rewinds, shape, cards),
+                rows,
+                "{} {rewinds} {cards}",
+                shape.stream.stream_present
+            );
         }
     }
 

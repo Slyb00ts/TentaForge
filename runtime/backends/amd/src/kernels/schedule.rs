@@ -687,12 +687,18 @@ pub const ENCODE_PASS_CAP: usize = 8_192;
 /// so the engine still fits itself and leaves the rest to the weights and the cache.
 const PASS_CARD_SHARE: u64 = 8;
 
+/// **The rows a routed-stream model's prompt pass is cut for** (Qwen4-35B-A3B, schedule class 5): one group 31 call's
+/// prompt chunks of several seats run as one pass of at most this many rows ([`ScheduleEngine::prefill_packed`]), eight
+/// seats' 256-token chunks a pass; a lone prompt's pass stays its chunk. Chosen at the start and held for the engine's
+/// life as a fixed part of its working set, halved with the card as an encoder's pass is.
+pub const PACKED_PROMPT_ROWS: usize = 2_048;
+
 /// **How many rows one pass of an engine running `shape` is cut for**, serving a window of
 /// `window` positions (zero for none) on a card of `card_total` bytes (`None` when the card does
 /// not say).
 ///
-/// A causal model's pass is [`CHUNK_TOKENS`] whatever the window: a long prompt runs in as many
-/// passes as it takes. A bidirectional encoder's is the power of two that holds the window's
+/// A causal model's pass is its chunk whatever the window: a long prompt runs in as many passes as it takes; a
+/// routed-stream model's is [`PACKED_PROMPT_ROWS`], the packed pass of several seats' chunks. A bidirectional encoder's is the power of two that holds the window's
 /// whole blocks, at least [`CHUNK_TOKENS`] and at most [`ENCODE_PASS_CAP`], halved until its
 /// working set is at most [`PASS_CARD_SHARE`]'s share of the card. The shape alone says which:
 /// thirty-two heads of sixty-four over eight have only the bidirectional reader
@@ -708,16 +714,20 @@ pub(crate) fn pass_tokens(
     card_total: Option<u64>,
     chunk: usize,
 ) -> usize {
-    if !AttentionGeometry::of(shape).is_ok_and(AttentionGeometry::bidirectional) {
-        return chunk;
-    }
-    let wanted = if window == 0 {
-        ENCODE_PASS_CAP
+    let mut rows = if AttentionGeometry::of(shape).is_ok_and(AttentionGeometry::bidirectional) {
+        let wanted = if window == 0 {
+            ENCODE_PASS_CAP
+        } else {
+            window.min(ENCODE_PASS_CAP)
+        };
+        batch_width(wanted.next_multiple_of(KV_BLOCK_POSITIONS))
+            .clamp(CHUNK_TOKENS, ENCODE_PASS_CAP)
+    } else if shape.stream.is_some() {
+        // a routed-stream model packs several seats' prompt chunks into one pass of this many rows
+        PACKED_PROMPT_ROWS.max(chunk)
     } else {
-        window.min(ENCODE_PASS_CAP)
+        return chunk;
     };
-    let mut rows = batch_width(wanted.next_multiple_of(KV_BLOCK_POSITIONS))
-        .clamp(CHUNK_TOKENS, ENCODE_PASS_CAP);
     if let Some(total) = card_total {
         let working = |rows: usize| -> u64 {
             Working::device_bytes(Widths::of(shape, rows))
@@ -736,7 +746,11 @@ pub(crate) fn pass_tokens(
             rows /= 2;
         }
     }
-    rows
+    if shape.stream.is_some() {
+        rows.max(chunk)
+    } else {
+        rows
+    }
 }
 
 /// **How wide a pass packing these inputs is**: their rows one after another, rounded up to the
@@ -1588,6 +1602,13 @@ impl ScratchBytes {
         // `DispatchRunner::allocate_device`'s own floor, read from the one function it calls.
         let device = |bytes: usize| crate::kernels::qwen::allocation_bytes(bytes as u64);
         let gemma = AttentionGeometry::of(shape).is_ok_and(AttentionGeometry::gemma);
+        // **The rows a prompt pass stages its heads and its recurrence over**: a causal model's whole pass (a
+        // routed-stream model packs several seats' chunks into one), an encoder's chunk
+        let chunk = if AttentionGeometry::of(shape).is_ok_and(AttentionGeometry::bidirectional) {
+            chunk
+        } else {
+            pass.max(chunk)
+        };
         let attention_layers = shape.layers / recurrence.full_attention_interval;
         let recurrent_layers = shape.layers - attention_layers;
         let state_span =
@@ -7683,6 +7704,7 @@ fn submit_segment(
         eprintln!("plan-dump segment-end");
     }
     weights.submitting();
+    submit_leading_parts(runner, plan)?;
     match timing.as_mut() {
         Some(timing) => submit_timed(runner, timing, plan)?,
         None => {
@@ -7690,6 +7712,21 @@ fn submit_segment(
         }
     }
     weights.completed();
+    Ok(())
+}
+
+/// **A plan past one submission's arena runs in parts, each waited before the next** (a routed-stream model's packed
+/// prompt pass, [`PACKED_PROMPT_ROWS`]: eight seats' runs carry each run's own dispatches a layer, more than
+/// [`crate::kernels::program::MAX_DISPATCHES`]): every whole part ahead of the last is submitted in order and waited,
+/// and `plan` keeps the last part for the caller's own submission. The order of the dispatches is the plan's, so every
+/// row computes what it computes in one submission.
+fn submit_leading_parts(runner: &mut DispatchRunner, plan: &mut Vec<Dispatch>) -> io::Result<()> {
+    let most = crate::kernels::program::MAX_DISPATCHES;
+    while plan.len() > most {
+        let rest = plan.split_off(most);
+        runner.submit(plan)?;
+        *plan = rest;
+    }
     Ok(())
 }
 
@@ -7714,6 +7751,7 @@ fn submit_segment_deferred(
     #[cfg(test)]
     cut_plan_for_a_test(plan);
     weights.submitting();
+    submit_leading_parts(runner, plan)?;
     runner.submit_deferred(plan)
 }
 
@@ -10710,11 +10748,12 @@ impl ScheduleEngine {
             runner.context().memory_totals().device_total,
             chunk,
         );
-        // **A pass wider than one chunk is a bidirectional encoder's, and only such a form is cut
-        // for one.** The per-head norm staging and the recurrence's buffers stay one chunk wide
-        // ([`ScratchBytes::of_stage`]), so a form that would write them over a wider pass is refused
-        // before anything is allocated rather than written past their ends.
+        // **A bidirectional encoder's pass wider than one chunk is cut only for a form with no per-head norms and no
+        // recurrence**: an encoder's per-head norm staging and recurrence buffers stay one chunk wide
+        // ([`ScratchBytes::of_stage`]), so such a form is refused before anything is allocated rather than written past
+        // their ends. A causal model's buffers are cut for its whole pass (a routed-stream model's packed pass).
         if pass > chunk
+            && form.bidirectional
             && ((form.head_norms && !attention.gemma())
                 || shape.layers / recurrence.full_attention_interval < shape.layers)
         {
@@ -10910,7 +10949,7 @@ impl ScheduleEngine {
                     &runner,
                     moe,
                     shape.hidden,
-                    routed_rows(pass, row_seats),
+                    routed_rows(pass, row_seats, shape.stream.is_some()),
                 )?),
                 None => None,
             },

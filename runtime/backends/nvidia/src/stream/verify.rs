@@ -178,6 +178,8 @@ impl NvidiaStreamEngine {
                 self.limits.verify_lanes
             )));
         }
+        // the verify graphs capture the saved sets' addresses, which are made again here
+        self.verify_graphs.clear();
         let card = Arc::clone(&self._card);
         let mut sizes = verify_sizes(&self.shape, &self.limits).into_iter();
         let mut next = || -> R<DeviceBuffer> {

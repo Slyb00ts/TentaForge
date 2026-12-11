@@ -64,12 +64,18 @@ pub(super) const PAIR_ROWS: usize = 8;
 /// of [`crate::kernels::working::CHUNK_TOKENS`] rows (so a pass of 8,192 rows does not cut a
 /// gibibyte of expert outputs), a batched step carries one row a seat (at most [`super::BATCH_TILE`])
 /// and a verify pass at most [`super::VERIFY_PASS_ROWS`]; one set of buffers serves all three, so the
-/// largest. A function of the pass and the seats only, never of the routing (design note §5).
+/// largest. A routed-stream model's packed pass (`whole`, [`super::PACKED_PROMPT_ROWS`]) runs as one sub-pass: its
+/// shared expert's gate reads the logit the pass's one route wrote for every row. A function of the pass and the seats
+/// only, never of the routing (design note §5).
 #[must_use]
-pub(crate) fn routed_rows(pass: usize, seats: usize) -> usize {
-    pass.min(crate::kernels::working::CHUNK_TOKENS)
-        .max(seats.min(super::BATCH_TILE))
-        .max(super::VERIFY_PASS_ROWS)
+pub(crate) fn routed_rows(pass: usize, seats: usize, whole: bool) -> usize {
+    if whole {
+        pass
+    } else {
+        pass.min(crate::kernels::working::CHUNK_TOKENS)
+    }
+    .max(seats.min(super::BATCH_TILE))
+    .max(super::VERIFY_PASS_ROWS)
 }
 
 /// **The vector table of a routed shape**: each layer's two RMS weights (`attn_norm`, `ffn_norm`),
@@ -843,8 +849,9 @@ mod tests {
             ]
         );
         // a sub-pass is the chunk, or a step's seats, or a verify pass's rows
-        assert_eq!(routed_rows(8_192, 1), 256);
-        assert_eq!(routed_rows(256, 1_024), 256);
+        assert_eq!(routed_rows(8_192, 1, false), 256);
+        assert_eq!(routed_rows(2_048, 1, true), 2_048);
+        assert_eq!(routed_rows(256, 1_024, false), 256);
     }
 
     /// **A block of 300 rows runs two sub-passes**, each its own route, sort and combine over its
