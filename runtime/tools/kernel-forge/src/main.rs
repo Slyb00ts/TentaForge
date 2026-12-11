@@ -123,6 +123,20 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             program.file,
         ));
     }
+    if let Some((program, head_rows)) =
+        kernels::attention_flash_wide::gemma4_decode_deep_program(kernel)
+    {
+        return Some((
+            if head_rows {
+                kernels::attention_flash_wide::write_gemma4_decode_deep_attention(program.shape)
+            } else {
+                kernels::attention_flash_wide::write_gemma4_decode_deep_per_head_attention(
+                    program.shape,
+                )
+            },
+            program.file,
+        ));
+    }
     if kernel == kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION.0 {
         return Some((
             kernels::attention_flash_wide::write_gemma4_shared_attention(
@@ -1630,6 +1644,22 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-tiled-full-kv2",
         "gemma4_attention_tiled_full_kv2",
+    ),
+    (
+        "gemma4-attention-head-rows-full-deep",
+        "gemma4_attention_head_rows_full_deep",
+    ),
+    (
+        "gemma4-attention-head-rows-full-kv2-deep",
+        "gemma4_attention_head_rows_full_kv2_deep",
+    ),
+    (
+        "gemma4-attention-tiled-full-deep",
+        "gemma4_attention_tiled_full_deep",
+    ),
+    (
+        "gemma4-attention-tiled-full-kv2-deep",
+        "gemma4_attention_tiled_full_kv2_deep",
     ),
     (
         "gemma4-attention-tiled-sliding-q16-kv8",

@@ -2257,6 +2257,210 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
     }
 }
 
+/// **E2B's and E4B's full layers' decode programs walk a row past the depth by the deep walk** (2026-12-11): eight
+/// query heads over one key head (E2B, a pool row of 512) and over two (E4B, 1,024), three seats whose rows reach
+/// 41,600 positions (lone rows at a range's and a walk cycle's edges, at the depth and past it, and 200 consecutive rows
+/// across it). The per-head form's rows against the `f64` reference within the tiled bound, the deep walk's rows apart,
+/// each lone row alone the bits it has in the batch, and the 200 rows cut into two chunks the bits they have as one
+/// wave; the head-rows form answers the per-head form's bits on the lone rows as one wave and on verify blocks of 7 and
+/// 16 rows across the depth. On gfx1201 the rows below the depth answered the prompt word's per-head programs' digest,
+/// bit for bit, when the deep programs landed.
+///
+/// **Mutation caught.** A deep workgroup's sums folded out of order or into another head's, a unit past the first
+/// walking a range of the first units, or the workgroups of a seat's slot other than the deep walk's moves rows past the
+/// bound or moves bits between the batch and the chunks.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (key_heads, per_head, program, head_rows) in [
+        (
+            1,
+            Gemma4Kernel::AttentionTiledFull,
+            Gemma4Kernel::AttentionTiledFullDeep,
+            Gemma4Kernel::AttentionHeadRowsFullDeep,
+        ),
+        (
+            2,
+            Gemma4Kernel::AttentionTiledFullKv2,
+            Gemma4Kernel::AttentionTiledFullKv2Deep,
+            Gemma4Kernel::AttentionHeadRowsFullKv2Deep,
+        ),
+    ] {
+        let row = key_heads * 512;
+        let pool = Pool::of_arenas(1, row, 3100, &[130, 316, 2600], 2600);
+        let cards = PoolCards::new(&context, &pool);
+        let reading = Reading {
+            place: RowPlace {
+                row: 0,
+                offset: 0,
+                width: row / 2,
+            },
+            heads: 8,
+            key_heads,
+            head: 512,
+            window: None,
+        };
+        assert_eq!(
+            crate::emitter::gemma4_program::tiled_attention(
+                crate::emitter::gemma4_program::TiledShape {
+                    heads: 8,
+                    key_heads: key_heads as u32,
+                    window: None,
+                    row_halves: row as u32,
+                }
+            ),
+            Some(per_head),
+            "the engine reads the full layers of {key_heads} key heads by {per_head:?}"
+        );
+        assert_eq!(
+            crate::emitter::gemma4_program::attention_for_wave(
+                per_head,
+                1,
+                (1, 41_600),
+                (false, false)
+            ),
+            head_rows,
+            "a decode word reads them by {head_rows:?}"
+        );
+        assert_eq!(
+            crate::emitter::gemma4_program::attention_for_wave(
+                per_head,
+                17,
+                (1, 41_600),
+                (false, false)
+            ),
+            program,
+            "a decode word of a seat past sixteen rows reads them by {program:?}"
+        );
+        let width = 8 * 512;
+        let mut rows: Vec<(usize, usize)> =
+            [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 1100), (0, 2047)]
+                .into_iter()
+                .chain([(1, 4095), (1, 4096), (1, 5000)])
+                .chain([8191, 8192, 9216, 9728, 20_000, 41_599].map(|position| (2, position)))
+                .collect();
+        let lone = rows.len();
+        // (a prompt's wave across the deep walk's depth)
+        rows.extend((8100..8300).map(|position| (2, position)));
+        let queries = attention_queries(rows.len(), width, 67);
+        let sampled: Vec<usize> = (0..lone).chain((lone..rows.len()).step_by(20)).collect();
+        let sampled_rows: Vec<(usize, usize)> = sampled.iter().map(|&at| rows[at]).collect();
+        let sampled_queries: Vec<f32> = sampled
+            .iter()
+            .flat_map(|&at| queries[at * width..(at + 1) * width].iter().copied())
+            .collect();
+        let want = attention_reference(&pool, &sampled_queries, &sampled_rows, reading);
+        let bound = 1.0 / 128.0;
+        let by_program = |kernel: Gemma4Kernel,
+                          rows: &[(usize, usize)],
+                          queries: &[f32],
+                          runner: &mut WhisperRunner<Gemma4Kernel>| {
+            attention_on_card_by(
+                &context,
+                runner,
+                (&pool, &cards),
+                queries,
+                rows,
+                reading,
+                Some(kernel),
+            )
+        };
+        let by =
+            |rows: &[(usize, usize)], queries: &[f32], runner: &mut WhisperRunner<Gemma4Kernel>| {
+                by_program(program, rows, queries, runner)
+            };
+        let batch = by(&rows, &queries, &mut runner);
+        let finite = batch.iter().filter(|value| value.is_finite()).count();
+        let distance = |at: usize, row: usize| {
+            batch[row * width..(row + 1) * width]
+                .iter()
+                .zip(&want[at * width..(at + 1) * width])
+                .map(|(got, want)| (f64::from(*got) - want).abs())
+                .fold(0.0_f64, f64::max)
+                / 0.8
+        };
+        let rule = crate::emitter::gemma4_program::gemma4_walk_rule(
+            crate::emitter::gemma4_program::GEMMA4_TARGET,
+        );
+        let (mut worst, mut worst_deep) = (0.0_f64, 0.0_f64);
+        for (at, &row) in sampled.iter().enumerate() {
+            let length = rows[row].1 as u32 + 1;
+            if rule.full_units_of_row(length) > rule.pairs * rule.groups {
+                worst_deep = worst_deep.max(distance(at, row));
+            } else {
+                worst = worst.max(distance(at, row));
+            }
+        }
+        let alone: usize = (0..lone)
+            .map(|row| {
+                by(
+                    &rows[row..=row],
+                    &queries[row * width..(row + 1) * width],
+                    &mut runner,
+                )
+                .iter()
+                .zip(&batch[row * width..(row + 1) * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+            })
+            .sum();
+        let chunked: usize = [(lone, lone + 100), (lone + 100, rows.len())]
+            .into_iter()
+            .map(|(from, to)| {
+                by(
+                    &rows[from..to],
+                    &queries[from * width..to * width],
+                    &mut runner,
+                )
+                .iter()
+                .zip(&batch[from * width..to * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+            })
+            .sum();
+        // the head-rows form: the lone rows as one wave, and verify blocks of 7 and 16 rows across the depth
+        let differing =
+            |rows: &[(usize, usize)], queries: &[f32], runner: &mut WhisperRunner<Gemma4Kernel>| {
+                by_program(head_rows, rows, queries, runner)
+                    .iter()
+                    .zip(&by_program(program, rows, queries, runner))
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            };
+        let blocks: Vec<(usize, usize)> = (4089..4096)
+            .map(|position| (1, position))
+            .chain((8185..8201).map(|position| (2, position)))
+            .collect();
+        let block_queries = attention_queries(blocks.len(), width, 71);
+        let head_rows_against = differing(&rows[..lone], &queries[..lone * width], &mut runner)
+            + differing(&blocks, &block_queries, &mut runner);
+        println!(
+            "gemma4_deep_head_rows {head_rows:?} head_rows_against_per_head={head_rows_against}"
+        );
+        assert_eq!(head_rows_against, 0, "{head_rows:?}");
+        println!(
+            "gemma4_deep_per_head {program:?} rows={} finite={finite}/{} worst_relative={worst:.3e} worst_relative_deep={worst_deep:.3e} alone_against_batch={alone} chunks_against_wave={chunked} digest_below_depth={:016x}",
+            rows.len(),
+            batch.len(),
+            batch[..9 * width]
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+                    (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+                })
+        );
+        assert_eq!(finite, batch.len(), "{program:?}");
+        assert!(worst <= bound, "{program:?}: worst {worst:e}");
+        assert!(
+            worst_deep <= bound,
+            "{program:?}: worst deep {worst_deep:e}"
+        );
+        assert_eq!(alone, 0, "{program:?}");
+        assert_eq!(chunked, 0, "{program:?}");
+    }
+}
+
 /// **The 31B full layers' eight-bit walk keeps its bits where scores leave the finite** (2026-12-11, the walk's dropped
 /// selects: a tile wholly before the workgroup's first query takes no causal select, and no score takes the class select
 /// no `-inf` reaches): rows whose queries hold an infinite or a NaN element, a row with keys masked

@@ -4937,7 +4937,7 @@ impl Gemma4Engine {
                 attention,
                 widest,
                 (segments.len(), deepest),
-                self.fp8_tokens(rows).is_some(),
+                (self.fp8_tokens(rows).is_some(), self.prompt_word),
             );
             let slot_tiles = tiled_slot_tiles(attention, widest as u32);
             let records = self.records.va() + records_at as u64;
