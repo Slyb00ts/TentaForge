@@ -1444,7 +1444,9 @@ pub struct PrefixShareRepr {
 #[repr(C)]
 pub struct PrefixHoldingRepr {
     pub struct_size: usize,
-    /// Blocks only the handle holds; zero for a handle the backend does not hold.
+    /// The card's room a drop of the handle gives back: the blocks only it holds, and on a pool of rings what the live
+    /// rings' take of the card shrinks by (ABI 81, `BlockTable::prefix_room_given`); zero for a handle the backend does
+    /// not hold.
     pub handle_freeable: u64,
     /// Blocks only the seat's row holds.
     pub seat_freeable: u64,

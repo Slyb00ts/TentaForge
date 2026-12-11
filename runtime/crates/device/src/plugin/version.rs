@@ -680,7 +680,16 @@ use std::fmt;
 /// and the same call goes on with the pass where it stopped, every row bit for bit the uncut pass's. One budget a call,
 /// none on a decode row or a `prefill_chunk_run`. No layout, group, predicate, check or opcode changes (the worker bridge
 /// sends no budget); ABI 79 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 80;
+///
+/// Version 81 (ADR-0013 amendment of 2026-12-11 on a handle's weight beside a live ring) changes what group 28's
+/// `PrefixHoldingRepr::handle_freeable` counts on a pool of rings (a device that declares `prefix-at-own-end`): the
+/// card's room a drop of the handle gives back, the blocks it is the last holder of *and* what each live ring's take of
+/// the card shrinks by once the handle no longer holds the head blocks it shares with that ring alone, no more than the
+/// ring still drops (`tenta_cache::capacity::BlockTable::prefix_room_given`). A live seat's own published prompt, held
+/// beside its rings, weighs the room it pins, so a short seating drops it at once where it weighed nothing. Every other
+/// pool answers the last-held count as before. No layout, word, group, predicate, check or opcode changes; ABI 80 is
+/// refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 81;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

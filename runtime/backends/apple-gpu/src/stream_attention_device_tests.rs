@@ -23,12 +23,12 @@ use super::StreamKernels;
 use super::device_tests::{
     Numbers, bits, bytes, compile, fixture, floats, near, product, upload, words, zeroed,
 };
-use crate::device::{MetalBuffer, MetalDevice};
+use crate::device::{MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::device_tests::{Opened, open};
 use crate::shape::GateShape;
 use crate::stream_pass_shape::{
     MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
-    QsaShape, StreamRows, StreamSeatRun, qsa_turns,
+    QSA_SCORE_ROWS, QsaShape, StreamRows, StreamSeatRun, qsa_turns,
 };
 use crate::stream_shape::words as word_bytes;
 
@@ -327,6 +327,136 @@ fn the_indexer_selects_the_oracles_blocks_ties_to_the_lower_block() {
             &qsa::select_words(scores, position)[..],
             "the row at {position} against the shared rule"
         );
+    }
+}
+
+/// **The scores are the same bits a row or eight a threadgroup** (`qsa_scores_in_groups`; the host picks the tiling by
+/// the grid's width, `QsaShape::score_rows`): random block keys and queries; a 136-row prompt tail at 2,048, a one-row
+/// decode step at 5,000, and a pass of 300 rows of one seat at 4,700 beside 13 rows of another at 3,000 (groups of eight
+/// across the two seats). Each pass scored in groups of one and of eight: the scores bit-equal to each other and to the
+/// shared definition (`qsa::score`), the selections bit-equal to each other and to the shared rule.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_scores_are_the_same_bits_a_row_or_eight_a_threadgroup() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let kernels = compile(&opened);
+    let mut numbers = Numbers(0x5eed_0410);
+    let seat_tables = [0_usize, 5_008_usize.div_ceil(POOL)];
+    let pool_blocks = seat_tables[1] + 3_016_usize.div_ceil(POOL);
+    let table: Vec<u32> = (0..pool_blocks)
+        .map(|i| (i * 11 % pool_blocks) as u32)
+        .collect();
+    let lane_halves: Vec<u16> = (0..pool_blocks * QSA_LANE_BLOCK_BYTES / 2)
+        .map(|_| half_of(((numbers.next() % 1025) as f32 - 512.0) / 256.0))
+        .collect();
+    let lane = upload(
+        device,
+        &lane_halves
+            .iter()
+            .flat_map(|half| half.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    let table_buffer = upload(device, &word_bytes(&table));
+    let key = |seat: usize, block: usize| -> Vec<f32> {
+        let entry = table[seat_tables[seat] + block / 4] as usize;
+        let at = (entry * 4 + block % 4) * qsa::INDEX_WIDTH;
+        let mut key = vec![0.0_f32; qsa::INDEX_WIDTH];
+        let raw: Vec<u8> = lane_halves[at..at + qsa::INDEX_WIDTH]
+            .iter()
+            .flat_map(|half| half.to_le_bytes())
+            .collect();
+        RowEncoding::F16.decode(&raw, &mut key).expect("halves");
+        key
+    };
+    let score_stride = qsa::visible_blocks(5_000).next_multiple_of(32);
+    let mask_stride = qsa::mask_words(qsa::attended_blocks(5_000));
+    let shape = QsaShape::new(
+        QSA_PROJECTED,
+        fixture().epsilon,
+        QSA_RING_VALUES,
+        score_stride,
+        mask_stride,
+    )
+    .expect("strides");
+    let row_values = qsa::INDEX_HEADS * qsa::INDEX_WIDTH;
+    let passes: [&[(usize, usize, usize)]; 3] = [
+        &[(0, 2_048, 136)],
+        &[(0, 5_000, 1)],
+        &[(0, 4_700, 300), (1, 3_000, 13)],
+    ];
+    for pass in passes {
+        let runs: Vec<StreamSeatRun> = pass
+            .iter()
+            .map(|&(seat, first, rows)| run(first, rows, seat as u32, seat_tables[seat] as u32))
+            .collect();
+        let rows = StreamRows::new(&runs).expect("a pass");
+        let count = rows.rows();
+        let rows_buffer = upload(device, &rows.bytes());
+        let queries = numbers.values(count * row_values, 1.0);
+        let query_buffer = upload(device, &bytes(&queries));
+        let scored = |group_rows: usize| -> (Vec<f32>, Vec<u32>) {
+            let mut scores = zeroed(device, count * score_stride * 4);
+            device
+                .run(&[kernels
+                    .qsa_scores_in_groups(
+                        shape,
+                        &rows,
+                        (&rows_buffer, &query_buffer, &lane, &table_buffer),
+                        &mut scores,
+                        group_rows,
+                    )
+                    .expect("the scores")])
+                .expect("ran");
+            let mut mask = zeroed(device, count * mask_stride * 4);
+            device
+                .run(&[kernels
+                    .qsa_select(shape, &rows, &rows_buffer, &scores, &mut mask)
+                    .expect("a selection")])
+                .expect("ran");
+            (
+                floats(&scores, count * score_stride),
+                words(&mask, count * mask_stride),
+            )
+        };
+        let (one_scores, one_masks) = scored(1);
+        let (eight_scores, eight_masks) = scored(QSA_SCORE_ROWS);
+        let mut row = 0;
+        for &(seat, first, length) in pass {
+            for position in first..first + length {
+                let visible = qsa::visible_blocks(position);
+                let span = row * score_stride..row * score_stride + visible;
+                assert_eq!(
+                    bits(&one_scores[span.clone()]),
+                    bits(&eight_scores[span.clone()]),
+                    "seat {seat}'s row at {position}: a row against eight a threadgroup"
+                );
+                let query = &queries[row * row_values..(row + 1) * row_values];
+                for block in 0..visible {
+                    assert_eq!(
+                        one_scores[span.start + block].to_bits(),
+                        qsa::score(query, &key(seat, block)).to_bits(),
+                        "seat {seat}'s row at {position}, block {block}, against the shared definition"
+                    );
+                }
+                let mask_len = qsa::mask_words(qsa::attended_blocks(position));
+                let masks = row * mask_stride..row * mask_stride + mask_len;
+                assert_eq!(
+                    one_masks[masks.clone()],
+                    eight_masks[masks.clone()],
+                    "seat {seat}'s row at {position}: the selections"
+                );
+                assert_eq!(
+                    one_masks[masks],
+                    qsa::select_words(&one_scores[span], position)[..],
+                    "seat {seat}'s row at {position} against the shared rule"
+                );
+                row += 1;
+            }
+        }
     }
 }
 
@@ -712,11 +842,13 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
 }
 
 /// **The prompt's attention over each row's selected blocks on the matrix units** (`attention_prompt_selected`, then
-/// `sigmoid_gate_f32`): one seat's last 40 prompt rows over a 700-position cache, under masks of three kinds in turn
-/// (every block, about half the blocks, about one block in sixteen and the open block), so the sixteen rows of a fragment
-/// select different chunks and every fragment skips some. Each row against the oracle's `attend` and against the bitmap
-/// form (`stream_masked_attention_f16`) within a bound (half queries and half weights against `f32`); each row alone, and
-/// the rows cut in two passes off the fragments' grid, their bits in the one pass.
+/// `sigmoid_gate_f32`): one seat's last 96 prompt rows over a 4,160-position cache, from position 4,064, so the first 32
+/// rows walk the cache as it lies (before `SELECTED_LIST_FROM`) and the rest each walk their own list. Masks of three
+/// kinds in turn: every block (a deep row: its newest 512 complete blocks, the budget), about seven blocks in sixteen,
+/// about one in sixteen; each with the open block. Each row against the oracle's `attend` and against the bitmap form
+/// (`stream_masked_attention_f16`) within a bound (half queries and half weights against `f32`); each row alone, and the
+/// rows cut in passes off every grid (at 13, at the list walk's first row, and at 13, 47 and 50), their bits in the one
+/// pass.
 #[test]
 #[ignore = "runs on the Metal device"]
 #[allow(clippy::too_many_lines)]
@@ -731,8 +863,8 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
     let (heads, kv_heads, width) = (config.query_heads, config.kv_heads, config.head_dim);
     let kv_width = kv_heads * width;
     let row_values = heads * width;
-    let length = 700_usize;
-    let prompt = 40_usize;
+    let length = 4_160_usize;
+    let prompt = 96_usize;
     let history = length - prompt;
     let mut numbers = Numbers(0x5eed_0403);
     let pool_blocks = length.div_ceil(POOL);
@@ -767,11 +899,13 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
     let mut masks = vec![0_u32; prompt * mask_stride];
     for row in 0..prompt {
         let attended = qsa::attended_blocks(history + row);
+        let deep = history + row >= crate::kernels::SELECTED_LIST_FROM as usize;
+        let complete = qsa::visible_blocks(history + row);
         for block in 0..attended {
             let set = block + 1 == attended
                 || match row % 3 {
-                    0 => true,
-                    1 => numbers.next() & 1 == 1,
+                    0 => !deep || block + qsa::BUDGET_BLOCKS >= complete,
+                    1 => numbers.next() % 16 < 7,
                     _ => numbers.next().is_multiple_of(16),
                 };
             if set {
@@ -795,39 +929,56 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
             .expect("ran");
         floats(output, count * row_values)
     };
+    // a span's rows in the dispatches the engine gives them: the shallow ones, then the deep ones
     let selected = |span: std::ops::Range<usize>| -> Vec<f32> {
         let count = span.len();
-        let shape = crate::shape::AttentionShape::new(
-            heads as u32,
-            kv_heads as u32,
-            width as u32,
-            count as u32,
-            (history + span.start) as u32,
-            1.0 / (width as f32).sqrt(),
-        )
-        .expect("a shape");
         let query = upload(
             device,
             &bytes(&queries[span.start * row_values..span.end * row_values]),
         );
-        let mask = upload(
-            device,
-            &word_bytes(&masks[span.start * mask_stride..span.end * mask_stride]),
-        );
         let mut output = zeroed(device, count * row_values * 4);
-        device
-            .run(&[opened
-                .kernels
-                .attention_prompt_selected(
-                    shape,
-                    paging,
-                    (&query, &table_buffer, &mask),
-                    (&keys, &values),
-                    &mut output,
-                    mask_stride,
-                )
-                .expect("an attention")])
-            .expect("ran");
+        let shallow =
+            crate::kernels::selected_shallow_rows((history + span.start) as u32, count as u32)
+                as usize;
+        for (from, rows) in [(0, shallow), (shallow, count - shallow)] {
+            if rows == 0 {
+                continue;
+            }
+            let first = span.start + from;
+            let shape = crate::shape::AttentionShape::new(
+                heads as u32,
+                kv_heads as u32,
+                width as u32,
+                rows as u32,
+                (history + first) as u32,
+                1.0 / (width as f32).sqrt(),
+            )
+            .expect("a shape");
+            let mask = upload(
+                device,
+                &word_bytes(&masks[first * mask_stride..(first + rows) * mask_stride]),
+            );
+            let values_at = from * row_values * 4;
+            device
+                .run(&[opened
+                    .kernels
+                    .attention_prompt_selected(
+                        shape,
+                        paging,
+                        (
+                            MetalView::new(&query, values_at, rows * row_values * 4)
+                                .expect("a view"),
+                            &table_buffer,
+                            &mask,
+                        ),
+                        (&keys, &values),
+                        MetalViewMut::new(&mut output, values_at, rows * row_values * 4)
+                            .expect("a view"),
+                        mask_stride,
+                    )
+                    .expect("an attention")])
+                .expect("ran");
+        }
         gated(&mut output, span)
     };
     let bitmap = {
@@ -848,14 +999,21 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         gated(&mut output, 0..prompt)
     };
     let batch = selected(0..prompt);
-    let cut = 13;
-    let mut in_two = selected(0..cut);
-    in_two.extend(selected(cut..prompt));
-    assert_eq!(
-        bits(&in_two),
-        bits(&batch),
-        "the rows cut in two passes at {cut}"
-    );
+    let shallow_rows = crate::kernels::SELECTED_LIST_FROM as usize - history;
+    for cuts in [vec![13], vec![shallow_rows], vec![13, 47, 50]] {
+        let mut edges = vec![0];
+        edges.extend(&cuts);
+        edges.push(prompt);
+        let pieces: Vec<f32> = edges
+            .windows(2)
+            .flat_map(|edge| selected(edge[0]..edge[1]))
+            .collect();
+        assert_eq!(
+            bits(&pieces),
+            bits(&batch),
+            "the rows cut in passes at {cuts:?}"
+        );
+    }
     let (mut worst_oracle, mut worst_bitmap) = (0.0_f32, 0.0_f32);
     for row in 0..prompt {
         let position = history + row;

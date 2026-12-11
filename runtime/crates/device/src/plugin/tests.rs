@@ -3292,7 +3292,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(80),
+        supported: AbiVersion(81),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3452,13 +3452,15 @@ fn abi33_refuses_other_versions() {
         // of 2416 by its size. ABI 79 appends a word to group 50's table (`PluginTables` 2440 -> 2448 bytes): an ABI 78
         // table of 2440 bytes is refused by its version, an ABI 79 table of 2440 by its size. ABI 80 (a prompt pass's cut
         // budget) changes no table size: an ABI 79 table of 2448 bytes is refused by its version, an ABI 80 table of 2440
-        // by its size.
+        // by its size. ABI 81 (a handle's weight beside a live ring) changes no table: an ABI 80 table of 2448 bytes is
+        // refused by its version, an ABI 81 table of 2440 by its size.
         ("v79, 2448 bytes", with(79, 2448), mismatch(79)),
+        ("v80, 2448 bytes", with(80, 2448), mismatch(80)),
         ("v71, 2368 bytes", with(71, 2368), mismatch(71)),
         ("v75, 2392 bytes", with(75, 2392), mismatch(75)),
         ("v77, 2416 bytes", with(77, 2416), mismatch(77)),
         ("v78, 2440 bytes", with(78, 2440), mismatch(78)),
-        ("v80, 2440 bytes", with(80, 2440), size_mismatch(2440)),
+        ("v81, 2440 bytes", with(81, 2440), size_mismatch(2440)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3494,7 +3496,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(80, 2448).admit(), Ok(()));
+    assert_eq!(with(81, 2448).admit(), Ok(()));
 }
 
 #[test]
@@ -4870,8 +4872,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 80);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(80));
+    assert_eq!(PLUGIN_ABI_VERSION, 81);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(81));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),

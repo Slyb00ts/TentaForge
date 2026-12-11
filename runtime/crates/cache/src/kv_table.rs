@@ -944,6 +944,14 @@ impl KvTable {
         }
     }
 
+    /// The card's room a prefix handle of `physical` gives back when dropped ([`BlockTable::prefix_room_given`]).
+    pub fn prefix_room_given(&self, physical: &[u32]) -> usize {
+        match self {
+            Self::Whole(table) => table.prefix_room_given(physical),
+            Self::Sliced { .. } => 0,
+        }
+    }
+
     /// How many of a region's blocks it is the last holder of; every block it holds on a grid
     /// card, which shares none.
     pub fn region_last_held(&self, region: usize) -> CapacityResult<usize> {

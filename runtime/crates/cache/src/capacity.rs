@@ -2904,6 +2904,53 @@ impl BlockTable {
             .count()
     }
 
+    /// **The card's room a prefix handle of `physical` gives back when dropped** (ABI 81, `get_prefix_holding`'s
+    /// `handle_freeable`; ADR-0013 amendment of 2026-12-11): the blocks it is the last holder of
+    /// ([`Self::last_held_of`]), and on a table of rings, what each live ring's take of the card shrinks by once the
+    /// handle no longer holds the blocks it shares with that ring alone. A live ring counts its blocks held beside another
+    /// holder as taken up to the head blocks it still drops ([`Self::ring_card_room`], [`Self::note_ring_advance`]), so
+    /// a live seat's own published prompt pins its ring's head until the seat writes past it; dropping the handle hands
+    /// that room to a waiting seating at once. Without rings, [`Self::last_held_of`] exactly.
+    #[must_use]
+    pub fn prefix_room_given(&self, physical: &[u32]) -> usize {
+        let alone = self.last_held_of(physical);
+        if !self.rings.iter().any(|ring| *ring) {
+            return alone;
+        }
+        let named: std::collections::BTreeSet<u32> = physical
+            .iter()
+            .copied()
+            .filter(|block| !self.is_store(*block))
+            .collect();
+        let holders = |entry: u32| self.refs.get(entry as usize).copied().unwrap_or(1);
+        let mut rings = 0_usize;
+        for (region, held) in self.filled.iter().copied().enumerate() {
+            if !self.live_ring(region) {
+                continue;
+            }
+            let Some(row) = region
+                .checked_mul(self.row_entries)
+                .and_then(|base| self.entries.get(base..base + held))
+            else {
+                continue;
+            };
+            let shared = row
+                .iter()
+                .filter(|&&entry| !self.is_store(entry) && holders(entry) > 1)
+                .count();
+            // (the shared blocks this ring and the handle alone hold: they stop being shared with the drop)
+            let with_the_handle = row
+                .iter()
+                .filter(|&&entry| holders(entry) == 2 && named.contains(&entry))
+                .count();
+            let advance = self.ring_advance.get(region).copied().unwrap_or(usize::MAX);
+            rings += shared
+                .min(advance)
+                .saturating_sub(shared.saturating_sub(with_the_handle).min(advance));
+        }
+        alone + rings
+    }
+
     /// **How many of a region's card blocks the region is the last holder of**: what cutting it to
     /// nothing would return to the card's free list (store slots not counted). On an identity table, every block it
     /// holds.
@@ -8148,6 +8195,56 @@ mod spill_tests {
         assert!(
             table_of(6).reserve_together(&[(2, 16), (3, 16)]).is_err(),
             "a ring that drops every shared block took none of the room"
+        );
+    }
+
+    /// **A handle over a live ring answers the room its drop gives back** ([`BlockTable::prefix_room_given`], ABI 81):
+    /// the setting of the test above, a handle over the first seat's ring of 6 it alone shares with the ring. It is the
+    /// last holder of none, so before ABI 81 it weighed nothing and a short seating never dropped it; it now weighs the
+    /// head the ring still drops (2 of 6, all 6 unset), and the second seat's promise refused beside it is granted once
+    /// it is given back. A table without rings answers [`BlockTable::last_held_of`].
+    ///
+    /// **Mutation caught:** the ring's take left out (answers 0), or not capped by its advance (answers 6 where 2).
+    #[test]
+    fn a_handle_over_a_live_ring_weighs_the_head_the_ring_still_drops() {
+        let table_of = |advance: Option<usize>| {
+            let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+            let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+            table.add_store(16).expect("a store");
+            table.hold_ring_on_card(0).expect("a ring");
+            table.hold_ring_on_card(2).expect("a ring");
+            table
+                .reserve_together(&[(0, 96), (1, 32)])
+                .expect("the first seat fits the card");
+            table.map_through(0, 96).expect("the ring");
+            table.map_through(1, 32).expect("the full lane");
+            let handle = table.share(0, 6).expect("a handle over the ring");
+            if let Some(advance) = advance {
+                table
+                    .note_ring_advance(0, advance)
+                    .expect("the ring's advance");
+            }
+            (table, handle)
+        };
+        let (table, handle) = table_of(Some(2));
+        assert_eq!(table.last_held_of(&handle), 0);
+        assert_eq!(table.prefix_room_given(&handle), 2);
+        let (mut table, handle) = table_of(None);
+        assert_eq!(table.prefix_room_given(&handle), 6);
+        assert!(table.reserve_together(&[(2, 32), (3, 16)]).is_err());
+        table.unshare(&handle).expect("the handle given back");
+        table
+            .reserve_together(&[(2, 32), (3, 16)])
+            .expect("the room its weight named");
+        // without rings, the last-held count exactly
+        let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+        let mut plain = BlockTable::pooled(geometry, 8).expect("a pool");
+        plain.reserve_together(&[(0, 96)]).expect("a seat");
+        plain.map_through(0, 96).expect("its row");
+        let handle = plain.share(0, 6).expect("a handle");
+        assert_eq!(
+            plain.prefix_room_given(&handle),
+            plain.last_held_of(&handle)
         );
     }
 

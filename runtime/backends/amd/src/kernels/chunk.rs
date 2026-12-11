@@ -6919,8 +6919,9 @@ impl NativePrefillEngine {
             .unwrap_or(0)
     }
 
-    /// **How many of `blocks` a handle is the last holder of**, and how many of `seat`'s blocks the
-    /// seat is: what a drop and a cut to nothing would free (ABI 26 `get_prefix_holding`).
+    /// **The card's room a handle of `blocks` gives back when dropped** (its last-held blocks and, on ring lanes, what
+    /// the live rings' take shrinks by: [`BlockTable::prefix_room_given`], ABI 81), and how many of `seat`'s blocks the
+    /// seat is the last holder of: what a drop and a cut to nothing would free (ABI 26 `get_prefix_holding`).
     #[must_use]
     pub fn prefix_holding(&self, blocks: &[u32], seat: Seat) -> (usize, usize) {
         // a seat of ring lanes is its lanes' regions, every one of them (`SeatLanes::last_held`); one lane its region
@@ -6932,7 +6933,7 @@ impl NativePrefillEngine {
         } else {
             self.pool.table.region_last_held(seat.index()).unwrap_or(0)
         };
-        (self.pool.table.last_held_of(blocks), seat_held)
+        (self.pool.table.prefix_room_given(blocks), seat_held)
     }
 
     /// **The blocks only prefix handles hold**, for the pool's report.

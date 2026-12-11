@@ -122,8 +122,10 @@ pub(crate) enum PassAnswered {
 /// 2026-12-10: 430 against 309 ms at position 16,384, 1,167 against 740 at 65,536, 1,810 against 1,051 at 120,832); in
 /// pieces a wide pass of 2,048 rows is faster than four of 512 at every depth (`qwen4_35b_a3b_wide_pass_cost_by_position`,
 /// the calls' wall, diagnostic: 587 against 614 ms at 0, 764 against 866 at 16,384, 1,270 against 1,365 at 65,536,
-/// 1,844 against 1,992 at 120,832; whole, 1,948 against 1,423 at 65,536). A row's bits are the same in any piece
-/// (`qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
+/// 1,844 against 1,992 at 120,832; whole, 1,948 against 1,423 at 65,536). Those figures are the walk over a fragment's
+/// union of chunks that each row's own list replaced on 2026-12-11; its pieces of 512 cost what passes of 512 cost
+/// (`qwen4_35b_a3b_wide_pass_cost_by_kernel`, diagnostic: 104 against 102 ms at 120,832, 83 against 85 at 16,384). A
+/// row's bits are the same in any piece (`qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
 pub(crate) const ATTENTION_PIECE_ROWS: usize = crate::placement::METAL_PROMPT_PASS as usize;
 
 /// **The most runs a packed prompt pass carries** ([`HybridEngine::step_prompts`]): the device picks it can stage at
@@ -598,6 +600,13 @@ impl HybridEngine {
     /// **Whether the Stream program runs prompt passes past one seat's chunk**: whole on the device (no streamed
     /// weights, no disk-tier window) and no drafter, MTP head or feature dump following its passes (each follows a pass
     /// of one seat's chunk).
+    ///
+    /// Of these only the feature dump (a diagnostic) can stand on a Stream program engine: its load refuses streamed
+    /// weights (`STREAMED_STREAM_PROGRAM`), and its engine refuses the key/value disk tier and every drafter by name
+    /// ([`Self::refuse_for_stream`]). So an offered word's scratch, cut and priced at the word, is held for nothing only
+    /// under that diagnostic, and a packed pass meets no tier to let go and no drafter to note a prompt's end to (the
+    /// review of the packing series, its three Mediums); the checks stay so a road that lifts a refusal cannot run wide
+    /// unseen.
     fn runs_wide_prompts(&self) -> bool {
         self.program.is_some()
             && self.stream.is_none()
@@ -710,6 +719,7 @@ impl HybridEngine {
             .map(|&(seat, first, tokens, _)| (seat, first, first + tokens.len()))
             .collect();
         self.back_seats(device, &writes)?;
+        // (no Stream program engine holds a disk tier, [`Self::runs_wide_prompts`]: both answer at once, nothing let go)
         self.room_for_a_restart_on_disk(device, &writes)?;
         self.restart_lets_the_tier_go(&writes)?;
         let reaches: Vec<(usize, usize)> = writes
@@ -1747,48 +1757,78 @@ impl HybridEngine {
                                     MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
                                 )
                             })?;
-                            // **A prompt chunk's rows** (the delta rule) attend on the matrix units over the chunks
+                            // **A prompt chunk's rows** (the delta rule) attend on the matrix units over the blocks
                             // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
                             // in a decode row's own order
                             if prompt_pass {
-                                // in pieces of `ATTENTION_PIECE_ROWS` query rows from the run's first, one after another
-                                // (a row's bits are its own in any piece: its position, its mask and the cache)
+                                // in pieces of `ATTENTION_PIECE_ROWS` query rows from the run's first, one after
+                                // another, each cut where its rows' walk changes (`selected_shallow_rows`): a row's bits
+                                // are its own in any piece (its position, its mask and the cache)
                                 let mask_stride = qsa.mask_stride();
                                 let scale = 1.0 / (head_dim as f32).sqrt();
                                 for piece in (0..n).step_by(ATTENTION_PIECE_ROWS) {
                                     let rows_here = ATTENTION_PIECE_ROWS.min(n - piece);
-                                    let selected = AttentionShape::new(
-                                        narrow(heads, "query heads")?,
-                                        narrow(kv_heads, "key heads")?,
-                                        narrow(head_dim, "a head")?,
-                                        narrow(rows_here, "tokens")?,
+                                    let shallow = crate::kernels::selected_shallow_rows(
                                         narrow(info.first + piece, "position")?,
-                                        scale,
-                                    )?;
-                                    let rows_view = (
-                                        main.0 + piece * attended_width * 4,
-                                        rows_here * attended_width * 4,
-                                    );
-                                    let mask_view = (
-                                        mask.0 + piece * mask_stride * 4,
-                                        rows_here * mask_stride * 4,
-                                    );
-                                    batch.encode(move |set| {
-                                        let ([query_buffer, keys, values, mask_buffer], [output]) =
-                                            set.slots([query, keys, values, mask_slot], [attended])?;
-                                        kernels.attention_prompt_selected(
-                                            selected,
-                                            paging,
-                                            (
-                                                MetalView::new(query_buffer, rows_view.0, rows_view.1)?,
-                                                table,
-                                                MetalView::new(mask_buffer, mask_view.0, mask_view.1)?,
-                                            ),
-                                            (keys, values),
-                                            MetalViewMut::new(output, rows_view.0, rows_view.1)?,
-                                            mask_stride,
-                                        )
-                                    })?;
+                                        narrow(rows_here, "tokens")?,
+                                    ) as usize;
+                                    for (from, count) in
+                                        [(0, shallow), (shallow, rows_here - shallow)]
+                                    {
+                                        if count == 0 {
+                                            continue;
+                                        }
+                                        let at = piece + from;
+                                        let selected = AttentionShape::new(
+                                            narrow(heads, "query heads")?,
+                                            narrow(kv_heads, "key heads")?,
+                                            narrow(head_dim, "a head")?,
+                                            narrow(count, "tokens")?,
+                                            narrow(info.first + at, "position")?,
+                                            scale,
+                                        )?;
+                                        let rows_view = (
+                                            main.0 + at * attended_width * 4,
+                                            count * attended_width * 4,
+                                        );
+                                        let mask_view = (
+                                            mask.0 + at * mask_stride * 4,
+                                            count * mask_stride * 4,
+                                        );
+                                        batch.encode(move |set| {
+                                            let (
+                                                [query_buffer, keys, values, mask_buffer],
+                                                [output],
+                                            ) = set.slots(
+                                                [query, keys, values, mask_slot],
+                                                [attended],
+                                            )?;
+                                            kernels.attention_prompt_selected(
+                                                selected,
+                                                paging,
+                                                (
+                                                    MetalView::new(
+                                                        query_buffer,
+                                                        rows_view.0,
+                                                        rows_view.1,
+                                                    )?,
+                                                    table,
+                                                    MetalView::new(
+                                                        mask_buffer,
+                                                        mask_view.0,
+                                                        mask_view.1,
+                                                    )?,
+                                                ),
+                                                (keys, values),
+                                                MetalViewMut::new(
+                                                    output,
+                                                    rows_view.0,
+                                                    rows_view.1,
+                                                )?,
+                                                mask_stride,
+                                            )
+                                        })?;
+                                    }
                                 }
                                 continue;
                             }

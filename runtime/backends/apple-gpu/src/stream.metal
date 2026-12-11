@@ -994,7 +994,9 @@ inline StreamRow stream_row(device const uint *rows, uint row) {
 //   (`f32[records][ring_stride]`, slot `q % 4`), after the prep (which reads the ring the pass found).
 // - `stream_qsa_scores_f32`: `tenta_schedule::qsa::score` bit for bit, every complete block of every row: four fused
 //   multiply-add chains over the 128 elements ascending from +0 (the key's half widened exactly), then `max(d, 0)`
-//   added in head order from +0; unscaled, as AMD's (a positive scale moves no rank but by rounding).
+//   added in head order from +0; unscaled, as AMD's (a positive scale moves no rank but by rounding). Eight rows of a
+//   seat share each block key's reads where the grid stays wide (the host's `QsaShape::score_rows`), else a row a
+//   threadgroup: the same bits either way.
 // - `stream_qsa_select_u32`: `tenta_schedule::qsa::select_words` bit for bit, in integers: the 512th largest
 //   `ordered` score found eight bits at a time (a histogram a byte, counted by integer atomics), every block above it
 //   taken, the ties at it taken from the lowest block, and the open block; a row with no more complete blocks than the
@@ -1010,6 +1012,8 @@ constant uint QSA_BLOCK = 4;
 constant uint QSA_BUDGET = 512;
 constant uint QSA_KEYS_PER_POOL_BLOCK = STREAM_POOL_POSITIONS / QSA_BLOCK;
 constant uint QSA_SCORE_THREADS = 256;
+// Rows a score threadgroup takes (`QSA_SCORE_ROWS`).
+constant uint QSA_SCORE_ROWS = 8;
 constant uint QSA_SELECT_THREADS = 256;
 
 struct QsaPrepParams {
@@ -1147,33 +1151,14 @@ struct QsaScoreParams {
     uint rows;
     // Scores between two rows.
     uint score_stride;
+    // Rows a threadgroup takes: `QSA_SCORE_ROWS`, or one (a grid too narrow to fill the device in groups of eight).
+    uint group_rows;
 };
 
-// Threadgroup (blocks of 256, row): the row's turned queries in threadgroup memory, a complete block a thread.
-kernel void stream_qsa_scores_f32(device const float *queries [[buffer(0)]],
-                                  device const half *index_keys [[buffer(1)]],
-                                  device const uint *table [[buffer(2)]],
-                                  device const uint *rows [[buffer(3)]],
-                                  device float *scores [[buffer(4)]],
-                                  constant QsaScoreParams &params [[buffer(5)]],
-                                  uint2 group [[threadgroup_position_in_grid]],
-                                  uint t [[thread_index_in_threadgroup]]) {
+// One row's score of one block from its turned queries `q` (four heads of 128) and the block key: four fused multiply-add
+// chains over the elements ascending from +0, then `max(d, 0)` added in head order from +0.
+inline float qsa_score_of(threadgroup const float *q, device const half *key) {
     #pragma clang fp contract(off)
-    threadgroup float q[QSA_HEADS * QSA_WIDTH];
-    uint row = group.y;
-    StreamRow r = stream_row(rows, row);
-    uint visible = (r.position + 1) / QSA_BLOCK;
-    for (uint i = t; i < QSA_HEADS * QSA_WIDTH; i += QSA_SCORE_THREADS) {
-        q[i] = queries[ulong(row) * QSA_HEADS * QSA_WIDTH + i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint block = group.x * QSA_SCORE_THREADS + t;
-    if (block >= visible || block >= params.score_stride) {
-        return;
-    }
-    uint entry = table[r.table + block / QSA_KEYS_PER_POOL_BLOCK];
-    device const half *key = index_keys
-        + (ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH;
     float d[QSA_HEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint k = 0; k < QSA_WIDTH; ++k) {
         float value = float(key[k]);
@@ -1185,7 +1170,92 @@ kernel void stream_qsa_scores_f32(device const float *queries [[buffer(0)]],
     for (uint h = 0; h < QSA_HEADS; ++h) {
         score = score + max(d[h], 0.0f);
     }
-    scores[ulong(row) * params.score_stride + block] = score;
+    return score;
+}
+
+// Threadgroup (blocks of 256, `group_rows` rows): the rows' turned queries in threadgroup memory, a complete block a
+// thread. **Eight rows of one seat read each block key once**: its elements go into every row's four chains together,
+// each chain the same fused multiply-adds in the same order as a row alone (`qsa_score_of`), so a row's scores are its
+// own bits whichever rows share its threadgroup and whichever tiling the host chose; a group of one row, fewer than
+// eight or rows of several seats take `qsa_score_of` a row at a time.
+kernel void stream_qsa_scores_f32(device const float *queries [[buffer(0)]],
+                                  device const half *index_keys [[buffer(1)]],
+                                  device const uint *table [[buffer(2)]],
+                                  device const uint *rows [[buffer(3)]],
+                                  device float *scores [[buffer(4)]],
+                                  constant QsaScoreParams &params [[buffer(5)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint t [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float q[QSA_SCORE_ROWS * QSA_HEADS * QSA_WIDTH];
+    const uint group_rows = min(params.group_rows, QSA_SCORE_ROWS);
+    const uint first_row = group.y * group_rows;
+    const uint rows_here = min(group_rows, params.rows - first_row);
+    for (uint i = t; i < QSA_SCORE_ROWS * QSA_HEADS * QSA_WIDTH; i += QSA_SCORE_THREADS) {
+        q[i] = i < rows_here * QSA_HEADS * QSA_WIDTH ? queries[ulong(first_row) * QSA_HEADS * QSA_WIDTH + i] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint visible[QSA_SCORE_ROWS];
+    uint seat_table[QSA_SCORE_ROWS];
+    uint most = 0;
+    bool one_seat = true;
+    for (uint r = 0; r < QSA_SCORE_ROWS; ++r) {
+        visible[r] = 0;
+        seat_table[r] = 0;
+        if (r < rows_here) {
+            const StreamRow row = stream_row(rows, first_row + r);
+            visible[r] = (row.position + 1) / QSA_BLOCK;
+            seat_table[r] = row.table;
+            most = max(most, visible[r]);
+            one_seat = one_seat && row.table == seat_table[0];
+        }
+    }
+    const uint block = group.x * QSA_SCORE_THREADS + t;
+    if (block >= most || block >= params.score_stride) {
+        return;
+    }
+    if (!one_seat || rows_here < QSA_SCORE_ROWS) {
+        for (uint r = 0; r < rows_here; ++r) {
+            if (block < visible[r]) {
+                const uint entry = table[seat_table[r] + block / QSA_KEYS_PER_POOL_BLOCK];
+                device const half *key = index_keys
+                    + (ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH;
+                scores[ulong(first_row + r) * params.score_stride + block] =
+                    qsa_score_of(q + r * QSA_HEADS * QSA_WIDTH, key);
+            }
+        }
+        return;
+    }
+    const uint entry = table[seat_table[0] + block / QSA_KEYS_PER_POOL_BLOCK];
+    device const half4 *key = (device const half4 *)(index_keys
+        + (ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH);
+    float d[QSA_SCORE_ROWS][QSA_HEADS];
+    for (uint r = 0; r < QSA_SCORE_ROWS; ++r) {
+        for (uint h = 0; h < QSA_HEADS; ++h) {
+            d[r][h] = 0.0f;
+        }
+    }
+    for (uint k4 = 0; k4 < QSA_WIDTH / 4; ++k4) {
+        const float4 value = float4(key[k4]);
+        for (uint r = 0; r < QSA_SCORE_ROWS; ++r) {
+            for (uint h = 0; h < QSA_HEADS; ++h) {
+                const float4 qv = *(threadgroup const float4 *)(q + (r * QSA_HEADS + h) * QSA_WIDTH + 4 * k4);
+                d[r][h] = fma(qv.x, value.x, d[r][h]);
+                d[r][h] = fma(qv.y, value.y, d[r][h]);
+                d[r][h] = fma(qv.z, value.z, d[r][h]);
+                d[r][h] = fma(qv.w, value.w, d[r][h]);
+            }
+        }
+    }
+    for (uint r = 0; r < rows_here; ++r) {
+        if (block < visible[r]) {
+            float score = 0.0f;
+            for (uint h = 0; h < QSA_HEADS; ++h) {
+                score = score + max(d[r][h], 0.0f);
+            }
+            scores[ulong(first_row + r) * params.score_stride + block] = score;
+        }
+    }
 }
 
 // `tenta_schedule::qsa::ordered`: a larger key first, every NaN zero (below -inf).

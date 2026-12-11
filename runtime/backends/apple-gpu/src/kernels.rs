@@ -96,6 +96,22 @@ const _: () = assert!(CONV_TOKEN_BLOCK + 1 >= crate::shape::MAX_CONV_KERNEL as u
 /// The head width the prompt's selected-blocks attention is compiled for (`attention_prompt_selected_paged_f16_*`): the
 /// QSA layers' heads of Qwen4-35B-A3B.
 pub const SELECTED_ATTENTION_WIDTH: u32 = 256;
+/// The most query heads a key head serves in the prompt's selected-blocks attention: one fragment's sixteen rows.
+pub const SELECTED_GROUP_MOST: u32 = 16;
+/// **The first position whose prompt row walks its own list of selected blocks** (`attention_prompt_selected`); a row
+/// before it walks the cache as it lies under its mask, sixteen rows sharing each chunk's reads. Chosen by a row's
+/// position alone, so a row's bits stay its own. The two walks' device time for 2,048 rows (`--diagnostics
+/// apple-profile`, M5 Max, 2026-12-11, diagnostic): the shared walk about 14.7 ms for each 1,000 positions of depth
+/// (44 ms from 2,048, 255 ms from 16,384), a row's own list 70 to 100 ms at any depth past the budget.
+pub const SELECTED_LIST_FROM: u32 = 4_096;
+
+/// **The rows of a prompt run from `history` that walk the cache as it lies** (`KernelSet::attention_prompt_selected`):
+/// those before [`SELECTED_LIST_FROM`], at most `tokens`. A run is dispatched as these rows, then the rest.
+#[must_use]
+pub(crate) const fn selected_shallow_rows(history: u32, tokens: u32) -> u32 {
+    let shallow = SELECTED_LIST_FROM.saturating_sub(history);
+    if shallow < tokens { shallow } else { tokens }
+}
 
 /// The most query heads a key/value head serves in the DFlash drafter's attention (`dflash_attention_f16`).
 pub const DFLASH_GROUP_MOST: u32 = 8;
@@ -621,7 +637,8 @@ struct MppKernels {
     chunk: Vec<ChunkPipelines>,
     chunk_combine: MetalPipeline,
     /// The prompt's attention over each row's selected blocks (QSA), heads of [`SELECTED_ATTENTION_WIDTH`] over a half
-    /// cache ([`KernelSet::attention_prompt_selected`]).
+    /// cache ([`KernelSet::attention_prompt_selected`]): the shallow rows' walk and the deep rows' lists.
+    attention_prompt_shallow: MetalPipeline,
     attention_prompt_selected: MetalPipeline,
     gemma4_attention: Vec<Gemma4AttentionPipelines>,
     gemma4_attention_combine: MetalPipeline,
@@ -1103,6 +1120,9 @@ impl KernelSet {
                 Ok(MppKernels {
                     chunk,
                     chunk_combine: pipeline("attention_chunk_combine_f32")?,
+                    attention_prompt_shallow: pipeline(&format!(
+                        "attention_prompt_shallow_paged_f16_{SELECTED_ATTENTION_WIDTH}"
+                    ))?,
                     attention_prompt_selected: pipeline(&format!(
                         "attention_prompt_selected_paged_f16_{SELECTED_ATTENTION_WIDTH}"
                     ))?,
@@ -4590,15 +4610,22 @@ impl KernelSet {
 
     /// **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the
     /// output gate): `shape`'s rows are one seat's prompt rows from position `history`, row `t`'s mask the `mask_stride`
-    /// words from word `t * mask_stride` of `mask` (`stream_qsa_select_u32`'s, a bit a block of four positions). The
-    /// matrix units walk a fragment's selected chunks of 64 positions in ascending order (`kernels_mpp.metal`); a row's
-    /// bits are a function of its position, its mask and the cache alone, whatever rows share its pass. A half cache of
-    /// heads of [`SELECTED_ATTENTION_WIDTH`].
+    /// words from word `t * mask_stride` of `mask` (`stream_qsa_select_u32`'s, a bit a block of four positions). A row at
+    /// or past [`SELECTED_LIST_FROM`] lists the blocks its mask sets and the matrix units walk exactly those, in
+    /// ascending order, the query heads of one key head of the one row a fragment; a row before it walks the cache as it
+    /// lies under its mask, sixteen rows of one head a fragment, over the same chunk function (`kernels_mpp.metal`). The
+    /// rows are all on one side of [`SELECTED_LIST_FROM`] (a run across it is cut at [`selected_shallow_rows`]), so a
+    /// row's walk is its position's and its bits a function of its position, its mask and the cache alone, whatever
+    /// rows share its pass. A half
+    /// cache of heads of [`SELECTED_ATTENTION_WIDTH`], at most [`SELECTED_GROUP_MOST`] query heads a key head; a mask of
+    /// at most the rule's blocks past [`SELECTED_LIST_FROM`] (the budget and the open block, with room for fifteen more:
+    /// the kernel's list holds no more).
     ///
     /// # Errors
     ///
-    /// [`MetalError::InvalidShape`] for another cache or head width, a mask row short of the last row's blocks, or a
-    /// table short of the positions; [`MetalError::BufferTooSmall`] for a short buffer.
+    /// [`MetalError::InvalidShape`] for rows across [`SELECTED_LIST_FROM`], another cache or head width or a wider head
+    /// group, a mask row short of the last row's blocks, or a table short of the positions;
+    /// [`MetalError::BufferTooSmall`] for a short buffer.
     pub(crate) fn attention_prompt_selected<'a>(
         &'a self,
         shape: AttentionShape,
@@ -4630,6 +4657,14 @@ impl KernelSet {
                 shape.width()
             )));
         }
+        let group = shape.query_heads() / shape.kv_heads().max(1);
+        if group > SELECTED_GROUP_MOST || shape.query_heads() != group * shape.kv_heads() {
+            return Err(refuse(format!(
+                "{} query heads over {} key heads: at most {SELECTED_GROUP_MOST} a key head",
+                shape.query_heads(),
+                shape.kv_heads()
+            )));
+        }
         let last = (shape.history() + shape.tokens() - 1) as usize;
         let words_needed =
             tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(last));
@@ -4650,7 +4685,32 @@ impl KernelSet {
             mask.byte_len(),
             shape.tokens() as usize * mask_stride * 4,
         )?;
-        let pipeline = &mpp.attention_prompt_selected;
+        let shallow = selected_shallow_rows(shape.history(), shape.tokens());
+        let (pipeline, groups) = if shallow == shape.tokens() {
+            (
+                &mpp.attention_prompt_shallow,
+                [
+                    shape.query_heads() as usize,
+                    (shape.tokens() as usize).div_ceil(64),
+                    1,
+                ],
+            )
+        } else if shallow == 0 {
+            (
+                &mpp.attention_prompt_selected,
+                [
+                    shape.kv_heads() as usize,
+                    (shape.tokens() as usize).div_ceil(4),
+                    1,
+                ],
+            )
+        } else {
+            return Err(refuse(format!(
+                "rows from {} to {} cross {SELECTED_LIST_FROM}: cut them after {shallow}",
+                shape.history(),
+                last
+            )));
+        };
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -4671,11 +4731,7 @@ impl KernelSet {
                 mask.bind(),
                 MetalBinding::Inline(words(&[stride])),
             ],
-            [
-                shape.query_heads() as usize,
-                (shape.tokens() as usize).div_ceil(64),
-                1,
-            ],
+            groups,
             [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
         ))
     }

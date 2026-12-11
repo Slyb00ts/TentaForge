@@ -1508,13 +1508,11 @@ impl NvidiaSeatPool {
         self.map_mut().unshare(physical).map_err(refused)
     }
 
-    /// How many of `physical` only one holder has on the card: what giving that holder back would free (a store slot
-    /// frees no card block and is not counted, as before the table counted a slot's holders).
+    /// **The card's room a prefix handle of `physical` gives back when dropped** (ABI 81, the shared
+    /// [`BlockTable::prefix_room_given`]): the card blocks only it holds (a store slot frees no card block and is not
+    /// counted), and on a pool of rings what the live rings' take shrinks by once it no longer holds their head.
     pub(crate) fn sole_held(&self, physical: &[u32]) -> usize {
-        physical
-            .iter()
-            .filter(|block| !self.map().is_store(**block) && self.map().holders(**block) == 1)
-            .count()
+        self.map().prefix_room_given(physical)
     }
 
     /// How many of `seat`'s blocks only the seat holds: what cutting it to nothing would free.

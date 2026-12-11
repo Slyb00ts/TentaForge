@@ -27,6 +27,12 @@ pub(crate) const STREAM_ROW_WORDS: usize = 5;
 pub(crate) const QSA_PREP_THREADS: usize = INDEX_WIDTH;
 /// Threads of a score threadgroup (`QSA_SCORE_THREADS`, a block each).
 pub(crate) const QSA_SCORE_THREADS: usize = 256;
+/// Rows of a tiled score threadgroup (`QSA_SCORE_ROWS`): rows of one seat read each block key once for all of them.
+pub(crate) const QSA_SCORE_ROWS: usize = 8;
+/// **The fewest threadgroups a tiled score grid keeps** ([`QsaShape::score_rows`]): a grid that tiles into fewer (a
+/// short pass at a shallow position, a decode step) takes a row a threadgroup, eight times as many. Both tilings answer
+/// the same bits (`the_scores_are_the_same_bits_a_row_or_eight_a_threadgroup`).
+pub(crate) const QSA_TILED_GROUPS_LEAST: usize = 512;
 /// Threads of the selection's threadgroup (`QSA_SELECT_THREADS`).
 pub(crate) const QSA_SELECT_THREADS: usize = 256;
 /// Values of the index product's output a row: its query heads, then its raw key.
@@ -427,8 +433,8 @@ impl QsaShape {
     }
 
     /// `QsaScoreParams`.
-    pub(crate) fn score_words(&self, rows: &StreamRows) -> Vec<u8> {
-        words(&[rows.rows() as u32, self.score_stride])
+    pub(crate) fn score_words(&self, rows: &StreamRows, group_rows: usize) -> Vec<u8> {
+        words(&[rows.rows() as u32, self.score_stride, group_rows as u32])
     }
 
     /// `QsaSelectParams`.
@@ -436,12 +442,23 @@ impl QsaShape {
         words(&[rows.rows() as u32, self.score_stride, self.mask_stride])
     }
 
-    /// The score grid: blocks of [`QSA_SCORE_THREADS`] up to the most a row sees, a row each.
-    pub(crate) fn score_groups(&self, rows: &StreamRows) -> [usize; 3] {
+    /// **The rows a score threadgroup takes for `rows`**: [`QSA_SCORE_ROWS`] where that grid keeps at least
+    /// [`QSA_TILED_GROUPS_LEAST`] threadgroups, else one. A choice by the pass's rows that moves no bit.
+    pub(crate) fn score_rows(&self, rows: &StreamRows) -> usize {
+        let tiled = self.score_groups(rows, QSA_SCORE_ROWS);
+        if tiled[0] * tiled[1] >= QSA_TILED_GROUPS_LEAST {
+            QSA_SCORE_ROWS
+        } else {
+            1
+        }
+    }
+
+    /// The score grid: blocks of [`QSA_SCORE_THREADS`] up to the most a row sees, `group_rows` rows each.
+    pub(crate) fn score_groups(&self, rows: &StreamRows, group_rows: usize) -> [usize; 3] {
         let last = rows.positions().max().unwrap_or(0) as usize;
         [
             visible_blocks(last).div_ceil(QSA_SCORE_THREADS).max(1),
-            rows.rows(),
+            rows.rows().div_ceil(group_rows.max(1)),
             1,
         ]
     }
@@ -785,7 +802,9 @@ mod tests {
         assert!(shape.hold(&rows).is_ok());
         let longer = StreamRows::new(&[run(4_000, 1, 0, 0)]).expect("a run");
         assert!(shape.hold(&longer).is_err());
-        assert_eq!(shape.score_groups(&rows), [3, 3, 1]);
+        assert_eq!(shape.score_groups(&rows, QSA_SCORE_ROWS), [3, 1, 1]);
+        assert_eq!(shape.score_groups(&rows, 1), [3, 3, 1]);
+        assert_eq!(shape.score_rows(&rows), 1);
         assert_eq!(shape.prep_words(&rows).len(), 16);
         assert_eq!(shape.select_words(&rows).len(), 12);
         for refused in [

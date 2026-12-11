@@ -28,8 +28,8 @@ use crate::error::MetalError;
 use crate::shape::BlockFormat;
 use crate::stream_pass_shape::{
     MASKED_ATTENTION_THREADS, MASKED_COMBINE_THREADS, MaskedAttentionShape, NgramShape,
-    QSA_LANE_BLOCK_BYTES, QSA_PREP_THREADS, QSA_SCORE_THREADS, QSA_SELECT_THREADS, QSA_TURNS,
-    QsaShape, StreamRows,
+    QSA_LANE_BLOCK_BYTES, QSA_PREP_THREADS, QSA_SCORE_ROWS, QSA_SCORE_THREADS, QSA_SELECT_THREADS,
+    QSA_TURNS, QsaShape, StreamRows,
 };
 use crate::stream_shape::{
     EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, ROUTE_THREADS, ROUTE_TILE, ROUTE_TILE_THREADS,
@@ -672,7 +672,8 @@ impl StreamKernels {
         ))
     }
 
-    /// **Every complete block's score** of every row, `tenta_schedule::qsa::score` bit for bit.
+    /// **Every complete block's score** of every row, `tenta_schedule::qsa::score` bit for bit, in the tiling
+    /// [`QsaShape::score_rows`] chooses.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qsa_scores<'a>(
         &'a self,
@@ -684,7 +685,37 @@ impl StreamKernels {
         table: impl KernelInput<'a>,
         scores: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let group_rows = shape.score_rows(rows);
+        self.qsa_scores_in_groups(
+            shape,
+            rows,
+            (rows_buffer, queries, index_keys, table),
+            scores,
+            group_rows,
+        )
+    }
+
+    /// [`Self::qsa_scores`] with `group_rows` rows a threadgroup, one or [`QSA_SCORE_ROWS`]: the same bits either way.
+    pub(crate) fn qsa_scores_in_groups<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        (rows_buffer, queries, index_keys, table): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        scores: impl KernelOutput<'a>,
+        group_rows: usize,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
         let k = "stream_qsa_scores_f32";
+        if group_rows != 1 && group_rows != QSA_SCORE_ROWS {
+            return Err(MetalError::InvalidShape {
+                kernel: k,
+                reason: format!("{group_rows} rows a threadgroup: one or {QSA_SCORE_ROWS}"),
+            });
+        }
         held_rows(k, rows, rows_buffer.host_bytes())?;
         shape.hold(rows)?;
         let count = rows.rows();
@@ -712,9 +743,9 @@ impl StreamKernels {
                 table.bind(),
                 rows_buffer.bind(),
                 scores.bind(),
-                MetalBinding::Inline(shape.score_words(rows)),
+                MetalBinding::Inline(shape.score_words(rows, group_rows)),
             ],
-            shape.score_groups(rows),
+            shape.score_groups(rows, group_rows),
             [threads, 1, 1],
         ))
     }

@@ -2235,94 +2235,84 @@ CHUNK_INSTANCES("fp8_256", 1, 256)
 
 // ---------------------------------------------------------------------------------------------
 // **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the output
-// gate, which `sigmoid_gate_f32` multiplies after): `attention_prompt_rows`' walk over chunks of 64 positions in
-// ascending order on the matrix units, a SIMD group's sixteen fragment rows sixteen prompt rows of one query head, with
-// each row's mask: a position of a block its mask leaves out scores `CHUNK_NEG` (weight zero) before the chunk's maximum
-// and sum. The mask is `stream_qsa_select_u32`'s, `mask_stride` words a row, bit `b % 32` of word `b / 32` block `b`
-// (positions `4b .. 4b + 3`); a chunk is sixteen blocks, half a word.
+// gate, which `sigmoid_gate_f32` multiplies after). The mask is `stream_qsa_select_u32`'s, `mask_stride` words a row,
+// bit `b % 32` of word `b / 32` block `b` (positions `4b .. 4b + 3`). A row takes one of two walks by its position alone
+// (the host's `SELECTED_LIST_FROM`; a dispatch each), both the one function below, so a row's bits are a function of its own position,
+// its own mask and the cache, whatever rows share its dispatch, pass or piece.
 //
-// **Only the chunks a fragment selects are read.** The sixteen rows walk the chunks of which one of them selects a
-// block (`simd_any`) and skip the others whole. A chunk a row selects nothing of merges as nothing (its maximum
-// `CHUNK_NEG`, its sum zero, its values zero products: keep and take leave the running state as it was), so a row's bits
-// are a function of its own position, its own mask and the cache alone, whichever rows share its fragment: a row alone
-// has the bits it has in any prompt chunk, cut anywhere. Past the indexer's budget a row's selected blocks are read
-// once a fragment instead of the whole span.
+// - **A deep row walks exactly its own blocks.** It builds the ascending list of the blocks its mask sets (the budget's
+//   512 and the open block at most) in threadgroup memory and walks those positions as one gapless sequence: walked
+//   position `v` is block `list[v / 4]`'s position `v % 4`, the open block's positions past the row cut by the walked
+//   length. The walk is `attention_prompt_rows`' over that sequence on the matrix units, chunks of 64 walked positions in
+//   ascending order, a SIMD group's sixteen fragment rows the query heads of one key head of the one row (rows past the
+//   group's heads repeat them and are not written). No other row shares its walk.
+// - **A shallow row walks the cache as it lies** (where its span is short, sixteen rows sharing a chunk's reads cost
+//   less than each row's list in a half-filled fragment): sixteen rows of one head a SIMD group over chunks of 64
+//   positions in ascending order, a position of a block the row's mask leaves out scoring `CHUNK_NEG` before the chunk's
+//   maximum and sum; a chunk none of the sixteen selects is skipped. A chunk a row selects nothing of, or past its own
+//   position, merges as nothing (its maximum `CHUNK_NEG`, its sum zero, its values zero products: keep and take leave
+//   the running state as it was), so the chunks a row merges are its own.
 // ---------------------------------------------------------------------------------------------
 constant uint SELECTED_BLOCK_POSITIONS = 4;
 constant uint SELECTED_CHUNK_BLOCKS = CHUNK_POSITIONS / SELECTED_BLOCK_POSITIONS;
+// A deep row's list: the budget's 512 blocks and the open one, rounded up to a chunk's sixteen blocks.
+constant uint SELECTED_LIST_BLOCKS = 528;
 
-template <uint D>
-inline void attention_prompt_selected_rows(device const float *query, device const uchar *keys,
-                                           device const uchar *values, device float *output,
-                                           device const uint *table, constant PagedAttentionParams &params,
-                                           device const uint *mask, uint mask_stride, uint head,
-                                           uint first_token, Exchange exchange, uint lane) {
-    const uint qid = lane >> 2;
-    const uint fm = (qid & 4) | ((lane >> 1) & 3);
-    const uint fn = ((qid & 2) | (lane & 1)) * 4;
-    const uint query_heads = params.query_heads;
-    const uint kv_head = head / (query_heads / params.kv_heads);
-    auto rows = PagedRows<0>::make(keys, values, table, params.block_positions, params.kv_heads, D);
-    const uint total_positions = params.history + params.tokens;
-    const uint own_limit = params.history + min(first_token + 16, params.tokens);
+// The cache rows of a deep row's walked sequence: walked position `v` is the position `v % 4` of block `list[v / 4]`.
+struct SelectedCache {
+    device const uint *table;
+    uint block_positions;
+    threadgroup const uint *list;
+    ulong row(uint walked) const {
+        const uint position = list[walked / SELECTED_BLOCK_POSITIONS] * SELECTED_BLOCK_POSITIONS
+                              + walked % SELECTED_BLOCK_POSITIONS;
+        return ulong(table[position / block_positions]) * block_positions + position % block_positions;
+    }
+};
+
+// **The walk of a fragment's rows**: chunks of 64 of `rows`' positions from 0 to `limit` in ascending order, each
+// fragment row's scores masked past its `visible` and, under `Masked`, outside the blocks of its `row_mask`, merged into
+// its running maximum, sum and accumulation.
+template <uint D, bool Masked, typename Rows>
+inline void selected_walk(thread const half (&q_frag)[D / 16][8], thread const Rows &rows, uint kv_head, uint limit,
+                          uint total_positions, thread const uint (&visible)[2],
+                          thread device const uint *const (&row_mask)[2], float scale2, uint fm, uint fn,
+                          Exchange exchange, thread float (&accumulated)[D / 32][16], thread float (&row_max)[2],
+                          thread float (&row_sum)[2]) {
     const uint unbounded[2] = {0u, 0u};
-
-    uint row_token[2];
-    uint visible[2];
-    device const float *row_pointer[2];
-    device const uint *row_mask[2];
-    #pragma unroll
-    for (uint ri = 0; ri < 2; ++ri) {
-        row_token[ri] = first_token + fm + 8 * ri;
-        const uint clamped = min(row_token[ri], params.tokens - 1);
-        visible[ri] = params.history + row_token[ri] + 1;
-        row_pointer[ri] = query + (ulong(clamped) * query_heads + head) * D;
-        row_mask[ri] = mask + ulong(clamped) * mask_stride;
-    }
-    half q_frag[D / 16][8];
-    chunk_query<D>(row_pointer, fn, q_frag);
-
-    float accumulated[D / 32][16];
-    #pragma unroll
-    for (uint c = 0; c < D / 32; ++c) {
-        #pragma unroll
-        for (uint e = 0; e < 16; ++e) {
-            accumulated[c][e] = 0.0f;
-        }
-    }
-    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
-    float row_sum[2] = {0.0f, 0.0f};
-    const float scale2 = params.scale * 1.44269504089f;
-
-    for (uint chunk_first = 0; chunk_first < own_limit; chunk_first += CHUNK_POSITIONS) {
-        const uint block = chunk_first / SELECTED_BLOCK_POSITIONS;
-        uint selected[2];
-        #pragma unroll
-        for (uint ri = 0; ri < 2; ++ri) {
-            selected[ri] = (row_mask[ri][block / 32] >> (block % 32)) & ((1u << SELECTED_CHUNK_BLOCKS) - 1u);
-        }
-        if (!simd_any((selected[0] | selected[1]) != 0u)) {
-            continue;
+    for (uint chunk_first = 0; chunk_first < limit; chunk_first += CHUNK_POSITIONS) {
+        uint selected[2] = {0u, 0u};
+        if (Masked) {
+            const uint block = chunk_first / SELECTED_BLOCK_POSITIONS;
+            #pragma unroll
+            for (uint ri = 0; ri < 2; ++ri) {
+                selected[ri] =
+                    (row_mask[ri][block / 32] >> (block % 32)) & ((1u << SELECTED_CHUNK_BLOCKS) - 1u);
+            }
+            if (!simd_any((selected[0] | selected[1]) != 0u)) {
+                continue;
+            }
         }
         float s[2][16];
         #pragma unroll
         for (uint sb = 0; sb < 2; ++sb) {
-            chunk_score_block<D, decltype(rows), false>(q_frag, rows, kv_head, chunk_first + 32 * sb,
-                                                        total_positions, unbounded, visible, scale2, fm, fn,
-                                                        exchange, s[sb]);
+            chunk_score_block<D, Rows, false>(q_frag, rows, kv_head, chunk_first + 32 * sb, total_positions,
+                                              unbounded, visible, scale2, fm, fn, exchange, s[sb]);
         }
-        // this lane's positions 32 sb + 16 nn + fn + j of the chunk lie in its block 8 sb + 4 nn + fn / 4
-        #pragma unroll
-        for (uint sb = 0; sb < 2; ++sb) {
+        if (Masked) {
+            // this lane's positions 32 sb + 16 nn + fn + j of the chunk lie in its block 8 sb + 4 nn + fn / 4
             #pragma unroll
-            for (uint nn = 0; nn < 2; ++nn) {
+            for (uint sb = 0; sb < 2; ++sb) {
                 #pragma unroll
-                for (uint ri = 0; ri < 2; ++ri) {
-                    const bool taken = ((selected[ri] >> (8 * sb + 4 * nn + fn / 4)) & 1u) != 0u;
+                for (uint nn = 0; nn < 2; ++nn) {
                     #pragma unroll
-                    for (uint j = 0; j < 4; ++j) {
-                        const uint e = nn * 8 + ri * 4 + j;
-                        s[sb][e] = taken ? s[sb][e] : CHUNK_NEG;
+                    for (uint ri = 0; ri < 2; ++ri) {
+                        const bool taken = ((selected[ri] >> (8 * sb + 4 * nn + fn / 4)) & 1u) != 0u;
+                        #pragma unroll
+                        for (uint j = 0; j < 4; ++j) {
+                            const uint e = nn * 8 + ri * 4 + j;
+                            s[sb][e] = taken ? s[sb][e] : CHUNK_NEG;
+                        }
                     }
                 }
             }
@@ -2337,7 +2327,7 @@ inline void attention_prompt_selected_rows(device const float *query, device con
         for (uint ri = 0; ri < 2; ++ri) {
             merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
         }
-        typename decltype(rows)::ValueRef value_refs[2][2][2];
+        typename Rows::ValueRef value_refs[2][2][2];
         chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
         #pragma unroll
         for (uint c = 0; c < D / 32; ++c) {
@@ -2356,27 +2346,176 @@ inline void attention_prompt_selected_rows(device const float *query, device con
             }
         }
     }
+}
+
+// A fragment row's output: `accumulated` over its sum, at `destination`.
+template <uint D>
+inline void selected_write(thread const float (&accumulated)[D / 32][16], float row_sum, uint ri, uint fn,
+                           device float *destination) {
+    const float inverse = row_sum > 0.0f ? 1.0f / row_sum : 0.0f;
     #pragma unroll
-    for (uint ri = 0; ri < 2; ++ri) {
-        if (row_token[ri] < params.tokens) {
-            const float inverse = row_sum[ri] > 0.0f ? 1.0f / row_sum[ri] : 0.0f;
-            device float *destination = output + (ulong(row_token[ri]) * query_heads + head) * D;
-            #pragma unroll
-            for (uint c = 0; c < D / 32; ++c) {
-                #pragma unroll
-                for (uint nn = 0; nn < 2; ++nn) {
-                    float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0],
-                                      accumulated[c][nn * 8 + ri * 4 + 1],
-                                      accumulated[c][nn * 8 + ri * 4 + 2],
-                                      accumulated[c][nn * 8 + ri * 4 + 3]);
-                    *(device float4 *)(destination + c * 32 + nn * 16 + fn) = v * inverse;
-                }
-            }
+    for (uint c = 0; c < D / 32; ++c) {
+        #pragma unroll
+        for (uint nn = 0; nn < 2; ++nn) {
+            float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0], accumulated[c][nn * 8 + ri * 4 + 1],
+                              accumulated[c][nn * 8 + ri * 4 + 2], accumulated[c][nn * 8 + ri * 4 + 3]);
+            *(device float4 *)(destination + c * 32 + nn * 16 + fn) = v * inverse;
         }
     }
 }
 
-// Threadgroup (query head, 64 prompt rows): four SIMD groups of sixteen rows, as `attention_prefill_paged`.
+// **Sixteen shallow rows** (`first_token ..` of the dispatch's, one query head): the cache walked as it lies, each row
+// to its own position under its own mask.
+template <uint D>
+inline void attention_prompt_shallow_rows(device const float *query, device const uchar *keys,
+                                          device const uchar *values, device float *output, device const uint *table,
+                                          constant PagedAttentionParams &params, device const uint *mask,
+                                          uint mask_stride, uint head, uint first_token,
+                                          Exchange exchange, uint lane) {
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint query_heads = params.query_heads;
+    const uint kv_head = head / (query_heads / params.kv_heads);
+    auto rows = PagedRows<0>::make(keys, values, table, params.block_positions, params.kv_heads, D);
+    uint row_token[2];
+    uint visible[2];
+    device const float *row_pointer[2];
+    device const uint *row_mask[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        row_token[ri] = first_token + fm + 8 * ri;
+        const uint clamped = min(row_token[ri], params.tokens - 1);
+        visible[ri] = params.history + row_token[ri] + 1;
+        row_pointer[ri] = query + (ulong(clamped) * query_heads + head) * D;
+        row_mask[ri] = mask + ulong(clamped) * mask_stride;
+    }
+    half q_frag[D / 16][8];
+    chunk_query<D>(row_pointer, fn, q_frag);
+    float accumulated[D / 32][16];
+    #pragma unroll
+    for (uint c = 0; c < D / 32; ++c) {
+        #pragma unroll
+        for (uint e = 0; e < 16; ++e) {
+            accumulated[c][e] = 0.0f;
+        }
+    }
+    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
+    float row_sum[2] = {0.0f, 0.0f};
+    const uint limit = params.history + min(first_token + 16, params.tokens);
+    selected_walk<D, true>(q_frag, rows, kv_head, limit, params.history + params.tokens, visible, row_mask,
+                           params.scale * 1.44269504089f, fm, fn, exchange, accumulated, row_max, row_sum);
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        if (row_token[ri] < params.tokens) {
+            selected_write<D>(accumulated, row_sum[ri], ri, fn,
+                              output + (ulong(row_token[ri]) * query_heads + head) * D);
+        }
+    }
+}
+
+// **One deep row's heads of one key head**: the row's list of selected blocks into `list`, then its walk.
+template <uint D>
+inline void attention_prompt_selected_row(device const float *query, device const uchar *keys,
+                                          device const uchar *values, device float *output, device const uint *table,
+                                          constant PagedAttentionParams &params, device const uint *mask,
+                                          uint mask_stride, uint kv_head, uint token, threadgroup uint *list,
+                                          Exchange exchange, uint lane) {
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint query_heads = params.query_heads;
+    const uint group = query_heads / params.kv_heads;
+    const uint position = params.history + token;
+    // The list: each lane a word of 32 blocks, its set bits in ascending order after the lanes and words before it.
+    const uint attended = position / SELECTED_BLOCK_POSITIONS + 1;
+    const uint words = (attended + 31) / 32;
+    device const uint *row_mask = mask + ulong(token) * mask_stride;
+    uint count = 0;
+    for (uint first_word = 0; first_word < words; first_word += 32) {
+        const uint w = first_word + lane;
+        uint word = w < words ? row_mask[w] : 0u;
+        if (w + 1 == words && attended % 32 != 0) {
+            word &= (1u << (attended % 32)) - 1u;
+        }
+        const uint set = popcount(word);
+        uint at = count + simd_prefix_exclusive_sum(set);
+        while (word != 0u) {
+            if (at < SELECTED_LIST_BLOCKS) {
+                list[at] = w * 32 + ctz(word);
+            }
+            ++at;
+            word &= word - 1u;
+        }
+        count += simd_sum(set);
+    }
+    count = min(count, SELECTED_LIST_BLOCKS);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // The walked length: every listed block whole but the last, cut at the row's own position.
+    uint walked = 0;
+    if (count > 0) {
+        const uint last = list[count - 1];
+        walked = SELECTED_BLOCK_POSITIONS * (count - 1)
+                 + min(SELECTED_BLOCK_POSITIONS, position + 1 - SELECTED_BLOCK_POSITIONS * last);
+    }
+    const ElementRows<half, SelectedCache> rows{(device const half *)keys, (device const half *)values,
+                                                SelectedCache{table, params.block_positions, list},
+                                                ulong(params.kv_heads) * D, D};
+    uint head[2];
+    device const float *row_pointer[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        head[ri] = kv_head * group + (fm + 8 * ri) % group;
+        row_pointer[ri] = query + (ulong(token) * query_heads + head[ri]) * D;
+    }
+    half q_frag[D / 16][8];
+    chunk_query<D>(row_pointer, fn, q_frag);
+    float accumulated[D / 32][16];
+    #pragma unroll
+    for (uint c = 0; c < D / 32; ++c) {
+        #pragma unroll
+        for (uint e = 0; e < 16; ++e) {
+            accumulated[c][e] = 0.0f;
+        }
+    }
+    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
+    float row_sum[2] = {0.0f, 0.0f};
+    const uint visible[2] = {walked, walked};
+    device const uint *const no_mask[2] = {nullptr, nullptr};
+    selected_walk<D, false>(q_frag, rows, kv_head, walked, max(walked, 1u), visible, no_mask,
+                            params.scale * 1.44269504089f, fm, fn, exchange, accumulated, row_max, row_sum);
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        if (fm + 8 * ri < group) {
+            selected_write<D>(accumulated, row_sum[ri], ri, fn, output + (ulong(token) * query_heads + head[ri]) * D);
+        }
+    }
+}
+
+// **The shallow rows' dispatch** (`query_heads` times `ceil(tokens / 64)` threadgroups, sixteen rows of one head a SIMD
+// group) and **the deep rows'** (`kv_heads` times `ceil(tokens / 4)` threadgroups, one row a SIMD group, its list in the
+// threadgroup's memory): each over its own run of the prompt's rows, `mask_stride` the mask's words a row.
+template <uint D>
+kernel void attention_prompt_shallow_paged(device const float *query [[buffer(0)]],
+                                           device const uchar *keys [[buffer(1)]],
+                                           device const uchar *values [[buffer(2)]],
+                                           device float *output [[buffer(3)]],
+                                           device const uint *table [[buffer(4)]],
+                                           constant PagedAttentionParams &params [[buffer(5)]],
+                                           device const uint *mask [[buffer(6)]],
+                                           constant uint &mask_stride [[buffer(7)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
+    const uint first_token = (group.y * NAX_SIMD_GROUPS + simd_group) * 16;
+    if (first_token >= params.tokens) {
+        return;
+    }
+    attention_prompt_shallow_rows<D>(query, keys, values, output, table, params, mask, mask_stride, group.x,
+                                     first_token, EXCHANGE_FOR(simd_group), lane);
+}
+
 template <uint D>
 kernel void attention_prompt_selected_paged(device const float *query [[buffer(0)]],
                                             device const uchar *keys [[buffer(1)]],
@@ -2390,20 +2529,25 @@ kernel void attention_prompt_selected_paged(device const float *query [[buffer(0
                                             uint lane [[thread_index_in_simdgroup]],
                                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
     EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
-    const uint first_token = (group.y * NAX_SIMD_GROUPS + simd_group) * 16;
-    if (first_token >= params.tokens) {
+    threadgroup uint lists[NAX_SIMD_GROUPS][SELECTED_LIST_BLOCKS];
+    const uint token = group.y * NAX_SIMD_GROUPS + simd_group;
+    if (token >= params.tokens) {
         return;
     }
-    attention_prompt_selected_rows<D>(query, keys, values, output, table, params, mask, mask_stride, group.x,
-                                      first_token, EXCHANGE_FOR(simd_group), lane);
+    attention_prompt_selected_row<D>(query, keys, values, output, table, params, mask, mask_stride, group.x, token,
+                                     lists[simd_group], EXCHANGE_FOR(simd_group), lane);
 }
 
-template [[host_name("attention_prompt_selected_paged_f16_256")]] kernel void attention_prompt_selected_paged<256>(
-    device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-    device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]], device const uint *table [[buffer(4)]],
-    constant PagedAttentionParams &params [[buffer(5)]], device const uint *mask [[buffer(6)]],
-    constant uint &mask_stride [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+#define PROMPT_SELECTED_INSTANCE(name)                                                                     \
+    template [[host_name(#name "_f16_256")]] kernel void name<256>(                                       \
+        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],                  \
+        device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],                     \
+        device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]],      \
+        device const uint *mask [[buffer(6)]], constant uint &mask_stride [[buffer(7)]],                  \
+        uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],            \
+        uint simd_group [[simdgroup_index_in_threadgroup]]);
+PROMPT_SELECTED_INSTANCE(attention_prompt_shallow_paged)
+PROMPT_SELECTED_INSTANCE(attention_prompt_selected_paged)
 
 // ---------------------------------------------------------------------------------------------
 // **Gemma 4's attention** (ADR-0016 amendment of 2026-12-02, slice 7): the dense engine's chunk walk over a pool laid
