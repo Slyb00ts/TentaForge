@@ -54,7 +54,9 @@ use crate::submit::NativeContext;
 use std::io;
 use std::ops::Range;
 use tenta_core_types::ModelShape;
-use tenta_core_types::encoding_code::{BF16_RESIDENT, MXFP4_RESIDENT, Q4_0_SOURCE};
+use tenta_core_types::encoding_code::{
+    BF16_RESIDENT, MLX_AFFINE_RESIDENT, MXFP4_RESIDENT, Q4_0_SOURCE,
+};
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
     GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
@@ -221,7 +223,7 @@ impl Plane {
 
     /// Bytes of one of the plane's rows, row-major.
     fn row_bytes(self) -> u64 {
-        ((self.columns / 256) * kernel_block_bytes(self.kind)) as u64
+        ((self.columns / self.kind.block_columns()) * kernel_block_bytes(self.kind)) as u64
     }
 
     /// **Rows `rows` of the plane, row-major as the file stores it**: one run of the arena.
@@ -1663,6 +1665,37 @@ impl Sources<'_> {
     fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> io::Result<Plane> {
         let source = self.source(name)?;
         let stored = source.destination_encoding;
+        // **an MLX release's matrix or word table** (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11): the affine resident layout the
+        // producer wrote (code 185: 128-column steps of its setting, rows interleaved in 32s, every code, scale and
+        // bias as released), read by the dense engine's affine products and gather whatever `encoding` the block names
+        if stored == MLX_AFFINE_RESIDENT {
+            let plane = tenta_schedule::dense::plane_of(source, kernel_block_bytes)
+                .map_err(|error| invalid(format!("`{name}`: {error}")))?;
+            if source.destination_span != 0
+                || plane.rows != rows
+                || plane.columns != columns
+                || source.destination_row_padding != 0
+                || !rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
+                || source.destination_length != plane.bytes as u64
+            {
+                return Err(invalid(format!(
+                    "`{name}` is not {rows} rows of {columns} columns in the affine resident layout"
+                )));
+            }
+            if !matches!(plane.kind, Kind::Affine(layout) if matches!(layout.bits(), 4 | 8)) {
+                return Err(invalid(format!(
+                    "`{name}` is an affine plane of a width this engine does not read (4 and 8 bits)"
+                )));
+            }
+            return Ok(Plane {
+                offset: source.destination_offset,
+                rows,
+                columns,
+                kind: plane.kind,
+                head: false,
+                resident: true,
+            });
+        }
         let (encoding, resident) = match (encoding, stored) {
             (Q4_0_SOURCE, MXFP4_RESIDENT) => (MXFP4_RESIDENT, true),
             (GEMMA4_Q6_K, BF16_RESIDENT) if name == "token_embd.weight" => (BF16_RESIDENT, true),
@@ -2121,7 +2154,9 @@ fn held_columns(
     } else {
         1
     };
-    let step = (unit_rows * kernel_block_bytes(plane.kind)) as u64;
+    // (the bytes of a unit's 256 columns: one block of every encoding but an affine plane's, two of its 128-column steps)
+    let step =
+        (unit_rows * kernel_block_bytes(plane.kind) * (256 / plane.kind.block_columns())) as u64;
     let (skipped, kept) = (
         (columns.start / 256) as u64 * step,
         (columns.len() / 256) as u64 * step,
@@ -2347,10 +2382,16 @@ fn model_planes(
         None
     } else {
         Some((
-            held(
-                sources.matrix(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, vocabulary, width)?,
-                share,
-            )?,
+            {
+                let table = sources.matrix(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, vocabulary, width)?;
+                if table.kind != Kind::Q6 {
+                    return Err(refused(
+                        "a Gemma 4 per-layer token table in another encoding than Q6_K (an MLX release's E2B or \
+                         E4B) is not read on this backend yet",
+                    ));
+                }
+                held(table, share)?
+            },
             held(
                 sources.matrix("per_layer_model_proj.weight", GEMMA4_F16, width, hidden)?,
                 share,
@@ -3958,6 +3999,9 @@ impl Gemma4Engine {
             self.state_next(&product, false);
             return self.dense(&dispatch);
         }
+        // (a one-row pass over a `Q4_0` plane takes the tile's column program; over an affine plane the sixteen-token
+        // tile, whose token zero is the row's bits in every wider pass, where the affine products' single-token form
+        // reduces in another order: `gemma4_affine_tiles_answer_one_bits`)
         let tokens = if rows == 1 && dense.kind == Kind::Q40 {
             1
         } else {
@@ -4419,6 +4463,37 @@ impl Gemma4Engine {
                     token_ids,
                     hidden,
                     self.embedding.row_bytes() as usize,
+                ),
+            })?;
+            self.scale_add(
+                state,
+                state,
+                None,
+                tokens.len() * hidden,
+                figures.embedding_scale,
+            )?;
+        } else if from == 0
+            && let Kind::Affine(layout) = self.embedding.kind
+        {
+            // an MLX release's affine word table (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11): the dense engine's affine gather
+            // (`fma(s, q, b)` in `f32`, the products' reading), then the embedding scale in place
+            if tokens
+                .iter()
+                .any(|token| *token as usize >= figures.vocabulary)
+            {
+                return Err(invalid("a Gemma 4 token past its table"));
+            }
+            self.state_plain(&[self.weights.card, token_ids], &[state]);
+            self.dense(&Dispatch {
+                program: Program::MlxAffineGather,
+                barrier: true,
+                workgroups: tokens.len() as u32,
+                arguments: super::affine::affine_gather_arguments(
+                    state,
+                    self.weights.card + self.embedding.offset,
+                    token_ids,
+                    hidden,
+                    layout,
                 ),
             })?;
             self.scale_add(
@@ -5859,6 +5934,47 @@ pub(crate) mod rank_tests {
         let refusal = held_columns(partial, 512..1024, Some(&share)).expect_err("a partial group");
         assert!(refusal.to_string().contains(super::RESIDENT_RANK_REFUSED));
         assert!(held(partial, Some(&share)).is_err());
+    }
+
+    /// **A rank's columns of an affine plane are one run a group too** (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11): an MLX
+    /// release's plane stores a group's 128-column steps step-major, so 256 columns are two of its steps, and rank 1 of
+    /// a pair keeps steps 4..8 of each group's eight, packed as the affine plane of those columns.
+    ///
+    /// **Mutation caught:** a 256-column run counted as one affine step.
+    #[test]
+    fn a_ranks_affine_columns_are_two_steps_a_column_block() {
+        let layout = tenta_execution_artifact::AffineResident::new(4, 64).expect("a setting");
+        let kind = Kind::Affine(layout);
+        let step = kernel_block_bytes(kind) as u64;
+        // two groups of 32 rows, eight 128-column steps a row
+        let plane = Plane {
+            offset: 0,
+            rows: 64,
+            columns: 1024,
+            kind,
+            head: false,
+            resident: true,
+        };
+        let group = 32 * 8 * step;
+        let arena = 2 * group;
+        let stage = StageWindow::of(&[0, arena], 0..1, arena).expect("the stage");
+        let ranges: Vec<(u64, u64)> = (0..2)
+            .map(|at| (at * group + 4 * 32 * step, at * group + 8 * 32 * step))
+            .collect();
+        let window = stage.narrowed(&ranges).expect("the window");
+        let share = Gemma4Share {
+            rank: 1,
+            ranks: 2,
+            window,
+            bf16: false,
+        };
+        assert_eq!(plane.row_bytes(), 8 * step);
+        let columns = held_columns(plane, 512..1024, Some(&share)).expect("packed");
+        assert_eq!(
+            (columns.offset, columns.columns, columns.rows),
+            (0, 512, 64)
+        );
+        assert!(held_columns(plane, 0..512, Some(&share)).is_err());
     }
 
     /// **A rank's FP8 prompt buffers are priced over its own planes** (ADR-0016 amendment of 2026-12-07, the group's

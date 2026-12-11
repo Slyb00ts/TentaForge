@@ -482,14 +482,17 @@ const GEMMA4_TEXT: KindProducts = KindProducts {
     tied_head: None,
 };
 
-/// Gemma 4's text decoder on AMD's program: [`GEMMA4_TEXT`]'s, and AMD's Quark MXFP4 release (ADR-0012 amendment of
+/// Gemma 4's text decoder on AMD's program: [`GEMMA4_TEXT`]'s, AMD's Quark MXFP4 release (ADR-0012 amendment of
 /// 2026-12-07): MXFP4 layer matrices (their activations quantized MX FP4 at run time, as the release declares), the
-/// word table and its tied head `BF16`, and `BF16` vectors.
+/// word table and its tied head `BF16`, and `BF16` vectors; and a safetensors release's MLX affine matrices and word
+/// table (code words `I32` with their sidecars, the affine resident products and gather the dense engine reads;
+/// the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11).
 const GEMMA4_TEXT_AMD: KindProducts = KindProducts {
     kind: ResidentProfileKind::Gemma4Text,
     roles: &[
-        (TensorRole::Embedding, &[Q6K, Bf16]),
-        (TensorRole::Matrix, &[Q4_0, F16, Mxfp4]),
+        (TensorRole::Embedding, &[Q6K, Bf16, I32]),
+        (TensorRole::Matrix, &[Q4_0, F16, Mxfp4, I32]),
+        AFFINE_SIDECARS,
         (TensorRole::Vector, &[F32, Bf16]),
     ],
     named: &[],

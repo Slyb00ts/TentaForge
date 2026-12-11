@@ -29,6 +29,10 @@ const TWELVE: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
 /// input.
 const THIRTY_ONE: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 
+/// The 31B's 4-bit MLX release (a directory) under the test-models directory: the 31B's shape, its matrices affine
+/// planes of 4 bits at group 64 with `BF16` scales and biases, its token table too (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11).
+const THIRTY_ONE_4BIT: &str = "mlx/gemma-4-31b-it-4bit";
+
 /// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes copied from the file as stored.
 pub(crate) struct Image {
@@ -38,7 +42,11 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    /// The image of `model`: a GGUF file, or (a directory) an MLX release through [`Self::read_release`].
     pub(crate) fn read(model: &str) -> Self {
+        if std::path::Path::new(tenta_test_models::path(model)).is_dir() {
+            return Self::read_release(model);
+        }
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
@@ -88,6 +96,91 @@ impl Image {
             };
             let at = source.destination_offset as usize;
             into[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        Self {
+            metadata,
+            weights,
+            constants,
+        }
+    }
+
+    /// **The image of an MLX release directory**: its resident metadata through the release door, each affine matrix
+    /// written into its resident steps from its codes and sidecars (`write_affine_resident`, exact, as the load writes
+    /// it), every other source copied as stored.
+    fn read_release(model: &str) -> Self {
+        use tenta_execution_artifact::{AffineScaleEncoding, AffineSource, write_affine_resident};
+        let path = std::path::Path::new(tenta_test_models::path(model));
+        let (document, files) = tenta_model_formats::read_release(path).expect("the release");
+        let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
+        let binding = BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(&document, &binding)
+            .expect("the resident metadata")
+            .metadata;
+        let end = |span: u32| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == span)
+                .map(|source| (source.destination_offset + source.destination_length) as usize)
+                .max()
+                .unwrap_or(0)
+        };
+        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+        let stored = |name: &str| {
+            let source = metadata
+                .sources
+                .iter()
+                .find(|source| source.name == name)
+                .expect("a source");
+            let mut bytes = vec![0_u8; source.source_byte_length as usize];
+            files
+                .read_exact_at(&mut bytes, source.source_byte_offset)
+                .expect("the source's bytes");
+            (bytes, source.source_encoding)
+        };
+        for source in &metadata.sources {
+            if source.destination_length == 0 {
+                continue;
+            }
+            let into = if source.destination_span == 0 {
+                &mut weights
+            } else {
+                &mut constants
+            };
+            let at = source.destination_offset as usize;
+            let destination = &mut into[at..at + source.destination_length as usize];
+            let (codes, _) = stored(&source.name);
+            if source.source_encoding == tenta_core_types::encoding_code::MLX_AFFINE_SOURCE {
+                let (scales_name, biases_name) =
+                    tenta_execution_artifact::affine_sidecar_names(&source.name).expect("a matrix");
+                let ((scales, scale_encoding), (biases, _)) =
+                    (stored(&scales_name), stored(&biases_name));
+                let encoding = match scale_encoding {
+                    0 => AffineScaleEncoding::F32,
+                    1 => AffineScaleEncoding::Bf16,
+                    _ => AffineScaleEncoding::F16,
+                };
+                write_affine_resident(
+                    &AffineSource {
+                        layout: tenta_schedule::dense::affine_of(source, AffineScaleEncoding::F32)
+                            .expect("an affine setting"),
+                        rows: source.source_dimensions[1] as usize,
+                        columns: source.destination_columns as usize,
+                        words: &codes,
+                        scales: &scales,
+                        biases: &biases,
+                        encoding,
+                    },
+                    destination,
+                )
+                .expect("the affine steps");
+            } else {
+                destination.copy_from_slice(&codes);
+            }
         }
         Self {
             metadata,
@@ -739,6 +832,42 @@ fn the_engines_logits_answer_the_gfx1201_golden() {
     }
     moved += deep_golden_moved(&context);
     assert_eq!(moved, 0, "a golden digest moved");
+}
+
+/// **The 31B's 4-bit MLX release answers the CPU oracle within its tolerance**:
+/// [`the_engine_answers_the_cpu_oracle_within_its_tolerance`] on the release's image (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11).
+/// The oracle reads the affine planes in their resident steps (`gemma4_engine::affine_product`, the exact product of
+/// `fma(s, q, b)`), the engine's products are the affine tiles over half-precision activations
+/// (`gemma4_affine_tiles_answer_one_bits`). The 8-bit release's 32.6 GB of planes do not fit one card beside a pool: a
+/// tensor group serves it.
+#[test]
+#[ignore = "opens /dev/kfd and reads the 31B's 4-bit MLX release"]
+fn the_mlx_release_answers_the_cpu_oracle_within_its_tolerance() {
+    engine_answers_the_oracle(&card(), THIRTY_ONE_4BIT);
+}
+
+/// **The 31B's 4-bit MLX release's gfx1201 golden**: [`the_engines_logits_answer_the_gfx1201_golden`]'s two cases on the
+/// release; frozen from card 1 (an R9700, gfx1201) on 2026-12-11 from finite rows, its rows held to the oracle's bound
+/// by [`the_mlx_release_answers_the_cpu_oracle_within_its_tolerance`].
+#[test]
+#[ignore = "opens /dev/kfd and reads the 31B's 4-bit MLX release"]
+fn the_mlx_releases_logits_answer_the_gfx1201_golden() {
+    const GOLDEN: [(&str, u64); 2] = [
+        ("capital-of-france", 0x0f5d_df57_9514_98e8),
+        ("tokens-530", 0xd063_7788_bead_953e),
+    ];
+    let moved = golden_moved(&card(), THIRTY_ONE_4BIT, GOLDEN);
+    assert_eq!(moved, 0, "a golden digest moved");
+}
+
+/// **A seat's rows over an MLX release are the same bits alone, in a batch, in chunks and past the skip**:
+/// [`a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip`] on the 31B's 4-bit release. A decode
+/// step alone runs its one row as the sixteen-token affine tile's token zero, so every decode row alone against the
+/// batch holds the engine's one-row choice to the tile's bits.
+#[test]
+#[ignore = "opens /dev/kfd and reads the 31B's 4-bit MLX release"]
+fn an_mlx_releases_seat_rows_are_the_same_bits_alone_and_in_a_batch() {
+    seat_rows_alone_and_in_a_batch(&card(), THIRTY_ONE_4BIT);
 }
 
 /// **The 31B's deep golden** (2026-12-08, the deep walk of `gemma4_walk_rule`): the digest of every logits row's bits, each

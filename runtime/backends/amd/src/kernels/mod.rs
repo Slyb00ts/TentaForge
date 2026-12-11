@@ -6,6 +6,8 @@
 
 pub(crate) mod access_table;
 pub mod affine;
+#[cfg(test)]
+mod affine_product_device_tests;
 pub mod append_room;
 #[cfg(test)]
 mod append_room_device_tests;

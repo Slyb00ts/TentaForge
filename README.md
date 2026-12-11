@@ -51,7 +51,7 @@ ONNX Runtime:
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Gemma 4 31B, QAT `Q4_0` GGUF | ✅ D | ✅ (one card), ✅ D (two cards) | — | ✅ D | ✅ D | 🟡 |
 | Gemma 4 31B, MXFP4 (`amd/gemma-4-31B-it-MXFP4`) | ✅ D | — (no FP4 unit) | — (no FP4 unit) | ✅ | — | — |
-| Gemma 4 31B, MLX 4-bit and 8-bit | — | — | — | ✅ | ✅ D | — |
+| Gemma 4 31B, MLX 4-bit and 8-bit | ✅ (4-bit on one card, 8-bit on two) | — | — | ✅ | ✅ D | — |
 | Gemma 4 12B, QAT `Q4_0` GGUF | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | Gemma 4 E4B, QAT `Q4_0` GGUF | ✅ | 🟡 | ✅ | 🟡 | ✅ | 🟡 |
 | Gemma 4 E2B, QAT `Q4_0` GGUF | ✅ | ✅ | ✅ | 🟡 | ✅ | 🟡 |
@@ -74,6 +74,9 @@ where several decode at once.
 - **Gemma 4 31B MLX.** DGX Spark against `mlx_lm` on MLX CUDA: prompt 1.26× to 1.47×, one client's decode 1.04× to
   1.09×, eight clients 6× to 8×. Apple GPU against `mlx_lm`: prompt 12 % to 21 % behind; one client's decode level
   (−2 % at 4-bit, +4 % at 8-bit); eight clients 4× to 5×.
+  No other engine serves MLX releases on AMD: one R9700 serves the 4-bit release at 0.40× to 0.44× the `Q4_0`
+  file's prompt rate and 0.78× to 0.84× its one-client decode, and two R9700 cards serve the 8-bit release with prompts
+  of 1,493 t/s at 2K and 1,006 t/s at 128K.
 - **Gemma 4 12B.** One R9700 against llama.cpp: prompt 1.56× at 2K to 1.98× at 120K; one client's decode 1.15× to
   1.19× (2K to 128K), eight clients 1.8×. RTX 4090: prompt 1.07× to 1.63× up to 8K; one client's decode 3 % behind, 8 and 32 clients 1.4× to
   2.2×. DGX Spark: prompt 1.19× to 1.30×; one client's decode 7 % behind, 8 and 32 clients level. Apple GPU: prompt

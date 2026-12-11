@@ -2600,7 +2600,8 @@ impl AmdBackend {
         // encoding: `F32` (0), `F16` (2), `Q6_K` (4) and, in the registry's words, `Q4_0` as stored (108), on its
         // schedule class 1; no other profile is offered `Q4_0`. AMD's Quark MXFP4 release (profile version 3, ADR-0012
         // amendment of 2026-12-07) adds its vectors `BF16` as released (1), its matrices MXFP4 resident (95) and its
-        // word table `BF16` resident (71), the dense engine's own layouts
+        // word table `BF16` resident (71), the dense engine's own layouts; an MLX release's matrices and word table
+        // the affine resident layout (185, the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11), the dense engine's affine products' own
         let (supported_encodings, supported_registry_encodings) = if profile
             .name()
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
@@ -2617,6 +2618,7 @@ impl AmdBackend {
             for resident in [
                 tenta_core_types::encoding_code::MXFP4_RESIDENT,
                 tenta_core_types::encoding_code::BF16_RESIDENT,
+                tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT,
             ] {
                 let (word, bit) =
                     tenta_core_types::encoding_code::registry_capability_bit(resident).ok_or(
@@ -3241,9 +3243,18 @@ impl AmdBackend {
                 fp8_prompt,
             )
             .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
-            working.device_weight_bytes = tenta_execution_artifact::gemma4_weight_parts(metadata)
+            let uploaded = tenta_execution_artifact::gemma4_weight_parts(metadata)
                 .map(|[_, table]| table.offset + table.length)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            // (weights past the card's own memory are a tensor group's or a span's, each card's share priced by its
+            // stage word: the whole model's word states the manifest's arena, zero, as ABI 57 reads it; the 31B's
+            // 8-bit MLX release, 32.6 GB, on a 32 GiB R9700)
+            let device_total = self.context_for(physical)?.memory_totals().device_total;
+            working.device_weight_bytes = if device_total.is_none_or(|total| uploaded <= total) {
+                uploaded
+            } else {
+                0
+            };
             return Ok(Ok(working));
         }
         if let Some(metadata) = metadata

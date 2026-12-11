@@ -1323,6 +1323,42 @@ impl ShapeFacts {
     }
 }
 
+/// **An MLX release's affine plane at its own columns** (the release door's ADR-0016 amendment of 2026-12-07, its note of
+/// 2026-12-11): the manifest states an affine source's code words (`columns · bits / 32` a row), so its columns are
+/// `columns`, the width the model's other planes give it, held to the plane's bytes: some MLX setting of
+/// `32 · words / columns` bits lays `rows × columns` out in exactly its length. Any other plane is answered as it is.
+///
+/// # Errors
+///
+/// An affine plane whose bytes no MLX setting of those columns lays out.
+fn affine_columns(
+    tensor: ShardTensor,
+    affine: bool,
+    columns: usize,
+) -> TensorParallelResult<ShardTensor> {
+    if !affine {
+        return Ok(tensor);
+    }
+    let words = tensor.columns;
+    let laid = |bits: u32| {
+        tenta_execution_artifact::AFFINE_GROUPS.iter().any(|group| {
+            tenta_execution_artifact::AffineResident::new(bits, *group)
+                .and_then(|layout| layout.tensor_bytes(tensor.rows, columns))
+                .is_ok_and(|bytes| bytes as u64 == tensor.length)
+        })
+    };
+    let bits = (columns > 0 && (words * 32).is_multiple_of(columns))
+        .then(|| u32::try_from(words * 32 / columns).ok())
+        .flatten();
+    match bits {
+        Some(bits) if laid(bits) => Ok(ShardTensor { columns, ..tensor }),
+        _ => Err(refused(format!(
+            "an affine plane of {words} code words a row at {} is not {} rows of {columns} columns in any MLX setting",
+            tensor.offset, tensor.rows
+        ))),
+    }
+}
+
 impl ShardModel {
     /// **The model a manifest describes**: per layer, the `blk.N.` tensors a split cuts, by their
     /// GGUF names, at their arena offsets and lengths, with their stored rows and columns
@@ -1435,6 +1471,21 @@ impl ShardModel {
                     ),
                     None => (feed("ffn_gate")?, feed("ffn_up")?, feed("ffn_down")?, 1),
                 };
+                // (an MLX release's affine plane states its code words' columns: its own are the model's, the gate's
+                // and the up's the down's rows, the down's the gate's rows)
+                let affine = |role: &str| {
+                    by_name
+                        .get(format!("blk.{layer}.{role}.weight").as_str())
+                        .is_some_and(|found| {
+                            found.encoding == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT
+                        })
+                };
+                let hidden = ffn_down.rows;
+                let (ffn_gate, ffn_up, ffn_down) = (
+                    affine_columns(ffn_gate, affine("ffn_gate"), hidden)?,
+                    affine_columns(ffn_up, affine("ffn_up"), hidden)?,
+                    affine_columns(ffn_down, affine("ffn_down"), ffn_gate.rows)?,
+                );
                 let (mixer, partial_mixer) = match (
                     tensor(layer, "attn_qkv")?,
                     tensor(layer, "attn_gate")?,
@@ -1452,10 +1503,12 @@ impl ShardModel {
                     tensor(layer, "attn_v")?,
                 ) {
                     (Some(query), Some(key), Some(value)) => Some(ShardAttention {
-                        query,
-                        key: Some(key),
-                        value: Some(value),
-                        output: tensor(layer, "attn_output")?,
+                        query: affine_columns(query, affine("attn_q"), hidden)?,
+                        key: Some(affine_columns(key, affine("attn_k"), hidden)?),
+                        value: Some(affine_columns(value, affine("attn_v"), hidden)?),
+                        output: tensor(layer, "attn_output")?
+                            .map(|output| affine_columns(output, affine("attn_output"), query.rows))
+                            .transpose()?,
                     }),
                     // **a shape of layer kinds**: a shared layer projects no keys or values, a layer whose values
                     // are its keys no values; a layer that caches projects its keys
@@ -1466,10 +1519,16 @@ impl ShardModel {
                             )));
                         }
                         Some(ShardAttention {
-                            query,
-                            key,
-                            value,
-                            output: tensor(layer, "attn_output")?,
+                            query: affine_columns(query, affine("attn_q"), hidden)?,
+                            key: key
+                                .map(|key| affine_columns(key, affine("attn_k"), hidden))
+                                .transpose()?,
+                            value: value
+                                .map(|value| affine_columns(value, affine("attn_v"), hidden))
+                                .transpose()?,
+                            output: tensor(layer, "attn_output")?
+                                .map(|output| affine_columns(output, affine("attn_output"), query.rows))
+                                .transpose()?,
                         })
                     }
                     _ => None,
@@ -2318,6 +2377,33 @@ impl OwnHeadsShare {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **An affine plane is read at the model's columns, held to its bytes**: a 4-bit plane at group 64 of 256 rows and
+    /// 1,024 columns states 128 code words a row; it is answered at 1,024 columns, and refused at a width no MLX setting
+    /// lays out in its bytes; a plane of another encoding is answered as it is.
+    ///
+    /// **Mutation caught:** an affine plane cut at its code words' columns (the split reads a down contraction of an
+    /// eighth of the gate's width and refuses the model).
+    #[test]
+    fn an_affine_plane_is_read_at_the_models_columns() {
+        let layout = tenta_execution_artifact::AffineResident::new(4, 64).expect("a setting");
+        let plane = ShardTensor {
+            offset: 0,
+            length: layout.tensor_bytes(256, 1024).expect("bytes") as u64,
+            rows: 256,
+            columns: 128,
+            class: PlaneClass::Other,
+            interleaved: true,
+        };
+        assert_eq!(
+            affine_columns(plane, true, 1024)
+                .expect("its columns")
+                .columns,
+            1024
+        );
+        assert!(affine_columns(plane, true, 1536).is_err());
+        assert_eq!(affine_columns(plane, false, 1024).expect("as it is"), plane);
+    }
 
     const MXFP4_STEP: u64 = 136;
 

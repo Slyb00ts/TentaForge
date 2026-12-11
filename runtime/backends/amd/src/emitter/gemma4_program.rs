@@ -178,6 +178,17 @@ pub(crate) enum Gemma4Kernel {
     Mxfp4W4a8,
     /// The `Q4_0` prompt product on the eight-bit matrix instruction (the QAT release's FP8 prompt mode).
     Q40W4a8,
+    /// **An MLX release's affine planes** (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11):
+    /// the dense engine's `mlx-affine` products at their three tiles over the 4- and 8-bit affine resident planes (a
+    /// one-row pass runs the sixteen-token tile: the single-token form reduces in another order), and the affine gather of
+    /// the word table.
+    AffineQ4,
+    AffineQ4T32,
+    AffineQ4T16,
+    AffineQ8,
+    AffineQ8T32,
+    AffineQ8T16,
+    AffineGather,
     /// **The 31B's full layers' attention, each key head's tiles shared by its eight query heads**: a workgroup a tile,
     /// key head and unit of the walk, sixteen waves staging each key and value tile once through local memory, the units'
     /// sums folded in a fixed order (2026-12-07: the switch from the per-head program moved no bit of 209 rows).
@@ -259,7 +270,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 73] = [
+    pub(crate) const ALL: [Self; 80] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -311,6 +322,13 @@ impl Gemma4Kernel {
         Self::ActivationFp8,
         Self::Mxfp4W4a8,
         Self::Q40W4a8,
+        Self::AffineQ4,
+        Self::AffineQ4T32,
+        Self::AffineQ4T16,
+        Self::AffineQ8,
+        Self::AffineQ8T32,
+        Self::AffineQ8T16,
+        Self::AffineGather,
         Self::AttentionSharedFullQ32Kv4,
         Self::AttentionTiledSlidingQ32Kv16Fp8,
         Self::AttentionSharedFullQ32Kv4Fp8,
@@ -373,6 +391,13 @@ impl Gemma4Kernel {
             Self::ActivationFp8 => Program::MxActivationFp8,
             Self::Mxfp4W4a8 => Program::Mxfp4W4a8T256,
             Self::Q40W4a8 => Program::Q40W4a8T256,
+            Self::AffineQ4 => Program::MlxAffineQ4GemmF16,
+            Self::AffineQ4T32 => Program::MlxAffineQ4GemmF16T32,
+            Self::AffineQ4T16 => Program::MlxAffineQ4GemmF16T16,
+            Self::AffineQ8 => Program::MlxAffineQ8GemmF16,
+            Self::AffineQ8T32 => Program::MlxAffineQ8GemmF16T32,
+            Self::AffineQ8T16 => Program::MlxAffineQ8GemmF16T16,
+            Self::AffineGather => Program::MlxAffineGather,
             Self::HalfFp8 => Program::HalfFp8,
             _ => return None,
         })
@@ -474,6 +499,13 @@ impl Gemma4Kernel {
             // (the 128-row product's argument block)
             Self::Mxfp4W4a8 | Self::Mxfp4W4a8Rows => super::Mxfp4W4a8T256KernelIr::V1.kernarg_bytes,
             Self::Q40W4a8 => super::Q40W4a8T256KernelIr::V1.kernarg_bytes,
+            Self::AffineQ4
+            | Self::AffineQ4T32
+            | Self::AffineQ4T16
+            | Self::AffineQ8
+            | Self::AffineQ8T32
+            | Self::AffineQ8T16 => super::MlxAffineKernelIr::GEMM_KERNARG_BYTES,
+            Self::AffineGather => super::MlxAffineKernelIr::GATHER_KERNARG_BYTES,
             Self::HalfFp8 => super::HalfFp8KernelIr::V1.kernarg_bytes,
             Self::Norm | Self::NormWide | Self::HeadNorm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,

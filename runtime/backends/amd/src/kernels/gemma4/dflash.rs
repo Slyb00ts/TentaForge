@@ -2224,6 +2224,21 @@ impl Gemma4Engine {
                     self.embedding.row_bytes() as usize,
                 ),
             })?;
+        } else if let Kind::Affine(layout) = self.embedding.kind {
+            // an MLX release's affine table, through the dense engine's affine gather (ADR-0012 amendment of
+            // 2026-12-11)
+            self.dense(&Dispatch {
+                program: Program::MlxAffineGather,
+                barrier: true,
+                workgroups: tokens.len() as u32,
+                arguments: crate::kernels::affine::affine_gather_arguments(
+                    hidden_rows,
+                    self.weights.card + self.embedding.offset,
+                    ids,
+                    hidden,
+                    layout,
+                ),
+            })?;
         } else {
             let args = super::GatherArguments::new(
                 hidden_rows,
