@@ -19336,6 +19336,18 @@ pub struct ExecutorFlowRuntime {
     /// under once collected and the blocks giving them back frees.
     pending_demotions:
         RefCell<std::collections::BTreeMap<u64, (crate::prefix_cache::TierEntry, usize)>>,
+    /// **The exports in flight that are copies ahead of need** ([`Self::copy_cached_below`]): their landing keeps the
+    /// handle's card blocks.
+    copies_below: RefCell<std::collections::BTreeMap<u64, usize>>,
+    /// **The cached prefixes a copy ahead of need landed for**, by handle, with the blocks they free ([`Self::copied_room`]).
+    copied: RefCell<std::collections::BTreeMap<u64, usize>>,
+    /// **A test's word that every cached prefix was come back for** ([`Self::treat_prefixes_as_come_back_for_test`]): the
+    /// tests of decision 9's ladder run it over prefixes it still governs.
+    #[cfg(test)]
+    prefixes_come_back: Cell<bool>,
+    /// **The card blocks reclaimed from the cache for seatings, by road**: those whose image a tier below held, and those
+    /// dropped ([`Self::reclaim_cached`]).
+    cache_reclaims: RefCell<std::collections::BTreeMap<&'static str, (u64, u64)>>,
     /// **When each export in flight was enqueued** (by handle): one in flight past [`ROOM_MOVE_PATIENCE`] is no longer room
     /// a waiting request counts on.
     demotions_since: RefCell<std::collections::BTreeMap<u64, std::time::Instant>>,
@@ -20249,6 +20261,11 @@ impl ExecutorFlowRuntime {
     ) -> ServingResult<Self> {
         Ok(Self {
             pending_demotions: RefCell::new(std::collections::BTreeMap::new()),
+            copies_below: RefCell::new(std::collections::BTreeMap::new()),
+            copied: RefCell::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            prefixes_come_back: Cell::new(false),
+            cache_reclaims: RefCell::new(std::collections::BTreeMap::new()),
             demotions_since: RefCell::new(std::collections::BTreeMap::new()),
             prefix_spills: RefCell::new(std::collections::BTreeMap::new()),
             store_demotions: RefCell::new(std::collections::BTreeSet::new()),
@@ -22589,15 +22606,32 @@ impl ExecutorFlowRuntime {
             {
                 room.withdraw_gives();
             }
+            let copy = self
+                .copies_below
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut copies| copies.remove(&handle));
+            if let Some(copied_freed) = copy
+                && image.is_some()
+                && let Ok(mut copied) = self.copied.try_borrow_mut()
+            {
+                copied.insert(handle, copied_freed);
+            }
+            let copy = copy.is_some();
             let (Some(image), Some((entry, freed))) = (image, pending) else {
                 continue;
             };
             if let Ok(mut tree) = self.shared.try_borrow_mut() {
                 tree.below_mut().note_export(took);
                 let _kept = tree.below_mut().demote_shared(entry, image);
-                tree.evict(handle, freed);
+                if !copy {
+                    tree.evict(handle, freed);
+                }
             }
-            give_back_prefix(&mut *executor, &self.shared, handle);
+            // a copy ahead of need keeps its card blocks: the handle stays cached and attaches on the card
+            if !copy {
+                give_back_prefix(&mut *executor, &self.shared, handle);
+            }
         }
         Ok(())
     }
@@ -22615,6 +22649,12 @@ impl ExecutorFlowRuntime {
             .fold(0_usize, |sum, (_, freed)| sum.saturating_add(*freed));
         if cached.is_empty() || frees < gap {
             return false;
+        }
+        // a live request's step waits on no export where the cache's room can be reclaimed at once
+        // ([`Self::reclaim_cached`])
+        let instant = self.reclaimable_at_once(cached.clone());
+        if !instant.is_empty() && self.reclaim_cached(&instant, "busy-step").is_ok() {
+            return true;
         }
         if self
             .spill_cached_prefixes(&cached, gap)
@@ -22675,6 +22715,12 @@ impl ExecutorFlowRuntime {
             // the drop below is still tried (the review of feb9de054: a spill or an export that gave nothing ended
             // the ask, and a prompt seen once was never dropped on such a backend)
             if !cached.is_empty() && frees >= gap {
+                // a seating's ring waits on no export where the cache's room can be reclaimed at once
+                // ([`Self::reclaim_cached`])
+                let instant = self.reclaimable_at_once(cached.clone());
+                if !instant.is_empty() && self.reclaim_cached(&instant, "ring").is_ok() {
+                    return "cached-reclaim";
+                }
                 if spills
                     && self
                         .spill_cached_prefixes(&cached, gap)
@@ -22851,16 +22897,54 @@ impl ExecutorFlowRuntime {
             usize::try_from(free).unwrap_or(usize::MAX),
         );
         let (low, high) = demotion_watermarks(blocks, self.cached_room(blocks, RoomFor::Request));
-        let free = free.saturating_add(self.demotions_coming());
+        // **the room a seating reclaims at once counts as free** (ADR-0052 amendment of 2026-12-11): a cached prefix whose
+        // image a tier below already holds is given back the moment a seating needs its blocks
+        let free = free
+            .saturating_add(self.demotions_coming())
+            .saturating_add(self.copied_room());
         // background moves yield while a request waits for an import (AMD's order of 2026-11-17, item 5)
         let waiting = self
             .pending_imports
             .try_borrow()
             .is_ok_and(|pending| !pending.is_empty());
+        // **with no seat live every cached prefix is copied below** (the same amendment): a copy then costs no seating, and a
+        // later seating short of room loses nothing it reclaims
+        let quiet = !self.any_seat_live();
+        if quiet && !waiting {
+            for (handle, freed) in self.cached_room(blocks, RoomFor::Request) {
+                if !self.copy_cached_below(handle, freed)? && !self.copied_below(handle) {
+                    break;
+                }
+            }
+        }
         if free >= low || waiting {
             return Ok(());
         }
-        let mut chosen = self.cached_room(high - free, RoomFor::Request);
+        // **cached prefixes are copied below ahead of need, never moved** (the same amendment): each keeps its card blocks,
+        // so a hit still attaches on the card, and a seating short of room reclaims them at once. While a seat is live only
+        // a prefix somebody came back for is copied (a prompt seen once is dropped when its room is needed, as vLLM's
+        // evictor reuses it); with none live, every cached prefix past the mark is
+        let cached = self.cached_room(high - free, RoomFor::Request);
+        let any_cached = !cached.is_empty();
+        let copying: Vec<(u64, usize)> = cached
+            .into_iter()
+            .filter(|(handle, _)| quiet || !self.never_come_back(*handle))
+            .collect();
+        let mut copied_any = false;
+        for (handle, freed) in copying {
+            if self.copy_cached_below(handle, freed)? {
+                copied_any = true;
+            } else if self.copied_below(handle) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        // a cached prefix stands for the room either way: no idle seat is cut or spilled for it
+        if copied_any || any_cached {
+            return Ok(());
+        }
+        let mut chosen = Vec::new();
         // a prefix whose blocks an idle seat still shares frees nothing alone: the least recently used idle seat that
         // can rewind is cut back first (a cut, never a move, so nothing waits), and the prefix it shared is then the
         // last holder of its blocks. Only a seat something below keeps: one nothing keeps is not cut ahead of need
@@ -22886,9 +22970,7 @@ impl ExecutorFlowRuntime {
             }
         }
         for (handle, freed) in chosen {
-            if self.enqueue_demotion(handle, freed, crate::tier_moves::MoveClass::Background)?
-                != Leaving::Moving
-            {
+            if !self.copy_cached_below(handle, freed)? {
                 break;
             }
         }
@@ -24040,7 +24122,7 @@ impl ExecutorFlowRuntime {
         freed: usize,
         class: crate::tier_moves::MoveClass,
     ) -> ServingResult<Leaving> {
-        let (leaving, asked) = self.enqueue_demotion_once(handle, freed, class)?;
+        let (leaving, asked) = self.enqueue_demotion_once(handle, freed, class, false)?;
         let Some(bytes) = asked.filter(|_| {
             leaving == Leaving::Later && !self.tier_moves_in_flight() && !self.tier_disk_busy()
         }) else {
@@ -24049,7 +24131,7 @@ impl ExecutorFlowRuntime {
         if let Ok(mut tree) = self.shared.try_borrow_mut() {
             tree.below_mut().make_room_for(bytes);
         }
-        let (again, _) = self.enqueue_demotion_once(handle, freed, class)?;
+        let (again, _) = self.enqueue_demotion_once(handle, freed, class, false)?;
         Ok(again)
     }
 
@@ -24061,11 +24143,13 @@ impl ExecutorFlowRuntime {
     }
 
     /// One ask of [`Self::enqueue_demotion`], with the image's length where the executor read it.
+    /// `copy`: a copy ahead of need ([`Self::copy_cached_below`]), which never gives the handle back and never streams.
     fn enqueue_demotion_once(
         &self,
         handle: u64,
         freed: usize,
         class: crate::tier_moves::MoveClass,
+        copy: bool,
     ) -> ServingResult<(Leaving, Option<u64>)> {
         let asynchronous = self
             .executor
@@ -24083,6 +24167,9 @@ impl ExecutorFlowRuntime {
                     return Ok((Leaving::Unkept, None));
                 }
                 if tree.below_mut().holds(&entry.key) {
+                    if copy {
+                        return Ok((Leaving::Unkept, None));
+                    }
                     drop(tree);
                     let mut executor = self.executor.try_borrow_mut().map_err(|_| {
                         ServingRefusal::ExecutorRefused {
@@ -24159,6 +24246,9 @@ impl ExecutorFlowRuntime {
             self.note_demotion_enqueued(handle);
             return Ok((Leaving::Moving, asked.get()));
         }
+        if copy {
+            return Ok((Leaving::Unkept, asked.get()));
+        }
         if let Some(total) = streams.get() {
             // the disk would keep it: a stream the worker cannot take now waits for one of its writes to land
             let moving = self.begin_demotion_stream(handle, entry, freed, total, class)?;
@@ -24220,6 +24310,123 @@ impl ExecutorFlowRuntime {
             give_back_prefix(&mut *executor, &self.shared, *handle);
         }
         Ok(())
+    }
+
+    /// **Of `cached`, the prefixes a seating may reclaim at once** (ADR-0052 amendment of 2026-12-11): one whose image a tier
+    /// below already holds, and a prompt nobody came back for (never attached after its publication), dropped as vLLM's
+    /// evictor reuses a cached block; a prefix somebody came back for keeps decision 9's ladder (exported, never dropped).
+    fn reclaimable_at_once(&self, cached: Vec<(u64, usize)>) -> Vec<(u64, usize)> {
+        cached
+            .into_iter()
+            .filter(|(handle, _)| self.copied_below(*handle) || self.never_come_back(*handle))
+            .collect()
+    }
+
+    /// **Whether nobody came back for `handle` since its publication** (a prompt seen once, with no grace): what a
+    /// seating may drop at once.
+    fn never_come_back(&self, handle: u64) -> bool {
+        #[cfg(test)]
+        if self.prefixes_come_back.get() {
+            return false;
+        }
+        self.shared
+            .try_borrow()
+            .is_ok_and(|shared| shared.seen_once(handle, std::time::Duration::ZERO))
+    }
+
+    /// **Reclaims every cached prefix a copy ahead of need landed for**, as a seating short of room would
+    /// ([`Self::reclaim_cached`]): a test's way to the tier below once the copy kept the card's blocks. Answers how many.
+    #[cfg(test)]
+    pub(crate) fn reclaim_copied_for_test(&self) -> usize {
+        let _room = self.copied_room();
+        let chosen: Vec<(u64, usize)> = self
+            .copied
+            .borrow()
+            .iter()
+            .map(|(handle, freed)| (*handle, *freed))
+            .collect();
+        self.reclaim_cached(&chosen, "test")
+            .expect("the copied prefixes are reclaimed");
+        chosen.len()
+    }
+
+    /// Treats every cached prefix as come back for, for a test of decision 9's ladder ([`Self::never_come_back`]).
+    #[cfg(test)]
+    pub(crate) fn treat_prefixes_as_come_back_for_test(&self) {
+        self.prefixes_come_back.set(true);
+    }
+
+    /// **Reclaims cached prefixes' card blocks at once for a seating** (ADR-0052 amendment of 2026-12-11, vLLM's evictor:
+    /// a cached block no request holds is free, and reusing it costs nothing): each of `chosen` is given back now, the
+    /// tier below keeping the image a copy made ahead of need left there ([`Self::copy_cached_below`]); one with no lower
+    /// copy (a prompt nobody came back for, [`Self::reclaimable_at_once`]) is dropped. Nothing is exported, spilled or
+    /// waited for. Said on the room line, as copied or dropped.
+    fn reclaim_cached(&self, chosen: &[(u64, usize)], road: &'static str) -> ServingResult<()> {
+        let (mut copied, mut dropped) = (0_usize, 0_usize);
+        for (handle, freed) in chosen {
+            if self.copied_below(*handle) {
+                copied = copied.saturating_add(*freed);
+            } else {
+                dropped = dropped.saturating_add(*freed);
+            }
+        }
+        self.give_back_unkept(chosen)?;
+        if copied > 0 {
+            self.note_room_given("prefix", "reclaimed-copied", copied);
+        }
+        if dropped > 0 {
+            self.note_room_given("prefix", "reclaimed-dropped", dropped);
+        }
+        if let Ok(mut reclaims) = self.cache_reclaims.try_borrow_mut() {
+            let entry = reclaims.entry(road).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(copied as u64);
+            entry.1 = entry.1.saturating_add(dropped as u64);
+        }
+        Ok(())
+    }
+
+    /// **Whether a tier below already holds `handle`'s image** (a copy made ahead of need, [`Self::copy_cached_below`]),
+    /// so giving it back loses nothing.
+    fn copied_below(&self, handle: u64) -> bool {
+        self.shared.try_borrow_mut().is_ok_and(|mut tree| {
+            tree.demotion(handle)
+                .is_some_and(|entry| tree.below_mut().holds(&entry.key))
+        })
+    }
+
+    /// **Copies a cached prefix to the tier below ahead of need, keeping its card blocks** (ADR-0052 amendment of
+    /// 2026-12-11): an export enqueued as a background move whose landing keeps the image below and gives nothing back,
+    /// so a hit still attaches on the card and a seating short of room later reclaims the blocks at once. Only a whole
+    /// image the tier keeps in memory: a stream to the disk gives its handle back, so it is no copy. Answers whether the
+    /// copy is on its way.
+    fn copy_cached_below(&self, handle: u64, freed: usize) -> ServingResult<bool> {
+        if self.copied_below(handle) {
+            return Ok(false);
+        }
+        let (leaving, _) =
+            self.enqueue_demotion_once(handle, 0, crate::tier_moves::MoveClass::Background, true)?;
+        let moving = leaving == Leaving::Moving;
+        if moving && let Ok(mut copies) = self.copies_below.try_borrow_mut() {
+            copies.insert(handle, freed);
+        }
+        Ok(moving)
+    }
+
+    /// **The card blocks the cached prefixes copied below would give back at once** ([`Self::copy_cached_below`]): those
+    /// still cached and given back by nobody, each by the blocks it freed when its copy was asked.
+    fn copied_room(&self) -> usize {
+        let candidates: std::collections::BTreeSet<u64> = self
+            .shared
+            .try_borrow()
+            .map(|shared| shared.room_candidates().into_iter().collect())
+            .unwrap_or_default();
+        self.copied
+            .try_borrow_mut()
+            .map(|mut copied| {
+                copied.retain(|handle, _| candidates.contains(handle));
+                copied.values().sum()
+            })
+            .unwrap_or(0)
     }
 
     /// **Begins a prefix's way to the disk in windows** (ABI 55): the tier takes the image as windows the move pool
@@ -27938,7 +28145,10 @@ impl ExecutorFlowRuntime {
         } else {
             self.give_ring_room(gap)
         };
-        let given = matches!(how, "room" | "spill" | "async-export" | "seen-once-drop");
+        let given = matches!(
+            how,
+            "room" | "spill" | "async-export" | "seen-once-drop" | "cached-reclaim"
+        );
         // **one line a ring ask** (the 3090's request of 2026-11-19: its cell could not tell the ring's asks from
         // ordinary room): what it wanted, what the card lacked, how the room was found or made, and what it took
         eprintln!(
@@ -28218,6 +28428,17 @@ impl ExecutorFlowRuntime {
             let gap = wanted.saturating_sub(room).max(ring_gap);
             if ring_gap > 0 {
                 ring_given = ring_short;
+            }
+            // **A request's room is reclaimed from the cache at once** (ADR-0052 amendment of 2026-12-11): the cached prefixes
+            // that close the gap, least recently used first, are given back now, each one whose image a tier below
+            // already holds as at its demotion's landing and each one with no lower copy dropped; a seating never waits
+            // for an export, a spill or a move in flight while the cache alone closes its gap
+            if room_for == RoomFor::Request {
+                let instant = self.reclaimable_at_once(self.cached_room(gap, room_for));
+                if !instant.is_empty() {
+                    self.reclaim_cached(&instant, "reserve")?;
+                    continue;
+                }
             }
             // **Room already on its way** (ABI 54, H1): the exports in flight free what they hold once collected, so a
             // request they would make room for waits for them rather than move anything on the loop
@@ -28632,7 +28853,15 @@ impl ExecutorFlowRuntime {
         let mut unfinished = false;
         while gap > 0 {
             let cached = self.cached_room(gap, room_for);
-            if !cached.is_empty() {
+            let instant = if room_for == RoomFor::Request {
+                self.reclaimable_at_once(cached.clone())
+            } else {
+                Vec::new()
+            };
+            if !instant.is_empty() {
+                // a live request's card room is reclaimed from the cache at once where it can be ([`Self::reclaim_cached`])
+                self.reclaim_cached(&instant, "card-room")?;
+            } else if !cached.is_empty() {
                 // **spilled into the host store before anything is exported** (ABI 59, where the backend spills
                 // prefixes): what is planned leaves the card as the backend settles it, counted as room on its way, and
                 // the spilled handles are no candidates the next pass; **for an import only where the store holds it

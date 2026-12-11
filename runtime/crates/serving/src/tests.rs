@@ -22587,6 +22587,14 @@ fn through_the_driver_a_chats_second_turn_attaches_at_the_first_turns_end_cut() 
 }
 
 /// The group 28 words the fixture was asked for, in order, of one kind.
+/// **The cached prefixes given for room**: spilled into the host store, or dropped at once as a prompt nobody came back
+/// for (ADR-0052 amendment of 2026-12-11).
+fn cache_given(world: &ConcurrentWorld) -> Vec<(u64, u32, usize)> {
+    let mut given = share_words(world, "spill-prefix");
+    given.extend(share_words(world, "drop"));
+    given
+}
+
 fn share_words(world: &ConcurrentWorld, word: &str) -> Vec<(u64, u32, usize)> {
     world
         .steps
@@ -23851,6 +23859,9 @@ fn tiered_world(
         .runtime
         .reserve_move_pool(None)
         .expect("the move pool is reserved");
+    // these worlds test decision 9's ladder, which governs a prefix somebody came back for (ADR-0052 amendment of
+    // 2026-12-11); a prompt nobody came back for is dropped under pressure, held by its own tests
+    world.runtime.treat_prefixes_as_come_back_for_test();
     world
 }
 
@@ -24080,6 +24091,8 @@ fn an_import_with_no_room_now_waits_and_is_never_imported_on_the_loop() {
         !share_words(&world, "collect-export").is_empty(),
         "nothing was demoted ahead of need"
     );
+    // the copy kept the card's blocks (ADR-0052 amendment of 2026-12-11): a seating short of room reclaims them
+    assert_eq!(world.runtime.reclaim_copied_for_test(), 1);
     world.steps.borrow_mut().imports_busy = 1;
     let waited = run_one(&mut world, &long_generation());
     assert!(
@@ -24150,6 +24163,8 @@ fn a_request_waiting_for_its_imports_card_room_holds_no_promise() {
         !share_words(&world, "collect-export").is_empty(),
         "nothing was demoted ahead of need"
     );
+    // the copy kept the card's blocks (ADR-0052 amendment of 2026-12-11): a seating short of room reclaims them
+    assert_eq!(world.runtime.reclaim_copied_for_test(), 1);
     run_one(&mut world, &unrelated_generation()).expect("the unrelated request is answered");
     {
         let mut steps = world.steps.borrow_mut();
@@ -25228,11 +25243,12 @@ fn an_export_with_no_request_lands_while_the_loop_is_idle() {
             .any(|(of, ..)| *of == handle),
         "the idle wakes did not collect the export"
     );
+    // a copy ahead of need: its image kept below, its handle still on the card (ADR-0052 amendment of 2026-12-11)
     assert!(
-        share_words(&idle, "drop")
+        !share_words(&idle, "drop")
             .iter()
             .any(|(of, ..)| *of == handle),
-        "the landed export's handle was not given back"
+        "the landed copy's handle was given back"
     );
     assert_eq!(
         idle.steps.borrow().settling_reads.get(),
@@ -25562,6 +25578,8 @@ fn a_request_reasked_while_its_import_is_in_flight_waits_for_it() {
         !share_words(&world, "collect-export").is_empty(),
         "nothing was demoted ahead of need"
     );
+    // the copy kept the card's blocks (ADR-0052 amendment of 2026-12-11): a seating short of room reclaims them
+    assert_eq!(world.runtime.reclaim_copied_for_test(), 1);
     let first = run_one(&mut world, &long_generation());
     assert!(
         matches!(first, Err(ServingRefusal::PrefixPrefetching { .. })),
@@ -26689,7 +26707,7 @@ fn a_step_refused_for_room_is_offered_its_models_own_cached_prefixes_where_they_
             world.serving.next_busy_retry().is_some(),
             "the step was never refused"
         );
-        share_words(&world, "spill-prefix")
+        cache_given(&world)
             .iter()
             .filter(|(spilled, ..)| *spilled == handle)
             .count()
@@ -26813,7 +26831,7 @@ fn one_shortfall_is_asked_for_and_given_for_once_however_often_its_step_is_asked
         !other.should_give(),
         "a served want was given for again: it was said again"
     );
-    let spilled = share_words(&world, "spill-prefix")
+    let spilled = cache_given(&world)
         .iter()
         .filter(|(spilled, ..)| *spilled == handle)
         .count();
@@ -27471,7 +27489,7 @@ fn with_no_idle_seat_a_model_alone_gives_a_cached_prefix_for_a_seats_record() {
         "a seating that only waits for a step was not asked again"
     );
     assert!(
-        share_words(&world, "spill-prefix").is_empty() && share_words(&world, "export").is_empty(),
+        cache_given(&world).is_empty() && share_words(&world, "export").is_empty(),
         "a cached prefix was given for room that was already there"
     );
     assert_eq!(world.runtime.seat_short_bytes(), None);
@@ -27482,7 +27500,7 @@ fn with_no_idle_seat_a_model_alone_gives_a_cached_prefix_for_a_seats_record() {
         "nothing of the model's own was given"
     );
     assert_eq!(
-        share_words(&world, "spill-prefix")
+        cache_given(&world)
             .iter()
             .filter(|(spilled, ..)| *spilled == handle)
             .count(),
@@ -27642,7 +27660,7 @@ fn a_steps_ask_and_a_seatings_ask_of_one_model_are_one_want() {
         1,
         "the device was told more than once of one want within a second"
     );
-    let spilled = share_words(&world, "spill-prefix")
+    let spilled = cache_given(&world)
         .iter()
         .filter(|(spilled, ..)| *spilled == handle)
         .count();
@@ -28161,7 +28179,7 @@ fn no_cached_prefix_is_spilled_into_the_store_while_a_staged_request_is_open() {
     };
     let (plain, _) = card_room(false);
     assert_eq!(
-        share_words(&plain, "spill-prefix").len(),
+        cache_given(&plain).len(),
         1,
         "a request that is not staged spills the cached prefix into the store first"
     );
@@ -28198,7 +28216,7 @@ fn no_cached_prefix_is_spilled_into_the_store_while_a_staged_request_is_open() {
     let (plain, room) = busy_step(false);
     assert_eq!(room, crate::ports::BusyRoom::MayCome);
     assert_eq!(
-        share_words(&plain, "spill-prefix").len(),
+        cache_given(&plain).len(),
         1,
         "a busy step beside no staged request spills the cached prefix"
     );
@@ -28295,6 +28313,126 @@ fn a_cached_prefix_is_asked_to_spill_the_whole_gap() {
         spilled[0].2 > 1,
         "the spill was asked for what a drop frees: {spilled:?}"
     );
+}
+
+/// **A prompt nobody came back for is dropped for a request at once, and nothing waits** (ADR-0052 amendment of
+/// 2026-12-11, vLLM's evictor: a cached block no request holds is reused at no cost): on a card the first prompt's
+/// cached prefix fills, an unrelated request is answered at its first ask: the prefix is given back with no export, no
+/// spill into the store and no wait for room coming, as on a card that never cached it. A served start's burst after
+/// bursts that left the card full of their prompts is seated at a fresh start's concurrency for that reason (32 Gemma 4
+/// clients on an R9700: 132 against 139 tokens a second before).
+///
+/// **Mutation.** Leave the never-come-back prefixes out of `reclaimable_at_once`: the request waits `TierRoomComing`
+/// for the prefix's export.
+#[test]
+fn a_prompt_nobody_came_back_for_is_dropped_for_a_request_at_once() {
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(1024);
+    steps.moves_async = true;
+    steps.spills_prefixes = true;
+    let mut world = ConcurrentWorld::over(steps.transferring()).expect("a one-seat world");
+    world
+        .runtime
+        .open_cache_tiers(crate::prefix_tiers::TierBudgets::memory(
+            crate::tier_moves::MOVE_CHUNK_BYTES,
+        ))
+        .expect("the tiers open");
+    world
+        .runtime
+        .reserve_move_pool(None)
+        .expect("the move pool is reserved");
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let (handle, ..) = share_words(&world, "publish")[0];
+    run_one(&mut world, &unrelated_generation())
+        .expect("the unrelated request is answered at its first ask");
+    assert!(
+        share_words(&world, "drop")
+            .iter()
+            .any(|(gone, ..)| *gone == handle),
+        "the prefix nobody came back for was not given back"
+    );
+    assert!(
+        share_words(&world, "enqueue-export").is_empty()
+            && share_words(&world, "export").is_empty()
+            && share_words(&world, "spill-prefix").is_empty(),
+        "a prefix nobody came back for was moved for a request's room"
+    );
+}
+
+/// **A prefix copied below at the quiet pass keeps its card blocks, and a request short of room reclaims them at once**
+/// (ADR-0052 amendment of 2026-12-11): with no seat live, a boundary enqueues a copy of a prefix somebody came back for;
+/// its landing keeps the image in the memory tier and gives nothing back, so the same prompt asked again attaches on the
+/// card and answers what the cold run answered; an unrelated request short of room is then answered at its first ask, the
+/// prefix given back with no export of its own (decision 9's ladder made it wait for one before), and the prompt asked
+/// once more comes back from the tier.
+///
+/// **Mutation.** Give the handle back at the copy's landing: the copy's card blocks are gone and the prompt asked again
+/// imports. (Without `copied_below` in `reclaimable_at_once` the ladder gives the prefix back at once all the same: an
+/// export of an image the tier holds is no move.)
+#[test]
+fn a_prefix_copied_at_the_quiet_pass_attaches_on_the_card_and_is_reclaimed_at_once() {
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.reports_pool = true;
+    steps.card_blocks = Some(520);
+    steps.moves_async = true;
+    let mut world = tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+    );
+    let cold = run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let (handle, ..) = share_words(&world, "publish")[0];
+    for _ in 0..4 {
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+    }
+    assert!(
+        share_words(&world, "collect-export")
+            .iter()
+            .any(|(of, ..)| *of == handle),
+        "the quiet pass copied nothing"
+    );
+    assert!(
+        !share_words(&world, "drop")
+            .iter()
+            .any(|(gone, ..)| *gone == handle),
+        "the copy gave its card blocks back"
+    );
+    let again = run_one(&mut world, &long_generation()).expect("the prompt again is answered");
+    assert_eq!(
+        again.text(),
+        cold.text(),
+        "a hit on the card answered otherwise"
+    );
+    assert!(again.reused_prefix_tokens() > 0, "{again:?}");
+    assert!(
+        share_words(&world, "enqueue-import").is_empty()
+            && share_words(&world, "import").is_empty(),
+        "the copied prefix came back from the tier, not the card"
+    );
+    let exports = share_words(&world, "enqueue-export").len();
+    {
+        // the card is full of what the requests left
+        let mut steps = world.steps.borrow_mut();
+        let used = steps.pool_used();
+        steps.card_blocks = Some(used);
+    }
+    run_one(&mut world, &unrelated_generation())
+        .expect("the unrelated request is answered at its first ask");
+    assert!(
+        share_words(&world, "drop")
+            .iter()
+            .any(|(gone, ..)| *gone == handle),
+        "the copied prefix was not reclaimed"
+    );
+    assert_eq!(
+        share_words(&world, "enqueue-export").len(),
+        exports,
+        "the reclaim exported again"
+    );
+    let tiers = world.runtime.prefix_tier_counts().expect("tiers below");
+    assert!(tiers.demoted >= 1, "{tiers:?}");
 }
 
 #[test]
@@ -28695,11 +28833,19 @@ fn a_demotion_ahead_of_need_moves_without_the_loop_waiting() {
         Some(handle),
         "{collected:?}"
     );
+    // **a copy ahead of need keeps the card's blocks** (ADR-0052 amendment of 2026-12-11) until a seating reclaims them
+    assert!(
+        !share_words(&world, "drop")
+            .iter()
+            .any(|(gone, ..)| *gone == handle),
+        "the copied handle was given back at its landing"
+    );
+    assert_eq!(world.runtime.reclaim_copied_for_test(), 1);
     assert!(
         share_words(&world, "drop")
             .iter()
             .any(|(gone, ..)| *gone == handle),
-        "the moved handle was never given back"
+        "the reclaimed handle was never given back"
     );
     // the prompt again: its import is enqueued and it waits (H3), and once a boundary collects the import the seat is
     // warm for it
@@ -33851,7 +33997,7 @@ fn an_exhausted_acquire_with_no_record_is_sized_by_the_supply_at_once() {
     assert_eq!(world.runtime.seat_short_answered_by(), "own-cache");
     assert_eq!(world.runtime.seat_short_bytes(), Some(2 * 64));
     assert_eq!(
-        share_words(&world, "spill-prefix").len(),
+        cache_given(&world).len(),
         1,
         "nothing was given at the first ask"
     );
@@ -34138,7 +34284,7 @@ fn a_wait_on_a_step_that_stands_too_long_is_read_as_a_shortage() {
         assert!(world.runtime.give_room_for_a_seat(Pool::StatePages, 0));
         assert_eq!(world.runtime.seat_short_answered_by(), "wait-on-a-step");
     }
-    assert!(share_words(&world, "spill-prefix").is_empty());
+    assert!(cache_given(&world).is_empty());
     // the same record still stands long after any verify would have committed
     world
         .runtime
@@ -34149,7 +34295,7 @@ fn a_wait_on_a_step_that_stands_too_long_is_read_as_a_shortage() {
         "wait-on-a-step-past-patience"
     );
     assert_eq!(
-        share_words(&world, "spill-prefix").len(),
+        cache_given(&world).len(),
         1,
         "the seating span on a stale record: nothing was given"
     );
