@@ -1242,7 +1242,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 456 (455 until the prompt's delta rule over split bfloat16 halves, 2026-12-10: `DeltaSplitKernelIr`, its emitter's record, as each program's)
+- `tenta-backend-amd` — 457 (455 until the prompt's delta rule over split bfloat16 halves, 2026-12-10: `DeltaSplitKernelIr`, its emitter's record, as each program's; 456 until the qwen4exp prompt attention's head-rows program, 2026-12-11: `AttentionHeadRowsQ16Kv2KernelIr`, likewise)
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 54 (53 until TF-P02-140's Apple GPU slice 3, 2026-12-09: `shape::ValueHeadOrder`, the Gated DeltaNet's value-head order a form names, which the Stream program's engine is to read)
 - `tenta-backend-cpu` — 18

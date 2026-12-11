@@ -625,6 +625,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_qwen4_q16_kv2(),
             "attention_flash_wide_q16_kv2_gfx1201_v1.s",
         ),
+        // **Qwen4-35B-A3B's sparse prompt attention, a wave a key head's query heads over two tokens** (ADR-0068 §9).
+        "attention-head-rows-q16-kv2" => (
+            kernels::attention_flash_wide::write_qwen4_head_rows_q16_kv2(),
+            kernels::attention_flash_wide::QWEN4_HEAD_ROWS_ATTENTION.1,
+        ),
         "attention-flash-wide-h6" => (
             kernels::attention_flash_wide::write_qwen35_share_h6(),
             "attention_flash_wide_h6_gfx1201_v1.s",
@@ -1424,6 +1429,7 @@ const EVERY: &[(&str, &str)] = &[
         "attention-flash-wide-q16-kv2",
         "attention_flash_wide_q16_kv2",
     ),
+    ("attention-head-rows-q16-kv2", "attention_head_rows_q16_kv2"),
     ("attention-flash-fp8", "attention_flash_fp8"),
     ("attention-flash-fp8-h12", "attention_flash_fp8_h12"),
     ("attention-flash-fp8-h6", "attention_flash_fp8_h6"),

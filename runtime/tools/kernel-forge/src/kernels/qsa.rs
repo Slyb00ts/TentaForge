@@ -48,8 +48,18 @@ const PREP_KEY_ROW: usize = PREP_HEAD_ROWS + INDEX_HEADS * INDEX_WIDTH * 4;
 pub const SCORE_THREADS: usize = 256;
 /// Rows of one seat a score workgroup holds the queries of.
 pub const SCORE_TILE_ROWS: usize = 16;
-/// Local memory of `qsa_index_scores`: the tile's turned queries.
-pub const SCORE_GROUP_SEGMENT: usize = SCORE_TILE_ROWS * INDEX_HEADS * INDEX_WIDTH * 4;
+/// Local memory of `qsa_index_scores`: none, a row's queries are scalar operands every lane shares.
+pub const SCORE_GROUP_SEGMENT: usize = 0;
+/// Rows of a tile `qsa_index_scores` scores at once (eight independent chains a thread), and the elements of each of
+/// their heads a stage loads into scalar registers ahead of its products. Measured on the R9700 (a 256-row chunk at
+/// 32K positions, diagnostic): two rows of four-element stages 0.089 ms, four rows of two heads by four 0.092, two rows
+/// of two heads by eight 0.128, four rows of two elements 0.168; before the dual issue one row of eight 0.133 and two
+/// rows of four 0.115 (the queries read from local memory: 0.385).
+const SCORE_ROWS_AT_ONCE: usize = 2;
+const SCORE_STAGE_ELEMENTS: usize = 4;
+/// The first register of a thread's widened key (`f32`, 128 registers; its halves are loaded into the upper 64). Keys
+/// from `v20` (ten waves a SIMD where these take eight) measured 0.097 against 0.089 ms.
+const SCORE_KEY: usize = 64;
 /// Threads of `qsa_index_select`: one mask word (32 blocks) a thread, so a row selects among at most 32,768 blocks.
 pub const SELECT_THREADS: usize = 1024;
 pub const SELECT_MOST_BLOCKS: usize = SELECT_THREADS * 32;
@@ -323,12 +333,15 @@ pub fn index_prep() -> String {
 /// `0x24` `seated`, `0x28` the scores' stride, `0x2c` the layer's byte offset in a pool block, `0x30` the workgroups a
 /// tile's blocks take (`chunks`, 256 blocks each), `0x34` a pool block's bytes, `0x40` the fold. A
 /// workgroup is a tile of up to sixteen rows of one seat (one row when folded) and 256 blocks: identifier
-/// `tile · chunks + chunk`. A thread holds one block's key and scores it for every row of the tile that sees it.
+/// `tile · chunks + chunk`. A thread holds one block's key, widened to `f32` once, and scores it for every row of the
+/// tile that sees it, two rows at a time: every lane reads the same query, so the queries are scalar operands loaded a
+/// stage ahead of the products, and two heads' fused multiply-adds issue as one dual instruction. Each product is the
+/// same `fma(query, widened key, sum)` in the same place of its chain as `tenta_schedule::qsa::score`'s.
 #[must_use]
 pub fn index_scores() -> String {
     let mut out = Source::new(
         "qsa_index_scores_gfx1201_v1.s",
-        "Project-owned gfx1201 QSA block scores of the qwen4exp family (ADR-0068): a workgroup a tile of up to sixteen rows of one seat and 256 blocks, a thread a block whose half-precision key it holds, each row's score the four index heads' fused multiply-add chains over the 128 widened elements from +0, each clamped at zero and added in head order from +0.",
+        "Project-owned gfx1201 QSA block scores of the qwen4exp family (ADR-0068): a workgroup a tile of up to sixteen rows of one seat and 256 blocks, a thread a block whose half-precision key it holds widened, two rows at a time with their queries as scalar operands, each row's score the four index heads' fused multiply-add chains over the 128 widened elements from +0, each clamped at zero and added in head order from +0.",
     );
     out.comment("s[4:5] turned queries, s[6:7] index layer, s[8:9] the table row, s[10:11] scores, s12 first");
     out.comment(
@@ -367,23 +380,6 @@ pub fn index_scores() -> String {
     out.line("s_cmp_ge_u32 s27, s26");
     out.line("s_cbranch_scc1 .Ldone");
     out.line("v_add_u32 v1, s27, v0");
-    out.comment("the tile's queries into local memory, eight quads a thread");
-    out.line("s_lshl_b32 s28, s24, 11");
-    out.line("s_lshl_b32 s29, s23, 9");
-    out.line("v_lshlrev_b32 v2, 2, v0");
-    for quad in 0..8 {
-        let at = quad * SCORE_THREADS * 4;
-        out.line(&format!("v_add_u32 v3, {at}, v2"));
-        out.line("v_cmp_gt_u32 vcc_lo, s29, v3");
-        out.line("s_and_saveexec_b32 s30, vcc_lo");
-        out.line("v_lshlrev_b32 v4, 2, v3");
-        out.line("v_add_u32 v5, s28, v4");
-        out.line("global_load_dwordx4 v[8:11], v5, s[4:5]");
-        out.line("s_waitcnt vmcnt(0)");
-        out.line("ds_store_b128 v4, v[8:11]");
-        out.line("s_mov_b32 exec_lo, s30");
-    }
-    barrier(&mut out);
     out.comment("this thread's key: 64 words of halves; a block past the last row's has none");
     out.line("v_cmp_gt_u32 vcc_lo, s26, v1");
     out.line("s_and_saveexec_b32 s30, vcc_lo");
@@ -399,67 +395,146 @@ pub fn index_scores() -> String {
     for quad in 0..16 {
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v4, s[6:7] offset:{}",
-            64 + quad * 4,
-            67 + quad * 4,
+            SCORE_KEY + INDEX_WIDTH / 2 + quad * 4,
+            SCORE_KEY + INDEX_WIDTH / 2 + 3 + quad * 4,
             quad * 16
         ));
     }
     out.line("s_waitcnt vmcnt(0)");
     out.comment(
-        "s31 the tile's row, s32 its position's blocks, s33 the local memory of its queries",
+        &format!(
+            "the key widened once, element e into v[{SCORE_KEY} + e] (exact: every half is an f32), each word read \
+             before it is overwritten"
+        ),
     );
+    for element in 0..INDEX_WIDTH {
+        out.line(&format!(
+            "v_cvt_f32_f16 v{}, v{}.{}",
+            SCORE_KEY + element,
+            SCORE_KEY + INDEX_WIDTH / 2 + element / 2,
+            if element % 2 == 1 { "h" } else { "l" }
+        ));
+    }
+    // A row's index in the tile (`s31` the first, the second clamped to the tile's last row, so a row past it repeats
+    // the last row's score and store), the address of its queries, its clamped dots' sum and its store's address.
+    let index: [usize; SCORE_ROWS_AT_ONCE] = [31, 20];
+    let address: [usize; SCORE_ROWS_AT_ONCE] = [36, 38];
+    let sum: [usize; SCORE_ROWS_AT_ONCE] = [7, 9];
+    let at: [usize; SCORE_ROWS_AT_ONCE] = [8, 10];
+    let rows = SCORE_ROWS_AT_ONCE;
+    out.comment(&format!(
+        "{rows} rows at once: s{} the tile's first of them, the next ones clamped to the tile's last row (s33), s32 the \
+         blocks a row's position sees",
+        index[0]
+    ));
+    out.line("s_sub_u32 s33, s23, 1");
     out.line("s_mov_b32 s31, 0");
     out.label(".Ltilerow");
-    out.line("s_add_u32 s32, s25, s31");
-    out.line("s_add_u32 s32, s32, 1");
-    out.line("s_lshr_b32 s32, s32, 2");
-    out.line("v_cmp_gt_u32 vcc_lo, s32, v1");
+    for (row, register) in index.iter().enumerate().skip(1) {
+        out.line(&format!("s_add_u32 s{register}, s31, {row}"));
+        out.line(&format!("s_min_u32 s{register}, s{register}, s33"));
+    }
+    let seen = |out: &mut Source, row: usize| {
+        out.line(&format!("s_add_u32 s32, s25, s{}", index[row]));
+        out.line("s_add_u32 s32, s32, 1");
+        out.line("s_lshr_b32 s32, s32, 2");
+        out.line("v_cmp_gt_u32 vcc_lo, s32, v1");
+    };
+    out.comment("the last row sees every block the others see");
+    seen(&mut out, rows - 1);
     out.line("s_and_saveexec_b32 s34, vcc_lo");
     out.line("s_cbranch_execz .Lnext");
-    out.line("s_lshl_b32 s33, s31, 11");
-    out.line("v_mov_b32 v6, s33");
-    for head in 0..4 {
-        out.line(&format!("v_mov_b32 v{}, 0", 12 + head));
+    let row_bytes = (INDEX_HEADS * INDEX_WIDTH * 4).trailing_zeros();
+    for (pointer, register) in address.iter().zip(&index) {
+        out.line(&format!("s_add_u32 s{pointer}, s24, s{register}"));
+        out.line(&format!("s_lshl_b32 s{pointer}, s{pointer}, {row_bytes}"));
+        out.line(&format!("s_add_u32 s{pointer}, s4, s{pointer}"));
+        out.line(&format!("s_addc_u32 s{}, s5, 0", pointer + 1));
     }
-    for step in 0..32 {
-        for head in 0..4 {
-            out.line(&format!(
-                "ds_load_b128 v[{}:{}], v6 offset:{}",
-                16 + head * 4,
-                19 + head * 4,
-                head * 512 + step * 16
-            ));
-        }
-        out.line("s_wait_dscnt 0x0");
-        for head in 0..4 {
-            for lane in 0..4 {
-                let element = step * 4 + lane;
+    let per_row = SCORE_STAGE_ELEMENTS * INDEX_HEADS;
+    out.comment(&format!(
+        "the rows' queries as scalar operands, a stage of {SCORE_STAGE_ELEMENTS} elements of each head of each row ahead \
+         of the products (s[40:71] even stages, s[72:103] odd ones, {per_row} a row)"
+    ));
+    let bank = |stage: usize| 40 + (stage % 2) * per_row * rows;
+    let slot = |stage: usize, row: usize, head: usize, step: usize| {
+        bank(stage) + row * per_row + head * SCORE_STAGE_ELEMENTS + step
+    };
+    let stage_load = |out: &mut Source, stage: usize| {
+        for (row, pointer) in address.iter().enumerate() {
+            for head in 0..INDEX_HEADS {
+                let first = slot(stage, row, head, 0);
                 out.line(&format!(
-                    "v_fma_mix_f32 v{0}, v{1}, v{2}, v{0} op_sel:[0,{3},0] op_sel_hi:[0,1,0]",
-                    12 + head,
-                    16 + head * 4 + lane,
-                    64 + element / 2,
-                    element % 2
+                    "s_load_b{} s[{}:{}], s[{}:{}], {:#x}",
+                    SCORE_STAGE_ELEMENTS * 32,
+                    first,
+                    first + SCORE_STAGE_ELEMENTS - 1,
+                    pointer,
+                    pointer + 1,
+                    (head * INDEX_WIDTH + stage * SCORE_STAGE_ELEMENTS) * 4
                 ));
             }
         }
+    };
+    stage_load(&mut out, 0);
+    for chain in 0..INDEX_HEADS * rows {
+        out.line(&format!("v_mov_b32 v{}, 0", 12 + chain));
     }
-    for head in 0..4 {
-        out.line(&format!("v_max_num_f32 v{0}, 0, v{0}", 12 + head));
+    let stages = INDEX_WIDTH / SCORE_STAGE_ELEMENTS;
+    for stage in 0..stages {
+        out.line("s_wait_kmcnt 0x0");
+        if stage + 1 < stages {
+            stage_load(&mut out, stage + 1);
+        }
+        for step in 0..SCORE_STAGE_ELEMENTS {
+            let element = stage * SCORE_STAGE_ELEMENTS + step;
+            for row in 0..rows {
+                // two heads' fused multiply-adds issued as one dual instruction (the accumulators an even and an odd
+                // register, the widened key element shared)
+                for head in (0..INDEX_HEADS).step_by(2) {
+                    let chain = 12 + row * INDEX_HEADS + head;
+                    out.line(&format!(
+                        "v_dual_fmac_f32 v{chain}, s{0}, v{1} :: v_dual_fmac_f32 v{2}, s{3}, v{1}",
+                        slot(stage, row, head, step),
+                        SCORE_KEY + element,
+                        chain + 1,
+                        slot(stage, row, head + 1, step),
+                    ));
+                }
+            }
+        }
     }
-    out.line("v_add_f32 v7, 0, v12");
-    for head in 1..4 {
-        out.line(&format!("v_add_f32 v7, v7, v{}", 12 + head));
+    out.comment("each row's clamped dots added in head order from +0");
+    for chain in 0..INDEX_HEADS * rows {
+        out.line(&format!("v_max_num_f32 v{0}, 0, v{0}", 12 + chain));
     }
-    out.comment("scores[(first row + s31) * stride + block]");
-    out.line("s_add_u32 s35, s24, s31");
-    out.line("s_mul_i32 s35, s35, s14");
-    out.line("v_add_u32 v8, s35, v1");
-    out.line("v_lshlrev_b32 v8, 2, v8");
-    out.line("global_store_dword v8, v7, s[10:11]");
+    for (row, total) in sum.iter().enumerate() {
+        let first = 12 + row * INDEX_HEADS;
+        out.line(&format!("v_add_f32 v{total}, 0, v{first}"));
+        for head in 1..INDEX_HEADS {
+            out.line(&format!("v_add_f32 v{total}, v{total}, v{}", first + head));
+        }
+    }
+    out.comment(
+        "scores[(first row + row) * stride + block], the last row first, each over the blocks its row sees",
+    );
+    for row in (0..rows).rev() {
+        if row + 1 < rows {
+            seen(&mut out, row);
+            out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        }
+        out.line(&format!("s_add_u32 s35, s24, s{}", index[row]));
+        out.line("s_mul_i32 s35, s35, s14");
+        out.line(&format!("v_add_u32 v{}, s35, v1", at[row]));
+        out.line(&format!("v_lshlrev_b32 v{0}, 2, v{0}", at[row]));
+        out.line(&format!(
+            "global_store_dword v{}, v{}, s[10:11]",
+            at[row], sum[row]
+        ));
+    }
     out.label(".Lnext");
     out.line("s_mov_b32 exec_lo, s34");
-    out.line("s_add_u32 s31, s31, 1");
+    out.line(&format!("s_add_u32 s31, s31, {rows}"));
     out.line("s_cmp_lt_u32 s31, s23");
     out.line("s_cbranch_scc1 .Ltilerow");
     out.label(".Lscored");

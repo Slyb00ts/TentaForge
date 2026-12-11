@@ -491,6 +491,11 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_mov_b32 v5, v7
+        // a word past the row's last selects nothing
+        s_cmp_le_u32 s44, s61
+        s_cbranch_scc1 .Lword_within
+        v_mov_b32 v5, 0
+.Lword_within:
         s_mov_b32 s59, s44
         s_add_u32 s60, s44, 1
         s_min_u32 s60, s60, s61

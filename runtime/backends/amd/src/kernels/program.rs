@@ -58,7 +58,7 @@ pub const fn moe_group_e256_workgroups(rows: usize) -> u32 {
 pub const QSA_INDEX_PREP_THREADS: u16 = 128;
 pub const QSA_INDEX_PREP_GROUP_SEGMENT: u32 = 2_688;
 pub const QSA_INDEX_SCORES_THREADS: u16 = 256;
-pub const QSA_INDEX_SCORES_GROUP_SEGMENT: u32 = 32_768;
+pub const QSA_INDEX_SCORES_GROUP_SEGMENT: u32 = 0;
 pub const QSA_INDEX_SELECT_THREADS: u16 = 1_024;
 pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 384;
 /// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
@@ -151,11 +151,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// its recurrence's sigmoid output gate (two norms and the delta rule) 265 in a hundred and fifty, and its sparse
 /// attention's indexer (prep, scores and selection) 268 in a hundred and fifty-two, and the decode reader and the append
 /// of its cache (key blocks of seventeen rows) 271 in a hundred and fifty-four, and the prompt's delta rule over split
-/// bfloat16 halves (ADR-0050 amendment of 2026-12-10) 274 in a hundred and fifty-five.
+/// bfloat16 halves (ADR-0050 amendment of 2026-12-10) 274 in a hundred and fifty-five, and its sparse prompt attention's
+/// head rows (a wave a key head's query heads over two tokens, ADR-0068 §9) 276 in a hundred and fifty-six.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 155 * 65_536;
+pub const CODE_BYTES: u64 = 156 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -667,6 +668,12 @@ pub enum Program {
     /// **Qwen4-35B-A3B: 16 heads over 2 key heads, prompt attention**: `AttentionFlashWide`'s body at eight query heads
     /// to a key head of 256 (ADR-0068, schedule class 5 in the mixed engine).
     AttentionFlashWideQ16Kv2,
+    /// **Qwen4-35B-A3B's sparse prompt attention, a wave's rows a key head's query heads over two tokens** (ADR-0068
+    /// §9): `AttentionFlashWideQ16Kv2`'s indexed walk and arguments with a wave's sixteen rows the key head's eight query
+    /// heads over two consecutive tokens, one wave a workgroup (workgroup `g` the token pair `g / 2`, key head `g mod 2`),
+    /// so a tile is skipped unless one of two tokens selects a block of it. Every row answers `AttentionFlashWideQ16Kv2`'s
+    /// bits (`kernels::qwen4_attention_device_tests`).
+    AttentionHeadRowsQ16Kv2,
     /// **One sequence slice of a tensor-parallel grid's decode and verify attention** (ADR-0049
     /// S24-8): `AttentionWide`'s scan and fold over the slice's compacted cache, a partial softmax
     /// record of every row and head in place of the attended row.
@@ -926,7 +933,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 275;
+    pub const COUNT: usize = 276;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1096,6 +1103,7 @@ impl Program {
         Self::AttentionFlashWideQ8,
         Self::AttentionFlashWideQ16,
         Self::AttentionFlashWideQ16Kv2,
+        Self::AttentionHeadRowsQ16Kv2,
         Self::AttentionFlashH4,
         Self::AttentionFlashH8,
         Self::AttentionFlashH12,
@@ -1435,6 +1443,7 @@ impl Program {
             Self::AttentionFlashWideQ8 => "emit_attention_flash_wide_q8",
             Self::AttentionFlashWideQ16 => "emit_attention_flash_wide_q16",
             Self::AttentionFlashWideQ16Kv2 => "emit_attention_flash_wide_q16_kv2",
+            Self::AttentionHeadRowsQ16Kv2 => "emit_attention_head_rows_q16_kv2",
             Self::AttentionFlashWideH6 => "emit_attention_flash_wide_h6",
             Self::AttentionWideGrid => "emit_attention_wide_grid",
             Self::AttentionFlashWideGrid => "emit_attention_flash_wide_grid",
@@ -1748,6 +1757,7 @@ impl Program {
             Self::AttentionFlashWideQ8 => emitter.emit_attention_flash_wide_q8(),
             Self::AttentionFlashWideQ16 => emitter.emit_attention_flash_wide_q16(),
             Self::AttentionFlashWideQ16Kv2 => emitter.emit_attention_flash_wide_q16_kv2(),
+            Self::AttentionHeadRowsQ16Kv2 => emitter.emit_attention_head_rows_q16_kv2(),
             Self::AttentionFlashWideH6 => emitter.emit_attention_flash_wide_h6(),
             Self::AttentionWideGrid => emitter.emit_attention_wide_grid(),
             Self::AttentionFlashWideGrid => emitter.emit_attention_flash_wide_grid(),
@@ -2065,6 +2075,7 @@ impl Program {
             Self::AttentionFlashWideQ8 => Some("attention_flash_wide_q8_gfx1201_v1.s"),
             Self::AttentionFlashWideQ16 => Some("attention_flash_wide_q16_gfx1201_v1.s"),
             Self::AttentionFlashWideQ16Kv2 => Some("attention_flash_wide_q16_kv2_gfx1201_v1.s"),
+            Self::AttentionHeadRowsQ16Kv2 => Some("attention_head_rows_q16_kv2_gfx1201_v1.s"),
             Self::AttentionFlashWideH6 => Some("attention_flash_wide_h6_gfx1201_v1.s"),
             Self::AttentionWideGrid => Some("attention_wide_grid_gfx1201_v1.s"),
             Self::AttentionFlashWideGrid => Some("attention_flash_wide_grid_gfx1201_v1.s"),
@@ -2194,6 +2205,8 @@ impl Program {
             | Self::AttentionFlashFp8Cache
             | Self::AttentionFlashFp8CacheH6
             | Self::AttentionFlashFp8CacheH12 => 32,
+            // Qwen4's sparse head rows: a wave is two tokens of a key head's eight query heads
+            Self::AttentionHeadRowsQ16Kv2 => 2,
             _ => 16,
         }
     }
@@ -2390,6 +2403,7 @@ impl Program {
             Self::AttentionFlashWideQ8 => 128,
             Self::AttentionFlashWideQ16 => 128,
             Self::AttentionFlashWideQ16Kv2 => 256,
+            Self::AttentionHeadRowsQ16Kv2 => 32,
             Self::AttentionFlashWideH6 => 192,
             Self::AttentionWideGrid => 256,
             Self::AttentionFlashWideGrid => 192,
@@ -2686,6 +2700,7 @@ impl Program {
             Self::AttentionFlashWideQ8 => 32_768,
             Self::AttentionFlashWideQ16 => 32_768,
             Self::AttentionFlashWideQ16Kv2 => 32_768,
+            Self::AttentionHeadRowsQ16Kv2 => 0,
             Self::AttentionFlashWideH6 => 32_768,
             Self::AttentionWideGrid => 8_320,
             Self::AttentionFlashWideGrid => 32_768,
@@ -3148,7 +3163,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 97] = [
+        const MIXED_ONLY: [(&str, &str); 98] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3302,6 +3317,10 @@ mod tests {
             (
                 "AttentionWideIndexed",
                 "the sparse attention's decode reader under a row's mask (ADR-0068 §9)",
+            ),
+            (
+                "AttentionHeadRowsQ16Kv2",
+                "the sparse attention's deep prompt rows, a wave a key head's query heads over two tokens (ADR-0068 §9)",
             ),
             (
                 "AttentionFlashFp8",

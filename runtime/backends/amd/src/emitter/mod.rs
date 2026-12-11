@@ -80,6 +80,7 @@ mod attention_fp8_shared4;
 mod attention_fp8_shared5;
 mod attention_fp8_shared6;
 mod attention_grid_merge;
+mod attention_head_rows_q16_kv2;
 mod attention_prefill;
 mod attention_wide;
 mod attention_wide_grid;
@@ -615,6 +616,7 @@ pub enum Instruction {
     AttentionFlashWideQ8Program,
     AttentionFlashWideQ16Program,
     AttentionFlashWideQ16Kv2Program,
+    AttentionHeadRowsQ16Kv2Program,
     AttentionFlashWideH6Program,
     AttentionWideGridProgram,
     AttentionFlashWideGridProgram,
@@ -2161,6 +2163,13 @@ pub struct AttentionFlashWideQ16KernelIr {
 /// Qwen4-35B-A3B's prompt attention: sixteen heads of two hundred and fifty-six over two key heads, eight query heads to a key head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionFlashWideQ16Kv2KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// Qwen4-35B-A3B's sparse prompt attention, a wave's sixteen rows a key head's eight query heads over two tokens
+/// (ADR-0068 §9): `AttentionFlashWideQ16Kv2`'s arguments, one wave a workgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionHeadRowsQ16Kv2KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -5489,6 +5498,20 @@ impl AttentionFlashWideQ16Kv2KernelIr {
         bytes
     }
 }
+impl AttentionHeadRowsQ16Kv2KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 32,
+        kernarg_bytes: 80,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.attn.hr256q2\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 impl AttentionFlashWideH6KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 32,
@@ -7416,6 +7439,10 @@ impl Emitter {
                 output.extend_from_slice(&attention_flash_wide_q16::program());
                 return Ok(());
             }
+            Instruction::AttentionHeadRowsQ16Kv2Program => {
+                output.extend_from_slice(&attention_head_rows_q16_kv2::program());
+                return Ok(());
+            }
             Instruction::AttentionFlashWideQ16Kv2Program => {
                 output.extend_from_slice(&attention_flash_wide_q16_kv2::program());
                 return Ok(());
@@ -9059,6 +9086,9 @@ impl Emitter {
     }
     pub fn emit_attention_flash_wide_q16_kv2(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_wide_q16_kv2(self)
+    }
+    pub fn emit_attention_head_rows_q16_kv2(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_head_rows_q16_kv2(self)
     }
     pub fn emit_attention_flash_wide_h12(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_wide_h12(self)
@@ -10803,6 +10833,9 @@ fn attention_flash_wide_q16_program() -> [Instruction; 1] {
 }
 fn attention_flash_wide_q16_kv2_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashWideQ16Kv2Program]
+}
+fn attention_head_rows_q16_kv2_program() -> [Instruction; 1] {
+    [Instruction::AttentionHeadRowsQ16Kv2Program]
 }
 fn attention_flash_wide_h12_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashWideH12Program]

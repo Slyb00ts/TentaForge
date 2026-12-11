@@ -1,10 +1,11 @@
 // =============================================================================
 // File: qwen4_attention_device_tests.rs
-// Description: Qwen4-35B-A3B's attention on the card (ADR-0068, the mixed engine's `AttentionFlashWideQ16Kv2` and
-//              `AttentionWideIndexed`): sixteen gated query heads of 256 over two key heads, eight to a key head, at a
-//              compact cache row of 512 whose key blocks carry a row of block keys, dense and under the sparse
-//              attention's masks, against a binary64 host softmax over random data, and each row's bits alone against the
-//              same row inside a pass of 2, 8 and 32 rows.
+// Description: Qwen4-35B-A3B's attention on the card (ADR-0068, the mixed engine's `AttentionFlashWideQ16Kv2`, its
+//              head-rows twin `AttentionHeadRowsQ16Kv2` and `AttentionWideIndexed`): sixteen gated query heads of 256
+//              over two key heads, eight to a key head, at a compact cache row of 512 whose key blocks carry a row of
+//              block keys, dense and under the sparse attention's masks, against a binary64 host softmax over random
+//              data, each row's bits alone against the same row inside a pass of 2, 8 and 32 rows, and the head-rows
+//              program's every row against the grouped program's bits.
 // Example: cargo test -p tenta-backend-amd --features amd --lib qwen4_attention -- --ignored --nocapture
 // =============================================================================
 
@@ -84,7 +85,23 @@ fn paged(
     rows: usize,
     value: impl Fn(usize, usize) -> f32,
 ) -> Vec<u8> {
-    let mut cache = vec![0_u16; table.len() * rows * KV_ROW];
+    paged_beside(table, positions, rows, value, 0)
+}
+
+/// [`paged`] with every row of a block past the written positions' blocks `unwritten` (their last block's rows past
+/// them zero).
+fn paged_beside(
+    table: &[u32],
+    positions: usize,
+    rows: usize,
+    value: impl Fn(usize, usize) -> f32,
+    unwritten: u16,
+) -> Vec<u8> {
+    let mut cache = vec![unwritten; table.len() * rows * KV_ROW];
+    for position in positions..positions.next_multiple_of(BLOCK) {
+        let at = (table[position / BLOCK] as usize * rows + position % BLOCK) * KV_ROW;
+        cache[at..at + KV_ROW].fill(0);
+    }
     for block in 0..table.len() {
         for row in BLOCK..rows {
             let at = (block * rows + row) * KV_ROW;
@@ -156,7 +173,11 @@ struct Cache {
 }
 
 fn cache(runner: &DispatchRunner, positions: usize) -> Cache {
-    let blocks = positions.div_ceil(BLOCK) + 1;
+    cache_in(runner, positions, positions.div_ceil(BLOCK) + 1)
+}
+
+/// The cache of `positions` positions in a table of `blocks` blocks.
+fn cache_in(runner: &DispatchRunner, positions: usize, blocks: usize) -> Cache {
     let table = reversed_table(blocks);
     Cache {
         keys: upload(runner, &paged(&table, positions, KEY_BLOCK_ROWS, key)),
@@ -165,8 +186,79 @@ fn cache(runner: &DispatchRunner, positions: usize) -> Cache {
     }
 }
 
+/// The cache of `positions` positions in a table of `blocks` blocks, every block past theirs NaN: a block no position
+/// of the chunk reaches holds whatever it held, which no tile a row walks may let into its answer.
+fn cache_beside_unwritten_blocks(
+    runner: &DispatchRunner,
+    positions: usize,
+    blocks: usize,
+) -> Cache {
+    let table = reversed_table(blocks);
+    Cache {
+        keys: upload(
+            runner,
+            &paged_beside(&table, positions, KEY_BLOCK_ROWS, key, BLOCK_KEY_ROW_BITS),
+        ),
+        values: upload(
+            runner,
+            &paged_beside(&table, positions, BLOCK, value, BLOCK_KEY_ROW_BITS),
+        ),
+        table: upload(runner, &table_bytes(&table)),
+    }
+}
+
 /// A mask's words a row and the rows' words by position and word count.
 type MaskRows = (usize, fn(usize, usize) -> Vec<u32>);
+
+/// **The workgroups a prompt attention program of Qwen4's geometry takes for a chunk of `count` rows**: the grouped
+/// program a 16-token tile and key head (its eight query heads one wave each), the head-rows program a pair of tokens
+/// and key head (one wave).
+fn prompt_workgroups(program: Program, count: usize) -> u32 {
+    let workgroups = if program == Program::AttentionHeadRowsQ16Kv2 {
+        count.div_ceil(program.query_tile()) * KV_HEADS
+    } else {
+        count.div_ceil(16) * HEADS / program.heads_per_workgroup()
+    };
+    workgroups as u32
+}
+
+/// One dispatch of `program` over the chunk of `count` queries from `first` (query rows at `input`, answers at
+/// `output`), under the masks at `masks` (the buffer's address and its words a row) where given.
+#[allow(clippy::too_many_arguments)]
+fn prompt_dispatch(
+    program: Program,
+    output: u64,
+    input: u64,
+    cache: &Cache,
+    first: usize,
+    count: usize,
+    masks: Option<(u64, usize)>,
+    every_tile: bool,
+) -> Dispatch {
+    let mut arguments = attention_flash_wide_arguments(
+        output,
+        input,
+        cache.keys.va(),
+        cache.values.va(),
+        first,
+        0,
+        count,
+        RowVa::flat(cache.table.va()),
+    );
+    if let Some((at, words)) = masks {
+        arguments.push((0x40, at));
+        arguments.push((0x48, words as u64));
+        if every_tile {
+            arguments.push((0x4c, 1));
+        }
+    }
+    Dispatch {
+        program,
+        barrier: true,
+        workgroups: prompt_workgroups(program, count),
+        arguments,
+    }
+}
 
 /// `AttentionFlashWideQ16Kv2` over the chunk of `count` queries from `first`, its answer row-major
 /// (`count x 4,096`).
@@ -190,6 +282,27 @@ fn attend_walking(
     mask: Option<MaskRows>,
     every_tile: bool,
 ) -> Vec<f32> {
+    attend_with(
+        runner,
+        Program::AttentionFlashWideQ16Kv2,
+        cache,
+        first,
+        count,
+        mask,
+        every_tile,
+    )
+}
+
+/// [`attend_walking`] on `program`, one of Qwen4's two prompt attention programs.
+fn attend_with(
+    runner: &mut DispatchRunner,
+    program: Program,
+    cache: &Cache,
+    first: usize,
+    count: usize,
+    mask: Option<MaskRows>,
+    every_tile: bool,
+) -> Vec<f32> {
     let queries: Vec<f32> = (0..count * ROW)
         .map(|index| query(first + index / ROW, index % ROW))
         .collect();
@@ -201,31 +314,17 @@ fn attend_walking(
             .collect()
     });
     let masks_buffer = upload(runner, &words_bytes(&masks));
-    let mut arguments = attention_flash_wide_arguments(
-        output.va(),
-        input.va(),
-        cache.keys.va(),
-        cache.values.va(),
-        first,
-        0,
-        count,
-        RowVa::flat(cache.table.va()),
-    );
-    if let Some((words, _)) = mask {
-        arguments.push((0x40, masks_buffer.va()));
-        arguments.push((0x48, words as u64));
-        if every_tile {
-            arguments.push((0x4c, 1));
-        }
-    }
     runner
-        .submit(&[Dispatch {
-            program: Program::AttentionFlashWideQ16Kv2,
-            barrier: true,
-            // a workgroup a 16-token tile and key head, its eight query heads one wave each
-            workgroups: (count.div_ceil(16) * KV_HEADS) as u32,
-            arguments,
-        }])
+        .submit(&[prompt_dispatch(
+            program,
+            output.va(),
+            input.va(),
+            cache,
+            first,
+            count,
+            mask.map(|(words, _)| (masks_buffer.va(), words)),
+            every_tile,
+        )])
         .expect("the prompt attention runs");
     output.read_f32(0, count * ROW).expect("read")
 }
@@ -500,5 +599,339 @@ fn the_qwen4_prompt_attention_skips_hidden_tiles_bit_for_bit() {
                 "{name} masks, chunk {first}+{count}: {worst}"
             );
         }
+    }
+}
+
+/// A 64-bit mix of `value` (splitmix64's finalizer): the selection draws below.
+fn mix(value: u64) -> u64 {
+    let mut value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Sixteen-key tiles the indexer's 512 blocks of four fill: its selection as whole tiles.
+const SELECTED_TILES: usize = 128;
+/// The tiles of a row's local window, behind and at its own.
+const LOCAL_TILES: usize = 16;
+
+/// **A row's mask as the indexer's selection falls, drawn again every `drift` rows**: its local window of
+/// [`LOCAL_TILES`] tiles and about `SELECTED_TILES - LOCAL_TILES` whole tiles scattered over the history before it, each
+/// tile drawn afresh at its own phase every `drift` rows (neighbouring rows share all but about one tile in `drift`);
+/// its own block always.
+fn selection_row(position: usize, words: usize, drift: usize) -> Vec<u32> {
+    let mut mask = vec![0_u32; words];
+    let tiles = position / BLOCK + 1;
+    let local_from = tiles.saturating_sub(LOCAL_TILES);
+    let chance = (SELECTED_TILES - LOCAL_TILES) as f64 / local_from.max(1) as f64;
+    for tile in 0..tiles.min(words * 8) {
+        let chosen = tile >= local_from || {
+            let phase = mix(tile as u64) as usize % drift;
+            let epoch = (position + phase) / drift;
+            let draw = mix(mix(tile as u64 ^ 0x5e6) ^ epoch as u64);
+            ((draw >> 11) as f64 / (1_u64 << 53) as f64) < chance
+        };
+        if chosen {
+            mask[tile / 8] |= 0xf << (tile % 8 * 4);
+        }
+    }
+    mask[position / 4 / 32] |= 1 << (position / 4 % 32);
+    mask
+}
+
+/// [`selection_row`] drawn again every 32 rows: neighbouring rows overlap heavily.
+fn drifting_row(position: usize, words: usize) -> Vec<u32> {
+    selection_row(position, words, 32)
+}
+
+/// [`selection_row`] drawn again at every row: neighbouring rows share only their local windows.
+fn independent_row(position: usize, words: usize) -> Vec<u32> {
+    selection_row(position, words, 1)
+}
+
+/// **The head-rows program answers the grouped program's bits, row for row.** Over 5,000 positions behind a reversed
+/// table, chunks of one row at 4,100, of 37 from 4,000, of 64 from 0, of 100 from 300 and of 256 from 4,700, with no
+/// mask and under [`sparse_row`]'s, [`mask_row`]'s and [`drifting_row`]'s masks: `AttentionHeadRowsQ16Kv2`'s every row
+/// is `AttentionFlashWideQ16Kv2`'s 4,096 bits, and the head-rows program's first, second, middle, second-to-last and
+/// last rows of each chunk answer alone what they answer inside it.
+///
+/// **Mutation caught:** a tile skip decided by one token of the wave's pair (the other token's tiles skipped: its rows
+/// lose keys), a row's token taken as the grouped program's (`r` rather than `r / 8`), the head of a row not advanced
+/// past the key head's first, a walk end counted from the pair's first token, or a rescale skipped for a row whose
+/// maximum moved.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let positions = 5_000;
+    let cache = cache(&runner, positions);
+    let words = (positions / 4).div_ceil(32);
+    let sparse: fn(usize, usize) -> Vec<u32> = sparse_row;
+    let random: fn(usize, usize) -> Vec<u32> = mask_row;
+    let drifting: fn(usize, usize) -> Vec<u32> = drifting_row;
+    let masks: [(&str, Option<MaskRows>); 4] = [
+        ("none", None),
+        ("sparse", Some((words, sparse))),
+        ("random", Some((words, random))),
+        ("drifting", Some((words, drifting))),
+    ];
+    for (first, count) in [(4_100, 1), (4_000, 37), (0, 64), (300, 100), (4_700, 256)] {
+        for (name, mask) in masks {
+            let grouped = attend_with(
+                &mut runner,
+                Program::AttentionFlashWideQ16Kv2,
+                &cache,
+                first,
+                count,
+                mask,
+                false,
+            );
+            let rows = attend_with(
+                &mut runner,
+                Program::AttentionHeadRowsQ16Kv2,
+                &cache,
+                first,
+                count,
+                mask,
+                false,
+            );
+            assert!(
+                grouped.iter().all(|value| value.is_finite()),
+                "the grouped program's answer is finite"
+            );
+            let differing = grouped
+                .iter()
+                .zip(&rows)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let mut alone_differing = 0;
+            let mut offsets = vec![0, 1, count / 2, count.saturating_sub(2), count - 1];
+            offsets.retain(|offset| *offset < count);
+            offsets.dedup();
+            for offset in offsets {
+                let alone = attend_with(
+                    &mut runner,
+                    Program::AttentionHeadRowsQ16Kv2,
+                    &cache,
+                    first + offset,
+                    1,
+                    mask,
+                    false,
+                );
+                alone_differing += alone
+                    .iter()
+                    .zip(&rows[offset * ROW..(offset + 1) * ROW])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+            }
+            println!(
+                "qwen4-attention head-rows first={first} count={count} mask={name} differing={differing} alone_differing={alone_differing}"
+            );
+            assert_eq!(
+                differing, 0,
+                "{name} masks, chunk {first}+{count}: the head rows differ from the grouped program"
+            );
+            assert_eq!(
+                alone_differing, 0,
+                "{name} masks, chunk {first}+{count}: a head-rows row alone differs from itself in the chunk"
+            );
+        }
+    }
+}
+
+/// The fraction of the key tiles up to each wave's walk end that a wave of `tokens` consecutive rows walks under
+/// `rows`' masks, over the chunk of `count` rows from `first` (a tile is walked where a row of the wave selects one of
+/// its blocks): the share of the work the skip leaves.
+fn walked_share(
+    first: usize,
+    count: usize,
+    words: usize,
+    rows: fn(usize, usize) -> Vec<u32>,
+    tokens: usize,
+) -> f64 {
+    let (mut walked, mut reached) = (0_usize, 0_usize);
+    for wave in (0..count).step_by(tokens) {
+        let masks: Vec<Vec<u32>> = (wave..(wave + tokens).min(count))
+            .map(|row| rows(first + row, words))
+            .collect();
+        let end = (first + wave + tokens - 1) / BLOCK + 1;
+        for tile in 0..end {
+            reached += 1;
+            if masks
+                .iter()
+                .any(|mask| mask[tile / 8] >> (tile % 8 * 4) & 0xf != 0)
+            {
+                walked += 1;
+            }
+        }
+    }
+    walked as f64 / reached as f64
+}
+
+/// **Where the head-rows program wins** (diagnostic only, never a gate): the device time of a 256-row chunk on both
+/// programs at depths of about 4K, 16K and 32K, with no mask, under [`drifting_row`]'s masks (each row 128 whole tiles,
+/// 512 blocks: a local window of 16 tiles and the rest scattered, drawn again every 32 rows) and under
+/// [`independent_row`]'s (drawn again every row), and the share of the tiles each program's waves walk. The time is the
+/// best of five submissions of ten dispatches each, over the ten.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic timing"]
+fn the_qwen4_head_rows_prompt_attention_timing() {
+    const REPEATS: usize = 10;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let positions = 32_768 + BLOCK;
+    let cache = cache(&runner, positions);
+    let words = (positions / 4).div_ceil(32);
+    let count = 256;
+    let drifting: fn(usize, usize) -> Vec<u32> = drifting_row;
+    let independent: fn(usize, usize) -> Vec<u32> = independent_row;
+    for depth in [4_096, 16_384, 32_768] {
+        let first = depth - count;
+        let queries: Vec<f32> = (0..count * ROW)
+            .map(|index| query(first + index / ROW, index % ROW))
+            .collect();
+        let input = upload(&runner, &floats(&queries));
+        let output = upload(&runner, &vec![0; count * ROW * 4]);
+        for (name, rows) in [
+            ("none", None),
+            ("drifting", Some(drifting)),
+            ("independent", Some(independent)),
+        ] {
+            let masks: Vec<u32> = rows.map_or_else(Vec::new, |rows| {
+                (0..count)
+                    .flat_map(|row| rows(first + row, words))
+                    .collect()
+            });
+            let masks_buffer = upload(&runner, &words_bytes(&masks));
+            let mut line = format!("qwen4-attention timing depth={depth} rows={count} mask={name}");
+            for program in [
+                Program::AttentionFlashWideQ16Kv2,
+                Program::AttentionHeadRowsQ16Kv2,
+            ] {
+                let dispatch = prompt_dispatch(
+                    program,
+                    output.va(),
+                    input.va(),
+                    &cache,
+                    first,
+                    count,
+                    rows.map(|_| (masks_buffer.va(), words)),
+                    false,
+                );
+                let plan = vec![dispatch; REPEATS];
+                runner.submit(&plan).expect("warmed");
+                let best = (0..5)
+                    .map(|_| runner.submit(&plan).expect("timed"))
+                    .min()
+                    .expect("five runs");
+                let tokens = if program == Program::AttentionHeadRowsQ16Kv2 {
+                    2
+                } else {
+                    16
+                };
+                let share =
+                    rows.map_or(1.0, |rows| walked_share(first, count, words, rows, tokens));
+                line.push_str(&format!(
+                    " {program:?}={:.3}ms walked={:.1}%",
+                    best.as_secs_f64() * 1e3 / REPEATS as f64,
+                    share * 100.0
+                ));
+            }
+            println!("{line}");
+        }
+    }
+}
+
+/// **A row's mask by the sparse attention's own rule** (`tenta_schedule::qsa::select_words`): the top 512 of its
+/// complete blocks by a score drawn per row and block, every block from its complete ones to its open one, padded to
+/// `words`. Just past 2,051 a row leaves out a few scattered blocks, different ones each row.
+fn indexer_row(position: usize, words: usize) -> Vec<u32> {
+    let scores: Vec<f32> = (0..tenta_schedule::qsa::visible_blocks(position))
+        .map(|block| pseudo_random(0x5e7, position * 16_384 + block))
+        .collect();
+    let mut mask = tenta_schedule::qsa::select_words(&scores, position);
+    mask.resize(words, 0);
+    mask
+}
+
+/// **Under the indexer's own masks the head-rows program answers the grouped program's bits, every value finite.**
+/// Chunks of 105 rows from 2,048, of 6 from 2,304, of 252 from 2,048 and from 2,049, of 53 from 2,100 (an odd count
+/// ending at 2,152), of 1 at 2,151, at 2,047 and at 2,040 and of 129 from 2,047, each over its own cache behind a
+/// reversed table whose blocks past the chunk's are NaN (the rest of its last block zero), under [`indexer_row`]'s
+/// masks in as many words as the chunk's last row attends: both programs' every value is finite and every row of
+/// `AttentionHeadRowsQ16Kv2` is `AttentionFlashWideQ16Kv2`'s 4,096 bits.
+///
+/// **Mutation caught:** the next mask word held to a row's last word rather than a word past it selecting nothing (a
+/// tile past the chunk's blocks, reached from a row held to the chunk's last token, read the last word's bits for blocks
+/// past the row's: 2,040 + 1 and 2,047 + 129 walked a NaN block on the grouped program, 2,047 + 1 on both).
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits_under_the_indexers_masks()
+{
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let indexer: fn(usize, usize) -> Vec<u32> = indexer_row;
+    for (first, count) in [
+        (2_048, 105),
+        (2_304, 6),
+        (2_048, 252),
+        (2_100, 53),
+        (2_151, 1),
+        (2_049, 252),
+        (2_047, 1),
+        (2_040, 1),
+        (2_047, 129),
+    ] {
+        // the chunk's own cache: its positions written, two blocks past them NaN
+        let positions = first + count;
+        let cache =
+            cache_beside_unwritten_blocks(&runner, positions, positions.div_ceil(BLOCK) + 2);
+        let words =
+            tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(positions - 1));
+        let mask = Some((words, indexer));
+        let grouped = attend_with(
+            &mut runner,
+            Program::AttentionFlashWideQ16Kv2,
+            &cache,
+            first,
+            count,
+            mask,
+            false,
+        );
+        let rows = attend_with(
+            &mut runner,
+            Program::AttentionHeadRowsQ16Kv2,
+            &cache,
+            first,
+            count,
+            mask,
+            false,
+        );
+        let unfinite: Vec<usize> = (0..count)
+            .filter(|row| {
+                rows[row * ROW..(row + 1) * ROW]
+                    .iter()
+                    .any(|value| !value.is_finite())
+            })
+            .collect();
+        let differing = grouped
+            .iter()
+            .zip(&rows)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert!(
+            grouped.iter().all(|value| value.is_finite()),
+            "chunk {first}+{count}: the grouped program's answer holds no number"
+        );
+        println!(
+            "qwen4-attention head-rows indexer first={first} count={count} differing={differing} unfinite_rows={unfinite:?} grouped_finite={}",
+            grouped.iter().all(|value| value.is_finite())
+        );
+        assert!(
+            unfinite.is_empty(),
+            "chunk {first}+{count}: rows {unfinite:?} hold no number"
+        );
+        assert_eq!(
+            differing, 0,
+            "chunk {first}+{count}: the head rows differ from the grouped program"
+        );
     }
 }

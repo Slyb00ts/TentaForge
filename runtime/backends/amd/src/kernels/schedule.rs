@@ -2397,6 +2397,84 @@ const FLASH_MASK_ARGUMENT: usize = 0x40;
 /// **Where the masked decode reader takes a mask** (`AttentionWideIndexed`), likewise.
 const WIDE_MASK_ARGUMENT: usize = 0x80;
 
+/// **The first position whose sparse prompt row walks its own selection** (ADR-0068 §9, gfx1201's row): a masked prompt
+/// row at or past it runs `AttentionHeadRowsQ16Kv2`, whose wave is a key head's eight query heads over two tokens, so it
+/// walks the union of two tokens' selections where `AttentionFlashWideQ16Kv2`'s sixteen tokens of one head walk sixteen
+/// tokens' union (close to dense from about 16K positions on). Every row answers the same bits on either program
+/// (`kernels::qwen4_attention_device_tests`), so the cut-over moves only time; it was chosen by a served sweep
+/// (`evidence/TF-P02-140/amd-qwen4-qsa-head-rows-20261211.md`).
+pub(crate) const QSA_HEAD_ROWS_FROM: usize = 4_096;
+
+/// What a masked prompt attention of one chunk reads, for [`qsa_prompt_attention`].
+#[derive(Clone, Copy, Debug)]
+struct QsaPromptRows {
+    output: u64,
+    query: u64,
+    keys: u64,
+    values: u64,
+    /// The chunk's first position and its rows.
+    first: usize,
+    count: usize,
+    block_row: crate::kernels::chunk::RowVa,
+    /// The chunk's first row's mask and the words a row.
+    masks: u64,
+    words: usize,
+    /// Bytes a row of the query and of the output takes.
+    row_bytes: u64,
+    heads_q: usize,
+    heads_kv: usize,
+}
+
+/// **The masked prompt attention of one chunk, cut at [`QSA_HEAD_ROWS_FROM`]**: the rows before the cut on
+/// `AttentionFlashWideQ16Kv2`, the rows from it on `AttentionHeadRowsQ16Kv2`, each its own dispatch over its own rows
+/// (a row's bits are its own on either, alone or in any chunk), so no dispatch holds rows on both sides.
+fn qsa_prompt_attention(rows: QsaPromptRows) -> Vec<Dispatch> {
+    let shallow = QSA_HEAD_ROWS_FROM
+        .saturating_sub(rows.first)
+        .min(rows.count);
+    let mut plan = Vec::with_capacity(2);
+    for (program, from, count) in [
+        (Program::AttentionFlashWideQ16Kv2, 0, shallow),
+        (
+            Program::AttentionHeadRowsQ16Kv2,
+            shallow,
+            rows.count - shallow,
+        ),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        let at = from as u64;
+        let mut arguments = attention_flash_wide_arguments(
+            rows.output + at * rows.row_bytes,
+            rows.query + at * rows.row_bytes,
+            rows.keys,
+            rows.values,
+            rows.first + from,
+            0,
+            count,
+            rows.block_row,
+        );
+        arguments.push((
+            FLASH_MASK_ARGUMENT,
+            rows.masks + at * (rows.words * 4) as u64,
+        ));
+        arguments.push((FLASH_MASK_ARGUMENT + 8, rows.words as u64));
+        let workgroups = if program == Program::AttentionHeadRowsQ16Kv2 {
+            count.div_ceil(program.query_tile()) * rows.heads_kv
+        } else {
+            count.div_ceil(16) * rows.heads_q / program.heads_per_workgroup()
+        };
+        plan.push(Dispatch {
+            program,
+            barrier: true,
+            workgroups: workgroups as u32,
+            arguments,
+        });
+    }
+    plan
+}
+
 /// What [`packed_attention`] reads: the stages' programs and the buffers they read and write.
 #[derive(Clone, Copy, Debug)]
 struct PackedAttention {
@@ -2490,6 +2568,23 @@ fn packed_attention(
         let query = addresses.query;
         let attended = packed.attended + start * query_stride;
         match packed.road {
+            PackedRoad::Flash(Program::AttentionFlashWideQ16Kv2) if packed.masks.is_some() => {
+                let (masks, words) = packed.masks.unwrap_or_default();
+                plan.extend(qsa_prompt_attention(QsaPromptRows {
+                    output: attended,
+                    query,
+                    keys: packed.keys,
+                    values: packed.values,
+                    first: run.first,
+                    count: run.width,
+                    block_row: mapped.attend,
+                    masks: masks + start * (words * 4) as u64,
+                    words,
+                    row_bytes: query_stride,
+                    heads_q,
+                    heads_kv,
+                }));
+            }
             PackedRoad::Flash(program) => {
                 let mut arguments = attention_flash_wide_arguments(
                     attended,
@@ -6519,6 +6614,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::StreamPleGate
         | Program::StreamPleConv
         | Program::AttentionFlashWideQ16Kv2
+        | Program::AttentionHeadRowsQ16Kv2
         | Program::MoeCombine
         | Program::AttentionFlashWideH12
         | Program::AttentionFlashWideQ8
@@ -21463,34 +21559,58 @@ impl ScheduleEngine {
                                     return Err(error);
                                 }
                             };
-                            // a grid slice's prompt leaves its records, its slice and slices beside
-                            let mut arguments = attention_flash_wide_arguments(
-                                grid_gates.map_or(work.core.attended.va(), |(records, _)| records),
-                                work.core.query.va(),
-                                key_layer,
-                                value_layer,
-                                base,
-                                0,
-                                span,
-                                block_row,
-                            );
-                            if let Some(heads) = grid_heads {
-                                arguments.push((GRID_SLICE_ARGUMENT, heads.slice as u64));
-                                arguments.push((GRID_SLICE_ARGUMENT + 4, heads.slices as u64));
+                            // **a sparse prompt's deep rows walk their own selections** (ADR-0068 §9): the
+                            // chunk cut at the head-rows program's first position, the same bits
+                            if program == Program::AttentionFlashWideQ16Kv2
+                                && grid_heads.is_none()
+                                && let Some((masks, words)) = masks
+                            {
+                                plan.extend(qsa_prompt_attention(QsaPromptRows {
+                                    output: work.core.attended.va(),
+                                    query: work.core.query.va(),
+                                    keys: key_layer,
+                                    values: value_layer,
+                                    first: base,
+                                    count: span,
+                                    block_row,
+                                    masks,
+                                    words,
+                                    row_bytes: (heads_q * shape.head_dim * 4) as u64,
+                                    heads_q,
+                                    heads_kv,
+                                }));
+                                None
+                            } else {
+                                // a grid slice's prompt leaves its records, its slice and slices beside
+                                let mut arguments = attention_flash_wide_arguments(
+                                    grid_gates
+                                        .map_or(work.core.attended.va(), |(records, _)| records),
+                                    work.core.query.va(),
+                                    key_layer,
+                                    value_layer,
+                                    base,
+                                    0,
+                                    span,
+                                    block_row,
+                                );
+                                if let Some(heads) = grid_heads {
+                                    arguments.push((GRID_SLICE_ARGUMENT, heads.slice as u64));
+                                    arguments.push((GRID_SLICE_ARGUMENT + 4, heads.slices as u64));
+                                }
+                                // a token of the chunk reads its own row's mask (the chunk is the pass's rows)
+                                if let Some((masks, words)) = masks {
+                                    arguments.push((FLASH_MASK_ARGUMENT, masks));
+                                    arguments.push((FLASH_MASK_ARGUMENT + 8, words as u64));
+                                }
+                                Some(Dispatch {
+                                    program,
+                                    barrier: true,
+                                    workgroups: (span.div_ceil(16) * heads_q
+                                        / program.heads_per_workgroup())
+                                        as u32,
+                                    arguments,
+                                })
                             }
-                            // a token of the chunk reads its own row's mask (the chunk is the pass's rows)
-                            if let Some((masks, words)) = masks {
-                                arguments.push((FLASH_MASK_ARGUMENT, masks));
-                                arguments.push((FLASH_MASK_ARGUMENT + 8, words as u64));
-                            }
-                            Some(Dispatch {
-                                program,
-                                barrier: true,
-                                workgroups: (span.div_ceil(16) * heads_q
-                                    / program.heads_per_workgroup())
-                                    as u32,
-                                arguments,
-                            })
                         } else if let Some(streams) = routed_streams.as_deref() {
                             // **The routed readers over the pass's records** (ADR-0066 S5): a step's
                             // rows through the fused reader, a verify pass's runs through the rows

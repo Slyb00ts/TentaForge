@@ -269,6 +269,16 @@ const QWEN4_Q16_KV2: Geometry = Geometry {
     indexed: true,
 };
 
+/// **Qwen4-35B-A3B's sparse prompt attention, a wave's rows a key head's query heads over two tokens** (ADR-0068 §9,
+/// 2026-12-11): [`QWEN4_Q16_KV2`]'s indexed walk with its sixteen rows the key head's eight query heads over two
+/// consecutive tokens (row `r` the token `r / 8` of the wave's pair, the head `8 · k + r mod 8`), one wave a workgroup
+/// and nothing staged: the query heads of a token share one selection, so a tile is skipped unless one of two tokens
+/// selects one of its blocks, where the grouped walk's sixteen tokens of one head skip only what all sixteen leave out.
+const QWEN4_Q16_KV2_HEAD_ROWS: Geometry = Geometry {
+    grouped: false,
+    ..QWEN4_Q16_KV2
+};
+
 /// **One sequence slice of a tensor-parallel grid over `qwen35`'s heads** (ADR-0049 slice S24-8):
 /// the key-head group's `key_heads` key heads of 256 and their six query heads each — every key
 /// head (the twenty-four-head geometry), two or one — over the slice's blocks of the cache. Every
@@ -1502,6 +1512,31 @@ pub fn write_qwen4_q16_kv2() -> String {
     emit(QWEN4_Q16_KV2, false)
 }
 
+/// **The prompt attention of Qwen4-35B-A3B's full-attention layers, a wave's rows a key head's query heads over two
+/// tokens** ([`QWEN4_Q16_KV2_HEAD_ROWS`]): a workgroup is one wave, workgroup `g` the token pair `g / 2` of the chunk
+/// and the key head `g mod 2`, so a chunk of `n` rows is `2 · ceil(n / 2)` workgroups. The arguments are
+/// [`write_qwen4_q16_kv2`]'s (`0x40`, `0x48` and `0x4c` included). Each row walks the grouped program's tiles that it
+/// sees, in the same ascending order, with the same products in the same dimension order, the same softmax update and
+/// the same epilogue, and every tile it skips is one the grouped program walks as the identity on that row, so every
+/// row answers [`write_qwen4_q16_kv2`]'s bits (the AMD backend's permanent card test holds the two to it).
+pub fn write_qwen4_head_rows_q16_kv2() -> String {
+    emit_body(
+        QWEN4_Q16_KV2_HEAD_ROWS,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+    )
+}
+
+/// The kernel-forge name and source file of [`write_qwen4_head_rows_q16_kv2`].
+pub const QWEN4_HEAD_ROWS_ATTENTION: (&str, &str) = (
+    "attention-head-rows-q16-kv2",
+    "attention_head_rows_q16_kv2_gfx1201_v1.s",
+);
+
 /// **One sequence slice of a tensor-parallel grid's prompt attention over `key_heads` of `qwen35`'s
 /// key heads** (ADR-0049 slice S24-8): four, two or one key heads, the slice's blocks, records of
 /// the partial softmax instead of the attended rows.
@@ -1621,8 +1656,21 @@ fn emit_body(
         !products || (shared && codes),
         "the eight-bit products are the shared walk's over the FP8 cache"
     );
+    // (Qwen4's sparse walk, a key head's query heads over two tokens: one wave a workgroup, nothing staged)
+    let indexed_head_rows = head_rows && indexed;
+    assert!(
+        !indexed_head_rows
+            || (!grouped
+                && !split_head
+                && walk.is_none()
+                && GROUP.is_power_of_two()
+                && GROUP < TILE
+                && (HEADS / GROUP).is_power_of_two()),
+        "a sparse walk's tile of a key head's query heads is one wave of the ungrouped indexed walk"
+    );
     assert!(
         !head_rows
+            || indexed_head_rows
             || (!shared
                 && split_head
                 && radius.is_none()
@@ -1679,7 +1727,7 @@ fn emit_body(
     let grouped = grouped && !narrow;
     assert!(
         !indexed
-            || (grouped
+            || ((grouped || indexed_head_rows)
                 && CAUSAL
                 && !narrow
                 && !shared
@@ -1806,6 +1854,14 @@ fn emit_body(
                 } else {
                     ""
                 }
+            ),
+        )
+    } else if indexed_head_rows {
+        Source::new(
+            QWEN4_HEAD_ROWS_ATTENTION.1,
+            &format!(
+                "Project-owned gfx1201 causal prompt attention of Qwen4-35B-A3B's full-attention layers under the sparse attention's masks (ADR-0068 §9): {HEADS} heads of {HEAD_DIM} elements over {} key heads, a cache row of {KV_ROW} whose key blocks carry a row of block keys, on half-precision matrix instructions. A workgroup is one wave whose sixteen rows are a key head's {GROUP} query heads over two consecutive tokens, so a key tile is skipped unless one of the two tokens selects one of its blocks; every row walks the tiles it sees in the grouped program's order with its products, softmax and epilogue, so a row answers that program's bits.",
+                HEADS / GROUP
             ),
         )
     } else if head_rows {
@@ -2117,9 +2173,17 @@ fn emit_body(
                 geometry.key_splits.ilog2()
             ));
         }
-        out.divide("s19", &format!("{HEADS}"), 5, 6, 4);
-        out.line("v_readfirstlane_b32 s30, v5");
-        out.line("v_readfirstlane_b32 s20, v6");
+        if indexed_head_rows {
+            out.comment("s30 the wave's pair of tokens, s20 the first query head of the key head its rows read");
+            let key_heads = HEADS / GROUP;
+            out.line(&format!("s_lshr_b32 s30, s19, {}", key_heads.ilog2()));
+            out.line(&format!("s_and_b32 s20, {}, s19", key_heads - 1));
+            out.line(&format!("s_lshl_b32 s20, s20, {}", GROUP.ilog2()));
+        } else {
+            out.divide("s19", &format!("{HEADS}"), 5, 6, 4);
+            out.line("v_readfirstlane_b32 s30, v5");
+            out.line("v_readfirstlane_b32 s20, v6");
+        }
     }
     if !grouped {
         out.line(&format!("s_lshl_b32 s21, s30, {row_shift}"));
@@ -2166,7 +2230,7 @@ fn emit_body(
             out.label(".Lunit_holds");
         }
         out.comment("the key head these query heads share");
-        if unit_scale {
+        if unit_scale || indexed_head_rows {
             out.line(&format!("s_lshr_b32 s31, s20, {}", GROUP.ilog2()));
         } else {
             out.divide("s20", &format!("{GROUP}"), 5, 6, 4);
@@ -2786,7 +2850,9 @@ fn emit_body(
         // and the first key it sees multiplies everything it gathered by `exp(negbig - max)`, exactly zero: walked or
         // skipped, its sums are zero when its first key arrives. The waves of a workgroup are its key head's query
         // heads over the same sixteen tokens, so they read the same words and skip the same tiles together, past the
-        // tile's barrier as one.
+        // tile's barrier as one. A head-rows wave (Qwen4's sparse walk, one wave a workgroup) reads its two tokens' words,
+        // each row its own token's, and skips a tile neither selects a block of: the tiles a row sees are walked in the
+        // grouped walk's order, and every tile it skips there or here is the identity on its sums.
         out.comment(
             "the tile's four blocks in every row of the wave: a tile no row sees is skipped whole",
         );
@@ -2798,6 +2864,15 @@ fn emit_body(
         out.comment("a new word: the one in flight lands, and the next is asked for");
         out.line("s_waitcnt vmcnt(0)");
         out.line("v_mov_b32 v5, v7");
+        // **A tile past a row's words selects nothing** (2026-12-11): the word in flight is held to the row's last, so
+        // a tile of a word past it (a walk that reaches past the chunk's last block, from a row held to the chunk's last
+        // token) read that last word's bits for blocks the row never attends and walked a block nothing wrote, whose
+        // stale value a hidden key's zero weight turned into NaN
+        out.comment("a word past the row's last selects nothing");
+        out.line("s_cmp_le_u32 s44, s61");
+        out.line("s_cbranch_scc1 .Lword_within");
+        out.line("v_mov_b32 v5, 0");
+        out.label(".Lword_within");
         out.line("s_mov_b32 s59, s44");
         out.line("s_add_u32 s60, s44, 1");
         out.line("s_min_u32 s60, s60, s61");
@@ -3491,7 +3566,7 @@ fn emit_body(
             ));
         }
     }
-    if grouped || shared {
+    if grouped || shared || indexed_head_rows {
         out.comment(
             "**The rescale only when a row's maximum moved**: a factor of one leaves every",
         );
@@ -3502,7 +3577,7 @@ fn emit_body(
     for index in 0..8 * DIM_TILES {
         out.line(&format!("v_mul_f32 v{0}, v{0}, v{1}", o + index, tmp + 3));
     }
-    if grouped || shared {
+    if grouped || shared || indexed_head_rows {
         out.label(".Lunscaled");
     }
     // **A value past the seat's last token never meets a weight.** Its weight is zero, but a block

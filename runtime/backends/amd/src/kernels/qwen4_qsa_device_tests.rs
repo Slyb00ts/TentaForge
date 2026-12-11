@@ -61,7 +61,7 @@ fn read_bytes(buffer: &MemoryBuffer, count: usize) -> Vec<u8> {
 }
 
 /// A table of the seat's pool blocks, strided so no block is its own index (entries far apart may share a block).
-const TABLE_ENTRIES: usize = 1_400;
+const TABLE_ENTRIES: usize = 8_448;
 fn table(seat: usize) -> Vec<u32> {
     (0..TABLE_ENTRIES)
         .map(|entry| ((entry * 37 + seat * 11 + 5) % POOL_BLOCKS) as u32)
@@ -361,54 +361,74 @@ fn qwen4_a_folded_step_preps_each_seat() {
     }
 }
 
-/// **Every score is the host's bit for bit**: forty rows of one seat from position 2,700 (tiles of sixteen, three
-/// chunks of 256 blocks), each over the blocks it sees, and nothing written past them.
-#[test]
-#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
-fn qwen4_the_scores_answer_the_host_bit_for_bit() {
-    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
-    let (first, rows, stride) = (2_700_usize, 40_usize, 800_usize);
-    let queries: Vec<f32> = (0..rows * QUERY).map(|i| value(31, i) / 8.0).collect();
+/// A seat's index layer holding the keys of `blocks` blocks (seed `seed`), and its turned queries for `rows` rows.
+fn score_inputs(rows: usize, blocks: usize, seed: u64) -> (Vec<f32>, Vec<u32>, Vec<u8>) {
+    let queries: Vec<f32> = (0..rows * QUERY).map(|i| value(seed, i) / 8.0).collect();
     let table = table(1);
     let mut index = vec![0_u8; POOL_BLOCKS * BLOCK_BYTES];
-    let blocks = (first + rows) / 4;
     for block in 0..blocks {
         let at = ((table[block / 4] as usize) * BLOCK_BYTES) + LAYER_OFFSET + (block % 4) * 256;
         for element in 0..WIDTH {
-            let bits = half_bits(value(32 + block as u64, element) / 4.0);
+            let bits = half_bits(value(seed + 1 + block as u64, element) / 4.0);
             index[at + 2 * element..at + 2 * element + 2].copy_from_slice(&bits.to_le_bytes());
         }
     }
+    (queries, table, index)
+}
+
+/// The score dispatch of `rows` rows of one seat from `first`, their scores `stride` a row.
+fn score_dispatch(
+    buffers: [&MemoryBuffer; 4],
+    first: usize,
+    rows: usize,
+    stride: usize,
+) -> Dispatch {
+    let [iqr, index, table, scores] = buffers;
+    let chunks = ((first + rows) / 4).div_ceil(256);
+    Dispatch {
+        program: Program::QsaIndexScores,
+        barrier: true,
+        workgroups: (rows.div_ceil(16) * chunks) as u32,
+        arguments: vec![
+            (0x00, iqr.va()),
+            (0x08, index.va()),
+            (0x10, table.va()),
+            (0x18, scores.va()),
+            (0x20, first as u64 | (rows as u64) << 32),
+            (0x28, stride as u64 | (LAYER_OFFSET as u64) << 32),
+            (0x30, chunks as u64 | (BLOCK_BYTES as u64) << 32),
+        ],
+    }
+}
+
+/// Every score of `rows` rows from `first` against the host's `qsa::score` bit for bit, and nothing written past the
+/// blocks a row sees.
+fn scores_answer_the_host(first: usize, rows: usize, stride: usize, seed: u64) {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let blocks = (first + rows) / 4;
+    let (queries, table, index) = score_inputs(rows, blocks, seed);
     let iqr = upload(&runner, &floats(&queries));
     let index_buffer = upload(&runner, &index);
     let table_buffer = upload(&runner, &words(&table));
     let scores = upload(&runner, &vec![0xa5; rows * stride * 4]);
-    let chunks = blocks.div_ceil(256);
-    let tiles = rows.div_ceil(16);
     runner
-        .submit(&[Dispatch {
-            program: Program::QsaIndexScores,
-            barrier: true,
-            workgroups: (tiles * chunks) as u32,
-            arguments: vec![
-                (0x00, iqr.va()),
-                (0x08, index_buffer.va()),
-                (0x10, table_buffer.va()),
-                (0x18, scores.va()),
-                (0x20, first as u64 | (rows as u64) << 32),
-                (0x28, stride as u64 | (LAYER_OFFSET as u64) << 32),
-                (0x30, chunks as u64 | (BLOCK_BYTES as u64) << 32),
-            ],
-        }])
+        .submit(&[score_dispatch(
+            [&iqr, &index_buffer, &table_buffer, &scores],
+            first,
+            rows,
+            stride,
+        )])
         .expect("the scores run");
     let got = scores.read_f32(0, rows * stride).expect("read");
+    let keys: Vec<Vec<f32>> = (0..blocks)
+        .map(|block| stored_key(&index, &table, block))
+        .collect();
     for row in 0..rows {
         let seen = qsa::visible_blocks(first + row);
         for block in 0..stride {
             let g = got[row * stride + block];
             if block < seen {
-                let key = stored_key(&index, &table, block);
-                let want = qsa::score(&queries[row * QUERY..(row + 1) * QUERY], &key);
+                let want = qsa::score(&queries[row * QUERY..(row + 1) * QUERY], &keys[block]);
                 assert_eq!(
                     g.to_bits(),
                     want.to_bits(),
@@ -422,6 +442,58 @@ fn qwen4_the_scores_answer_the_host_bit_for_bit() {
                 );
             }
         }
+    }
+}
+
+/// **Every score is the host's bit for bit**: forty rows of one seat from position 2,700 (tiles of sixteen, three
+/// chunks of 256 blocks), each over the blocks it sees, and nothing written past them.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_scores_answer_the_host_bit_for_bit() {
+    scores_answer_the_host(2_700, 40, 800, 31);
+}
+
+/// **Deep rows score as the host does**: 41 rows from position 32,750 (8,197 blocks, 33 chunks the last of five blocks,
+/// two whole tiles of sixteen and one of nine, whose last row is scored without a second), bit for bit.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_deep_scores_answer_the_host_bit_for_bit() {
+    scores_answer_the_host(32_750, 41, 8_224, 51);
+}
+
+/// **Diagnostic, not a gate**: the scores of a 256-row prompt chunk at about 4K, 16K and 32K positions, the mean of
+/// twenty back-to-back dispatches.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic timing"]
+fn qwen4_scores_timing_diagnostic() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let rows = 256;
+    for depth in [4_096_usize, 16_384, 32_768] {
+        let first = depth - rows;
+        let blocks = depth / 4;
+        let stride = blocks.next_multiple_of(32);
+        let (queries, table, index) = score_inputs(rows, blocks, 61);
+        let iqr = upload(&runner, &floats(&queries));
+        let index_buffer = upload(&runner, &index);
+        let table_buffer = upload(&runner, &words(&table));
+        let scores = upload(&runner, &vec![0; rows * stride * 4]);
+        let one = score_dispatch(
+            [&iqr, &index_buffer, &table_buffer, &scores],
+            first,
+            rows,
+            stride,
+        );
+        runner.submit(&[one.clone()]).expect("warm");
+        let runs = 20;
+        let plan: Vec<Dispatch> = (0..runs).map(|_| one.clone()).collect();
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let elapsed = runner.submit(&plan).expect("the scores run");
+            best = best.min(elapsed.as_secs_f64() * 1e3 / runs as f64);
+        }
+        eprintln!(
+            "qwen4 qsa scores (diagnostic): 256 rows at {depth} positions {best:.4} ms a dispatch"
+        );
     }
 }
 
