@@ -750,33 +750,50 @@ pub(crate) fn stream_pass_scratch(
 /// that had landed Qwen4-35B-A3B, `evidence/TF-P02-140/apple-stream-decode-speed-20261210.md`).
 pub(crate) const STREAM_KERNEL_CODE_BYTES: u64 = 8 << 20;
 
+/// **The records a prompt pass cut at a layer's end walks** (ABI 80; ABI 82, the ADR-0013 amendment of 2026-12-11 on a
+/// packed call's cut): one a run of the widest packed pass of whole chunks, the widest pass's rows over the prompt
+/// pass's (`chunk`), at least one, so a lone pass's cut walks one and a packed pass of the wide word's 2,048 rows in
+/// chunks of 512 four. A packed pass of more runs than this (a seat's short last chunk beside full ones) runs whole.
+#[must_use]
+pub(crate) fn cut_walked_records(chunk: u64, widest: u64) -> usize {
+    usize::try_from(widest / chunk.max(1)).unwrap_or(1).max(1)
+}
+
 /// **What the working set prices for an admitted program** (passes of at most `chunk` rows over a window of `window`
 /// positions): its landed vector arena, its kernels' code ([`STREAM_KERNEL_CODE_BYTES`]), and its pass scratch, [`stream_pass_scratch`] at [`StreamPassNeed::widest`], each
 /// role a buffer, in bytes before page rounding.
 pub(crate) fn stream_held(
     program: &StreamProgramPlan,
     rotary_dim: usize,
-    chunk: u64,
+    (chunk, widest): (u64, u64),
     window: u64,
 ) -> AppleResult<crate::placement::StreamHeld> {
     let sizes = stream_pass_scratch(
         &program.figures,
         rotary_dim,
-        StreamPassNeed::widest(chunk, window)?,
+        StreamPassNeed::widest(widest, window)?,
     )?;
     // (ABI 80) what a prompt pass cut at a layer's end keeps beside the scratch (`hybrid::stream::MetalStream`): the two
-    // spare rows its kept `STREAM` and `NORMED` trade places with, and the record it walks, a buffer a recurrent place of
-    // the seat (each Gated DeltaNet layer's state and window, the n-gram history, each sparse-attention layer's ring)
+    // spare rows its kept `STREAM` and `NORMED` trade places with, and the records it walks ([`cut_walked_records`], one a
+    // run of a packed pass, ABI 82), each a buffer a recurrent place of the seat (each Gated DeltaNet layer's state and
+    // window, the n-gram history, each sparse-attention layer's ring)
     let attention = program.figures.attention_layers() as u64;
     let ring = program.seat.rings.checked_div(attention).unwrap_or(0);
+    let record: Vec<u64> = program
+        .seat
+        .recurrent
+        .iter()
+        .copied()
+        .chain([program.seat.history])
+        .chain(std::iter::repeat_n(ring, attention as usize))
+        .collect();
+    let records = cut_walked_records(chunk, widest);
     let cut = [
         sizes[pass_role::STREAM] as u64,
         sizes[pass_role::NORMED] as u64,
     ]
     .into_iter()
-    .chain(program.seat.recurrent.iter().copied())
-    .chain([program.seat.history])
-    .chain(std::iter::repeat_n(ring, attention as usize))
+    .chain(std::iter::repeat_n(record, records).flatten())
     .map(|bytes| bytes.max(4));
     Ok(crate::placement::StreamHeld {
         vector_bytes: (program.plan.vector_values.len() as u64)

@@ -357,6 +357,12 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::Nothing,
         backend: Instrumented::Host,
     },
+    // `serve` prints a line for every packed prompt call: chunks, rows, decoders waiting, budget, cut or whole (ABI 82)
+    Known {
+        name: "packed-calls",
+        takes: Takes::Nothing,
+        backend: Instrumented::Host,
+    },
     // every step's five largest logits printed
     Known {
         name: "top5-logits",

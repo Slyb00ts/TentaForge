@@ -1158,9 +1158,12 @@ impl AppleBackend {
                             &program,
                             usize::try_from(shape.rotary_dim)
                                 .map_err(|_| AppleRefusal::OutOfRange)?,
-                            precision
-                                .offered
-                                .map_or(chunk, |offered| offered.max(chunk)),
+                            (
+                                chunk,
+                                precision
+                                    .offered
+                                    .map_or(chunk, |offered| offered.max(chunk)),
+                            ),
                             positions,
                         )?;
                         let mut priced = placement::stream_working_set(

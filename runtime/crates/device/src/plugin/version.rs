@@ -689,7 +689,16 @@ use std::fmt;
 /// beside its rings, weighs the room it pins, so a short seating drops it at once where it weighed nothing. Every other
 /// pool answers the last-held count as before. No layout, word, group, predicate, check or opcode changes; ABI 80 is
 /// refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 81;
+///
+/// Version 82 (ADR-0013 amendment of 2026-12-11 on a packed call's cut) gives ABI 80's cut budget its meaning on a
+/// `prefill_rows` of several prompt chunks (group 31's packed call): the backend may stop the call's one pass of every
+/// chunk at a layer's end and answer the ordinary `BUSY` recorded `a step is in flight: a-prompt-pass-cut`, nothing
+/// committed for any of its seats, and the same call (the same chunks in the same order) goes on with the pass, every row
+/// and every seat's record bit for bit the uncut pass's; any other word naming one of its seats, and any other call,
+/// gives the cut up. A backend that does not cut a packed call runs it whole and answers as before, so a host offers the
+/// budget on such a call to every backend. No layout, group, predicate, check or opcode changes; ABI 81 is refused by
+/// exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 82;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

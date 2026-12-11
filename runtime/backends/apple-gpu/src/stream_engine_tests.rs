@@ -429,7 +429,7 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     let held = crate::stream_program::stream_held(
         &program,
         shape.rotary_dim as usize,
-        chunk,
+        (chunk, chunk),
         SEAT_WINDOW as u64,
     )
     .expect("the held figures");
@@ -2068,7 +2068,7 @@ fn priced_scratch(landed: &Landed, wide: Option<u64>, window: usize) -> u64 {
     let held = crate::stream_program::stream_held(
         &program,
         usize::try_from(shape.rotary_dim).expect("a usize"),
-        wide.map_or(chunk, |wide| wide.max(chunk)),
+        (chunk, wide.map_or(chunk, |wide| wide.max(chunk))),
         window as u64,
     )
     .expect("the held parts");
@@ -2534,6 +2534,371 @@ fn qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own() {
                 row == expected,
                 "seat {}: row {step} (0 its chunk's answer) of the packed pass differs from its chunk alone",
                 plan.name
+            );
+        }
+    }
+}
+
+/// **A packed prompt pass cut at its layers' ends answers the uncut bits** (ABI 82, ADR-0013 amendment of 2026-12-11 on a
+/// packed call's cut): the four seats of [`qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own`] (A a fresh 512 answered
+/// by its device pick, B a 512 at position 512, C a 300-token tail at 1,024, D a fresh 200 that decides nothing), packed
+/// C, A, D, B in one pass of the wide word 2,048, run each alone (the reference), packed whole, and packed under a budget
+/// with every segment cut at 1, 4 and 13 layers, a fifth seat's (E's) greedy decode row stepped between every two
+/// segments (so the active seat moves between them); and a packed cut given up after three segments by the same call
+/// run whole. Every way's deciding rows (A's pick token and value, B's and C's logits bits) and each seat's next eight
+/// greedy decode rows, each alone, are the reference's bit for bit, so every run's record the cut walked was copied back
+/// whole and no seat's own record was touched before the last segment; E's decode rows beside the cuts are its own
+/// alone (the reference's first rows). The pass scratch the engine holds, the four walked records with it, is the
+/// working set's price.
+///
+/// **Mutation (run).** Copy only the first run's record into its walked copy at the first segment: seat B's chunk row
+/// differs at `Cut(1)`.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+fn qwen4_35b_a3b_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    const WINDOW: usize = 2_048;
+    const E_PROMPT: usize = 128;
+    const E_DECODES: usize = 48;
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Way {
+        Alone,
+        Packed,
+        Cut(usize),
+        GivenUp,
+    }
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let landed = land(device, &directory);
+    let vocabulary = landed.metadata.shape.vocabulary;
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let (a, b, c, d, e) = (
+        &code[0..512],
+        &code[3_000..4_024],
+        &code[6_000..7_324],
+        &code[9_000..9_200],
+        &code[12_000..12_000 + E_PROMPT],
+    );
+    // each seat's passes alone before the packed one, the chunk packed, and its pick
+    let plans: [(&str, Vec<&[u32]>, &[u32], Pick); 4] = [
+        ("A", vec![], a, Pick::Greedy),
+        ("B", vec![&b[..512]], &b[512..], Pick::Logits),
+        (
+            "C",
+            vec![&c[..512], &c[512..1_024]],
+            &c[1_024..],
+            Pick::Logits,
+        ),
+        ("D", vec![], d, Pick::Nothing),
+    ];
+    let packed_order = [2_usize, 0, 3, 1];
+    let ways = [
+        Way::Alone,
+        Way::Packed,
+        Way::Cut(1),
+        Way::Cut(4),
+        Way::Cut(13),
+        Way::GivenUp,
+    ];
+    // each way: each seat's chunk answer then its decode rows; E's decode rows
+    let mut results: Vec<(Way, Vec<Vec<Vec<u32>>>, Vec<Vec<u32>>)> = Vec::new();
+    for way in ways {
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        let mut engine = wide_engine(
+            device,
+            &landed,
+            &arena,
+            plans.len() + 1,
+            WINDOW,
+            Some(2_048),
+        );
+        // the records the cut walks, one a run of the wide word's four chunks of 512, are the working set's price
+        let (held_bytes, priced) = (
+            engine.pass_scratch_bytes() as u64,
+            priced_scratch(&landed, Some(2_048), WINDOW),
+        );
+        assert_eq!(
+            held_bytes, priced,
+            "{way:?}: the scratch held is the scratch priced"
+        );
+        if way == Way::Alone {
+            let program =
+                crate::stream_program::stream_program_plan(&landed.metadata).expect("the plan");
+            let record = program.seat.recurrent.iter().sum::<u64>()
+                + program.seat.history
+                + program.seat.rings;
+            eprintln!(
+                "the pass scratch holds {held_bytes} bytes, priced {priced}; a walked record {record} bytes, {} of them",
+                crate::stream_program::cut_walked_records(
+                    crate::placement::METAL_PROMPT_PASS,
+                    2_048
+                )
+            );
+        }
+        let mut seats = Vec::new();
+        for _ in 0..=plans.len() {
+            let seat = engine
+                .acquire(device)
+                .expect("acquired")
+                .expect("a free seat");
+            engine
+                .reserve(device, seat, WINDOW - 256)
+                .expect("the promise");
+            seats.push(seat);
+        }
+        let seat_e = seats[plans.len()];
+        // a prompt pass of `tokens` from `from` on `seat`, alone, marked a prompt's
+        let alone = |engine: &mut HybridEngine,
+                     side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                     (seat, from, tokens, pick): (usize, usize, &[u32], Pick)| {
+            let keys: Vec<_> = tokens
+                .iter()
+                .enumerate()
+                .map(|(offset, token)| key(seat, *token, from + offset))
+                .collect();
+            let histories = staged(side, engine, &keys);
+            engine.set_prompt_rows(true);
+            let answer = engine
+                .step_from(device, &arena, seat, from, tokens, tokens.len(), pick)
+                .expect("a prompt pass alone");
+            engine.set_prompt_rows(false);
+            side.commit(histories);
+            answer
+        };
+        // E's prompt, then each seat's passes before
+        alone(&mut engine, &mut side, (seat_e, 0, e, Pick::Nothing));
+        let mut held = vec![0_usize; plans.len()];
+        for (index, (_, before, _, _)) in plans.iter().enumerate() {
+            for pass in before {
+                alone(
+                    &mut engine,
+                    &mut side,
+                    (seats[index], held[index], pass, Pick::Nothing),
+                );
+                held[index] += pass.len();
+            }
+        }
+        let mut e_rows: Vec<Vec<u32>> = Vec::new();
+        let mut e_token = code[12_000 + E_PROMPT];
+        let mut answers: Vec<Option<crate::platform::PassAnswers>> =
+            (0..plans.len()).map(|_| None).collect();
+        if way == Way::Alone {
+            for &index in &packed_order {
+                let (_, _, chunk, pick) = plans[index];
+                answers[index] = Some(alone(
+                    &mut engine,
+                    &mut side,
+                    (seats[index], held[index], chunk, pick),
+                ));
+            }
+            // E's reference rows, alone
+            for _ in 0..E_DECODES {
+                let (bits, picked) = decode_alone(
+                    device,
+                    &arena,
+                    &mut engine,
+                    &mut side,
+                    (seat_e, E_PROMPT + e_rows.len(), e_token),
+                );
+                e_rows.push(bits);
+                e_token = picked;
+            }
+        } else {
+            let keys: Vec<_> = packed_order
+                .iter()
+                .flat_map(|&index| {
+                    plans[index]
+                        .2
+                        .iter()
+                        .enumerate()
+                        .map(move |(offset, token)| (index, offset, *token))
+                })
+                .map(|(index, offset, token)| key(seats[index], token, held[index] + offset))
+                .collect();
+            let runs: Vec<(usize, usize, &[u32], Pick)> = packed_order
+                .iter()
+                .map(|&index| (seats[index], held[index], plans[index].2, plans[index].3))
+                .collect();
+            let (budget, layers, most) = match way {
+                Way::Cut(layers) => (
+                    Some(std::time::Duration::from_millis(1)),
+                    Some(layers),
+                    usize::MAX,
+                ),
+                Way::GivenUp => (Some(std::time::Duration::from_millis(1)), Some(5), 3),
+                _ => (None, None, usize::MAX),
+            };
+            engine.set_cut_segment_layers(layers);
+            let began = engine.cut_segments_run();
+            let mut segments = 0_usize;
+            let answer = loop {
+                let histories = staged(&mut side, &mut engine, &keys);
+                engine.set_prompt_rows(true);
+                engine.set_prompt_cut(if segments < most { budget } else { None });
+                let answer = engine.step_prompts(device, &arena, &runs);
+                engine.set_prompt_cut(None);
+                engine.set_prompt_rows(false);
+                match answer {
+                    Ok(answer) => {
+                        side.commit(histories);
+                        break answer;
+                    }
+                    Err(crate::refusal::AppleRefusal::PromptPassCut) => {
+                        segments += 1;
+                        assert!(
+                            engine.holds_a_cut(),
+                            "{way:?}: a cut is held between two segments"
+                        );
+                        for (index, _) in plans.iter().enumerate() {
+                            assert_eq!(
+                                engine
+                                    .seat_figures(seats[index])
+                                    .expect("figures")
+                                    .held_positions,
+                                held[index] as u64,
+                                "{way:?}: a cut committed nothing"
+                            );
+                        }
+                        assert!(
+                            e_rows.len() < E_DECODES,
+                            "{way:?}: more segments than E's decodes"
+                        );
+                        let (bits, picked) = decode_alone(
+                            device,
+                            &arena,
+                            &mut engine,
+                            &mut side,
+                            (seat_e, E_PROMPT + e_rows.len(), e_token),
+                        );
+                        e_rows.push(bits);
+                        e_token = picked;
+                    }
+                    Err(refusal) => panic!("{way:?}: the packed pass refused: {refusal}"),
+                }
+            };
+            engine.set_cut_segment_layers(None);
+            assert!(
+                !engine.holds_a_cut(),
+                "{way:?}: no cut is held after the call"
+            );
+            let ran = engine.cut_segments_run() - began;
+            eprintln!(
+                "{way:?}: {segments} cut segments, {ran} segments run, {} E decode rows",
+                e_rows.len()
+            );
+            match way {
+                Way::Packed => assert_eq!(ran, 0, "the packed pass ran whole"),
+                Way::Cut(layers) => assert!(
+                    segments > 0 && ran == segments + 1,
+                    "{way:?}: cut at {layers} layers a segment ({segments} cuts, {ran} segments)"
+                ),
+                Way::GivenUp => assert_eq!(segments, 3, "three segments before the call ran whole"),
+                Way::Alone => {}
+            }
+            // the deciding runs' answers in run order: logits rows, then picks
+            let (mut row, mut pick) = (0_usize, 0_usize);
+            for &index in &packed_order {
+                let single = match plans[index].3 {
+                    Pick::Logits => {
+                        let rows = answer.rows[row * vocabulary..(row + 1) * vocabulary].to_vec();
+                        row += 1;
+                        crate::platform::PassAnswers {
+                            rows,
+                            vocabulary,
+                            ..Default::default()
+                        }
+                    }
+                    Pick::Greedy => {
+                        let picks = vec![answer.picks[pick]];
+                        pick += 1;
+                        crate::platform::PassAnswers {
+                            picks,
+                            vocabulary,
+                            ..Default::default()
+                        }
+                    }
+                    _ => crate::platform::PassAnswers::default(),
+                };
+                answers[index] = Some(single);
+            }
+        }
+        // each seat's chunk answer (its logits bits, or its pick's token and value), then its eight decode rows alone
+        let mut rows: Vec<Vec<Vec<u32>>> = Vec::new();
+        for (index, (name, _, chunk, pick)) in plans.iter().enumerate() {
+            let answer = answers[index].take().expect("an answer");
+            let (first, next) = match pick {
+                Pick::Greedy => {
+                    let p = answer.picks[0];
+                    (vec![p.token, p.value], p.token)
+                }
+                Pick::Logits => {
+                    assert!(
+                        answer.rows.iter().all(|value| value.is_finite()),
+                        "{way:?}: seat {name}'s chunk row is a row of numbers"
+                    );
+                    (
+                        answer.rows.iter().map(|value| value.to_bits()).collect(),
+                        argmax(&answer.rows) as u32,
+                    )
+                }
+                _ => {
+                    let at = code
+                        .windows(chunk.len())
+                        .position(|window| window == *chunk)
+                        .expect("the chunk's place");
+                    (Vec::new(), code[at + chunk.len()])
+                }
+            };
+            held[index] += chunk.len();
+            let mut seat_rows = vec![first];
+            let mut token = next;
+            for _ in 0..DECODES {
+                let (bits, picked) = decode_alone(
+                    device,
+                    &arena,
+                    &mut engine,
+                    &mut side,
+                    (seats[index], held[index], token),
+                );
+                seat_rows.push(bits);
+                held[index] += 1;
+                token = picked;
+            }
+            rows.push(seat_rows);
+        }
+        results.push((way, rows, e_rows));
+        drop(engine);
+    }
+    let (_, reference, e_reference) = &results[0];
+    for (way, rows, e_rows) in &results[1..] {
+        for (index, (name, ..)) in plans.iter().enumerate() {
+            for (step, (row, expected)) in rows[index].iter().zip(&reference[index]).enumerate() {
+                assert!(
+                    row == expected,
+                    "{way:?}: seat {name}'s row {step} (0 its chunk's answer) differs from its chunk alone"
+                );
+            }
+        }
+        for (step, (row, expected)) in e_rows.iter().zip(e_reference).enumerate() {
+            assert!(
+                row == expected,
+                "{way:?}: E's decode row {step} beside the cut differs from its own alone"
             );
         }
     }

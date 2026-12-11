@@ -1284,8 +1284,9 @@ impl AppleBackend {
     /// began answers [`PrefillRowsFailure::Partial`], which the host reads as "abandon every seat".
     ///
     /// **The call's cut budget** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers; zero for
-    /// none): a lone prompt chunk's pass may stop at a layer's end after about `cut_ms` milliseconds (the Stream
-    /// program's, `hybrid::stream`), answering the ordinary `BUSY` recorded
+    /// none): a lone prompt chunk's pass, or a call of prompt chunks the Stream program packs into one pass (ABI 82, the
+    /// amendment of 2026-12-11 on a packed call's cut), may stop at a layer's end after about `cut_ms` milliseconds (the
+    /// Stream program's, `hybrid::stream`), answering the ordinary `BUSY` recorded
     /// [`tenta_device::plugin::repr::PROMPT_PASS_CUT`] with nothing committed; every other call and engine runs its
     /// passes whole.
     pub(crate) fn prefill_rows(
@@ -1296,12 +1297,8 @@ impl AppleBackend {
         rows: &mut [&mut [f32]],
         cut_ms: u16,
     ) -> Result<u64, PrefillRowsFailure> {
-        let cut = match chunks {
-            [chunk] if cut_ms > 0 && !chunk.decode_row => {
-                Some(std::time::Duration::from_millis(u64::from(cut_ms)))
-            }
-            _ => None,
-        };
+        let cut = (cut_ms > 0 && chunks.iter().all(|chunk| !chunk.decode_row))
+            .then(|| std::time::Duration::from_millis(u64::from(cut_ms)));
         self.prefill_answers(
             executable,
             seat,
@@ -1596,14 +1593,19 @@ impl AppleBackend {
             .iter()
             .map(|chunk| if chunk.decides { given.next() } else { None })
             .collect();
-        // **the packed groups**, decided before any seat moves: a lone call (a cut, a joined run) packs nothing
+        // **the packed groups**, decided before any seat moves: a lone call (one chunk, a joined run) packs nothing
         let packing = engine
             .engine
             .prompt_packing()
-            .filter(|_| cut.is_none() && !joined && chunks.len() > 1);
+            .filter(|_| !joined && chunks.len() > 1);
         let groups = packing.map_or_else(Vec::new, |packing| {
             let imaged: Vec<bool> = images.iter().map(Option::is_some).collect();
             packed_groups(chunks, &imaged, packing)
+        });
+        // **the cut budget** (ABI 80, ABI 82): a lone chunk's, or a packed call's whose chunks are all one packed pass;
+        // any other call of several chunks runs every pass whole
+        let cut = cut.filter(|_| {
+            chunks.len() == 1 || matches!(groups.as_slice(), [group] if group.len() == chunks.len())
         });
         let mut group_of: Vec<Option<usize>> = vec![None; chunks.len()];
         for (at, group) in groups.iter().enumerate() {
@@ -1663,10 +1665,13 @@ impl AppleBackend {
                     ));
                 }
                 engine.engine.set_prompt_rows(true);
+                // (ABI 82) a packed call's cut budget, for its one pass alone
+                engine.engine.set_prompt_cut(cut);
                 let answers = engine
                     .engine
                     .step_prompts(&device_record.device, arena, &runs);
                 engine.engine.set_prompt_rows(false);
+                engine.engine.set_prompt_cut(None);
                 let answers = answers.map_err(|refusal| failed(moved, refusal))?;
                 moved = true;
                 let mut targets: Vec<&mut SeatAnswer<'_>> = members

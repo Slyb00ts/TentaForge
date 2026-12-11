@@ -3401,7 +3401,11 @@ const _: () = assert!(
 /// the pass from that layer. Every row of a pass so cut, and every seat's cache, is bit for bit the
 /// uncut pass's: the cut only lets other words (another seat's decode step) run between two of its
 /// layers. A backend may ignore the budget and run the pass whole. Every chunk of a call carries the
-/// same budget, never on a chunk marked a decode row; `prefill_chunk_run` carries none.
+/// same budget, never on a chunk marked a decode row; `prefill_chunk_run` carries none. **A call of
+/// several prompt chunks may be cut too** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed
+/// call's cut): its one pass of every chunk stops at a layer's end with nothing committed for any
+/// of its seats, and only the same chunks in the same order go on with it; any other word naming
+/// one of its seats gives the cut up.
 ///
 /// **`prompt_end` is where the chunk's prompt ends** (ABI 48): the absolute position one past the
 /// prompt's last token, so `first_position + len` for the deciding chunk and at least that for

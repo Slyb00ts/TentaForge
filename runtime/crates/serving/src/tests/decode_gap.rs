@@ -862,3 +862,193 @@ fn drafting_seats_step_plain_beside_a_cut_prompt_and_draft_again_after_it() {
         );
     }
 }
+
+/// What [`packed_cut_beside`] left: every call that wrote chunks (its seats' `(slot, first position)`), every call offered
+/// a budget the backend cut or ran to its end (each a segment), the cuts answered and the held cuts given up.
+struct PackedCut {
+    written: Vec<Vec<(u32, u64)>>,
+    segments: Vec<Vec<(u32, u64)>>,
+    cuts: usize,
+    given_up: usize,
+}
+
+/// A decoding seat, then two prompts of 360 tokens each in chunks of 128, past the cut line where `line` is 100 tokens, on a
+/// driver whose calls carry up to 512 rows, each chunk 150 us a token, the backend cutting every budgeted pass into three
+/// segments, a packed call's too where `packed` (stated by [`BackendRules::packed_cut`] and done by the fixture). With
+/// `late`, a third, shorter prompt is seated once the first cut is held: it has fewer tokens left, so the host's order
+/// names it first.
+fn packed_cut_beside(packed: bool, late: bool, line: usize) -> PackedCut {
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![
+            vec![0; 600],
+            vec![1, 0, 1, 0],
+            vec![0, 1, 0, 1],
+            vec![1, 1, 0, 0],
+        ])
+        .pausing_prefill_per_token(Duration::from_micros(150))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(3);
+    if packed {
+        steps = steps.cutting_packed_passes();
+    }
+    let mut world = ConcurrentWorld::over(steps).expect("a four-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(250)),
+        prefill_call_rows: 512,
+        prompt_cut: Some(line),
+        packed_cut: packed.then_some(tenta_schedule::planner::PackedCut { runs: 4, least: 32 }),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..2 {
+        world.advance().expect("seat 0 steps");
+    }
+    let calls_from = world.steps.borrow().prefill_calls.len();
+    for seat in 0..2 {
+        world
+            .seat(&prompt_of(60))
+            .unwrap_or_else(|_| panic!("prompt {seat}"));
+    }
+    let mut seated_late = !late;
+    for _ in 0..100_000 {
+        let turn = world.advance().expect("a turn");
+        if !seated_late && world.steps.borrow().cuts_answered > 0 {
+            world.seat(&prompt_of(30)).expect("the late prompt");
+            seated_late = true;
+        }
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    assert!(seated_late, "the late prompt was seated");
+    let steps = world.steps.borrow();
+    // the decoder outlived the prompts: every call was made beside it
+    let last = |slot: u32, kind: StepKind| {
+        steps
+            .order
+            .iter()
+            .zip(&steps.order_times)
+            .filter(|(step, _)| step.0 == slot && step.1 == kind)
+            .map(|(_, at)| *at)
+            .max()
+    };
+    let decoded = last(0, StepKind::Decode).expect("the decoder stepped");
+    for slot in 1..=3 {
+        assert!(
+            last(slot, StepKind::Prefill).is_none_or(|prefilled| prefilled < decoded),
+            "the decoder outlived prompt {slot}"
+        );
+    }
+    PackedCut {
+        written: steps.prefill_calls[calls_from..]
+            .iter()
+            .map(|call| call.iter().map(|chunk| (chunk.0, chunk.1)).collect())
+            .collect(),
+        segments: steps.cut_calls.clone(),
+        cuts: steps.cuts_answered,
+        given_up: steps.cuts_given_up.len(),
+    }
+}
+
+/// **Beside a decoder, a packed call the backend cuts carries one chunk of every waiting seat, and one it does not cut is
+/// capped as before** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed call's cut; the planner's
+/// `packed_rows_while_decoders_wait`): on a backend that states `packed_cut`, the two long prompts' chunks share their
+/// calls and those calls are cut (decode rounds between their segments), no cut is given up and every chunk is written
+/// once; on one that does not, every call is one chunk, as the coordinator's rule of 2026-12-10 has it.
+///
+/// **Mutation caught.** Capping every packed call at what the budget writes (ignoring `packed_cut`) makes every call one
+/// chunk on the cutting backend; carrying the call rows on the backend that does not cut packs its calls.
+#[test]
+fn a_packed_call_beside_a_decoder_carries_every_seats_chunk_where_the_backend_cuts_it() {
+    let cut = packed_cut_beside(true, false, 100);
+    assert!(cut.cuts > 0, "the packed calls were cut");
+    assert!(
+        cut.segments.iter().any(|call| call.len() == 2),
+        "a cut call carries both prompts' chunks: {:?}",
+        cut.segments
+    );
+    assert!(
+        cut.written.iter().any(|call| call.len() == 2),
+        "a written call carries both prompts' chunks: {:?}",
+        cut.written
+    );
+    assert_eq!(cut.given_up, 0, "no held cut was given up");
+    let mut chunks: Vec<(u32, u64)> = cut.written.iter().flatten().copied().collect();
+    let all = chunks.len();
+    chunks.sort_unstable();
+    chunks.dedup();
+    assert_eq!(chunks.len(), all, "every chunk is written once");
+    assert_eq!(all, 6, "both prompts are written whole: {:?}", cut.written);
+    // prompts short of the lone cut line (the served burst's 1K prompts beside the 8K line): a packed call is cut all the
+    // same, where a lone chunk of theirs would run whole
+    let short = packed_cut_beside(true, false, 10_000);
+    assert!(short.cuts > 0, "short prompts' packed calls were cut");
+    assert!(
+        short.segments.iter().all(|call| call.len() == 2),
+        "only packed calls are cut below the line: {:?}",
+        short.segments
+    );
+    let whole = packed_cut_beside(false, false, 100);
+    assert!(
+        whole.written.iter().all(|call| call.len() == 1),
+        "a backend that cuts no packed call writes one chunk a call beside a decoder: {:?}",
+        whole.written
+    );
+}
+
+/// **A held packed cut is re-issued exactly, and nothing joins it** (ABI 82): a shorter prompt seated while the first
+/// packed call's cut is held (the host's order names it first) waits for the held call's last segment; every segment of
+/// a cut call is the same chunks in the same order, so the backend never gives a held cut up, and the late prompt is
+/// written once the held call is.
+///
+/// **Mutation caught.** Choosing the call afresh while a cut is held (no `held_call`) puts the late prompt's chunk at the
+/// head of the next call: the backend gives the held cut up and this fails.
+#[test]
+fn a_held_packed_cut_is_reissued_whole_and_nothing_joins_it() {
+    let run = packed_cut_beside(true, true, 100);
+    assert!(run.cuts > 0, "the packed calls were cut");
+    assert_eq!(
+        run.given_up, 0,
+        "no held cut was given up: {:?}",
+        run.segments
+    );
+    let first = run.segments.first().expect("a cut call").clone();
+    assert_eq!(
+        first.len(),
+        2,
+        "the first cut call is both prompts': {first:?}"
+    );
+    let held: Vec<&Vec<(u32, u64)>> = run
+        .segments
+        .iter()
+        .take_while(|call| **call == first)
+        .collect();
+    assert_eq!(
+        held.len(),
+        3,
+        "the first call ran its three segments alone: {:?}",
+        run.segments
+    );
+    let late_slot = run
+        .written
+        .iter()
+        .flatten()
+        .map(|chunk| chunk.0)
+        .find(|slot| !first.iter().any(|(held, _)| held == slot))
+        .expect("the late prompt was written");
+    let late_at = run
+        .written
+        .iter()
+        .position(|call| call.iter().any(|chunk| chunk.0 == late_slot))
+        .expect("the late prompt's first call");
+    assert!(
+        late_at > 0,
+        "the late prompt waited for the held call: {:?}",
+        run.written
+    );
+}

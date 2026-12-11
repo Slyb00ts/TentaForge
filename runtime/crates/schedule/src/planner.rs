@@ -179,6 +179,30 @@ pub fn cut_budget(gap: Duration, round_cost: Duration) -> u16 {
     u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
 }
 
+/// **The cut budget the driver offers a packed call the backend cuts while decoders wait** (ABI 82, the ADR-0013
+/// amendment of 2026-12-11 on a packed call's cut): what the decode gap still leaves of `gap` after `since_offer` (the
+/// time since the decoders' last offer), the next round's `round_cost` and, for a call's first segment, `start`: what a
+/// first segment last ran past its budget (the pass's start, which no layer count prices: the first segment of a
+/// 2,048-row packed pass of Qwen4-35B-A3B ran 295 to 308 ms on a 220 to 230 ms budget); at least [`CUT_FLOOR`], in whole
+/// milliseconds.
+/// A burst of short prompts is written in a few such segments, the decoders served once a gap: [`cut_budget`]'s share of
+/// a round cut Qwen4-35B-A3B's packed 2,048-row passes into a layer each, a round between every two, and eight 1K prompts'
+/// last first token came at 7.3 s where whole passes took 3.6 s.
+#[must_use]
+pub fn packed_cut_budget(
+    gap: Duration,
+    since_offer: Duration,
+    round_cost: Duration,
+    start: Duration,
+) -> u16 {
+    let budget = gap
+        .saturating_sub(since_offer)
+        .saturating_sub(round_cost)
+        .saturating_sub(start)
+        .max(CUT_FLOOR);
+    u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
+}
+
 /// **What the chunks a slice has run so far say a prompt costs** (moved from the serving driver's `SlicePrice`, ADR-0069
 /// step 6's slice S6-0, unchanged; the cost a backend states replaces it as the planner's first answer in S6-1 and it
 /// stays beside that as the check, the coordinator's D4): the longest chunk, and the
@@ -257,18 +281,23 @@ impl ObservedCost {
 }
 
 /// **The rows one packed prompt call may carry while decoders wait** (ABI 30 group 31, the coordinator's rule of
-/// 2026-12-10): as many as the backend's observed cost writes within the cut budget the host would offer
-/// ([`cut_budget`] of `gap` and `round_cost`), never more than `rules`' own call rows; zero before a chunk was observed.
-/// A call of several chunks is never cut by its layers (a call of one chunk is offered the cut budget), so it holds the
-/// waiting decoders no longer than a cut pass would; the call's first chunk always goes ([`pack_prompts`] takes it whatever the rows), so a prompt is never starved. With no
-/// decoder waiting the call carries [`BackendRules::prefill_call_rows`].
+/// 2026-12-10, and ABI 82's of 2026-12-11): where the backend cuts a packed call's pass at its layers' ends
+/// ([`BackendRules::packed_cut`]), [`BackendRules::prefill_call_rows`]: the call carries one chunk of every waiting seat
+/// the cut pass takes ([`pack_cut_prompts`]) and is offered the cut budget whatever its prompts' lengths, so it holds the
+/// decoders no longer than a cut pass does. Otherwise as many rows as the backend's observed cost writes within the cut
+/// budget the host would offer ([`cut_budget`] of `gap` and `round_cost`), never more than `rules`' own call rows; zero
+/// before a chunk was observed: such a call runs whole, so it holds the waiting decoders no longer than a cut pass would.
+/// The call's first chunk always goes ([`pack_prompts`] takes it whatever the rows), so a prompt is never starved. With
+/// no decoder waiting the call carries [`BackendRules::prefill_call_rows`].
 #[must_use]
 pub fn packed_rows_while_decoders_wait(
     rules: &BackendRules,
     cost: &ObservedCost,
-    gap: Duration,
-    round_cost: Duration,
+    (gap, round_cost): (Duration, Duration),
 ) -> usize {
+    if rules.packed_cut.is_some() {
+        return rules.prefill_call_rows;
+    }
     let budget = Duration::from_millis(u64::from(cut_budget(gap, round_cost)));
     cost.tokens_within(budget)
         .unwrap_or(0)
@@ -389,6 +418,55 @@ pub fn pack_prompts(
         }
         used += width;
         call.push(at);
+        if used >= limit || call.len() >= most {
+            break;
+        }
+    }
+    call
+}
+
+/// **The packed calls a backend cuts at its layers' ends** (ABI 82, [`BackendRules::packed_cut`]): at most `runs` chunks
+/// (the records its cut pass walks, one a run) and none shorter than `least` rows (a shorter chunk takes a pass of its
+/// own on the backend, so a call carrying it would run as several passes, none cut). The host packs a call beside
+/// decoders within these ([`pack_cut_prompts`]), so it never offers rows the backend runs whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedCut {
+    pub runs: usize,
+    pub least: usize,
+}
+
+/// **The chunks one packed call the backend cuts carries** (ABI 82): [`pack_prompts`] within `cut` ([`PackedCut`]): a
+/// head chunk shorter than `cut.least` goes alone (a lone chunk, cut or whole as a lone chunk is); every later chunk
+/// rides only where it is at least `cut.least` rows; the call stops at `cut.runs` chunks.
+pub fn pack_cut_prompts(
+    ready: impl IntoIterator<Item = Option<ChunkReady>>,
+    call_rows: usize,
+    most: usize,
+    cut: PackedCut,
+) -> Vec<usize> {
+    let mut call = Vec::new();
+    let (mut used, mut pass, mut limit) = (0usize, 0usize, 0usize);
+    let most = most.min(cut.runs.max(1));
+    for (at, chunk) in ready.into_iter().enumerate() {
+        let Some(chunk) = chunk else {
+            continue;
+        };
+        if call.is_empty() {
+            pass = chunk.grid.max(1);
+            limit = pass.max(call_rows);
+            call.push(at);
+            used += packed_width(chunk.tokens, pass);
+            if chunk.tokens < cut.least {
+                break;
+            }
+        } else {
+            let width = packed_width(chunk.tokens, pass);
+            if chunk.tokens < cut.least || used + width > limit || chunk.grid != pass {
+                continue;
+            }
+            used += width;
+            call.push(at);
+        }
         if used >= limit || call.len() >= most {
             break;
         }
@@ -1000,6 +1078,12 @@ pub struct BackendRules {
     /// [`prompt_is_cut`]): [`CUT_PROMPT_PAST`], set by the composition root for a backend whose engines cut a pass at a
     /// layer's end; `None` elsewhere, where every pass runs whole, as before.
     pub prompt_cut: Option<usize>,
+    /// **Which packed prompt calls the backend cuts at its layers' ends too** (ABI 82, ADR-0013 amendment of 2026-12-11
+    /// on a packed call's cut; [`PackedCut`]): set by the composition root beside [`Self::prompt_cut`] for a backend whose
+    /// engines cut a pass of several seats' chunks, so while decoders wait a packed call carries one chunk of every
+    /// waiting seat the cut pass takes ([`pack_cut_prompts`]) with the cut budget ([`packed_rows_while_decoders_wait`]);
+    /// `None` elsewhere, where such a call runs whole and is capped at what the budget writes.
+    pub packed_cut: Option<PackedCut>,
     /// **Where the attached drafter's drafts stop paying** ([`DraftBreakEven`]): past its break-even a seat that has
     /// not drafted starts undrafted and drafts once the measured acceptance pays at the live seats. `None` where no row
     /// is measured: the gate decides as before.
@@ -1101,6 +1185,7 @@ impl BackendRules {
         chunk_run: false,
         decode_gap: None,
         prompt_cut: None,
+        packed_cut: None,
         draft_break_even: None,
     };
 }
@@ -1247,7 +1332,12 @@ pub fn plan_prompt_call<S: Copy + PartialEq>(
 ) -> Result<Option<Word<S>>, Declined> {
     match road {
         Road::Packed => {
-            let taken = pack_prompts(ready.chunks(), rules.prefill_call_rows, most_chunks);
+            let taken = match rules.packed_cut {
+                Some(cut) => {
+                    pack_cut_prompts(ready.chunks(), rules.prefill_call_rows, most_chunks, cut)
+                }
+                None => pack_prompts(ready.chunks(), rules.prefill_call_rows, most_chunks),
+            };
             Ok((!taken.is_empty()).then(|| Word::Prompts {
                 chunks: ready.chunks_at(&taken),
             }))
@@ -1498,7 +1588,7 @@ mod tests {
         prompt_fits, reads_picks, stated_prompt_cost, verify_calls, verify_gate_inputs,
         verify_width,
     };
-    use super::{CUT_FLOOR, packed_rows_while_decoders_wait};
+    use super::{CUT_FLOOR, pack_cut_prompts, packed_rows_while_decoders_wait};
     use std::time::{Duration, Instant};
 
     /// **The row of a backend that states nothing is today's driver with nothing set** (S6-1a): a chunk's 256-row
@@ -2924,18 +3014,18 @@ mod tests {
         let gap = Duration::from_millis(250);
         let mut cost = ObservedCost::default();
         assert_eq!(
-            packed_rows_while_decoders_wait(&rules, &cost, gap, Duration::from_millis(15)),
+            packed_rows_while_decoders_wait(&rules, &cost, (gap, Duration::from_millis(15))),
             0
         );
         cost.observe(512, Duration::from_micros(153_600));
         cost.observe(100, Duration::from_millis(60));
         assert_eq!(CUT_FLOOR, Duration::from_millis(24));
         assert_eq!(
-            packed_rows_while_decoders_wait(&rules, &cost, gap, Duration::from_millis(15)),
+            packed_rows_while_decoders_wait(&rules, &cost, (gap, Duration::from_millis(15))),
             80
         );
         assert_eq!(
-            packed_rows_while_decoders_wait(&rules, &cost, gap, Duration::from_millis(100)),
+            packed_rows_while_decoders_wait(&rules, &cost, (gap, Duration::from_millis(100))),
             200
         );
         let narrow = BackendRules {
@@ -2943,7 +3033,7 @@ mod tests {
             ..rules
         };
         assert_eq!(
-            packed_rows_while_decoders_wait(&narrow, &cost, gap, Duration::from_millis(100)),
+            packed_rows_while_decoders_wait(&narrow, &cost, (gap, Duration::from_millis(100))),
             64
         );
         // the call's first chunk goes whatever the rows: a 512-row chunk under 80 rows is still a call
@@ -2952,5 +3042,108 @@ mod tests {
             grid: 512,
         })];
         assert_eq!(pack_prompts(ready, 80, 8), vec![0]);
+    }
+
+    /// **A packed call the backend cuts carries one chunk of every waiting seat the cut pass takes** (ABI 82,
+    /// ADR-0013 amendment of 2026-12-11 on a packed call's cut): where the backend states it cuts packed calls, a call
+    /// beside decoders carries the backend's call rows whatever the budget writes and whatever its prompts' lengths (four
+    /// 512-row chunks of a 2,048-row call), at most the cut's runs, none shorter than its least rows; a head shorter than
+    /// that goes alone. A backend that cuts lone chunks only keeps the cap of what the budget writes (80 rows at 0.3 ms a
+    /// token beside a 15 ms round).
+    ///
+    /// **Mutation caught.** Ignoring `packed_cut` caps the cut call at 80 rows; packing past the cut's runs, or a chunk
+    /// under its least rows beside others, offers a call the backend would run whole.
+    /// **A packed call the backend cuts is offered what the decode gap leaves** (ABI 82): 250 ms less the time since
+    /// the decoders' offer, a round's cost and a first segment's start, never under the floor.
+    ///
+    /// **Mutation caught.** The round-share budget (`cut_budget`) answers 24 ms here, a layer a segment.
+    #[test]
+    fn a_packed_cut_is_offered_what_the_decode_gap_leaves() {
+        let ms = Duration::from_millis;
+        assert_eq!(super::packed_cut_budget(ms(250), ms(0), ms(18), ms(0)), 232);
+        assert_eq!(
+            super::packed_cut_budget(ms(250), ms(100), ms(18), ms(0)),
+            132
+        );
+        assert_eq!(
+            super::packed_cut_budget(ms(250), ms(0), ms(18), ms(80)),
+            152
+        );
+        assert_eq!(
+            super::packed_cut_budget(ms(250), ms(240), ms(18), ms(0)),
+            u16::try_from(CUT_FLOOR.as_millis()).expect("a floor in ms")
+        );
+    }
+
+    #[test]
+    fn a_packed_call_the_backend_cuts_carries_its_call_rows_beside_decoders() {
+        let cut = super::PackedCut { runs: 4, least: 32 };
+        let rules = BackendRules {
+            prefill_call_rows: 2_048,
+            prompt_cut: Some(super::CUT_PROMPT_PAST),
+            packed_cut: Some(cut),
+            ..BackendRules::UNBATCHED
+        };
+        let wait = (Duration::from_millis(250), Duration::from_millis(15));
+        let mut cost = ObservedCost::default();
+        cost.observe(512, Duration::from_micros(153_600));
+        assert_eq!(packed_rows_while_decoders_wait(&rules, &cost, wait), 2_048);
+        // before any chunk was observed too: the call is cut, not priced
+        assert_eq!(
+            packed_rows_while_decoders_wait(&rules, &ObservedCost::default(), wait),
+            2_048
+        );
+        // a backend that cuts lone chunks only: capped as before
+        let lone_only = BackendRules {
+            packed_cut: None,
+            ..rules
+        };
+        assert_eq!(packed_rows_while_decoders_wait(&lone_only, &cost, wait), 80);
+        let chunk = |tokens: usize| Some(ChunkReady { tokens, grid: 512 });
+        // four 512-row chunks of six seats fill the call
+        assert_eq!(
+            pack_cut_prompts([chunk(512); 6], 2_048, 64, cut),
+            vec![0, 1, 2, 3]
+        );
+        // short last chunks: at most the cut's four runs, never one under its least rows (where `pack_prompts` takes six)
+        let tails = [
+            chunk(512),
+            chunk(20),
+            chunk(300),
+            chunk(100),
+            chunk(64),
+            chunk(40),
+        ];
+        assert_eq!(pack_prompts(tails, 2_048, 64).len(), 6);
+        assert_eq!(pack_cut_prompts(tails, 2_048, 64, cut), vec![0, 2, 3, 4]);
+        // a head under the least rows goes alone
+        assert_eq!(
+            pack_cut_prompts([chunk(20), chunk(512), chunk(512)], 2_048, 64, cut),
+            vec![0]
+        );
+        // the planner's packed road packs so where the rules state the cut
+        let ready: Vec<PromptReady<u32>> = tails
+            .iter()
+            .enumerate()
+            .map(|(seat, chunk)| PromptReady {
+                seat: seat as u32,
+                chunk: *chunk,
+            })
+            .collect();
+        let held: [u32; 0] = [];
+        let word = plan_prompt_call(
+            &Ready {
+                steps: &[],
+                prompts: &ready,
+                held: &held,
+            },
+            &rules,
+            Road::Packed,
+            64,
+        );
+        assert!(
+            matches!(word, Ok(Some(Word::Prompts { ref chunks })) if chunks.len() == 4),
+            "{word:?}"
+        );
     }
 }

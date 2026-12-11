@@ -591,3 +591,20 @@ mod footprint_tests {
         assert_eq!(super::host_bytes_priced_on_device(), before);
     }
 }
+
+/// **The packed prompt calls the Stream program cuts at its layers' ends** (ABI 82, the ADR-0013 amendment of 2026-12-11
+/// on a packed call's cut): `(runs, least)`, at most `runs` chunks, the records its cut pass walks
+/// (`stream_program::cut_walked_records` of the prompt pass `chunk` and the widest pass the load runs, `widest`, never
+/// past the packed pass's own runs), none shorter than `least` rows (a shorter chunk takes the decode tile and a pass of
+/// its own). `None` where the cut walks one record: a packed call is never cut there.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+#[must_use]
+pub fn packed_cut_runs(chunk: u64, widest: u64) -> Option<(usize, usize)> {
+    let runs = crate::stream_program::cut_walked_records(chunk, widest.max(chunk))
+        .min(crate::hybrid::stream::PACKED_PROMPT_RUNS_MOST);
+    (runs > 1).then_some((runs, crate::kernels::MPP_MIN_TOKENS as usize))
+}

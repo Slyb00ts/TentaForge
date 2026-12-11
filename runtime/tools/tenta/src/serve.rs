@@ -4987,6 +4987,8 @@ fn seat_pool(
     serving.set_rules(&rules);
     // `--diagnostics pass-cost`: every prompt call's stated cost against what it took, where the backend states a row
     serving.set_pass_cost_lines(crate::diagnostics::host_on("pass-cost"));
+    // `--diagnostics packed-calls`: a line for every packed prompt call, whether it was cut (ABI 82)
+    serving.set_packed_call_lines(crate::diagnostics::host_on("packed-calls"));
     Ok(serving)
 }
 

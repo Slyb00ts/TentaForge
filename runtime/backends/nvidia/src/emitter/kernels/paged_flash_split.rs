@@ -420,6 +420,7 @@ const fn window_low(len: u32, window: u32) -> u32 {
 /// attention's bits of its own length, so the cut moves no bit. Measured over HTTP on the GB10: rows from 8,192 made a 32K
 /// prompt 3 to 5 % slower; from 32,768 a 122K prompt took 54.4 to 54.6 s where it took 57.9 to 58.2
 /// (`evidence/TF-P02-140/gb10-qwen4-deep-rows-20261211.md`).
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) const SELECTED_ROWS_FROM: u32 = 32_768;
 
 /// A tile run [`prompt_runs`] is still growing.

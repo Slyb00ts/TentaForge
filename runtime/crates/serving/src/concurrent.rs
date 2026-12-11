@@ -312,7 +312,7 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 /// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
 /// one of a backend's [`BackendRules`].
 pub use tenta_schedule::planner::{
-    BackendRules, CUT_PROMPT_PAST, DRAFTER_VERIFY_TABLE, DraftBreakEven, MixedRounds,
+    BackendRules, CUT_PROMPT_PAST, DRAFTER_VERIFY_TABLE, DraftBreakEven, MixedRounds, PackedCut,
 };
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).
@@ -405,6 +405,13 @@ impl GapClock {
             self.round_cost,
         )
     }
+}
+
+/// The wall clock in milliseconds since the Unix epoch, for a diagnostic line a client's own clock can be read beside.
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis())
 }
 
 /// **Now, by the clock the slice is timed by**: the runtime's device clock where it keeps one (a test fixture's virtual
@@ -605,6 +612,9 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// **Whether every prompt call prints its stated cost against what it took** ([`Self::set_pass_cost_lines`],
     /// `--diagnostics pass-cost`): off by default, and nothing prints where the backend states no row.
     pass_cost_lines: bool,
+    /// **Whether every packed prompt call prints a line** ([`Self::set_packed_call_lines`], `tenta --diagnostics
+    /// packed-calls`, ABI 82): its chunks, rows, whether decoders waited, the budget offered and what the backend did.
+    packed_call_lines: bool,
     /// What preemption by swap has done so far ([`Self::preemption_counts`]).
     preemption: PreemptionCounts,
     /// How many times a seat was held at the boundary for another model's give ([`Self::room_waits`]).
@@ -616,6 +626,15 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     open_slice: Option<PromptSlice>,
     /// When the last decode round's offer began, by the slice clock: what a slice's decode gap is measured from.
     last_offer: Option<Instant>,
+    /// **The offer before [`Self::last_offer`]**, which the gap is measured from again where the round that offer opened
+    /// ran no device pass ([`Self::note_round_turn`]).
+    offer_before: Option<Instant>,
+    /// **A packed slice gave its boundary to a decode round** ([`Self::prefill_turn_packed`]), not again until a round
+    /// that ran a device pass ends: a decoder that cannot step never starves the prompts.
+    gap_yielded: bool,
+    /// **What the last packed call's first cut segment ran past its budget** (ABI 82): the pass's start, taken off the
+    /// next call's first budget ([`tenta_schedule::planner::packed_cut_budget`]).
+    cut_start_overrun: std::time::Duration,
     /// **What one decode round costs, as this driver saw it**: the time of each round's own offer and claims, on the
     /// slice clock and inside this driver's turns only (never the boundary's other work, nor another model's turns on
     /// the loop), decayed by a quarter a round. `None` before a round was seen.
@@ -628,15 +647,19 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     round_passes: u64,
     /// The slices opened, the pauses taken and the prompt passes cut so far ([`Self::decode_gap_counts`]).
     gap_counts: (u64, u64, u64),
-    /// **The prompt pass the backend cut and holds** (ABI 80): the seat, its request and the first position of the chunk it answered
-    /// [`crate::execute::PrefillCut::Cut`] for. Until that chunk is written, the seat's next call is that chunk alone
-    /// and always carries a budget ([`tenta_schedule::planner::HELD_CUT_BUDGET_MS`] where no decoder waits), so the
-    /// backend goes on from the layer it left: a call with no budget, a chunk run or another seat's chunk beside it
-    /// would run the pass again from its first layer (six cuts given up so on the Apple GPU's served 4 and 8 x 8.3K
-    /// prompts of 2026-12-10, `evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`). A chunk the seat no longer
-    /// has next (written, its seat released, refused or moved, its slot taken by a later request) matches no call, so it
-    /// lapses by itself.
-    held_cut: Option<(RequestSlotId, RequestId, u64)>,
+    /// **The prompt call the backend cut and holds** (ABI 80; a packed call's, ABI 82): each chunk's seat, its request and
+    /// its first position, in call order, of the call the backend answered [`crate::execute::PrefillCut::Cut`] for. Until
+    /// that call is written, it is the next call, re-issued exactly (the same chunks in the same order, nothing packed
+    /// beside it, never the first of a chunk run), and it always carries a budget
+    /// ([`tenta_schedule::planner::HELD_CUT_BUDGET_MS`] where no decoder waits), so the backend goes on from the layer it
+    /// left: a call with no budget, a chunk run or another chunk beside it would run the pass again from its first layer
+    /// (six cuts given up so on the Apple GPU's served 4 and 8 x 8.3K prompts of 2026-12-10,
+    /// `evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`). A call one of whose chunks its seat no longer has
+    /// next (written, its seat released, cancelled, refused, swapped or held for room, its slot taken by a later request)
+    /// cannot be re-issued, so the record lapses by itself and the call's other seats are packed afresh; the backend gives
+    /// the cut up on the word that moved the seat (a release, a park, a spill), or on the first segment of the next call
+    /// it cuts, and runs that call from its first layer ([`Self::held_call`]).
+    held_cut: Option<Vec<(RequestSlotId, RequestId, u64)>>,
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
     /// form the round that follows, so the next round boundary — where a seat may be swapped out —
     /// comes only once each has taken the row its device already computed.
@@ -744,12 +767,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             lone_busy_patience: LONE_BUSY_PATIENCE,
             rules: BackendRules::UNBATCHED,
             pass_cost_lines: false,
+            packed_call_lines: false,
             preemption: PreemptionCounts::default(),
             room_waits: 0,
             mixed_counts: MixedRoundCounts::default(),
             mixed_riding: Vec::new(),
             open_slice: None,
             last_offer: None,
+            offer_before: None,
+            gap_yielded: false,
+            cut_start_overrun: std::time::Duration::ZERO,
             round_cost: None,
             round_spent: None,
             round_passes: 0,
@@ -860,6 +887,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// line a call ([`pass_cost_line`]), only where the backend states a row ([`BackendRules::pass_cost`]).
     pub const fn set_pass_cost_lines(&mut self, on: bool) {
         self.pass_cost_lines = on;
+    }
+
+    /// **Prints a line for every packed prompt call** (`tenta --diagnostics packed-calls`, ABI 82): its chunks and rows,
+    /// whether decoders waited, the cut budget offered, whether it re-issued a held cut and whether the backend cut it.
+    pub const fn set_packed_call_lines(&mut self, on: bool) {
+        self.packed_call_lines = on;
     }
 
     /// **The decode gap this driver's slices keep** ([`BackendRules::decode_gap`]), `None` for whole slices.
@@ -1734,6 +1767,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // each seat that had just committed for its next draft — one drafter pass a seat instead
         // of one for every seat once the round is over.
         if self.round_waiting.is_empty() {
+            self.offer_before = self.last_offer;
             self.last_offer = Some(slice_now(runtime));
             // a round opens here: of the seats offered, or of this turn's one step where none was
             self.round_spent = Some(std::time::Duration::ZERO);
@@ -2573,7 +2607,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // M3): a seat is never left seated with its prompt unwritten.
         if runtime.prefills_rows()
             && !self
-                .packed_call(None, self.rules.prefill_call_rows)
+                .packed_call(None, self.rules.prefill_call_rows, false)
                 .is_empty()
         {
             return self.prefill_turn_packed(runtime);
@@ -2751,6 +2785,23 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if self.round_waiting.is_empty() {
             let round = *spent;
             self.round_spent = None;
+            if self.packed_call_lines {
+                eprintln!(
+                    "tenta decode_round end_unix_ms={} took_us={} passes={}",
+                    unix_ms(),
+                    round.as_micros(),
+                    passes.wrapping_sub(self.round_passes),
+                );
+            }
+            // **a round that ran no device pass stepped no decoder** (the first tokens of prompts just written, read
+            // off their prompt rows: the served burst of 2026-12-11, where such a round restarted the gap and the
+            // lead client waited a whole tail segment and a fresh call's first segment): the gap goes on from the
+            // offer before it (a runtime that counts no passes, zero, says nothing of it)
+            if passes > 0 && passes == self.round_passes {
+                self.last_offer = self.offer_before;
+            } else {
+                self.gap_yielded = false;
+            }
             if round_was_walked(passes.wrapping_sub(self.round_passes)) {
                 return;
             }
@@ -2810,9 +2861,25 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return Ok(None);
         }
         let now = slice_now(runtime);
+        let gap = self.gap_clock(now);
+        // **a decode round first where the gap is spent** (ABI 82, the served burst of 2026-12-11): on a backend that
+        // cuts packed calls, a call the gap leaves no more than the floor would hold the decoders a whole first segment
+        // past it (a held call's last segment, then a round of first tokens alone, ran no decoder: the lead client
+        // waited both); the slice stays open and goes on after the round
+        if self.rules.packed_cut.is_some()
+            && !self.gap_yielded
+            && gap.is_some_and(|gap| {
+                gap.gap
+                    .saturating_sub(now.saturating_duration_since(gap.offer))
+                    .saturating_sub(gap.round_cost)
+                    <= tenta_schedule::planner::CUT_FLOOR
+            })
+        {
+            self.gap_yielded = true;
+            return Ok(None);
+        }
         let mut slice = self.slice_for_turn(now);
         let carrying = slice.carrying.take();
-        let gap = self.gap_clock(now);
         let (turn, paused) = self.run_packed_slice(runtime, &mut slice, carrying, gap)?;
         if let Some(carrying) = paused {
             self.pause_slice(slice, carrying, slice_now(runtime));
@@ -2838,17 +2905,20 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // review of 686098155, its M2): a seat now held leaves the call, which is chosen again without it (each pass
             // holds one more seat, so this ends); a want said a chunk early ends the slice after this call
             let mut end_after = false;
-            // **while decoders wait, a packed call carries what the cut budget writes** (the planner's
-            // `packed_rows_while_decoders_wait`): it is never cut by its layers, so it holds them no longer than a cut
+            // **while decoders wait, a packed call carries what the cut budget writes, or one chunk of every waiting seat
+            // where the backend cuts it** (the planner's `packed_rows_while_decoders_wait`, ABI 82): a call run whole holds
+            // them no longer than a cut pass, and a cut call is cut
             let rows = gap.map_or(self.rules.prefill_call_rows, |gap| {
                 tenta_schedule::planner::packed_rows_while_decoders_wait(
                     &self.rules,
                     &slice.price,
-                    gap.gap,
-                    gap.round_cost,
+                    (gap.gap, gap.round_cost),
                 )
             });
-            let mut call = self.packed_call(carrying, rows);
+            // **a held cut goes on alone** (ABI 80; a packed call's whole, ABI 82): its call, exactly, while it can be
+            let mut call = self
+                .held_call()
+                .unwrap_or_else(|| self.packed_call(carrying, rows, gap.is_some()));
             for round in 0..=2 * self.seated.len() {
                 // the holds while the call is chosen; the wants and the slice's end on the call that stands
                 let say = round % 2 == 1;
@@ -2867,20 +2937,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 }) {
                     carrying = None;
                 }
-                call = self.packed_call(carrying, rows);
+                call = self
+                    .held_call()
+                    .unwrap_or_else(|| self.packed_call(carrying, rows, gap.is_some()));
             }
             if call.is_empty() {
                 break;
             }
-            // **a held cut goes on alone** (ABI 80): its chunk is the call, never a run's first nor beside another's
-            let held = call.first().is_some_and(|(slot, chunk)| {
-                self.request_of(*slot).is_some_and(|request| {
-                    self.held_cut == Some((*slot, request, chunk.first_position))
-                })
-            });
-            if held {
-                call.truncate(1);
-            }
+            // **a held cut goes on alone** (ABI 80, ABI 82): the call is the held call, never a run's first nor beside
+            // another chunk
+            let held = self.held_cut.is_some() && self.held_call().as_ref() == Some(&call);
             // **One seat's next chunks as one word where the planner runs them so** (ABI 72, group 48): the call's
             // head alone, nothing else live; each chunk is still taken through its flow below, one commit a chunk.
             let (run, after) = if held {
@@ -2930,17 +2996,35 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // a pass the backend stopped at a layer's end committed nothing, so the slice pauses for the decode round and
             // offers the same call again after it, which goes on with the pass. A pass run whole is held as the batched
             // road holds it.
-            let head_prompt = call.first().and_then(|(slot, _)| {
-                self.seated
-                    .iter()
-                    .find(|seat| seat.flight.slot() == *slot)
-                    .map(|seat| seat.prompt.len())
-            });
+            let head_prompt = call
+                .first()
+                .and_then(|(slot, _)| self.prompt_tokens_of(*slot));
+            // on a backend that cuts packed calls (ABI 82) a call is offered what the gap leaves whatever its prompts'
+            // lengths: one of several seats' chunks was packed past what the round's share writes on that promise, and a
+            // short prompt's lone chunk (a burst's tail) is cut only where it would overrun the gap; a long prompt's lone
+            // chunk keeps ABI 80's share of the round
+            let packed_cut = self.rules.packed_cut.is_some()
+                && (call.len() > 1
+                    || !head_prompt.is_some_and(|tokens| {
+                        tenta_schedule::planner::prompt_is_cut(&self.rules, tokens)
+                    }));
             let budget = match gap.filter(|_| {
-                head_prompt.is_some_and(|tokens| {
-                    tenta_schedule::planner::prompt_is_cut(&self.rules, tokens)
-                })
+                packed_cut
+                    || head_prompt.is_some_and(|tokens| {
+                        tenta_schedule::planner::prompt_is_cut(&self.rules, tokens)
+                    })
             }) {
+                // a packed call is offered what the gap leaves; a long prompt's lone chunk a share of the round
+                Some(gap) if packed_cut => Some(tenta_schedule::planner::packed_cut_budget(
+                    gap.gap,
+                    call_started.saturating_duration_since(gap.offer),
+                    gap.round_cost,
+                    if held {
+                        std::time::Duration::ZERO
+                    } else {
+                        self.cut_start_overrun
+                    },
+                )),
                 Some(gap) => Some(tenta_schedule::planner::cut_budget(gap.gap, gap.round_cost)),
                 // the held cut's chunk with no decoder waiting: the pass goes on from its cut to its end
                 None if held => Some(tenta_schedule::planner::HELD_CUT_BUDGET_MS),
@@ -2953,10 +3037,43 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     .prepare_batched_prefill(&chunks)
                     .map(crate::execute::PrefillCut::Held),
             };
-            self.held_cut = match (&cut, call.first()) {
-                (Ok(crate::execute::PrefillCut::Cut), Some((slot, chunk))) => self
-                    .request_of(*slot)
-                    .map(|request| (*slot, request, chunk.first_position)),
+            let took = slice_now(runtime).saturating_duration_since(call_started);
+            // a first segment's overrun is the pass's start: the backend sized its layers to the budget offered, so
+            // what it ran past that is what the next fresh call's budget leaves room for
+            if packed_cut
+                && !held
+                && gap.is_some()
+                && let (Some(budget), Ok(crate::execute::PrefillCut::Cut)) = (budget, &cut)
+            {
+                self.cut_start_overrun =
+                    took.saturating_sub(std::time::Duration::from_millis(u64::from(budget)));
+            }
+            if self.packed_call_lines {
+                eprintln!(
+                    "tenta packed_call end_unix_ms={} took_us={} chunks={} rows={} beside={} budget_ms={} held={} \
+                     answer={}",
+                    unix_ms(),
+                    took.as_micros(),
+                    chunks.len(),
+                    chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
+                    gap.is_some(),
+                    budget.map_or_else(|| "none".to_owned(), |budget| budget.to_string()),
+                    held,
+                    match &cut {
+                        Ok(crate::execute::PrefillCut::Cut) => "cut",
+                        Ok(crate::execute::PrefillCut::Held(_)) => "whole",
+                        Err(_) => "refused",
+                    },
+                );
+            }
+            self.held_cut = match &cut {
+                Ok(crate::execute::PrefillCut::Cut) => call
+                    .iter()
+                    .map(|(slot, chunk)| {
+                        self.request_of(*slot)
+                            .map(|request| (*slot, request, chunk.first_position))
+                    })
+                    .collect(),
                 _ => None,
             };
             offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
@@ -2978,7 +3095,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // The call ran the chunks: each seat's prefill span opens where the call began, not at
             // the take below (a take of a held chunk costs microseconds).
             self.open_prefill_spans(&call, call_started);
-            let claimed = self.claim_call(runtime, &call, &mut slice.written)?;
+            let mut claimed = self.claim_call(runtime, &call, &mut slice.written)?;
+            claimed.segment = held;
             match self.after_call(
                 slice,
                 &call,
@@ -2995,6 +3113,49 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         self.count_passed_over_slots(&slice.written);
         Ok((slice.last, None))
+    }
+
+    /// **The held cut's call, re-issued exactly** (ABI 80, ABI 82; [`Self::held_cut`]): each of its chunks its seat's
+    /// own next pinned chunk, in the held order, where every seat still holds the request it held and stands at the
+    /// chunk's first position, seated, not swapped, not waiting on a refused chunk and not held for the card's room.
+    /// `None` where no cut is held or any of its chunks can no longer be re-issued: the record lapses, and the call's
+    /// other seats are packed afresh (the backend runs them from their first layer).
+    fn held_call(&self) -> Option<Vec<(RequestSlotId, crate::execute::PrefillChunk)>> {
+        self.held_cut
+            .as_ref()?
+            .iter()
+            .map(|&(slot, request, first)| {
+                let seat = self.seated.iter().find(|seat| {
+                    seat.flight.slot() == slot
+                        && seat.flight.request() == request
+                        && seat.swapped_at.is_none()
+                        && seat.room_wait.is_none()
+                        && !seat.waits_busy()
+                })?;
+                let pending = seat
+                    .flight
+                    .pending_prefill()
+                    .filter(|pending| pending.first_position == first)?;
+                Some((
+                    slot,
+                    crate::execute::PrefillChunk {
+                        slot,
+                        first_position: pending.first_position,
+                        tokens: pending.tokens,
+                        decides: pending.decides,
+                        prompt_end: pending.prompt_end,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// **The prompt tokens of the request seated on `slot`**, `None` where none is.
+    fn prompt_tokens_of(&self, slot: RequestSlotId) -> Option<usize> {
+        self.seated
+            .iter()
+            .find(|seat| seat.flight.slot() == slot)
+            .map(|seat| seat.prompt.len())
     }
 
     /// **The request seated on `slot`**, `None` where none is: a held cut names its request too, so a slot a later
@@ -3138,7 +3299,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     std::time::Duration::from_nanos(u64::try_from(share).unwrap_or(u64::MAX)),
                 );
             }
-        } else {
+        } else if !claimed.segment {
             slice.price.observe(claimed.tokens, took);
         }
         if let Some(row) = self
@@ -3477,11 +3638,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// slice is carrying, or else the one the order names first ([`Self::prefill_order`]), then every later seat in that
     /// order whose next chunk fits beside the ones taken in one pass of the head's own chunk width, at most
     /// [`crate::execute::PREFILL_CALL_MOST_CHUNKS`] of them, no seat the card's room holds among them. Each is the seat's
-    /// own next pinned chunk ([`InFlightGeneration::pending_prefill`]).
+    /// own next pinned chunk ([`InFlightGeneration::pending_prefill`]). While decoders wait (`beside`) the call is
+    /// packed within the backend's packed cut ([`BackendRules::packed_cut`], ABI 82), so it is never one the backend runs
+    /// whole.
     fn packed_call(
         &self,
         carrying: Option<RequestSlotId>,
         rows: usize,
+        beside: bool,
     ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
         let mut order = self.prefill_order();
         if let Some(slot) = carrying
@@ -3503,6 +3667,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         };
         let rules = BackendRules {
             prefill_call_rows: rows,
+            packed_cut: self.rules.packed_cut.filter(|_| beside),
             ..self.rules
         };
         match tenta_schedule::planner::plan_prompt_call(
@@ -4567,6 +4732,11 @@ struct ClaimedCall {
     last: Option<Turn>,
     /// The first seat whose own prefill was refused, abandoned.
     failed: Option<Turn>,
+    /// **The call was the last segment of a held cut** (ABI 80, ABI 82): its time is that segment's, not its chunks',
+    /// so it prices nothing ([`ConcurrentServing::after_call`]). Priced, a 512-row chunk's last segment of a few layers
+    /// read as a chunk a fraction of its cost, and the rows a packed call carries beside decoders
+    /// (`packed_rows_while_decoders_wait`) grew past one chunk on a backend that runs such a call whole.
+    segment: bool,
 }
 
 /// The share policy the scheduler judges seats under, declared from the tenants this deployment

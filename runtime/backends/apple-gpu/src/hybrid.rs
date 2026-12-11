@@ -2806,7 +2806,7 @@ impl HybridEngine {
         // its layers): the layers it runs within the word's budget, from where a cut of the same call left it, read
         // before anything of the seat moves; a pass that goes on clears nothing (its first segment did)
         let segment = if images.is_none() && wide.is_none() {
-            self.cut_segment_of(seat, first, tokens, chunk, pick)
+            self.cut_segment_of(&[(seat, first, tokens, pick)], chunk)
         } else {
             None
         };
@@ -3797,19 +3797,25 @@ impl HybridEngine {
         if let Some(program) = self.program.as_deref_mut() {
             self.pass_chunk = chunk;
             // at the wide word where one is offered (the working set prices it there, `stream_program::stream_held`)
+            let widest = self.wide_pass.map_or(chunk, |wide| wide.max(chunk));
             program.cut_scratch(
                 device,
                 self.widths.rotary_dim,
-                self.wide_pass.map_or(chunk, |wide| wide.max(chunk)),
+                widest,
                 self.pool.window() as u64,
             )?;
-            // (ABI 80) the record a cut prompt pass walks, one buffer as wide as each of the seat's recurrent places
+            // (ABI 80) the records a cut prompt pass walks, one a run of the widest packed pass (ABI 82), each one buffer
+            // as wide as each of the seat's recurrent places
             let places: Vec<usize> = self
                 .recurrent
                 .iter()
                 .map(|place| self.seat.get(*place).map_or(0, MetalBuffer::byte_len))
                 .collect();
-            return program.cut_walked_record(device, places);
+            return program.cut_walked_record(
+                device,
+                &places,
+                crate::stream_program::cut_walked_records(chunk, widest),
+            );
         }
         let priced = crate::placement::hybrid_pass_scratch_buffers(&self.widths, chunk)
             .ok_or(AppleRefusal::OutOfRange)?;

@@ -655,6 +655,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                        prefix publication (measurement only)
                      pass-cost  `serve` prints every prompt call's stated pass cost against what
                        it took, where the backend states a row
+                     packed-calls  `serve` prints every packed prompt call: its chunks, rows,
+                       decoders waiting, budget, and whether it was cut
                      top5-logits  every step's five largest logits printed
                      graph-repeat=<n>  `run --tensors` serves its frame n times, each wall clock
                        printed; only the last answer is written

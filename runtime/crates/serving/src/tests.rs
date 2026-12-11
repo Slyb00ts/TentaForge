@@ -3270,12 +3270,16 @@ struct ScriptedSteps {
     /// Chunks a run's answer counts past what it held (a hostile executor's count, ABI 72).
     chunk_run_overcount: usize,
     /// **Its prompt passes cut by their layers** (ABI 80, [`Self::cutting_passes`]): the segments a pass of one chunk
-    /// takes under a budget (zero: never cut), the cut it holds (`(slot, first position, segments run)`), every cut it
-    /// answered, and every held cut a call gave up: a call that runs the same seat's chunk from its first layer.
+    /// takes under a budget (zero: never cut), whether a packed call's pass is cut too (ABI 82,
+    /// [`Self::cutting_packed_passes`]), the cut it holds (each chunk's `(slot, first position)` in call order, and the
+    /// segments run), every cut it answered as its call's chunks, and every held cut a call gave up: a call that runs a
+    /// chunk of one of the cut's seats from its first layer, or another call's first segment.
     cut_segments: usize,
-    held_cut: Option<(u32, u64, usize)>,
+    cuts_packed: bool,
+    held_cut: Option<(Vec<(u32, u64)>, usize)>,
     cuts_answered: usize,
-    cuts_given_up: Vec<(u32, u64, usize)>,
+    cut_calls: Vec<Vec<(u32, u64)>>,
+    cuts_given_up: Vec<(Vec<(u32, u64)>, usize)>,
     /// The slot whose own prefill step is refused, after any chunk a batched call held for it was taken.
     failing_prefill_slot: Option<u32>,
     /// **Whether decode rows may ride a batched prefill call** (TF-P02-128): a one-token deciding
@@ -3628,8 +3632,10 @@ impl ScriptedSteps {
             chunk_run_stop: None,
             chunk_run_overcount: 0,
             cut_segments: 0,
+            cuts_packed: false,
             held_cut: None,
             cuts_answered: 0,
+            cut_calls: Vec::new(),
             cuts_given_up: Vec::new(),
             failing_prefill_slot: None,
             mixes_rows: false,
@@ -4336,14 +4342,21 @@ impl ScriptedSteps {
         self
     }
 
-    /// **The held cut a call gives up** (ABI 80): one that runs a chunk of the cut's seat from its first layer (`seat`
-    /// `Some`), or another cut's first segment (`None`).
+    /// **Cuts a budgeted packed call's pass too** (ABI 82), as the Apple GPU's Stream program does: keyed by the whole
+    /// call, so the same chunks in the same order go on with it and any other call gives it up.
+    fn cutting_packed_passes(mut self) -> Self {
+        self.cuts_packed = true;
+        self
+    }
+
+    /// **The held cut a call gives up** (ABI 80): one that runs a chunk of one of the cut's seats from its first layer
+    /// (`seat` `Some`), or another cut's first segment (`None`).
     fn give_up_cut(&mut self, seat: Option<u32>) {
-        if let Some(held) = self.held_cut
-            && seat.is_none_or(|seat| seat == held.0)
+        if self.held_cut.as_ref().is_some_and(|(key, _)| {
+            seat.is_none_or(|seat| key.iter().any(|(slot, _)| *slot == seat))
+        }) && let Some(held) = self.held_cut.take()
         {
             self.cuts_given_up.push(held);
-            self.held_cut = None;
         }
     }
 
@@ -6444,43 +6457,58 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         chunks: &[crate::execute::PrefillChunk],
         cut_ms: u16,
     ) -> crate::error::ServingResult<crate::execute::PrefillCut> {
-        let [chunk] = chunks else {
-            return self
-                .prepare_prefill_batch(chunks)
-                .map(crate::execute::PrefillCut::Held);
-        };
-        if self.cut_segments < 2 || cut_ms == 0 || !self.packs_prefill {
+        if self.cut_segments < 2
+            || cut_ms == 0
+            || !self.packs_prefill
+            || chunks.is_empty()
+            || (chunks.len() > 1 && !self.cuts_packed)
+        {
             return self
                 .prepare_prefill_batch(chunks)
                 .map(crate::execute::PrefillCut::Held);
         }
-        let key = (chunk.slot.get(), chunk.first_position);
-        let ran = match self.held_cut {
-            Some((slot, first, ran)) if (slot, first) == key => ran,
+        let key: Vec<(u32, u64)> = chunks
+            .iter()
+            .map(|chunk| (chunk.slot.get(), chunk.first_position))
+            .collect();
+        let ran = match &self.held_cut {
+            Some((held, ran)) if *held == key => *ran,
             _ => {
-                // another cut's first segment gives the held one up (one set of kept rows)
+                // another cut's first segment gives the held one up (one set of kept rows), and so does a call that
+                // names one of its seats
                 self.give_up_cut(None);
                 0
             }
         };
-        let share = self.prefill_pause_of(chunk.tokens.len())
+        let share = chunks
+            .iter()
+            .map(|chunk| self.prefill_pause_of(chunk.tokens.len()))
+            .sum::<Duration>()
             / u32::try_from(self.cut_segments).unwrap_or(u32::MAX);
         self.spend(share);
+        self.cut_calls.push(key.clone());
         if ran + 1 < self.cut_segments {
-            self.held_cut = Some((key.0, key.1, ran + 1));
+            self.held_cut = Some((key, ran + 1));
             self.cuts_answered += 1;
             return Ok(crate::execute::PrefillCut::Cut);
         }
-        // the last segment: the pass ran to its end, held for the seat's own prefill
+        // the last segment: the pass ran to its end, held for each seat's own prefill
         self.held_cut = None;
-        self.prefill_calls.push(vec![(
-            chunk.slot.get(),
-            chunk.first_position,
-            chunk.tokens.len(),
-            chunk.decides,
-        )]);
-        self.prefill_prepared.push(chunk.clone());
-        Ok(crate::execute::PrefillCut::Held(1))
+        self.prefill_calls.push(
+            chunks
+                .iter()
+                .map(|chunk| {
+                    (
+                        chunk.slot.get(),
+                        chunk.first_position,
+                        chunk.tokens.len(),
+                        chunk.decides,
+                    )
+                })
+                .collect(),
+        );
+        self.prefill_prepared.extend(chunks.iter().cloned());
+        Ok(crate::execute::PrefillCut::Held(chunks.len()))
     }
 
     fn written_past(&self, slot: tenta_executor::slot::RequestSlotId, through: u64) -> bool {

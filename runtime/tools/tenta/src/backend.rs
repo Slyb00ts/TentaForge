@@ -2594,6 +2594,11 @@ pub(crate) fn compose_pass_rules(
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
+        packed_cut: packed_cut(
+            backend,
+            facts.shape,
+            (prefill_chunk_tokens(), facts.plan.offered_word),
+        ),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
     };
     (rules, line)
@@ -2697,6 +2702,32 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
         _ => None,
+    }
+}
+
+/// **Whether `backend` cuts a packed prompt call's pass at its layers' ends for this model** (ABI 82, ADR-0013 amendment of
+/// 2026-12-11 on a packed call's cut; [`tenta_serving::concurrent::BackendRules::packed_cut`]): the Apple GPU's Stream
+/// program (a routed-stream model, Qwen4-35B-A3B), which walks a copy of every run's record through the segments of a
+/// packed pass, so while decoders wait a packed call carries one chunk of every waiting seat the cut takes: at most the
+/// records it walks, one a run of the widest pass (`offered`, the wide word, over the prompt pass `chunk`), none shorter
+/// than the prompt product's floor (`capability::packed_cut_runs`); none where it walks one. AMD and NVIDIA cut a lone
+/// chunk's pass only and run a packed call whole, so theirs stays capped at what the budget writes; so does every other
+/// Apple GPU engine's.
+pub(crate) fn packed_cut(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    (chunk, offered): (usize, usize),
+) -> Option<tenta_serving::concurrent::PackedCut> {
+    match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu if shape.stream.stream_present == 1 => {
+            tenta_backend_apple_gpu::capability::packed_cut_runs(chunk as u64, offered as u64)
+                .map(|(runs, least)| tenta_serving::concurrent::PackedCut { runs, least })
+        }
+        _ => {
+            let _ = (shape, chunk, offered);
+            None
+        }
     }
 }
 
@@ -5522,8 +5553,8 @@ mod tests {
             let apple = bare.matches("tenta_backend_apple_gpu").count();
             if name == "backend.rs" {
                 assert_eq!(
-                    apple, 14,
-                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); fourteen is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                    apple, 15,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); fifteen is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
                      registration, its device, its attestation, its kernel release, the graph \
                      group it declares (TF-P02-080 S6-A), the host memory a graph account \
                      reads where there is no `/proc/meminfo`, the instruments \
@@ -5531,7 +5562,8 @@ mod tests {
                      sizing (TF-P02-104), the process allocator of a macOS server, the process's \
                      physical footprint, what the device has allocated and the host memory its \
                      device price charges (the RAM \
-                     line's remainder), and the read rates it states for the device it opened (the \
+                     line's remainder), the runs its Stream program's cut of a packed prompt call walks \
+                     (ABI 82), and the read rates it states for the device it opened (the \
                      plan's estimate of a streamed order); a voice \
                      is a model, not a name"
                 );
@@ -7869,6 +7901,43 @@ mod pass_rules_tests {
         }
     }
 
+    /// **A packed prompt call is cut by the Apple GPU's Stream program alone, within the records its cut walks** (ABI
+    /// 82, ADR-0013 amendment of 2026-12-11 on a packed call's cut): a routed-stream shape there under a wide word of
+    /// 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
+    /// record walked) none; any other shape there, and every shape on AMD (which cuts a lone chunk only), none.
+    ///
+    /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's stream shape, or past the records
+    /// the cut walks.
+    #[test]
+    fn a_packed_call_is_cut_by_the_apple_gpus_stream_program_alone() {
+        let shape = qwen38_27b();
+        let mut stream = shape;
+        stream.stream.stream_present = 1;
+        for shape in [&shape, &stream] {
+            let (rules, _) =
+                compose_pass_rules(Backend::Amd, hybrid(shape, DrafterTable::None), fixed());
+            assert_eq!(rules.packed_cut, None, "AMD cuts no packed call");
+            assert_eq!(packed_cut(Backend::Amd, shape, (512, 2_048)), None);
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let four = Some(tenta_serving::concurrent::PackedCut { runs: 4, least: 32 });
+            for (shape, words, cut) in [
+                (&shape, (512, 2_048), None),
+                (&stream, (512, 2_048), four),
+                (&stream, (512, 0), None),
+                (&stream, (512, 512), None),
+            ] {
+                assert_eq!(
+                    packed_cut(Backend::AppleGpu, shape, words),
+                    cut,
+                    "stream_present {} words {words:?}",
+                    shape.stream.stream_present
+                );
+            }
+        }
+    }
+
     /// **AMD's DFlash 2 verify table is the hybrid's alone** (TF-P02-140): a hybrid target reads the measured row, a
     /// routed-stream target (Qwen4-35B-A3B) none, so its round gate prices every round.
     ///
@@ -8245,6 +8314,7 @@ mod pass_rules_tests {
                 chunk_run: false,
                 decode_gap: decode_gap(Backend::Nvidia),
                 prompt_cut: Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
+                packed_cut: None,
                 draft_break_even: None,
             }
         );

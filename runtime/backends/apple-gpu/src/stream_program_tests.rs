@@ -1086,7 +1086,8 @@ fn the_pass_scratch_is_priced_at_the_widest_pass_and_no_pass_needs_more() {
     let program = stream_program_plan(&image).expect("the plan");
     let shape = crate::placement::shape_repr(&small_shape());
     let page = 16_384;
-    let held = stream_held(&program, shape.rotary_dim as usize, chunk, window).expect("held");
+    let held =
+        stream_held(&program, shape.rotary_dim as usize, (chunk, chunk), window).expect("held");
     assert_eq!(
         held.vector_bytes,
         program.plan.vector_values.len() as u64 * 4
