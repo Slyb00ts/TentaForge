@@ -12,6 +12,8 @@ use crate::submit::NativeContext;
 use std::io;
 use std::time::Duration;
 
+use super::fences::{Access, Fences};
+use super::fresh_reads;
 use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 
 // The programs this runner keeps resident are `Program`. There was a second list here — twenty-eight
@@ -948,6 +950,23 @@ struct SubmitProbes {
 /// forty-line dispatch loop — and the name then said one engine while serving both. Renamed here
 /// rather than left as a documented debt: a type whose name is untrue teaches every reader the
 /// wrong thing about the tree, and this one is read from ten files.
+/// **Every runner of the process acquires at system scope at every packet** while a card test holds this
+/// (`plugin::qwen4_card_tests`' guard of [`fresh_reads`]): the run every acquire kept, which the run under the
+/// walk must answer bit for bit.
+#[cfg(test)]
+pub(crate) static WIDEN_EVERY_ACQUIRE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn widened_by_a_test() -> bool {
+    WIDEN_EVERY_ACQUIRE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+const fn widened_by_a_test() -> bool {
+    false
+}
+
 pub struct DispatchRunner {
     unordered: bool,
     free: Option<Vec<String>>,
@@ -959,6 +978,10 @@ pub struct DispatchRunner {
     relaxed_acquire: bool,
     relaxed_release: bool,
     widened_acquire: bool,
+    /// **The acquire walk's buffers** (TF-P02-140 lever B): every dispatch's derived ranges and the proof's account,
+    /// kept from one plan to the next.
+    stated: Vec<Option<Access>>,
+    fences: Fences,
     queue: NativeQueue,
     signal: CompletionSignal,
     #[allow(dead_code)]
@@ -1405,6 +1428,8 @@ impl DispatchRunner {
             relaxed_acquire: false,
             relaxed_release: false,
             widened_acquire: false,
+            stated: Vec::new(),
+            fences: Fences::default(),
             queue,
             signal,
             code,
@@ -1581,13 +1606,67 @@ impl DispatchRunner {
         (acquire, release, keeps_barrier)
     }
 
+    /// **Drops every acquire but the plan's first** (a card test's probe: the hazard [`fresh_reads`] guards
+    /// against, made on purpose).
+    #[cfg(test)]
+    pub(crate) fn set_relaxed_acquire(&mut self, relaxed: bool) {
+        self.relaxed_acquire = relaxed;
+    }
+
+    /// **The ranges every dispatch of `plan` reads and writes** ([`fresh_reads`], TF-P02-140 lever B), which
+    /// [`Fences`] proves acquires unnecessary from, and the walk's account: no ranges under a probe or an unordering
+    /// diagnostic, whose fences are the diagnostic's own. The buffers are the runner's, lent for one plan.
+    fn take_proof(&mut self, plan: &[Dispatch]) -> (Option<Vec<Option<Access>>>, Fences) {
+        let fences = std::mem::take(&mut self.fences);
+        if self.probes() != SubmitProbes::default() || self.free.is_some() {
+            return (None, fences);
+        }
+        let mut stated = std::mem::take(&mut self.stated);
+        fresh_reads::derive_accesses(plan, &mut stated);
+        (Some(stated), fences)
+    }
+
+    /// Keeps the walk's buffers for the next plan, so a warm runner allocates nothing for them.
+    fn give_back_proof(&mut self, stated: Option<Vec<Option<Access>>>, fences: Fences) {
+        if let Some(stated) = stated {
+            self.stated = stated;
+        }
+        self.fences = fences;
+    }
+
+    /// **The acquire of the packet at `index`**: the rule's `acquire` where it is not agent scope or nothing is
+    /// stated, and none where the walk over the stated ranges proves the dispatch's reads fresh. The first packet
+    /// behind a turn to the host states nothing, since the host wrote while the plan waited.
+    fn proved_acquire(
+        &self,
+        fences: &mut Fences,
+        stated: Option<&[Option<Access>]>,
+        (index, waits, behind_a_turn): (usize, bool, bool),
+        acquire: FenceScope,
+    ) -> FenceScope {
+        let Some(stated) = stated else {
+            return acquire;
+        };
+        let access = if behind_a_turn {
+            None
+        } else {
+            stated[index].as_ref()
+        };
+        let proved = fences.decide(index == 0, waits, access);
+        if acquire == FenceScope::Agent && proved == FenceScope::None {
+            FenceScope::None
+        } else {
+            acquire
+        }
+    }
+
     /// The probes this runner was opened or configured with, as a value the decision reads.
     #[must_use]
-    const fn probes(&self) -> SubmitProbes {
+    fn probes(&self) -> SubmitProbes {
         SubmitProbes {
             relaxed_acquire: self.relaxed_acquire,
             relaxed_release: self.relaxed_release,
-            widened_acquire: self.widened_acquire,
+            widened_acquire: self.widened_acquire || widened_by_a_test(),
             unordered: self.unordered,
         }
     }
@@ -1703,6 +1782,8 @@ impl DispatchRunner {
             self.queue.publish_barrier_deferred(barrier)?;
         }
         let mut submitted = 0u64;
+        let (stated, mut fences) = self.take_proof(plan);
+        let fresh_after: [usize; 0] = [];
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
             let threads = dispatch.program.threads();
@@ -1720,11 +1801,12 @@ impl DispatchRunner {
             .map_err(|error| io::Error::other(format!("invalid dispatch packet: {error:?}")))?;
             let (acquire, release, keeps_barrier) =
                 Self::synchronisation(self.probes(), index, last, dispatch.barrier, false);
-            let acquire = if acquire == FenceScope::Agent && reads_fresh_activations(plan, index) {
-                FenceScope::None
-            } else {
-                acquire
-            };
+            let acquire = self.proved_acquire(
+                &mut fences,
+                stated.as_deref(),
+                (index, keeps_barrier, fresh_after.contains(&index)),
+                acquire,
+            );
             let mut packet = packet.with_fence_scopes(acquire, release);
             if !keeps_barrier {
                 packet = packet.without_barrier();
@@ -1732,6 +1814,7 @@ impl DispatchRunner {
             packet.group_segment_size = dispatch.program.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
         }
+        self.give_back_proof(stated, fences);
         if let Some(written) = handing {
             let signal = self.handoff.as_ref().map_or(0, |handoff| handoff.signal);
             let barrier = BarrierAndPacket::new(&[], signal, FenceScope::None, FenceScope::System)
@@ -1882,6 +1965,8 @@ impl DispatchRunner {
             self.publish_stamp(0)?;
         }
         let mut submitted = 0u64;
+        let (stated, mut fences) = self.take_proof(plan);
+        let fresh_after: [usize; 0] = [];
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
             let threads = dispatch.program.threads();
@@ -1902,11 +1987,12 @@ impl DispatchRunner {
             if stamping && index > 0 && keeps_barrier {
                 self.publish_stamp(0)?;
             }
-            let acquire = if acquire == FenceScope::Agent && reads_fresh_activations(plan, index) {
-                FenceScope::None
-            } else {
-                acquire
-            };
+            let acquire = self.proved_acquire(
+                &mut fences,
+                stated.as_deref(),
+                (index, keeps_barrier, fresh_after.contains(&index)),
+                acquire,
+            );
             let mut packet = packet.with_fence_scopes(acquire, release);
             if !keeps_barrier {
                 packet = packet.without_barrier();
@@ -1917,6 +2003,7 @@ impl DispatchRunner {
                 self.note_stamp(dispatch);
             }
         }
+        self.give_back_proof(stated, fences);
         if stamping {
             let signal = if completion { self.signal.va() } else { 0 };
             if let Some(index) = self.publish_stamp(signal)? {
@@ -2314,6 +2401,8 @@ impl DispatchRunner {
         if stamping {
             self.publish_stamp(0)?;
         }
+        let (stated, mut fences) = self.take_proof(plan);
+        let fresh_after: Vec<usize> = turns.iter().map(|turn| turn.after + 1).collect();
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
             let threads = dispatch.program.threads();
@@ -2342,11 +2431,12 @@ impl DispatchRunner {
             if stamping && index > 0 && keeps_barrier {
                 self.publish_stamp(0)?;
             }
-            let acquire = if acquire == FenceScope::Agent && reads_fresh_activations(plan, index) {
-                FenceScope::None
-            } else {
-                acquire
-            };
+            let acquire = self.proved_acquire(
+                &mut fences,
+                stated.as_deref(),
+                (index, keeps_barrier, fresh_after.contains(&index)),
+                acquire,
+            );
             let mut packet = packet.with_fence_scopes(acquire, release);
             if !keeps_barrier {
                 packet = packet.without_barrier();
@@ -2363,6 +2453,7 @@ impl DispatchRunner {
                 next_turn += 1;
             }
         }
+        self.give_back_proof(stated, fences);
         if stamping {
             let signal = self.signal.va();
             if let Some(index) = self.publish_stamp(signal)? {
@@ -3388,62 +3479,6 @@ pub fn norm_tile_arguments(
     arguments
 }
 
-/// **Whether `plan[index]` may run without an acquire of its own** (TF-P02-095 S18): the pipelined
-/// MXFP4 products, whose only input an earlier dispatch writes is their activation tile (arguments
-/// at sixteen; the weights never change while a pass runs and the kernel arguments were all
-/// written before the submission, whose first dispatch acquires at system scope). A product
-/// qualifies when it opens a group behind a producer that waited for everything before it and
-/// acquired as it started — so every unit's vector cache was dropped then and only the producer
-/// has run since — and that producer is one of the conversions and normalizations that write a
-/// tile without reading it; the products launched beside it read the same tile. What the cards
-/// cache of the tile can then only be what they read after the producer wrote it.
-fn reads_fresh_activations(plan: &[Dispatch], index: usize) -> bool {
-    let product = |dispatch: &Dispatch| {
-        matches!(
-            dispatch.program,
-            Program::Mxfp4GemmF16T1 | Program::Mxfp4GemmF16T16 | Program::Mxfp4GemmF16T16Glu
-        )
-    };
-    let activation = |dispatch: &Dispatch| {
-        dispatch
-            .arguments
-            .iter()
-            .rev()
-            .find(|(at, _)| *at == 16)
-            .map(|(_, value)| *value)
-    };
-    if index == 0 || !product(&plan[index]) {
-        return false;
-    }
-    // the group's first product, behind its producer
-    let mut first = index;
-    while first > 0 && !plan[first].barrier {
-        first -= 1;
-        if !product(&plan[first]) || activation(&plan[first]) != activation(&plan[index]) {
-            return false;
-        }
-    }
-    if first == 0 || !plan[first].barrier {
-        return false;
-    }
-    let producer = &plan[first - 1];
-    let writes_without_reading = matches!(
-        producer.program,
-        Program::RmsRow
-            | Program::PrefillHalf
-            | Program::PrefillHalfMx
-            | Program::SiluHalf
-            | Program::SiluHalfMx
-            | Program::HalfFlat
-            | Program::SiluHalfFlat
-            | Program::SiluHalfFlatMx
-            | Program::HalfFlatMx
-    );
-    // the producer acquired as it started: it waited for everything before it, and it is not
-    // itself a product that skipped its acquire
-    writes_without_reading && producer.barrier && activation(&plan[index]).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3901,105 +3936,6 @@ mod tests {
             fresh.is_empty(),
             "the host copy recorded a block the arena never got"
         );
-    }
-
-    /// **A pipelined product skips its acquire only behind a producer of its tile that waited for
-    /// everything and writes the tile without reading it, with every product between them reading
-    /// the same tile** (TF-P02-095 S18 review).
-    ///
-    /// **Mutation.** Drop the producer list, the producer's barrier, the same-activation test of
-    /// the products launched beside the first, or the first-dispatch test: a refusal below skips.
-    #[test]
-    fn a_product_skips_its_acquire_only_behind_a_fresh_tile() {
-        let tile = 0xa000u64;
-        let product = |program: Program, barrier: bool, activation: u64| Dispatch {
-            program,
-            barrier,
-            workgroups: 8,
-            arguments: vec![(0, 0x1000), (8, 0x2000), (16, activation)],
-        };
-        let producer = |program: Program, barrier: bool| Dispatch {
-            program,
-            barrier,
-            workgroups: 1,
-            arguments: vec![(0, tile), (8, 0x3000)],
-        };
-        let plan = |producer_program: Program, producer_barrier: bool| {
-            vec![
-                producer(Program::Elementwise, true),
-                producer(producer_program, producer_barrier),
-                product(Program::Mxfp4GemmF16T16, true, tile),
-                product(Program::Mxfp4GemmF16T16, false, tile),
-                product(Program::Mxfp4GemmF16T16Glu, false, tile),
-            ]
-        };
-        for producer_program in [
-            Program::RmsRow,
-            Program::PrefillHalf,
-            Program::PrefillHalfMx,
-            Program::SiluHalf,
-            Program::SiluHalfMx,
-            Program::HalfFlat,
-            Program::SiluHalfFlat,
-            Program::SiluHalfFlatMx,
-            Program::HalfFlatMx,
-        ] {
-            let plan = plan(producer_program, true);
-            for index in 2..5 {
-                assert!(
-                    reads_fresh_activations(&plan, index),
-                    "{} behind {}",
-                    index,
-                    producer_program.name()
-                );
-            }
-            // the producer itself, and anything before it, keep theirs
-            assert!(!reads_fresh_activations(&plan, 0));
-            assert!(!reads_fresh_activations(&plan, 1));
-        }
-        let single = vec![
-            producer(Program::RmsRow, true),
-            product(Program::Mxfp4GemmF16T1, true, tile),
-        ];
-        assert!(reads_fresh_activations(&single, 1));
-
-        // a producer that reads what it writes, or that ran beside what came before it
-        for (program, barrier) in [
-            (Program::Elementwise, true),
-            (Program::Mxfp4GemmF16T16, true),
-            (Program::RmsRow, false),
-        ] {
-            let plan = plan(program, barrier);
-            for index in 2..5 {
-                assert!(
-                    !reads_fresh_activations(&plan, index),
-                    "behind {} (barrier {barrier})",
-                    program.name()
-                );
-            }
-        }
-        // a product beside the first that reads another tile: neither it nor the ones after it
-        let mut other = plan(Program::RmsRow, true);
-        other[3].arguments.push((16, 0xb000));
-        assert!(reads_fresh_activations(&other, 2));
-        assert!(!reads_fresh_activations(&other, 3));
-        assert!(!reads_fresh_activations(&other, 4));
-        // a product with no producer before it
-        let first = vec![product(Program::Mxfp4GemmF16T16, true, tile)];
-        assert!(!reads_fresh_activations(&first, 0));
-        let leading = vec![
-            product(Program::Mxfp4GemmF16T16, true, tile),
-            product(Program::Mxfp4GemmF16T16, false, tile),
-        ];
-        assert!(!reads_fresh_activations(&leading, 1));
-        // any other product keeps its acquire
-        let mut tiled = plan(Program::RmsRow, true);
-        tiled[2].program = Program::Mxfp4GemmF16T32;
-        assert!(!reads_fresh_activations(&tiled, 2));
-        // a product with no activation word
-        let mut bare = plan(Program::RmsRow, true);
-        bare[2].arguments.retain(|(at, _)| *at != 16);
-        assert!(!reads_fresh_activations(&bare, 2));
     }
 }
 

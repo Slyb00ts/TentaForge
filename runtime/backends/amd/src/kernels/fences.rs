@@ -118,8 +118,10 @@ pub(crate) struct Fences {
     stale: Vec<Range<u64>>,
     /// A dispatch since the last acquire stated nothing: every range is stale.
     unknown: bool,
-    /// The dispatches since the last packet that waited for every one before it, in order: what may still run.
+    /// The dispatches since the last packet that waited for every one before it, in order: what may still run. The
+    /// first `beside` entries are live; the rest keep their allocations for the next packets.
     running: Vec<Option<Access>>,
+    beside: usize,
     /// The packets that acquired nothing.
     skipped: u64,
 }
@@ -134,7 +136,7 @@ impl Fences {
         access: Option<&Access>,
     ) -> FenceScope {
         if waits {
-            self.running.clear();
+            self.beside = 0;
         }
         let fresh = !system
             && !self.unknown
@@ -146,7 +148,7 @@ impl Fences {
             });
         if fresh {
             self.note(access);
-            self.running.push(access.cloned());
+            self.remember(access);
             self.skipped += 1;
             return FenceScope::None;
         }
@@ -154,17 +156,30 @@ impl Fences {
         self.stale.clear();
         self.unknown = false;
         let running = std::mem::take(&mut self.running);
-        for earlier in &running {
+        for earlier in &running[..self.beside] {
             self.note(earlier.as_ref());
         }
         self.running = running;
         self.note(access);
-        self.running.push(access.cloned());
+        self.remember(access);
         if system {
             FenceScope::System
         } else {
             FenceScope::Agent
         }
+    }
+
+    /// Keeps `access` among the running dispatches, in a slot an earlier packet left where one is free.
+    fn remember(&mut self, access: Option<&Access>) {
+        match (self.running.get_mut(self.beside), access) {
+            (Some(Some(slot)), Some(access)) => {
+                slot.reads.clone_from(&access.reads);
+                slot.writes.clone_from(&access.writes);
+            }
+            (Some(slot), access) => *slot = access.cloned(),
+            (None, access) => self.running.push(access.cloned()),
+        }
+        self.beside += 1;
     }
 
     /// The packets that acquired nothing so far.

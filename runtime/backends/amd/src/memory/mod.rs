@@ -864,14 +864,18 @@ impl MemoryBuffer {
                     error: io::Error::from_raw_os_error(errno),
                 })
             }
-            (Entered::Returned, Some(devices)) if devices.get() == 1 => Ok(PlacedAllocation {
-                handle,
-                address,
-                size,
-                kind,
-                holding: ChargedAs::Fixed,
-                devices,
-            }),
+            (Entered::Returned, Some(devices)) if devices.get() == 1 => {
+                // the walk that proves a read fresh names memory by the allocation it lies in
+                crate::kernels::fresh_reads::register_region(address.as_ptr() as u64, aligned);
+                Ok(PlacedAllocation {
+                    handle,
+                    address,
+                    size,
+                    kind,
+                    holding: ChargedAs::Fixed,
+                    devices,
+                })
+            }
             (Entered::Returned, None) => Err(PlacementFailure {
                 record,
                 error: io::Error::other("KFD did not map the buffer to the primary GPU"),
@@ -1878,6 +1882,8 @@ impl SplitArena {
             address: address.as_ptr(),
             seam,
         };
+        // a block index may reach either piece, each its own allocation (`fresh_reads`' arenas)
+        crate::kernels::fresh_reads::register_arena(address.as_ptr() as u64, size as u64);
         if card_bytes > 0 {
             match MemoryBuffer::place_within(
                 retention,
@@ -2664,6 +2670,8 @@ impl SlotArena {
         }
         // Safety: `base < range.size()`, so the address stays inside the reservation.
         let address = unsafe { range.address.add(base as usize) };
+        // an index into the slots may reach any of them, each its own allocation (`fresh_reads`' arenas)
+        crate::kernels::fresh_reads::register_arena(address as u64, slots as u64 * slot_bytes);
         Ok(Self {
             pieces: (0..slots).map(|_| None).collect(),
             parked: vec![None; slots],
@@ -3361,6 +3369,7 @@ impl SlotArena {
 
 impl Drop for SlotArena {
     fn drop(&mut self) {
+        crate::kernels::fresh_reads::forget_arena(self.address as u64);
         // **Every piece, then the range**: the pieces are parked here and the range by the last
         // holder of `range` after them, so the drain retires every object before the range.
         let charge = self.charged_slot_bytes();
@@ -3456,6 +3465,7 @@ where
 
 impl Drop for SplitArena {
     fn drop(&mut self) {
+        crate::kernels::fresh_reads::forget_arena(self.address as u64);
         // **One unit: both pieces and the range they sit in.** No syscall here. The retirement
         // transaction unmaps and frees the card piece, then the host piece, and releases the range
         // last — the order that keeps a 17 GiB range from going back to the allocator while a KFD

@@ -499,6 +499,83 @@ fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes() {
     executor::reset();
 }
 
+/// Decode steps of eight rows [`qwen4_rows_under_the_acquire_walk_are_the_rows_with_every_acquire_kept`] compares, then lone steps.
+const GUARD_STEPS: usize = 64;
+const GUARD_LONE_STEPS: usize = 8;
+
+/// A row's bits, folded to one word.
+fn digest(row: &[f32]) -> u64 {
+    row.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+        (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// **Every row under the acquire walk is the row with every acquire kept** (TF-P02-140 lever B, the design's third
+/// test layer: `kernels::fresh_reads` derives each dispatch's ranges and `kernels::fences` drops the acquires it proves
+/// unnecessary).
+///
+/// Eight seats' prompts are prefilled in one packed call, then stepped [`GUARD_STEPS`] greedy tokens in words of eight
+/// rows and seat 0 [`GUARD_LONE_STEPS`] more alone (the one-row plan), every row's bits kept: once under the walk, once
+/// with every packet acquiring at system scope (`qwen::WIDEN_EVERY_ACQUIRE`), on the same tokens. A stale line a
+/// skipped acquire read moves some row; the long run gives a line time to outlive its write. Every row must agree bit
+/// for bit.
+///
+/// **Mutation caught:** a derived table naming a written word as read only, a walk that forgets the reads since the
+/// last acquire, or a word's allocation cut short: a decode row reads a previous layer's or step's activation.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_rows_under_the_acquire_walk_are_the_rows_with_every_acquire_kept() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None) else {
+        return;
+    };
+    let lengths: Vec<usize> = loaded.prompts.iter().map(Vec::len).collect();
+    let slots: Vec<usize> = (0..SEATS).collect();
+    let run = |loaded: &mut Loaded, tokens: Option<&[Vec<u32>]>| -> (Vec<u64>, Vec<Vec<u32>>) {
+        let mut digests = Vec::new();
+        let rows = loaded.prompts_packed(&slots);
+        digests.extend(rows.iter().map(|row| digest(row)));
+        let mut picked: Vec<Vec<u32>> = rows.iter().map(|row| vec![argmax(row)]).collect();
+        for step in 0..GUARD_STEPS + GUARD_LONE_STEPS {
+            let seats = if step < GUARD_STEPS { SEATS } else { 1 };
+            let steps: Vec<(usize, u32, u64)> = (0..seats)
+                .map(|slot| {
+                    let token = tokens.map_or(picked[slot][step], |tokens| tokens[slot][step]);
+                    (slot, token, (lengths[slot] + step) as u64)
+                })
+                .collect();
+            let rows = loaded.steps(&steps);
+            for (slot, row) in rows.iter().enumerate() {
+                assert!(
+                    row.iter().all(|value| value.is_finite()),
+                    "a row of numbers"
+                );
+                digests.push(digest(row));
+                picked[slot].push(argmax(row));
+            }
+        }
+        (digests, picked)
+    };
+    let (walked, tokens) = run(&mut loaded, None);
+    crate::kernels::qwen::WIDEN_EVERY_ACQUIRE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (kept, _) = run(&mut loaded, Some(&tokens));
+    crate::kernels::qwen::WIDEN_EVERY_ACQUIRE.store(false, std::sync::atomic::Ordering::Relaxed);
+    let differing = walked.iter().zip(&kept).filter(|(a, b)| a != b).count();
+    println!(
+        "qwen4 acquire walk rows={} differing={differing} tokens seat0={:?}",
+        walked.len(),
+        &tokens[0][..16]
+    );
+    assert_eq!(walked.len(), kept.len());
+    assert_eq!(
+        differing, 0,
+        "a row under the walk differs from the row with every acquire kept"
+    );
+    drop(loaded);
+    executor::reset();
+}
+
 /// Greedy picks a prompt makes on the card before the oracle checks them.
 const ORACLE_PICKS: usize = 16;
 

@@ -4,6 +4,7 @@
 // Example: chunk::NativePrefillEngine::new(weights, layers, epsilon, feed_forward, shape)
 // =============================================================================
 
+pub(crate) mod access_table;
 pub mod affine;
 pub mod append_room;
 #[cfg(test)]
@@ -22,6 +23,9 @@ pub mod dspine;
 pub mod fp8_channel;
 #[cfg(test)]
 mod fp8_channel_device_tests;
+pub(crate) mod fresh_reads;
+#[cfg(test)]
+mod fresh_reads_device_tests;
 // which packets of a chain acquire: the dispatches' stated ranges (2026-12-08)
 pub(crate) mod fences;
 pub mod gemm;

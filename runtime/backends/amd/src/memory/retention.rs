@@ -64,10 +64,9 @@ pub(crate) struct PlacedAllocation {
 /// record.
 #[derive(Debug)]
 pub(crate) struct AllocationRecord {
-    /// Where the object sits. Nothing in production reads it back — retirement works from handles
-    /// and the range — but it is part of the exact state a retained owner keeps, printed by `Debug`
-    /// and read by the test snapshot.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Where the object sits. Retirement works from handles and the range; the address is read back
+    /// only to forget the object's region (`kernels::fresh_reads`) once FREE returned. It is part of
+    /// the exact state a retained owner keeps, printed by `Debug` and read by the test snapshot.
     pub(super) address: NonNull<u8>,
     pub(super) size: usize,
     pub(super) kind: MemoryKind,
@@ -738,6 +737,7 @@ impl AllocationRetention {
                 Entered::Returned => {
                     if let Some(record) = guard.record_mut(piece) {
                         record.object = KfdObject::Freed { handle };
+                        crate::kernels::fresh_reads::forget_region(record.address.as_ptr() as u64);
                         // KFD's own account gave the object's bytes back with the FREE
                         let (kind, size) = (record.kind, record.size as u64);
                         self.resident.freed(kind, size);

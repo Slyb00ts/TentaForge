@@ -4,6 +4,7 @@
 // Example: cargo run -p tenta-kernel-forge -- rms-row backends/amd/asm/rms_row_gfx1201_v1.s
 // =============================================================================
 
+mod access;
 mod asm;
 mod kernels;
 
@@ -5832,6 +5833,10 @@ fn run() -> io::Result<()> {
             );
             std::fs::write(out, text)
         }
+        // **The read and write table of the listed programs** (lever B): `access-table ASM_DIR OUT.rs`.
+        [command, directory, out] if command == "access-table" => {
+            std::fs::write(out, access::table(Path::new(directory))?)
+        }
         // The register granule a source needs: `granule FILE.s`.
         [command, file] if command == "granule" => {
             let text = std::fs::read_to_string(file)?;
@@ -5938,6 +5943,21 @@ fn run() -> io::Result<()> {
                 &object,
                 &generated,
             )?);
+
+            // **And the read and write table the submission reads is the one the sources give** (lever B): a
+            // program's argument roles drift with its source, and a stale table skips an acquire a read needs.
+            let table_path = Path::new(emitter_directory)
+                .parent()
+                .map(|source| source.join("kernels").join("access_table.rs"))
+                .ok_or_else(|| io::Error::other("the emitter directory has a parent"))?;
+            if std::fs::read_to_string(&table_path).unwrap_or_default()
+                != access::table(Path::new(directory))?
+            {
+                mismatched.push(format!(
+                    "{} is not what `kernel-forge access-table` derives from the sources",
+                    table_path.display()
+                ));
+            }
 
             let sources = EVERY.len();
             let programs = EVERY.len() + VERBATIM.len();
