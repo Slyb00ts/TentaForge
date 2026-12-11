@@ -1021,32 +1021,17 @@
         global_load_dwordx2 v[242:243], v238, s[36:37] offset:16
         global_load_tr_b128 v[252:255], v239, s[38:39]
 .Lno_next:
-        v_mov_b32 v200, 0
-        v_mov_b32 v201, 0
-        v_mov_b32 v202, 0
-        v_mov_b32 v203, 0
-        v_mov_b32 v204, 0
-        v_mov_b32 v205, 0
-        v_mov_b32 v206, 0
-        v_mov_b32 v207, 0
         // **the eight-bit score**: a lane's pair of key operands a load, four pairs in flight, the even
         // dimension tiles into one accumulator and the odd into another, so no product waits for the one
-        // before it; their sum after
-        v_mov_b32 v244, 0
-        v_mov_b32 v245, 0
-        v_mov_b32 v246, 0
-        v_mov_b32 v247, 0
-        v_mov_b32 v248, 0
-        v_mov_b32 v249, 0
-        v_mov_b32 v250, 0
-        v_mov_b32 v251, 0
+        // before it; their sum after. The first product into each adds the inline zero, the bits a cleared
+        // register gives, with no instruction to clear it
         ds_load_b128 v[208:211], v228 offset:16384
         ds_load_b128 v[212:215], v228 offset:16896
         ds_load_b128 v[216:219], v228 offset:17408
         ds_load_b128 v[220:223], v228 offset:17920
         s_wait_dscnt 0x3
-        v_wmma_f32_16x16x16_fp8_fp8 v[200:207], v[208:209], v[8:9], v[200:207]
-        v_wmma_f32_16x16x16_fp8_fp8 v[244:251], v[210:211], v[10:11], v[244:251]
+        v_wmma_f32_16x16x16_fp8_fp8 v[200:207], v[208:209], v[8:9], 0
+        v_wmma_f32_16x16x16_fp8_fp8 v[244:251], v[210:211], v[10:11], 0
         v_wmma_f32_16x16x16_fp8_fp8 v[200:207], v[208:209], v[40:41], v[200:207]
         v_wmma_f32_16x16x16_fp8_fp8 v[244:251], v[210:211], v[42:43], v[244:251]
         ds_load_b128 v[208:211], v228 offset:18432
@@ -1175,14 +1160,6 @@
         // codes hold no infinity, only NaN, which the score carries; a score is a finite sum of at most 512
         // such products; and the causal selects below write their `-inf` after this point. The AMD backend's
         // edge-score device test holds the walk's bits on infinite and NaN queries and masked rows
-        v_mul_f32 v200, 0x3d000000, v200
-        v_mul_f32 v201, 0x3d000000, v201
-        v_mul_f32 v202, 0x3d000000, v202
-        v_mul_f32 v203, 0x3d000000, v203
-        v_mul_f32 v204, 0x3d000000, v204
-        v_mul_f32 v205, 0x3d000000, v205
-        v_mul_f32 v206, 0x3d000000, v206
-        v_mul_f32 v207, 0x3d000000, v207
         // **an interior tile takes no causal select**: its last key is at or before the workgroup's first
         // query (s24), so every row sees every key of it, and the selects would leave every score as it is
         s_add_u32 s47, s26, 15
@@ -1222,6 +1199,8 @@
         v_max_f32 v232, v232, v207
         v_permlanex16_b32 v233, v232, s28, s29
         v_max_f32 v232, v232, v233
+        // **the scale taken back from the maximum**: a power of two, so the maximum of the scaled scores
+        v_mul_f32 v232, 0x3d000000, v232
         // **the running maximum moves only past eight binades**, to the row's tile maximum, so a weight
         // 2^(s - m) lies in (0, 2^8]; a row that saw no key keeps the walk's start (a hidden score is -inf),
         // and the first key a row sees moves it (its factor 2^(start - max) is zero)
@@ -1233,14 +1212,14 @@
         v_mov_b32 v224, v234
         // every exponential in one run: it pairs with vector arithmetic but not with a
         // matrix instruction
-        v_sub_f32 v200, v200, v234
-        v_sub_f32 v201, v201, v234
-        v_sub_f32 v202, v202, v234
-        v_sub_f32 v203, v203, v234
-        v_sub_f32 v204, v204, v234
-        v_sub_f32 v205, v205, v234
-        v_sub_f32 v206, v206, v234
-        v_sub_f32 v207, v207, v234
+        v_fma_f32 v200, v200, 0x3d000000, -v234
+        v_fma_f32 v201, v201, 0x3d000000, -v234
+        v_fma_f32 v202, v202, 0x3d000000, -v234
+        v_fma_f32 v203, v203, 0x3d000000, -v234
+        v_fma_f32 v204, v204, 0x3d000000, -v234
+        v_fma_f32 v205, v205, 0x3d000000, -v234
+        v_fma_f32 v206, v206, 0x3d000000, -v234
+        v_fma_f32 v207, v207, 0x3d000000, -v234
         v_exp_f32 v200, v200
         v_exp_f32 v201, v201
         v_exp_f32 v202, v202

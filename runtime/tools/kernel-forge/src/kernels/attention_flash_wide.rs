@@ -2861,8 +2861,11 @@ fn emit_body(
         out.comment("the tile's buffer, which the key and value reads below address");
         out.line(&format!("v_add_u32 v{kaddr}, s50, v{qaddr}"));
     }
-    for index in 0..8 {
-        out.line(&format!("v_mov_b32 v{}, 0", s + index));
+    // (the eight-bit products' first products take a zero accumulator of their own: no register is cleared for them)
+    if !products {
+        for index in 0..8 {
+            out.line(&format!("v_mov_b32 v{}, 0", s + index));
+        }
     }
     let stages = DIM_TILES / stage;
     // the second accumulator of the eight-bit products: the query's registers past its codes
@@ -2871,10 +2874,8 @@ fn emit_body(
     if products {
         out.comment("**the eight-bit score**: a lane's pair of key operands a load, four pairs in flight, the even");
         out.comment("dimension tiles into one accumulator and the odd into another, so no product waits for the one");
-        out.comment("before it; their sum after");
-        for index in 0..8 {
-            out.line(&format!("v_mov_b32 v{}, 0", second + index));
-        }
+        out.comment("before it; their sum after. The first product into each adds the inline zero, the bits a cleared");
+        out.comment("register gives, with no instruction to clear it");
         products_ring(&mut out, &|pair, slot| {
             let bank = kv + 4 * slot;
             (
@@ -2887,13 +2888,17 @@ fn emit_body(
                     |(accumulator, odd, term)| {
                         let dimension = 2 * pair + odd;
                         let query = qf + 2 * DIM_TILES * term + 2 * dimension;
+                        let into = if pair == 0 && term == 0 {
+                            "0".to_string()
+                        } else {
+                            format!("v[{accumulator}:{}]", accumulator + 7)
+                        };
                         format!(
-                            "v_wmma_f32_16x16x16_fp8_fp8 v[{accumulator}:{}], v[{}:{}], v[{query}:{}], v[{accumulator}:{}]",
+                            "v_wmma_f32_16x16x16_fp8_fp8 v[{accumulator}:{}], v[{}:{}], v[{query}:{}], {into}",
                             accumulator + 7,
                             bank + 2 * odd,
                             bank + 2 * odd + 1,
                             query + 1,
-                            accumulator + 7
                         )
                     },
                 ),
@@ -3135,8 +3140,13 @@ fn emit_body(
         out.comment("such products; and the causal selects below write their `-inf` after this point. The AMD backend's");
         out.comment("edge-score device test holds the walk's bits on infinite and NaN queries and masked rows");
     }
-    for index in 0..8 {
-        out.line(&format!("v_mul_f32 v{0}, {scale}, v{0}", s + index));
+    // (the eight-bit products' scale is a power of two: it is taken back from the row's maximum alone, and from each
+    // score by the fused multiply-add that subtracts the maximum, whose one rounding is the subtraction's, every
+    // product by the scale being exact)
+    if !products {
+        for index in 0..8 {
+            out.line(&format!("v_mul_f32 v{0}, {scale}, v{0}", s + index));
+        }
     }
     if products {
         out.comment("**an interior tile takes no causal select**: its last key is at or before the workgroup's first");
@@ -3232,6 +3242,8 @@ fn emit_body(
     out.line(&format!("v_permlanex16_b32 v{}, v{tmp}, s28, s29", tmp + 1));
     out.line(&format!("v_max_f32 v{tmp}, v{tmp}, v{}", tmp + 1));
     if products {
+        out.comment("**the scale taken back from the maximum**: a power of two, so the maximum of the scaled scores");
+        out.line(&format!("v_mul_f32 v{tmp}, {scale}, v{tmp}"));
         out.comment("**the running maximum moves only past eight binades**, to the row's tile maximum, so a weight");
         out.comment("2^(s - m) lies in (0, 2^8]; a row that saw no key keeps the walk's start (a hidden score is -inf),");
         out.comment("and the first key a row sees moves it (its factor 2^(start - max) is zero)");
@@ -3264,11 +3276,19 @@ fn emit_body(
         tmp + 2
     };
     for index in 0..8 {
-        out.line(&format!(
-            "v_sub_f32 v{0}, v{0}, v{1}",
-            s + index,
-            subtracted
-        ));
+        if products {
+            out.line(&format!(
+                "v_fma_f32 v{0}, v{0}, {scale}, -v{1}",
+                s + index,
+                subtracted
+            ));
+        } else {
+            out.line(&format!(
+                "v_sub_f32 v{0}, v{0}, v{1}",
+                s + index,
+                subtracted
+            ));
+        }
     }
     // (the eight-bit products' scores are base-two exponents already)
     for index in 0..if products { 0 } else { 8 } {
