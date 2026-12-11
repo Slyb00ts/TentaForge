@@ -3417,9 +3417,10 @@ pub fn shared_dflash_device_bytes(
 /// seat, `ring_count`), in whole map granules of `granule`; `None` for a shape with a full layer.
 #[must_use]
 pub fn shared_dflash_seat_record_bytes(shape: &DFlashShape, granule: u64) -> Option<u64> {
-    let bytes = tenta_pool_runtime::draft_contexts::shared_drafter_seat_record_bytes(shape)?;
-    let granule = granule.max(1);
-    Some(bytes.div_ceil(granule) * granule)
+    tenta_pool_runtime::draft_contexts::shared_drafter_seat_record_bytes(
+        shape,
+        usize::try_from(granule).unwrap_or(usize::MAX),
+    )
 }
 
 /// **The device bytes an attached drafter holds under the one byte budget** (ABI 50, `POOL_ONE_BUDGET`): its fixed part,

@@ -1852,6 +1852,10 @@ impl tenta_pool_runtime::Pricing for AmdPricing {
 ///   (TF-P02-139: the page `memory::Seam::of` rounds the span up to holds no weight, and the ledger
 ///   counts it in the working residue, at most 4,095 bytes); its constants are the engine's vector
 ///   table, priced in the working set's tables;
+/// - a routed-stream model (schedule class 5, Qwen4-35B-A3B): the arena its tensors are re-laid into as they land
+///   ([`crate::kernels::plan::stream_plan`]'s `arena_bytes`), which is not the file's: it was answered as the manifest's
+///   arena until 2026-12-11, and Qwen4-35B-A3B `Q4_K_M`'s served `vram_parts` line held 57,368,576 bytes no part named,
+///   the re-laid arena's 56,451,072 and its rounding;
 /// - a Whisper model: the weights span, the constants span and the reordered convolutions
 ///   ([`crate::kernels::whisper::whisper_weight_bytes`]);
 /// - a vision tower: its half planes' arena and its constants
@@ -1878,6 +1882,11 @@ pub(crate) fn weights_uploaded(
             let (_, arena) = tenta_schedule::manifest::arena_of(metadata)
                 .map_err(|error| unanswered(error.to_string()))?;
             Ok(arena)
+        }
+        tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS => {
+            crate::kernels::plan::stream_plan(metadata)
+                .map(|plan| plan.arena_bytes)
+                .map_err(|error| unanswered(error.to_string()))
         }
         tenta_execution_artifact::ENCODER_DECODER_SCHEDULE_CLASS
             if priced_from_metadata(metadata) =>
@@ -2000,6 +2009,25 @@ mod tests {
             );
             assert_eq!(produced.weight_arena_bytes(), on_the_card, "{file}");
         }
+    }
+
+    /// **A routed-stream model's weights on the card are the arena its tensors are re-laid into** (schedule class 5):
+    /// Qwen4-35B-A3B `Q4_K_M`'s 21,423,587,328 bytes, what the card's ledger placed at a served start (2026-12-11), not the
+    /// manifest's 21,367,136,256, which left the start's `vram_parts` line 57,368,576 bytes short. A file that is absent is
+    /// skipped.
+    ///
+    /// **Mutation.** Answer zero (the manifest's arena) for the class: the figure is not the card's.
+    #[test]
+    fn a_routed_stream_models_weights_are_its_re_laid_arena() {
+        let file = tenta_test_models::path("qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf");
+        let Some(produced) = produced(file) else {
+            return;
+        };
+        assert_eq!(produced.weight_arena_bytes(), 21_367_136_256);
+        assert_eq!(
+            weights_uploaded(produced.resident_metadata(), R9700_CWSR_SIZE).expect("priced"),
+            21_423_587_328
+        );
     }
 
     /// **Whisper and the vision tower are priced from their resident metadata as the card holds

@@ -3842,8 +3842,8 @@ pub(crate) fn drafter_seat_record_bytes(
         DrafterRingKind, drafter_ring_record_bytes_by_rank,
     };
     match (backend, drafter) {
-        // a shared drafter whose every layer slides maps a ring a seat (Qwen4's DFlash 2: 11,141,120 B, six granules), every
-        // other DFlash drafter its ring
+        // a shared drafter whose every layer slides maps a ring a seat (Qwen4's DFlash 2: 11,141,120 B packed, six
+        // granules), every other DFlash drafter its ring
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape)) => Some(vec![
             tenta_backend_nvidia::engine::shared_dflash_seat_record_bytes(
@@ -3857,8 +3857,8 @@ pub(crate) fn drafter_seat_record_bytes(
                 )
             }),
         ]),
-        // the mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4's) maps a ring a seat, its sliding layers'
-        // extents; every other DFlash drafter its ring
+        // the mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4's) maps a ring a seat in a piece of its
+        // own over every layer; every other DFlash drafter its ring
         (Backend::Amd, DrafterSizing::DFlash(shape)) => {
             tenta_backend_amd::plugin::capability::shared_drafter_seat_record_bytes(shape)
                 .map_or_else(
@@ -6459,8 +6459,9 @@ pub(crate) mod drafter_sizing_tests {
 
     /// **AMD offers Qwen4 35B-A3B's DFlash 2 drafter where the mixed engine hosts it, and prices it as the engine
     /// holds it** (TF-P02-140): listed for a model hosted on one card and for no tensor group, span or member; a drafting seat asks
-    /// its ring at its real size (ten arenas of 136 blocks of 16 rows of 256 halves, 11,141,120 bytes: the rings' pool is
-    /// backed in extents of a whole granule each, so a ring is charged what it holds), not the hybrid engine's ring; a snapshot page carries none of its context; and its fixed part is the
+    /// its ring as the pool backs it (a piece of its own over ten slices of 136 blocks of 16 rows of 256 halves, 11,141,120
+    /// bytes in six 2 MiB granules, 12,582,912: each ring has its own piece and a seat's record is what its ring holds
+    /// backed), not the hybrid engine's ring; a snapshot page carries none of its context; and its fixed part is the
     /// backend's answer through the shared tables (`capability::dflash_drafter_one_budget_bytes`).
     ///
     /// **Mutation caught:** the drafter left out of AMD's list or listed for a span or a tensor group; the seat's record taken from the
@@ -6492,7 +6493,7 @@ pub(crate) mod drafter_sizing_tests {
             );
         }
         let record = drafter_seat_record_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape), None);
-        assert_eq!(record, Some(vec![10 * 136 * 16 * 256 * 2]));
+        assert_eq!(record, Some(vec![6 * (2 << 20)]));
         assert_eq!(
             drafter_snapshot_section_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape)),
             0

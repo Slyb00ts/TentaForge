@@ -718,7 +718,8 @@ impl Gemma4Drafter {
             self.contexts
                 .back_in_extents(CONTEXT_EXTENT_BLOCKS)
                 .map_err(fail)?;
-            self.contexts.ring_shrink_to(0).map_err(fail)?;
+            let rings: Vec<usize> = (0..self.contexts.ring_pool_extents()).collect();
+            self.contexts.ring_given_back(&rings).map_err(fail)?;
         }
         self.unmap_extents(0..self.slots(false), false);
         self.unmap_extents(0..self.slots(true), true);
@@ -737,7 +738,8 @@ impl Gemma4Drafter {
                     }
                 }
             }
-            self.contexts.ring_grow_to(self.slots(true));
+            let rings: Vec<usize> = (0..self.slots(true)).collect();
+            self.contexts.ring_backed(&rings);
             let mapped: usize = self.arenas.iter().map(GrowableBuffer::mapped_bytes).sum();
             self.whole_pool = held::class_accounts(card, 0, mapped as u64);
             return Ok(());
@@ -877,10 +879,9 @@ impl Gemma4Drafter {
             let _ = self.contexts.grow_to(backed);
         }
         let extents = self.contexts.ring_extents_for(rings);
-        if extents > 0 {
-            let from = self.contexts.ring_backed_extents();
-            let backed = self.back_extents((from, from + extents), true, true);
-            self.contexts.ring_grow_to(backed);
+        if let (Some(&from), Some(&last)) = (extents.first(), extents.last()) {
+            let backed = self.back_extents((from, last + 1), true, true);
+            self.contexts.ring_backed(&extents[..backed - from]);
         }
     }
 
@@ -896,10 +897,12 @@ impl Gemma4Drafter {
         let wanted = self
             .contexts
             .ring_promised_extents(promised.iter().copied());
-        let from = self.contexts.ring_backed_extents();
-        let backed = self.back_extents((from, wanted.max(from)), true, false);
-        self.contexts.ring_grow_to(backed);
-        whole &= backed >= wanted;
+        let extents = self.contexts.ring_extents_to(wanted);
+        if let (Some(&from), Some(&last)) = (extents.first(), extents.last()) {
+            let backed = self.back_extents((from, last + 1), true, false);
+            self.contexts.ring_backed(&extents[..backed - from]);
+            whole &= backed > last;
+        }
         whole
     }
 
@@ -910,23 +913,22 @@ impl Gemma4Drafter {
     pub(crate) fn give_back_spare_extents(&mut self) -> usize {
         let mut given = 0;
         for ring in [false, true] {
-            let (spare, backed) = if ring {
-                (
-                    self.contexts.ring_spare_extents(0),
-                    self.contexts.ring_backed_extents(),
-                )
+            // (each group's spare extents from the top: the rings' as the shared plan orders them)
+            let spare: Vec<usize> = if ring {
+                self.contexts.ring_spare_extents(0)
             } else {
-                (
+                let (spare, backed) = (
                     self.contexts.spare_extents(0),
                     self.contexts.backed_extents(),
-                )
+                );
+                (backed - spare..backed).rev().collect()
             };
-            if spare == 0 {
+            if spare.is_empty() {
                 continue;
             }
-            let mut kept = backed;
+            let mut out = Vec::with_capacity(spare.len());
             let mut gone = 0;
-            for extent in (backed - spare..backed).rev() {
+            for &extent in &spare {
                 let span = if ring {
                     extent..extent + 1
                 } else {
@@ -945,19 +947,22 @@ impl Gemma4Drafter {
                 }
                 match refused {
                     None => {
-                        kept = extent;
+                        out.push(extent);
                         gone += 1;
                     }
                     Some(0) => break,
                     Some(_) => {
-                        kept = extent;
+                        out.push(extent);
                         break;
                     }
                 }
             }
             let shrunk = if ring {
-                self.contexts.ring_shrink_to(kept)
+                self.contexts.ring_given_back(&out)
             } else {
+                let kept = out
+                    .last()
+                    .map_or(self.contexts.backed_extents(), |&extent| extent);
                 self.contexts.shrink_to(kept)
             };
             if shrunk.is_ok() {
@@ -994,7 +999,7 @@ impl Gemma4Drafter {
     /// The bytes of `P` the backed extents no block or ring holds take (a room road's to give back).
     pub(crate) fn spare_context_bytes(&self) -> u64 {
         self.contexts.spare_extents(0) as u64 * self.extent_charge(false)
-            + self.contexts.ring_spare_extents(0) as u64 * self.extent_charge(true)
+            + self.contexts.ring_spare_extents(0).len() as u64 * self.extent_charge(true)
     }
 
     /// The drafter's shape.

@@ -115,6 +115,9 @@ const fn extent_blocks(kv: usize) -> usize {
     )
 }
 
+/// The card's allocation granule, a ring piece's rounding.
+const DEVICE_GRANULE: usize = crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES as usize;
+
 /// Bytes of one extent of one arena (a layer's keys or values) at a key row of `kv` halves.
 const fn extent_bytes(kv: usize) -> u64 {
     (extent_blocks(kv) * BLOCK * kv * 2) as u64
@@ -316,8 +319,14 @@ pub(crate) struct Gemma4Drafter {
     /// Each layer's key and value blocks, `[blocks + 1][16][kv]` half precision: a fixed range backed an extent at a time
     /// ([`extent_blocks`]), each extent a record of the target card's `P` where the target draws on one budget
     /// ([`Self::draw_contexts_on`]); the extent of the last block (the one past the pool) backed at the attach.
-    keys: Vec<SlotArena>,
-    values: Vec<SlotArena>,
+    /// `None` for a sliding layer whose keys and values are slices of [`Self::ring_arena`].
+    keys: Vec<Option<SlotArena>>,
+    values: Vec<Option<SlotArena>>,
+    /// **The rings' one arena where every layer slides** (the shared DFlash 2 drafter's,
+    /// `draft_contexts::shared_drafter_ring_extent_blocks`): ring `k` is slot `k`, a piece of every sliding layer's keys and
+    /// values of one ring, each layer's keys then its values a ring's slice after another, so one ring's record is one
+    /// piece in the card's whole granules.
+    ring_arena: Option<SlotArena>,
     /// **Whether each layer is a sliding one**: its keys and values are rings (`DraftContexts::ring_windows`), backed by
     /// the rings' extents and read through a seat's ring row.
     windowed: Vec<bool>,
@@ -413,7 +422,9 @@ impl Gemma4Drafter {
         let granules = |bytes: usize| granule_bytes(bytes as u64);
         // the shared plan's pass buffers and its block table (every seat's row over its served window and the rings'
         // rows, `draft_contexts::shared_drafter_bytes`), then this backend's rows: its split scratch, its head's
-        // logits past the table's rows, and its queue
+        // logits past the table's rows, and its queue; less the selector's rows, which this backend keeps in host
+        // memory (`kernels::dflash::Selector::load`: Qwen4's drafter was priced two granules of the card past what it
+        // held, its served `vram_parts` line 4,194,304 bytes over, until 2026-12-11)
         let (append_rows, capture_rows) = match feed {
             Feed::Waves => (
                 CAPTURE_ROWS,
@@ -427,14 +438,21 @@ impl Gemma4Drafter {
             (append_rows, capture_rows),
             granules,
         )?;
+        let in_host = [buffers.shared.selector_hidden, buffers.shared.candidates]
+            .into_iter()
+            .filter(|bytes| *bytes > 0)
+            .map(granules)
+            .sum::<u64>();
         Ok(shared + granules(buffers.split) + granules(buffers.logits)
             - granules(buffers.shared.logits)
+            - in_host
             + runner)
     }
 
     /// **The bytes of `P` one drafting seat's ring takes on the mixed engine** (the ring rule of 2026-11-19: what a request
-    /// that may draft asks room for beside its promise): every sliding layer's keys and values over the extents a ring of
-    /// [`RING_BLOCKS`] blocks reaches, each extent charged in the ledger's whole granules as [`Self::map_extent`] maps it.
+    /// that may draft asks room for beside its promise): the piece of its own a ring is backed in, every sliding layer's
+    /// keys and values of one ring in the card's whole granules (`draft_contexts::shared_drafter_seat_record_bytes`), as
+    /// [`Self::map_extent`] maps it.
     /// `None` for a drafter that is not the mixed engine's ([`stream_geometry`]: Gemma 4's contexts are promised with
     /// their seat's blocks on the dense engine).
     #[must_use]
@@ -442,7 +460,7 @@ impl Gemma4Drafter {
         if !stream_geometry(shape) {
             return None;
         }
-        draft_contexts::shared_drafter_seat_record_bytes(shape)
+        draft_contexts::shared_drafter_seat_record_bytes(shape, DEVICE_GRANULE)
     }
 
     /// **The bytes its context pool takes backed whole**: every extent of every layer's keys and values (beside a target
@@ -543,11 +561,12 @@ impl Gemma4Drafter {
         let mut contexts = DraftContexts::new(seats, window, kv)?;
         contexts.size_by_need()?;
         contexts.back_in_extents(extent_blocks(kv))?;
-        // (the rings the shared plan sizes: `RINGS` beside a full layer, a seat's each where every layer slides; their
-        // pool's extents a granule of a layer's keys each, as the table's)
+        // (the rings the shared plan sizes: `RINGS` beside a full layer, their pool's extents a granule of a layer's keys
+        // each, as the table's; a seat's each where every layer slides, each ring a piece of its own over every layer)
         let rings = draft_contexts::ring_count(&shape, seats);
         contexts.ring_windows(rings);
-        contexts.ring_extent_blocks(extent_blocks(kv));
+        let piece = draft_contexts::shared_drafter_ring_extent_blocks(&shape, DEVICE_GRANULE);
+        contexts.ring_extent_blocks(piece.unwrap_or(extent_blocks(kv)));
         contexts.ring_promise_floor(RING_PROMISE_FLOOR);
         let table_bytes = contexts.table_bytes();
         let mut table_buffer = device(context, table_bytes.len())?;
@@ -569,15 +588,30 @@ impl Gemma4Drafter {
         let windowed: Vec<bool> = shape.windows.iter().map(Option::is_some).collect();
         let mut keys = Vec::with_capacity(shape.layers);
         let mut values = Vec::with_capacity(shape.layers);
+        // (where each ring is a piece over every sliding layer, the sliding layers' keys and values are slices of the
+        // rings' one arena, a piece a slot)
+        let ring_arena = match piece {
+            Some(blocks) => Some(SlotArena::reserve(
+                context,
+                contexts.ring_pool_extents(),
+                (blocks * BLOCK * kv * 2) as u64,
+            )?),
+            None => None,
+        };
         for &sliding in &windowed {
             // the full layers address every seat's served window (`DraftContexts::size_by_need`), the sliding ones a ring
             let slots = if sliding {
-                Self::arena_slots(&shape, true, rings)
+                contexts.ring_pool_extents()
             } else {
                 (contexts.arena_bytes(kv) as u64).div_ceil(extent_bytes(kv)) as usize
             };
-            keys.push(SlotArena::reserve(context, slots, extent_bytes(kv))?);
-            values.push(SlotArena::reserve(context, slots, extent_bytes(kv))?);
+            if sliding && ring_arena.is_some() {
+                keys.push(None);
+                values.push(None);
+                continue;
+            }
+            keys.push(Some(SlotArena::reserve(context, slots, extent_bytes(kv))?));
+            values.push(Some(SlotArena::reserve(context, slots, extent_bytes(kv))?));
         }
         let (seat_shift, split_region) = match feed {
             Feed::Waves => (SEAT_SHIFT, split_region(shape.heads)),
@@ -628,6 +662,7 @@ impl Gemma4Drafter {
             output_norm,
             keys,
             values,
+            ring_arena,
             windowed,
             card: context.clone(),
             told_short: false,
@@ -647,7 +682,7 @@ impl Gemma4Drafter {
     pub(crate) fn draw_contexts_on(&mut self, ledger: Option<PoolLedger>) -> io::Result<()> {
         let ledgered = ledger.is_some();
         if let Some(ledger) = ledger {
-            for arena in self.keys.iter_mut().chain(self.values.iter_mut()) {
+            for arena in self.arenas_mut() {
                 arena.draw_on(ledger.clone());
             }
         }
@@ -677,7 +712,8 @@ impl Gemma4Drafter {
         }
         if !ledgered {
             self.contexts.grow_to(whole)?;
-            self.contexts.ring_grow_to(self.group_slots(true));
+            let rings: Vec<usize> = (0..self.group_slots(true)).collect();
+            self.contexts.ring_backed(&rings);
         }
         Ok(())
     }
@@ -685,10 +721,11 @@ impl Gemma4Drafter {
     /// **The pool's memory given back at the detach**: every extent unmapped and the ledger drawn on no more.
     fn give_back_contexts(&mut self) {
         let _ = self.contexts.shrink_to(0);
-        let _ = self.contexts.ring_shrink_to(0);
+        let rings: Vec<usize> = (0..self.group_slots(true)).collect();
+        let _ = self.contexts.ring_given_back(&rings);
         self.unmap_extents(0..self.group_slots(false), false);
         self.unmap_extents(0..self.group_slots(true), true);
-        for arena in self.keys.iter_mut().chain(self.values.iter_mut()) {
+        for arena in self.arenas_mut() {
             arena.undraw();
         }
     }
@@ -698,11 +735,37 @@ impl Gemma4Drafter {
         self.contexts.rings() && self.windowed.get(layer).copied().unwrap_or(false)
     }
 
+    /// Every arena, the rings' one among them.
+    fn arenas_mut(&mut self) -> impl Iterator<Item = &mut SlotArena> {
+        self.keys
+            .iter_mut()
+            .chain(self.values.iter_mut())
+            .flatten()
+            .chain(self.ring_arena.as_mut())
+    }
+
+    /// **Where block zero of layer `layer`'s keys (`values`: its values) lies**: its own arena's, or its slice of the
+    /// rings' one arena (the sliding layers before it, keys and values each, a ring's slice apart).
+    fn layer_va(&self, layer: usize, values: bool) -> u64 {
+        let own = if values { &self.values } else { &self.keys };
+        if let Some(arena) = own.get(layer).and_then(Option::as_ref) {
+            return arena.va();
+        }
+        let before = (0..layer).filter(|&other| self.ringed(other)).count();
+        self.ring_arena.as_ref().map_or(0, |arena| {
+            arena.va() + ((2 * before + usize::from(values)) * ring_bytes(self.kv)) as u64
+        })
+    }
+
     /// The extents the arenas of one group (`ring`: the sliding layers' rings, else the table's layers) are reserved in.
     fn group_slots(&self, ring: bool) -> usize {
+        if ring && let Some(arena) = self.ring_arena.as_ref() {
+            return arena.slots();
+        }
         (0..self.keys.len())
             .find(|&layer| self.ringed(layer) == ring)
-            .map_or(0, |layer| self.keys[layer].slots())
+            .and_then(|layer| self.keys[layer].as_ref())
+            .map_or(0, SlotArena::slots)
     }
 
     /// The arenas of one group: each layer's keys and values.
@@ -716,6 +779,15 @@ impl Gemma4Drafter {
     /// value must be finite); none where one refuses.
     fn map_extent(&mut self, extent: usize, ring: bool) -> io::Result<()> {
         let card = self.card.clone();
+        if ring && let Some(arena) = self.ring_arena.as_mut() {
+            return match arena.map(&card, extent).and_then(|_| arena.zero(extent)) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = arena.unmap(&card, extent);
+                    Err(error)
+                }
+            };
+        }
         for layer in 0..self.keys.len() {
             if self.ringed(layer) != ring {
                 continue;
@@ -725,6 +797,9 @@ impl Gemma4Drafter {
                     &mut self.values[layer]
                 } else {
                     &mut self.keys[layer]
+                };
+                let Some(arena) = arena.as_mut() else {
+                    continue;
                 };
                 if let Err(error) = arena.map(&card, extent).and_then(|_| arena.zero(extent)) {
                     self.unmap_extents(extent..extent + 1, ring);
@@ -738,22 +813,32 @@ impl Gemma4Drafter {
     /// Unmaps `extents` of every arena of one group (a slot with no memory is passed over).
     fn unmap_extents(&mut self, extents: std::ops::Range<usize>, ring: bool) {
         let card = self.card.clone();
+        if ring && let Some(arena) = self.ring_arena.as_mut() {
+            for extent in extents {
+                let _ = arena.unmap(&card, extent);
+            }
+            return;
+        }
         for layer in 0..self.keys.len() {
             if self.ringed(layer) != ring {
                 continue;
             }
             for extent in extents.clone() {
-                let _ = self.keys[layer].unmap(&card, extent);
-                let _ = self.values[layer].unmap(&card, extent);
+                for arena in [&mut self.keys[layer], &mut self.values[layer]]
+                    .into_iter()
+                    .flatten()
+                {
+                    let _ = arena.unmap(&card, extent);
+                }
             }
         }
     }
 
-    /// **Maps one group's extents `from..to`** as far as the budget maps them; the extents backed after.
-    fn back_extents(&mut self, from: usize, to: usize, ring: bool, tell: bool) -> usize {
+    /// **Maps the table's extents `from..to`** as far as the budget maps them; the extents backed after.
+    fn back_extents(&mut self, from: usize, to: usize, tell: bool) -> usize {
         let mut backed = from;
         for extent in from..to {
-            match self.map_extent(extent, ring) {
+            match self.map_extent(extent, false) {
                 Ok(()) => {
                     backed = extent + 1;
                     self.told_short = false;
@@ -761,7 +846,7 @@ impl Gemma4Drafter {
                 Err(error) => {
                     if tell && !self.told_short {
                         eprintln!(
-                            "tenta-backend-amd gemma4_drafter_extent_short ring={ring} backed={from} wanted={} {error}",
+                            "tenta-backend-amd gemma4_drafter_extent_short ring=false backed={from} wanted={} {error}",
                             to - from
                         );
                         self.told_short = true;
@@ -773,6 +858,33 @@ impl Gemma4Drafter {
         backed
     }
 
+    /// **Maps the ring extents `extents`** in order, as far as the budget maps them (the first refused stops it); the
+    /// extents mapped, told to the shared plan.
+    fn back_ring_extents(&mut self, extents: &[usize], tell: bool) -> Vec<usize> {
+        let mut backed = Vec::with_capacity(extents.len());
+        for &extent in extents {
+            match self.map_extent(extent, true) {
+                Ok(()) => {
+                    backed.push(extent);
+                    self.told_short = false;
+                }
+                Err(error) => {
+                    if tell && !self.told_short {
+                        eprintln!(
+                            "tenta-backend-amd gemma4_drafter_extent_short ring=true backed={} wanted={} {error}",
+                            self.contexts.ring_backed_extents(),
+                            extents.len() - backed.len()
+                        );
+                        self.told_short = true;
+                    }
+                    break;
+                }
+            }
+        }
+        self.contexts.ring_backed(&backed);
+        backed
+    }
+
     /// **Backs the extents `wanted` more blocks and `rings` more ring blocks take past the free ones** (the shared counts,
     /// `DraftContexts::extents_for` and `DraftContexts::ring_extents_for`), as far as the budget maps them: a refused
     /// extent leaves the pool where it stood, and a context that finds no block drafts nothing (the target's blocks come
@@ -781,14 +893,12 @@ impl Gemma4Drafter {
         let extents = self.contexts.extents_for(wanted);
         if extents > 0 {
             let from = self.contexts.backed_extents();
-            let backed = self.back_extents(from, from + extents, false, true);
+            let backed = self.back_extents(from, from + extents, true);
             let _ = self.contexts.grow_to(backed);
         }
         let extents = self.contexts.ring_extents_for(rings);
-        if extents > 0 {
-            let from = self.contexts.ring_backed_extents();
-            let backed = self.back_extents(from, from + extents, true, true);
-            self.contexts.ring_grow_to(backed);
+        if !extents.is_empty() {
+            self.back_ring_extents(&extents, true);
         }
     }
 
@@ -800,16 +910,15 @@ impl Gemma4Drafter {
         let promised: Vec<usize> = promised.into_iter().collect();
         let wanted = self.contexts.promised_extents(promised.iter().copied());
         let from = self.contexts.backed_extents();
-        let backed = self.back_extents(from, wanted.max(from), false, false);
+        let backed = self.back_extents(from, wanted.max(from), false);
         let _ = self.contexts.grow_to(backed);
         let mut whole = backed >= wanted;
         let wanted = self
             .contexts
             .ring_promised_extents(promised.iter().copied());
-        let from = self.contexts.ring_backed_extents();
-        let backed = self.back_extents(from, wanted.max(from), true, false);
-        self.contexts.ring_grow_to(backed);
-        whole &= backed >= wanted;
+        let extents = self.contexts.ring_extents_to(wanted);
+        let backed = self.back_ring_extents(&extents, false);
+        whole &= backed.len() == extents.len();
         whole
     }
 
@@ -824,17 +933,27 @@ impl Gemma4Drafter {
             given += spare;
         }
         let spare = self.contexts.ring_spare_extents(keep);
-        let backed = self.contexts.ring_backed_extents();
-        if spare > 0 && self.contexts.ring_shrink_to(backed - spare).is_ok() {
-            self.unmap_extents(backed - spare..backed, true);
-            given += spare;
+        if !spare.is_empty() && self.contexts.ring_given_back(&spare).is_ok() {
+            for &extent in &spare {
+                self.unmap_extents(extent..extent + 1, true);
+            }
+            given += spare.len();
         }
         given
     }
 
     /// The bytes of `P` one extent of every arena of one group takes (in the ledger's granules).
     fn extent_charge(&self, ring: bool) -> u64 {
-        self.group_arenas(ring) as u64 * self.keys.first().map_or(0, SlotArena::slot_charge)
+        if ring && let Some(arena) = self.ring_arena.as_ref() {
+            return arena.slot_charge();
+        }
+        self.group_arenas(ring) as u64
+            * self
+                .keys
+                .iter()
+                .flatten()
+                .next()
+                .map_or(0, SlotArena::slot_charge)
     }
 
     /// **The bytes of `P` the promised seats' contexts still want mapped** (`promised`, each seat's promised positions;
@@ -856,7 +975,7 @@ impl Gemma4Drafter {
     /// The bytes of `P` the backed extents no block or ring holds take (a room road's to give back).
     pub(crate) fn spare_context_bytes(&self) -> u64 {
         self.contexts.spare_extents(0) as u64 * self.extent_charge(false)
-            + self.contexts.ring_spare_extents(0) as u64 * self.extent_charge(true)
+            + self.contexts.ring_spare_extents(0).len() as u64 * self.extent_charge(true)
     }
 
     /// **Where lane `lane`'s capture of tap `index` begins**, and the rows it holds.
@@ -1093,11 +1212,11 @@ impl Gemma4Drafter {
             if !self.ringed(layer) {
                 continue;
             }
-            for arena in [&self.keys[layer], &self.values[layer]] {
+            for va in [self.layer_va(layer, false), self.layer_va(layer, true)] {
                 for &(from, to, count) in &runs {
                     plan.push(copy(
-                        arena.va() + (to * block) as u64,
-                        arena.va() + (from * block) as u64,
+                        va + (to * block) as u64,
+                        va + (from * block) as u64,
                         count * block,
                     ));
                 }
@@ -1159,10 +1278,10 @@ impl Gemma4Drafter {
         let block = (BLOCK * self.kv * 2) as u64;
         let mut arenas = Vec::with_capacity(2 * self.keys.len());
         for ring in [false, true] {
-            for arena in [&self.keys, &self.values] {
-                for (layer, slot) in arena.iter().enumerate() {
+            for values in [false, true] {
+                for layer in 0..self.keys.len() {
                     if self.ringed(layer) == ring {
-                        arenas.push((slot.va(), block));
+                        arenas.push((self.layer_va(layer, values), block));
                     }
                 }
             }
@@ -1434,8 +1553,8 @@ impl Gemma4Drafter {
                     barrier: index == 0,
                     workgroups: (length * self.kv / 256) as u32,
                     arguments: kv_append_arguments(
-                        self.keys[layer_index].va(),
-                        self.values[layer_index].va(),
+                        self.layer_va(layer_index, false),
+                        self.layer_va(layer_index, true),
                         self.key.va() + (row * self.kv * 4) as u64,
                         self.value.va() + (row * self.kv * 4) as u64,
                         first,
@@ -1498,8 +1617,8 @@ impl Gemma4Drafter {
                 let mut arguments = attention_flash_wide_arguments(
                     self.attended.va() + (slot * block * qw * 4) as u64,
                     self.query.va() + (slot * block * qw * 4) as u64,
-                    self.keys[layer].va(),
-                    self.values[layer].va(),
+                    self.layer_va(layer, false),
+                    self.layer_va(layer, true),
                     *position,
                     0,
                     block,
@@ -1573,8 +1692,8 @@ impl Gemma4Drafter {
                     barrier: slot == 0,
                     workgroups: (block * kv / 256) as u32,
                     arguments: kv_append_arguments(
-                        self.keys[index].va(),
-                        self.values[index].va(),
+                        self.layer_va(index, false),
+                        self.layer_va(index, true),
                         self.key.va() + (slot * block * kv * 4) as u64,
                         self.value.va() + (slot * block * kv * 4) as u64,
                         *position,
