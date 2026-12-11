@@ -155,7 +155,17 @@ fn key(position: usize, element: usize) -> f32 {
     ))
 }
 
+/// The element of each key head's value row that holds the signed-zero edge ([`value`]).
+const ZERO_EDGE_ELEMENT: usize = 7;
+
+/// The value at `position`: a draw, except each key head's [`ZERO_EDGE_ELEMENT`], which is `-1` in the first key tile
+/// and `-0` past it, so a row that sees no key of that tile answers a zero there whose sign a walk could turn: a
+/// program that weighed the tile's hidden keys before the row's first seen key and then scaled the negative sum by its
+/// factor of zero would answer `-0`, a program that skipped the tile `+0`.
 fn value(position: usize, element: usize) -> f32 {
+    if element % HEAD == ZERO_EDGE_ELEMENT {
+        return if position < BLOCK { -1.0 } else { -0.0 };
+    }
     half_value(half_bits(pseudo_random(0x5e2, position * KV_ROW + element)))
 }
 
@@ -655,6 +665,15 @@ fn independent_row(position: usize, words: usize) -> Vec<u32> {
 /// is `AttentionFlashWideQ16Kv2`'s 4,096 bits, and the head-rows program's first, second, middle, second-to-last and
 /// last rows of each chunk answer alone what they answer inside it.
 ///
+/// The values hold the signed-zero edge ([`value`]): under [`mask_row`]'s masks a row whose pair sees no block of the
+/// first key tile skips it here while the grouped program's sixteen tokens walk it. A row that has seen no key weighs a
+/// walked hidden key one (its score is the finite start of its maximum), so the grouped walk gathers the tile's `-1`s
+/// and the first seen key's factor of zero leaves `-0` in that element, where the skipping walk holds `+0`; every later
+/// seen value there is `-0`. The card answers `+0` in both programs for every such row (80 to 304 a chunk under the
+/// random masks; the value product's sum lands `+0`), and the test holds that no row of either answers `-0` there.
+/// (Hiding a key by `-inf` instead would leave a row that sees no key at all with no weight: its answer is NaN, which
+/// a 2,100-token Qwen4 prompt's last row then carried.)
+///
 /// **Mutation caught:** a tile skip decided by one token of the wave's pair (the other token's tiles skipped: its rows
 /// lose keys), a row's token taken as the grouped program's (`r` rather than `r / 8`), the head of a row not advanced
 /// past the key head's first, a walk end counted from the pair's first token, or a rescale skipped for a row whose
@@ -675,6 +694,7 @@ fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits() {
         ("random", Some((words, random))),
         ("drifting", Some((words, drifting))),
     ];
+    let mut edge_rows = 0;
     for (first, count) in [(4_100, 1), (4_000, 37), (0, 64), (300, 100), (4_700, 256)] {
         for (name, mask) in masks {
             let grouped = attend_with(
@@ -707,6 +727,7 @@ fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits() {
             let mut alone_differing = 0;
             let mut offsets = vec![0, 1, count / 2, count.saturating_sub(2), count - 1];
             offsets.retain(|offset| *offset < count);
+            offsets.sort_unstable();
             offsets.dedup();
             for offset in offsets {
                 let alone = attend_with(
@@ -724,8 +745,28 @@ fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits() {
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
             }
+            // (the signed-zero edge: the rows whose edge element is a zero, by its sign in either program)
+            let zeros = |answer: &[f32], sign: u32| {
+                answer
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, value)| at % HEAD == ZERO_EDGE_ELEMENT && value.to_bits() == sign)
+                    .count()
+            };
             println!(
-                "qwen4-attention head-rows first={first} count={count} mask={name} differing={differing} alone_differing={alone_differing}"
+                "qwen4-attention head-rows first={first} count={count} mask={name} differing={differing} alone_differing={alone_differing} edge_zeros=+{}/-{} rows=+{}/-{}",
+                zeros(&grouped, 0),
+                zeros(&grouped, 0x8000_0000),
+                zeros(&rows, 0),
+                zeros(&rows, 0x8000_0000)
+            );
+            if name == "random" {
+                edge_rows += zeros(&grouped, 0);
+            }
+            assert_eq!(
+                zeros(&grouped, 0x8000_0000) + zeros(&rows, 0x8000_0000),
+                0,
+                "{name} masks, chunk {first}+{count}: a row that saw no key of the first tile answers -0"
             );
             assert_eq!(
                 differing, 0,
@@ -737,6 +778,10 @@ fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits() {
             );
         }
     }
+    assert!(
+        edge_rows > 0,
+        "the random masks leave some rows no key of the first tile"
+    );
 }
 
 /// The fraction of the key tiles up to each wave's walk end that a wave of `tokens` consecutive rows walks under

@@ -7078,10 +7078,11 @@ impl LoadedModel {
     /// **ABI 72 group 48's `prefill_chunk_run`** (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): one seat's
     /// consecutive chunks, admitted whole at the boundary (`repr::admit_prefill_chunk_run`), each bit for bit the
     /// [`Self::prefill_rows`] call of that one chunk. Where the engine runs a lone prompt's joined words in one pass
-    /// (Gemma 4's FP8 prompt on a whole card or every rank of an in-process pair, `joined_prompt_words`), a whole word
-    /// that decides nothing and the chunk
-    /// after it run as one chunk: every wave of that pass is cut on the word grid and every row reads what its own
-    /// word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`). A pair is offered only where its seat's
+    /// (Gemma 4's FP8 prompt on a whole card or every rank of an in-process pair, and the mixed engine's routed stream
+    /// on one card, `joined_prompt_words`), whole words that decide nothing and the chunk after them, up to the widest
+    /// word, run as one chunk: on Gemma 4 every wave of that pass is cut on the word grid and every row reads what its
+    /// own word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`); on the routed stream a row answers
+    /// the same bits in a pass of either width (`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`). A pair is offered only where its seat's
     /// rings are promised for the joined word (`promises_joined_run`), and a joined pass still refused (an ordinary
     /// `BUSY`, nothing moved) runs its two chunks one after the other. `completed` counts the chunks written whole,
     /// whatever the answer.
@@ -7101,8 +7102,9 @@ impl LoadedModel {
         answer
     }
 
-    /// [`Self::prefill_chunk_run`]'s chunks, a whole word and the chunk after it joined where every card runs them as
-    /// one wave.
+    /// [`Self::prefill_chunk_run`]'s chunks, whole words and the chunk after them joined, up to the widest word, where
+    /// every card runs them as one wave: Gemma 4's pairs on the dense engine, and on the mixed engine's routed stream
+    /// (Qwen4-35B-A3B on one card) up to four 256-row words a pass (`ScheduleEngine::joined_prompt_words`).
     fn prefill_chunk_run_joined(
         &mut self,
         chunks: &[SeatPrefillChunk],
@@ -7117,6 +7119,7 @@ impl LoadedModel {
                 .chain(self.stages.iter())
                 .map(|card| match card {
                     ResidentEngine::Dense(engine) => engine.joined_prompt_words(),
+                    ResidentEngine::Mixed(engine) => engine.joined_prompt_words(),
                     _ => None,
                 });
             let first = words.next().flatten();
@@ -7127,7 +7130,26 @@ impl LoadedModel {
         let mut rows = rows.iter_mut();
         let mut at = 0_usize;
         while let Some(chunk) = chunks.get(at) {
-            let next = chunks.get(at + 1);
+            // **the chunks one pass joins**: whole words that decide nothing, then the chunk after them, no wider than
+            // the widest word
+            let joins = joined.map_or(1, |(word, widest)| {
+                let mut count = 1;
+                let mut joined_rows = chunk.tokens.len();
+                while let Some(next) = chunks.get(at + count) {
+                    let last = &chunks[at + count - 1];
+                    if last.decides
+                        || last.tokens.len() != word
+                        || joined_rows + next.tokens.len() > widest
+                    {
+                        break;
+                    }
+                    joined_rows += next.tokens.len();
+                    count += 1;
+                }
+                count
+            });
+            let group = &chunks[at..at + joins];
+            let joined_rows: usize = group.iter().map(|piece| piece.tokens.len()).sum();
             // (a pair is offered only where its seat's rings are promised for it on every card that runs it, before
             // they meet: the joined pass's own first ask, a granted promise kept where another card refused)
             let mut promised = |rows: usize| {
@@ -7141,49 +7163,56 @@ impl LoadedModel {
                                 engine.promises_joined_run(chunk.slot as usize, rows)
                                     && engine.takes_pass_scratch().unwrap_or(false)
                             }
+                            // (the mixed engine's buffers are cut for its joined pass, and the pass makes its own room)
+                            ResidentEngine::Mixed(_) => true,
                             _ => false,
                         };
                         all && granted
                     })
             };
-            if let (Some((word, widest)), Some(next)) = (joined, next)
-                && !chunk.decides
-                && chunk.tokens.len() == word
-                && word + next.tokens.len() <= widest
-                && promised(word + next.tokens.len())
-            {
-                let pair = SeatPrefillChunk {
-                    tokens: [chunk.tokens.as_slice(), next.tokens.as_slice()].concat(),
-                    decides: next.decides,
+            if joins > 1 && promised(joined_rows) {
+                let last = &group[joins - 1];
+                let joined_chunk = SeatPrefillChunk {
+                    tokens: group
+                        .iter()
+                        .flat_map(|piece| piece.tokens.iter().copied())
+                        .collect(),
+                    decides: last.decides,
                     ..chunk.clone()
                 };
                 let mut destination: Vec<&mut [f32]> = Vec::new();
-                if next.decides {
+                if last.decides {
                     let row = rows.next().ok_or(AmdPluginRefusal::MalformedStepPayload(
                         "a prompt chunk run's destination",
                     ))?;
                     destination.push(&mut **row);
                 }
-                match self.prefill_rows(std::slice::from_ref(&pair), &mut destination) {
+                self.set_joined_pass(joined.map(|(_, widest)| widest));
+                let answered =
+                    self.prefill_rows(std::slice::from_ref(&joined_chunk), &mut destination);
+                self.set_joined_pass(None);
+                match answered {
                     Ok(_) => {
-                        completed.set(completed.get() + 2);
-                        at += 2;
+                        completed.set(completed.get() + joins);
+                        at += joins;
                         continue;
                     }
                     Err(refusal)
                         if refusal.status() == tenta_device::plugin::status::Status::BUSY =>
                     {
                         // the joined pass moved nothing: its chunks run one a pass below
-                        if next.decides {
+                        if last.decides {
                             let row =
                                 destination
                                     .pop()
                                     .ok_or(AmdPluginRefusal::MalformedStepPayload(
                                         "a prompt chunk run's destination",
                                     ))?;
-                            self.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
-                            completed.set(completed.get() + 1);
-                            self.prefill_rows(std::slice::from_ref(next), &mut [row])?;
+                            for piece in &group[..joins - 1] {
+                                self.prefill_rows(std::slice::from_ref(piece), &mut [])?;
+                                completed.set(completed.get() + 1);
+                            }
+                            self.prefill_rows(std::slice::from_ref(last), &mut [row])?;
                             completed.set(completed.get() + 1);
                             return Ok(());
                         }
@@ -7203,6 +7232,16 @@ impl LoadedModel {
             at += 1;
         }
         Ok(())
+    }
+
+    /// **The rows the mixed engine's joined words take a pass** (`ScheduleEngine::set_joined_pass`), on every card that
+    /// runs them; the dense engine reads its joined pass from the words' own length.
+    fn set_joined_pass(&mut self, rows: Option<usize>) {
+        for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            if let ResidentEngine::Mixed(engine) = card {
+                engine.set_joined_pass(rows);
+            }
+        }
     }
 
     /// **[`Self::prefill_rows`] with a greedy pick in place of any deciding chunk's row**

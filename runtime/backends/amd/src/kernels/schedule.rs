@@ -2405,6 +2405,12 @@ const WIDE_MASK_ARGUMENT: usize = 0x80;
 /// (`evidence/TF-P02-140/amd-qwen4-qsa-head-rows-20261211.md`).
 pub(crate) const QSA_HEAD_ROWS_FROM: usize = 4_096;
 
+/// **The rows a lone Qwen4 prompt's joined words run as one pass** ([`ScheduleEngine::joined_prompt_words`]): four
+/// 256-row words. At a 256-row pass the routed experts' product took 29.4 of a pass's 69.4 ms at 3K positions, about
+/// eight rows an expert, each pass reading every expert it routes to again; four words a pass read them a quarter as
+/// often (`evidence/TF-P02-140/amd-qwen4-joined-prompt-pass-20261211.md`).
+pub(crate) const JOINED_PROMPT_PASS: usize = 1_024;
+
 /// What a masked prompt attention of one chunk reads, for [`qsa_prompt_attention`].
 #[derive(Clone, Copy, Debug)]
 struct QsaPromptRows {
@@ -10203,6 +10209,9 @@ pub struct ScheduleEngine {
     /// **The cut budget of the prompt word being run** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by
     /// its layers): set by the plugin around a lone chunk's `prefill_rows`, `None` otherwise.
     prompt_cut: Option<Duration>,
+    /// **The rows a lone prompt's joined words run as one pass** ([`Self::joined_prompt_words`]): set by the plugin around
+    /// the `prefill_rows` of a group 48 run's joined words, `None` otherwise, when a chunk runs in passes of the plan's.
+    joined_pass: Option<usize>,
     /// **The layers the next pass runs** (`from`, `to`), set by [`Self::prefill_passes`] for a pass it cuts and taken by
     /// the pass whatever it answers; `None` runs every layer.
     segment_next: Option<Segment>,
@@ -12167,6 +12176,7 @@ impl ScheduleEngine {
             #[cfg(test)]
             layer_cut: None,
             prompt_cut: None,
+            joined_pass: None,
             segment_next: None,
             pass_cut: None,
             cut_layer_time: None,
@@ -15756,10 +15766,15 @@ impl ScheduleEngine {
                 "a prompt token is outside the vocabulary",
             ));
         }
+        // **the rows a pass takes**: the plan's, or a lone prompt's joined words' ([`Self::joined_prompt_words`])
+        let pass_rows = self
+            .joined_pass
+            .filter(|rows| *rows <= self.pass)
+            .unwrap_or_else(|| self.chunk());
         // Every position this chunk will dispatch — the padding of its last pass included, see
         // [`admit_prefill`] — is proved to be inside the cache before a single dispatch is built,
         // and the refusal names the position and the capacity.
-        if let Err(refusal) = admit_prefill(self.geometry, base, tokens.len(), self.chunk()) {
+        if let Err(refusal) = admit_prefill(self.geometry, base, tokens.len(), pass_rows) {
             return Err(refused(io::ErrorKind::InvalidInput, refusal.to_string()));
         }
         self.admit_not_pending(self.seat)?;
@@ -15771,8 +15786,8 @@ impl ScheduleEngine {
         // move no bit. A pool with no host store is held to the blocks the seat may map now
         // ([`Self::room_for_reach`]). One pass makes its own room at its own mapping, before
         // anything is written.
-        let reach = prompt_reach(tokens.len(), self.chunk());
-        if reach > prefill_width(tokens.len(), self.chunk()) {
+        let reach = prompt_reach(tokens.len(), pass_rows);
+        if reach > prefill_width(tokens.len(), pass_rows) {
             self.room_for_reach(self.seat, base, base + reach)?;
         }
         let starting = [self.seat];
@@ -15780,7 +15795,7 @@ impl ScheduleEngine {
         // **a lone pass cut at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its
         // layers): the layers it runs within the call's budget, from where a cut of the same call left it; a pass that
         // goes on clears nothing (its first segment did)
-        let cut_segment = if encode.is_none() && tokens.len() <= self.chunk() {
+        let cut_segment = if encode.is_none() && tokens.len() <= pass_rows {
             self.cut_segment_of(tokens, base, decide_next_token)
         } else {
             None
@@ -15794,7 +15809,7 @@ impl ScheduleEngine {
         // the passes written so far: a failure after one is no refusal without effect
         let mut written = 0usize;
         while first < tokens.len() {
-            let width = prefill_width(tokens.len() - first, self.chunk());
+            let width = prefill_width(tokens.len() - first, pass_rows);
             let padded: Vec<usize> = (0..width)
                 .map(|index| tokens[(first + index).min(last)] as usize)
                 .collect();
@@ -15845,6 +15860,28 @@ impl ScheduleEngine {
     /// **Sets the cut budget of the prompt word about to run** (ABI 80), `None` after it.
     pub fn set_prompt_cut(&mut self, budget: Option<Duration>) {
         self.prompt_cut = budget;
+    }
+
+    /// **The words a lone prompt's run joins into one pass** (ABI 72 group 48, the mixed engine's answer to the dense
+    /// engine's `joined_prompt_words`): the plan's pass and [`JOINED_PROMPT_PASS`] rows, where this engine runs a routed
+    /// stream (Qwen4-35B-A3B) whole on one card under the 256-row pass, its buffers cut for the joined pass; `None`
+    /// elsewhere. A row answers the same bits in a pass of either width, alone or packed
+    /// (`plugin::qwen4_card_tests::qwen4_rows_bits_do_not_depend_on_the_prompt_pass`), so the host's chunk grid, its
+    /// prefix cache's grid and the decoders' rounds beside a prompt keep the plan's pass, and a prompt with no decoder
+    /// beside it reads every routed expert's weights once for four times the rows.
+    pub(crate) fn joined_prompt_words(&self) -> Option<(usize, usize)> {
+        let word = self.chunk();
+        (self.shape.stream.is_some()
+            && word == crate::kernels::working::CHUNK_TOKENS
+            && self.pass >= JOINED_PROMPT_PASS
+            && self.tensor.is_none()
+            && self.grid.is_none())
+        .then_some((word, JOINED_PROMPT_PASS))
+    }
+
+    /// **Sets the rows the joined words about to run take a pass** ([`Self::joined_prompt_words`]), `None` after them.
+    pub(crate) fn set_joined_pass(&mut self, rows: Option<usize>) {
+        self.joined_pass = rows;
     }
 
     /// **Gives up the prompt pass a cut left on `seat`** (ABI 80): a word moved the seat, so its next prompt pass runs
@@ -35882,5 +35919,113 @@ mod seat_record_tests {
             ..shape
         };
         assert_eq!(super::one_budget_seat_record_bytes(&dense, true), None);
+    }
+}
+
+#[cfg(test)]
+mod qsa_prompt_attention_tests {
+    use super::{
+        FLASH_MASK_ARGUMENT, Program, QSA_HEAD_ROWS_FROM, QsaPromptRows,
+        attention_flash_wide_arguments, qsa_prompt_attention,
+    };
+    use crate::kernels::chunk::RowVa;
+
+    /// Qwen4-35B-A3B's attention: sixteen query heads over two key heads of 256, a query row 16 x 256 halves.
+    fn rows(first: usize, count: usize) -> QsaPromptRows {
+        QsaPromptRows {
+            output: 0x10_0000_0000,
+            query: 0x20_0000_0000,
+            keys: 0x30_0000_0000,
+            values: 0x40_0000_0000,
+            first,
+            count,
+            block_row: RowVa::flat(0x50_0000_0000),
+            masks: 0x60_0000_0000,
+            words: 33,
+            row_bytes: 16 * 256 * 2,
+            heads_q: 16,
+            heads_kv: 2,
+        }
+    }
+
+    /// The one grouped dispatch the chunk's rows from `from` on would be, `count` of them.
+    fn grouped(rows: QsaPromptRows, from: usize, count: usize) -> Vec<(usize, u64)> {
+        let at = from as u64;
+        let mut arguments = attention_flash_wide_arguments(
+            rows.output + at * rows.row_bytes,
+            rows.query + at * rows.row_bytes,
+            rows.keys,
+            rows.values,
+            rows.first + from,
+            0,
+            count,
+            rows.block_row,
+        );
+        arguments.push((
+            FLASH_MASK_ARGUMENT,
+            rows.masks + at * (rows.words * 4) as u64,
+        ));
+        arguments.push((FLASH_MASK_ARGUMENT + 8, rows.words as u64));
+        arguments
+    }
+
+    /// **A chunk straddling [`QSA_HEAD_ROWS_FROM`] is two dispatches over its own rows**: the rows before the cut are
+    /// the grouped program's dispatch of those rows alone (its rows, strides and masks where one grouped dispatch of the
+    /// whole chunk reads them), and the rows from the cut on are the head-rows program's, its output, query and masks
+    /// moved by the shallow rows and its first position the cut. A chunk wholly on one side is one dispatch.
+    #[test]
+    fn a_chunk_straddling_the_cut_is_the_grouped_dispatch_of_its_shallow_rows_and_the_head_rows_of_the_rest()
+     {
+        let first = QSA_HEAD_ROWS_FROM - 96;
+        let chunk = rows(first, 256);
+        let plan = qsa_prompt_attention(chunk);
+        assert_eq!(plan.len(), 2);
+        // the shallow rows: one grouped dispatch's arguments with its count cut to them
+        let whole = grouped(chunk, 0, 256);
+        let shallow = grouped(chunk, 0, 96);
+        assert_eq!(plan[0].program, Program::AttentionFlashWideQ16Kv2);
+        assert_eq!(plan[0].arguments, shallow);
+        for ((slot, value), (whole_slot, whole_value)) in shallow.iter().zip(&whole) {
+            assert_eq!(slot, whole_slot);
+            if *slot != 56 {
+                assert_eq!(value, whole_value, "argument at {slot:#x}");
+            }
+        }
+        assert_eq!(plan[0].workgroups, (96_usize.div_ceil(16) * 16 / 8) as u32);
+        // the deep rows: the head-rows program from the cut on
+        assert_eq!(plan[1].program, Program::AttentionHeadRowsQ16Kv2);
+        let deep = &plan[1].arguments;
+        assert_eq!(*deep, grouped(chunk, 96, 160));
+        let argument = |slot: usize| {
+            deep.iter()
+                .find(|(at, _)| *at == slot)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(argument(0), Some(chunk.output + 96 * 16 * 256 * 2));
+        assert_eq!(argument(8), Some(chunk.query + 96 * 16 * 256 * 2));
+        assert_eq!(argument(16), Some(chunk.keys));
+        assert_eq!(argument(24), Some(chunk.values));
+        assert_eq!(argument(48), Some(QSA_HEAD_ROWS_FROM as u64));
+        assert_eq!(argument(56), Some(160));
+        assert_eq!(
+            argument(FLASH_MASK_ARGUMENT),
+            Some(chunk.masks + 96 * 33 * 4)
+        );
+        assert_eq!(argument(FLASH_MASK_ARGUMENT + 8), Some(33));
+        assert_eq!(plan[1].workgroups, (160 / 2 * 2) as u32);
+        assert!(plan.iter().all(|dispatch| dispatch.barrier));
+
+        // wholly before the cut: the one grouped dispatch; wholly past it: the head rows alone
+        let before = qsa_prompt_attention(rows(0, 256));
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].program, Program::AttentionFlashWideQ16Kv2);
+        assert_eq!(before[0].arguments, grouped(rows(0, 256), 0, 256));
+        let past = qsa_prompt_attention(rows(QSA_HEAD_ROWS_FROM, 256));
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].program, Program::AttentionHeadRowsQ16Kv2);
+        assert_eq!(
+            past[0].arguments,
+            grouped(rows(QSA_HEAD_ROWS_FROM, 256), 0, 256)
+        );
     }
 }

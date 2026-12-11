@@ -483,7 +483,7 @@ fn qwen4_scores_timing_diagnostic() {
             rows,
             stride,
         );
-        runner.submit(&[one.clone()]).expect("warm");
+        runner.submit(std::slice::from_ref(&one)).expect("warm");
         let runs = 20;
         let plan: Vec<Dispatch> = (0..runs).map(|_| one.clone()).collect();
         let mut best = f64::MAX;

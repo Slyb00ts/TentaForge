@@ -509,6 +509,112 @@ fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes() {
     executor::reset();
 }
 
+/// Positions each seat's prompt of [`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`] takes: two joined passes and a
+/// tail of 552 (its rows past 2,051 select their blocks), two joined passes whole, a joined pass and a tail of 76, two
+/// joined passes and a tail of 52, a joined pass of three words and a tail of 32, and less than one 256-row word.
+const PASS_PROMPTS: [usize; 6] = [2_600, 2_048, 1_100, 2_100, 800, 200];
+
+/// **A Qwen4 row's bits do not depend on the prompt pass**: a lone prompt's group 48 run joins its 256-row words four a
+/// pass (`ScheduleEngine::joined_prompt_words`, 1,024 rows), and every row answers what its words' own `prefill_rows`
+/// calls answer. Six seats' prompts of 200 to 2,600 tokens are each prefilled one 256-token chunk a call and stepped
+/// [`STEPS`] greedy tokens, every row kept; then each seat is cut back, its prompt prefilled in one `prefill_chunk_run`
+/// word of the same chunks, and the same steps run. Every prompt row and every decode row after it is the chunk-a-call
+/// run's, bit for bit: the routed experts' product, the delta rule over its 16-position grid, the sparse indexer's
+/// selection and the attention answer a row by its own position and its seat's state, never by the pass that holds it.
+/// The runs' times are printed beside the calls'.
+///
+/// **Mutation caught:** the sparse attention hiding a key by `-inf` rather than the finite start of a row's maximum
+/// (the 2,100-token prompt's last row is NaN one chunk a call, and a 1,024-row pass's rows differ from it).
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let context = 4_096_u64;
+    let Some(mut loaded) = load(None, context) else {
+        return;
+    };
+    let chunk = crate::kernels::working::CHUNK_TOKENS;
+    // a long prompt: the questions' tokens one after another, from the slot's own question on
+    let prompts: Vec<Vec<u32>> = PASS_PROMPTS
+        .iter()
+        .enumerate()
+        .map(|(slot, length)| {
+            (0..)
+                .flat_map(|at| loaded.prompts[(slot + at) % SEATS].clone())
+                .take(*length)
+                .collect()
+        })
+        .collect();
+    let mut prompt_differing = 0;
+    let mut decode_differing = 0;
+    for (slot, prompt) in prompts.iter().enumerate() {
+        // ---- one chunk a call, its greedy tokens kept ------------------------------------------
+        loaded.side.release(slot as u32);
+        loaded.host.fresh_seat(&loaded.text, slot as u32, context);
+        let began = std::time::Instant::now();
+        let mut last = Vec::new();
+        for (at, tokens) in prompt.chunks(chunk).enumerate() {
+            last = loaded.chunk_call(&[(
+                slot,
+                (at * chunk) as u64,
+                tokens.to_vec(),
+                prompt.len() as u64,
+            )]);
+        }
+        let calls = began.elapsed();
+        let narrow = last.into_iter().next().expect("the prompt's row");
+        assert!(
+            narrow.iter().all(|value| value.is_finite()),
+            "a row of numbers: slot {slot}, {} tokens",
+            prompt.len()
+        );
+        let mut token = argmax(&narrow);
+        let mut tokens = Vec::with_capacity(STEPS);
+        let mut narrow_steps = Vec::with_capacity(STEPS);
+        for step in 0..STEPS {
+            tokens.push(token);
+            let row = loaded
+                .steps(&[(slot, token, (prompt.len() + step) as u64)])
+                .into_iter()
+                .next()
+                .expect("a row");
+            token = argmax(&row);
+            narrow_steps.push(row);
+        }
+        // ---- one run, its words joined -----------------------------------------------------------
+        let began = std::time::Instant::now();
+        let joined = loaded.prompt_run(slot, prompt);
+        let run = began.elapsed();
+        let prompt_rows = differing(&joined, &narrow);
+        let decode_rows: usize = tokens
+            .iter()
+            .enumerate()
+            .map(|(step, token)| {
+                let row = loaded
+                    .steps(&[(slot, *token, (prompt.len() + step) as u64)])
+                    .into_iter()
+                    .next()
+                    .expect("a row");
+                differing(&row, &narrow_steps[step])
+            })
+            .sum();
+        println!(
+            "qwen4 pass-width slot={slot} length={} tokens={tokens:?} calls_ms={:.1} run_ms={:.1} \
+             prompt_differing={prompt_rows} decode_differing={decode_rows}",
+            prompt.len(),
+            calls.as_secs_f64() * 1e3,
+            run.as_secs_f64() * 1e3,
+        );
+        prompt_differing += prompt_rows;
+        decode_differing += decode_rows;
+    }
+    assert_eq!(prompt_differing, 0, "a prompt row of a joined run");
+    assert_eq!(decode_differing, 0, "a decode row after a joined run");
+    drop(loaded);
+    executor::reset();
+}
+
 /// Decode steps of eight rows [`qwen4_rows_under_the_acquire_walk_are_the_rows_with_every_acquire_kept`] compares, then lone steps.
 const GUARD_STEPS: usize = 64;
 const GUARD_LONE_STEPS: usize = 8;
