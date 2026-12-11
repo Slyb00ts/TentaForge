@@ -898,16 +898,18 @@ impl PassAttention<'_> {
                         ring.is_none()
                             && first_split == 0
                             && layer.split() == (split, splits)
-                            && layer.records().len() / 4
-                                >= paged_flash_split::split_workspace_floats(
-                                    rows as usize,
-                                    1,
-                                    head_dim,
-                                    held,
-                                    fd.plan.accumulate,
-                                )
+                            && layer.records().is_some_and(|records| {
+                                records.len() / 4
+                                    >= paged_flash_split::split_workspace_floats(
+                                        rows as usize,
+                                        1,
+                                        head_dim,
+                                        held,
+                                        fd.plan.accumulate,
+                                    )
+                            })
                     });
-                    let staged_work = staged_run.map(|layer| layer.records());
+                    let staged_work = staged_run.and_then(|layer| layer.records());
                     let work: &DeviceBuffer = staged_work.as_ref().unwrap_or(flash_work);
                     let group = paged_flash_split::prompt_head_group(
                         target,

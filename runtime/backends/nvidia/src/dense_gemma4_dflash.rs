@@ -420,6 +420,9 @@ enum CaptureTo {
     /// **A narrow pass's `f32` taps packed in prompt slot `slot` from its `f32` row `row`** (a waiting narrow append's,
     /// copied there from the narrow capture behind its pass): each tap at the slot's tap stride, `row` rows in.
     Packed { slot: usize, row: usize },
+    /// **Nowhere**: a prompt pass whose every seat is left out of drafting (`DraftContexts::leave_out`) captures nothing
+    /// and takes no slot, so a long prompt that drafts nothing maps no slot out of `P` beside its staging windows.
+    Nothing,
 }
 
 /// **An append that waits for the drafter's next use**: its slot (whose positions and items are on the card), its first
@@ -1156,12 +1159,16 @@ impl Gemma4Drafter {
             + (self.spare_slots(true).len() * self.slot_stride) as u64
     }
 
-    /// **`seat`'s request drafts nothing (`out`), or its next may again** (`DraftContexts::leave_out`, `take_in`).
-    pub(crate) fn leave_out(&mut self, seat: usize, out: bool) {
+    /// **`seat`'s request drafts nothing (`out`), or its next may again** (`DraftContexts::leave_out`, `take_in`): a seat
+    /// left out is released as [`Self::release`] releases it, its waiting appends dropped.
+    pub(crate) fn leave_out(&mut self, seat: usize, out: bool) -> bool {
         if out {
-            self.contexts.leave_out(seat);
+            self.verifying.remove(&seat);
+            self.asked_once.remove(&seat);
+            self.drop_waiting(seat);
+            self.contexts.leave_out(seat)
         } else {
-            self.contexts.take_in(seat);
+            self.contexts.take_in(seat)
         }
     }
 
@@ -1472,6 +1479,7 @@ impl Gemma4Drafter {
         let words = rows * d as u32;
         let narrow = narrow_rows(self.capture_rows);
         let slot = match self.capture_to {
+            CaptureTo::Nothing => return Ok(()),
             CaptureTo::Slot { slot, .. } => slot,
             CaptureTo::Narrow if rows as usize <= narrow => {
                 let to = self
@@ -1584,6 +1592,13 @@ impl Gemma4Drafter {
     pub(crate) fn before_pass(&mut self, stream: &Stream, rows: &[StepRow], prompt: bool) -> R<()> {
         self.defer = false;
         if prompt {
+            if rows
+                .iter()
+                .all(|row| self.contexts.left_out(row.slot as usize))
+            {
+                self.capture_to = CaptureTo::Nothing;
+                return Ok(());
+            }
             let slot = self.free_slot(stream)?;
             self.capture_to = CaptureTo::Slot { slot, waits: true };
             return Ok(());
@@ -2113,6 +2128,9 @@ impl Gemma4Drafter {
         (positions, items): (&DeviceView<'_>, &DeviceBuffer),
         spans: &[LayerItems],
     ) -> R<()> {
+        if capture == CaptureTo::Nothing {
+            return Err(refused("an append of a pass that captured nothing"));
+        }
         let d = self.shape.model_dim;
         let w = &self.work;
         let rows = m as usize;
@@ -2141,6 +2159,7 @@ impl Gemma4Drafter {
                     )?;
                     self.product(stream, matrix, Arg::View(&input), Arg::Ptr(target), m)?;
                 }
+                CaptureTo::Nothing => {}
             }
             if index > 0 {
                 self.add(stream, &w.accumulated, &w.part, m * d as u32)?;

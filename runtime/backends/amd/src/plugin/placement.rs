@@ -2153,7 +2153,7 @@ mod tests {
             small,
             256,
         );
-        assert!(pass < 2_048, "the small card's pass is halved: {pass}");
+        assert!(pass < 8 * 256, "the small card's pass is halved: {pass}");
         assert_eq!(
             runs((256, 256), small),
             (pass / 256 > 1).then_some(pass / 256)

@@ -561,10 +561,9 @@ impl StepEngine for NvidiaStreamEngine {
             .is_none_or(|drafter| drafter.back_promised(promised))
     }
 
-    fn drafter_leave_out(&mut self, seat: usize, out: bool) {
-        if let Some(drafter) = self.shared_drafter_mut() {
-            drafter.leave_out(seat, out);
-        }
+    fn drafter_leave_out(&mut self, seat: usize, out: bool) -> bool {
+        self.shared_drafter_mut()
+            .is_some_and(|drafter| drafter.leave_out(seat, out))
     }
 
     fn drafter_spare_context_bytes(&self) -> u64 {

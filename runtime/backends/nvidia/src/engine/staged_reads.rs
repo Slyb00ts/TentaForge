@@ -27,6 +27,8 @@ use tenta_pool_runtime::staged_pass::{StagedPart, StagedPassPlan, StagedPassShap
 
 use super::{EngineError, R, fail};
 use crate::driver::{Card, DeviceBuffer, Event, GrowableBuffer, PinnedBuffer, Stream};
+use crate::emitter::kernels::paged_flash_decode;
+use crate::kernel::Target;
 
 /// **The windows a staged pass takes in turn** (a window one split of the longest row): the copy stream runs up to 15
 /// parts ahead of the attention, so a full layer's first parts are copied while the sliding layers before it run.
@@ -50,6 +52,77 @@ pub(crate) struct StagedSource {
     pub(crate) values_at: usize,
 }
 
+/// **What the windows are sized by at their map**: the full lane's key heads and the card's split rule (a window holds one
+/// split of the longest row a seat's prompt reaches), the query heads, one row's record of one head and one split in bytes,
+/// and the rows of a pass whose records the windows keep.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StagingShape {
+    pub(crate) target: Target,
+    pub(crate) kv_heads: u32,
+    pub(crate) q_heads: u32,
+    pub(crate) record_bytes: usize,
+    pub(crate) rows: usize,
+}
+
+/// **How a staged prompt's windows are cut to the room `P` leaves**: its query heads attended in `groups` groups (the
+/// records hold one group's; each group stages the history again) through `windows` windows (at most
+/// [`STAGED_WINDOWS`]: fewer only shorten how far the copy stream runs ahead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StagingCut {
+    pub(crate) groups: u32,
+    pub(crate) windows: usize,
+}
+
+impl StagingCut {
+    /// Every head in one group, through every window.
+    pub(crate) const WHOLE: Self = Self {
+        groups: 1,
+        windows: STAGED_WINDOWS,
+    };
+}
+
+/// **[`StagedWindows::sized`] before its granules**: the slots a window takes, the windows' bytes and the records' bytes of a
+/// prompt reaching `reach` positions, cut by `cut`, for windows of `slot_bytes` a slot and at most `most_slots` slots.
+fn staging_sizes(
+    shape: &StagingShape,
+    (slot_bytes, most_slots): (usize, u32),
+    reach: usize,
+    cut: StagingCut,
+) -> (u32, usize, usize) {
+    let StagingShape {
+        target,
+        kv_heads,
+        q_heads,
+        record_bytes,
+        rows,
+    } = *shape;
+    let reach = u32::try_from(reach).unwrap_or(u32::MAX).max(1);
+    let split = paged_flash_decode::paged_flash_decode_effective_split(target, kv_heads, reach);
+    let slots = (split / 16).clamp(1, most_slots.max(1));
+    let splits = reach
+        .div_ceil(paged_flash_decode::paged_flash_decode_split_positions(target, kv_heads).max(1))
+        .clamp(
+            1,
+            paged_flash_decode::paged_flash_decode_max_splits(target, kv_heads).max(1),
+        );
+    let heads = q_heads.div_ceil(cut.groups.max(1)) as usize;
+    let windows = 2 * cut.windows.clamp(1, STAGED_WINDOWS) * slots as usize * slot_bytes;
+    (
+        slots,
+        windows,
+        rows * heads * splits as usize * record_bytes,
+    )
+}
+
+/// `len` rounded up to whole granules of `granule`.
+const fn whole_granules(len: usize, granule: usize) -> usize {
+    if granule == 0 {
+        len
+    } else {
+        len.div_ceil(granule) * granule
+    }
+}
+
 /// **The plan of the pass in flight**: the lane it stages, the split its parts were cut for, the first staged id and
 /// the plan.
 struct StagedPlan {
@@ -69,8 +142,16 @@ pub(crate) struct StagedWindows {
     /// windows.
     records: GrowableBuffer,
     mapped: bool,
+    /// The slots a window takes as mapped now (the reach's split), at most `most_slots`.
     slots: u32,
+    /// The windows mapped now, at most [`STAGED_WINDOWS`].
+    count: usize,
+    /// The slots of the window's longest row, the reservation's.
+    most_slots: u32,
+    /// The records' bytes mapped now (every head of a group's, at the reach's most splits).
+    records_len: usize,
     slot_bytes: usize,
+    shape: StagingShape,
     /// The staged pass's table row (`max_blocks` entries).
     table: DeviceBuffer,
     table_bytes: Vec<u8>,
@@ -83,15 +164,16 @@ pub(crate) struct StagedWindows {
 }
 
 impl StagedWindows {
-    /// **Windows of `slots` slots of `slot_bytes` a side** and `records_bytes` of split records, reserved, not mapped
-    /// (mapped while a seat is promised past the card), and a table row of `max_blocks` entries.
+    /// **Windows of at most `slots` slots of `slot_bytes` a side** and at most `records_bytes` of split records, reserved,
+    /// not mapped (mapped while a seat is promised past the card, as large as its reach asks), and a table row of
+    /// `max_blocks` entries.
     ///
     /// # Errors
     /// A driver refusal.
     pub(crate) fn new(
         card: &Arc<Card>,
         (slots, slot_bytes): (u32, usize),
-        records_bytes: usize,
+        (records_bytes, shape): (usize, StagingShape),
         max_blocks: usize,
     ) -> R<Self> {
         let bytes = 2 * STAGED_WINDOWS * slots as usize * slot_bytes;
@@ -103,7 +185,11 @@ impl StagedWindows {
                 .map_err(fail)?,
             mapped: false,
             slots,
+            count: STAGED_WINDOWS,
+            most_slots: slots,
+            records_len: 0,
             slot_bytes,
+            shape,
             table: super::zeros(card, 4 * max_blocks.max(1))?,
             table_bytes: Vec::new(),
             copy: card
@@ -116,14 +202,39 @@ impl StagedWindows {
         })
     }
 
-    /// The bytes the windows and the records take mapped (a record of `P`).
-    pub(crate) fn bytes(&self) -> u64 {
-        (self.windows.reserved() + self.records.reserved()) as u64
+    /// **The windows a prompt reaching `reach` positions stages through, cut by `cut`**: the slots a window takes (one
+    /// split of its longest row: a row's split grows with its length), the windows' bytes and the records' bytes (a
+    /// group's heads at the most splits any of its passes cuts its rows into, the rule's cap or its splits of the finest
+    /// split, whichever is fewer).
+    fn sized(&self, reach: usize, cut: StagingCut) -> (u32, usize, usize) {
+        let (slots, windows, records) =
+            staging_sizes(&self.shape, (self.slot_bytes, self.most_slots), reach, cut);
+        (
+            slots,
+            whole_granules(windows, self.windows.granule()).min(self.windows.reserved()),
+            whole_granules(records, self.records.granule()).min(self.records.reserved()),
+        )
+    }
+
+    /// **The bytes a prompt reaching `reach` positions maps**, cut by `cut` (a record of `P`).
+    pub(crate) fn bytes(&self, reach: usize, cut: StagingCut) -> u64 {
+        let (_, windows, records) = self.sized(reach, cut);
+        (windows + records) as u64
     }
 
     /// The bytes mapped now.
     pub(crate) fn mapped_bytes(&self) -> u64 {
-        if self.mapped { self.bytes() } else { 0 }
+        if self.mapped {
+            (self.windows.mapped_bytes() + self.records.mapped_bytes()) as u64
+        } else {
+            0
+        }
+    }
+
+    /// **Whether the windows mapped now stage a prompt reaching `reach` positions** at most as finely cut as `cut`.
+    pub(crate) fn holds(&self, reach: usize, cut: StagingCut) -> bool {
+        let (slots, _, records) = self.sized(reach, cut);
+        self.mapped && self.slots >= slots && self.records_len >= records
     }
 
     /// **Charges every later map to `account`** (the workspace's account of the card's ledger, `P`).
@@ -132,27 +243,33 @@ impl StagedWindows {
         self.records.charge_later_maps(Arc::clone(account));
     }
 
-    /// **Maps the windows**: `false` with nothing mapped where `P` or the card cannot back them now.
+    /// **Maps the windows for a prompt reaching `reach` positions**, cut by `cut` ([`Self::sized`]): `false` with nothing
+    /// mapped where `P` or the card cannot back them now. Windows mapped smaller are given back first.
     ///
     /// # Errors
     /// A driver refusal that is not for room.
-    pub(crate) fn map(&mut self) -> R<bool> {
-        if self.mapped {
+    pub(crate) fn map(&mut self, reach: usize, cut: StagingCut) -> R<bool> {
+        if self.holds(reach, cut) && self.count >= cut.windows.clamp(1, STAGED_WINDOWS) {
             return Ok(true);
         }
+        self.unmap()?;
+        let (slots, windows_len, records_len) = self.sized(reach, cut);
         let short = |refused: &crate::driver::DriverError| {
             refused.is_budget_short()
                 || refused.name == crate::driver::ROOM_PRECHECK_SHORT
                 || refused.code == crate::driver::ffi::CUDA_ERROR_OUT_OF_MEMORY
         };
-        match self.windows.map(0, self.windows.reserved()) {
+        match self.windows.map(0, windows_len) {
             Ok(_) => {}
             Err(refused) if short(&refused) => return Ok(false),
             Err(refused) => return Err(fail(refused)),
         }
-        match self.records.map(0, self.records.reserved()) {
+        match self.records.map(0, records_len.max(4)) {
             Ok(_) => {
                 self.mapped = true;
+                self.slots = slots;
+                self.count = cut.windows.clamp(1, STAGED_WINDOWS);
+                self.records_len = records_len;
                 Ok(true)
             }
             Err(refused) => {
@@ -180,6 +297,7 @@ impl StagedWindows {
         self.copy.synchronize().map_err(fail)?;
         self.pass = None;
         self.mapped = false;
+        self.records_len = 0;
         let windows = self
             .windows
             .unmap(0, self.windows.reserved())
@@ -213,7 +331,7 @@ impl StagedWindows {
             split_blocks: split / positions_a_block,
             splits,
             window_slots: self.slots,
-            windows: STAGED_WINDOWS,
+            windows: self.count,
         };
         match staged_pass(entries, written_from, shape) {
             Ok(Some(plan)) => {
@@ -302,17 +420,22 @@ impl StagedLayer<'_> {
         &self.windows.table
     }
 
-    /// **The split records a staged run writes and combines** (every query head's records of the pass's rows at the
-    /// window's most splits): one head group attends each part, so the stored history is staged once a layer.
-    pub(crate) fn records(&self) -> DeviceBuffer {
-        self.windows.records.buffer()
+    /// **The split records a staged run writes and combines** (a head group's records of the pass's rows at the reach's
+    /// most splits, as mapped): one head group attends each part, so the stored history is staged once a group.
+    pub(crate) fn records(&self) -> Option<DeviceBuffer> {
+        self.windows
+            .records
+            .buffer()
+            .alias(0, self.windows.records_len)
+            .ok()
     }
 
     /// **The tier the staged launches read**: the windows' keys and values, the first staged id and the pitch of a slot's
     /// rows in elements (the layer's key heads alone).
     pub(crate) fn tier(&self) -> (u64, u64, u32, u32) {
         let base = self.windows.windows.buffer().address();
-        let half = (STAGED_WINDOWS * self.windows.slots as usize * self.windows.slot_bytes) as u64;
+        let half =
+            (self.windows.count * self.windows.slots as usize * self.windows.slot_bytes) as u64;
         (
             base,
             base + half,
@@ -340,7 +463,7 @@ impl StagedLayer<'_> {
             .wait_event(&windows.released[window])
             .map_err(fail)?;
         let buffer = windows.windows.buffer();
-        let half = STAGED_WINDOWS * windows.slots as usize * windows.slot_bytes;
+        let half = windows.count * windows.slots as usize * windows.slot_bytes;
         let StagedSource {
             width,
             pitch,
@@ -398,5 +521,71 @@ impl Drop for StagedWindows {
             eprintln!("tenta-backend-nvidia staged_windows_unmap=refused refusal={refused:?}");
         }
         self.windows.detach_account();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STAGED_WINDOWS, StagingCut, StagingShape, staging_sizes, whole_granules};
+    use crate::kernel::Target;
+
+    /// Gemma 4 31B's full lane on sm_86: four key heads of 512, 32 query heads, records of 1,040 bytes (half columns), a
+    /// 256-row floor, windows of 512 slots of 64 KiB at most (the 262,400-position window's split of 8,192).
+    const SHAPE: StagingShape = StagingShape {
+        target: Target::Sm86,
+        kv_heads: 4,
+        q_heads: 32,
+        record_bytes: 1_040,
+        rows: 256,
+    };
+    const SLOTS: (usize, u32) = (65_536, 512);
+    const GRANULE: usize = 2 << 20;
+
+    fn mapped(reach: usize, cut: StagingCut) -> usize {
+        let (_, windows, records) = staging_sizes(&SHAPE, SLOTS, reach, cut);
+        whole_granules(windows, GRANULE) + whole_granules(records, GRANULE)
+    }
+
+    /// **The windows follow the prompt's reach, the cuts the room** (the 3090's served 31B beside its drafter, the
+    /// figures its lines printed): the whole window's 1,482,686,464 bytes, a 32K prompt's 543,162,368 whole and
+    /// 169,869,312 in four groups through eight windows, an 8K prompt's 316,669,952 whole and 176,160,768 in two groups.
+    /// A row's split grows with its length, so a window takes the reach's split, and the records the most splits any of
+    /// its passes cuts (48 from 12,288 positions). **Mutation.** Size the windows by the window's longest row again: the
+    /// 32K's whole map is 1,482,686,464 bytes.
+    #[test]
+    fn the_windows_follow_the_prompts_reach_and_the_cuts_the_room() {
+        assert_eq!(mapped(262_400, StagingCut::WHOLE), 1_482_686_464);
+        assert_eq!(mapped(32_955, StagingCut::WHOLE), 543_162_368);
+        assert_eq!(
+            mapped(
+                32_955,
+                StagingCut {
+                    groups: 4,
+                    windows: 8
+                }
+            ),
+            169_869_312
+        );
+        assert_eq!(mapped(8_419, StagingCut::WHOLE), 316_669_952);
+        assert_eq!(
+            mapped(
+                8_419,
+                StagingCut {
+                    groups: 2,
+                    windows: STAGED_WINDOWS
+                }
+            ),
+            176_160_768
+        );
+        let (slots, ..) = staging_sizes(&SHAPE, SLOTS, 32_955, StagingCut::WHOLE);
+        assert_eq!(slots, 64, "a 32K row's split is 1,024 positions");
+        let (slots, ..) = staging_sizes(&SHAPE, SLOTS, 8_419, StagingCut::WHOLE);
+        assert_eq!(slots, 16, "an 8K row's split is 256 positions");
+        let (_, _, records) = staging_sizes(&SHAPE, SLOTS, 12_288, StagingCut::WHOLE);
+        assert_eq!(
+            records,
+            256 * 32 * 48 * 1_040,
+            "48 splits from 12,288 positions"
+        );
     }
 }

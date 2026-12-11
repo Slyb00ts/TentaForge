@@ -218,21 +218,39 @@ pub(crate) trait StepEngine {
     fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
         Ok(0)
     }
-    /// **The staging windows' bytes** of a store read in place (ADR-0069 amendment of 2026-12-09): zero for an engine
-    /// that stages nothing.
-    fn staging_windows_bytes(&self) -> u64 {
+    /// **The staging windows' bytes for a prompt reaching `reach` positions** of a store read in place, cut by `cut`
+    /// (ADR-0069 amendment of 2026-12-09): zero for an engine that stages nothing.
+    fn staging_windows_bytes(
+        &self,
+        _reach: usize,
+        _cut: crate::engine::staged_reads::StagingCut,
+    ) -> u64 {
         0
+    }
+    /// Whether the staging windows mapped now stage a prompt reaching `reach` positions, at most as finely cut as
+    /// `cut`.
+    fn staging_windows_hold(
+        &self,
+        _reach: usize,
+        _cut: crate::engine::staged_reads::StagingCut,
+    ) -> bool {
+        true
     }
     /// The staging windows' bytes mapped now, a record of `P` beside the blocks (zero with none).
     fn staging_windows_mapped(&self) -> u64 {
         0
     }
-    /// **Maps the staging windows**, all or nothing; `false` where `P` or the card cannot back them (the passes then read
-    /// the store in place).
+    /// **Maps the staging windows for a prompt reaching `reach` positions**, cut by `cut`, all or nothing
+    /// (windows mapped smaller given back first); `false` where `P` or the card cannot back them (the passes then
+    /// read the store in place).
     ///
     /// # Errors
     /// A driver refusal that is not for room.
-    fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+    fn map_staging_windows(
+        &mut self,
+        _reach: usize,
+        _cut: crate::engine::staged_reads::StagingCut,
+    ) -> Result<bool, EngineError> {
         Ok(false)
     }
     /// **Unmaps the staging windows** after the card's work, answering the bytes given back to `P`.
@@ -1280,8 +1298,11 @@ pub(crate) trait StepEngine {
         0
     }
     /// **`seat`'s request drafts nothing (`out`), or its next may again** (`DraftContexts::leave_out`, `take_in`): a
-    /// drafter's context never costs a request its promise. Nothing for an engine whose drafter holds no context pool.
-    fn drafter_leave_out(&mut self, _seat: usize, _out: bool) {}
+    /// drafter's context never costs a request its promise, nor a staged prompt its windows. Answers whether the seat's
+    /// state changed; nothing for an engine whose drafter holds no context pool.
+    fn drafter_leave_out(&mut self, _seat: usize, _out: bool) -> bool {
+        false
+    }
     /// **The drafter's context extents no block holds, given back to `P`** (a room road's give): the bytes.
     ///
     /// # Errors
@@ -3517,6 +3538,34 @@ impl<E: StepEngine> ServedModel<E> {
             self.staging_prompts.insert(seat);
             let writes = [(seat, self.seats.held(seat))];
             self.take_staging_windows(true, &writes, 0)?;
+            // **a staged prompt's windows come before its drafting** (prefill first): where `P` lacks them beside the
+            // seat's drafter context, the request drafts nothing (`DraftContexts::leave_out`), the context's room goes
+            // back and the windows are asked again (the 3090's 8K beside the 31B's drafter: 14.3 s in place where the
+            // same `P` without the drafter staged it in 7.0 s); where they still lack it the seat drafts again. Only on an
+            // engine that stages, and only for a seat whose prompt starts at zero (no attached prefix), whose context its
+            // first pass opens afresh, so taking it back in loses nothing; not the pool warm-up's seat, which measures its
+            // draft and verify passes
+            if self.engine.staging_windows_mapped() == 0
+                && self.engine.staging_windows_bytes(
+                    positions as usize,
+                    crate::engine::staged_reads::StagingCut::WHOLE,
+                ) > 0
+                && self.seats.held(seat) == 0
+                && self.warm_up_seat != Some(seat)
+                && self.engine.drafter_leave_out(seat, true)
+            {
+                let _ = self.give_back_spare_drafter_records();
+                let _ = self.hold_promises();
+                self.take_staging_windows(false, &writes, 0)?;
+                if self.engine.staging_windows_mapped() > 0 {
+                    eprintln!(
+                        "tenta-backend-nvidia drafter_left_out seat={seat} positions={positions} reason=its-windows-lack-room"
+                    );
+                } else {
+                    self.engine.drafter_leave_out(seat, false);
+                    let _ = self.hold_promises();
+                }
+            }
         }
         // streaming key/value rings a promise taken back (refused, or the warm-up's whole window given back) no longer needs go back to `P`
         let _ = self.drop_unused_rings();
@@ -6804,8 +6853,20 @@ mod tests {
             Ok(freed)
         }
 
-        fn staging_windows_bytes(&self) -> u64 {
+        fn staging_windows_bytes(
+            &self,
+            _reach: usize,
+            _cut: crate::engine::staged_reads::StagingCut,
+        ) -> u64 {
             self.staging_bytes
+        }
+
+        fn staging_windows_hold(
+            &self,
+            _reach: usize,
+            _cut: crate::engine::staged_reads::StagingCut,
+        ) -> bool {
+            self.staging_mapped
         }
 
         fn staging_windows_mapped(&self) -> u64 {
@@ -6816,7 +6877,11 @@ mod tests {
             }
         }
 
-        fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+        fn map_staging_windows(
+            &mut self,
+            _reach: usize,
+            _cut: crate::engine::staged_reads::StagingCut,
+        ) -> Result<bool, EngineError> {
             self.staging_mapped = true;
             self.staging_maps += 1;
             Ok(true)

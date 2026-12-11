@@ -2502,8 +2502,8 @@ impl KvStreamSide {
         self.streaming.as_ref()?.read_in_place(layer)
     }
 
-    /// **Opens the staging windows of a store read in place**: `slots` slots of `slot_bytes` a window and `records_bytes`
-    /// of split records, reserved and not mapped, their later maps charged to `account` where given, with a table row of
+    /// **Opens the staging windows of a store read in place**: at most `slots` slots of `slot_bytes` a window and
+    /// `records_bytes` of split records, reserved and not mapped (mapped as `shape` sizes a seat's reach), their later maps charged to `account` where given, with a table row of
     /// `max_blocks` entries.
     ///
     /// # Errors
@@ -2512,7 +2512,7 @@ impl KvStreamSide {
         &mut self,
         card: &Arc<Card>,
         (slots, slot_bytes, max_blocks): (u32, usize, usize),
-        records_bytes: usize,
+        records: (usize, super::staged_reads::StagingShape),
         account: Option<&Arc<Account>>,
     ) -> R<()> {
         if !self.reads_in_place() {
@@ -2523,7 +2523,7 @@ impl KvStreamSide {
         let mut windows = super::staged_reads::StagedWindows::new(
             card,
             (slots, slot_bytes),
-            records_bytes,
+            records,
             max_blocks,
         )?;
         if let Some(account) = account {

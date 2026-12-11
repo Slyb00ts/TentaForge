@@ -1676,10 +1676,25 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn staging_windows_bytes(&self) -> u64 {
+    fn staging_windows_bytes(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> u64 {
         match self {
-            Self::Dense(engine) => StepEngine::staging_windows_bytes(&**engine),
+            Self::Dense(engine) => StepEngine::staging_windows_bytes(&**engine, reach, cut),
             _ => 0,
+        }
+    }
+
+    fn staging_windows_hold(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> bool {
+        match self {
+            Self::Dense(engine) => StepEngine::staging_windows_hold(&**engine, reach, cut),
+            _ => true,
         }
     }
 
@@ -1690,9 +1705,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+    fn map_staging_windows(
+        &mut self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> Result<bool, EngineError> {
         match self {
-            Self::Dense(engine) => StepEngine::map_staging_windows(&mut **engine),
+            Self::Dense(engine) => StepEngine::map_staging_windows(&mut **engine, reach, cut),
             _ => Ok(false),
         }
     }
@@ -2797,11 +2816,11 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn drafter_leave_out(&mut self, seat: usize, out: bool) {
+    fn drafter_leave_out(&mut self, seat: usize, out: bool) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::drafter_leave_out(&mut **engine, seat, out),
             Self::Stream(engine) => StepEngine::drafter_leave_out(&mut **engine, seat, out),
-            _ => {}
+            _ => false,
         }
     }
 

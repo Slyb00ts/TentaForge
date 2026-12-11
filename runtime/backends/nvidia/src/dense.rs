@@ -2184,12 +2184,30 @@ impl DenseEngine {
         self.tails.unmap_to_the_floor()
     }
 
-    /// **The staging windows' bytes** (`staged_reads`): zero where the engine reads no store in place.
+    /// **The staging windows' bytes for a prompt reaching `reach` positions**, cut by `cut` (`staged_reads`): zero where
+    /// the engine reads no store in place.
     #[must_use]
-    pub fn staging_windows_bytes(&self) -> u64 {
+    pub(crate) fn staging_windows_bytes(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> u64 {
         self.kv
             .staged_windows()
-            .map_or(0, |windows| windows.bytes())
+            .map_or(0, |windows| windows.bytes(reach, cut))
+    }
+
+    /// **Whether the staging windows mapped now stage a prompt reaching `reach` positions**, at most as finely cut as
+    /// `cut`.
+    #[must_use]
+    pub(crate) fn staging_windows_hold(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> bool {
+        self.kv
+            .staged_windows()
+            .is_some_and(|windows| windows.holds(reach, cut))
     }
 
     /// The staging windows' bytes mapped now, a record of `P` beside the blocks.
@@ -2200,14 +2218,19 @@ impl DenseEngine {
             .map_or(0, |windows| windows.mapped_bytes())
     }
 
-    /// **Maps the staging windows** for a seat promised past the card: `false` with nothing mapped where `P` or the
-    /// card cannot back them now, or the engine has none (its passes then read the store in place).
+    /// **Maps the staging windows** for a seat promised past the card whose prompt reaches `reach` positions, cut by
+    /// `cut`: `false` with nothing mapped where `P` or the card cannot back them now, or the engine has none
+    /// (its passes then read the store in place).
     ///
     /// # Errors
     /// A driver refusal that is not for room.
-    pub fn map_staging_windows(&mut self) -> R<bool> {
+    pub(crate) fn map_staging_windows(
+        &mut self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> R<bool> {
         match self.kv.staged_windows_mut() {
-            Some(windows) => windows.map(),
+            Some(windows) => windows.map(reach, cut),
             None => Ok(false),
         }
     }
@@ -2316,29 +2339,42 @@ impl DenseEngine {
             );
             let slot_bytes = (CUDA_POOL_BLOCK_POSITIONS * kv_heads * head) as usize * 2;
             // every query head's split records of a pass's rows (the floor's, the word of a seat past the card) at the
-            // window's most splits
+            // window's most splits, the most the windows map; a seat's map takes its reach's
             let target = target_of(&self.card)?;
-            let records_bytes = crate::engine::flash_decode_plan(
+            let rows = if self.tails.is_empty() {
+                self.limits.max_rows
+            } else {
+                self.tails.floor_rows()
+            };
+            let (records_bytes, record_bytes) = crate::engine::flash_decode_plan(
                 target,
                 head,
                 gemma.query_heads(),
                 kv_heads,
                 &self.limits,
             )
-            .map_or(0, |plan| {
-                let rows = if self.tails.is_empty() {
-                    self.limits.max_rows
-                } else {
-                    self.tails.floor_rows()
+            .map_or((0, 0), |plan| {
+                let floats = |rows, heads, splits| {
+                    4 * crate::emitter::kernels::paged_flash_split::split_workspace_floats(
+                        rows,
+                        heads,
+                        head,
+                        splits,
+                        plan.accumulate,
+                    )
                 };
-                4 * crate::emitter::kernels::paged_flash_split::split_workspace_floats(
-                    rows,
-                    gemma.query_heads(),
-                    head,
-                    plan.splits,
-                    plan.accumulate,
+                (
+                    floats(rows, gemma.query_heads(), plan.splits),
+                    floats(1, 1, 1),
                 )
             });
+            let shape = crate::engine::staged_reads::StagingShape {
+                target,
+                kv_heads,
+                q_heads: gemma.query_heads(),
+                record_bytes,
+                rows,
+            };
             self.kv.open_staged_windows(
                 &self.card,
                 (
@@ -2346,7 +2382,7 @@ impl DenseEngine {
                     slot_bytes,
                     self.limits.max_blocks,
                 ),
-                records_bytes,
+                (records_bytes, shape),
                 self.ledger.as_ref(),
             )?;
         }

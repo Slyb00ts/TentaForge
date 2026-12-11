@@ -368,16 +368,32 @@ impl StepEngine for DenseEngine {
         Self::unmap_pass_scratch(self)
     }
 
-    fn staging_windows_bytes(&self) -> u64 {
-        Self::staging_windows_bytes(self)
+    fn staging_windows_bytes(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> u64 {
+        Self::staging_windows_bytes(self, reach, cut)
+    }
+
+    fn staging_windows_hold(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> bool {
+        Self::staging_windows_hold(self, reach, cut)
     }
 
     fn staging_windows_mapped(&self) -> u64 {
         Self::staging_windows_mapped(self)
     }
 
-    fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
-        Self::map_staging_windows(self)
+    fn map_staging_windows(
+        &mut self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> Result<bool, EngineError> {
+        Self::map_staging_windows(self, reach, cut)
     }
 
     fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
@@ -511,10 +527,9 @@ impl StepEngine for DenseEngine {
         self.gemma4_drafter_spare_bytes()
     }
 
-    fn drafter_leave_out(&mut self, seat: usize, out: bool) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
-            drafter.leave_out(seat, out);
-        }
+    fn drafter_leave_out(&mut self, seat: usize, out: bool) -> bool {
+        self.gemma4_drafter_mut()
+            .is_some_and(|drafter| drafter.leave_out(seat, out))
     }
 
     fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {

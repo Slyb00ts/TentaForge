@@ -1825,17 +1825,19 @@ impl DraftContexts {
     /// never costs a request its promise, as its ring never does. The seat's context goes ([`Self::let_go`]'s rule: it
     /// drafts nothing more), its promise asks the pool nothing ([`Self::promised_extents`],
     /// [`Self::ring_promised_extents`]) and no pass opens it again, until [`Self::take_in`] at its next request's promise.
-    /// A seat a copy in flight pins keeps its context until a later release; it is left out all the same.
-    pub fn leave_out(&mut self, seat: usize) {
+    /// A seat a copy in flight pins keeps its context until a later release; it is left out all the same. Answers whether
+    /// it was drafting.
+    pub fn leave_out(&mut self, seat: usize) -> bool {
         if !self.pinned_seats.contains(&seat) {
             self.release(seat);
         }
-        self.left_out.insert(seat);
+        self.left_out.insert(seat)
     }
 
-    /// **`seat`'s next request may draft again** (its first promise): undoes [`Self::leave_out`].
-    pub fn take_in(&mut self, seat: usize) {
-        self.left_out.remove(&seat);
+    /// **`seat`'s next request may draft again** (its first promise): undoes [`Self::leave_out`]. Answers whether it was
+    /// left out.
+    pub fn take_in(&mut self, seat: usize) -> bool {
+        self.left_out.remove(&seat)
     }
 
     /// Whether `seat`'s request was left out of drafting ([`Self::leave_out`]).

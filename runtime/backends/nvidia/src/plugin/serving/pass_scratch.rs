@@ -14,7 +14,40 @@ use tenta_pool_runtime::{
 
 use super::{ServedModel, StepEngine};
 use crate::engine::EngineError;
+use crate::engine::staged_reads::StagingCut;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+
+/// **The cuts a staged prompt's windows are tried at, least cut first**: a head group stages the stored history again, so
+/// more groups are taken only where `P` lacks the records of fewer, and half the windows (at least two launches' parts,
+/// `STAGED_PARTS_A_LAUNCH`) before twice the groups: they only shorten how far the copies run ahead (the 3090's 32K
+/// beside the 31B's drafter: 178 MB free, four groups through eight windows 169 MB).
+const STAGING_CUTS: [StagingCut; 7] = [
+    StagingCut::WHOLE,
+    StagingCut {
+        groups: 1,
+        windows: 8,
+    },
+    StagingCut {
+        groups: 2,
+        windows: 16,
+    },
+    StagingCut {
+        groups: 2,
+        windows: 8,
+    },
+    StagingCut {
+        groups: 4,
+        windows: 16,
+    },
+    StagingCut {
+        groups: 4,
+        windows: 8,
+    },
+    StagingCut {
+        groups: 8,
+        windows: 8,
+    },
+];
 
 /// **A served model's pass scratch**: the bytes its engine states for each offered word past the floor, and the shared
 /// record table its one region is accounted in.
@@ -309,7 +342,10 @@ impl<E: StepEngine> ServedModel<E> {
     /// followed by the cut again. As vLLM 0.34 hands a cached block out before a live request waits, an idle context and a
     /// cached prefix give way first. Nothing taken where it still lacks it or work on the card holds the blocks: the seat's
     /// passes read the store in place until a later pass of its prompt takes them ([`Self::retake_staging_windows`]), and
-    /// the line says so once (`name`). `writes` are the seats of the word asking and the positions they write from, kept
+    /// the line says so once (`name`). **The windows are as large as the staging prompts' reach asks** (a window one split
+    /// of its longest row, the records its most splits), and where `P` still lacks them after the road, its heads are
+    /// attended in head groups, each staging the history again, through fewer windows ([`STAGING_CUTS`]) (smaller records: a lone 32K prompt
+    /// beside the 31B's drafter on one 3090 staged where it read in place). `writes` are the seats of the word asking and the positions they write from, kept
     /// on the card as the step records' road keeps them; `growth` the card blocks the word's admission promised them past
     /// what they hold (a run of several chunks passes the keep tails), which no cut gives back.
     ///
@@ -321,11 +357,18 @@ impl<E: StepEngine> ServedModel<E> {
         writes: &[(usize, usize)],
         growth: usize,
     ) -> NvidiaResult<()> {
-        let bytes = self.engine.staging_windows_bytes();
-        if bytes == 0 || self.engine.staging_windows_mapped() > 0 {
+        let reach = self
+            .staging_prompts
+            .iter()
+            .filter_map(|&seat| self.seats.promised_positions().get(seat).copied())
+            .max()
+            .unwrap_or(0);
+        let finest = STAGING_CUTS[STAGING_CUTS.len() - 1];
+        let bytes = self.engine.staging_windows_bytes(reach, StagingCut::WHOLE);
+        if bytes == 0 || self.engine.staging_windows_hold(reach, finest) {
             return Ok(());
         }
-        if self.map_staging_windows(bytes)? {
+        if self.map_staging_windows(reach, StagingCut::WHOLE)? {
             return Ok(());
         }
         let mut held_back = None;
@@ -358,24 +401,39 @@ impl<E: StepEngine> ServedModel<E> {
                     held_back = self.record_room_beside(asked, kept(self))?;
                 }
             }
-            if held_back.is_none() && self.map_staging_windows(bytes)? {
-                return Ok(());
+            if held_back.is_none() {
+                for cut in STAGING_CUTS {
+                    if self.map_staging_windows(reach, cut)? {
+                        if name && cut != StagingCut::WHOLE {
+                            eprintln!(
+                                "tenta-backend-nvidia staged_pass=cut groups={} windows={} reach={reach} bytes={}",
+                                cut.groups,
+                                cut.windows,
+                                self.engine.staging_windows_mapped()
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
             }
         }
         if name {
             eprintln!(
-                "tenta-backend-nvidia staged_pass=in-place reason={} bytes={bytes}",
-                held_back.unwrap_or("no-room-for-the-windows")
+                "tenta-backend-nvidia staged_pass=in-place reason={} bytes={bytes} reach={reach} free={}",
+                held_back.unwrap_or("no-room-for-the-windows"),
+                tenta_pool_runtime::budget_free(self.account())
             );
         }
         Ok(())
     }
 
-    /// **The windows' map in the room beside the promises' hold**, nothing given back: whether they are mapped.
+    /// **The windows' map for a prompt reaching `reach` positions, cut by `cut`, in the room beside the promises'
+    /// hold**, nothing given back: whether they are mapped.
     ///
     /// # Errors
     /// A device refusal that is not for room.
-    fn map_staging_windows(&mut self, bytes: u64) -> NvidiaResult<bool> {
+    fn map_staging_windows(&mut self, reach: usize, cut: StagingCut) -> NvidiaResult<bool> {
+        let bytes = self.engine.staging_windows_bytes(reach, cut);
         let slack = self.engine.one_budget_fixed_slack();
         let account = self
             .budget
@@ -385,7 +443,7 @@ impl<E: StepEngine> ServedModel<E> {
         let engine = &mut self.engine;
         let mapped =
             crate::engine::take_ring_room(account.as_deref(), bytes, slack, || {
-                match engine.map_staging_windows() {
+                match engine.map_staging_windows(reach, cut) {
                     Ok(mapped) => mapped,
                     Err(error) => {
                         failed = Some(error);
