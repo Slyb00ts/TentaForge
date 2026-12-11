@@ -223,18 +223,18 @@ impl NvidiaStreamEngine {
     }
 
     /// **The drafter's append of the pass just queued** (`rows` in its order), queued behind it on the engine's stream;
-    /// the seats' steps noted. Nothing without a drafter.
+    /// the seats' steps noted (`chained` a chained round's, the shared chain rule's count). Nothing without a drafter.
     ///
     /// # Errors
     /// A driver refusal.
-    pub(super) fn drafter_follow(&mut self, rows: &[StepRow]) -> R<()> {
+    pub(super) fn drafter_follow(&mut self, rows: &[StepRow], chained: bool) -> R<()> {
         let Self {
             drafter, stream, ..
         } = self;
         match drafter.as_deref_mut() {
             Some(child) => child
                 .drafter
-                .follow(rows, false, &mut child.staging, stream),
+                .follow(rows, chained, &mut child.staging, stream),
             None => Ok(()),
         }
     }

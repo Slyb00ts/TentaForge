@@ -77,6 +77,41 @@ fn decode_step(
     side.commit(staged.histories);
 }
 
+/// **One chained round of `slot` at `at`** (token `at` of `text`), given its token, enqueued and collected as the host's
+/// side-reading chain does it: its side rows staged before the enqueue.
+fn chained_step(
+    model: &mut ServedModel<NvidiaResidentEngine>,
+    side: &mut NgramSideRows,
+    (slot, at, ticket): (u32, usize, u64),
+    text: &[u32],
+) {
+    use tenta_device::plugin::repr::{CHAINED_TOKEN_GIVEN, ChainedStepRepr, GreedyPickRepr};
+    let staged = side
+        .stage(&[SideRowKey {
+            slot,
+            token: text[at],
+            position: at as u64,
+        }])
+        .expect("the round's side rows");
+    model.stage_side_rows(0, staged.rows).expect("staged");
+    let step = ChainedStepRepr {
+        struct_size: std::mem::size_of::<ChainedStepRepr>(),
+        slot,
+        token: text[at],
+        position: at as u64,
+        token_source: CHAINED_TOKEN_GIVEN,
+        reserved: 0,
+    };
+    model
+        .enqueue_chained((1, ticket), &[step])
+        .expect("a chained round");
+    side.commit(staged.histories);
+    let mut answers = [GreedyPickRepr::default()];
+    model
+        .collect_chained((1, ticket), &mut answers)
+        .expect("its pick");
+}
+
 /// **A draft pass's paths and its proposal rows' logits** (`requests`, `(seat, position, anchor)`), read back.
 fn draft_pass(
     model: &mut ServedModel<NvidiaResidentEngine>,
@@ -110,17 +145,18 @@ fn draft_pass(
 }
 
 /// **A seat's draft is its own: the same bits alone and in a batch, after a joined chunk run as after its chunks' words,
-/// after replayed decode graphs as after plain steps** (`stream::dflash`'s bit rule).
+/// after replayed decode graphs as after plain steps and chained rounds** (`stream::dflash`'s bit rule).
 ///
 /// Qwen4-35B-A3B is loaded as the host loads it and RadixArk's drafter attached to the sealed program. One prompt of 3,400
 /// tokens is written twice: seat 0 by two chunk runs (joined wide passes of 1,024, 2,048 and 328 rows, each captured whole
 /// into a prompt slot), seat 1 by one `prefill_rows` word a chunk. Then three decode steps of the same tokens on each, seat
-/// 0 alone through the replayed graph of one row, seat 1 alone with the graphs off (its captures launched directly); no
-/// seat asked a draft, so their appends wait packed until the draft's plan queues them. Then each seat drafts after the next
-/// token alone, and both in one pass.
+/// 0 alone through the replayed graph of one row, seat 1 alone with the graphs off (its captures launched directly), seat 2
+/// (written as seat 1) alone as chained rounds given their tokens (group 41: its rows staged, its append behind the round);
+/// no seat asked a draft, so their appends wait packed until the draft's plan queues them. Then each seat drafts after the
+/// next token alone, and seats 0 and 1 in one pass.
 ///
 /// **Held bit for bit:** every proposal row's logits and the selector's path of seat 0 alone, seat 1 alone and each in the
-/// pass of two; the paths are seven tokens, the rows finite.
+/// pass of two, and of seat 2 alone against seat 1 alone; the paths are seven tokens, the rows finite.
 #[test]
 #[ignore = "a GPU process: opens card 0, loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB) and the drafter"]
 fn a_stream_draft_is_its_seats_own_alone_batched_after_a_chunk_run_and_a_graph() {
@@ -131,72 +167,87 @@ fn a_stream_draft_is_its_seats_own_alone_batched_after_a_chunk_run_and_a_graph()
     let prompt: usize = a.iter().sum::<usize>() + b.iter().sum::<usize>();
     let split: usize = a.iter().sum();
     const DECODED: usize = 3;
-    let Some((alone, batched)) = with_sealed_qwen4(4_096, 2, |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
-            .expect("the side rows")
-            .expect("a qwen4exp model reads side rows");
-        let text = tokens(41_003, prompt + DECODED + 1, vocabulary as u64);
-        let window = (prompt + DECODED + 16) as u64;
-        served
-            .with(|model| {
-                model
-                    .stream_engine()
-                    .attach_shared_drafter(&image.shape, &image.bytes)
-                    .expect("the drafter attaches");
-                for _ in 0..2 {
-                    let acquired = model.acquire_seat()?;
-                    model.reserve_seat(acquired.seat, window)?;
-                }
-                // seat 0: two chunk runs, each staged as one payload
-                for (first, lengths) in [(0, &a), (split, &b)] {
-                    let chunks = chunks_of(0, &text, first, lengths, false, prompt);
-                    let keys: Vec<Vec<SideRowKey>> = chunks.iter().map(keys_of).collect();
-                    let staged = side
-                        .stage_run(&keys.iter().map(Vec::as_slice).collect::<Vec<_>>())
-                        .expect("the run's side rows");
-                    model.stage_side_rows(0, staged.rows.clone())?;
-                    let (completed, stopped) = model.prefill_chunk_run(&chunks, &mut []);
-                    assert!(stopped.is_none(), "the run answers OK: {stopped:?}");
-                    assert_eq!(completed as usize, chunks.len());
-                    side.commit(staged.through(chunks.len()));
-                }
-                // seat 1: one word a chunk
-                let mut lengths = a.clone();
-                lengths.extend(&b);
-                prefill_words(model, &mut side, 1, &text, &lengths);
-                // three decode steps each: seat 0 replayed, seat 1 plain
-                for at in prompt..prompt + DECODED {
-                    model.stream_engine().set_decode_graphs(true);
-                    decode_step(model, &mut side, (0, at), &text, vocabulary);
-                    model.stream_engine().set_decode_graphs(false);
-                    decode_step(model, &mut side, (1, at), &text, vocabulary);
-                }
-                model.stream_engine().set_decode_graphs(true);
-                let at = prompt + DECODED;
-                let anchor = text[at];
-                let requests = [(0, at, anchor), (1, at, anchor)];
-                {
-                    use crate::plugin::StepEngine as _;
-                    let engine = model.stream_engine();
-                    for seat in 0..2 {
-                        assert!(
-                            engine.dflash_can_draft(seat, at),
-                            "seat {seat} drafts at {at}"
-                        );
+    let Some((alone, batched, chained)) =
+        with_sealed_qwen4(4_096, 3, |served, model, vocabulary| {
+            let mut side = tenta_serving::side_rows::side_rows_of(model)
+                .expect("the side rows")
+                .expect("a qwen4exp model reads side rows");
+            let text = tokens(41_003, prompt + DECODED + 1, vocabulary as u64);
+            let window = (prompt + DECODED + 16) as u64;
+            served
+                .with(|model| {
+                    model
+                        .stream_engine()
+                        .attach_shared_drafter(&image.shape, &image.bytes)
+                        .expect("the drafter attaches");
+                    for _ in 0..3 {
+                        let acquired = model.acquire_seat()?;
+                        model.reserve_seat(acquired.seat, window)?;
                     }
-                    // the plan queues the appends that wait (the decode steps' seats asked no draft) and backs the
-                    // blocks the drafts take
-                    let _ = engine.stream_draft_plan(&requests, 7).expect("the plan");
-                }
-                let alone = [
-                    draft_pass(model, &requests[..1], vocabulary),
-                    draft_pass(model, &requests[1..], vocabulary),
-                ];
-                let batched = draft_pass(model, &requests, vocabulary);
-                Ok((alone, batched))
-            })
-            .expect("the drafts")
-    }) else {
+                    // seat 0: two chunk runs, each staged as one payload
+                    for (first, lengths) in [(0, &a), (split, &b)] {
+                        let chunks = chunks_of(0, &text, first, lengths, false, prompt);
+                        let keys: Vec<Vec<SideRowKey>> = chunks.iter().map(keys_of).collect();
+                        let staged = side
+                            .stage_run(&keys.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                            .expect("the run's side rows");
+                        model.stage_side_rows(0, staged.rows.clone())?;
+                        let (completed, stopped) = model.prefill_chunk_run(&chunks, &mut []);
+                        assert!(stopped.is_none(), "the run answers OK: {stopped:?}");
+                        assert_eq!(completed as usize, chunks.len());
+                        side.commit(staged.through(chunks.len()));
+                    }
+                    // seat 1: one word a chunk
+                    let mut lengths = a.clone();
+                    lengths.extend(&b);
+                    prefill_words(model, &mut side, 1, &text, &lengths);
+                    prefill_words(model, &mut side, 2, &text, &lengths);
+                    // three decode steps each: seat 0 replayed, seat 1 plain
+                    for at in prompt..prompt + DECODED {
+                        model.stream_engine().set_decode_graphs(true);
+                        decode_step(model, &mut side, (0, at), &text, vocabulary);
+                        model.stream_engine().set_decode_graphs(false);
+                        decode_step(model, &mut side, (1, at), &text, vocabulary);
+                    }
+                    // a lone seat that asked a draft keeps its context through its chained steps (the shared let-go rule)
+                    model
+                        .stream_engine()
+                        .shared_drafter_mut()
+                        .expect("the drafter")
+                        .asked_once_for_test(2);
+                    for (ticket, at) in (prompt..prompt + DECODED).enumerate() {
+                        chained_step(model, &mut side, (2, at, ticket as u64 + 1), &text);
+                    }
+                    model.stream_engine().set_decode_graphs(true);
+                    let at = prompt + DECODED;
+                    let anchor = text[at];
+                    let requests = [(0, at, anchor), (1, at, anchor)];
+                    {
+                        use crate::plugin::StepEngine as _;
+                        let engine = model.stream_engine();
+                        for seat in 0..3 {
+                            assert!(
+                                engine.dflash_can_draft(seat, at),
+                                "seat {seat} drafts at {at}"
+                            );
+                        }
+                        // the plan queues the appends that wait (the decode steps' seats asked no draft) and backs the
+                        // blocks the drafts take
+                        let _ = engine
+                            .stream_draft_plan(&[requests[0], requests[1], (2, at, anchor)], 7)
+                            .expect("the plan");
+                    }
+                    let alone = [
+                        draft_pass(model, &requests[..1], vocabulary),
+                        draft_pass(model, &requests[1..], vocabulary),
+                    ];
+                    let batched = draft_pass(model, &requests, vocabulary);
+                    let chained = draft_pass(model, &[(2, at, anchor)], vocabulary);
+                    Ok((alone, batched, chained))
+                })
+                .expect("the drafts")
+        })
+    else {
         return;
     };
     for (seat, (paths, rows)) in alone.iter().enumerate() {
@@ -230,6 +281,16 @@ fn a_stream_draft_is_its_seats_own_alone_batched_after_a_chunk_run_and_a_graph()
         "the chunk run's seat and the words' seat draft {differ} different logits"
     );
     assert_eq!(alone[0].0, alone[1].0);
+    let differ = chained.1[0]
+        .iter()
+        .zip(&alone[1].1[0])
+        .filter(|(x, y)| x != y)
+        .count();
+    assert_eq!(
+        differ, 0,
+        "the chained seat and the plain seat draft {differ} different logits"
+    );
+    assert_eq!(chained.0, alone[1].0);
 }
 
 /// One greedy run's dump of the reference's acceptance test (`tenta-reference`'s `qwen4_dflash2_acceptance`): its tokens

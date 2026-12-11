@@ -284,6 +284,7 @@ entry_points! {
     memcpy_2d_async: "cuMemcpy2DAsync_v2" => fn(*const Memcpy2d, CuStream);
     pointer_get_attribute: "cuPointerGetAttribute" => fn(*mut c_void, c_uint, CuDevicePtr);
     memset_d8: "cuMemsetD8_v2" => fn(CuDevicePtr, u8, usize);
+    memset_d8_async: "cuMemsetD8Async" => fn(CuDevicePtr, u8, usize, CuStream);
     module_load_data_ex: "cuModuleLoadDataEx" => fn(*mut CuModule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     module_unload: "cuModuleUnload" => fn(CuModule);
     module_get_function: "cuModuleGetFunction" => fn(*mut CuFunction, CuModule, *const c_char);
@@ -2501,6 +2502,27 @@ impl DeviceView<'_> {
         // SAFETY: the view lies inside the live buffer.
         self.buffer.card.driver.check("cuMemsetD8", unsafe {
             (self.buffer.card.driver.entries.memset_d8)(self.address(), byte, self.len)
+        })
+    }
+
+    /// Sets every byte of the view to `byte` on `stream` (`cuMemsetD8Async`): ordered behind what the stream holds, the
+    /// host not waiting.
+    pub fn fill_async(&self, byte: u8, stream: &Stream) -> Result<(), DriverError> {
+        if !Arc::ptr_eq(&stream.card, &self.buffer.card) {
+            return Err(refusal(
+                "cuMemsetD8Async",
+                "the stream belongs to another card than the view",
+            ));
+        }
+        self.buffer.card.bind()?;
+        // SAFETY: the view lies inside the live buffer and the stream is live.
+        self.buffer.card.driver.check("cuMemsetD8Async", unsafe {
+            (self.buffer.card.driver.entries.memset_d8_async)(
+                self.address(),
+                byte,
+                self.len,
+                stream.handle,
+            )
         })
     }
 

@@ -179,10 +179,12 @@ impl NvidiaStreamEngine {
         self.chain.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// **Whether this engine chains greedy decode rounds**: no drafter follows its passes (a drafter's appends are
-    /// queued inside a pass) and no verify run is pending.
+    /// **Whether this engine chains greedy decode rounds**: no verify run is pending. A drafter's appends follow a chained
+    /// round on the stream as they follow a plain pass, queued with no host write ([`super::super::dense_gemma4_dflash`]'s
+    /// dropped items set on the card), and a seat that drafts refuses a chained step by the shared rule
+    /// (`DraftContexts::chain_refusal`).
     pub(crate) fn chains(&self) -> bool {
-        self.drafter.is_none() && !self.verify_pending()
+        !self.verify_pending()
     }
 
     /// **Whether a round behind one in flight may read its tokens from that round's picks** (ABI 79): the card waits on
@@ -259,6 +261,18 @@ impl NvidiaStreamEngine {
         {
             return Err(EngineError("a round already waits for its rows".into()));
         }
+        // the seats the host holds plain let their drafter contexts go at once (the shared rule; a Stream model's
+        // recurrent layers never rewind a seat)
+        let beside_cut = self
+            .pass_cut
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if let Some(drafter) = self.shared_drafter_mut() {
+            let mut seats: Vec<usize> = rows.iter().map(|row| row.slot as usize).collect();
+            seats.dedup();
+            drafter.chained_step_lets_go(&seats, rows.len(), false, beside_cut);
+        }
         let card = std::sync::Arc::clone(&self._card);
         let start = card.create_event().map_err(fail)?;
         start.record(Some(&self.stream)).map_err(fail)?;
@@ -288,7 +302,8 @@ impl NvidiaStreamEngine {
             self.queue_picks(shape.m as usize, slot)?;
             self.last_per_seat = 1;
             self.last_seats = shape.m as usize;
-            Ok(())
+            // the drafter appends the round's rows behind it, through its own staging, its seats' steps noted chained
+            self.drafter_follow(rows, true)
         })();
         self.staged_puts.set(false);
         self.behind_rows.set(false);

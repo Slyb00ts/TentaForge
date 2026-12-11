@@ -127,7 +127,7 @@ impl NvidiaStreamEngine {
         self.last_per_seat = if head { shape.per as usize } else { 0 };
         self.last_seats = if head { shape.seats as usize } else { 0 };
         // the drafter appends the pass's rows behind it, on the same stream (a prompt pass's launches at its next use)
-        self.drafter_follow(rows)
+        self.drafter_follow(rows, false)
     }
 
     /// **A pass admitted and its rows written** (the first half of [`Self::pass_in`]): everything admitted before any

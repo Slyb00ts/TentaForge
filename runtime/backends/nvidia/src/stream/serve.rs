@@ -504,6 +504,11 @@ impl StepEngine for NvidiaStreamEngine {
         self.detach_shared_drafter();
     }
 
+    fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
+        self.shared_drafter()
+            .and_then(|drafter| drafter.contexts().chain_refusal(slot, position, 0))
+    }
+
     fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
         self.shared_drafter().is_some_and(|drafter| {
             let contexts = drafter.contexts();

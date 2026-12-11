@@ -459,7 +459,7 @@ impl NvidiaStreamEngine {
             state.pending.extend(pending);
         }
         // the drafter appends every verify row behind the pass and keeps of each run what its commit keeps
-        self.drafter_follow(&rows)
+        self.drafter_follow(&rows, false)
     }
 
     /// Whether a verify run waits for its commit.

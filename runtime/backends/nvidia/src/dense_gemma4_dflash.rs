@@ -504,6 +504,10 @@ pub(crate) struct Gemma4Drafter {
     packing: Option<(usize, usize, usize)>,
     /// **Each seat's verify run on the card**: the position its run began at, for its commit.
     verifying: HashMap<usize, usize>,
+    /// **The seats that asked a draft since their context began** (a step from position zero, a release or a start
+    /// clears one): a seat that has not and rides a chained step lets its context go at once
+    /// ([`Self::chained_step_lets_go`], the shared `draft_contexts::chained_step_lets_go`).
+    asked_once: std::collections::HashSet<usize>,
     _small: Option<crate::driver::GrowableBuffer>,
     _accounts: Vec<tenta_cache::device_ledger::Account>,
 }
@@ -716,6 +720,7 @@ impl Gemma4Drafter {
             defer: false,
             packing: None,
             verifying: HashMap::new(),
+            asked_once: std::collections::HashSet::new(),
             _small: small,
             _accounts: held::class_accounts(card, weights, bytes.saturating_sub(weights)),
         })
@@ -1058,9 +1063,35 @@ impl Gemma4Drafter {
         }
     }
 
+    /// **A chained step of `rows` rows lets go the contexts of its seats the host holds plain** (the shared
+    /// `draft_contexts::chained_step_lets_go`): on a model whose seats cannot rewind (`rewinds` false) and beside no prompt
+    /// cut at a layer (`beside_cut`), a seat of a step of several rows, or one that asked no draft since its context began,
+    /// is let go at once, not after the shared idle passes: its append is never queued and its ring goes back.
+    pub(crate) fn chained_step_lets_go(
+        &mut self,
+        seats: &[usize],
+        rows: usize,
+        rewinds: bool,
+        beside_cut: bool,
+    ) {
+        for &seat in seats {
+            if self.contexts.held(seat).is_some()
+                && tenta_pool_runtime::draft_contexts::chained_step_lets_go(
+                    self.asked_once.contains(&seat),
+                    rows,
+                    rewinds,
+                    beside_cut,
+                )
+            {
+                self.release(seat);
+            }
+        }
+    }
+
     /// **A seat let go**: its context and its pending run gone, and its waiting appends with it ([`Self::drop_waiting`]).
     pub(crate) fn release(&mut self, seat: usize) {
         self.verifying.remove(&seat);
+        self.asked_once.remove(&seat);
         self.contexts.release(seat);
         self.drop_waiting(seat);
     }
@@ -1091,16 +1122,16 @@ impl Gemma4Drafter {
     /// **A seat attached to a prefix the drafter never saw** ([`DraftContexts::start_at`]): its context starts at
     /// `position`, and its waiting appends, of a context it no longer holds, are dropped.
     pub(crate) fn start_at(&mut self, seat: usize, position: usize) {
+        self.asked_once.remove(&seat);
         self.drop_waiting(seat);
         self.contexts.start_at(seat, position);
     }
 
-    /// **An append's items with the dropped seats' segments writing no row** (`rows`, the item's fourth word, zero), put
-    /// back over the slot's items before the append is queued (the uploads of the items run on the engine's blocking
-    /// stream, which the host's write waits for).
-    fn drop_items(&self, append: &WaitingAppend) -> R<()> {
+    /// **An append's items with the dropped seats' segments writing no row** (`rows`, the item's fourth word, zero on the
+    /// card), set on `stream` before the append is queued: no host write, which would wait for a chained round on the
+    /// stream that waits on the host (ABI 79's turn).
+    fn drop_items(&self, append: &WaitingAppend, stream: &Stream) -> R<()> {
         let (items, at) = &append.items;
-        let mut items = items.clone();
         let base = at / 32;
         for (layer, &(first, count)) in append.spans.iter().enumerate() {
             let seats = if self.ringed(layer) {
@@ -1111,17 +1142,18 @@ impl Gemma4Drafter {
             for kind in 0..2 {
                 for (index, seat) in seats.iter().enumerate().take(count) {
                     if append.dropped.contains(seat) {
+                        // the record's row count zeroed on the stream (no host write: a chained round may wait on it)
                         let record = (first + kind * count + index - base) * 32;
-                        if let Some(rows) = items.get_mut(record + 12..record + 16) {
-                            rows.fill(0);
+                        if record + 16 <= items.len() {
+                            view(&self.slots[append.slot].items, at + record + 12, 4)?
+                                .fill_async(0, stream)
+                                .map_err(fail)?;
                         }
                     }
                 }
             }
         }
-        view(&self.slots[append.slot].items, *at, items.len())?
-            .write(&items)
-            .map_err(fail)
+        Ok(())
     }
 
     fn matrix(&self, kind: DFlashMatrix, index: usize) -> R<(DeviceView<'_>, u32, u32)> {
@@ -1586,7 +1618,7 @@ impl Gemma4Drafter {
             return Ok(());
         }
         if !append.dropped.is_empty()
-            && let Err(error) = self.drop_items(&append)
+            && let Err(error) = self.drop_items(&append, stream)
         {
             for seat in std::iter::once(append)
                 .chain(std::mem::take(&mut self.waiting))
@@ -1947,6 +1979,13 @@ impl Gemma4Drafter {
         Ok(())
     }
 
+    /// **`seat` counts as one that asked a draft since its context began** (a test's mark, nothing asked): a lone chained
+    /// step keeps its context, as a lone request's time gate keeps it.
+    #[cfg(test)]
+    pub(crate) fn asked_once_for_test(&mut self, seat: usize) {
+        self.asked_once.insert(seat);
+    }
+
     /// **`seats` ask a draft at their contexts' ends** (a test's ask, the shared plan's, nothing drafted): the next pass that
     /// carries them appends in line.
     #[cfg(test)]
@@ -2033,6 +2072,15 @@ impl Gemma4Drafter {
     ) -> R<()> {
         let mut seats: Vec<usize> = rows.iter().map(|row| row.slot as usize).collect();
         seats.dedup();
+        for row in rows {
+            let seat = row.slot as usize;
+            if row.position == 0 {
+                self.asked_once.remove(&seat);
+            }
+            if self.contexts.asked(seat) {
+                self.asked_once.insert(seat);
+            }
+        }
         self.contexts.note_steps(&seats, chained);
         // a seat the host's gate held plain for the shared idle passes lets its context go (`DraftContexts::note_pass`)
         let mut runs: Vec<(usize, usize)> = Vec::new();

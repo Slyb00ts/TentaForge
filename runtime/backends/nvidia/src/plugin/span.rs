@@ -2681,6 +2681,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
         match self {
             Self::Dense(engine) => StepEngine::dflash_chain_refusal(&**engine, slot, position),
+            Self::Stream(engine) => StepEngine::dflash_chain_refusal(&**engine, slot, position),
             Self::DenseGroup(group) => group
                 .engine
                 .head_rank()
