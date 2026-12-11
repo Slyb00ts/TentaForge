@@ -2594,11 +2594,15 @@ pub(crate) fn compose_pass_rules(
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
+        // (a packed call only where calls pack, and on AMD only with no drafter: its engine cuts no pass that feeds one)
         packed_cut: packed_cut(
             backend,
             facts.shape,
             (prefill_chunk_tokens(), facts.plan.offered_word),
-        ),
+        )
+        .filter(|_| {
+            prefill_call_rows > 0 && !(matches!(backend, Backend::Amd) && facts.drafter_attached)
+        }),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
     };
     (rules, line)
@@ -2710,9 +2714,13 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
 /// program (a routed-stream model, Qwen4-35B-A3B), which walks a copy of every run's record through the segments of a
 /// packed pass, so while decoders wait a packed call carries one chunk of every waiting seat the cut takes: at most the
 /// records it walks, one a run of the widest pass (`offered`, the wide word, over the prompt pass `chunk`), none shorter
-/// than the prompt product's floor (`capability::packed_cut_runs`); none where it walks one. AMD and NVIDIA cut a lone
-/// chunk's pass only and run a packed call whole, so theirs stays capped at what the budget writes; so does every other
-/// Apple GPU engine's.
+/// than the prompt product's floor (`capability::packed_cut_runs`); none where it walks one. **AMD's mixed engine** for a
+/// routed-stream model (Qwen4-35B-A3B) on one card walks one record a whole chunk of its packed pass
+/// (`capability::packed_cut_runs`: the pass its engine cuts for the smallest card present over the word, eight at 2,048
+/// over 256 on an R9700), and packs a chunk of two tokens or more
+/// (`ScheduleEngine::prefill_packed_answers`); its packed calls are offered only on one card
+/// (`packed_prefill_rows`) and cut only with no drafter (`compose_pass_rules`). NVIDIA cuts a lone chunk's pass only and
+/// runs a packed call whole, so its stays capped at what the budget writes; so does every other Apple GPU engine's.
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -2723,6 +2731,19 @@ pub(crate) fn packed_cut(
         Backend::AppleGpu if shape.stream.stream_present == 1 => {
             tenta_backend_apple_gpu::capability::packed_cut_runs(chunk as u64, offered as u64)
                 .map(|(runs, least)| tenta_serving::concurrent::PackedCut { runs, least })
+        }
+        Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 => {
+            // (the smallest card present: the engine's pass is halved with its card)
+            let card_total = tenta_backend_amd::discovery::Device::present()
+                .into_iter()
+                .filter_map(tenta_backend_amd::discovery::card_memory_bytes)
+                .min();
+            tenta_backend_amd::plugin::capability::packed_cut_runs(
+                shape,
+                (chunk, offered),
+                card_total,
+            )
+            .map(|runs| tenta_serving::concurrent::PackedCut { runs, least: 2 })
         }
         _ => {
             let _ = (shape, chunk, offered);
@@ -5898,6 +5919,47 @@ pub(crate) mod drafter_sizing_tests {
         }
     }
 
+    /// Qwen4-35B-A3B's shape as its GGUF states it (a routed stream over a hybrid of 40 layers of 2,048).
+    pub(crate) fn qwen4_35b_a3b() -> tenta_serving::plugin::ModelShapeRepr {
+        let mut shape = qwen38_27b();
+        shape.layers = 40;
+        shape.hidden = 2_048;
+        shape.feed_forward = 512;
+        shape.query_heads = 16;
+        shape.kv_heads = 2;
+        shape.kv_elements = 512;
+        shape.recurrence_value_heads = 32;
+        shape.moe = tenta_serving::plugin::MoeShapeRepr {
+            moe_present: 1,
+            expert_count: 256,
+            top_k: 8,
+            expert_width: 512,
+            shared_experts: 1,
+            shared_width: 512,
+            moe_layers: 40,
+            shared_gate: 1,
+        };
+        shape.stream = tenta_serving::plugin::StreamShapeRepr {
+            stream_present: 1,
+            branches: 4,
+            branch_rank: 256,
+            index_heads: 4,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_budget: 2_048,
+            index_block: 4,
+            table_layer: 1,
+            table_rows: 160_003_584 / 128,
+            table_width: 128,
+            table_heads: 16,
+            table_conv_kernel: 4,
+            table_conv_dilation: 3,
+            draft_layers: 0,
+            reserved: 0,
+        };
+        shape
+    }
+
     /// **A backend's stated seat records are its own function's** (the coordinator's ruling of 2026-11-21): AMD's row is
     /// `one_budget_seat_record_bytes` (the 27B's record 157,286,400 B, its shadow as much again), NVIDIA and the CPU state
     /// none, so the host's estimate stands for them.
@@ -7809,7 +7871,7 @@ mod reference_padding_cap_tests {
 
 #[cfg(test)]
 mod pass_rules_tests {
-    use super::drafter_sizing_tests::qwen38_27b;
+    use super::drafter_sizing_tests::{qwen4_35b_a3b, qwen38_27b};
     use super::*;
     use tenta_serving::concurrent::BackendRules;
 
@@ -7938,24 +8000,54 @@ mod pass_rules_tests {
         }
     }
 
-    /// **A packed prompt call is cut by the Apple GPU's Stream program alone, within the records its cut walks** (ABI
-    /// 82, ADR-0013 amendment of 2026-12-11 on a packed call's cut): a routed-stream shape there under a wide word of
-    /// 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
-    /// record walked) none; any other shape there, and every shape on AMD (which cuts a lone chunk only), none.
+    /// **A packed prompt call is cut by the stream programs alone, within the records their cut walks** (ABI 82,
+    /// ADR-0013 amendment of 2026-12-11 on a packed call's cut): a routed-stream shape on the Apple GPU under a wide word
+    /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
+    /// record walked) none; any other shape there none. On AMD a routed-stream shape states one run a whole 256-row
+    /// chunk of its packed pass, of two tokens or more, no more than the pass holds words, and only where calls pack and
+    /// no drafter is attached; a hybrid shape none.
     ///
-    /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's stream shape, or past the records
-    /// the cut walks.
+    /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, for AMD with a
+    /// drafter attached or on a load whose calls do not pack, or past the records the cut walks or the words the pass
+    /// holds.
     #[test]
-    fn a_packed_call_is_cut_by_the_apple_gpus_stream_program_alone() {
+    fn a_packed_call_is_cut_by_the_stream_programs_alone() {
         let shape = qwen38_27b();
-        let mut stream = shape;
-        stream.stream.stream_present = 1;
-        for shape in [&shape, &stream] {
+        let stream = qwen4_35b_a3b();
+        let eight = Some(tenta_serving::concurrent::PackedCut { runs: 8, least: 2 });
+        let packing = |call: usize| DeviceFigures {
+            prefill_call_rows: call,
+            ..fixed()
+        };
+        for (shape, drafter, call, cut) in [
+            (&shape, DrafterTable::None, 2_048, None),
+            (&stream, DrafterTable::None, 2_048, eight),
+            (&stream, DrafterTable::None, 0, None),
+            (&stream, DrafterTable::DFlash { devices: 1 }, 2_048, None),
+        ] {
+            let attached = !matches!(drafter, DrafterTable::None);
             let (rules, _) =
-                compose_pass_rules(Backend::Amd, hybrid(shape, DrafterTable::None), fixed());
-            assert_eq!(rules.packed_cut, None, "AMD cuts no packed call");
-            assert_eq!(packed_cut(Backend::Amd, shape, (512, 2_048)), None);
+                compose_pass_rules(Backend::Amd, hybrid(shape, drafter), packing(call));
+            assert_eq!(
+                rules.packed_cut, cut,
+                "stream_present {} call {call} drafter {attached}",
+                shape.stream.stream_present
+            );
         }
+        // (eight on an R9700 and where no AMD card is present; a smaller card halves the engine's pass, and the runs)
+        let small_card = tenta_backend_amd::discovery::Device::present()
+            .into_iter()
+            .filter_map(tenta_backend_amd::discovery::card_memory_bytes)
+            .any(|bytes| bytes < 30 << 30);
+        if !small_card {
+            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 0)), eight);
+            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 256)), eight);
+            assert_eq!(
+                packed_cut(Backend::Amd, &stream, (256, 1_024)),
+                Some(tenta_serving::concurrent::PackedCut { runs: 2, least: 2 })
+            );
+        }
+        assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0)), None);
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let four = Some(tenta_serving::concurrent::PackedCut { runs: 4, least: 32 });

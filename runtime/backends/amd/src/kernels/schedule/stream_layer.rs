@@ -185,9 +185,16 @@ impl CutLayout {
         let stream_at = take(rows_stream);
         let hidden = take(rows_hidden);
         let mix = take(mix);
+        // one record a run of the widest packed pass the stream was cut for (ABI 82): a pass of `rows` rows packs at
+        // most `rows / CHUNK_TOKENS` whole chunks a cut walks
+        let records = (stream.rows / crate::kernels::working::CHUNK_TOKENS).max(1);
+        let stride =
+            (record + super::record_layout::STATE_TAIL_BYTES as usize).next_multiple_of(256);
         let record = CutRecord {
-            at: take(record + super::record_layout::STATE_TAIL_BYTES as usize),
+            at: take(stride * records),
             bytes: record,
+            stride: stride as u64,
+            records,
         };
         Some(Self {
             stream: stream_at,
@@ -199,15 +206,24 @@ impl CutLayout {
     }
 }
 
-/// **The record a cut prompt pass walks** (ABI 80): the seat's states, windows and history copied at its first
-/// segment, walked by every segment and copied back over the seat's record by its last, so every other word on the seat
-/// reads the record its last committed pass left; a cut given up is forgotten, nothing to give back. `bytes` of the
-/// record, then the tail the chunked delta rule reads past its last row
-/// ([`super::record_layout::STATE_TAIL_BYTES`]).
+/// **The records a cut prompt pass walks** (ABI 80, and ABI 82 for a packed pass: one a run): each run's seat's states,
+/// windows and history copied at its first segment, walked by every segment and copied back over the seat's record by
+/// its last, so every other word on the seat reads the record its last committed pass left; a cut given up is
+/// forgotten, nothing to give back. `records` copies `stride` bytes apart from `at`, each `bytes` of the record, then
+/// the tail the chunked delta rule reads past its last row ([`super::record_layout::STATE_TAIL_BYTES`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CutRecord {
     pub(crate) at: u64,
     pub(crate) bytes: usize,
+    pub(crate) stride: u64,
+    pub(crate) records: usize,
+}
+
+impl CutRecord {
+    /// The offset of the `run`th copy in the cut's allocation.
+    pub(crate) const fn copy(&self, run: usize) -> u64 {
+        self.at + self.stride * run as u64
+    }
 }
 
 /// **The bytes of one seat's whole record on a card that walks every head** (`shape`'s recurrent layers' states and
@@ -1004,7 +1020,7 @@ pub(super) fn shared_gate(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use tenta_core_types::{MoeShape, RecurrenceShape, StreamShape};
 
@@ -1140,6 +1156,16 @@ pub(super) mod tests {
         }
         assert!(cut.record.at + cut.record.bytes as u64 <= cut.bytes);
         assert_eq!(cut.record.bytes, cut_record_bytes(&shape));
+        assert_eq!(cut.record.records, 1);
+        // a stream cut for the packed pass walks one record a whole chunk it packs (ABI 82), each apart
+        let wide = StreamLayout::of(&shape, 2_048, 32_768).expect("a stream shape");
+        let packed = CutLayout::of(&shape, &wide, cuts).expect("a load that cuts");
+        assert_eq!(packed.record.records, 8);
+        assert!(
+            packed.record.stride
+                >= packed.record.bytes as u64 + super::super::record_layout::STATE_TAIL_BYTES
+        );
+        assert!(packed.record.copy(7) + packed.record.stride <= packed.bytes);
         assert_eq!(
             cut_working_bytes(&shape, 256, 32_768, cuts),
             vec![allocation_bytes(cut.bytes)]

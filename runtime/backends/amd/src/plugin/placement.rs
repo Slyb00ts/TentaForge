@@ -2132,6 +2132,42 @@ mod tests {
         }
     }
 
+    /// **A packed call is cut with the records the engine's pass walks** (ABI 82, `capability::packed_cut_runs`):
+    /// Qwen4-35B-A3B on an R9700 packs eight 256-row chunks a 2,048-row pass, so eight runs, under the plan's word or
+    /// none; on a card whose eighth does not hold the packed pass's working set the pass is halved, and the runs with
+    /// it; a word of 1,024 rows packs two; a shape with no routed stream none.
+    ///
+    /// **Mutation caught:** the runs taken from `PACKED_PROMPT_ROWS` whatever the card (the small card's row), or past
+    /// what the word packs.
+    #[test]
+    fn a_packed_calls_runs_follow_the_engines_pass() {
+        let qwen4 = repr(&crate::kernels::schedule::stream_layer::tests::qwen4_35b());
+        let runs = |word, card| super::super::capability::packed_cut_runs(&qwen4, word, card);
+        assert_eq!(runs((256, 256), R9700_VRAM_TOTAL), Some(8));
+        assert_eq!(runs((256, 0), R9700_VRAM_TOTAL), Some(8));
+        assert_eq!(runs((256, 1_024), R9700_VRAM_TOTAL), Some(2));
+        let small = Some(1 << 30);
+        let pass = pass_tokens(
+            &crate::kernels::schedule::stream_layer::tests::qwen4_35b(),
+            0,
+            small,
+            256,
+        );
+        assert!(pass < 2_048, "the small card's pass is halved: {pass}");
+        assert_eq!(
+            runs((256, 256), small),
+            (pass / 256 > 1).then_some(pass / 256)
+        );
+        assert_eq!(
+            super::super::capability::packed_cut_runs(
+                &repr(&qwen38_27b()),
+                (256, 256),
+                R9700_VRAM_TOTAL
+            ),
+            None
+        );
+    }
+
     /// **A group's FP8 partials are its busiest card's heads** (ADR-0049 S24-7 review L1): a rank
     /// of a Qwen 3.8 group whose size the load knows is predicted with the partials its cut cuts —
     /// twelve query heads over a pair and three cards (`1, 1, 2`), six over four, all twenty-four

@@ -7358,10 +7358,22 @@ impl LoadedModel {
         self.set_prompt_ends(&ends);
         // **a lone chunk's cut budget** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers):
         // its pass may stop at a layer's end on a whole card's Gemma 4 program, answering the ordinary `BUSY` recorded
-        // `a step is in flight: a-prompt-pass-cut` with nothing committed; every other road runs it whole
+        // `a step is in flight: a-prompt-pass-cut` with nothing committed; every other road runs it whole. **A packed
+        // call's** (ABI 82, the amendment of 2026-12-11 on a packed call's cut): the mixed engine's packed pass of
+        // several seats' chunks takes the one budget the admission held equal on every chunk
+        let whole_card = !self.tensor && !self.spanned() && !self.piped();
         let cut = match chunks {
-            [chunk] if chunk.cut_ms > 0 && !self.tensor && !self.spanned() && !self.piped() => {
+            [chunk] if chunk.cut_ms > 0 && whole_card => {
                 Some(std::time::Duration::from_millis(u64::from(chunk.cut_ms)))
+            }
+            // (only a call that runs as one packed pass: a call of several groups or lone chunks runs whole)
+            [first, rest @ ..]
+                if first.cut_ms > 0
+                    && whole_card
+                    && rest.iter().all(|chunk| chunk.cut_ms == first.cut_ms)
+                    && self.packs_as_one_cut_pass(chunks) =>
+            {
+                Some(std::time::Duration::from_millis(u64::from(first.cut_ms)))
             }
             _ => None,
         };
@@ -7596,6 +7608,43 @@ impl LoadedModel {
         Ok(deciding)
     }
 
+    /// **Whether a call of several chunks runs as one packed pass a cut may walk** (ABI 82): the mixed engine whole on
+    /// one card, whose cut regions hold a record for every chunk, each chunk of 2 to a pass's rows, their padded widths
+    /// within the packed pass, and every run past the packing split (a run is multiplied as its own pass multiplies
+    /// it). A call that does not would run as several groups or lone chunks, a later one of which could stop after an
+    /// earlier one committed, so it is offered no cut budget ([`Self::prefill_answers`]).
+    fn packs_as_one_cut_pass(&self, chunks: &[SeatPrefillChunk]) -> bool {
+        let ResidentEngine::Mixed(engine) = &self.engine else {
+            return false;
+        };
+        if !engine.packs_prompts()
+            || self.tensor
+            || !self.stages.is_empty()
+            || self.piped()
+            || self.spanned()
+            || chunks.len() < 2
+            || engine
+                .cut_records()
+                .is_none_or(|records| chunks.len() > records)
+        {
+            return false;
+        }
+        let pass = engine.packed_rows();
+        let chunk_rows = engine.model_precision().pass;
+        let rows = chunks.iter().try_fold(0_usize, |rows, chunk| {
+            let length = chunk.tokens.len();
+            (2..=chunk_rows)
+                .contains(&length)
+                .then(|| rows + crate::kernels::schedule::prefill_width(length, chunk_rows))
+        });
+        let past_split = engine.packing_split().is_none_or(|split| {
+            chunks.iter().all(|chunk| {
+                crate::kernels::schedule::prefill_width(chunk.tokens.len(), chunk_rows) >= split
+            })
+        });
+        rows.is_some_and(|rows| rows <= pass) && past_split
+    }
+
     /// **Which chunks of a `prefill_rows` call pack into one pass together** (TF-P02-100): on a
     /// mixed engine that packs ([`crate::kernels::schedule::ScheduleEngine::packs_prompts`]) — one
     /// card, or every card of an in-process tensor pair — the chunks of at least two and fewer than
@@ -7617,6 +7666,12 @@ impl LoadedModel {
                     pass = engine.packed_rows();
                     chunk_rows = engine.model_precision().pass;
                     split = engine.packing_split();
+                    // **a call offered a cut budget runs as one packed pass where it fits one** (ABI 82): the engine
+                    // cuts a pass, never a call of several, so the host's packed call beside decoders is one pass of
+                    // its chunks in call order, padded to the pass's width, at most the records the cut walks
+                    if engine.packed_cut_runs().is_some() && self.packs_as_one_cut_pass(chunks) {
+                        return vec![(0..chunks.len()).collect()];
+                    }
                 }
                 // one card only: a dense group packs nothing
                 ResidentEngine::Dense(engine) if engine.packs_prompts() && !self.spanned() => {

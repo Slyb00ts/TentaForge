@@ -2797,6 +2797,14 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn drafter_leave_out(&mut self, seat: usize, out: bool) {
+        match self {
+            Self::Dense(engine) => StepEngine::drafter_leave_out(&mut **engine, seat, out),
+            Self::Stream(engine) => StepEngine::drafter_leave_out(&mut **engine, seat, out),
+            _ => {}
+        }
+    }
+
     fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::give_back_drafter_contexts(&mut **engine),

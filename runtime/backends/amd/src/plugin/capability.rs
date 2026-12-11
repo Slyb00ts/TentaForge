@@ -355,6 +355,27 @@ pub fn shared_drafter_seat_record_bytes(
     crate::kernels::gemma4::dflash::Gemma4Drafter::seat_ring_record_bytes(shape)
 }
 
+/// **The runs a packed prompt call of this model may be cut with** (ABI 82, `tenta`'s `backend::packed_cut`): the
+/// records the mixed engine's cut regions walk, one a chunk of its packed pass (`stream_layer::CutLayout`), where the
+/// shape is a routed stream's; at most the pass's rows over the word the host cuts prompts at (`offered`, or the
+/// plan's `chunk` where it offers none); `None` under two. The pass is the one the engine cuts on a card of
+/// `card_total` bytes (`schedule::pass_tokens`, halved with the card; `tenta` names the smallest card present), so the
+/// host never packs more chunks than the engine's records: a call past them would run whole, beside decoders that then
+/// wait.
+#[must_use]
+pub fn packed_cut_runs(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+    (chunk, offered): (usize, usize),
+    card_total: Option<u64>,
+) -> Option<usize> {
+    let shape = crate::plugin::placement::plan_shape(shape).ok()?;
+    shape.stream.as_ref()?;
+    let pass = crate::kernels::schedule::pass_tokens(&shape, 0, card_total, chunk);
+    let word = if offered > 0 { offered } else { chunk }.max(1);
+    let runs = (pass / crate::kernels::working::CHUNK_TOKENS).min(pass / word);
+    (runs > 1).then_some(runs)
+}
+
 /// **The host bytes this backend's DSpine drafter holds**: its codebook and the walk's two tables.
 pub fn dspine_drafter_host_bytes(
     shape: &tenta_execution_artifact::DSpineShape,

@@ -511,6 +511,12 @@ impl StepEngine for DenseEngine {
         self.gemma4_drafter_spare_bytes()
     }
 
+    fn drafter_leave_out(&mut self, seat: usize, out: bool) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.leave_out(seat, out);
+        }
+    }
+
     fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
         self.give_back_gemma4_drafter_extents()
     }

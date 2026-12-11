@@ -1156,6 +1156,15 @@ impl Gemma4Drafter {
             + (self.spare_slots(true).len() * self.slot_stride) as u64
     }
 
+    /// **`seat`'s request drafts nothing (`out`), or its next may again** (`DraftContexts::leave_out`, `take_in`).
+    pub(crate) fn leave_out(&mut self, seat: usize, out: bool) {
+        if out {
+            self.contexts.leave_out(seat);
+        } else {
+            self.contexts.take_in(seat);
+        }
+    }
+
     /// The drafter's shape.
     pub(crate) const fn shape(&self) -> &DFlashShape {
         &self.shape
@@ -1889,15 +1898,18 @@ impl Gemma4Drafter {
                 self.drop_waiting(seat);
             }
         }
-        // the extents the runs' blocks and rings may take, backed first
-        let wanted = self.contexts.blocks_for(
+        // the extents the runs' blocks and rings may take, backed first (a seat left out of drafting opens nothing)
+        let drafting = || {
             runs.iter()
+                .filter(|&&(seat, ..)| !self.contexts.left_out(seat))
+        };
+        let wanted = self.contexts.blocks_for(
+            drafting()
                 .map(|&(seat, first, rows, _)| (seat, first + rows + DRAFT_BLOCK, first == 0)),
         );
-        let rings = self.contexts.ring_blocks_for(
-            runs.iter()
-                .map(|&(seat, first, rows, _)| (seat, first, first + rows)),
-        );
+        let rings = self
+            .contexts
+            .ring_blocks_for(drafting().map(|&(seat, first, rows, _)| (seat, first, first + rows)));
         self.back_blocks(wanted, rings);
         staging.begin(stream).map_err(fail)?;
         let staged = self.stage_append(rows, &runs, staging, stream);

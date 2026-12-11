@@ -561,6 +561,12 @@ impl StepEngine for NvidiaStreamEngine {
             .is_none_or(|drafter| drafter.back_promised(promised))
     }
 
+    fn drafter_leave_out(&mut self, seat: usize, out: bool) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.leave_out(seat, out);
+        }
+    }
+
     fn drafter_spare_context_bytes(&self) -> u64 {
         self.shared_drafter()
             .map_or(0, Gemma4Drafter::spare_context_bytes)

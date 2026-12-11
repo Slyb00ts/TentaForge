@@ -560,6 +560,17 @@ fn locate_in(sysfs: &Sysfs, device: Device) -> Result<CardNode, DiscoveryError> 
     })
 }
 
+/// **The bytes of `device`'s local memory as its KFD topology node lists them** (its first memory bank's
+/// `size_in_bytes`), read without opening the card; `None` where the node or the figure cannot be read.
+#[must_use]
+pub fn card_memory_bytes(device: Device) -> Option<u64> {
+    let node = locate(device).ok()?.node;
+    let contents = std::fs::read_to_string(node.join("mem_banks/0/properties")).ok()?;
+    parse_properties(&contents)
+        .get("size_in_bytes")
+        .and_then(|figure| figure.parse().ok())
+}
+
 pub fn probe_primary() -> Result<TargetProfile, DiscoveryError> {
     probe(Device::selected())
 }

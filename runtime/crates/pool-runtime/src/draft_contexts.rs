@@ -965,6 +965,9 @@ pub struct DraftContexts {
     pinned_seats: std::collections::HashSet<usize>,
     pinned_prefixes: HashMap<u64, u32>,
     deferred: HashMap<u64, bool>,
+    /// **The seats whose request drafts nothing** ([`Self::leave_out`]): their promise asks the pool nothing and their
+    /// passes open no context, until [`Self::take_in`].
+    left_out: std::collections::HashSet<usize>,
 }
 
 /// One more pin of `key`, or one fewer (none left: the key goes).
@@ -1019,6 +1022,7 @@ impl DraftContexts {
             pinned_seats: std::collections::HashSet::new(),
             pinned_prefixes: HashMap::new(),
             deferred: HashMap::new(),
+            left_out: std::collections::HashSet::new(),
         })
     }
 
@@ -1572,6 +1576,7 @@ impl DraftContexts {
     /// Where each ring has its own extent, an extent a seat whose ring is held or promised, at least the floor's.
     #[must_use]
     pub fn ring_promised_extents(&self, promised: impl IntoIterator<Item = usize>) -> usize {
+        let promised: Vec<usize> = self.promised_drafting(promised).collect();
         self.rings.as_ref().map_or(0, |rings| {
             if rings.pieces() {
                 let mut seats: Vec<bool> = rings.of_seat.iter().map(Option::is_some).collect();
@@ -1774,8 +1779,8 @@ impl DraftContexts {
         let Some(extent) = self.extent_blocks else {
             return 0;
         };
-        let seats: usize = promised
-            .into_iter()
+        let seats: usize = self
+            .promised_drafting(promised)
             .filter(|&positions| positions > 0)
             .map(|positions| positions.div_ceil(DRAFT_BLOCK) + 2)
             .sum();
@@ -1813,6 +1818,44 @@ impl DraftContexts {
             }
         }
         gone
+    }
+
+    /// **`seat`'s request drafts nothing** (the 3090's 32K prompt of 2026-12-11, refused 400 for the eight blocks its
+    /// drafter's context lacked on an idle card where its key/value blocks went to the host store): a drafter's context
+    /// never costs a request its promise, as its ring never does. The seat's context goes ([`Self::let_go`]'s rule: it
+    /// drafts nothing more), its promise asks the pool nothing ([`Self::promised_extents`],
+    /// [`Self::ring_promised_extents`]) and no pass opens it again, until [`Self::take_in`] at its next request's promise.
+    /// A seat a copy in flight pins keeps its context until a later release; it is left out all the same.
+    pub fn leave_out(&mut self, seat: usize) {
+        if !self.pinned_seats.contains(&seat) {
+            self.release(seat);
+        }
+        self.left_out.insert(seat);
+    }
+
+    /// **`seat`'s next request may draft again** (its first promise): undoes [`Self::leave_out`].
+    pub fn take_in(&mut self, seat: usize) {
+        self.left_out.remove(&seat);
+    }
+
+    /// Whether `seat`'s request was left out of drafting ([`Self::leave_out`]).
+    #[must_use]
+    pub fn left_out(&self, seat: usize) -> bool {
+        self.left_out.contains(&seat)
+    }
+
+    /// `promised` (each seat's promised positions, in seat order) with the seats left out of drafting at zero.
+    fn promised_drafting(
+        &self,
+        promised: impl IntoIterator<Item = usize>,
+    ) -> impl Iterator<Item = usize> {
+        promised.into_iter().enumerate().map(|(seat, positions)| {
+            if self.left_out.contains(&seat) {
+                0
+            } else {
+                positions
+            }
+        })
     }
 
     /// **A pass carried `runs`** (`(seat, rows)`, `sequence` one seat's sequence): each seat's feed note moves
@@ -1945,9 +1988,13 @@ impl DraftContexts {
     }
 
     /// **A seat whose target stands at `position` with nothing of the drafter's behind it** (a prefix attached from a
-    /// cache that kept no drafter blocks): its context starts there, empty, and its draft attends only from it.
+    /// cache that kept no drafter blocks): its context starts there, empty, and its draft attends only from it. A seat
+    /// left out of drafting ([`Self::leave_out`]) starts none.
     pub fn start_at(&mut self, seat: usize, position: usize) {
         self.release(seat);
+        if self.left_out.contains(&seat) {
+            return;
+        }
         put(&mut self.held, seat, Some(position));
         put(&mut self.base, seat, position);
     }
@@ -2404,6 +2451,9 @@ impl DraftContexts {
             put(&mut self.kept, seat, None);
             if first == 0 {
                 self.release(seat);
+                if self.left_out.contains(&seat) {
+                    continue;
+                }
                 // a prompt past where a lone request last stopped drafting builds no context, but one in
                 // `LONG_PROBE_REQUESTS` ([`LongVerdict`])
                 let end = self
@@ -3217,6 +3267,54 @@ mod tests {
         assert_eq!(extents(1, 992), (1, 2));
         assert_eq!(extents(4, 4096), (17, 17));
         assert_eq!(extents(8, 65_536), (64, 65));
+    }
+
+    /// **A seat left out of drafting asks its promise nothing, opens no context from position zero or a prefix, and its
+    /// next request's promise takes it in again** (a drafter's context never costs a request its promise, 2026-12-11).
+    ///
+    /// **Mutation caught:** a left-out seat's promise still counted (in the table's extents or the rings'), a pass from zero
+    /// or an attached prefix that opens its context anyway, a context it held kept, or a flag that `take_in` leaves set.
+    #[test]
+    fn a_seat_left_out_of_drafting_asks_nothing_and_opens_no_context() {
+        let mut contexts = DraftContexts::new(4, 4096, 1024).unwrap();
+        let mut write = no_write();
+        contexts.back_in_extents(4).unwrap();
+        contexts.grow_to(4).unwrap();
+        let runs = contexts.plan_append(&[(1, 0, 40, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(1), Some(40));
+        let both = contexts.promised_extents([100, 0, 40]);
+        contexts.leave_out(0);
+        contexts.leave_out(1);
+        assert!(contexts.left_out(1));
+        assert_eq!(contexts.held(1), None, "the left-out seat kept its context");
+        assert!(contexts.promised_extents([100, 40, 40]) < both);
+        assert_eq!(
+            contexts.promised_extents([100, 40, 40]),
+            contexts.promised_extents([0, 0, 40])
+        );
+        assert!(
+            contexts
+                .plan_append(&[(0, 0, 40, 0)], &mut write)
+                .is_empty()
+        );
+        assert_eq!(contexts.held(0), None, "a pass from zero opened it");
+        contexts.start_at(0, 32);
+        assert_eq!(contexts.held(0), None, "an attached prefix opened it");
+        contexts.take_in(0);
+        assert!(!contexts.left_out(0));
+        let runs = contexts.plan_append(&[(0, 0, 40, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(0), Some(40));
+        let mut rings = DraftContexts::new(4, 126_976, 1024).unwrap();
+        rings.ring_windows(1);
+        let all = rings.ring_promised_extents([1000, 1000]);
+        rings.leave_out(1);
+        assert_eq!(
+            rings.ring_promised_extents([1000, 1000]),
+            rings.ring_promised_extents([1000, 0])
+        );
+        assert!(rings.ring_promised_extents([1000, 1000]) <= all);
     }
 
     /// **A pool backed in extents hands out no block past its backed extents, grows by whole extents and gives back only

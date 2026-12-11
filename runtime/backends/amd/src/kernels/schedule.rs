@@ -1014,7 +1014,7 @@ fn admit_group_origin(pass: Pass<'_>, width: usize) -> io::Result<()> {
 /// was measured at `143 ms` for a prompt whose sixteen-wide pass costs one step, `TF-P02-063`.
 /// Every stage after the products is already sized by `real`, and the attention over the chunk is
 /// causal at any width, so nothing but the tile changes.
-fn prefill_width(remaining: usize, chunk: usize) -> usize {
+pub(crate) fn prefill_width(remaining: usize, chunk: usize) -> usize {
     mixed_widths(chunk).prefill_width(remaining)
 }
 
@@ -2325,14 +2325,11 @@ fn drafter_runs(pass: Pass<'_>, real: usize) -> Vec<crate::kernels::dflash::Appe
     }
 }
 
-/// What [`packed_convolutions`] reads: the staging it convolves from and into, the state records
-/// the seats' carried windows sit in and the layer's weights and geometry.
+/// What [`packed_convolutions`] reads: the staging it convolves from and into and the layer's weights and geometry.
 #[derive(Clone, Copy, Debug)]
 struct PackedConvolution {
     convolved: u64,
     input: u64,
-    /// The state records' base ([`RecordLayout`]).
-    state_records: u64,
     weight: u64,
     channels: usize,
     kernel: usize,
@@ -2343,8 +2340,8 @@ struct PackedConvolution {
 
 /// **The per-run causal convolutions of a packed prompt pass** (TF-P02-100, ADR-0058): for each
 /// run, the convolution that chunk's pass alone dispatches — over the run's **real** rows from its
-/// own rows of the staging, through the window at `windows_at` (its offset in the records,
-/// [`RecordLayout::window`]) for its seat — sliced as that pass slices it. A run's padding rows
+/// own rows of the staging, through the window at `windows_at` (its seat's window's address: the seat's record's, or the
+/// copy a cut pass walks) for its seat — sliced as that pass slices it. A run's padding rows
 /// never reach its seat's window.
 fn packed_convolutions(
     runs: &[PromptRun],
@@ -2362,7 +2359,7 @@ fn packed_convolutions(
                 arguments: conv_arguments(
                     conv.convolved + rows,
                     conv.input + rows,
-                    conv.state_records + window,
+                    *window,
                     conv.weight,
                     conv.channels,
                     conv.kernel,
@@ -5751,7 +5748,7 @@ impl StatePageTake {
 mod routed;
 mod shared_drafter;
 mod sparse_index;
-mod stream_layer;
+pub(crate) mod stream_layer;
 
 /// **The most blocks this engine's sparse attention selects among** (ADR-0068 §9): a row's mask words fill one
 /// `qsa_index_select` workgroup and no more, so a load whose window's last row attends more is refused by name; the host
@@ -8088,32 +8085,57 @@ fn shape_chained(plan: &mut Vec<Dispatch>, chain: Dispatch, flat_rows: usize) {
     }
 }
 
-/// **A seat's prompt pass a cut left at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
-/// by its layers): the call it goes on with (the seat, its record slot, the pass's first position, tokens and whether
-/// it decides), what the seat held when it stopped (its mapped blocks and folded positions: a word that moved either
-/// gives the cut up), the layer it goes on from and the stream write the next layer's read runs first. The stream,
-/// `hidden` and mix rows it kept, and the record it walks, are the cut regions
-/// ([`stream_layer::CutLayout`]): the seat's own record is not written before the pass's last segment.
+/// **A prompt pass a cut left at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its
+/// layers; a packed pass of several seats' chunks too, ABI 82, the amendment of 2026-12-11): the call it goes on with
+/// and what each of its seats held when it stopped ([`WalkedRun`]), the layer it goes on from and the stream write the
+/// next layer's read runs first. The stream, `hidden` and mix rows it kept, and the records it walks, are the cut
+/// regions ([`stream_layer::CutLayout`]): no seat's own record is written before the pass's last segment.
 struct PassCut {
-    seat: usize,
-    slot: usize,
-    first: usize,
-    tokens: Vec<u32>,
-    decides: bool,
-    blocks: Vec<u32>,
-    positions: usize,
+    runs: Vec<WalkedRun>,
     next: usize,
     pending: Option<stream_layer::PendingWrite>,
 }
 
+/// **One seat's chunk of a cut prompt pass** ([`PassCut`]): the call's part (the seat, the chunk's first position,
+/// tokens and whether it decides) and what the seat held when the pass stopped (its record slot, mapped blocks and
+/// folded positions: a word that moved any of them gives the cut up).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WalkedRun {
+    seat: usize,
+    first: usize,
+    tokens: Vec<u32>,
+    decides: bool,
+    slot: usize,
+    blocks: Vec<u32>,
+    positions: usize,
+}
+
+/// **The records a cut prompt pass walks** (ABI 80, and ABI 82 for a packed pass): each walked seat and the device
+/// address of the copy of its record the pass's segments walk in place of its own ([`stream_layer::CutRecord`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WalkedRecords {
+    copies: Vec<(usize, u64)>,
+}
+
+impl WalkedRecords {
+    /// The copy `seat`'s record is walked in, `None` for a seat the pass does not walk.
+    fn copy_of(&self, seat: usize) -> Option<u64> {
+        self.copies
+            .iter()
+            .find(|(walked, _)| *walked == seat)
+            .map(|(_, copy)| *copy)
+    }
+}
+
 /// **The layers the next prompt pass runs and the call they are a segment of** (ABI 80): set by
-/// [`ScheduleEngine::prefill_passes`] for a pass it cuts, taken by the pass whatever it answers.
+/// [`ScheduleEngine::prefill_passes`] for a lone pass it cuts, and by [`ScheduleEngine::prefill_packed_answers`] for a
+/// packed one (ABI 82), taken by the pass whatever it answers. `runs` are each chunk's seat, first position, tokens and
+/// whether it decides, in the pass's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Segment {
     from: usize,
     to: usize,
-    tokens: Vec<u32>,
-    decides: bool,
+    runs: Vec<(usize, usize, Vec<u32>, bool)>,
 }
 
 /// **A chained step of one row planned ahead** ([`ScheduleEngine::prebuild_chained`]): the shaped plan
@@ -10219,7 +10241,7 @@ pub struct ScheduleEngine {
     /// any word that moves the seat ([`Self::drop_cut_of`]).
     pass_cut: Option<PassCut>,
     /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
-    cut_layer_time: Option<Duration>,
+    cut_layer_time: Option<(Duration, usize)>,
 }
 
 /// One write into the weights arena: an offset and the bytes that belong there.
@@ -13642,7 +13664,7 @@ impl ScheduleEngine {
         pass: Pass<'_>,
         real: usize,
         write: bool,
-        walked: Option<u64>,
+        walked: Option<&WalkedRecords>,
     ) -> io::Result<Vec<stream_layer::NgramRun>> {
         let Some(stream) = self.stream.as_deref() else {
             return Ok(Vec::new());
@@ -14951,7 +14973,7 @@ impl ScheduleEngine {
         fold: Option<&Fold>,
         block_row: RowVa,
         run_rows: &[SeatRows],
-        walked: Option<u64>,
+        walked: Option<&WalkedRecords>,
     ) -> io::Result<sparse_index::IndexPass> {
         let history = |engine: &Self, seat: usize| {
             engine.record_address(seat, walked, |layout, slot| layout.history(slot))
@@ -15796,7 +15818,10 @@ impl ScheduleEngine {
         // layers): the layers it runs within the call's budget, from where a cut of the same call left it; a pass that
         // goes on clears nothing (its first segment did)
         let cut_segment = if encode.is_none() && tokens.len() <= pass_rows {
-            self.cut_segment_of(tokens, base, decide_next_token)
+            self.cut_segment_of(
+                &[(self.seat, base, tokens, decide_next_token)],
+                prefill_width(tokens.len(), pass_rows),
+            )
         } else {
             None
         };
@@ -15857,6 +15882,22 @@ impl ScheduleEngine {
         Ok((row, started.elapsed()))
     }
 
+    /// **The runs a packed pass of the prompt word about to run may be cut with** (ABI 82): the records the cut regions
+    /// hold, where the word carries a cut budget and the cut regions walk more than one record; `None` elsewhere. Every
+    /// seat's own predicate is asked again at the pass ([`Self::cuts_prompt_passes`]).
+    pub(crate) fn packed_cut_runs(&self) -> Option<usize> {
+        self.prompt_cut?;
+        self.cut_records()
+    }
+
+    /// **The runs a packed pass may ever be cut with** (ABI 82): the records the cut regions hold where they hold more
+    /// than one, whatever the word about to run carries; `None` elsewhere. `tenta`'s `backend::packed_cut` states the
+    /// same figure for the host, from the pass and the offered word.
+    pub(crate) fn cut_records(&self) -> Option<usize> {
+        let records = self.cut_scratch.as_ref()?.layout.record.records;
+        (records > 1).then_some(records)
+    }
+
     /// **Sets the cut budget of the prompt word about to run** (ABI 80), `None` after it.
     pub fn set_prompt_cut(&mut self, budget: Option<Duration>) {
         self.prompt_cut = budget;
@@ -15888,7 +15929,11 @@ impl ScheduleEngine {
     /// from the first layer. Nothing is given back: the cut pass walked a copy of the seat's record, and the seat's own
     /// is still the one its last committed pass left.
     pub fn drop_cut_of(&mut self, seat: usize) {
-        if self.pass_cut.as_ref().is_some_and(|cut| cut.seat == seat) {
+        if self
+            .pass_cut
+            .as_ref()
+            .is_some_and(|cut| cut.runs.iter().any(|run| run.seat == seat))
+        {
             self.pass_cut = None;
         }
     }
@@ -15928,36 +15973,88 @@ impl ScheduleEngine {
     /// the layers from where a cut of the same call on the same record, blocks and folded positions left it (else the
     /// first) that fit the budget by the last cut's layer time (an eighth of them before one was seen), at least one;
     /// `None` runs every layer, as before.
-    fn cut_segment_of(&self, tokens: &[u32], base: usize, decides: bool) -> Option<Segment> {
+    ///
+    /// **A packed pass of several seats' chunks is cut alike** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed
+    /// call's cut): `runs` (each chunk's seat, first position, tokens and whether it decides, in the pass's order) of
+    /// `rows` rows, at most the records the cut regions hold ([`stream_layer::CutRecord`]), every seat one the engine cuts;
+    /// the layers' time is the last cut's at its rows, priced in proportion to this pass's.
+    fn cut_segment_of(
+        &self,
+        runs: &[(usize, usize, &[u32], bool)],
+        rows: usize,
+    ) -> Option<Segment> {
         let budget = self.prompt_cut?;
-        let seat = self.seat;
-        if tokens.is_empty() || !self.cuts_prompt_passes(seat) {
+        let records = self.cut_scratch.as_ref()?.layout.record.records;
+        if runs.is_empty()
+            || runs.len() > records
+            || runs
+                .iter()
+                .any(|(seat, _, tokens, _)| tokens.is_empty() || !self.cuts_prompt_passes(*seat))
+        {
             return None;
         }
         let layers = self.shape.layers;
-        let from = match &self.pass_cut {
-            Some(cut)
-                if cut.seat == seat
-                    && cut.first == base
-                    && cut.tokens == tokens
-                    && cut.decides == decides
-                    && self.state_pages.own(seat) == Some(cut.slot)
-                    && self.state_positions.get(seat) == Some(&cut.positions)
-                    && self.cut_blocks(seat) == cut.blocks =>
+        let from =
+            match &self.pass_cut {
+                Some(cut)
+                    if cut.runs.len() == runs.len()
+                        && cut.runs.iter().zip(runs).all(
+                            |(cut, (seat, base, tokens, decides))| {
+                                cut.seat == *seat
+                                    && cut.first == *base
+                                    && cut.tokens == *tokens
+                                    && cut.decides == *decides
+                                    && self.state_pages.own(*seat) == Some(cut.slot)
+                                    && self.state_positions.get(*seat) == Some(&cut.positions)
+                                    && self.cut_blocks(*seat) == cut.blocks
+                            },
+                        ) =>
+                {
+                    cut.next
+                }
+                _ => 0,
+            };
+        // **a run from position zero clears the copy it walks at the first segment** (`run_chunk_ending`'s
+        // `walk_clearing`): where that copy's states and windows cannot be zero-filled, the seat's own record would be
+        // cleared in its place before anything commits, so such a pass runs whole
+        if from == 0 {
+            let cut = self.cut_scratch.as_ref()?;
+            let walked = WalkedRecords {
+                copies: runs
+                    .iter()
+                    .enumerate()
+                    .map(|(run, (seat, ..))| (*seat, cut.at(cut.layout.record.copy(run))))
+                    .collect(),
+            };
+            let layout = self.record_layout();
+            let length = layout.states_bytes() + layout.windows_bytes();
+            let clears_its_copy = |seat: usize| {
+                state_records::zero_fill(
+                    self.zero_seed.va(),
+                    self.record_address(seat, Some(&walked), |layout, slot| layout.state(slot, 0)),
+                    length,
+                )
+                .is_some()
+            };
+            if runs
+                .iter()
+                .any(|(seat, base, ..)| *base == 0 && !clears_its_copy(*seat))
             {
-                cut.next
+                return None;
             }
-            _ => 0,
-        };
-        let fit = self.cut_layer_time.map_or(layers / 8, |layer| {
-            usize::try_from(budget.as_nanos() / layer.as_nanos().max(1)).unwrap_or(layers)
+        }
+        let fit = self.cut_layer_time.map_or(layers / 8, |(layer, at)| {
+            let layer = layer.as_nanos().saturating_mul(rows.max(1) as u128) / at.max(1) as u128;
+            usize::try_from(budget.as_nanos() / layer.max(1)).unwrap_or(layers)
         });
         let to = from.saturating_add(fit.max(1)).min(layers);
         (from > 0 || to < layers).then(|| Segment {
             from,
             to,
-            tokens: tokens.to_vec(),
-            decides,
+            runs: runs
+                .iter()
+                .map(|(seat, base, tokens, decides)| (*seat, *base, tokens.to_vec(), *decides))
+                .collect(),
         })
     }
 
@@ -16416,7 +16513,16 @@ impl ScheduleEngine {
             .filter(|(_, _, base, _)| *base == 0)
             .map(|(seat, ..)| seat.index())
             .collect();
-        self.clear_at_submission(&starting);
+        // **a packed pass cut at a layer's end** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed call's cut): the
+        // layers it runs within the call's budget, from where a cut of the same call left it, each run walking a copy of
+        // its seat's record; a pass that goes on clears nothing (its first segment did)
+        let cut_runs: Vec<(usize, usize, &[u32], bool)> = chunks
+            .iter()
+            .map(|(seat, tokens, base, decides)| (seat.index(), *base, *tokens, *decides))
+            .collect();
+        let cut_segment = self.cut_segment_of(&cut_runs, count);
+        let goes_on = cut_segment.as_ref().is_some_and(|segment| segment.from > 0);
+        self.clear_at_submission(if goes_on { &[] } else { &starting });
         let started = Instant::now();
         let mut padded: Vec<usize> = Vec::with_capacity(count);
         let mut select = Vec::with_capacity(deciding);
@@ -16431,6 +16537,7 @@ impl ScheduleEngine {
         padded.resize(count, tail);
         self.pick_streams = rows.iter().map(RowAnswer::is_pick).collect();
         self.sampled_streams = rows.iter().map(RowAnswer::draw).collect();
+        self.segment_next = cut_segment;
         let selected = self.run_chunk_ending(
             &padded,
             Pass::Prompts { runs: &runs },
@@ -18157,17 +18264,17 @@ impl ScheduleEngine {
     /// The index of `seat`'s own recurrence (`shadow == false`) or of its shadow, in units of a
     /// seat's run of recurrent layers. See `state_pages`.
     /// **The address of what `at` names in `seat`'s own record** (its state, window or history at the layout's offset):
-    /// in the record itself, or, for the seat a cut prompt pass walks (ABI 80), at the same offset of the copy it walks
-    /// (`walked`, the copy's start). A pass that walks a copy is one seat's sequence, so `walked` stands for that seat.
+    /// in the record itself, or, for a seat a cut prompt pass walks (ABI 80, and each run's of a packed one, ABI 82), at
+    /// the same offset of the copy it walks ([`WalkedRecords`]).
     fn record_address(
         &self,
         seat: usize,
-        walked: Option<u64>,
+        walked: Option<&WalkedRecords>,
         at: impl Fn(&RecordLayout, usize) -> u64,
     ) -> u64 {
         let layout = self.record_layout();
         let slot = self.recurrence_slot(seat, false);
-        match walked {
+        match walked.and_then(|walked| walked.copy_of(seat)) {
             Some(copy) => copy + (at(&layout, slot) - layout.slot(slot)),
             None => self.working.state_records.va() + at(&layout, slot),
         }
@@ -19729,7 +19836,7 @@ impl ScheduleEngine {
             .and(self.pass_cut.as_ref())
             .map(|cut| cut.pending);
         if let Some(cut) = self.pass_cut.as_ref()
-            && ((resumed.is_none() && named.contains(&cut.seat))
+            && ((resumed.is_none() && cut.runs.iter().any(|run| named.contains(&run.seat)))
                 || segment
                     .as_ref()
                     .is_some_and(|segment| segment.from == 0 && segment.to < self.shape.layers))
@@ -19741,36 +19848,53 @@ impl ScheduleEngine {
                 "a prompt pass goes on from a cut this engine no longer holds",
             ));
         }
-        // **the record a cut pass walks** (ABI 80): the stream scratch's copy of the seat's own, whose address stands in
-        // for the seat's record's start in every address of the pass's state, window and history
-        let walked = segment.as_ref().and_then(|_| {
-            self.cut_scratch
-                .as_ref()
-                .map(|cut| cut.at(cut.layout.record.at))
-        });
+        // **the records a cut pass walks** (ABI 80; each run's of a packed pass, ABI 82): the cut regions' copies of the
+        // seats' own, whose addresses stand in for each seat's record's start in every address of the pass's states,
+        // windows and histories
+        let walked = match (segment.as_ref(), self.cut_scratch.as_ref()) {
+            (Some(_), Some(cut)) => {
+                let seats: Vec<usize> = match pass.runs() {
+                    Some(runs) => runs.iter().map(|run| run.seat).collect(),
+                    None => vec![pass.seat(0)],
+                };
+                if seats.len() > cut.layout.record.records {
+                    return Err(io::Error::other(
+                        "a cut prompt pass of more runs than the records its cut regions hold",
+                    ));
+                }
+                Some(WalkedRecords {
+                    copies: seats
+                        .into_iter()
+                        .enumerate()
+                        .map(|(run, seat)| (seat, cut.at(cut.layout.record.copy(run))))
+                        .collect(),
+                })
+            }
+            _ => None,
+        };
         // **a cut pass's first segment from position zero clears the copy it walks** (ABI 80), not the seat's record:
         // the seat's states, windows and folded positions stand as its last committed pass left them until the last
         // segment copies the walk back over them, so a cut given up has committed nothing. The copy's states and
         // windows are zeroed behind the record's copy into it, as the seat's clearing zeroes its own.
-        let walk_clearing = match walked {
-            Some(walked)
-                if segment.as_ref().is_some_and(|segment| segment.from == 0)
-                    && clears.contains(&pass.seat(0)) =>
-            {
-                let layout = self.record_layout();
-                state_records::zero_fill(
+        let mut walk_clearing: Vec<Dispatch> = Vec::new();
+        if let Some(walked) = walked.as_ref()
+            && segment.as_ref().is_some_and(|segment| segment.from == 0)
+        {
+            let layout = self.record_layout();
+            for &(seat, _) in &walked.copies {
+                if !clears.contains(&seat) {
+                    continue;
+                }
+                let fill = state_records::zero_fill(
                     self.zero_seed.va(),
-                    self.record_address(pass.seat(0), Some(walked), |layout, slot| {
-                        layout.state(slot, 0)
-                    }),
+                    self.record_address(seat, Some(walked), |layout, slot| layout.state(slot, 0)),
                     layout.states_bytes() + layout.windows_bytes(),
-                )
+                );
+                if let Some(fill) = fill {
+                    walk_clearing.extend(fill);
+                    clears.retain(|cleared| *cleared != seat);
+                }
             }
-            _ => None,
-        };
-        if walk_clearing.is_some() {
-            let seat = pass.seat(0);
-            clears.retain(|cleared| *cleared != seat);
         }
         if encode.is_some() && (!select_rows.is_empty() || !pass.is_sequence()) {
             return Err(refused(
@@ -19992,7 +20116,7 @@ impl ScheduleEngine {
                         (segment.from..segment.to).contains(&stream.ngram.layer)
                     })
                 }),
-            walked,
+            walked.as_ref(),
         )?;
         let mut ids = Vec::with_capacity(count * 4);
         for token in tokens.iter().take(count) {
@@ -20089,7 +20213,7 @@ impl ScheduleEngine {
         // **The sparse attention's rows of this pass** (ADR-0068 §9): its runs of one seat's consecutive positions, or a
         // folded step of one row a seat, and whether any row sees more complete blocks than the budget
         let index_pass = if indexed_keys(self.stream.as_deref()) {
-            Some(self.index_pass(pass, real, fold, block_row, &run_rows, walked)?)
+            Some(self.index_pass(pass, real, fold, block_row, &run_rows, walked.as_ref())?)
         } else {
             None
         };
@@ -20508,7 +20632,6 @@ impl ScheduleEngine {
         let mut published_head = false;
         // the cache's row, admitted here; each attention layer reads it at the heads it attends
         caller_cache_row(shape.kv_heads, shape.head_dim).map_err(io::Error::other)?;
-        let record_layout = self.record_layout();
         let channels = recurrence.conv_channels();
         let key_span = recurrence.key_heads * recurrence.state;
         // **A prompt chunk attends causally across its rows; a batched step does not have rows that
@@ -20603,7 +20726,7 @@ impl ScheduleEngine {
             segment.as_ref(),
             work.stream.as_ref(),
             self.cut_scratch.as_ref(),
-            walked,
+            walked.as_ref(),
         ) {
             let (layout, kept) = (scratch.layout, cut.layout);
             if segment.from > 0 {
@@ -20628,12 +20751,17 @@ impl ScheduleEngine {
                     plan.push(copy_dispatch(to, from, bytes, true));
                 }
             } else {
-                let record =
-                    self.record_address(pass.seat(0), None, |layout, slot| layout.slot(slot));
-                plan.insert(0, copy_dispatch(walked, record, kept.record.bytes, true));
-                if let Some(fill) = walk_clearing {
-                    plan.splice(1..1, fill);
-                }
+                let mut prelude: Vec<Dispatch> = walked
+                    .copies
+                    .iter()
+                    .map(|&(seat, copy)| {
+                        let record =
+                            self.record_address(seat, None, |layout, slot| layout.slot(slot));
+                        copy_dispatch(copy, record, kept.record.bytes, true)
+                    })
+                    .collect();
+                prelude.append(&mut walk_clearing);
+                plan.splice(0..0, prelude);
             }
         }
         // **A disk tier cuts the pass at its staging slots** (ADR-0040). With no layer streamed
@@ -22366,10 +22494,10 @@ impl ScheduleEngine {
                 // dispatches below are row zero's.
                 let span = if pass.steps().is_some() { 1 } else { real };
                 let lead = pass.seat(0);
-                let state_base = self.record_address(lead, walked, |layout, slot| {
+                let state_base = self.record_address(lead, walked.as_ref(), |layout, slot| {
                     layout.state(slot, recurrent_index)
                 });
-                let window_base = self.record_address(lead, walked, |layout, slot| {
+                let window_base = self.record_address(lead, walked.as_ref(), |layout, slot| {
                     layout.window(slot, recurrent_index)
                 });
                 let mut convolution = Dispatch {
@@ -22402,11 +22530,13 @@ impl ScheduleEngine {
                 if let Some(runs) = pass.runs() {
                     // **Each packed run convolves its own rows through its own seat's window**
                     // (TF-P02-100): the convolution that chunk's pass alone makes, sliced the same.
+                    // (each an address: a run a cut pass walks reads its copy, ABI 82)
                     let windows_at: Vec<u64> = runs
                         .iter()
                         .map(|run| {
-                            record_layout
-                                .window(self.recurrence_slot(run.seat, false), recurrent_index)
+                            self.record_address(run.seat, walked.as_ref(), |layout, slot| {
+                                layout.window(slot, recurrent_index)
+                            })
                         })
                         .collect();
                     plan.extend(packed_convolutions(
@@ -22415,7 +22545,6 @@ impl ScheduleEngine {
                         PackedConvolution {
                             convolved: work.convolved.va(),
                             input: qkv_out,
-                            state_records: work.state_records.va(),
                             weight: self.vector_va + layer.conv * 4,
                             channels,
                             kernel: recurrence.conv_kernel,
@@ -22617,8 +22746,11 @@ impl ScheduleEngine {
                         // **Each packed run walks its own rows through its own seat's state**
                         // (TF-P02-100): the chunked rule that chunk's pass alone runs.
                         for run in pass.runs().unwrap_or_default() {
-                            let state_at = record_layout
-                                .state(self.recurrence_slot(run.seat, false), recurrent_index);
+                            // (a run a cut pass walks walks its copy, ABI 82)
+                            let state_at =
+                                self.record_address(run.seat, walked.as_ref(), |layout, slot| {
+                                    layout.state(slot, recurrent_index)
+                                });
                             let source = (run.start * channels * 4) as u64;
                             let coefficients = (run.start * recurrence.value_heads * 4) as u64;
                             let own = Dispatch {
@@ -22627,7 +22759,7 @@ impl ScheduleEngine {
                                 workgroups: (recurrence.value_heads * DELTA_CHUNKED_SPLIT) as u32,
                                 arguments: delta_arguments(
                                     work.recurrent_out.va() + (run.start * mine_width * 4) as u64,
-                                    work.state_records.va() + state_at,
+                                    state_at,
                                     work.convolved.va() + source,
                                     recurrence.state,
                                     work.convolved.va() + source + (key_span * 4) as u64,
@@ -23153,7 +23285,7 @@ impl ScheduleEngine {
             segment.as_ref(),
             self.working.stream.as_ref(),
             self.cut_scratch.as_ref(),
-            walked,
+            walked.as_ref(),
         ) {
             let (layout, kept) = (scratch.layout, cut.layout);
             if cutting {
@@ -23178,9 +23310,10 @@ impl ScheduleEngine {
                     plan.push(copy_dispatch(to, from, bytes, true));
                 }
             } else {
-                let record =
-                    self.record_address(pass.seat(0), None, |layout, slot| layout.slot(slot));
-                plan.push(copy_dispatch(record, walked, kept.record.bytes, true));
+                for &(seat, copy) in &walked.copies {
+                    let record = self.record_address(seat, None, |layout, slot| layout.slot(slot));
+                    plan.push(copy_dispatch(record, copy, kept.record.bytes, true));
+                }
             }
         }
         // **A routed stream's final mixer reads the stream into the rows the head reads** (ADR-0068): no norm after
@@ -23703,17 +23836,23 @@ impl ScheduleEngine {
         // sizing the next segment; the last segment ends the cut
         if let Some(segment) = segment {
             if cutting {
-                let seat = pass.seat(0);
                 let ran = u32::try_from(segment.to - segment.from).unwrap_or(1).max(1);
-                self.cut_layer_time = Some(segment_began.elapsed() / ran);
+                self.cut_layer_time = Some((segment_began.elapsed() / ran, count));
+                let runs = segment
+                    .runs
+                    .into_iter()
+                    .map(|(seat, first, tokens, decides)| WalkedRun {
+                        seat,
+                        first,
+                        tokens,
+                        decides,
+                        slot: self.recurrence_slot(seat, false),
+                        blocks: self.cut_blocks(seat),
+                        positions: self.state_positions.get(seat).copied().unwrap_or(0),
+                    })
+                    .collect();
                 self.pass_cut = Some(PassCut {
-                    seat,
-                    slot: self.recurrence_slot(seat, false),
-                    first: pass.position(0),
-                    tokens: segment.tokens,
-                    decides: segment.decides,
-                    blocks: self.cut_blocks(seat),
-                    positions: self.state_positions.get(seat).copied().unwrap_or(0),
+                    runs,
                     next: segment.to,
                     pending: carried,
                 });
@@ -34486,7 +34625,6 @@ mod packed_prompt_tests {
         let conv = |shift: usize| PackedConvolution {
             convolved: 0x10_0000 + (shift * 10_240 * 4) as u64,
             input: 0x20_0000 + (shift * 10_240 * 4) as u64,
-            state_records: 0x30_0000,
             weight: 0x4000,
             channels: 10_240,
             kernel: 4,
@@ -34495,7 +34633,10 @@ mod packed_prompt_tests {
             epsilon: 1e-6,
         };
         let runs = runs();
-        let carried = [5_u64 * 3 * 10_240 * 4, 70 * 3 * 10_240 * 4];
+        let carried = [
+            0x30_0000 + 5_u64 * 3 * 10_240 * 4,
+            0x30_0000 + 70 * 3 * 10_240 * 4,
+        ];
         let plan = packed_convolutions(&runs, &carried, conv(0));
         for (index, run) in runs.iter().enumerate() {
             let alone = PromptRun { start: 0, ..*run };

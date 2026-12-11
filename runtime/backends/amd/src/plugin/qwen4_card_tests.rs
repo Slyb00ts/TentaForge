@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use super::executor;
 use super::vision_card_tests::{Host, Resident, argmax};
-use tenta_device::plugin::hosting::TrustedModelTransport;
+use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
     BatchedStepRepr, CommitVerifiedRepr, PrecisionRoleRepr, PrefillChunkInput, SideRowKey,
     VerifyRunInput, precision_role,
@@ -1038,6 +1038,282 @@ fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
     drop(loaded);
     executor::reset();
 }
+
+impl Loaded {
+    /// One `prefill_rows` call of `chunks` (slot, first position, tokens, prompt end) under a cut budget of `cut_ms`
+    /// milliseconds (ABI 80 and 82), their side rows staged first and committed only where the call answered: each
+    /// deciding chunk's row, or `None` where the pass was cut at a layer's end.
+    fn cut_call(
+        &mut self,
+        chunks: &[(usize, u64, Vec<u32>, u64)],
+        cut_ms: u16,
+    ) -> Option<Vec<Vec<f32>>> {
+        let keys: Vec<SideRowKey> = chunks
+            .iter()
+            .flat_map(|(slot, first, tokens, _)| {
+                tokens
+                    .iter()
+                    .enumerate()
+                    .map(move |(at, token)| SideRowKey {
+                        slot: *slot as u32,
+                        token: *token,
+                        position: first + at as u64,
+                    })
+            })
+            .collect();
+        let histories = self.stage(&keys);
+        let inputs: Vec<PrefillChunkInput<'_>> = chunks
+            .iter()
+            .map(|(slot, first, tokens, end)| PrefillChunkInput {
+                slot: *slot as u32,
+                decides: first + tokens.len() as u64 == *end,
+                decode_row: false,
+                first_position: *first,
+                tokens,
+                prompt_end: *end,
+            })
+            .collect();
+        let deciding = inputs.iter().filter(|input| input.decides).count();
+        let mut rows = vec![vec![0.0_f32; self.vocabulary]; deciding];
+        let seat = self.host.seat(&self.text, 0);
+        let answered = {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            self.host.adapter.prefill_rows_cut(
+                self.text.executable,
+                &seat,
+                &inputs,
+                &mut views,
+                cut_ms,
+            )
+        };
+        match answered {
+            Ok(_) => {
+                self.side.commit(histories);
+                Some(rows)
+            }
+            Err(refusal) => {
+                let reason = self
+                    .host
+                    .adapter
+                    .refusal_reason(self.host.device)
+                    .ok()
+                    .and_then(|record| record.text().map(str::to_owned))
+                    .unwrap_or_default();
+                assert!(
+                    refusal.status() == tenta_device::plugin::status::Status::BUSY
+                        && reason == tenta_device::plugin::repr::PROMPT_PASS_CUT,
+                    "a cut prompt call: {refusal:?}: {reason}"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// **A call that does not run as one packed pass is offered no cut, so it runs whole and answers `OK` under a budget**
+/// (ABI 82, the review of the packed cut, its High): a chunk of one token beside two packable ones runs on its own
+/// road after the packed group committed, and a budget there would stop it after that commit (the call `PARTIAL`, the
+/// host abandoning every seat). Under a budget of one millisecond the call answers every deciding row, each the bits of
+/// the same call with no budget. Card 0, the served default.
+///
+/// **Mutation caught:** the budget kept for a call of several groups or lone chunks (`packs_as_one_cut_pass` dropped
+/// from `prefill_answers`): the lone chunk's pass is cut after the group committed and the call answers `PARTIAL`.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_call_of_no_one_packed_pass_runs_whole_under_a_cut_budget() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None, 2_048) else {
+        return;
+    };
+    let lengths = [256_usize, 200, 1];
+    let call = |loaded: &mut Loaded, cut_ms: u16| -> Vec<Vec<f32>> {
+        let chunks: Vec<(usize, u64, Vec<u32>, u64)> = lengths
+            .iter()
+            .enumerate()
+            .map(|(seat, length)| {
+                loaded.side.release(seat as u32);
+                loaded.host.fresh_seat(&loaded.text, seat as u32, 1024);
+                let tokens: Vec<u32> = loaded.prompts[seat]
+                    .iter()
+                    .cycle()
+                    .take(*length)
+                    .copied()
+                    .collect();
+                (seat, 0, tokens, *length as u64)
+            })
+            .collect();
+        loaded
+            .cut_call(&chunks, cut_ms)
+            .expect("a call of no one packed pass runs whole")
+    };
+    let whole = call(&mut loaded, 0);
+    let budgeted = call(&mut loaded, 1);
+    assert_eq!(whole.len(), lengths.len());
+    let differing: usize = whole
+        .iter()
+        .zip(&budgeted)
+        .map(|(a, b)| {
+            a.iter()
+                .zip(b)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+        })
+        .sum();
+    println!(
+        "qwen4_no_one_packed_pass rows={} differing={differing}",
+        whole.len()
+    );
+    assert_eq!(
+        differing, 0,
+        "the budgeted call's rows are not the whole call's"
+    );
+}
+
+/// **A packed Qwen4 prompt pass cut at its layers' ends answers the uncut bits, and so do the decode rows run between
+/// its segments and each seat's steps after it** (ABI 82, ADR-0013 amendment of 2026-12-11 on a packed call's cut; the
+/// mixed engine's road, `ScheduleEngine::cut_segment_of` over every run's walked record). Card 0, the served default.
+///
+/// Seats 0 to 3 each write a prompt's first part (on the delta rule's 16-position grid); seat 4 writes its own prompt
+/// and decodes [`CUT_DECODES`] teacher-forced tokens. The call is [`PACKED_CUT_CHUNKS`]: seat 0's and seat 1's next whole
+/// chunks, seat 2's first chunk from position zero (a run whose walked copy is cleared, not its record), and seats 3's
+/// shorter chunk, every one deciding. Whole: the call with no budget (the engine's own packing), then the decodes, then
+/// [`AFTER_CUT_STEPS`] steps of each of seats 0 to 3. Cut: the call under a budget of one millisecond, a layer or a few
+/// a segment, one decode of seat 4 between every two segments, the rest after it. Abandoned: the same, but after the
+/// third segment seat 5 runs its own prompt under the budget, whose first segment gives the packed cut up; the packed
+/// call then runs again from its first layer, over the records the seats' last committed passes left. Every row is
+/// compared with the whole run's, bit for bit.
+///
+/// **Mutation caught:** a run's convolution or delta rule addressing its seat's own record in place of its walked copy
+/// (an abandoned cut leaves the recurrence advanced, and the rerun folds it twice), the last segment copying back one
+/// run's record alone, a starting run's own record cleared in place of its copy.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None, 2_048) else {
+        return;
+    };
+    let prompt = |loaded: &Loaded, seat: usize, length: usize| -> Vec<u32> {
+        loaded.prompts[seat]
+            .iter()
+            .chain(loaded.prompts[(seat + 3) % 8].iter())
+            .cycle()
+            .take(length)
+            .copied()
+            .collect()
+    };
+    let decodes: Vec<u32> = loaded.prompts[2]
+        .iter()
+        .cycle()
+        .take(CUT_DECODES)
+        .copied()
+        .collect();
+    let run = |loaded: &mut Loaded, how: CutRun| -> (Vec<Vec<f32>>, Vec<Vec<f32>>, usize) {
+        let decoder = loaded.prompts[4].len();
+        let mut call = Vec::new();
+        for (seat, (prefix, chunk)) in PACKED_CUT_CHUNKS.iter().enumerate() {
+            loaded.side.release(seat as u32);
+            loaded.host.fresh_seat(&loaded.text, seat as u32, 1024);
+            let whole = prompt(loaded, seat, prefix + chunk);
+            if *prefix > 0 {
+                loaded
+                    .cut_call(&[(seat, 0, whole[..*prefix].to_vec(), *prefix as u64)], 0)
+                    .expect("the prefix, whole");
+            }
+            call.push((
+                seat,
+                *prefix as u64,
+                whole[*prefix..].to_vec(),
+                (prefix + chunk) as u64,
+            ));
+        }
+        loaded.prompts_packed(&[4]);
+        let mut rows = Vec::with_capacity(CUT_DECODES);
+        let mut next = 0;
+        let mut segments = 0;
+        let decode = |loaded: &mut Loaded, rows: &mut Vec<Vec<f32>>, next: &mut usize| {
+            let row = loaded
+                .steps(&[(4, decodes[*next], (decoder + *next) as u64)])
+                .pop()
+                .expect("a row");
+            rows.push(row);
+            *next += 1;
+        };
+        let mut answered = loop {
+            let budget = if how == CutRun::Whole { 0 } else { 1 };
+            if let Some(answered) = loaded.cut_call(&call, budget) {
+                break answered;
+            }
+            segments += 1;
+            if how == CutRun::Abandoned && segments == 3 {
+                loaded.side.release(5);
+                loaded.host.fresh_seat(&loaded.text, 5, 1024);
+                let prompt = loaded.prompts[5].clone();
+                let _ = loaded.cut_call(&[(5, 0, prompt.clone(), prompt.len() as u64)], 1);
+            }
+            decode(loaded, &mut rows, &mut next);
+        };
+        while next < CUT_DECODES {
+            decode(loaded, &mut rows, &mut next);
+        }
+        // each seat's own steps after the call read the record its last segment copied back
+        for step in 0..AFTER_CUT_STEPS {
+            let steps: Vec<(usize, u32, u64)> = call
+                .iter()
+                .map(|(seat, _, tokens, end)| {
+                    (*seat, tokens[step % tokens.len()], end + step as u64)
+                })
+                .collect();
+            answered.extend(loaded.steps(&steps));
+        }
+        (answered, rows, segments)
+    };
+    let (whole, whole_rows, none) = run(&mut loaded, CutRun::Whole);
+    let (cut, cut_rows, segments) = run(&mut loaded, CutRun::Cut);
+    let (abandoned, abandoned_rows, again) = run(&mut loaded, CutRun::Abandoned);
+    let rows_differing = |a: &[Vec<f32>], b: &[Vec<f32>]| -> usize {
+        a.iter().zip(b).map(|(x, y)| differing(x, y)).sum()
+    };
+    println!(
+        "qwen4_packed_cut segments={segments} abandoned_segments={again} prompt_cut={} prompt_abandoned={} \
+         decode_cut={} decode_abandoned={}",
+        rows_differing(&whole, &cut),
+        rows_differing(&whole, &abandoned),
+        rows_differing(&whole_rows, &cut_rows),
+        rows_differing(&whole_rows, &abandoned_rows),
+    );
+    assert_eq!(none, 0, "no budget, no cut");
+    assert!(segments >= 4, "{segments}");
+    assert!(
+        again > 3,
+        "{again}: the abandoned call ran again from its first layer"
+    );
+    assert_eq!(whole.len(), PACKED_CUT_CHUNKS.len() * (1 + AFTER_CUT_STEPS));
+    assert!(
+        whole.iter().flatten().all(|value| value.is_finite()),
+        "rows of numbers"
+    );
+    assert_eq!(
+        (
+            rows_differing(&whole, &cut),
+            rows_differing(&whole, &abandoned),
+            rows_differing(&whole_rows, &cut_rows),
+            rows_differing(&whole_rows, &abandoned_rows),
+        ),
+        (0, 0, 0, 0)
+    );
+    drop(loaded);
+    executor::reset();
+}
+
+/// The packed cut call's chunks ([`qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`]), a seat each:
+/// (the prefix written before it, the chunk's tokens).
+const PACKED_CUT_CHUNKS: [(usize, usize); 4] = [(512, 256), (256, 256), (0, 256), (768, 144)];
+
+/// The steps each seat of the packed cut call runs after it.
+const AFTER_CUT_STEPS: usize = 4;
 
 /// The chunk [`qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`] cuts: within one pass of the load's 256.
 const CUT_CHUNK: usize = 200;

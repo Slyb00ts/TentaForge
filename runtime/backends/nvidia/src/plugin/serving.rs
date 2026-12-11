@@ -1279,6 +1279,9 @@ pub(crate) trait StepEngine {
     fn drafter_spare_context_bytes(&self) -> u64 {
         0
     }
+    /// **`seat`'s request drafts nothing (`out`), or its next may again** (`DraftContexts::leave_out`, `take_in`): a
+    /// drafter's context never costs a request its promise. Nothing for an engine whose drafter holds no context pool.
+    fn drafter_leave_out(&mut self, _seat: usize, _out: bool) {}
     /// **The drafter's context extents no block holds, given back to `P`** (a room road's give): the bytes.
     ///
     /// # Errors
@@ -2396,6 +2399,13 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// **The cut budget of the `prefill_rows` word being run** (ABI 80, ADR-0013 amendment of 2026-12-10): set around
     /// the word's call, `None` for a word that carries none.
     prompt_cut: Option<std::time::Duration>,
+    /// **The seat the pool's warm-up promises** (the host's `warm_the_pool`: the whole served window first, halved while
+    /// short, one chunk, then given back): set by a seat's first promise of the whole window, cleared by a promise of
+    /// nothing, its release or its retirement (the host's warm-up releases and retires its seat, and a lone request takes
+    /// the same id next). Its
+    /// promise keeps the drafter's short, so it halves to one its draft and verify passes run beside a context; a request's
+    /// promise is its prompt's, never the window first.
+    warm_up_seat: Option<usize>,
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -2481,6 +2491,7 @@ impl<E: StepEngine> ServedModel<E> {
             scratch: None,
             staging_prompts: std::collections::BTreeSet::new(),
             prompt_cut: None,
+            warm_up_seat: None,
         })
     }
 
@@ -2931,14 +2942,44 @@ impl<E: StepEngine> ServedModel<E> {
             .get(seat)
             .copied()
             .unwrap_or(0);
+        // (a request's first promise may draft again, whatever the seat's last request did)
+        if before == 0 && positions > 0 {
+            self.engine.drafter_leave_out(seat, false);
+        }
         let short = self.reserve_in_extents(seat, positions)?;
         // **the drafter's context is promised with the blocks** (AMD's `reserve_sequence`, the one-pool rule of
         // 2026-12-08): where the budget cannot hold the promised seats' contexts the promise is taken back and the room it
         // lacks answered, which the host's room road makes as for any block (a cached prefix dropped, an idle seat spilled,
-        // or a wait)
-        if short.is_none()
-            && let Some(lacking) = self.drafter_room_short()?
+        // or a wait). **Where nothing could give that room, the request drafts nothing instead** (the 3090's lone 32K
+        // prompt of 2026-12-11 beside a written `--drafter on`, refused 400 for the eight blocks its context lacked while
+        // its key/value blocks went to the host store): no other seat is promised, no prefix is cached and no idle seat
+        // holds a record, so the context, never the request, gives way, as a ring does. The warm-up's seat keeps the short
+        // (`warm_up_seat`): it halves its promise and measures its draft and verify passes beside a context (left out, it
+        // measured no transient memory where those passes take 172 MB)
+        let mut lacking = if short.is_none() {
+            self.drafter_room_short()?
+        } else {
+            None
+        };
+        if lacking.is_some()
+            && positions > 0
+            && self.warm_up_seat != Some(seat)
+            && self
+                .seats
+                .promised_positions()
+                .iter()
+                .enumerate()
+                .all(|(other, &promised)| other == seat || promised == 0)
+            && self.seats.cached_only() == 0
+            && self.idle_record_bytes(seat) == 0
         {
+            self.engine.drafter_leave_out(seat, true);
+            eprintln!(
+                "tenta-backend-nvidia drafter_left_out seat={seat} positions={positions} reason=its-context-lacks-room"
+            );
+            lacking = self.drafter_room_short()?;
+        }
+        if let Some(lacking) = lacking {
             self.seats.reserve(seat, before)?;
             return Ok(Some(lacking));
         }
@@ -3361,6 +3402,14 @@ impl<E: StepEngine> ServedModel<E> {
         let seat = index(slot)?;
         let before = self.seats.promised_blocks(seat);
         let opening = before == 0 && self.seats.held(seat) == 0;
+        if opening
+            && (positions as usize).div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize)
+                >= self.seats.window_blocks()
+        {
+            self.warm_up_seat = Some(seat);
+        } else if positions == 0 && self.warm_up_seat == Some(seat) {
+            self.warm_up_seat = None;
+        }
         // an open the host gives back before its first pass leaves no ring behind: the next opener takes it ahead
         if self.budget.is_some()
             && positions == 0
@@ -4257,6 +4306,9 @@ impl<E: StepEngine> ServedModel<E> {
         self.drop_seat_import(seat);
         self.forget_pending(seat);
         self.seats.release(seat)?;
+        if self.warm_up_seat == Some(seat) {
+            self.warm_up_seat = None;
+        }
         self.settle_pass_scratch();
         self.drop_unused_rings()?;
         if crate::diagnostics::memory_audit_on()
@@ -5692,6 +5744,9 @@ impl<E: StepEngine> ServedModel<E> {
         self.give_back_spares();
         let released = self.engine.release_slot(seat);
         released.map_err(engine_failed("engine-release-slot"))?;
+        if self.warm_up_seat == Some(seat) {
+            self.warm_up_seat = None;
+        }
         self.taken[seat] = SeatTaken::Free;
         Ok(())
     }
