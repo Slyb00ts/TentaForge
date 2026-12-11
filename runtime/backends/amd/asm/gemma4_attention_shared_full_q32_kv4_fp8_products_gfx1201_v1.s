@@ -1170,6 +1170,11 @@
         v_add_f32 v205, v205, v213
         v_add_f32 v206, v206, v214
         v_add_f32 v207, v207, v215
+        // **no class select**: Gemma 4's contract makes a visible `-inf` score NaN, and none reaches here.
+        // The query is clamped to E4M3's range before it narrows, so an infinite element is 448; E4M3 key
+        // codes hold no infinity, only NaN, which the score carries; a score is a finite sum of at most 512
+        // such products; and the causal selects below write their `-inf` after this point. The AMD backend's
+        // edge-score device test holds the walk's bits on infinite and NaN queries and masked rows
         v_mul_f32 v200, 0x3d000000, v200
         v_mul_f32 v201, 0x3d000000, v201
         v_mul_f32 v202, 0x3d000000, v202
@@ -1178,48 +1183,38 @@
         v_mul_f32 v205, 0x3d000000, v205
         v_mul_f32 v206, 0x3d000000, v206
         v_mul_f32 v207, 0x3d000000, v207
+        // **an interior tile takes no causal select**: its last key is at or before the workgroup's first
+        // query (s24), so every row sees every key of it, and the selects would leave every score as it is
+        s_add_u32 s47, s26, 15
+        s_cmp_le_u32 s47, s24
+        s_cbranch_scc1 .Linterior
         // causal bound without a branch: a key past this lane's query is pushed out of range
         v_add_u32 v232, s26, v229
-        v_cmp_class_f32_e64 vcc_lo, v200, 0x4
-        v_cndmask_b32_e64 v200, v200, 0x7fc00000, vcc_lo
         v_add_u32 v233, 0, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v200, 0xff800000, v200, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v201, 0x4
-        v_cndmask_b32_e64 v201, v201, 0x7fc00000, vcc_lo
         v_add_u32 v233, 1, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v201, 0xff800000, v201, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v202, 0x4
-        v_cndmask_b32_e64 v202, v202, 0x7fc00000, vcc_lo
         v_add_u32 v233, 2, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v202, 0xff800000, v202, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v203, 0x4
-        v_cndmask_b32_e64 v203, v203, 0x7fc00000, vcc_lo
         v_add_u32 v233, 3, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v203, 0xff800000, v203, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v204, 0x4
-        v_cndmask_b32_e64 v204, v204, 0x7fc00000, vcc_lo
         v_add_u32 v233, 4, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v204, 0xff800000, v204, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v205, 0x4
-        v_cndmask_b32_e64 v205, v205, 0x7fc00000, vcc_lo
         v_add_u32 v233, 5, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v205, 0xff800000, v205, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v206, 0x4
-        v_cndmask_b32_e64 v206, v206, 0x7fc00000, vcc_lo
         v_add_u32 v233, 6, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v206, 0xff800000, v206, vcc_lo
-        v_cmp_class_f32_e64 vcc_lo, v207, 0x4
-        v_cndmask_b32_e64 v207, v207, 0x7fc00000, vcc_lo
         v_add_u32 v233, 7, v232
         v_cmp_le_u32_e32 vcc_lo, v233, v230
         v_cndmask_b32_e64 v207, 0xff800000, v207, vcc_lo
+.Linterior:
         // row maximum: eight registers of this lane, then the other half of the wave
         v_max3_f32 v232, v200, v201, v202
         v_max3_f32 v232, v232, v203, v204

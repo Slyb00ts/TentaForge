@@ -3128,8 +3128,22 @@ fn emit_body(
     } else {
         scale
     };
+    if products {
+        out.comment("**no class select**: Gemma 4's contract makes a visible `-inf` score NaN, and none reaches here.");
+        out.comment("The query is clamped to E4M3's range before it narrows, so an infinite element is 448; E4M3 key");
+        out.comment("codes hold no infinity, only NaN, which the score carries; a score is a finite sum of at most 512");
+        out.comment("such products; and the causal selects below write their `-inf` after this point. The AMD backend's");
+        out.comment("edge-score device test holds the walk's bits on infinite and NaN queries and masked rows");
+    }
     for index in 0..8 {
         out.line(&format!("v_mul_f32 v{0}, {scale}, v{0}", s + index));
+    }
+    if products {
+        out.comment("**an interior tile takes no causal select**: its last key is at or before the workgroup's first");
+        out.comment("query (s24), so every row sees every key of it, and the selects would leave every score as it is");
+        out.line(&format!("s_add_u32 s47, s26, {}", TILE - 1));
+        out.line("s_cmp_le_u32 s47, s24");
+        out.line("s_cbranch_scc1 .Linterior");
     }
     if CAUSAL {
         out.comment(
@@ -3163,7 +3177,7 @@ fn emit_body(
         }
     };
     for index in 0..8 {
-        if seat_tiles > 1 {
+        if seat_tiles > 1 && !products {
             // Gemma 4's contract (its CPU oracle's): a visible `-inf` score (an infinite key or query) is
             // NaN, never a weight of zero; the mask below replaces it where the key is not visible
             out.line(&format!("v_cmp_class_f32_e64 vcc_lo, v{}, 0x4", s + index));
@@ -3198,6 +3212,9 @@ fn emit_body(
             out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, {radius}, v{}", tmp + 2));
             hide(&mut out, s + index);
         }
+    }
+    if products {
+        out.label(".Linterior");
     }
     out.comment("row maximum: eight registers of this lane, then the other half of the wave");
     out.line(&format!("v_max3_f32 v{tmp}, v{s}, v{}, v{}", s + 1, s + 2));

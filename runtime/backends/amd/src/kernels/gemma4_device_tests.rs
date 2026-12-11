@@ -2257,6 +2257,91 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
     }
 }
 
+/// **The 31B full layers' eight-bit walk keeps its bits where scores leave the finite** (2026-12-11, the walk's dropped
+/// selects: a tile wholly before the workgroup's first query takes no causal select, and no score takes the class select
+/// no `-inf` reaches): rows whose queries hold an infinite or a NaN element, a row with keys masked
+/// out of its own tile, a seat's last rows in a tile of rows past it, rows that see none of their wave's last key tile,
+/// and rows past the deep walk's depth. Every row alone answers its bits in the batch, and the batch answers the digest
+/// the walk answered before the selects were dropped (gfx1201). A NaN query element answers a finite head here: the
+/// query's clamp to E4M3's range takes it in, as it does an infinity.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_full_layers_eight_bit_walk_keeps_its_bits_on_edge_scores() {
+    const DIGEST: u64 = 0x5e48_f98f_3260_2cdc;
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut pool = Pool::of_arenas(1, 4096, 1046, &[130, 316, 600], 600);
+    let codes = pool.coded();
+    let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let reading = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 2048,
+            width: 2048,
+        },
+        heads: 32,
+        key_heads: 4,
+        head: 512,
+        window: None,
+    };
+    let width = 32 * 512;
+    let rows: Vec<(usize, usize)> = [(0, 0), (0, 15), (0, 1023), (0, 2079)]
+        .into_iter()
+        .chain((5000..5005).map(|position| (1, position)))
+        .chain((4100..4141).map(|position| (1, position)))
+        .chain((9000..9021).map(|position| (2, position)))
+        .collect();
+    let mut queries = attention_queries(rows.len(), width, 67);
+    // an infinite element in one head of row 1, a negative one in another head of row 6, a NaN in row 12
+    for (row, element, value) in [
+        (1, 3, f32::INFINITY),
+        (6, 5 * 512 + 37, f32::NEG_INFINITY),
+        (12, 9 * 512 + 100, f32::NAN),
+        (40, 31 * 512 + 511, f32::INFINITY),
+    ] {
+        queries[row * width + element] = value;
+    }
+    let program = Some(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products);
+    let batch = attention_on_card_by(
+        &context,
+        &mut runner,
+        (&pool, &coded),
+        &queries,
+        &rows,
+        reading,
+        program,
+    );
+    let alone: usize = (0..rows.len())
+        .step_by(3)
+        .map(|row| {
+            attention_on_card_by(
+                &context,
+                &mut runner,
+                (&pool, &coded),
+                &queries[row * width..(row + 1) * width],
+                &rows[row..=row],
+                reading,
+                program,
+            )
+            .iter()
+            .zip(&batch[row * width..(row + 1) * width])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+        })
+        .sum();
+    let digest = batch.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+        (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100_0000_01b3)
+    });
+    let finite = batch.iter().filter(|value| value.is_finite()).count();
+    println!(
+        "gemma4_eight_bit_walk_edges rows={} finite={finite}/{} alone_against_batch={alone} digest={digest:016x}",
+        rows.len(),
+        batch.len()
+    );
+    assert_eq!(alone, 0);
+    assert_eq!(digest, DIGEST);
+}
+
 /// **The 31B's full layers' shared walk on the eight-bit products answers the reference within the FP8 prompt mode's
 /// bound, alone as in a batch** (ADR-0016 amendment of 2026-12-10): the pool and rows of
 /// [`the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chunks`] coded as the 31B's FP8 cache
