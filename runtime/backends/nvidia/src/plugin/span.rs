@@ -2035,6 +2035,12 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn release_rows_behind(&mut self) {
+        if let Self::Stream(engine) = self {
+            StepEngine::release_rows_behind(&mut **engine);
+        }
+    }
+
     fn stage_side_rows_behind(
         &mut self,
         keys: &[Option<tenta_device::plugin::repr::SideRowKey>],

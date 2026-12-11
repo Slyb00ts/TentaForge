@@ -3171,6 +3171,13 @@ impl PinnedBuffer {
             ));
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        // the bytes written before it reach the whole system, the card's reads over the link included, before the word:
+        // a `SeqCst` fence is `dmb ish` on aarch64, inner-shareable only
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: a full-system data barrier: it reads and writes no memory and touches no register.
+        unsafe {
+            std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
         // SAFETY: four aligned bytes inside the live allocation this value owns exclusively (`&mut self`).
         unsafe {
             self.pointer

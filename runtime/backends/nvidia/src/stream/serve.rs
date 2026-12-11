@@ -152,6 +152,10 @@ impl StepEngine for NvidiaStreamEngine {
         NvidiaStreamEngine::chains_behind(self)
     }
 
+    fn release_rows_behind(&mut self) {
+        self.release_waiting_round();
+    }
+
     fn stage_side_rows_behind(
         &mut self,
         keys: &[Option<tenta_device::plugin::repr::SideRowKey>],

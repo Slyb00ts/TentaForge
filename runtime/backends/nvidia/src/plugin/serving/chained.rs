@@ -480,6 +480,8 @@ impl<E: StepEngine> ServedModel<E> {
         if !self.is_chained(key) {
             return;
         }
+        // a round still waiting for its side rows is let run first, or the settle below would wait on it for ever
+        self.engine.release_rows_behind();
         let engine = &self.engine;
         let dropped = self
             .chained

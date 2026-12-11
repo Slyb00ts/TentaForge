@@ -815,6 +815,12 @@ pub(crate) trait StepEngine {
     fn chains_behind(&self) -> bool {
         false
     }
+    /// **Lets a round that waits for its side rows run on whatever its page holds** (its ticket is being abandoned: its
+    /// answers are forgotten and its seats start again at zero), so nothing on the card waits for a stage that will never
+    /// come. Nothing where no round waits. A model's chained tickets are its one executable's, so the round waiting is the
+    /// abandoned ticket's.
+    fn release_rows_behind(&mut self) {}
+
     /// **The side rows of the chained round waiting behind** (ABI 79): `keys` one a step of the round in its order (the
     /// shared book's, `None` for a step whose source pick was no token), `rows` the rows the host read for them.
     ///

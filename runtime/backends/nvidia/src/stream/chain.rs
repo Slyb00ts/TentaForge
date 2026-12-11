@@ -43,12 +43,25 @@ const PICK_BYTES: usize = 16;
 const STAGING_SLACK: usize = 4096;
 
 /// **The pinned memory a chained round goes through** (host memory, priced in the working set's host part by
-/// [`chain_pinned_bytes`]).
+/// [`chain_pinned_pieces`]).
 pub(crate) struct ChainMemory {
     staging: RowStaging,
     picks: [PinnedBuffer; 2],
     /// The turn of a round behind one in flight; `None` where the card's open-time probe refused a stream wait.
     turn: Option<Turn>,
+}
+
+impl Drop for NvidiaStreamEngine {
+    /// A round still waiting for its rows is released and the stream waited for before the chain's pinned memory (the
+    /// word it waits on, the pages and staging its copies read) is freed with the engine's fields.
+    fn drop(&mut self) {
+        self.release_waiting_round();
+        if let Err(error) = self.stream.synchronize() {
+            eprintln!(
+                "tenta-backend-nvidia stream engine dropped with its stream refusing a wait: {error}"
+            );
+        }
+    }
 }
 
 /// **The host word a round behind waits on and its two pages** (one a pick slot).
@@ -282,10 +295,7 @@ impl NvidiaStreamEngine {
         if let Err(error) = queued {
             // a turn this pass queued is released and forgotten, so nothing waits on the card for it
             if turned {
-                self.release_turn();
-                if let Some(turn) = self.chain_memory().turn.as_mut() {
-                    turn.waiting = None;
-                }
+                self.release_waiting_round();
             }
             return Err(error);
         }
@@ -336,8 +346,17 @@ impl NvidiaStreamEngine {
         )
     }
 
-    /// **Releases a round waiting for rows that will not land** (a failed submit, a collect before its stage): the word
-    /// stored at its value, the round marked so its collect fails.
+    /// **Releases and forgets a round still waiting for its side rows** (its ticket abandoned, or its own submit failed):
+    /// it runs on its page's stale rows, its answers never read.
+    pub(crate) fn release_waiting_round(&self) {
+        self.release_turn();
+        if let Some(turn) = self.chain_memory().turn.as_mut() {
+            turn.waiting = None;
+        }
+    }
+
+    /// **Releases a round waiting for rows that will not land** (a collect before its stage): the word stored at its
+    /// value, the round kept waiting and unstaged, so its collect fails.
     fn release_turn(&self) {
         let mut side = self.chain_memory();
         if let Some(turn) = side.turn.as_mut()

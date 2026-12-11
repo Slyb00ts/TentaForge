@@ -685,7 +685,11 @@ impl PassAttention<'_> {
             pass_firsts,
             kv_heads,
             (head_dim, fd.plan.accumulate),
-            self.place.map_or(0, |place| place.window),
+            (
+                self.place.map_or(0, |place| place.window),
+                self.select
+                    .map_or(u32::MAX, |_| paged_flash_split::SELECTED_ROWS_FROM),
+            ),
             flash_work.len() / 4,
         ) {
             match run {

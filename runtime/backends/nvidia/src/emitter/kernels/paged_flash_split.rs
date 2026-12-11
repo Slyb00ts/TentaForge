@@ -414,6 +414,14 @@ const fn window_low(len: u32, window: u32) -> u32 {
     }
 }
 
+/// **The first position from which a selecting pass's prompt rows run the one-row attention** (Qwen4-35B-A3B's QSA,
+/// [`paged_flash_prompt_split_selected_f16`]): the tile kernel walks the union of its 64 rows' selections, nearly every
+/// key tile at depth, where the one-row kernel skips each tile its own row does not attend. Both answer a row the one-row
+/// attention's bits of its own length, so the cut moves no bit. Measured over HTTP on the GB10: rows from 8,192 made a 32K
+/// prompt 3 to 5 % slower; from 32,768 a 122K prompt took 54.4 to 54.6 s where it took 57.9 to 58.2
+/// (`evidence/TF-P02-140/gb10-qwen4-deep-rows-20261211.md`).
+pub(crate) const SELECTED_ROWS_FROM: u32 = 32_768;
+
 /// A tile run [`prompt_runs`] is still growing.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Clone, Copy)]
@@ -438,7 +446,8 @@ struct OpenRun {
 /// split runs the decode attention row by row.
 /// Under a sliding window of `window` positions (0: none) a tile run starts at the split holding the least first visible
 /// position of its rows (`first_split`) and its records are those of its splits from there, so a row far past the window
-/// launches and keeps the splits of its window alone, whatever its length.
+/// launches and keeps the splits of its window alone, whatever its length. A tile whose shortest row stands at or past
+/// position `rows_from` (its length past it; `u32::MAX`: none) runs row by row too: a selecting pass's [`SELECTED_ROWS_FROM`].
 #[must_use]
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn prompt_runs(
@@ -447,7 +456,7 @@ pub(crate) fn prompt_runs(
     firsts: &[u32],
     kv_heads: u32,
     (head_dim, accumulate): (u32, AttentionAccumulate),
-    window: u32,
+    (window, rows_from): (u32, u32),
     workspace_floats: usize,
 ) -> Vec<PromptAttentionRun> {
     let tps = per_seat.div_ceil(PAGED_FLASH_ROWS);
@@ -490,7 +499,9 @@ pub(crate) fn prompt_runs(
             // tile's splits fit; a tile across a doubling of the split runs the decode attention row by row
             let shortest = first + t * PAGED_FLASH_ROWS + 1;
             let split = paged_flash_decode_effective_split(target, kv_heads, longest);
-            let split = if split == paged_flash_decode_effective_split(target, kv_heads, shortest) {
+            let split = if split == paged_flash_decode_effective_split(target, kv_heads, shortest)
+                && shortest <= rows_from
+            {
                 split
             } else {
                 0
@@ -3048,6 +3059,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_selecting_pass_runs_its_tiles_at_or_past_the_cut_row_by_row() {
+        let head_dim = 256;
+        let room = prompt_workspace_floats(head_dim, 2_048, AttentionAccumulate::F32);
+        let runs = |rows_from: u32| {
+            prompt_runs(
+                Target::Sm121a,
+                128,
+                &[20_000, 40_000],
+                2,
+                (head_dim, AttentionAccumulate::F32),
+                (0, rows_from),
+                room,
+            )
+        };
+        // the seat at 20,000 keeps the tile kernel; the seat at 40,000 (past the cut, no doubling of its split inside it)
+        // runs row by row
+        let kinds = |runs: &[PromptAttentionRun]| {
+            runs.iter()
+                .map(|run| match run {
+                    PromptAttentionRun::Tiles {
+                        first_row, rows, ..
+                    } => (true, *first_row, *rows),
+                    PromptAttentionRun::Rows { first_row, rows } => (false, *first_row, *rows),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&runs(SELECTED_ROWS_FROM)),
+            vec![(true, 0, 128), (false, 128, 128)]
+        );
+        // no cut: every tile is a tile
+        assert!(kinds(&runs(u32::MAX)).iter().all(|&(tile, ..)| tile));
+    }
+
+    #[test]
     fn a_prompt_pass_is_cut_into_tile_groups_and_decode_rows_by_the_decode_split() {
         let (_q_heads, head_dim) = (8, 128);
         let room = prompt_workspace_floats(head_dim, 512, AttentionAccumulate::F32);
@@ -3059,7 +3105,7 @@ mod tests {
                 &[0],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 room
             ),
             vec![PromptAttentionRun::Tiles {
@@ -3081,7 +3127,7 @@ mod tests {
                 &[600, 70_000],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 room
             ),
             vec![
@@ -3113,7 +3159,7 @@ mod tests {
                 &[98_290],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 room
             ),
             vec![PromptAttentionRun::Rows {
@@ -3129,7 +3175,7 @@ mod tests {
                 &[8_000],
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 room
             ),
             vec![PromptAttentionRun::Tiles {
@@ -3149,7 +3195,7 @@ mod tests {
                 &[8_170],
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 room
             ),
             vec![PromptAttentionRun::Rows {
@@ -3191,7 +3237,7 @@ mod tests {
                 &[0],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 one
             )
             .len(),
@@ -3205,7 +3251,7 @@ mod tests {
             &[0, 5, 70_000, 9],
             2,
             (head_dim, AttentionAccumulate::F32),
-            0,
+            (0, u32::MAX),
             room,
         ) {
             let (first, rows) = match run {
@@ -3236,7 +3282,7 @@ mod tests {
                 &[first],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                window,
+                (window, u32::MAX),
                 room,
             )
         };
@@ -3326,7 +3372,7 @@ mod tests {
                 &[first],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                window,
+                (window, u32::MAX),
                 room,
             )
         };
@@ -3381,7 +3427,7 @@ mod tests {
                 &[40_000],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                0,
+                (0, u32::MAX),
                 wide_room,
             )
         };
@@ -3409,7 +3455,7 @@ mod tests {
             &[2_048, 2_300],
             1,
             (head_dim, AttentionAccumulate::F32),
-            window,
+            (window, u32::MAX),
             room,
         );
         assert!(matches!(
@@ -4926,7 +4972,7 @@ mod flash_order {
             &firsts,
             kv_heads,
             (head_dim, a),
-            0,
+            (0, u32::MAX),
             work_floats,
         ) {
             match run {
@@ -5857,7 +5903,7 @@ mod flash_order {
             firsts,
             kv_heads,
             (head_dim, sized),
-            cut_by,
+            (cut_by, u32::MAX),
             work_floats,
         ) {
             match run {
@@ -7877,7 +7923,7 @@ mod flash_order {
                 &self.firsts,
                 kv_heads,
                 (head_dim, a),
-                0,
+                (0, u32::MAX),
                 self.work_floats,
             ) {
                 match run {
