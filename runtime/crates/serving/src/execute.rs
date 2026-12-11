@@ -14759,6 +14759,10 @@ pub(crate) struct SpeculationTally {
     /// **Each live seat's decayed draft acceptance** (successes, failures), the same counts the
     /// request keeps for itself, readable by the gate; a seat's entry goes with its request.
     seat_acceptance: RefCell<std::collections::HashMap<RequestSlotId, (f64, f64)>>,
+    /// **Each live seat's verifies of its own**, counted whole (not decayed): what releases the seats held past the
+    /// break-even ([`BREAK_EVEN_VERIFIES`], [`SpeculationTally::hold_past_break_even`]); a seat's entry goes with its
+    /// request.
+    seat_verifies: RefCell<std::collections::HashMap<RequestSlotId, u32>>,
     /// **Whether the round being offered was declared plain for want of records** (the runtime's
     /// `prepare_verify_batch`): the driver then forms the plain batch. Cleared by every offer and every gated round.
     plain_round: std::cell::Cell<bool>,
@@ -14844,6 +14848,9 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.seat_acceptance.try_borrow_mut() {
             seats.remove(&slot);
         }
+        if let Ok(mut seats) = tally.seat_verifies.try_borrow_mut() {
+            seats.remove(&slot);
+        }
         if let Ok(mut seats) = tally.seat_yield.try_borrow_mut() {
             seats.remove(&slot);
         }
@@ -14884,6 +14891,9 @@ impl Drop for LiveSeat {
             lone.reset();
         }
         if let Ok(mut seats) = self.0.seat_acceptance.try_borrow_mut() {
+            seats.remove(&self.1);
+        }
+        if let Ok(mut seats) = self.0.seat_verifies.try_borrow_mut() {
             seats.remove(&self.1);
         }
         if let Ok(mut seats) = self.0.seat_yield.try_borrow_mut() {
@@ -15065,6 +15075,10 @@ impl SpeculationTally {
     ) {
         if let Ok(mut seats) = self.seat_acceptance.try_borrow_mut() {
             seats.insert(slot, counts);
+        }
+        if let Ok(mut seats) = self.seat_verifies.try_borrow_mut() {
+            let verifies = seats.entry(slot).or_insert(0);
+            *verifies = verifies.saturating_add(1);
         }
         let (successes, failures) = self.pooled_acceptance.get();
         self.pooled_acceptance.set((
@@ -15310,56 +15324,87 @@ impl SpeculationTally {
     /// not drafted yet (no verify of its own) starts undrafted. A held seat drafts nothing, is priced as drafting nothing
     /// and is told to the executor as one that does not draft, so a round of such seats rides the chain; it is released,
     /// and drafts under the gate as before, once a live seat's own acceptance pays or the load falls to the break-even.
-    /// A seat that has drafted is the gate's, as before, and so is every seat at or below the break-even. Returns the
-    /// seats held this round and the seats released.
+    /// A seat that has drafted is the gate's, as before, and so is every seat at or below the break-even.
     ///
     /// **The pool's acceptance opens one probe, never the whole load** (2026-12-11): where the pool's measured
-    /// acceptance ([`Self::expected_rate`] of a seat of no verify, over at least [`BREAK_EVEN_TRIALS`] decayed trials)
-    /// pays at the live seats and no live seat has verified a draft of its own, one seat drafts
-    /// ([`Self::break_even_probe`]); the others wait for what its own verifies show. They draft once a live seat's own
-    /// acceptance, over at least [`BREAK_EVEN_TRIALS`] trials of its own, pays at the live seats. The pool is what other
-    /// prompts accepted: eight summaries after a code request on the Apple GPU (Qwen4-35B-A3B, DFlash 2, acceptance
-    /// about 0.34 against the row's 0.67 at eight) each drafted two opening rounds, about six tokens and none accepted,
-    /// before the gate let them go, and the cell read 0.4 to 1 % under speculation off.
+    /// acceptance ([`blended_rate`] of a seat of no verify, over at least [`BREAK_EVEN_TRIALS`] decayed trials) pays at
+    /// the live seats and no probe is open, one seat drafts ([`Self::break_even_probe`]); the others wait for what its
+    /// own verifies show. The pool is what other prompts accepted, the live seats' own verifies among them: eight
+    /// summaries after a code request on the Apple GPU (Qwen4-35B-A3B, DFlash 2, acceptance about 0.34 against the row's
+    /// 0.67 at eight) each drafted two opening rounds, about six tokens and none accepted, before the gate let them go,
+    /// and the cell read 0.4 to 1 % under speculation off.
+    ///
+    /// **A live seat is judged on [`BREAK_EVEN_VERIFIES`] verifies of its own, or [`BREAK_EVEN_TRIALS`] trials**
+    /// (2026-12-11): its own counts beside the recorded prior ([`Self::expected_rate`]: [`GATE_PRIOR_TRIALS`] trials
+    /// at the pool's rate). One that pays releases every held seat. A probe that does not pay is let go, as a seat the
+    /// gate let go ([`Self::let_go`]): it drafts nothing more, so a round of held seats beside it rides the chain and the
+    /// drafter stops being fed their rows (`tenta_pool_runtime::draft_contexts::chained_step_lets_go`); it stays the
+    /// probe until its request ends, so a load whose content does not pay opens one probe a request, not one a round.
+    /// At eight seats a lone probe is held plain after one three-token round (R9700, Qwen4-35B-A3B), so it never
+    /// reached the four trials of its own that released the others before.
+    ///
+    /// **A lost probe is no probe** (the review of 2d2decd3c): a probe let go before it was judged (the let-go count, a
+    /// lone gate) is forgotten, and the pool may open another. **At or below the row's first point nothing is held or
+    /// let go**, measured or not.
+    ///
+    /// Returns the seats held this round, the seats released and the probe let go.
     ///
     /// T = 0 texts cannot move (a draft never changes a greedy text); T > 0 under rejection sampling moves as any
     /// change of who drafts does (the documented exception).
-    fn hold_past_break_even(
-        &self,
-        seats: &[RequestSlotId],
-    ) -> (Vec<RequestSlotId>, Vec<RequestSlotId>) {
-        let (mut held, mut released) = (Vec::new(), Vec::new());
+    fn hold_past_break_even(&self, seats: &[RequestSlotId]) -> BreakEvenTurn {
+        let mut turn = BreakEvenTurn::default();
         let Some(row) = self.break_even.get() else {
-            return (held, released);
+            return turn;
         };
         let live = self.live.get().max(seats.len());
         let needed = row.acceptance_beside(live);
         let (pooled_successes, pooled_failures) = self.pooled_acceptance.get();
         let pooled_trials = pooled_successes + pooled_failures;
         let clears = |rate: f64| needed.is_none_or(|needed| rate >= needed);
-        // (a seat that has verified drafts of its own: whether it pays at the live seats, as before)
-        let pays = |slot: RequestSlotId| {
-            self.own_trials(slot) + pooled_trials >= BREAK_EVEN_TRIALS
-                && clears(self.expected_rate(slot))
+        // (a seat judged on its own verifies: enough of them, and whether they pay beside the prior)
+        let judged = |slot: RequestSlotId| {
+            self.own_verifies(slot) >= BREAK_EVEN_VERIFIES
+                || self.own_trials(slot) >= BREAK_EVEN_TRIALS
         };
-        // what the live seats' own verifies show: whether any drafted, and whether one measured pays
-        let (shown, shown_pays) = self
-            .seat_acceptance
-            .try_borrow()
-            .map_or((true, false), |all| {
-                all.iter().fold(
-                    (false, false),
-                    |(any, paying), (slot, (successes, failures))| {
-                        let trials = successes + failures;
-                        (
-                            any || trials > 0.0,
-                            paying
-                                || (trials >= BREAK_EVEN_TRIALS
-                                    && clears(self.expected_rate(*slot))),
-                        )
-                    },
-                )
-            });
+        // (a measured seat held undrafted: released at or below the row's first point whatever it measured, else where
+        // its acceptance pays)
+        let pays = |slot: RequestSlotId| {
+            needed.is_none()
+                || (self.own_trials(slot) + pooled_trials >= BREAK_EVEN_TRIALS
+                    && clears(self.expected_rate(slot)))
+        };
+        let (Ok(mut undrafted), Ok(mut drafting), Ok(mut gone), Ok(verified)) = (
+            self.seats_undrafted.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+            self.seats_let_go.try_borrow_mut(),
+            self.seat_acceptance.try_borrow(),
+        ) else {
+            return turn;
+        };
+        // a probe let go before it was judged is lost: the pool may open another
+        if let Some(probe) = self.break_even_probe.get()
+            && gone.contains(&probe)
+            && !judged(probe)
+        {
+            self.break_even_probe.set(None);
+        }
+        // a probe judged and not paying drafts no more; it stays the probe until its request ends
+        if let Some(probe) = self.break_even_probe.get()
+            && needed.is_some()
+            && judged(probe)
+            && !clears(self.expected_rate(probe))
+            && !gone.contains(&probe)
+            && seats.contains(&probe)
+        {
+            drafting.remove(&probe);
+            gone.insert(probe);
+            turn.let_go = Some(probe);
+        }
+        // whether a live seat's own verifies pay at the live seats
+        let shown_pays = verified
+            .keys()
+            .any(|slot| judged(*slot) && clears(self.expected_rate(*slot)));
+        drop(verified);
         let pool_pays = pooled_trials >= BREAK_EVEN_TRIALS
             && clears(blended_rate(None, (pooled_successes, pooled_failures)));
         // a seat of no verify drafts at or below the break-even, where a live seat's own acceptance pays, and as the
@@ -15368,18 +15413,11 @@ impl SpeculationTally {
             if needed.is_none() || shown_pays || self.break_even_probe.get() == Some(slot) {
                 return true;
             }
-            if pool_pays && !shown && self.break_even_probe.get().is_none() {
+            if pool_pays && self.break_even_probe.get().is_none() {
                 self.break_even_probe.set(Some(slot));
                 return true;
             }
             false
-        };
-        let (Ok(mut undrafted), Ok(mut drafting), Ok(gone)) = (
-            self.seats_undrafted.try_borrow_mut(),
-            self.drafting_seats.try_borrow_mut(),
-            self.seats_let_go.try_borrow(),
-        ) else {
-            return (held, released);
         };
         for &slot in seats {
             let measured = self.own_trials(slot) > 0.0;
@@ -15387,7 +15425,7 @@ impl SpeculationTally {
                 if (measured && pays(slot)) || (!measured && unmeasured_drafts(slot)) {
                     undrafted.remove(&slot);
                     drafting.insert(slot);
-                    released.push(slot);
+                    turn.released.push(slot);
                 }
                 continue;
             }
@@ -15400,11 +15438,55 @@ impl SpeculationTally {
             }
             drafting.remove(&slot);
             undrafted.insert(slot);
-            held.push(slot);
+            turn.held.push(slot);
         }
-        self.gate_undrafted
-            .set(self.gate_undrafted.get().saturating_add(held.len() as u64));
-        (held, released)
+        self.gate_undrafted.set(
+            self.gate_undrafted
+                .get()
+                .saturating_add(turn.held.len() as u64),
+        );
+        turn
+    }
+
+    /// **Puts back a break-even turn the executor could not be told** ([`Self::hold_past_break_even`], an executor
+    /// borrowed elsewhere): the held seats draft, the released seats are held, the probe let go drafts and the probe is
+    /// the one before the turn, so the next round decides and tells them again (the review of 2d2decd3c: a release left
+    /// untold had the seats drafting off the executor's word).
+    fn undo_break_even_turn(&self, turn: &BreakEvenTurn, probe_before: Option<RequestSlotId>) {
+        let (Ok(mut undrafted), Ok(mut drafting), Ok(mut gone)) = (
+            self.seats_undrafted.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+            self.seats_let_go.try_borrow_mut(),
+        ) else {
+            return;
+        };
+        for slot in &turn.held {
+            undrafted.remove(slot);
+            drafting.insert(*slot);
+        }
+        for slot in &turn.released {
+            drafting.remove(slot);
+            undrafted.insert(*slot);
+        }
+        if let Some(probe) = turn.let_go {
+            gone.remove(&probe);
+            drafting.insert(probe);
+        }
+        self.break_even_probe.set(probe_before);
+        self.gate_undrafted.set(
+            self.gate_undrafted
+                .get()
+                .saturating_sub(turn.held.len() as u64),
+        );
+    }
+
+    /// **How many verifies of its own `slot` has had** in its request.
+    fn own_verifies(&self, slot: RequestSlotId) -> u32 {
+        self.seat_verifies
+            .try_borrow()
+            .ok()
+            .and_then(|seats| seats.get(&slot).copied())
+            .unwrap_or(0)
     }
 
     /// **Whether `slot` is held undrafted past the break-even** ([`Self::hold_past_break_even`]).
@@ -15719,6 +15801,21 @@ pub(crate) fn let_go_budget(
 /// rejection one). A fresh start has none, so its first load past the break-even drafts nothing until a load at or
 /// below it has measured the drafter; four, as the table road's [`TABLE_CUT_TRIALS`].
 const BREAK_EVEN_TRIALS: f64 = 4.0;
+
+/// **The verifies of its own a live seat is judged on past the break-even** ([`SpeculationTally::hold_past_break_even`],
+/// 2026-12-11), its counts beside the recorded prior: at eight seats on one R9700 (Qwen4-35B-A3B, DFlash 2) a probe is held
+/// plain by the round gate after one or two three-token rounds, so it never reached [`BREAK_EVEN_TRIALS`] trials of its
+/// own and the held seats were never released, even on a code and maths load that pays.
+const BREAK_EVEN_VERIFIES: u32 = 2;
+
+/// **What one round's break-even rule decided** ([`SpeculationTally::hold_past_break_even`]): the seats held, the seats
+/// released, and the probe let go, each told to the executor.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BreakEvenTurn {
+    held: Vec<RequestSlotId>,
+    released: Vec<RequestSlotId>,
+    let_go: Option<RequestSlotId>,
+}
 
 /// **How fast a seat's proposal yield forgets with each allowed draft** ([`SpeculationTally::yield_of`]): ten asks
 /// outweigh what came before them, so a seat whose drafter gets its ring back is priced as drafting again within a
@@ -31705,15 +31802,20 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // [`SpeculationTally::hold_past_break_even`]), decided before the lanes and the gate, which then price it as
         // drafting nothing; the executor is told, so a round of such seats rides the chain.
         if let Some(seats) = seats {
-            let (held, released) = tally.hold_past_break_even(seats);
-            if (!held.is_empty() || !released.is_empty())
-                && let Ok(mut executor) = self.executor.try_borrow_mut()
-            {
-                for slot in held {
-                    executor.stop_drafting(slot);
-                }
-                for slot in released {
-                    executor.resume_drafting(slot);
+            let probe_before = tally.break_even_probe.get();
+            let turn = tally.hold_past_break_even(seats);
+            if turn != BreakEvenTurn::default() {
+                match self.executor.try_borrow_mut() {
+                    Ok(mut executor) => {
+                        for slot in turn.held.iter().chain(&turn.let_go) {
+                            executor.stop_drafting(*slot);
+                        }
+                        for slot in &turn.released {
+                            executor.resume_drafting(*slot);
+                        }
+                    }
+                    // an executor borrowed elsewhere is told at the next round: the turn is put back
+                    Err(_) => tally.undo_break_even_turn(&turn, probe_before),
                 }
             }
             // **Beside a prompt whose passes are cut no seat drafts** ([`SpeculationTally::hold_beside_a_cut_prompt`]),
@@ -33036,10 +33138,13 @@ mod adaptive_draft_tests {
         let held = |tally: &super::SpeculationTally| {
             seats.iter().filter(|slot| tally.undrafted(**slot)).count()
         };
-        let (now, released) = tally.hold_past_break_even(&seats[..4]);
-        assert_eq!((now.len(), released.len(), held(&tally)), (4, 0, 4));
+        let turn = tally.hold_past_break_even(&seats[..4]);
+        assert_eq!(
+            (turn.held.len(), turn.released.len(), held(&tally)),
+            (4, 0, 4)
+        );
         assert!(
-            !tally.hold_past_break_even(&seats).0.contains(&seats[4]),
+            !tally.hold_past_break_even(&seats).held.contains(&seats[4]),
             "a seat that does not speculate"
         );
         assert!(
@@ -33051,7 +33156,7 @@ mod adaptive_draft_tests {
         // another seat's verifies: every token accepted, but two trials
         tally.note_acceptance(RequestSlotId::new(9), (2.0, 0.0), 2, 0.0);
         assert!(
-            tally.hold_past_break_even(&seats[..4]).1.is_empty(),
+            tally.hold_past_break_even(&seats[..4]).released.is_empty(),
             "two trials released"
         );
         // that seat's request is gone
@@ -33062,18 +33167,21 @@ mod adaptive_draft_tests {
         // 0.75 measured
         tally.pooled_acceptance.set((3.0, 1.0));
         assert!(
-            tally.hold_past_break_even(&seats[..4]).1.is_empty(),
+            tally.hold_past_break_even(&seats[..4]).released.is_empty(),
             "0.75 released at 0.8"
         );
         assert_eq!(held(&tally), 4);
         tally.pooled_acceptance.set((11.0, 1.0));
-        let (now, released) = tally.hold_past_break_even(&seats[..4]);
-        assert_eq!((now.len(), released, held(&tally)), (0, vec![seats[0]], 3));
+        let turn = tally.hold_past_break_even(&seats[..4]);
+        assert_eq!(
+            (turn.held.len(), turn.released, held(&tally)),
+            (0, vec![seats[0]], 3)
+        );
         // the probe's own verifies: eleven accepted, one rejected
         tally.note_acceptance(seats[0], (11.0, 1.0), 11, 1.0);
-        let (now, released) = tally.hold_past_break_even(&seats[..4]);
+        let turn = tally.hold_past_break_even(&seats[..4]);
         assert_eq!(
-            (now.len(), released, held(&tally)),
+            (turn.held.len(), turn.released, held(&tally)),
             (0, seats[1..4].to_vec(), 0)
         );
         assert!(
@@ -33089,12 +33197,13 @@ mod adaptive_draft_tests {
     /// [`super::SpeculationTally::hold_past_break_even`]): eight seats joining beside a row that asks 0.67 at eight,
     /// after a pool that accepted 0.9 of other prompts' drafts (the Apple GPU's eight summaries each drafted two opening
     /// rounds, none accepted, before the gate let them go). One seat drafts; the seven wait; the probe's own 0.2 over
-    /// six trials keeps them held, and a seat joining after it is held too, not made a second probe. Once the probe's
-    /// request is gone and no live seat has verified, the pool opens one probe again. At or below the row's first point
-    /// nothing is held.
+    /// six trials keeps them held and lets the probe go (it drafts no more), and a seat joining after it is held too, not
+    /// made a second probe. Once the probe's request is gone the pool, its 0.2 counted in, opens one probe again. At or
+    /// below the row's first point nothing is held.
     ///
     /// **Mutations.** Every seat released on the pool (the rule before); held seats released on a probe that does not
-    /// pay; a second probe opened beside a measured one; the probe not forgotten with its request.
+    /// pay; a second probe opened beside a judged one; the probe not forgotten with its request; a failing probe kept
+    /// drafting.
     #[test]
     fn past_the_break_even_the_pool_opens_one_probe() {
         use tenta_executor::slot::RequestSlotId;
@@ -33112,9 +33221,9 @@ mod adaptive_draft_tests {
         let held = |tally: &super::SpeculationTally| {
             seats.iter().filter(|slot| tally.undrafted(**slot)).count()
         };
-        let (now, released) = tally.hold_past_break_even(&seats[..8]);
+        let turn = tally.hold_past_break_even(&seats[..8]);
         assert_eq!(
-            (now, released),
+            (turn.held, turn.released),
             (seats[1..8].to_vec(), Vec::new()),
             "one probe"
         );
@@ -33122,33 +33231,130 @@ mod adaptive_draft_tests {
         // the next round changes nothing while the probe has not verified
         assert_eq!(
             tally.hold_past_break_even(&seats[..8]),
-            (Vec::new(), Vec::new())
+            super::BreakEvenTurn::default()
         );
-        // the probe's own verifies: 0.2 over six trials, under the row's 0.67
+        // the probe's own verifies: 0.2 over six trials, under the row's 0.67: the probe is let go, the others held
         tally.note_acceptance(seats[0], (1.2, 4.8), 1, 5.0);
         assert_eq!(
             tally.hold_past_break_even(&seats[..8]),
-            (Vec::new(), Vec::new())
+            super::BreakEvenTurn {
+                let_go: Some(seats[0]),
+                ..super::BreakEvenTurn::default()
+            }
         );
+        assert!(tally.let_go(seats[0]));
         assert_eq!(held(&tally), 7);
-        // a ninth seat joins beside the measured probe: held, not a second probe
+        // a ninth seat joins beside the judged probe: held, not a second probe
         joined.push(super::LiveSeat::join(
             std::rc::Rc::clone(&tally),
             seats[8],
             true,
         ));
-        assert_eq!(tally.hold_past_break_even(&seats).0, vec![seats[8]]);
+        assert_eq!(tally.hold_past_break_even(&seats).held, vec![seats[8]]);
+        assert_eq!(tally.break_even_probe.get(), Some(seats[0]));
         assert_eq!(held(&tally), 8);
         // the probe's request is gone: the pool opens one probe again among the held seats
         drop(joined.remove(0));
         assert_eq!(tally.break_even_probe.get(), None);
-        let (now, released) = tally.hold_past_break_even(&seats[1..]);
-        assert_eq!((now, released), (Vec::new(), vec![seats[1]]));
+        let turn = tally.hold_past_break_even(&seats[1..]);
+        assert_eq!((turn.held, turn.released), (Vec::new(), vec![seats[1]]));
         assert_eq!(held(&tally), 7);
         // at the row's first point the row says nothing: every held seat drafts
         joined.truncate(2);
-        let (now, released) = tally.hold_past_break_even(&seats[1..3]);
-        assert_eq!((now.len(), released), (0, vec![seats[2]]));
+        let turn = tally.hold_past_break_even(&seats[1..3]);
+        assert_eq!((turn.held.len(), turn.released), (0, vec![seats[2]]));
+    }
+
+    /// **Two verifies of a probe's own release the held seats where they pay beside the prior** (2026-12-11,
+    /// [`super::BREAK_EVEN_VERIFIES`]): eight seats past a row that asks 0.67 at eight; the probe's first round accepted
+    /// one of one proposal, its second two more, three trials in all, under the four trials that released them before.
+    /// One verify releases nothing; the second releases the seven.
+    ///
+    /// **Mutations.** Release on one verify; release on trials alone (the rule before: fails here).
+    #[test]
+    fn two_verifies_of_the_probe_release_the_held_seats() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = std::rc::Rc::new(super::SpeculationTally::default());
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(2, 0.52), (8, 0.67)],
+        }));
+        tally.pooled_acceptance.set((18.0, 2.0));
+        let seats: Vec<RequestSlotId> = (0..8).map(RequestSlotId::new).collect();
+        let _joined: Vec<super::LiveSeat> = seats
+            .iter()
+            .map(|slot| super::LiveSeat::join(std::rc::Rc::clone(&tally), *slot, true))
+            .collect();
+        assert_eq!(tally.hold_past_break_even(&seats).held, seats[1..].to_vec());
+        tally.note_acceptance(seats[0], (1.0, 0.0), 1, 0.0);
+        assert_eq!(
+            tally.hold_past_break_even(&seats),
+            super::BreakEvenTurn::default(),
+            "one verify released the held seats"
+        );
+        tally.note_acceptance(seats[0], (3.0, 0.0), 2, 0.0);
+        assert_eq!(
+            tally.hold_past_break_even(&seats).released,
+            seats[1..].to_vec(),
+            "two verifies that pay"
+        );
+    }
+
+    /// **The review of 2d2decd3c's three Mediums** ([`super::SpeculationTally::hold_past_break_even`]):
+    /// (1) a probe let go before it was judged is forgotten and the pool opens another, and a turn the executor could not
+    /// be told is put back whole; (2) at or below the row's first point a measured held seat is released whatever its
+    /// trials; (3) a live seat of low acceptance weighs in the pool and blocks no probe.
+    ///
+    /// **Mutations.** The lost probe kept; the turn left as decided; the trials bound kept at the first point; any
+    /// measured live seat blocking the probe (the rule before).
+    #[test]
+    fn a_lost_probe_the_first_point_and_a_low_seat_block_nothing() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = std::rc::Rc::new(super::SpeculationTally::default());
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(2, 0.52), (8, 0.67)],
+        }));
+        tally.pooled_acceptance.set((18.0, 2.0));
+        let seats: Vec<RequestSlotId> = (0..9).map(RequestSlotId::new).collect();
+        let mut joined: Vec<super::LiveSeat> = seats
+            .iter()
+            .map(|slot| super::LiveSeat::join(std::rc::Rc::clone(&tally), *slot, true))
+            .collect();
+        // (3) a live seat that drafted with low acceptance before the load rose: the pool still opens a probe
+        tally.note_acceptance(seats[8], (0.0, 1.0), 0, 1.0);
+        let turn = tally.hold_past_break_even(&seats[..8]);
+        assert_eq!(
+            (turn.held, turn.released),
+            (seats[1..8].to_vec(), Vec::new()),
+            "a low seat blocked the probe"
+        );
+        assert_eq!(tally.break_even_probe.get(), Some(seats[0]));
+        // (1) the probe let go by the let-go count before it verified: lost, another opens
+        assert!(tally.let_go_alone(seats[0]));
+        let turn = tally.hold_past_break_even(&seats[..8]);
+        assert_eq!(
+            turn.released,
+            vec![seats[1]],
+            "the lost probe held the seats"
+        );
+        assert_eq!(tally.break_even_probe.get(), Some(seats[1]));
+        // (1) a turn not told is put back: the probe and the held seats as before it
+        tally.note_acceptance(seats[1], (3.0, 0.0), 3, 0.0);
+        tally.note_acceptance(seats[1], (5.0, 0.0), 2, 0.0);
+        let before = tally.break_even_probe.get();
+        let turn = tally.hold_past_break_even(&seats[..8]);
+        assert_eq!(turn.released, seats[2..8].to_vec());
+        tally.undo_break_even_turn(&turn, before);
+        assert!(seats[2..8].iter().all(|slot| tally.undrafted(*slot)));
+        assert_eq!(tally.break_even_probe.get(), before);
+        // (2) at the row's first point a measured held seat drafts whatever its trials
+        drop(joined.drain(..7));
+        tally.pooled_acceptance.set((0.0, 0.0));
+        tally
+            .seat_acceptance
+            .borrow_mut()
+            .insert(seats[7], (0.0, 1.0));
+        let turn = tally.hold_past_break_even(&seats[7..9]);
+        assert_eq!(turn.released, vec![seats[7]], "a measured seat held at two");
     }
 
     /// **A load that falls to half the most live since the last re-probe is probed again** ([`super::load_fell`]): a load

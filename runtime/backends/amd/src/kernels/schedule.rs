@@ -10055,6 +10055,10 @@ pub struct ScheduleEngine {
     /// only while it is drafting itself, and a seat that has not asked for
     /// [`DRAFTER_IDLE_PASSES`] passes stops feeding the drafter.
     asked: Vec<FeedNote>,
+    /// **Whether each seat has asked a draft since its context began** (a run from position zero clears it): a seat
+    /// that has not and rides a chained step stops feeding the shared drafter at once
+    /// (`draft_contexts::chained_step_lets_go`, [`Self::shared_drafter_chain_lets_go`]).
+    asked_once: Vec<bool>,
     /// **Where the prompt of each seat of the `prefill_rows` call now running ends** (ABI 48), as
     /// `(seat, prompt_end)`: a prompt pass all of whose runs end before what the drafter's window
     /// will hold at their prompts' ends passes them over
@@ -12097,6 +12101,7 @@ impl ScheduleEngine {
             defer_rows: false,
             deferred_answers: None,
             asked: Vec::new(),
+            asked_once: Vec::new(),
             prompt_ends: Vec::new(),
         })
     }
@@ -20336,6 +20341,10 @@ impl ScheduleEngine {
             .as_ref()
             .map_or(self.recurrence.value_heads, |split| split.heads);
         let mine_width = mine_heads * self.recurrence.state;
+        // (a chained step of seats the host holds plain from their start lets their contexts go first)
+        if chain.is_some() || self.prebuilding {
+            self.shared_drafter_chain_lets_go(pass, real);
+        }
         let work = &self.working;
         let embed = embedding_gather(
             self.embedding_kind,
@@ -23789,6 +23798,12 @@ impl ScheduleEngine {
     pub fn note_draft_asked(&mut self, seat: usize) {
         let seats = self.seats();
         note_asked(&mut self.asked, seats, seat);
+        if self.asked_once.len() != seats {
+            self.asked_once = vec![false; seats];
+        }
+        if let Some(once) = self.asked_once.get_mut(seat) {
+            *once = true;
+        }
     }
 
     /// **What this card's drafter holds of `seat`**: the positions of its context (`None` unknown)

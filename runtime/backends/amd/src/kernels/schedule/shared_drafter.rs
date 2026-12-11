@@ -215,12 +215,47 @@ impl ScheduleEngine {
     /// a decode step one more for a seat that asked nothing since its last pass, an ask counting again from zero).
     pub(super) fn shared_drafter_note_pass(&mut self, pass: Pass<'_>, real: usize) {
         for run in drafter_runs(pass, real) {
+            // (a context that begins here has asked nothing yet)
+            if run.first == 0
+                && let Some(once) = self.asked_once.get_mut(run.seat)
+            {
+                *once = false;
+            }
             if let Some(state) = self.asked.get_mut(run.seat) {
                 *state = tenta_pool_runtime::draft_contexts::after_pass(
                     *state,
                     run.length,
                     pass.is_prompt(),
                 );
+            }
+        }
+    }
+
+    /// **A chained step of `real` rows lets go the contexts of the seats the host holds plain** (the shared rule, `draft_contexts::chained_step_lets_go`): on this engine a seat cannot rewind where the model has
+    /// recurrent layers, and a prompt cut at a layer stands while [`Self::pass_cut`] does. Such a seat's idle passes are
+    /// set at the drafter's idle limit, so the pass feeds nothing of it and its append gives its ring back
+    /// ([`Self::shared_drafter_append`]); a pass none of whose seats feeds then captures no tap.
+    pub(super) fn shared_drafter_chain_lets_go(&mut self, pass: Pass<'_>, real: usize) {
+        if self.shared_drafter.is_none() {
+            return;
+        }
+        let rewinds = self.recurrent_layers == 0;
+        let beside_cut = self.pass_cut.is_some();
+        // (notes cut for the seats as `draft_contexts::note_asked` cuts them, so a seat that never asked has one)
+        let seats = self.seats();
+        if self.asked.len() != seats {
+            self.asked = vec![(false, false, 0); seats];
+        }
+        for row in 0..real {
+            let seat = pass.seat(row);
+            let asked_once = self.asked_once.get(seat).copied().unwrap_or(false);
+            if tenta_pool_runtime::draft_contexts::chained_step_lets_go(
+                asked_once, real, rewinds, beside_cut,
+            ) && let Some(note) = self.asked.get_mut(seat)
+            {
+                note.2 = note
+                    .2
+                    .max(tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES);
             }
         }
     }

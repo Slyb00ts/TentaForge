@@ -331,6 +331,25 @@ pub fn note_asked(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
     }
 }
 
+/// **Whether a chained greedy step lets a seat's context go at once** (2026-12-11), not after [`DRAFTER_IDLE_PASSES`]:
+/// on a model whose seats cannot rewind (`rewinds` false) the host chains a seat's steps only while it drafts nothing
+/// (`tenta_serving`'s plain seats: held past the drafter's break-even, let go by the gate, or a request that may not
+/// draft). Two such holds end with the seat drafting again from the context it kept: a prompt cut at a layer
+/// (`beside_cut`, ABI 80) and a lone request's time gate, which chains its plain steps between probes and is a step
+/// of one seat. So the context goes at once on a chained step beside no cut prompt where the step carries several
+/// seats (`seats` > 1), or the seat has asked no draft since its context began (`asked_once` false); anywhere else the
+/// idle rule stands. Feeding the seats of a burst held past the break-even until their idle passes cost eight
+/// Qwen4-35B-A3B clients on one R9700 3.6 % of their first 32 rounds.
+#[must_use]
+pub const fn chained_step_lets_go(
+    asked_once: bool,
+    seats: usize,
+    rewinds: bool,
+    beside_cut: bool,
+) -> bool {
+    !rewinds && !beside_cut && (!asked_once || seats > 1)
+}
+
 /// **Whether a drafter shape is one the shared plan is cut for**: every layer a sliding layer of radius
 /// [`DRAFT_RADIUS`] or a full layer with no mask, grouped heads of 128, a draft block of two to [`DRAFT_BLOCK`] rows and a
 /// width of whole 256-column steps. Its heads, block and taps are read from it.

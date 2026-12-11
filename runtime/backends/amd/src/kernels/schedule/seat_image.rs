@@ -514,6 +514,9 @@ impl ScheduleEngine {
         if let Some(asked) = self.asked.get_mut(seat) {
             *asked = (false, false, 0);
         }
+        if let Some(once) = self.asked_once.get_mut(seat) {
+            *once = false;
+        }
         if let Some(selected) = self.selected.get_mut(seat) {
             selected.clear();
         }
