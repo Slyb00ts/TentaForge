@@ -205,7 +205,11 @@ impl Image {
                     1 => tenta_execution_artifact::AffineScaleEncoding::Bf16,
                     _ => tenta_execution_artifact::AffineScaleEncoding::F16,
                 };
-                let layout = tenta_schedule::dense::affine_of(source).expect("an affine setting");
+                let layout = tenta_schedule::dense::affine_of(
+                    source,
+                    tenta_execution_artifact::AffineScaleEncoding::F32,
+                )
+                .expect("an affine setting");
                 tenta_execution_artifact::write_affine_resident(
                     &tenta_execution_artifact::AffineSource {
                         layout,

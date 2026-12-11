@@ -271,6 +271,11 @@ const L2_NORM_ROWS_PER_THREADGROUP: usize = 4;
 const DELTA_SPLIT: usize = 4;
 /// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16`.
 const DELTA_COLUMN_BLOCKS: usize = 4;
+/// The most rows a pass of the width-128 half-state delta rule runs on `gated_delta_w128_h16_parts` (its parts on SIMD
+/// groups, two barriers a row; the same bytes as the shuffled kernel): a decode row and a verify. Measured on the M5 Max
+/// (Qwen4-35B-A3B's 16 key and 32 value heads, diagnostic): one row 9.3 against 23.2 us a layer, 64 rows 77.8 against
+/// 75.6 us, 512 rows 580 against 540 us, so a longer pass keeps the shuffled kernel.
+pub(crate) const DELTA_PARTS_MOST_TOKENS: u32 = 16;
 /// The virtual K groups of the matrix-unit product of a matrix: the SIMD groups of its decode tile
 /// (4 for a large matrix, more for a small one, one for an affine matrix of [`AFFINE_ONE_ACCUMULATOR`]), which the
 /// prompt product reproduces group by group. A property of the format and the matrix's shape alone, never of a row
@@ -878,6 +883,7 @@ pub struct KernelSet {
     gated_delta_f32: MetalPipeline,
     gated_delta_w128_f32: MetalPipeline,
     gated_delta_w128_h16: MetalPipeline,
+    gated_delta_w128_h16_parts: MetalPipeline,
     state_f16: bool,
     encoder_attention_paged_f16: MetalPipeline,
     encoder_rotary_f32: MetalPipeline,
@@ -1469,6 +1475,7 @@ impl KernelSet {
             gated_delta_f32: pipeline("gated_delta_f32")?,
             gated_delta_w128_f32: pipeline("gated_delta_w128_f32")?,
             gated_delta_w128_h16: pipeline("gated_delta_w128_h16")?,
+            gated_delta_w128_h16_parts: pipeline("gated_delta_w128_h16_parts")?,
             state_f16: true,
             encoder_attention_paged_f16: pipeline("encoder_attention_paged_f16")?,
             encoder_rotary_f32: pipeline("encoder_rotary_f32")?,
@@ -5859,7 +5866,9 @@ impl KernelSet {
         self.state_f16 && crate::placement::recurrent_state_is_half(width)
     }
 
-    /// The gated delta rule over the shape's tokens, updating `state` in place.
+    /// The gated delta rule over the shape's tokens, updating `state` in place: a pass of at most
+    /// [`DELTA_PARTS_MOST_TOKENS`] rows of the width-128 half state on [`Self::gated_delta_parts`], every other on the
+    /// shuffled kernel cut over [`DELTA_COLUMN_BLOCKS`] threadgroups a head (the same bytes either way).
     #[allow(clippy::too_many_arguments)]
     pub fn gated_delta_f32<'a>(
         &'a self,
@@ -5872,6 +5881,21 @@ impl KernelSet {
         state: impl KernelOutput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.width() == 128
+            && self.state_is_half(128)
+            && shape.tokens() <= DELTA_PARTS_MOST_TOKENS
+        {
+            return self.gated_delta_parts(
+                shape,
+                mixed,
+                alpha,
+                beta,
+                dt_bias,
+                decay_scale,
+                state,
+                output,
+            );
+        }
         self.gated_delta_blocks(
             shape,
             DELTA_COLUMN_BLOCKS,
@@ -5883,6 +5907,64 @@ impl KernelSet {
             state,
             output,
         )
+    }
+
+    /// **The width-128 half-state delta rule with its rows' parts on SIMD groups** (`gated_delta_w128_h16_parts`, a
+    /// threadgroup a head's 32-column block): the bytes of [`Self::gated_delta_blocks`] at any cut. Refused for another
+    /// width or a `f32` state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gated_delta_parts<'a>(
+        &'a self,
+        shape: DeltaShape,
+        mixed: impl KernelInput<'a>,
+        alpha: impl KernelInput<'a>,
+        beta: impl KernelInput<'a>,
+        dt_bias: impl KernelInput<'a>,
+        decay_scale: impl KernelInput<'a>,
+        state: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.width() != 128 || !self.state_is_half(128) {
+            return Err(MetalError::InvalidShape {
+                kernel: "gated_delta_w128_h16_parts",
+                reason: format!(
+                    "width {} or a state that is not half (the parts kernel is the width-128 half state's)",
+                    shape.width()
+                ),
+            });
+        }
+        at_least("mixed", mixed.byte_len(), shape.mixed_bytes())?;
+        at_least("alpha", alpha.byte_len(), shape.gate_bytes())?;
+        at_least("beta", beta.byte_len(), shape.gate_bytes())?;
+        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
+        at_least("state", state.byte_len(), shape.state_bytes() / 2)?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let pipeline = &self.gated_delta_w128_h16_parts;
+        let threads = fixed_threads(pipeline, DELTA_SPLIT * SIMD_WIDTH)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                mixed.bind(),
+                alpha.bind(),
+                beta.bind(),
+                dt_bias.bind(),
+                decay_scale.bind(),
+                state.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    shape.key_heads(),
+                    shape.value_heads(),
+                    shape.width(),
+                    shape.query_scale().to_bits(),
+                    4,
+                    u32::from(shape.order() == ValueHeadOrder::Grouped),
+                ])),
+            ],
+            [shape.value_heads() as usize, 128 / SIMD_WIDTH, 1],
+            [threads, 1, 1],
+        ))
     }
 
     /// [`Self::gated_delta_f32`] with the threadgroups a head's columns are cut over named (a divisor of 16 for the

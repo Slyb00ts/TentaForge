@@ -3510,6 +3510,89 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
     }
 }
 
+// gated_delta_w128_h16_parts: `gated_delta_w128_h16`'s sums bit for bit with its rows' four parts on four SIMD groups
+// and a SIMD group's lanes on 32 adjacent columns (threadgroup (value head, 32-column block), 128 threads), so a row's
+// load of the half state is one run of 64 bytes where the shuffled kernel's lanes read four rows of eight columns. Each
+// thread folds its 32 rows in the same order; the parts' sums of the read and of the output meet in threadgroup memory
+// as the shuffles met them, `(p0 + p1) + (p2 + p3)` (the xor-1 shuffle gave each pair its sum, the xor-2 one the pairs'
+// sum, the same in every lane by commutativity). Two barriers a token where the other kernel shuffles: it serves passes
+// of at most DELTA_PARTS_MOST_TOKENS rows (a decode row, a verify), the shuffled kernel every longer one
+// (`the_delta_rule_column_cut_moves_no_bit` holds the two to the same bytes).
+kernel void gated_delta_w128_h16_parts(device const float *mixed [[buffer(0)]],
+                                       device const float *alpha [[buffer(1)]],
+                                       device const float *beta_raw [[buffer(2)]],
+                                       device const float *dt_bias [[buffer(3)]],
+                                       device const float *decay_scale [[buffer(4)]],
+                                       device half *state [[buffer(5)]],
+                                       device float *output [[buffer(6)]],
+                                       constant DeltaParams &params [[buffer(7)]],
+                                       uint2 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint part [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[DELTA_SPLIT][32];
+    uint width = params.width;
+    uint head = group.x;
+    uint column = group.y * 32 + lane;
+    constexpr uint rows_per_part = 32;
+    uint first_row = part * rows_per_part;
+    uint key_head = delta_key_head(head, params);
+    ulong key_span = ulong(params.key_heads) * width;
+    ulong channels = 2 * key_span + ulong(params.value_heads) * width;
+    device half *s = state + ulong(head) * width * width;
+
+    float slots[DELTA_MAX_ROWS];
+    for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+        slots[r] = float(s[ulong(first_row + r) * width + column]);
+    }
+    for (uint token = 0; token < params.tokens; ++token) {
+        device const float *row = mixed + ulong(token) * channels;
+        device const float *q = row + ulong(key_head) * width;
+        device const float *k = row + key_span + ulong(key_head) * width;
+        ulong gate_index = ulong(token) * params.value_heads + head;
+        float gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
+        float beta = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
+        float decay = exp(gate);
+        float read = 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            uint i = first_row + r;
+            {
+                slots[r] *= decay;
+                read += slots[r] * k[i];
+            }
+        }
+        sums[part][lane] = read;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        read = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v = row[2 * key_span + ulong(head) * width + column];
+        float correction = beta * (v - read);
+        float out = 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            uint i = first_row + r;
+            {
+                slots[r] += k[i] * correction;
+                out += slots[r] * (q[i] * params.query_scale);
+            }
+        }
+        sums[part][lane] = out;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part == 0) {
+            out = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+            output[(ulong(token) * params.value_heads + head) * width + column] = out;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // as the shuffled kernel: the state a single step leaves is the half the next step reads
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            slots[r] = float(half(slots[r]));
+        }
+    }
+    for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+        s[ulong(first_row + r) * width + column] = half(slots[r]);
+    }
+}
+
 // Weight formats the matrix-unit prompt product stages (`nax_gemm_h`), by instantiation.
 constant uint GEMM_FORMAT_Q4K = 0;
 constant uint GEMM_FORMAT_Q6K = 1;

@@ -102,7 +102,10 @@ fn admit_metadata(kind: ResidentProfileKind, metadata: &ResidentMetadata) -> io:
                 ));
             }
         } else {
-            let setting = tenta_schedule::dense::affine_of(source)?;
+            let setting = tenta_schedule::dense::affine_of(
+                source,
+                tenta_execution_artifact::AffineScaleEncoding::F32,
+            )?;
             if !matches!(setting.bits(), 4 | 8) || setting.group() != 64 {
                 return Err(invalid("CPU affine setting is not computed"));
             }

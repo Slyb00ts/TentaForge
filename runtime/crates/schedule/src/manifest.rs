@@ -350,7 +350,7 @@ mod tests {
     fn an_affine_record_is_read_at_its_own_setting_and_step() {
         use crate::dense::{affine_of, plane_of};
         use crate::plane::Kind;
-        use tenta_execution_artifact::AffineResident;
+        use tenta_execution_artifact::{AffineResident, AffineScaleEncoding};
         let stride = |kind: Kind| match kind {
             Kind::Affine(layout) => layout.step_bytes(),
             _ => 272,
@@ -358,7 +358,10 @@ mod tests {
         for (bits, group) in [(4, 64), (2, 32), (3, 64), (8, 128)] {
             let codes = affine_record("blk.0.attn_q.weight", bits, group, 384, false);
             let layout = AffineResident::new(bits as u32, group as usize).expect("a setting");
-            assert_eq!(affine_of(&codes).expect("a setting"), layout);
+            assert_eq!(
+                affine_of(&codes, AffineScaleEncoding::F32).expect("a setting"),
+                layout
+            );
             let plane = plane_of(&codes, stride).expect("a plane");
             assert_eq!(plane.kind, Kind::Affine(layout));
             assert_eq!(plane.kind.block_columns(), 128);
@@ -370,7 +373,27 @@ mod tests {
         }
         let mut odd = affine_record("blk.0.attn_q.weight", 4, 64, 384, false);
         odd.destination_block_bytes += 8;
-        assert!(affine_of(&odd).is_err());
+        assert!(affine_of(&odd, AffineScaleEncoding::F32).is_err());
+        // **a half header is read only where its reader names it**: a 64-group `BF16` step of 8 bits is a 128-group
+        // `f32` step's 136 bytes, so the same record is the one setting or the other by the width its plan states, and
+        // a half header past group 64 (which no plan keeps) is refused
+        let mut half = affine_record("blk.0.attn_q.weight", 8, 128, 384, false);
+        let narrow = AffineResident::new(8, 64)
+            .expect("a setting")
+            .with_header(AffineScaleEncoding::Bf16);
+        assert_eq!(half.destination_block_bytes as usize, narrow.step_bytes());
+        assert_eq!(
+            affine_of(&half, AffineScaleEncoding::Bf16).expect("a setting"),
+            narrow
+        );
+        assert_eq!(
+            affine_of(&half, AffineScaleEncoding::F32)
+                .expect("a setting")
+                .group(),
+            128
+        );
+        half.destination_block_bytes = 16 * 8 + 4;
+        assert!(affine_of(&half, AffineScaleEncoding::Bf16).is_err());
         let mut q8 = affine_record("blk.0.attn_q.weight", 4, 64, 384, false);
         q8.destination_encoding = 6;
         q8.destination_block_bytes = 272;

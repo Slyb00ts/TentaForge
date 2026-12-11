@@ -4992,7 +4992,12 @@ fn delta_inputs(numbers: &mut Numbers, tokens: usize) -> (DeltaShape, [Vec<f32>;
 
 /// **Cutting a head's columns over several threadgroups moves no bit.** A column of the delta rule's state is summed from
 /// that column and the head's shared scalars alone, so `gated_delta_blocks` with 1, 2, 4, 8 or 16 threadgroups a head
-/// writes the same output rows and the same state bytes, over one token (decode), a verify-sized run and a prompt chunk.
+/// writes the same output rows and the same state bytes, over one token (decode), a verify-sized run and a prompt chunk;
+/// and so does `gated_delta_parts` (the rows' parts on SIMD groups, met in threadgroup memory), the kernel a pass of at
+/// most `DELTA_PARTS_MOST_TOKENS` rows runs.
+///
+/// **Mutation.** Meet the parts' sums as `((p0 + p1) + p2) + p3`, or round the state to half only at the call's end:
+/// the parts kernel's bytes differ.
 #[test]
 #[ignore = "opens the Metal device"]
 fn the_delta_rule_column_cut_moves_no_bit() {
@@ -5004,29 +5009,42 @@ fn the_delta_rule_column_cut_moves_no_bit() {
         return;
     }
     let mut numbers = Numbers(0x0d17_a000);
-    for tokens in [1usize, 5, 64, 300] {
+    for tokens in [1usize, 2, 5, 16, 17, 64, 300] {
         let (shape, inputs, state) = delta_inputs(&mut numbers, tokens);
         let buffers = inputs
             .each_ref()
             .map(|values| filled(device, &f32_bytes(values)));
         let mut reference: Option<(Vec<u8>, Vec<u8>)> = None;
-        for blocks in [1usize, 2, 4, 8, 16] {
+        // every cut, then (blocks 0) the parts kernel
+        for blocks in [1usize, 2, 4, 8, 16, 0] {
             let mut state_buffer = filled(device, &state);
             let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
+            let dispatch = if blocks == 0 {
+                kernels.gated_delta_parts(
+                    shape,
+                    &buffers[0],
+                    &buffers[1],
+                    &buffers[2],
+                    &buffers[3],
+                    &buffers[4],
+                    &mut state_buffer,
+                    &mut output,
+                )
+            } else {
+                kernels.gated_delta_blocks(
+                    shape,
+                    blocks,
+                    &buffers[0],
+                    &buffers[1],
+                    &buffers[2],
+                    &buffers[3],
+                    &buffers[4],
+                    &mut state_buffer,
+                    &mut output,
+                )
+            };
             device
-                .run(&[kernels
-                    .gated_delta_blocks(
-                        shape,
-                        blocks,
-                        &buffers[0],
-                        &buffers[1],
-                        &buffers[2],
-                        &buffers[3],
-                        &buffers[4],
-                        &mut state_buffer,
-                        &mut output,
-                    )
-                    .expect("a dispatch")])
+                .run(&[dispatch.expect("a dispatch")])
                 .expect("it runs");
             let got = (output.as_bytes().to_vec(), state_buffer.as_bytes().to_vec());
             match &reference {
@@ -5041,7 +5059,7 @@ fn the_delta_rule_column_cut_moves_no_bit() {
                 }
                 Some(first) => assert!(
                     *first == got,
-                    "{blocks} threadgroups a head differ from one over {tokens} tokens"
+                    "{blocks} threadgroups a head (0: the parts kernel) differ from one over {tokens} tokens"
                 ),
             }
         }

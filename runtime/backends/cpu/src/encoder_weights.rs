@@ -28,7 +28,10 @@ pub(crate) fn decode_rows(
     let mut k_quant = None;
     match source.destination_encoding {
         185 => {
-            let setting = tenta_schedule::dense::affine_of(source)?;
+            let setting = tenta_schedule::dense::affine_of(
+                source,
+                tenta_execution_artifact::AffineScaleEncoding::F32,
+            )?;
             if !matches!(setting.bits(), 4 | 8) || setting.group() != 64 {
                 return Err(invalid("CPU affine setting is not computed"));
             }

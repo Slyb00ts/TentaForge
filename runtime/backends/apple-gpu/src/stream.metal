@@ -367,13 +367,21 @@ inline void stream_route_chances(device const float *row_logits, constant RouteP
 }
 
 // The chosen experts' weights and the shared expert's gate, `picked` holding the top k in ascending expert order.
+// **The k a route reads**: the shape's `top_k`, held to the threadgroup arrays' bound as `stream_route_top_k` holds it
+// (`RoutedShape::new` refuses a larger one on the host; this keeps every read and write inside `picked` whatever the word
+// says).
+inline uint stream_route_k(constant RouteParams &params) {
+    return min(params.top_k, min(params.experts, ROUTE_MOST_TOP_K));
+}
+
 inline void stream_route_answer(device uint *ids, device float *weights, device float *gates,
                                 constant RouteParams &params, uint row, uint tid, threadgroup float *logits,
                                 threadgroup float *chances, threadgroup uint *picked) {
     #pragma clang fp contract(off)
-    if (tid < params.top_k) {
+    const uint k = stream_route_k(params);
+    if (tid < k) {
         float chosen_total = 0.0f;
-        for (uint rank = 0; rank < params.top_k; ++rank) {
+        for (uint rank = 0; rank < k; ++rank) {
             chosen_total += chances[picked[rank]];
         }
         uint expert = picked[tid];
@@ -491,7 +499,7 @@ kernel void stream_route_order_one_row(device const float *row_logits [[buffer(0
     threadgroup float most[ROUTE_THREADS / 32];
     threadgroup uint winners[ROUTE_MOST_TOP_K];
     const uint experts = params.experts;
-    const uint k = params.top_k;
+    const uint k = stream_route_k(params);
     stream_route_chances(row_logits, params, 0, tid, lane, simd_group, logits, chances, sums, most);
     stream_route_top_k(chances, experts, k, tid, lane, simd_group, winners, picked);
     stream_route_answer(ids, weights, gates, params, 0, tid, logits, chances, picked);
@@ -1275,7 +1283,7 @@ kernel void stream_lone_gated_affine_t(device const uchar *gate [[buffer(0)]],
         device const uchar *gate [[buffer(0)]], device const uchar *up [[buffer(1)]],                                \
         device const float *input [[buffer(2)]], device float *activated [[buffer(3)]],                              \
         constant LoneRowsParams &params [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],                  \
-        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);;
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
 #define STREAM_LONE_WIDTH(bits)                                                                                       \
     STREAM_LONE_INSTANCE(bits, 32)                                                                                    \
     STREAM_LONE_INSTANCE(bits, 64)                                                                                    \

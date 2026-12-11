@@ -603,7 +603,10 @@ fn plan_of(
         // The BF16 table of the Quark MXFP4 file (TF-P02-095).
         (tenta_core_types::encoding_code::BF16_RESIDENT, 5) => Kind::Bf16,
         (tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT, 5) => {
-            Kind::Affine(crate::dense::affine_of(embedding_source)?)
+            Kind::Affine(crate::dense::affine_of(
+                embedding_source,
+                tenta_execution_artifact::AffineScaleEncoding::F32,
+            )?)
         }
         (encoding, shift) => {
             return Err(invalid(format!(

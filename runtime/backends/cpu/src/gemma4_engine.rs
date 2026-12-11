@@ -219,7 +219,10 @@ impl Sources<'_> {
         let source = self.source(name)?;
         // an MLX release's matrix, in the encoding the file stores it (ADR-0070): the affine resident layout
         if source.destination_encoding == MLX_AFFINE_RESIDENT {
-            let layout = tenta_schedule::dense::affine_of(source)?;
+            let layout = tenta_schedule::dense::affine_of(
+                source,
+                tenta_execution_artifact::AffineScaleEncoding::F32,
+            )?;
             let length = layout
                 .tensor_bytes(rows, columns)
                 .map_err(|error| invalid(format!("`{name}`: {error}")))?;

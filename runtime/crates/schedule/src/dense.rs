@@ -19,8 +19,8 @@ use crate::plane::{Kind, Plane};
 use std::io;
 use tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT;
 use tenta_execution_artifact::{
-    AffineResident, ResidentLayerMetadata, ResidentMetadata, ResidentMetadataSource,
-    ResidentNormReference,
+    AffineResident, AffineScaleEncoding, ResidentLayerMetadata, ResidentMetadata,
+    ResidentMetadataSource, ResidentNormReference,
 };
 
 fn invalid(message: String) -> io::Error {
@@ -115,7 +115,9 @@ fn kind_of(source: &ResidentMetadataSource) -> io::Result<Kind> {
         6 => Kind::Q8,
         // The release's FP8 channel matrices as released (TF-P02-139, `amd-qwen36-nvfp4`).
         tenta_core_types::encoding_code::FP8_CHANNEL_RESIDENT => Kind::Fp8,
-        MLX_AFFINE_RESIDENT => Kind::Affine(affine_of(source)?),
+        // a dense manifest's affine record keeps its pairs `f32` (a routed-stream plan's half header is read by
+        // [`plane_of_kind`], its layout named by the plan, never by these bytes)
+        MLX_AFFINE_RESIDENT => Kind::Affine(affine_of(source, AffineScaleEncoding::F32)?),
         other => {
             return Err(invalid(format!(
                 "destination encoding {other} is not a resident matrix format"
@@ -188,18 +190,24 @@ pub fn plane_of_kind(
     })
 }
 
-/// **The MLX affine setting of a resident record** (ADR-0016 amendment of 2026-10-07, MLX
-/// serving): bits from the code words a row holds over the declared width, the group from the
-/// step those bits leave for the scale and bias pairs. The codec held the record to a profile row
-/// naming exactly this setting; a record whose figures name none is refused here too.
+/// **The MLX affine setting of a resident record whose pairs its plan keeps in `header`** (ADR-0016 amendment of
+/// 2026-10-07, MLX serving; ADR-0016 amendment of 2026-12-11 for a half header): bits from the code words a row holds
+/// over the declared width, the group from the step those bits leave for the `header`-wide scale and bias pairs. The
+/// step bytes alone do not name the header: a 64-group `BF16` step is a 128-group `f32` step's 136 bytes at 8 bits, so
+/// the reader states the width its plan writes (a dense manifest's records are `f32`), and a half header whose group
+/// the routed-stream plan never keeps (past 64) is refused. The codec held the record to a profile row naming exactly
+/// this setting; a record whose figures name none is refused here too.
 ///
 /// # Errors
 ///
-/// `InvalidData` for a record whose words, width or step name no MLX setting.
-pub fn affine_of(source: &ResidentMetadataSource) -> io::Result<AffineResident> {
+/// `InvalidData` for a record whose words, width or step name no MLX setting under `header`.
+pub fn affine_of(
+    source: &ResidentMetadataSource,
+    header: AffineScaleEncoding,
+) -> io::Result<AffineResident> {
     let refused = || {
         invalid(format!(
-            "the affine record {} names no MLX setting",
+            "the affine record {} names no MLX setting under {header:?} pairs",
             source.name
         ))
     };
@@ -209,11 +217,19 @@ pub fn affine_of(source: &ResidentMetadataSource) -> io::Result<AffineResident> 
         return Err(refused());
     }
     let bits = u32::try_from(words * 32 / columns).map_err(|_| refused())?;
-    let header = u64::from(source.destination_block_bytes)
+    // a step's header is two values of the width a group: `2 · width · 128 / group` bytes
+    let pairs = 2 * 128 * header.width() as u64;
+    let header_bytes = u64::from(source.destination_block_bytes)
         .checked_sub(16 * u64::from(bits))
-        .filter(|header| *header > 0 && 1024 % header == 0)
+        .filter(|bytes| *bytes > 0 && pairs.is_multiple_of(*bytes))
         .ok_or_else(refused)?;
-    let layout = AffineResident::new(bits, (1024 / header) as usize).map_err(|_| refused())?;
+    let group = usize::try_from(pairs / header_bytes).map_err(|_| refused())?;
+    if header != AffineScaleEncoding::F32 && group > 64 {
+        return Err(refused());
+    }
+    let layout = AffineResident::new(bits, group)
+        .map_err(|_| refused())?
+        .with_header(header);
     if layout.step_bytes() as u64 != u64::from(source.destination_block_bytes) {
         return Err(refused());
     }
