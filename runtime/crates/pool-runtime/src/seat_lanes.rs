@@ -767,7 +767,15 @@ impl SeatLanes {
                 (self.region(seat, lane), promise)
             })
             .collect();
-        table.reserve_together(&promises)
+        table.reserve_together(&promises)?;
+        // **each ring says the head blocks it still drops under the promise**: the blocks of the seat's reach past the
+        // block its row ends at (`BlockTable::note_ring_advance`), what a block it holds beside a published prefix costs
+        for lane in (0..self.lanes()).filter(|&lane| self.window(lane).is_some()) {
+            let region = self.region(seat, lane);
+            let end = self.origin(seat, lane) + table.held(region)?;
+            table.note_ring_advance(region, positions.div_ceil(self.block).saturating_sub(end))?;
+        }
+        Ok(())
     }
 
     /// **Maps a seat's every lane through `positions`**, answering each lane's row (in lane order) to send

@@ -735,6 +735,10 @@ pub struct BlockTable {
     /// **The regions that are rings** ([`Self::hold_ring_on_card`]; ADR-0069 amendment of 2026-12-05): a promised
     /// ring is never spilled or sunk. Empty on every table without one.
     rings: Vec<bool>,
+    /// **The head blocks each live ring still drops under its promise** ([`Self::note_ring_advance`]): a block a ring
+    /// holds beside another holder (a prefix published from its seat) costs the card a block only where the ring drops
+    /// it, so [`Self::ring_card_room`] counts no more of them than this. Unset (`usize::MAX`) counts them all.
+    ring_advance: Vec<usize>,
 }
 
 /// **A table's planned spills**: each plan's record, the plan holding each card block, and the last
@@ -1148,6 +1152,7 @@ impl BlockTable {
             tiered: None,
             tiered_writes: usize::MAX,
             rings: Vec::new(),
+            ring_advance: Vec::new(),
         })
     }
 
@@ -1511,6 +1516,7 @@ impl BlockTable {
             tiered: None,
             tiered_writes: usize::MAX,
             rings: Vec::new(),
+            ring_advance: Vec::new(),
         })
     }
 
@@ -2200,10 +2206,13 @@ impl BlockTable {
             if self.live_ring(region) {
                 let promised = self.reserved.get(region).copied().unwrap_or(0);
                 taken += promised.saturating_sub(held);
-                taken += row
+                // (a block held beside another holder costs a block only where the ring drops it: no more than it still
+                // drops, [`Self::note_ring_advance`])
+                let shared = row
                     .iter()
                     .filter(|&&entry| !self.is_store(entry) && holders(entry) > 1)
                     .count();
+                taken += shared.min(self.ring_advance.get(region).copied().unwrap_or(usize::MAX));
             } else if !self.card_only || self.past_card.binary_search(&region).is_ok() {
                 // (a table that promises from the card spills for a ring only the blocks of the regions promised past
                 // it: a seat past the card makes its own rings' room so)
@@ -5459,6 +5468,38 @@ impl BlockTable {
         Ok(())
     }
 
+    /// **Says how many head blocks ring `region` still drops under its promise** (the seat's promised reach past the
+    /// block its row ends at): a block it holds beside another holder is the card's cost only where it is dropped, so a
+    /// live seat's published prefix costs its rings' room no more than the blocks the seat still writes past
+    /// (AMD's Gemma 4 31B with the prefix cache on, 2026-12-11: every live seat's whole windows were counted taken, a
+    /// waiting 1,804-position seat was asked for up to 4,818 blocks against at most 923 with the cache off, and 32
+    /// clients seated 13 to 14 where they seated 16 to 17).
+    ///
+    /// # Errors
+    /// A region outside the table.
+    pub fn note_ring_advance(&mut self, region: usize, blocks: usize) -> CapacityResult<()> {
+        let index = self.geometry.region(region)?.index();
+        if self.ring_advance.len() < self.geometry.regions() {
+            self.ring_advance
+                .resize(self.geometry.regions(), usize::MAX);
+        }
+        if let Some(advance) = self.ring_advance.get_mut(index) {
+            *advance = blocks;
+        }
+        Ok(())
+    }
+
+    /// **The head blocks ring `region` last said it still drops** ([`Self::note_ring_advance`]), `None` where it said
+    /// none.
+    #[must_use]
+    pub fn ring_advance(&self, region: usize) -> Option<usize> {
+        let index = self.geometry.region(region).ok()?.index();
+        self.ring_advance
+            .get(index)
+            .copied()
+            .filter(|advance| *advance != usize::MAX)
+    }
+
     /// Whether region `index` is a ring holding a promise.
     fn live_ring(&self, index: usize) -> bool {
         self.rings.get(index).copied().unwrap_or(false)
@@ -8071,6 +8112,43 @@ mod spill_tests {
         table
             .reserve_together(&[(4, 32), (5, 16)])
             .expect("the handle's blocks were the room");
+    }
+
+    /// **A ring's block held beside a prefix handle is taken from the room only as far as the ring still drops**
+    /// ([`BlockTable::note_ring_advance`]; AMD's Gemma 4 31B with the prefix cache on, 2026-12-11: every live seat's
+    /// published prefix held its rings' whole windows, all counted taken, and 32 clients seated 13 to 14 where they
+    /// seated 16 to 17 with the cache off): the setting of the test above, the first seat's ring of 6 held whole beside a
+    /// handle. Said to drop 2 more blocks under its promise, its shared blocks take 2 of the room, not 6, and the second
+    /// seat's ring of 2 with its full lane of 1 is promised from the full lane's spill; said to drop all it holds, the
+    /// same promise is refused as before.
+    ///
+    /// **Mutation caught:** the advance left out of the count (the first promise is refused).
+    #[test]
+    fn a_shared_ring_block_is_taken_only_where_the_ring_still_drops_it() {
+        let table_of = |advance: usize| {
+            let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+            let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+            table.add_store(16).expect("a store");
+            table.hold_ring_on_card(0).expect("a ring");
+            table.hold_ring_on_card(2).expect("a ring");
+            table
+                .reserve_together(&[(0, 96), (1, 32)])
+                .expect("the first seat fits the card");
+            table.map_through(0, 96).expect("the ring");
+            table.map_through(1, 32).expect("the full lane");
+            let _ = table.share(0, 6).expect("a handle over the ring");
+            table
+                .note_ring_advance(0, advance)
+                .expect("the ring's advance");
+            table
+        };
+        table_of(0)
+            .reserve_together(&[(2, 16), (3, 16)])
+            .expect("a ring that drops nothing more costs its shared blocks nothing");
+        assert!(
+            table_of(6).reserve_together(&[(2, 16), (3, 16)]).is_err(),
+            "a ring that drops every shared block took none of the room"
+        );
     }
 
     /// **A ring's room counts the frozen blocks a row maps alone beside a prefix handle** (the 3090's long

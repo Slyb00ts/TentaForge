@@ -215,6 +215,38 @@ fn a_ring_drops_its_head_only_at_a_commit_and_leaks_nothing() {
     drop(pending);
 }
 
+/// **Each ring says the head blocks it still drops under its seat's promise** (`BlockTable::note_ring_advance`, what a
+/// ring block held beside a published prefix costs the card): the 12B's seat promised 4,096 positions says 256 blocks
+/// before it writes anything; after a 2,048-position prompt whose commits dropped the ring's head to block 64, promised
+/// again, it says 128 (the reach's 256 blocks past the 128 its row ends at), and a full lane says nothing.
+///
+/// **Mutation caught:** the advance read from the row alone, without its origin (256 - 64 = 192 at the second promise),
+/// or not said at all.
+#[test]
+fn a_ring_says_the_head_blocks_it_still_drops() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    let ring = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let full = (0..21)
+        .find(|lane| lanes.window(*lane).is_none())
+        .expect("a full lane");
+    assert_eq!(table.ring_advance(lanes.region(0, ring)), Some(256));
+    assert_eq!(table.ring_advance(lanes.region(0, full)), None);
+    for chunk in 0..8 {
+        let first = chunk * 256;
+        lanes
+            .map_and_rows(&mut table, 0, first + 256)
+            .expect("mapped");
+        let committed = first + 256;
+        let mark = lanes.mark(0, committed, committed);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    assert_eq!(lanes.origin(0, ring), 64);
+    lanes.reserve(&mut table, 0, 4_096).expect("promised again");
+    assert_eq!(table.ring_advance(lanes.region(0, ring)), Some(128));
+}
+
 /// **No seat stands at a position whose window its ring dropped** (decision 6): a cut inside the window the rings hold
 /// keeps the seat; a cut below it releases the seat whole, every lane; a cut to the committed position (where a
 /// speculative rejection lands) stands.
