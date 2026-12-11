@@ -1436,7 +1436,7 @@ impl HybridEngine {
             } else if segment.is_some() {
                 captures = true;
                 // **the cut capture is the attach's, never one allocated while serving** (priced with the drafter,
-                // `dspine::dflash_stream_capture_bytes`): a cut pass that finds none as wide is refused by name
+                // `dspine::dflash_cut_capture_bytes`): a cut pass that finds none as wide is refused by name
                 match cut_capture.take() {
                     Some(own) if own.byte_len() >= capture_bytes => own,
                     Some(own) => {

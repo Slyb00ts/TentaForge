@@ -10356,7 +10356,7 @@ fn qwen35_batched_seats_give_the_rows_each_gives_alone() {
 
 /// **What a synthetic drafter's (an MTP head's or a DFlash drafter's) logits are.**
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SyntheticHead {
+pub(crate) enum SyntheticHead {
     /// Numbers on every row: norm weights of one.
     Finite,
     /// NaN on every row, whatever the input (norm weights of NaN): every row names no token.
@@ -11394,7 +11394,7 @@ fn synthetic_dflash(
 }
 
 /// [`synthetic_dflash`] for a target `model_dim` wide.
-fn synthetic_dflash_of(
+pub(crate) fn synthetic_dflash_of(
     vocabulary: usize,
     head: SyntheticHead,
     model_dim: usize,

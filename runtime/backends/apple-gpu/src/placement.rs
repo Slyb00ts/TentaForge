@@ -336,6 +336,25 @@ pub(crate) fn gemma4_pass_scratch_buffers(
     Some(buffers)
 }
 
+/// **The rows a Gemma 4 prompt pass cut at a layer's end keeps until its next segment** (ABI 80, ADR-0013 amendment of
+/// 2026-12-10 on a prompt pass cut by its layers): the spares the kept rows trade places with in the pass scratch, at the
+/// widest pass ([`pass_rows`]), in the order the engine cuts them (`engine::gemma4::PromptCuts`): the residual rows, their
+/// next layer's attention norm and, where the model has them, the per-layer inputs (E2B at a 512-row pass: 3.1, 3.1 and
+/// 18.4 MB; the 31B: 11.0 and 11.0 MB). Part of the pass's kept scratch. `None` past sixty-four bits.
+pub(crate) fn gemma4_cut_spare_buffers(
+    block: &tenta_execution_artifact::Gemma4Metadata,
+    chunk: u64,
+) -> Option<Vec<u64>> {
+    let widths = Gemma4PassWidths::of(block)?;
+    let pass = pass_rows(chunk);
+    let rows = |elements: u64| elements.checked_mul(pass)?.checked_mul(4);
+    let mut buffers = vec![rows(widths.hidden)?, rows(widths.hidden)?];
+    if widths.per_layer_inputs > 0 {
+        buffers.push(rows(widths.per_layer_inputs)?);
+    }
+    Some(buffers)
+}
+
 /// **The Gemma 4 pass's role of each entry of [`gemma4_pass_scratch_buffers`]**: in the set's order, the decode
 /// attention's partials (role `13`) kept up to their bound, every other role whatever a pass asked.
 pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 23] = [
@@ -371,7 +390,8 @@ pub(crate) fn gemma4_vectors(block: &tenta_execution_artifact::Gemma4Metadata) -
 /// **Every buffer the dense engine allocates for Gemma 4's program**, for `seats` seats of `positions` positions and
 /// passes of at most `chunk` tokens, in bytes before page rounding: the pool cut whole (a keys and a values buffer a
 /// `KvRows` row, first, as the engine's caches stand), the uploaded vectors ([`gemma4_vectors`]), the block table, the
-/// two pick buffers and the pass's kept scratch ([`gemma4_pass_scratch_buffers`]). `None` past sixty-four bits.
+/// two pick buffers and the pass's kept scratch ([`gemma4_pass_scratch_buffers`], then the spares of a cut pass's kept
+/// rows, [`gemma4_cut_spare_buffers`]). `None` past sixty-four bits.
 fn gemma4_engine_buffers(
     shape: &tenta_core_types::ModelShape,
     block: &tenta_execution_artifact::Gemma4Metadata,
@@ -400,6 +420,7 @@ fn gemma4_engine_buffers(
     )?);
     buffers.extend(pick_buffers(seats)?);
     buffers.extend(gemma4_pass_scratch_buffers(block, chunk)?);
+    buffers.extend(gemma4_cut_spare_buffers(block, chunk)?);
     Some(buffers)
 }
 
@@ -1838,6 +1859,12 @@ fn working_set_and_parts_of(
             .try_fold(0_u64, |sum, bytes| sum.checked_add(*bytes))
             .ok_or_else(past_sixty_four)
     };
+    let gemma_spares = match &gemma {
+        Some(block) => gemma4_cut_spare_buffers(block, chunk)
+            .ok_or_else(past_sixty_four)?
+            .len(),
+        None => 0,
+    };
     // the pass's kept scratch closes every engine's list
     let pass_len = match (&hybrid_widths, encoder) {
         (Some(_), _) if stream.is_some() => stream.map_or(0, |held| held.pass_scratch.len()),
@@ -1849,7 +1876,8 @@ fn working_set_and_parts_of(
             )
             .ok_or_else(past_sixty_four)?
             .len(),
-        (None, None) if gemma.is_some() => GEMMA4_PASS_SCRATCH_ROLES.len(),
+        // (with the spares of a cut pass's kept rows after the roles)
+        (None, None) if gemma.is_some() => GEMMA4_PASS_SCRATCH_ROLES.len() + gemma_spares,
         (None, None) => DENSE_PASS_SCRATCH_ROLES.len(),
     };
     let tables_from = if mode == PoolMode::Seats && hybrid {
@@ -2199,8 +2227,13 @@ mod gemma4_text_tests {
             let (_, block) = tenta_pool_runtime::gemma4_of(&repr)
                 .expect("a size")
                 .expect("a Gemma 4 shape");
-            let scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
+            let mut scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
             assert_eq!(scratch.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
+            // the spares of a cut pass's kept rows close the list: the residual and its norm, and the per-layer inputs
+            // where the model has them
+            let spares = gemma4_cut_spare_buffers(&block, 256).expect("the spares");
+            assert_eq!(spares.len(), if block.per_layer_input > 0 { 3 } else { 2 });
+            scratch.extend(spares);
             assert_eq!(buffers[buffers.len() - scratch.len()..], scratch[..]);
             let held: u64 = buffers[2 * lanes.width()..]
                 .iter()

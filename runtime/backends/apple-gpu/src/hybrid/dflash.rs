@@ -592,8 +592,9 @@ pub(crate) trait DrafterHost {
     fn drafter_capture_rows(&self) -> usize {
         crate::placement::pass_rows(self.drafter_pass_chunk()) as usize
     }
-    /// Whether the target cuts a prompt pass by layers with the drafter following (ABI 80, the Stream program): its
-    /// segments capture into a second capture of [`Self::drafter_capture_rows`], kept from the attach.
+    /// Whether the target cuts a prompt pass by layers with the drafter following (ABI 80: the Stream program, and the
+    /// dense engine's Gemma 4 program): its segments capture into a second capture of [`Self::drafter_capture_rows`], kept
+    /// from the attach.
     fn drafter_cuts_passes(&self) -> bool {
         false
     }

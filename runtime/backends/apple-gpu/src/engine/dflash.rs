@@ -211,6 +211,8 @@ impl DenseEngine {
     pub(crate) fn detach_dflash(&mut self) {
         self.dflash = None;
         self.capture = None;
+        // (ABI 80) the cut pass's second capture goes with the drafter
+        self.keep_cut_capture(None);
         self.release_drafter_rings();
     }
 }
@@ -267,6 +269,16 @@ impl DrafterHost for DenseEngine {
     fn drafter_keep_capture(&mut self, buffer: MetalBuffer) {
         let role = self.capture_role();
         self.scratch.keep_within(role, buffer, self.capture_kept);
+    }
+
+    fn drafter_cuts_passes(&self) -> bool {
+        // Gemma 4's program cuts a lone prompt chunk's pass by its layers (ABI 80): its segments capture into a second
+        // capture, kept from the attach
+        matches!(self.program, EngineProgram::Gemma4(_))
+    }
+
+    fn drafter_keep_cut_capture(&mut self, buffer: MetalBuffer) {
+        self.keep_cut_capture(Some(buffer));
     }
 
     fn drafter_seats(&self) -> usize {

@@ -574,12 +574,14 @@ pub fn dflash_fixed_past_image_bytes(
         .saturating_add(dflash_working_bytes(shape, seats, chunk))
 }
 
-/// **What a DFlash drafter's taps take past [`dflash_fixed_past_image_bytes`] beside a Metal Stream program target whose
-/// widest pass is `widest` rows** (TF-P02-140): the capture kept from the attach at that pass's rows in place of the prompt
-/// pass's, and a second capture as wide, the one a prompt pass cut by its layers (ABI 80) writes its segments' taps into
-/// (`hybrid::stream`'s `cut_capture`). Zero for a widest pass no wider than the prompt pass but the second capture.
+/// **What a DFlash drafter's taps take past [`dflash_fixed_past_image_bytes`] beside a target that cuts its prompt passes
+/// by layers, whose widest pass is `widest` rows** (a Metal Stream program target, TF-P02-140; Gemma 4's program of the
+/// dense engine at zero): the capture kept from the attach at that pass's rows in place of the prompt pass's, and a second
+/// capture as wide, the one a prompt pass cut by its layers (ABI 80) writes its segments' taps into (`hybrid::stream`'s
+/// `cut_capture`, `engine::gemma4::PromptCuts`'s `capture`). Zero for a widest pass no wider than the prompt pass but the
+/// second capture.
 #[must_use]
-pub fn dflash_stream_capture_bytes(shape: &DFlashShape, chunk: usize, widest: usize) -> u64 {
+pub fn dflash_cut_capture_bytes(shape: &DFlashShape, chunk: usize, widest: usize) -> u64 {
     let page = |bytes: usize| bytes.max(4).next_multiple_of(BUFFER_PAGE) as u64;
     let pass = crate::placement::pass_rows(chunk as u64) as usize;
     let rows = pass.max(widest);

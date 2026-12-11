@@ -3268,16 +3268,22 @@ fn apple_drafter_stashes(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool 
     shape.recurrence_present != 0 || shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE
 }
 
-/// **The widest pass a Metal Stream program target captures a DFlash drafter's taps over** (TF-P02-140), for a target
-/// whose shape states a stream: the wide word the start `offered` its seats (`prompt-pass` `parameters[2]`,
-/// [`crate::precision::planned_prompt_word`]; the engine's scratch and its captures are cut at it), else zero, the ordinary pass
-/// rows ([`apple_dspine::dflash_stream_capture_bytes`] takes the wider of the two). `None` for every other target.
+/// **The widest pass a target that cuts its prompt passes by layers captures a DFlash drafter's taps over** (ABI 80; the
+/// drafter's segments capture into a second capture, made at the attach): a Metal Stream program target (TF-P02-140,
+/// a shape that states a stream) at the wide word the start `offered` its seats (`prompt-pass` `parameters[2]`,
+/// [`crate::precision::planned_prompt_word`]; the engine's scratch and its captures are cut at it), else zero, the ordinary
+/// pass rows; Gemma 4's program of the dense engine (a shape of layer kinds and no recurrence) at zero, the ordinary pass
+/// rows ([`apple_dspine::dflash_cut_capture_bytes`] takes the wider of the two). `None` for every other target.
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-fn apple_stream_capture_rows(
+fn apple_cut_capture_rows(
     shape: &tenta_serving::plugin::ModelShapeRepr,
     offered: Option<usize>,
 ) -> Option<usize> {
-    (shape.stream.stream_present != 0).then(|| offered.unwrap_or(0))
+    if shape.stream.stream_present != 0 {
+        return Some(offered.unwrap_or(0));
+    }
+    (shape.recurrence_present == 0 && shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE)
+        .then_some(0)
 }
 
 /// **The device bytes a DFlash drafter takes on the Apple GPU beside a target with `seats` seats**,
@@ -3320,9 +3326,10 @@ fn dflash_apple_device_bytes(
             prefill_chunk_tokens(),
             target_recurrent,
         ))
-        // a Stream program target's taps: the capture at its wide word and the cut pass's own (TF-P02-140)
+        // a target that cuts its prompt passes by layers: the capture at its wide word (a Stream program's, TF-P02-140)
+        // and the cut pass's own (ABI 80; Gemma 4's program of the dense engine too)
         .saturating_add(stream_rows.map_or(0, |rows| {
-            apple_dspine::dflash_stream_capture_bytes(shape, prefill_chunk_tokens(), rows)
+            apple_dspine::dflash_cut_capture_bytes(shape, prefill_chunk_tokens(), rows)
         })))
 }
 
@@ -3515,7 +3522,7 @@ pub(crate) fn drafter_device_bytes(
                     false,
                     (
                         apple_drafter_stashes(target.shape),
-                        apple_stream_capture_rows(
+                        apple_cut_capture_rows(
                             target.shape,
                             crate::precision::planned_prompt_word(),
                         ),
@@ -3586,10 +3593,7 @@ pub(crate) fn drafter_device_bytes(
                 true,
                 (
                     apple_drafter_stashes(target.shape),
-                    apple_stream_capture_rows(
-                        target.shape,
-                        crate::precision::planned_prompt_word(),
-                    ),
+                    apple_cut_capture_rows(target.shape, crate::precision::planned_prompt_word()),
                 ),
             )))
         }
@@ -6544,7 +6548,7 @@ pub(crate) mod drafter_sizing_tests {
     /// **The Apple GPU offers Qwen4 35B-A3B's DFlash 2 drafter beside the Metal Stream program and prices its taps as
     /// the engine holds them** (TF-P02-140): listed with every other Apple drafter; a stream target's charge is a
     /// recurrent target's with the capture at the wide word's rows and a second one as wide for a cut pass
-    /// (`apple_dspine::dflash_stream_capture_bytes`); its run feeds the drafter, a hybrid target's does not; and its
+    /// (`apple_dspine::dflash_cut_capture_bytes`); its run feeds the drafter, a hybrid target's does not; and its
     /// verifies grow no partials at the window.
     ///
     /// **Mutation caught:** the drafter left out of the Apple list; the stream's captures left out of its price, priced
@@ -6562,21 +6566,26 @@ pub(crate) mod drafter_sizing_tests {
         let mut stream = hybrid;
         stream.stream.stream_present = 1;
         let word = Some(2_048);
-        assert_eq!(apple_stream_capture_rows(&hybrid, word), None);
-        assert_eq!(apple_stream_capture_rows(&stream, word), Some(2_048));
-        assert_eq!(apple_stream_capture_rows(&stream, None), Some(0));
+        assert_eq!(apple_cut_capture_rows(&hybrid, word), None);
+        assert_eq!(apple_cut_capture_rows(&stream, word), Some(2_048));
+        assert_eq!(apple_cut_capture_rows(&stream, None), Some(0));
+        // Gemma 4's dense program cuts its prompt passes too (ABI 80): the cut capture at the pass rows
+        let mut gemma4 = hybrid;
+        gemma4.recurrence_present = 0;
+        gemma4.kv_layout.layout_present = 1;
+        assert_eq!(apple_cut_capture_rows(&gemma4, word), Some(0));
         let price = |target, offered| {
             dflash_apple_device_bytes(
                 &shape,
                 8,
                 false,
-                (true, apple_stream_capture_rows(target, offered)),
+                (true, apple_cut_capture_rows(target, offered)),
             )
             .expect("a plan")
         };
         // two captures of five taps of 2,048 rows of 2,048 floats, less the prompt pass's one the fixed part holds
         let captures =
-            apple_dspine::dflash_stream_capture_bytes(&shape, prefill_chunk_tokens(), 2_048);
+            apple_dspine::dflash_cut_capture_bytes(&shape, prefill_chunk_tokens(), 2_048);
         let tap = |rows: usize| (5 * rows * 2_048 * 4) as u64;
         assert_eq!(
             captures,
@@ -6586,7 +6595,7 @@ pub(crate) mod drafter_sizing_tests {
         // no word offered: the capture at the pass rows the fixed part holds, and the cut capture as wide
         let pass = prefill_chunk_tokens().max(128);
         assert_eq!(
-            apple_dspine::dflash_stream_capture_bytes(&shape, prefill_chunk_tokens(), 0),
+            apple_dspine::dflash_cut_capture_bytes(&shape, prefill_chunk_tokens(), 0),
             tap(pass)
         );
         assert_eq!(price(&stream, None), price(&hybrid, None) + tap(pass));

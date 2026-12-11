@@ -1260,6 +1260,250 @@ fn a_gemma4_ring_seat_past_several_windows_answers_a_kept_seats_bits() {
     }
 }
 
+/// **The cut test's prompt before its cut chunk**: three passes, past E2B's 512-position window, so the cut chunk's
+/// sliding rings wrap over positions the seat held.
+const CUT_PREFIX: usize = 3 * PASS;
+
+/// **The decode rows of the other seat a cut test schedules**: one between every two segments, and after them.
+const CUT_OTHER_DECODES: usize = 40;
+
+/// **The cut seat's decode rows after its cut chunk.**
+const CUT_SEAT_DECODES: usize = 3;
+
+/// **A Gemma 4 prompt pass cut at its layers answers the uncut pass's bits** (ABI 80, ADR-0013 amendment of 2026-12-10 on
+/// a prompt pass cut by its layers; the Apple GPU's twin of AMD's and NVIDIA's `a_prompt_pass_cut_at_its_layers_answers_
+/// the_uncut_bits`): E2B, two seats of one ring pool (word 512). The cut seat's prompt of [`CUT_PREFIX`] tokens runs whole;
+/// its next chunk, one pass of 512 rows past the sliding window (its rings wrap over positions the seat held), runs cut
+/// every 1, 4 and 13 layers, the other seat stepping a decode row between every two segments (the same scratch, the same
+/// kernels it runs alone). Then a cut given up by a word naming its seat after two segments is run again from its first
+/// layer, and a call given up twice runs whole. Each road answers the uncut road's bits: the deciding row, the cut seat's
+/// next [`CUT_SEAT_DECODES`] decode rows, and every decode row of the other seat beside the cut; a segment committed
+/// nothing (the seat holds where it stood until the last), the layers from the prefill skip's run with the last segment,
+/// and no cut is held after.
+///
+/// **Mutation.** Keep the residual rows in the scratch's own role (a decode row writes over them), skip the per-layer
+/// inputs' or the norm's kept rows, commit the rings' marks at a cut segment, run the embedding again in a later segment,
+/// or go on after a give-up from the layer it left: a row differs, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_gemma4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    prompt_pass_cut_answers_the_uncut_bits(false);
+}
+
+/// **[`a_gemma4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`] with a DFlash drafter following the passes**: a
+/// synthetic drafter of E2B's width (`real_model_tests::synthetic_dflash_of`, taps at layers 3 to 19, past the skip's
+/// layer too). A cut pass's segments capture their taps into the drafter's second capture (the attach's), which the last
+/// segment hands to the drafter's follow while the other seat's decode rows capture into the stash between them; the
+/// drafter's proposals after the chunk are the uncut road's.
+///
+/// **Mutation.** Capture a cut segment's taps into the scratch's own capture, or hand the follow the scratch's own at
+/// the last segment: a proposal differs, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_drafted_gemma4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    prompt_pass_cut_answers_the_uncut_bits(true);
+}
+
+fn prompt_pass_cut_answers_the_uncut_bits(drafted: bool) {
+    use crate::hybrid::DflashDrive as _;
+    const CUT: usize = 0;
+    const OTHER: usize = 1;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let drafter = drafted.then(|| {
+        crate::real_model_tests::synthetic_dflash_of(
+            image.vocabulary(),
+            crate::real_model_tests::SyntheticHead::Finite,
+            hidden,
+        )
+    });
+    let window = (CUT_PREFIX + PASS + CUT_SEAT_DECODES + 1)
+        .next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let tokens = prompt(91, CUT_PREFIX + PASS);
+    let (prefix, chunk) = tokens.split_at(CUT_PREFIX);
+    let other_prompt = prompt(92, 300);
+    let other_tokens = prompt(93, CUT_OTHER_DECODES + 1)[1..].to_vec();
+    let seat_tokens = prompt(94, CUT_SEAT_DECODES + 1)[1..].to_vec();
+    let shape = crate::placement::shape_repr(&image.metadata.shape);
+    let fresh = || {
+        let (mut engine, weights) = load(device, image, 2, window);
+        engine
+            .set_ring_word(PASS)
+            .expect("rings cut for a word of 512");
+        engine
+            .cut_pass_scratch(device, &shape, PASS as u64)
+            .expect("the pass scratch and the cut's spares");
+        if let Some((drafter_shape, drafter_image)) = &drafter {
+            engine
+                .attach_dflash_image(
+                    device,
+                    crate::hybrid::DflashImage::Bytes(drafter_image),
+                    drafter_shape,
+                )
+                .expect("the drafter attached");
+        }
+        (engine, weights)
+    };
+    // the drafter's proposals for the cut seat after its chunk (none without a drafter)
+    let proposals = |engine: &mut DenseEngine, arena: &ArenaView<'_>| -> Vec<Vec<u32>> {
+        if drafter.is_none() {
+            return Vec::new();
+        }
+        let request = crate::hybrid::DflashRequest {
+            seat: CUT,
+            anchor: seat_tokens[0],
+        };
+        engine
+            .dflash_draft(device, arena, &[request], 7)
+            .expect("the drafter's proposals")
+    };
+    // the other seat's prompt, and its decode row of `token` at its next position
+    let other_begins = |engine: &mut DenseEngine, arena: &ArenaView<'_>| {
+        engine
+            .step_from(device, arena, OTHER, 0, &other_prompt, PASS, Pick::Nothing)
+            .expect("the other seat's prompt");
+    };
+    let other_decode = |engine: &mut DenseEngine, arena: &ArenaView<'_>, token: u32| {
+        bits(
+            &engine
+                .step(device, arena, OTHER, &[token], Pick::Logits)
+                .expect("the other seat's decode row")
+                .rows,
+        )
+    };
+    let seat_decodes = |engine: &mut DenseEngine, arena: &ArenaView<'_>| -> Vec<Vec<u32>> {
+        seat_tokens
+            .iter()
+            .map(|token| {
+                bits(
+                    &engine
+                        .step(device, arena, CUT, &[*token], Pick::Logits)
+                        .expect("the cut seat's decode row")
+                        .rows,
+                )
+            })
+            .collect()
+    };
+
+    // **the uncut road**: the chunk whole, the other seat's decode rows one after another
+    let (deciding, drafts, decoded, others) = {
+        let (mut engine, weights) = fresh();
+        let arena = arena(&weights);
+        engine
+            .step_from(device, &arena, CUT, 0, prefix, PASS, Pick::Nothing)
+            .expect("the cut seat's prompt");
+        other_begins(&mut engine, &arena);
+        let deciding = bits(
+            &engine
+                .step_from(device, &arena, CUT, CUT_PREFIX, chunk, PASS, Pick::Logits)
+                .expect("the chunk whole")
+                .rows,
+        );
+        let drafts = proposals(&mut engine, &arena);
+        let others: Vec<Vec<u32>> = other_tokens
+            .iter()
+            .map(|token| other_decode(&mut engine, &arena, *token))
+            .collect();
+        (deciding, drafts, seat_decodes(&mut engine, &arena), others)
+    };
+    assert!(
+        drafted == !drafts.is_empty() && drafts.iter().all(|draft| !draft.is_empty()),
+        "the uncut road's drafter proposed: {drafts:?}"
+    );
+
+    // **the cut roads**: every `layers` layers, a decode row of the other seat between every two segments; `gives_up`
+    // segments before a word naming the seat gives the cut up (`None`: never), and how many times
+    let roads: [(usize, Option<usize>, usize); 5] = [
+        (1, None, 0),
+        (4, None, 0),
+        (13, None, 0),
+        (4, Some(2), 1),
+        (4, Some(2), 2),
+    ];
+    for (layers, gives_up, times) in roads {
+        let name = format!("cut every {layers} layers, given up {times} times");
+        let (mut engine, weights) = fresh();
+        let arena = arena(&weights);
+        engine
+            .step_from(device, &arena, CUT, 0, prefix, PASS, Pick::Nothing)
+            .expect("the cut seat's prompt");
+        other_begins(&mut engine, &arena);
+        engine.set_cut_segment_layers(Some(layers));
+        let mut other_rows = 0_usize;
+        let mut given = 0_usize;
+        let mut segments_since = 0_usize;
+        let ran_before = engine.cut_segments_run();
+        let row = loop {
+            engine.set_prompt_cut(Some(std::time::Duration::from_millis(1)));
+            let answer =
+                engine.step_from(device, &arena, CUT, CUT_PREFIX, chunk, PASS, Pick::Logits);
+            engine.set_prompt_cut(None);
+            match answer {
+                Ok(answers) => break bits(&answers.rows),
+                Err(AppleRefusal::PromptPassCut) => {
+                    assert_eq!(
+                        engine.seats().held(CUT),
+                        CUT_PREFIX,
+                        "{name}: a cut segment committed nothing"
+                    );
+                    assert!(engine.holds_a_cut(), "{name}: a cut segment holds its cut");
+                    segments_since += 1;
+                    if gives_up.is_some_and(|after| segments_since == after) && given < times {
+                        // a word naming the seat gives the cut up: the call runs again from its first layer
+                        engine.drop_cut_of(CUT);
+                        assert!(!engine.holds_a_cut(), "{name}: the word gave the cut up");
+                        given += 1;
+                        segments_since = 0;
+                    }
+                    let token = other_tokens[other_rows];
+                    let got = other_decode(&mut engine, &arena, token);
+                    assert!(
+                        got == others[other_rows],
+                        "{name}: the other seat's decode row {other_rows} beside the cut differs"
+                    );
+                    other_rows += 1;
+                }
+                Err(refusal) => panic!("{name}: the cut chunk refused: {refusal}"),
+            }
+        };
+        let segments = engine.cut_segments_run() - ran_before;
+        assert!(
+            !engine.holds_a_cut(),
+            "{name}: no cut is held after the last segment"
+        );
+        assert!(
+            row == deciding,
+            "{name}: the deciding row differs from the uncut pass's"
+        );
+        assert!(
+            proposals(&mut engine, &arena) == drafts,
+            "{name}: the drafter's proposals after the cut chunk differ"
+        );
+        if times >= 2 {
+            // a call given up twice runs whole
+            assert_eq!(segments, 2 * 2, "{name}: the call given up twice ran whole");
+        } else {
+            assert!(segments > 1, "{name}: the chunk was cut");
+        }
+        // the rest of the other seat's rows, then the cut seat's decode rows
+        for (at, token) in other_tokens.iter().enumerate().skip(other_rows) {
+            assert!(
+                other_decode(&mut engine, &arena, *token) == others[at],
+                "{name}: the other seat's decode row {at} after the cut differs"
+            );
+        }
+        assert!(
+            seat_decodes(&mut engine, &arena) == decoded,
+            "{name}: the cut seat's decode rows differ"
+        );
+        println!(
+            "{name}{}: {segments} segments, {other_rows} decode rows of the other seat between them, the uncut bits",
+            if drafted { ", drafted" } else { "" }
+        );
+    }
+}
+
 /// **The golden digests of E2B on this device class**: a prompt of 32 tokens and 24 greedy decode steps, every row
 /// finite and no two alike, each row's FNV-1a digest of its bits against
 /// `evidence/TF-P02-104/gemma4-e2b-digests-apple-<class>.txt` with every decode row in the batch's tile

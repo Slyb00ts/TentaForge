@@ -1866,6 +1866,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
                     engine.seats_mut().adopt_at(seat, positions, blocks)?;
                     // The drafter never saw the adopted positions: its context starts after them.
                     let held = engine.seats().held(seat);
@@ -1963,7 +1964,11 @@ mod imp {
             )>,
         > {
             match self {
-                Self::Dense(engine) => Ok(engine.park_kv(seat, positions)?.map(|kv| (kv, None))),
+                Self::Dense(engine) => {
+                    // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+                    engine.drop_cut_of(seat);
+                    Ok(engine.park_kv(seat, positions)?.map(|kv| (kv, None)))
+                }
                 Self::Hybrid(engine) => Ok(engine
                     .park_state(seat, positions)?
                     .map(|(kv, page)| (kv, Some(page)))),
@@ -1987,6 +1992,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             match (self, page) {
                 (Self::Dense(engine), None) => {
+                    engine.drop_cut_of(seat);
                     engine.import_kv(device.metal(), seat, positions, kv)
                 }
                 (Self::Hybrid(engine), Some(page)) => {
@@ -2082,7 +2088,10 @@ mod imp {
             source: &[u8],
         ) -> crate::refusal::AppleResult<()> {
             match self {
-                Self::Dense(engine) => engine.write_seat_body(blocks, offset, source),
+                Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
+                    engine.write_seat_body(blocks, offset, source)
+                }
                 Self::Hybrid(engine) => engine.write_seat_body(seat, blocks, offset, source),
                 Self::Encoder(_)
                 | Self::Speech(_)
@@ -2116,7 +2125,10 @@ mod imp {
             (start, end): (usize, usize),
         ) -> crate::refusal::AppleResult<Result<Vec<u32>, u32>> {
             match self {
-                Self::Dense(engine) => engine.begin_seat_import(device.metal(), seat, start, end),
+                Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
+                    engine.begin_seat_import(device.metal(), seat, start, end)
+                }
                 Self::Hybrid(engine) if start == 0 => {
                     engine.begin_seat_import(device.metal(), seat, end)
                 }
@@ -2137,6 +2149,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<bool> {
             match self {
                 Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
                     engine.finish_seat_import(device.metal(), seat, range, blocks)
                 }
                 Self::Hybrid(engine) => {
@@ -2159,7 +2172,10 @@ mod imp {
             blocks: &[u32],
         ) -> crate::refusal::AppleResult<()> {
             match self {
-                Self::Dense(engine) => engine.abandon_seat_import(seat, range, blocks),
+                Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
+                    engine.abandon_seat_import(seat, range, blocks)
+                }
                 Self::Hybrid(engine) => {
                     engine.abandon_seat_import(device.metal(), seat, range.1, blocks)
                 }
@@ -2331,7 +2347,10 @@ mod imp {
                 ));
             }
             match self {
-                Self::Dense(engine) => engine.seats_mut().truncate(seat, positions),
+                Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
+                    engine.seats_mut().truncate(seat, positions)
+                }
                 Self::Hybrid(engine) => engine.truncate(device.metal(), seat, positions),
                 Self::Encoder(engine) => engine.seat_pool_mut().truncate(seat, positions),
                 Self::PostNorm(engine) => engine.seat_pool_mut().truncate(seat, positions),
@@ -2355,6 +2374,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
                     engine.clear_pending(seat);
                     engine.dflash_reset(seat);
                     engine.reset_draft_gate(seat);
@@ -2416,6 +2436,7 @@ mod imp {
             }
             match self {
                 Self::Dense(engine) => {
+                    engine.drop_cut_of(seat);
                     engine.seats_mut().retire(seat)?;
                     engine.clear_pending(seat);
                     engine.dflash_reset(seat);
@@ -2919,10 +2940,13 @@ mod imp {
         }
 
         /// **The cut budget of the prompt word about to run** (ABI 80), `None` after it: the hybrid engine's Stream program
-        /// may stop a lone prompt pass at a layer's end; every other engine runs its passes whole.
+        /// and the dense engine's Gemma 4 program may stop a lone prompt pass at a layer's end; every other engine runs its
+        /// passes whole.
         pub(crate) fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
-            if let Self::Hybrid(engine) = self {
-                engine.set_prompt_cut(budget);
+            match self {
+                Self::Hybrid(engine) => engine.set_prompt_cut(budget),
+                Self::Dense(engine) => engine.set_prompt_cut(budget),
+                _ => {}
             }
         }
 

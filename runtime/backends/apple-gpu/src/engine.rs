@@ -306,6 +306,8 @@ pub(crate) struct DenseEngine {
     /// **The stream window a pass reads a seat's blocks on the disk tier through** (ADR-0069 B3, commit 3), cut only
     /// where the pool has a disk store ([`Self::cut_stream_window`]).
     stream_window: Option<kv_stream::StreamWindow>,
+    /// **Gemma 4's prompt pass cut by its layers** (ABI 80, [`gemma4::PromptCuts`]).
+    cuts: gemma4::PromptCuts,
 }
 
 /// **The dense pass's working roles, in the order its set holds them**: the eight row roles (hidden, spare, normed, query,
@@ -623,6 +625,7 @@ impl DenseEngine {
             capture_kept: crate::placement::PASS_PLACEHOLDER_BYTES,
             pass_chunk: crate::placement::METAL_PROMPT_PASS,
             stream_window: None,
+            cuts: gemma4::PromptCuts::default(),
         })
     }
 
@@ -695,7 +698,9 @@ impl DenseEngine {
                 .iter()
                 .zip(priced)
                 .map(|(role, bytes)| (*role, if *role == partials { kept } else { bytes })),
-        )
+        )?;
+        // (ABI 80) the spares a cut prompt pass's kept rows trade places with, priced with the scratch
+        self.cut_prompt_cut_spares(device, chunk)
     }
 
     /// The scratch role of the split attention's partials.
@@ -753,7 +758,7 @@ impl DenseEngine {
     /// Tests: the bytes the pass's kept working buffers hold.
     #[cfg(test)]
     pub(crate) fn pass_scratch_bytes(&self) -> usize {
-        self.scratch.kept_bytes()
+        self.scratch.kept_bytes() + self.prompt_cut_bytes()
     }
 
     /// The vocabulary the head answers.
@@ -1798,8 +1803,18 @@ impl DenseEngine {
                 tokens.len(),
             )));
         }
-        self.pool.step_at(seat, first)?;
-        self.prefill(device, arena, seat, tokens, chunk, pick)
+        // **A lone prompt chunk's pass cut at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass
+        // cut by its layers): the layers it runs within the word's budget, from where a cut of the same call left it,
+        // read before the seat moves; a pass that goes on leaves the seat where it stands (its blocks past it mapped by
+        // the segment before)
+        let segment = self.gemma4_cut_segment(seat, first, tokens, chunk, pick);
+        if !segment.is_some_and(|segment| segment.from > 0) {
+            self.pool.step_at(seat, first)?;
+        }
+        self.set_cut_segment_next(segment);
+        let answer = self.prefill(device, arena, seat, tokens, chunk, pick);
+        self.set_cut_segment_next(None);
+        answer
     }
 
     /// **Runs `tokens` at the seat's next positions and answers the logits of the last one.**
