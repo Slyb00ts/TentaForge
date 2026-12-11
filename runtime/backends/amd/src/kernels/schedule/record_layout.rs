@@ -25,6 +25,20 @@ use crate::memory::PAGE_BYTES;
 /// **How far past its last row a state walk reads**: the chunked rule's second load in flight.
 pub(crate) const STATE_TAIL_BYTES: u64 = 4_096;
 
+/// **The bytes a record holds before its stride is rounded**: its states, its windows (and a routed stream's history)
+/// and the tail the chunked rule reads past its last row, and at least its windows rounded up to whole copy granules
+/// past its states, so a snapshot, a park or an image copies the windows' run whole ([`Self::windows_run_bytes`])
+/// without reaching the next record. Where the windows are whole granules (every model but a routed stream's, whose
+/// rings end on a half granule) the tail alone is past them.
+const fn held_bytes(layers: usize, state_span: usize, window_span: usize, history: usize) -> u64 {
+    let states = (layers as u64) * (state_span as u64) * 4;
+    let windows = ((layers * window_span + history) as u64) * 4;
+    let granule = super::COPY_GRANULE as u64;
+    let with_tail = states + windows + STATE_TAIL_BYTES;
+    let whole = states + windows.div_ceil(granule) * granule;
+    if whole > with_tail { whole } else { with_tail }
+}
+
 /// **The layout of the state records of one engine on one card**: `slots` records of `layers`
 /// recurrent layers, each layer `state_span` state elements and `window_span` window elements of
 /// four bytes.
@@ -53,7 +67,7 @@ impl RecordLayout {
         align: u64,
     ) -> Self {
         let align = if align == 0 { PAGE_BYTES } else { align };
-        let held = (layers as u64) * ((state_span + window_span) as u64) * 4 + STATE_TAIL_BYTES;
+        let held = held_bytes(layers, state_span, window_span, 0);
         Self {
             slots,
             layers,
@@ -70,9 +84,7 @@ impl RecordLayout {
     /// windows carries the history too.
     #[must_use]
     pub(crate) const fn with_history(self, history: usize) -> Self {
-        let held = (self.layers as u64) * ((self.state_span + self.window_span) as u64) * 4
-            + (history as u64) * 4
-            + STATE_TAIL_BYTES;
+        let held = held_bytes(self.layers, self.state_span, self.window_span, history);
         Self {
             history,
             stride: held.div_ceil(self.align) * self.align,
@@ -143,6 +155,14 @@ impl RecordLayout {
     #[must_use]
     pub(crate) const fn windows_bytes(&self) -> usize {
         self.layers * self.window_span * 4 + self.history * 4
+    }
+
+    /// **The bytes a copy of one slot's windows moves**: [`Self::windows_bytes`] rounded up to whole copy granules,
+    /// the run a snapshot page, a park and a seat image carry. The round-up lies inside the record (over its tail, which
+    /// no kernel writes: the chunked rule only reads it), so a copy of it moves nothing of the next record.
+    #[must_use]
+    pub(crate) const fn windows_run_bytes(&self) -> usize {
+        self.windows_bytes().div_ceil(super::COPY_GRANULE) * super::COPY_GRANULE
     }
 
     /// **What a fold entry adds to its lead's state or window address** to reach slot `to`'s from
@@ -229,5 +249,38 @@ mod tests {
             RecordLayout::new(3, layers, state_span, window_span, 2 << 20).with_history(0),
             plain
         );
+    }
+
+    /// **A record holds its windows' copy run whole**: where the windows end half a granule short (Qwen4-35B-A3B's
+    /// rings) the tail holds the round-up, and where they end a few bytes past a granule (a shape no model has yet)
+    /// the stride grows by what the tail cannot hold; a run of whole windows keeps the stride it had.
+    ///
+    /// **Mutation caught:** a stride that ignores the run (a copy of the run reaches the next record) or a run not
+    /// rounded to the copy granule.
+    #[test]
+    fn a_record_holds_its_windows_run() {
+        let granule = super::super::COPY_GRANULE;
+        let qwen4 = RecordLayout::new(3, 30, 32 * 128 * 128, 3 * 8_192, 0)
+            .with_history(9 * 8_192 + 10 * 4 * 128);
+        assert_eq!(qwen4.windows_run_bytes(), qwen4.windows_bytes() + 4_096);
+        assert_eq!(
+            qwen4.stride(),
+            (qwen4.states_bytes() + qwen4.windows_run_bytes()) as u64
+        );
+        // a history of one element: the run is a granule past the windows' last whole one, past the tail
+        let odd = RecordLayout::new(3, 2, 2_048, 2_048, 0).with_history(1);
+        assert_eq!(odd.windows_run_bytes() % granule, 0);
+        assert!(odd.windows_run_bytes() > odd.windows_bytes() + STATE_TAIL_BYTES as usize);
+        for layout in [qwen4, odd] {
+            for slot in 0..3 {
+                assert!(
+                    layout.window(slot, 0) + layout.windows_run_bytes() as u64
+                        <= layout.slot(slot) + layout.stride()
+                );
+            }
+        }
+        let whole = RecordLayout::new(3, 2, 2_048, 2_048, 0);
+        assert_eq!(whole.windows_run_bytes(), whole.windows_bytes());
+        assert_eq!(whole.stride(), (2 * 4_096 * 4 + 4_096) as u64);
     }
 }

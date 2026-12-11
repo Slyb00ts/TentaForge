@@ -238,8 +238,9 @@ impl ScheduleEngine {
     /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`, ADR-0054's handles): the shared drafter
     /// keeps its bookkeeping of them under `handle` and copies the window behind the end from the seat's ring into the
     /// handle's (`Gemma4Drafter::publish`, as Gemma 4's on the dense engine), once this card's queue has run every pass
-    /// that wrote the ring (the appends ride the passes). A wait that fails keeps no window: the seats that attach the
-    /// handle then draft once they have written a radius.
+    /// that wrote the ring (the appends ride the passes); the ring blocks the window takes are backed first
+    /// (`Gemma4Drafter::back_window`), so a pool backed for its seats' reach still keeps the window. A wait that fails
+    /// keeps no window: the seats that attach the handle then draft once they have written a radius.
     pub(crate) fn shared_drafter_publish(&mut self, seat: usize, handle: u64, positions: usize) {
         if self.shared_drafter.is_none() {
             return;
@@ -249,6 +250,7 @@ impl ScheduleEngine {
             return;
         }
         if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.back_window(seat, positions);
             drafter.publish(seat, handle, positions);
         }
     }

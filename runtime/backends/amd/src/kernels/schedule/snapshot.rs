@@ -131,10 +131,20 @@ pub(crate) fn page_layout(shape: PageShape) -> Result<PageLayout, String> {
             })
             .collect(),
     };
+    // **The windows' run rounded up to whole granules** (a routed stream's sparse rings end on a half granule): the
+    // round-up copies bytes of the record's tail, which no kernel writes, and stays inside the slot's stride.
     let window = PageRun {
         offset: offset(records.window(shape.slot, 0))?,
-        bytes: records.windows_bytes(),
+        bytes: records.windows_run_bytes(),
     };
+    let record_end = records.slot(shape.slot) + records.stride();
+    if (window.offset + window.bytes) as u64 > record_end {
+        return Err(format!(
+            "a recurrent snapshot's window run of {} bytes would reach past its record's stride of {}",
+            window.bytes,
+            records.stride()
+        ));
+    }
     if shape.recurrent_layers == 0
         || !states.iter().all(|run| whole(run.bytes))
         || !whole(window.bytes)
@@ -2115,15 +2125,73 @@ mod tests {
         );
     }
 
-    /// **A shape the copy program cannot move whole is refused**, never copied short.
+    /// **A shape the copy program cannot move whole is refused**, never copied short: a state run of part of a
+    /// granule, or no recurrent layer. A window of part of a granule is copied rounded up inside its record.
     #[test]
     fn a_page_that_is_not_whole_granules_is_refused() {
         let mut shape = qwen(0, None);
-        shape.window_span = 3;
+        shape.state_span = 3;
         assert!(page_layout(shape).is_err());
         let mut shape = qwen(0, None);
         shape.recurrent_layers = 0;
         assert!(page_layout(shape).is_err());
+        let mut shape = qwen(1, None);
+        shape.window_span = 3;
+        let layout = page_layout(shape).unwrap();
+        assert_eq!(layout.window.bytes, COPY_GRANULE);
+        let records = super::super::RecordLayout::new(2, 48, 48 * 128 * 128, 3, 0);
+        assert!((layout.window.offset + layout.window.bytes) as u64 <= 2 * records.stride());
+    }
+
+    /// Qwen4-35B-A3B's record: 30 recurrent layers of 32 value heads of 128 x 128, a window of 3 x 8,192, and past
+    /// the windows the n-gram history (9 x 8,192) and ten sparse layers' rings of four 128-wide keys.
+    fn qwen4(slot: usize, record_align: u64) -> PageShape {
+        PageShape {
+            slot,
+            recurrent_layers: 30,
+            state_span: 32 * 128 * 128,
+            head_elements: 128 * 128,
+            window_span: 3 * 8_192,
+            history: 9 * 8_192 + 10 * 4 * 128,
+            owned: None,
+            ring: 0,
+            record_align,
+        }
+    }
+
+    /// **Qwen4-35B-A3B's page lays out whole and carries its rings**: the windows, the n-gram history and the ten
+    /// sparse rings end half a granule short of a whole one (3,264,512 bytes), so the run is rounded up to 3,268,608
+    /// over the record's tail, and it ends inside the slot's stride on a page-rounded and a granule-rounded layout,
+    /// for every slot. The run reaches past the last ring, so a park or an image taken mid-block keeps its open keys.
+    ///
+    /// **Mutation caught:** a run that leaves the rings out (the windows and history alone), a run not rounded (the
+    /// shape refused, as it was), or a stride that does not hold the round-up.
+    #[test]
+    fn a_routed_stream_page_rounds_its_rings_inside_its_record() {
+        for align in [0, 2 << 20] {
+            for slot in 0..4 {
+                let shape = qwen4(slot, align);
+                let layout = page_layout(shape).unwrap();
+                let records = super::super::RecordLayout::new(
+                    slot + 1,
+                    shape.recurrent_layers,
+                    shape.state_span,
+                    shape.window_span,
+                    align,
+                )
+                .with_history(shape.history);
+                assert_eq!(records.windows_bytes(), 3_264_512);
+                assert_eq!(layout.window.bytes, 3_268_608);
+                assert_eq!(layout.window.bytes % COPY_GRANULE, 0);
+                let rings_end = records.history(slot) + 4 * shape.history as u64;
+                assert!((layout.window.offset + layout.window.bytes) as u64 >= rings_end);
+                assert!(
+                    (layout.window.offset + layout.window.bytes) as u64
+                        <= records.slot(slot) + records.stride()
+                );
+                assert_eq!(layout.bytes, 30 * 32 * 128 * 128 * 4 + 3_268_608);
+            }
+        }
     }
 
     /// A host page for the store's tests: counts its zeroings.

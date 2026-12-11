@@ -1565,3 +1565,5 @@ fn qwen4_shared_drafter_drafts_its_seats_own_continuation() {
     drop(loaded);
     executor::reset();
 }
+
+mod prefix;

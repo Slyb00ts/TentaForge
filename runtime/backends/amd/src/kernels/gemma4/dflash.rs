@@ -1059,6 +1059,21 @@ impl Gemma4Drafter {
         }
     }
 
+    /// **Backs the ring blocks a window published from `seat` at `positions` takes** (the seat's ring's slots through
+    /// them, at most a whole ring), past the free backed ones, as far as the budget maps them: a window is copied only
+    /// into free backed blocks (`DraftContexts::publish`), and a pool backed for its seats' reach alone has none for it
+    /// (Qwen4-35B-A3B served on one R9700, 2026-12-11: a 2,304-position handle kept no window, and the request that
+    /// attached it drafted nothing for its whole answer). The extents a window lands in are spare ones the room roads
+    /// give back from the top, the window forgotten with them.
+    pub(crate) fn back_window(&mut self, seat: usize, positions: usize) {
+        self.settle();
+        if self.contexts.held(seat).is_none_or(|held| held < positions) {
+            return;
+        }
+        let blocks = (positions.div_ceil(BLOCK) + 2).min(draft_contexts::RING_BLOCKS);
+        self.back_blocks(0, blocks);
+    }
+
     /// **Runs a [`RingCopy`]**: every sliding layer's keys and values of one ring's blocks into the other's, a copy a run
     /// of blocks that lie in order in both rings, waited for (the drafter's queue runs in order, so the seat's next append
     /// writes after it).

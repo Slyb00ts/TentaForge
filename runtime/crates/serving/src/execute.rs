@@ -2263,6 +2263,11 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **`slot` stands at `tokens` after an import landed** (a group 30 prefix or a group 43 seat image): an executor that
+    /// keeps a host record of a seat's tokens (a routed stream's n-gram history, ABI 78) takes it from them, as an
+    /// attach takes it from the handle. Nothing by default.
+    fn imported_tokens(&mut self, _slot: RequestSlotId, _tokens: &[u32]) {}
+
     /// **Whether the last step or prompt chunk refused `BUSY` was refused for want of room** (its group 39 record's code
     /// is memory): only such a wait is one the room road can lift, or call unliftable. `true` where the executor keeps
     /// no record to read.
@@ -11155,6 +11160,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn seat_image_limits(&self) -> Option<SeatImageLimits> {
         self.seat_image
+    }
+
+    fn imported_tokens(&mut self, slot: RequestSlotId, tokens: &[u32]) {
+        if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
+            side.attach_tokens(slot.get(), tokens);
+        }
     }
 
     fn busy_has_no_effect(&self, prefill: bool) -> bool {
@@ -21519,7 +21530,15 @@ impl ExecutorFlowRuntime {
                 reason: "was running a step when a prefix was imported".to_owned(),
             })
             .and_then(|mut executor| {
-                executor.import_prefix(plan.slot, hit.positions, hit.entry, image)
+                let landed = executor.import_prefix(plan.slot, hit.positions, hit.entry, image);
+                if landed
+                    .as_ref()
+                    .is_ok_and(|positions| *positions == hit.positions)
+                    && let Some(tokens) = plan.accepted.tokens().get(..hit.positions)
+                {
+                    executor.imported_tokens(plan.slot, tokens);
+                }
+                landed
             });
         self.import_wait_over(plan.slot.get());
         let landed = match imported {
@@ -22320,7 +22339,15 @@ impl ExecutorFlowRuntime {
                 subject: "the executor",
                 reason: "was running a step when a seat image was imported".to_owned(),
             })
-            .and_then(|mut executor| executor.import_seat_image(plan.slot, positions, image));
+            .and_then(|mut executor| {
+                let landed = executor.import_seat_image(plan.slot, positions, image);
+                if matches!(landed, Ok(SeatImageImport::Landed))
+                    && let Some(tokens) = plan.accepted.tokens().get(..positions)
+                {
+                    executor.imported_tokens(plan.slot, tokens);
+                }
+                landed
+            });
         let landed = match imported {
             Ok(SeatImageImport::Landed) => true,
             Ok(SeatImageImport::Missed) => false,
@@ -23676,6 +23703,9 @@ impl ExecutorFlowRuntime {
             return;
         };
         let tokens: Vec<u32> = tokens.into_iter().take(positions).collect();
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            executor.imported_tokens(RequestSlotId::new(slot), &tokens);
+        }
         if let Ok(mut residency) = self.residency.try_borrow_mut() {
             let index = slot as usize;
             if residency.len() <= index {
