@@ -41,6 +41,8 @@ use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
 /// The Stream program's own kernels, compiled after [`crate::kernels::KERNEL_SOURCE`] (whose block decoders they read).
 pub(crate) const STREAM_SOURCE: &str = include_str!("stream.metal");
 
+use crate::kernels::ByHeader;
+
 const SIMD_WIDTH: usize = 32;
 
 /// **The compiled kernels.**
@@ -62,11 +64,12 @@ pub(crate) struct StreamKernels {
     down: Vec<MetalPipeline>,
     /// One an MLX affine width and group, in [`affine_expert_index`]'s order (a prompt chunk's run on the matrix units,
     /// [`crate::kernels::KernelSet::expert_gate_up_prompt`]).
-    affine_gate_up: Vec<MetalPipeline>,
-    affine_down: Vec<MetalPipeline>,
+    affine_gate_up: ByHeader,
+    affine_down: ByHeader,
     /// A pass of one row's MLX affine gate and up products, the gate's and the up's partial sums on SIMD groups of
-    /// their own ([`StreamKernels::gate_up_one_row`]), in [`affine_expert_index`]'s order.
-    affine_gate_up_one_row: Vec<MetalPipeline>,
+    /// their own ([`StreamKernels::gate_up_one_row`]), in [`affine_expert_index`]'s order; `None` where the pipeline
+    /// cannot run its [`ONE_ROW_GATE_UP_THREADS`] (the grouped kernel runs the pass).
+    affine_gate_up_one_row: ByHeader,
     qsa_prep: MetalPipeline,
     qsa_ring: MetalPipeline,
     qsa_scores: MetalPipeline,
@@ -79,9 +82,47 @@ pub(crate) struct StreamKernels {
     /// The Gated DeltaNet's output norm and sigmoid gate in one launch.
     norm_gate: MetalPipeline,
     /// A lone decode row's dense products, one an MLX affine width and group in [`affine_expert_index`]'s order: up to
-    /// four planes over one input in one launch, and the shared expert's gate and up with its activation.
-    lone_rows: Vec<MetalPipeline>,
-    lone_gated: Vec<MetalPipeline>,
+    /// four planes over one input in one launch, and the shared expert's gate and up with its activation; `None` where
+    /// the pipeline cannot run its [`LONE_ROWS_THREADS`] or [`LONE_GATED_THREADS`] (each product runs alone).
+    lone_rows: ByHeader,
+    lone_gated: ByHeader,
+}
+
+/// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
+const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
+
+/// The threads of a threadgroup of `stream_lone_gated_affine`: [`LONE_SPLIT`] SIMD groups for each of the two planes.
+const LONE_GATED_THREADS: usize = 2 * LONE_SPLIT * SIMD_WIDTH;
+
+/// The threads of a threadgroup of `stream_expert_gate_up_one_row_affine`: `EXPERT_AFFINE_SPLIT` (eight) SIMD groups
+/// for each of the two planes.
+const ONE_ROW_GATE_UP_THREADS: usize = 2 * 8 * SIMD_WIDTH;
+
+/// **An affine family `stream_<stem>_b<bits>_g<group>`** in [`affine_expert_index`]'s order, each built for the headers
+/// its group keeps ([`ByHeader`]); with `threads`, a pipeline is kept only where it runs the threads its kernel is
+/// written for: a device whose compiled pipeline takes fewer (a kernel's registers decide its most) runs the products
+/// those kernels join one by one, decided once here, never refused at a pass.
+fn affine_family(
+    device: &MetalDevice,
+    library: &crate::device::MetalLibrary,
+    stem: &str,
+    threads: Option<usize>,
+) -> Result<ByHeader, MetalError> {
+    let family = ByHeader::build(
+        device,
+        library,
+        tenta_execution_artifact::AFFINE_BITS
+            .iter()
+            .flat_map(|bits| {
+                tenta_execution_artifact::AFFINE_GROUPS
+                    .iter()
+                    .map(move |group| (format!("stream_{stem}_b{bits}_g{group}"), Some(*group)))
+            }),
+    )?;
+    Ok(match threads {
+        Some(threads) => family.written_for(threads),
+        None => family,
+    })
 }
 
 /// **A lone decode row's plane** for [`StreamKernels::lone_rows`] and its kin: an MLX affine plane of 32-row groups
@@ -124,13 +165,15 @@ impl LonePlane {
         self.rows.div_ceil(32)
     }
 
-    fn index(self, pipelines: &[MetalPipeline]) -> Result<&MetalPipeline, MetalError> {
+    fn index(self, pipelines: &ByHeader) -> Result<&MetalPipeline, MetalError> {
         affine_expert_index(self.setting.bits(), self.setting.group())
-            .and_then(|index| pipelines.get(index))
-            .ok_or_else(|| self.refused("no lone-row product of this width and group"))
+            .and_then(|index| pipelines.of(index, self.setting))
+            .ok_or_else(|| {
+                self.refused("no lone-row product of this width and group runs on this device")
+            })
     }
 
-    /// `[columns, steps, planes, rows[4], first[5]]` of `planes`, which share this plane's setting and columns.
+    /// `[columns, steps, planes, rows[4], first[5], header]` of `planes`, which share this plane's setting and columns.
     fn words(planes: &[Self]) -> Result<(Vec<u8>, u32), MetalError> {
         let first = planes.first().ok_or_else(|| MetalError::InvalidShape {
             kernel: "stream_lone_rows_affine",
@@ -160,6 +203,7 @@ impl LonePlane {
         }
         fields.extend(rows);
         fields.extend(starts);
+        fields.push(crate::kernels::affine_header(first.setting));
         Ok((crate::stream_shape::words(&fields), at))
     }
 }
@@ -208,7 +252,7 @@ fn element_groups(pipeline: &MetalPipeline, elements: usize) -> ([usize; 3], [us
 /// **The pipeline of an expert product over `stack`** and its threads: a block format's four SIMD groups, an MLX affine
 /// width and group's `min(8, steps)` over `columns`.
 fn stack_pipeline<'a>(
-    (blocks, affine): (&'a [MetalPipeline], &'a [MetalPipeline]),
+    (blocks, affine): (&'a [MetalPipeline], &'a ByHeader),
     stack: ExpertStack,
     columns: usize,
 ) -> Result<(&'a MetalPipeline, usize), MetalError> {
@@ -219,7 +263,7 @@ fn stack_pipeline<'a>(
     let pipeline = match stack.format {
         BlockFormat::Affine(setting) => {
             let pipeline = affine_expert_index(setting.bits(), setting.group())
-                .and_then(|index| affine.get(index))
+                .and_then(|index| affine.of(index, setting))
                 .ok_or_else(refused)?;
             let threads = ExpertStack::affine_split(columns) * SIMD_WIDTH;
             return Ok((pipeline, fixed_threads(pipeline, threads)?));
@@ -252,28 +296,26 @@ impl StreamKernels {
             gate_up.push(pipeline(&format!("stream_expert_gate_up_{name}"))?);
             down.push(pipeline(&format!("stream_expert_down_{name}"))?);
         }
-        let (mut affine_gate_up, mut affine_down, mut affine_gate_up_one_row) =
-            (Vec::new(), Vec::new(), Vec::new());
-        for bits in tenta_execution_artifact::AFFINE_BITS {
-            for group in tenta_execution_artifact::AFFINE_GROUPS {
-                let setting = format!("b{bits}_g{group}");
-                affine_gate_up.push(pipeline(&format!(
-                    "stream_expert_gate_up_affine_{setting}"
-                ))?);
-                affine_down.push(pipeline(&format!("stream_expert_down_affine_{setting}"))?);
-                affine_gate_up_one_row.push(pipeline(&format!(
-                    "stream_expert_gate_up_one_row_affine_{setting}"
-                ))?);
-            }
-        }
-        let (mut lone_rows, mut lone_gated) = (Vec::new(), Vec::new());
-        for bits in tenta_execution_artifact::AFFINE_BITS {
-            for group in tenta_execution_artifact::AFFINE_GROUPS {
-                let setting = format!("b{bits}_g{group}");
-                lone_rows.push(pipeline(&format!("stream_lone_rows_affine_{setting}"))?);
-                lone_gated.push(pipeline(&format!("stream_lone_gated_affine_{setting}"))?);
-            }
-        }
+        let affine_gate_up = affine_family(device, &library, "expert_gate_up_affine", None)?;
+        let affine_down = affine_family(device, &library, "expert_down_affine", None)?;
+        let affine_gate_up_one_row = affine_family(
+            device,
+            &library,
+            "expert_gate_up_one_row_affine",
+            Some(ONE_ROW_GATE_UP_THREADS),
+        )?;
+        let lone_rows = affine_family(
+            device,
+            &library,
+            "lone_rows_affine",
+            Some(LONE_ROWS_THREADS),
+        )?;
+        let lone_gated = affine_family(
+            device,
+            &library,
+            "lone_gated_affine",
+            Some(LONE_GATED_THREADS),
+        )?;
         Ok(Self {
             norm: pipeline("stream_norm_f32")?,
             write_norm: pipeline("stream_write_norm_f32")?,
@@ -355,6 +397,27 @@ impl StreamKernels {
         ))
     }
 
+    /// Whether [`Self::lone_rows`] and [`Self::lone_gated`] run `setting` on this device (else each product runs alone).
+    pub(crate) fn lone_rows_serve(
+        &self,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> (bool, bool) {
+        let at = affine_expert_index(setting.bits(), setting.group());
+        let held =
+            |pipelines: &ByHeader| at.and_then(|index| pipelines.of(index, setting)).is_some();
+        (held(&self.lone_rows), held(&self.lone_gated))
+    }
+
+    /// Whether [`Self::gate_up_one_row`] runs `setting` on this device (else the grouped kernel runs the pass).
+    pub(crate) fn gate_up_one_row_serves(
+        &self,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> bool {
+        affine_expert_index(setting.bits(), setting.group())
+            .and_then(|index| self.affine_gate_up_one_row.of(index, setting))
+            .is_some()
+    }
+
     /// **Four planes over one lone decode row in one launch** (`lone-decode-row`): `outputs[p] = input · planes[p]ᵀ`,
     /// each row in `vec_decode_affine_lone_row`'s order (its bits [`crate::test_support::lone_row_affine_oracle`]'s); the
     /// planes share their setting and their input.
@@ -383,7 +446,7 @@ impl StreamKernels {
             pipeline,
             bindings,
             [groups as usize, 1, 1],
-            [fixed_threads(pipeline, LONE_SPLIT * SIMD_WIDTH)?, 1, 1],
+            [LONE_ROWS_THREADS, 1, 1],
         ))
     }
 
@@ -412,7 +475,7 @@ impl StreamKernels {
                 MetalBinding::Inline(words),
             ],
             [groups as usize, 1, 1],
-            [fixed_threads(pipeline, 2 * LONE_SPLIT * SIMD_WIDTH)?, 1, 1],
+            [LONE_GATED_THREADS, 1, 1],
         ))
     }
 
@@ -804,8 +867,8 @@ impl StreamKernels {
             return Err(refused(format!("a stack of {:?}", gate.format)));
         };
         let pipeline = affine_expert_index(setting.bits(), setting.group())
-            .and_then(|index| self.affine_gate_up_one_row.get(index))
-            .ok_or_else(|| refused(format!("no product of {setting:?}")))?;
+            .and_then(|index| self.affine_gate_up_one_row.of(index, setting))
+            .ok_or_else(|| refused(format!("no product of {setting:?} runs on this device")))?;
         let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
         at_least(
             "gate_planes",
@@ -835,7 +898,7 @@ impl StreamKernels {
                 MetalBinding::Inline(words),
             ],
             shape.expert_groups(gate, shape.width()),
-            [fixed_threads(pipeline, 2 * 8 * SIMD_WIDTH)?, 1, 1],
+            [ONE_ROW_GATE_UP_THREADS, 1, 1],
         ))
     }
 

@@ -4405,22 +4405,25 @@ struct NaxaLoader {
     const int row;
     const int odd;
     const int steps;
+    // the step's `AFFINE_HEADER_*` and the bytes it takes
+    const uint header;
+    const int header_bytes;
+    const int step_bytes;
     static constant constexpr int shift = GROUP == 32 ? 5 : GROUP == 64 ? 6 : 7;
-    static constant constexpr int header_bytes = 8 * (128 >> shift);
-    static constant constexpr int step_bytes = header_bytes + 16 * BITS;
     uint run[BITS];
     float scale[2];
     float bias[2];
 
-    NaxaLoader(device const uchar *weights_, int row_, int rows, int odd_, int steps_) thread
-        : weights(weights_), row(min(row_, rows - 1)), odd(odd_), steps(steps_) {}
+    NaxaLoader(device const uchar *weights_, int row_, int rows, int odd_, int steps_, uint header_) thread
+        : weights(weights_), row(min(row_, rows - 1)), odd(odd_), steps(steps_), header(header_),
+          header_bytes(int(affine_header_bytes(GROUP, header_))), step_bytes(header_bytes + 16 * int(BITS)) {}
 
     void fetch(int k, int group_shift) thread {
         device const uchar *step = weights + block_offset(row, k / 128, steps, step_bytes, group_shift);
         const int within = k % 128;
         _Pragma("clang loop unroll(full)")
         for (int h = 0; h < 2; ++h) {
-            const float2 pair = *(device const float2 *)(step + 8 * ((within + 32 * h + 8 * odd) >> shift));
+            const float2 pair = affine_pair(step, uint((within + 32 * h + 8 * odd) >> shift), header);
             scale[h] = pair.x;
             bias[h] = pair.y;
         }
@@ -4523,7 +4526,7 @@ template <uint BITS, uint GROUP, bool ONE>
 kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
                               device const half *input [[buffer(1)]],
                               device float *output [[buffer(2)]],
-                              constant GemmParams &params [[buffer(3)]],
+                              constant AffineGemmParams &params [[buffer(3)]],
                               uint2 tile [[threadgroup_position_in_grid]],
                               uint thread_index [[thread_index_in_threadgroup]],
                               uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -4538,7 +4541,8 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
     const int tile_tokens = min(int(NAXA_BM), int(params.tokens) - first_token);
     const int sm = 16 * int(simd_gid);
     const bool busy = sm < tile_tokens;
-    NaxaLoader<BITS, GROUP> loader(weights, first_row + int(thread_index / 2), rows, int(thread_index % 2), steps);
+    NaxaLoader<BITS, GROUP> loader(weights, first_row + int(thread_index / 2), rows, int(thread_index % 2), steps,
+                                   params.header);
     threadgroup half *own = staged + (thread_index / 2) * NAXA_LD + 8 * (thread_index % 2);
 #if MATRIX_HAND_LAYOUT
     const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
@@ -4728,7 +4732,7 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
 #define NAXA_NAMED(name, bits, group, one)                                                           \
     template [[host_name(name)]] kernel void nax_affine_gemm_t<bits, group, one>(                     \
         device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],        \
-        device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],            \
+        device float *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],      \
         uint2 tile [[threadgroup_position_in_grid]],                                              \
         uint thread_index [[thread_index_in_threadgroup]],                                        \
         uint simd_gid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);
@@ -4793,6 +4797,8 @@ struct ExpertPromptParams {
     // The pass's experts a row (a slot's input row is its index over it) and the layer's experts.
     uint top_k;
     uint experts;
+    // The planes' step header (`AFFINE_HEADER_*`).
+    uint header;
 };
 
 constant uint NAXE_BM = 64;
@@ -4916,7 +4922,7 @@ inline void naxe_product(threadgroup T *staged, device const uchar *first_planes
         plane = r < 32 ? plane : second_planes + ulong(expert) * params.second_plane_bytes;
         plane_row = first_row + r % 32;
     }
-    NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, int(thread_index % 2), steps);
+    NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, int(thread_index % 2), steps, params.header);
     threadgroup T *own = staged + r * NAXA_LD + 8 * (thread_index % 2);
 #if MATRIX_HAND_LAYOUT
     const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
@@ -5175,7 +5181,7 @@ inline void naxf_product(threadgroup float *a_tile, threadgroup float *w_tile, d
         plane = r < 32 ? plane : second_planes + ulong(expert) * params.second_plane_bytes;
         plane_row = first_row + r % 32;
     }
-    NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, odd, steps);
+    NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, odd, steps, params.header);
     threadgroup float *w_own = w_tile + r * 64 + 8 * odd;
     // thread t stages position t / 2's k 32 (t % 2) .. + 32 of the stage (a position past the run its last one's)
     const uint p = min(uint(r), count - 1);
@@ -6582,23 +6588,23 @@ template <uint BITS, uint GROUP>
 kernel void vec_decode_affine_lone_row_t(device const uchar *weights [[buffer(0)]],
                                          device const float *input [[buffer(1)]],
                                          device float *output [[buffer(2)]],
-                                         constant GemmParams &params [[buffer(3)]],
+                                         constant AffineGemmParams &params [[buffer(3)]],
                                          uint2 tile [[threadgroup_position_in_grid]],
                                          uint lane [[thread_index_in_simdgroup]],
                                          uint simd_gid [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[LONE_AFFINE_SPLIT][32];
     constexpr uint GROUPS = 128 / GROUP;
     constexpr uint CHUNKS = GROUP / 8;
-    constexpr uint HEADER = 8 * GROUPS;
-    constexpr uint STEP = HEADER + 16 * BITS;
     constexpr uint WORDS = 4 * BITS;
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
     const uint row = tile.x * 32 + lane;
     const uint steps = params.columns / 128;
     float acc = 0.0f;
     for (uint b = simd_gid; b < steps; b += LONE_AFFINE_SPLIT) {
-        device const uchar *step = weights + block_offset(row, b, steps, STEP, 5);
-        device const float *header = (device const float *)step;
-        device const uint2 *codes = (device const uint2 *)(step + HEADER);
+        device const uchar *step = weights + block_offset(row, b, steps, step_bytes, 5);
+        device const uint2 *codes = (device const uint2 *)(step + header_bytes);
         uint w[WORDS + 2];
         _Pragma("unroll") for (uint i = 0; i < WORDS / 2; ++i) {
             const uint2 pair = codes[i];
@@ -6622,7 +6628,8 @@ kernel void vec_decode_affine_lone_row_t(device const uchar *weights [[buffer(0)
                     xs += xv[j];
                 }
             }
-            acc = fma(header[2 * g], qx, fma(header[2 * g + 1], xs, acc));
+            const float2 pair = affine_pair(step, g, header);
+            acc = fma(pair.x, qx, fma(pair.y, xs, acc));
         }
     }
     partial[simd_gid][lane] = acc;
@@ -6640,7 +6647,7 @@ kernel void vec_decode_affine_lone_row_t(device const uchar *weights [[buffer(0)
     template [[host_name("vec_decode_affine_lone_row_b" #bits "_g" #group)]] kernel void          \
     vec_decode_affine_lone_row_t<bits, group>(                                                     \
         device const uchar *weights [[buffer(0)]], device const float *input [[buffer(1)]],        \
-        device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],             \
+        device float *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],       \
         uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],      \
         uint simd_gid [[simdgroup_index_in_threadgroup]]);
 #define LONE_AFFINE_WIDTH(bits)                                                                    \
@@ -6680,7 +6687,7 @@ template <uint SPLIT, uint BITS>
 kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                               device const half *input [[buffer(1)]],
                               device float *output [[buffer(2)]],
-                              constant GemmParams &params [[buffer(3)]],
+                              constant AffineGemmParams &params [[buffer(3)]],
                               uint2 tile [[threadgroup_position_in_grid]],
                               uint thread_index [[thread_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]],
@@ -6693,7 +6700,8 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
     const uint tokens_here = min(16u, params.tokens - token0);
     const uint columns = params.columns;
     const uint shift = ctz(params.group);
-    const uint header_bytes = 8 * (128u >> shift);
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(params.group, header);
     const uint step_bytes = header_bytes + 16 * BITS;
     const uint steps_per_row = columns / 128;
 #if MATRIX_HAND_LAYOUT
@@ -6736,12 +6744,11 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                 ulong packed[2][4];
                 half scale[4];
                 half bias[4];
-                const uint pair = 2 * ((s * 32) >> shift);
                 #pragma unroll
                 for (uint t = 0; t < 4; ++t) {
-                    device const float *header = (device const float *)step[t];
-                    scale[t] = half(header[pair]);
-                    bias[t] = half(header[pair + 1]);
+                    const float2 pair = affine_pair(step[t], (s * 32) >> shift, header);
+                    scale[t] = half(pair.x);
+                    bias[t] = half(pair.y);
                     #pragma unroll
                     for (uint u = 0; u < 2; ++u) {
                         const uint chunk = s * 4 + 2 * u + fn / 8;
@@ -6793,9 +6800,8 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                             const uint chunk = k / 8;
                             const ulong packed =
                                 affine_chunk<BITS>(step + header_bytes + ((chunk % 2) * 8 + chunk / 2) * BITS);
-                            device const float *header = (device const float *)step;
-                            const uint pair = 2 * (k >> shift);
-                            w = affine_weight(affine_code<BITS>(packed, k % 8), half(header[pair]), half(header[pair + 1]));
+                            const float2 pair = affine_pair(step, k >> shift, header);
+                            w = affine_weight(affine_code<BITS>(packed, k % 8), half(pair.x), half(pair.y));
                         }
                         if (e < 8) {
                             b0[e] = w;
@@ -6832,7 +6838,7 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
 #define NAXD_AFFINE_INSTANCE(name, split, bits)                                                    \
     template [[host_name(name)]] kernel void nax_decode_affine_t<split, bits>(                     \
         device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],         \
-        device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],             \
+        device float *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],       \
         uint2 tile [[threadgroup_position_in_grid]],                                               \
         uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
         uint simd_gid [[simdgroup_index_in_threadgroup]]);
@@ -6863,7 +6869,7 @@ template <uint BITS, uint GROUP>
 kernel void nax_decode_affine_one_t(device const uchar *weights [[buffer(0)]],
                                     device const half *input [[buffer(1)]],
                                     device float *output [[buffer(2)]],
-                                    constant GemmParams &params [[buffer(3)]],
+                                    constant AffineGemmParams &params [[buffer(3)]],
                                     uint2 tile [[threadgroup_position_in_grid]],
                                     uint thread_index [[thread_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]],
@@ -6878,7 +6884,9 @@ kernel void nax_decode_affine_one_t(device const uchar *weights [[buffer(0)]],
     const uint token0 = tile.y * 16;
     const uint tokens_here = min(16u, params.tokens - token0);
     const uint columns = params.columns;
-    const uint step_bytes = 8 * PAIRS + 16 * BITS;
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
     const uint steps = columns / 128;
     const uint own_row = thread_index % 32;
     const uint odd = thread_index / 32;
@@ -6889,9 +6897,9 @@ kernel void nax_decode_affine_one_t(device const uchar *weights [[buffer(0)]],
         device const uchar *step = weights + block_offset(weight_row, b, steps, step_bytes, params.group_shift);
         _Pragma("clang loop unroll(full)")
         for (uint g = 0; g < PAIRS; ++g) {
-            pair[g] = ((device const float2 *)step)[g];
+            pair[g] = affine_pair(step, g, header);
         }
-        device const uint *at = (device const uint *)(step + 8 * PAIRS + odd * BYTES);
+        device const uint *at = (device const uint *)(step + header_bytes + odd * BYTES);
         _Pragma("clang loop unroll(full)")
         for (uint w = 0; w < WORDS; ++w) {
             code[w] = at[w];
@@ -7022,7 +7030,7 @@ kernel void nax_decode_affine_one_t(device const uchar *weights [[buffer(0)]],
     template [[host_name("nax_decode_affine_one_b" #bits "_g" #group)]] kernel void                \
     nax_decode_affine_one_t<bits, group>(                                                          \
         device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],         \
-        device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],             \
+        device float *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],       \
         uint2 tile [[threadgroup_position_in_grid]],                                               \
         uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
         uint simd_gid [[simdgroup_index_in_threadgroup]]);
@@ -7445,6 +7453,8 @@ struct I8BlockGemmParams {
     uint shift;
     uint bits;
     uint group;
+    // an affine step's `AFFINE_HEADER_*` (zero for every other format)
+    uint header;
 };
 
 constant uint I8_BK = 128;
@@ -7511,14 +7521,13 @@ inline void i8_stage(threadgroup char *codes, threadgroup float *scales, threadg
     }
     const uint k = k0 + part * 32;
     if (Format == MPP_FORMAT_AFFINE) {
-        const uint header_bytes = 8 * (128 / params.group);
+        const uint header_bytes = affine_header_bytes(params.group, params.header);
         const uint step_bytes = header_bytes + 16 * params.bits;
         device const uchar *source =
             weights + block_offset(row, k / 128, params.columns / 128, step_bytes, params.shift);
         const uint within = k % 128;
-        device const float *header = (device const float *)source;
-        const uint pair = 2 * (within / params.group);
-        const float scale = header[pair];
+        const float2 pair = affine_pair(source, within / params.group, params.header);
+        const float scale = pair.x;
         const int offset = params.bits == 8 ? 128 : 0;
         switch (params.bits) {
         case 2: affine_i8_codes<2>(destination, source, header_bytes, within, offset); break;
@@ -7529,7 +7538,7 @@ inline void i8_stage(threadgroup char *codes, threadgroup float *scales, threadg
         default: affine_i8_codes<8>(destination, source, header_bytes, within, offset); break;
         }
         scales[part * 64 + r] = scale;
-        biases[part * 64 + r] = fma(scale, float(offset), header[pair + 1]);
+        biases[part * 64 + r] = fma(scale, float(offset), pair.y);
         return;
     }
     const uint block = k / 256;

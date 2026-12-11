@@ -100,6 +100,17 @@ pub(crate) fn program_format(kind: Kind) -> AppleResult<BlockFormat> {
         Kind::Q6 => Ok(BlockFormat::Q6K),
         Kind::Q8 => Ok(BlockFormat::Q8Step),
         Kind::Bf16 => Ok(BlockFormat::Bf16),
+        // a half header is read on whole 8-byte words only at groups of at most 64 (`affine_header_bytes`)
+        Kind::Affine(setting)
+            if setting.header() != tenta_execution_artifact::AffineScaleEncoding::F32
+                && setting.group() > 64 =>
+        {
+            Err(AppleRefusal::NotComputed(format!(
+                "an MLX affine plane of group {} under a {:?} header, which no Metal product reads",
+                setting.group(),
+                setting.header()
+            )))
+        }
         Kind::Affine(setting) => Ok(BlockFormat::Affine(setting)),
         other => Err(AppleRefusal::NotComputed(format!(
             "a {other:?} plane, which no recipe of the Metal Stream program lays out"
@@ -205,6 +216,9 @@ pub(crate) fn stream_program_plan(metadata: &ResidentMetadata) -> AppleResult<St
         &stream_recipes(),
         program_stride,
         &STREAM_FORMS,
+        // the native-format rule: an MLX affine plane keeps its pairs in the release's own width, each kernel widening
+        // them exactly as it reads them
+        tenta_schedule::stream::StreamAffineHeaders::AsStored,
     )
     .map_err(|error| refused(error.to_string()))?;
     let parts = plan

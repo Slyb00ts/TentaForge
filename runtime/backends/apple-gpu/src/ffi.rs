@@ -931,6 +931,19 @@ mod metal {
     /// `id<MTLFunction>`.
     pub(crate) struct MtlFunction(Object);
 
+    impl MtlFunction {
+        /// Whether the function declares function constants (`-functionConstantsDictionary` is not empty): such a
+        /// function builds a pipeline only once specialised ([`MtlLibrary::function_with`]).
+        pub(crate) fn has_constants(&self) -> bool {
+            let _pool = Pool::push();
+            // SAFETY: `-functionConstantsDictionary` answers an autoreleased `NSDictionary`, read inside this pool.
+            let constants: RawId =
+                unsafe { send(self.0.raw(), c"functionConstantsDictionary", ()) };
+            // SAFETY: `-count` answers `NSUInteger`; a nil dictionary answers zero.
+            !constants.is_null() && unsafe { send::<_, usize>(constants, c"count", ()) } > 0
+        }
+    }
+
     /// `id<MTLComputePipelineState>`.
     pub(crate) struct MtlPipeline(Object);
 

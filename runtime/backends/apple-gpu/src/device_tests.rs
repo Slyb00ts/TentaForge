@@ -5389,8 +5389,9 @@ fn a_lone_rows_q40_product_is_its_definition_bit_for_bit() {
 /// **A lone decode row's affine product is its definition, bit for bit** (`vec_decode_affine_lone_row_b<bits>`, the
 /// exception of 2026-12-05 widened to the MLX affine step on 2026-12-07): every output of the kernel equals
 /// [`crate::test_support::lone_row_affine_oracle`]'s at every MLX width and group, over the 31B's shapes and a row count
-/// that is no whole number of the 32-row groups, under activations from 1e-3 to 30 in size and of both signs; and every
-/// output is within 2^-16 of the sum of its terms' sizes (a scaled code's and a bias's apart) of the exact product.
+/// that is no whole number of the 32-row groups, under activations from 1e-3 to 30 in size and of both signs, with its
+/// steps' headers `f32` and, at the groups of 32 and 64, a release's own `BF16` and `F16` (the native-format rule); and
+/// every output is within 2^-16 of the sum of its terms' sizes (a scaled code's and a bias's apart) of the exact product.
 #[test]
 #[ignore = "runs on the Apple GPU"]
 fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
@@ -5411,9 +5412,22 @@ fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
             cases.push((96, 1_024, bits, group));
         }
     }
-    for (rows, columns, bits, group) in cases {
-        let setting =
-            tenta_execution_artifact::AffineResident::new(bits, group).expect("a setting");
+    let headers = [
+        tenta_execution_artifact::AffineScaleEncoding::F32,
+        tenta_execution_artifact::AffineScaleEncoding::Bf16,
+        tenta_execution_artifact::AffineScaleEncoding::F16,
+    ];
+    for ((rows, columns, bits, group), header) in cases.into_iter().flat_map(|case| {
+        headers
+            .into_iter()
+            .filter(move |header| {
+                case.3 <= 64 || *header == tenta_execution_artifact::AffineScaleEncoding::F32
+            })
+            .map(move |header| (case, header))
+    }) {
+        let setting = tenta_execution_artifact::AffineResident::new(bits, group)
+            .expect("a setting")
+            .with_header(header);
         let shape = GemvShape::new(BlockFormat::Affine(setting), rows, columns)
             .and_then(|shape| shape.with_group_shift(5))
             .expect("a shape");
@@ -5424,10 +5438,13 @@ fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
         let pairs = 128 / group;
         for at in (0..matrix.len()).step_by(step) {
             for pair in 0..pairs {
-                let scale = numbers.signed_unit() * 0.05;
-                let bias = numbers.signed_unit() * 0.5;
-                matrix[at + 8 * pair..at + 8 * pair + 4].copy_from_slice(&scale.to_le_bytes());
-                matrix[at + 8 * pair + 4..at + 8 * pair + 8].copy_from_slice(&bias.to_le_bytes());
+                let values = (numbers.signed_unit() * 0.05, numbers.signed_unit() * 0.5);
+                crate::test_support::write_affine_pair(
+                    setting,
+                    &mut matrix[at..at + step],
+                    pair,
+                    values,
+                );
             }
         }
         let weights = filled(device, &matrix);
@@ -5446,8 +5463,7 @@ fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
                 &matrix,
                 rows as usize,
                 columns as usize,
-                bits,
-                group,
+                setting,
                 &input,
             );
             let differ = answer
@@ -5457,15 +5473,183 @@ fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
                 .count();
             assert_eq!(
                 differ, 0,
-                "{rows}x{columns} {bits}-bit group {group} size {size}: {differ} of {rows} differ from the definition"
+                "{rows}x{columns} {bits}-bit group {group} {header:?} size {size}: {differ} of {rows} differ from the definition"
             );
             for (row, got) in answer.iter().enumerate() {
                 let (value, magnitude) =
-                    affine_exact_row(&matrix, row, columns as usize, bits, group, &input);
+                    affine_exact_row(&matrix, row, columns as usize, setting, &input);
                 let error = (f64::from(*got) - value).abs();
                 assert!(
                     error <= magnitude * f64::powi(2.0, -16),
                     "{rows}x{columns} {bits}-bit row {row}: {got} against {value} (sizes {magnitude})"
+                );
+            }
+        }
+    }
+}
+
+/// **One affine plane in two header widths**: `rows × columns` of random codes in `setting`'s `f32`-header layout and
+/// in `header`'s, each step's pairs values `header` holds exactly, so the two layouts name the same weights.
+fn affine_twins(
+    numbers: &mut Numbers,
+    setting: tenta_execution_artifact::AffineResident,
+    header: tenta_execution_artifact::AffineScaleEncoding,
+    rows: u32,
+    columns: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let wide = setting.with_header(tenta_execution_artifact::AffineScaleEncoding::F32);
+    let narrow = setting.with_header(header);
+    let steps = (rows as usize).div_ceil(32) * 32 * columns as usize / 128;
+    let (mut w, mut n) = (
+        vec![0_u8; steps * wide.step_bytes()],
+        vec![0_u8; steps * narrow.step_bytes()],
+    );
+    let mut codes = vec![0_u8; setting.code_bytes()];
+    for step in 0..steps {
+        let (ws, ns) = (
+            &mut w[step * wide.step_bytes()..(step + 1) * wide.step_bytes()],
+            &mut n[step * narrow.step_bytes()..(step + 1) * narrow.step_bytes()],
+        );
+        for g in 0..128 / setting.group() {
+            let pair = (numbers.signed_unit() * 0.05, numbers.signed_unit() * 0.5);
+            let kept = crate::test_support::write_affine_pair(narrow, ns, g, pair);
+            crate::test_support::write_affine_pair(wide, ws, g, kept);
+        }
+        numbers.bytes(&mut codes);
+        ws[wide.header_bytes()..].copy_from_slice(&codes);
+        ns[narrow.header_bytes()..].copy_from_slice(&codes);
+    }
+    (w, n)
+}
+
+/// **A release's own header width moves no bit** (the native-format rule: an MLX affine plane keeps its pairs `BF16` or
+/// `F16` as the release stores them and every kernel widens them exactly): over one plane laid out with `f32` pairs and
+/// with the same values in `BF16` and `F16` pairs, the lone decode row, the decode tile at 3 and 16 rows, the prompt
+/// product at 37 rows, the gather and the W8A8 block product answer the same bits, at 4 and 8 bits, groups of 32 and 64,
+/// a matrix of each split the decode tile takes.
+#[test]
+#[ignore = "runs on the Apple GPU"]
+fn an_affine_planes_header_width_moves_no_bit() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_b16f);
+    let tokens = 37_u32;
+    for (bits, group, rows, columns) in [
+        (8_u32, 64_usize, 101_u32, 1_024_u32),
+        (4, 32, 96, 2_048),
+        (8, 64, 6_000, 8_192),
+        (8, 64, 2_050, 16_384),
+        (4, 64, 2_070, 28_672),
+    ] {
+        for header in [
+            tenta_execution_artifact::AffineScaleEncoding::Bf16,
+            tenta_execution_artifact::AffineScaleEncoding::F16,
+        ] {
+            let setting =
+                tenta_execution_artifact::AffineResident::new(bits, group).expect("a setting");
+            let (wide, narrow) = affine_twins(&mut numbers, setting, header, rows, columns);
+            let input: Vec<f32> = (0..tokens * columns)
+                .map(|_| numbers.signed_unit())
+                .collect();
+            let source = filled(device, &f32_bytes(&input));
+            let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+            device
+                .run(&[kernels
+                    .convert_f16(tokens * columns, &source, &mut half)
+                    .expect("converted")])
+                .expect("ran");
+            let answers = |layout: tenta_execution_artifact::AffineResident, bytes: &[u8]| {
+                let format = BlockFormat::Affine(layout);
+                let weights = filled(device, bytes);
+                let gemv = GemvShape::new(format, rows, columns)
+                    .and_then(|shape| shape.with_group_shift(5))
+                    .expect("a shape");
+                let mut all = Vec::new();
+                let mut lone = filled(device, &vec![0xee_u8; rows as usize * 4]);
+                device
+                    .run(&[kernels
+                        .gemv_lone_row(gemv, &weights, &source, &mut lone)
+                        .expect("the lone row")])
+                    .expect("ran");
+                all.push(read_f32s(&lone));
+                for count in [3_u32, 16] {
+                    let mut tile = filled(device, &vec![0xee_u8; (count * rows) as usize * 4]);
+                    device
+                        .run(&[kernels
+                            .gemv_nax_decode(gemv, count, &weights, &half, &mut tile)
+                            .expect("the decode tile")])
+                        .expect("ran");
+                    all.push(read_f32s(&tile));
+                }
+                let mut prompt = filled(device, &vec![0xee_u8; (tokens * rows) as usize * 4]);
+                let gemm = GemmShape::new(format, tokens, rows, columns)
+                    .and_then(|shape| shape.with_group_shift(5))
+                    .expect("a shape");
+                device
+                    .run(&[kernels
+                        .gemm_mpp_f16(gemm, &weights, &half, &mut prompt)
+                        .expect("the prompt product")])
+                    .expect("ran");
+                all.push(read_f32s(&prompt));
+                let picked = [0_u32, rows - 1, 7, 7];
+                let gather = GatherShape::new(format, rows, columns, picked.len() as u32)
+                    .and_then(|shape| shape.with_group_shift(5))
+                    .expect("a gather");
+                let ids = filled(
+                    device,
+                    &picked
+                        .iter()
+                        .flat_map(|id| id.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                );
+                let mut rows_out = device.allocate(gather.output_bytes()).expect("a buffer");
+                device
+                    .run(&[kernels
+                        .gather_rows_f32(gather, &weights, &ids, &mut rows_out)
+                        .expect("the gather")])
+                    .expect("ran");
+                all.push(read_f32s(&rows_out));
+                if kernels.i8_serves(format, columns) {
+                    let count = (tokens * columns) as usize;
+                    let blocks = count / 32;
+                    let mut codes = filled(device, &vec![0_u8; count]);
+                    let mut scales = filled(device, &vec![0_u8; blocks * 4]);
+                    let mut sums = filled(device, &vec![0_u8; blocks * 4]);
+                    let mut block = filled(device, &vec![0xee_u8; (tokens * rows) as usize * 4]);
+                    device
+                        .run(&[kernels
+                            .quantize_act_q8_blocks(
+                                (tokens, columns),
+                                &source,
+                                &mut codes,
+                                &mut scales,
+                                &mut sums,
+                            )
+                            .expect("the codes")])
+                        .expect("ran");
+                    device
+                        .run(&[kernels
+                            .i8_block_gemm(
+                                gemv, tokens, &weights, &codes, &scales, &sums, &mut block,
+                            )
+                            .expect("the block product")])
+                        .expect("ran");
+                    all.push(read_f32s(&block));
+                }
+                all
+            };
+            let want = answers(setting, &wide);
+            let got = answers(setting.with_header(header), &narrow);
+            for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+                let differ = got
+                    .iter()
+                    .zip(want)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    differ, 0,
+                    "{rows}x{columns} {bits}-bit group {group} {header:?}: product {at} differs in {differ} words"
                 );
             }
         }
@@ -5478,16 +5662,18 @@ fn affine_exact_row(
     weights: &[u8],
     row: usize,
     columns: usize,
-    bits: u32,
-    group: usize,
+    setting: tenta_execution_artifact::AffineResident,
     input: &[f32],
 ) -> (f64, f64) {
+    let (bits, group) = (setting.bits(), setting.group());
     let steps = columns / 128;
-    let header = 8 * (128 / group);
-    let step_bytes = header + 16 * bits as usize;
+    let header = setting.header_bytes();
+    let width = setting.header().width();
+    let step_bytes = setting.step_bytes();
     let word = |at: usize| {
-        f64::from(f32::from_le_bytes(
-            weights[at..at + 4].try_into().expect("four"),
+        f64::from(crate::test_support::affine_header_value(
+            setting,
+            &weights[at..at + width],
         ))
     };
     let (mut value, mut magnitude) = (0.0_f64, 0.0_f64);
@@ -5501,10 +5687,10 @@ fn affine_exact_row(
                 .rev()
                 .fold(0_u64, |total, byte| total << 8 | u64::from(*byte));
             let code = ((packed >> ((column % 8) as u32 * bits)) & ((1 << bits) - 1)) as f64;
-            let pair = at + 8 * (column / group);
+            let pair = at + 2 * width * (column / group);
             let x = f64::from(input[step * 128 + column]);
             // the product sums the scaled codes and the biases apart, so each is a term of its own size
-            let (scaled, bias) = (word(pair) * code * x, word(pair + 4) * x);
+            let (scaled, bias) = (word(pair) * code * x, word(pair + width) * x);
             value += scaled + bias;
             magnitude += scaled.abs() + bias.abs();
         }

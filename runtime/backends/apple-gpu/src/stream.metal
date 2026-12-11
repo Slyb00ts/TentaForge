@@ -326,11 +326,10 @@ kernel void stream_route_logits_prompt_f32(device const float *input [[buffer(0)
 // **One row's route** (threadgroup a row, 256 threads) from its logits (`stream_route_logits_f32`):
 // - the largest logit `mx` (a NaN is never larger; exact in any order);
 // - `e_i = exp(l_i - mx)`, `Z` thread t's e_t, e_{t+256}, ... from +0, then `stream_block_total`, `p_i = e_i / Z`;
-// - the top k of the p_i by `route_ranks_above` (each expert counts the experts above it), in ascending expert order;
+// - the top k of the p_i by `route_ranks_above` (`stream_route_top_k`), in ascending expert order;
 // - `Zk` the chosen p in ascending expert order from +0, each weight `p_i / Zk`;
 // - the shared expert's gate `sigmoid(logit)`.
-// The body of `stream_route_f32` for row `row` (threadgroup a row, ROUTE_THREADS threads); `picked` then holds the
-// row's top k experts in ascending order, seen by every thread.
+// The chances of row `row` (threadgroup a row, ROUTE_THREADS threads), seen by every thread.
 inline void stream_route_chances(device const float *row_logits, constant RouteParams &params, uint row, uint tid,
                                  uint lane, uint simd_group, threadgroup float *logits, threadgroup float *chances,
                                  threadgroup float *sums, threadgroup float *most) {
@@ -386,87 +385,16 @@ inline void stream_route_answer(device uint *ids, device float *weights, device 
     }
 }
 
-inline void stream_route_row(device const float *row_logits, device uint *ids, device float *weights,
-                             device float *gates, constant RouteParams &params, uint row, uint tid, uint lane,
-                             uint simd_group, threadgroup float *logits, threadgroup float *chances,
-                             threadgroup uint *chosen, threadgroup uint *picked, threadgroup float *sums,
-                             threadgroup float *most) {
-    uint experts = params.experts;
-    stream_route_chances(row_logits, params, row, tid, lane, simd_group, logits, chances, sums, most);
-    // an expert is chosen when fewer than k experts rank above it (the ranking is a strict total order)
-    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
-        uint above = 0;
-        float mine = chances[e];
-        for (uint other = 0; other < experts && above < params.top_k; ++other) {
-            above += route_ranks_above(other, chances[other], e, mine) ? 1u : 0u;
-        }
-        chosen[e] = above < params.top_k ? 1u : 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
-        if (chosen[e] != 0) {
-            uint rank = 0;
-            for (uint below = 0; below < e; ++below) {
-                rank += chosen[below];
-            }
-            picked[rank] = e;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    stream_route_answer(ids, weights, gates, params, row, tid, logits, chances, picked);
-}
-
-kernel void stream_route_f32(device const float *row_logits [[buffer(0)]],
-                             device uint *ids [[buffer(1)]],
-                             device float *weights [[buffer(2)]],
-                             device float *gates [[buffer(3)]],
-                             constant RouteParams &params [[buffer(4)]],
-                             uint row [[threadgroup_position_in_grid]],
-                             uint tid [[thread_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]],
-                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float logits[ROUTE_MOST_EXPERTS + 1];
-    threadgroup float chances[ROUTE_MOST_EXPERTS];
-    threadgroup uint chosen[ROUTE_MOST_EXPERTS];
-    threadgroup uint picked[ROUTE_MOST_TOP_K];
-    threadgroup float sums[ROUTE_THREADS / 32];
-    threadgroup float most[ROUTE_THREADS / 32];
-    stream_route_row(row_logits, ids, weights, gates, params, row, tid, lane, simd_group, logits, chances, chosen,
-                     picked, sums, most);
-}
-
-// **A pass of one row's route and its slot order in one launch** (one threadgroup of 256): `stream_route_f32`'s chances,
-// its top k chosen by k argmax rounds inside one SIMD group (the same set as that kernel's counting selection, whose
-// members have fewer than k ranking above them; `route_ranks_above` is a strict total order), its weights and gate,
-// then what `stream_route_order` writes for its slots. One row's k slots name k distinct experts in ascending order
-// (`picked`), so slot s is the s-th sorted position (`order[s] = slot_of[s] = s`), each expert's offset is the count of
-// chosen experts below it, and item s is `(picked[s], s, 1)`: the order kernel's figures, which are counts.
-kernel void stream_route_order_one_row(device const float *row_logits [[buffer(0)]],
-                                       device uint *ids [[buffer(1)]],
-                                       device float *weights [[buffer(2)]],
-                                       device float *gates [[buffer(3)]],
-                                       device uint *order [[buffer(4)]],
-                                       device uint *slot_of [[buffer(5)]],
-                                       device uint *offsets [[buffer(6)]],
-                                       device uint *work [[buffer(7)]],
-                                       device uint *items [[buffer(8)]],
-                                       constant RouteParams &params [[buffer(9)]],
-                                       uint tid [[thread_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]],
-                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float logits[ROUTE_MOST_EXPERTS + 1];
-    threadgroup float chances[ROUTE_MOST_EXPERTS];
-    threadgroup uint picked[ROUTE_MOST_TOP_K];
-    threadgroup float sums[ROUTE_THREADS / 32];
-    threadgroup float most[ROUTE_THREADS / 32];
-    threadgroup uint winners[ROUTE_MOST_TOP_K];
-    const uint experts = params.experts;
-    const uint k = params.top_k;
-    stream_route_chances(row_logits, params, 0, tid, lane, simd_group, logits, chances, sums, most);
-    // the top k by `route_ranks_above`, a strict total order, one round each inside SIMD group 0 (lane l holds the
-    // experts l, l + 32, ...): the expert no unchosen one ranks above. The same set `stream_route_f32` chooses, whose
-    // members have fewer than k ranking above them. The order is read off integer keys: `route_rank_key` of a chance
-    // is larger exactly where `route_ranks_above` puts it above another's on value, equal where it falls to the index.
+// **The top k of one row's chances** by `route_ranks_above` (`tenta_schedule::routed::ranks_above`, a strict total
+// order: a number above every NaN, a larger value first, the lower index on ties), one argmax round a pick inside SIMD
+// group 0 (lane l holds the experts l, l + 32, ...): each round takes the expert no unchosen one ranks above. The order is
+// read off integer keys: `route_rank_key` of a chance is larger exactly where `route_ranks_above` puts it above another's
+// on value, equal where it falls to the index. Every round takes one expert not taken before (`k <= experts`, the
+// shape's rule), so `picked` holds k distinct experts in ascending order, whatever the chances hold (NaN, infinities):
+// no write leaves `ROUTE_MOST_TOP_K`. Ends with a barrier; `picked` is then seen by every thread.
+inline void stream_route_top_k(threadgroup const float *chances, uint experts, uint k, uint tid, uint lane,
+                               uint simd_group, threadgroup uint *winners, threadgroup uint *picked) {
+    k = min(k, min(experts, ROUTE_MOST_TOP_K));
     if (simd_group == 0) {
         constexpr uint HELD = ROUTE_MOST_EXPERTS / 32;
         uint keys[HELD];
@@ -495,7 +423,7 @@ kernel void stream_route_order_one_row(device const float *row_logits [[buffer(0
                     best_key = other_key;
                 }
             }
-            if (best % 32 == lane) {
+            if (best < experts && best % 32 == lane) {
                 taken |= 1u << (best / 32);
             }
             if (lane == 0) {
@@ -504,16 +432,68 @@ kernel void stream_route_order_one_row(device const float *row_logits [[buffer(0
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // the winners in ascending expert order
+    // the winners in ascending expert order: k distinct experts, so each rank is below k
     if (tid < k) {
         const uint mine = winners[tid];
         uint rank = 0;
         for (uint other = 0; other < k; ++other) {
             rank += winners[other] < mine ? 1u : 0u;
         }
-        picked[rank] = mine;
+        picked[min(rank, ROUTE_MOST_TOP_K - 1)] = mine;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// **A pass's route** (threadgroup a row, 256 threads): `stream_route_chances`, the top k by `stream_route_top_k`, then
+// the weights and the shared expert's gate. A row's words are its own whatever the pass; a one-row pass's are
+// `stream_route_order_one_row`'s.
+kernel void stream_route_f32(device const float *row_logits [[buffer(0)]],
+                             device uint *ids [[buffer(1)]],
+                             device float *weights [[buffer(2)]],
+                             device float *gates [[buffer(3)]],
+                             constant RouteParams &params [[buffer(4)]],
+                             uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float logits[ROUTE_MOST_EXPERTS + 1];
+    threadgroup float chances[ROUTE_MOST_EXPERTS];
+    threadgroup uint picked[ROUTE_MOST_TOP_K];
+    threadgroup uint winners[ROUTE_MOST_TOP_K];
+    threadgroup float sums[ROUTE_THREADS / 32];
+    threadgroup float most[ROUTE_THREADS / 32];
+    stream_route_chances(row_logits, params, row, tid, lane, simd_group, logits, chances, sums, most);
+    stream_route_top_k(chances, params.experts, params.top_k, tid, lane, simd_group, winners, picked);
+    stream_route_answer(ids, weights, gates, params, row, tid, logits, chances, picked);
+}
+
+// **A pass of one row's route and its slot order in one launch** (one threadgroup of 256): `stream_route_f32`'s words,
+// then what `stream_route_order` writes for its slots. One row's k slots name k distinct experts in ascending order
+// (`picked`), so slot s is the s-th sorted position (`order[s] = slot_of[s] = s`), each expert's offset is the count of
+// chosen experts below it, and item s is `(picked[s], s, 1)`: the order kernel's figures, which are counts.
+kernel void stream_route_order_one_row(device const float *row_logits [[buffer(0)]],
+                                       device uint *ids [[buffer(1)]],
+                                       device float *weights [[buffer(2)]],
+                                       device float *gates [[buffer(3)]],
+                                       device uint *order [[buffer(4)]],
+                                       device uint *slot_of [[buffer(5)]],
+                                       device uint *offsets [[buffer(6)]],
+                                       device uint *work [[buffer(7)]],
+                                       device uint *items [[buffer(8)]],
+                                       constant RouteParams &params [[buffer(9)]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float logits[ROUTE_MOST_EXPERTS + 1];
+    threadgroup float chances[ROUTE_MOST_EXPERTS];
+    threadgroup uint picked[ROUTE_MOST_TOP_K];
+    threadgroup float sums[ROUTE_THREADS / 32];
+    threadgroup float most[ROUTE_THREADS / 32];
+    threadgroup uint winners[ROUTE_MOST_TOP_K];
+    const uint experts = params.experts;
+    const uint k = params.top_k;
+    stream_route_chances(row_logits, params, 0, tid, lane, simd_group, logits, chances, sums, most);
+    stream_route_top_k(chances, experts, k, tid, lane, simd_group, winners, picked);
     stream_route_answer(ids, weights, gates, params, 0, tid, logits, chances, picked);
     for (uint e = tid; e <= experts; e += ROUTE_THREADS) {
         uint below = 0;
@@ -672,6 +652,8 @@ struct ExpertParams {
     uint group;
     // The pass's experts a row: a slot's row is its index over it.
     uint top_k;
+    // An affine plane's step header (`AFFINE_HEADER_*`; zero for every other encoding).
+    uint header;
 };
 
 template <uint Format>
@@ -847,9 +829,11 @@ inline void expert_affine_codes(device const uchar *codes, thread uint *w) {
     w[WORDS + 1] = 0;
 }
 
-// One step of one slot's row `x` (128 values) against one plane's codes `w` and header, onto `acc`.
+// One step of one slot's row `x` (128 values) against one plane's codes `w` and the step's header (`step`, of
+// `AFFINE_HEADER_*` `header`), onto `acc`.
 template <uint BITS, uint GROUP>
-inline float expert_affine_fold(device const float *header, thread const uint *w, device const float4 *x, float acc) {
+inline float expert_affine_fold(device const uchar *step, uint header, thread const uint *w, device const float4 *x,
+                                float acc) {
     #pragma clang fp contract(off)
     constexpr uint GROUPS = 128 / GROUP;
     constexpr uint CHUNKS = GROUP / 8;
@@ -867,7 +851,8 @@ inline float expert_affine_fold(device const float *header, thread const uint *w
                 xs += xv[j];
             }
         }
-        acc = fma(header[2 * g], qx, fma(header[2 * g + 1], xs, acc));
+        const float2 pair = affine_pair(step, g, header);
+        acc = fma(pair.x, qx, fma(pair.y, xs, acc));
     }
     return acc;
 }
@@ -875,9 +860,9 @@ inline float expert_affine_fold(device const float *header, thread const uint *w
 // The same step of one slot's row against two planes' codes (the gate's and the up's) at once: `xs` is one sum, the
 // value each plane's own fold would add.
 template <uint BITS, uint GROUP>
-inline void expert_affine_fold_pair(device const float *gate_header, thread const uint *wg,
-                                    device const float *up_header, thread const uint *wu, device const float4 *x,
-                                    thread float &gate, thread float &up) {
+inline void expert_affine_fold_pair(device const uchar *gate_step, thread const uint *wg,
+                                    device const uchar *up_step, thread const uint *wu, uint header,
+                                    device const float4 *x, thread float &gate, thread float &up) {
     #pragma clang fp contract(off)
     constexpr uint GROUPS = 128 / GROUP;
     constexpr uint CHUNKS = GROUP / 8;
@@ -899,8 +884,10 @@ inline void expert_affine_fold_pair(device const float *gate_header, thread cons
                 xs += xv[j];
             }
         }
-        gate = fma(gate_header[2 * g], qg, fma(gate_header[2 * g + 1], xs, gate));
-        up = fma(up_header[2 * g], qu, fma(up_header[2 * g + 1], xs, up));
+        const float2 gate_pair = affine_pair(gate_step, g, header);
+        const float2 up_pair = affine_pair(up_step, g, header);
+        gate = fma(gate_pair.x, qg, fma(gate_pair.y, xs, gate));
+        up = fma(up_pair.x, qu, fma(up_pair.y, xs, up));
     }
 }
 
@@ -924,7 +911,9 @@ kernel void stream_expert_gate_up_affine_t(device const uchar *gate_planes [[buf
     if (group.x >= items[0]) {
         return;
     }
-    constexpr uint STEP = 8 * (128 / GROUP) + 16 * BITS;
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
     constexpr uint WORDS = 4 * BITS;
     const uint split = min(EXPERT_AFFINE_SPLIT, params.steps);
     const uint expert = work[3 * group.x];
@@ -943,16 +932,16 @@ kernel void stream_expert_gate_up_affine_t(device const uchar *gate_planes [[buf
         u[t] = 0.0f;
     }
     for (uint b = simd_group; b < params.steps; b += split) {
-        device const uchar *gs = gate + block_offset(row, b, params.steps, STEP, 5);
-        device const uchar *us = up + block_offset(row, b, params.steps, STEP, 5);
+        device const uchar *gs = gate + block_offset(row, b, params.steps, step_bytes, 5);
+        device const uchar *us = up + block_offset(row, b, params.steps, step_bytes, 5);
         uint wg[WORDS + 2];
         uint wu[WORDS + 2];
-        expert_affine_codes<BITS>(gs + 8 * (128 / GROUP), wg);
-        expert_affine_codes<BITS>(us + 8 * (128 / GROUP), wu);
+        expert_affine_codes<BITS>(gs + header_bytes, wg);
+        expert_affine_codes<BITS>(us + header_bytes, wu);
         _Pragma("unroll") for (uint t = 0; t < EXPERT_TOKENS; ++t) {
             if (t < count) {
-                expert_affine_fold_pair<BITS, GROUP>((device const float *)gs, wg, (device const float *)us, wu,
-                                                     (device const float4 *)(x[t] + b * 128), g[t], u[t]);
+                expert_affine_fold_pair<BITS, GROUP>(gs, wg, us, wu, header, (device const float4 *)(x[t] + b * 128),
+                                                     g[t], u[t]);
             }
         }
     }
@@ -961,7 +950,8 @@ kernel void stream_expert_gate_up_affine_t(device const uchar *gate_planes [[buf
         up_partial[simd_group][t][lane] = u[t];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint t = simd_group; t < count; t += split) {
+    // a plane's rows padded to whole groups of 32: a padding row reads its plane's padding and writes nothing
+    for (uint t = simd_group; row < params.rows && t < count; t += split) {
         float gate_total = gate_partial[0][t][lane];
         float up_total = up_partial[0][t][lane];
         for (uint s = 1; s < EXPERT_AFFINE_SPLIT; ++s) {
@@ -989,7 +979,9 @@ kernel void stream_expert_down_affine_t(device const uchar *planes [[buffer(0)]]
     if (group.x >= items[0]) {
         return;
     }
-    constexpr uint STEP = 8 * (128 / GROUP) + 16 * BITS;
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
     constexpr uint WORDS = 4 * BITS;
     const uint split = min(EXPERT_AFFINE_SPLIT, params.steps);
     const uint expert = work[3 * group.x];
@@ -1002,13 +994,13 @@ kernel void stream_expert_down_affine_t(device const uchar *planes [[buffer(0)]]
         d[t] = 0.0f;
     }
     for (uint b = simd_group; b < params.steps; b += split) {
-        device const uchar *step = down + block_offset(row, b, params.steps, STEP, 5);
+        device const uchar *step = down + block_offset(row, b, params.steps, step_bytes, 5);
         uint w[WORDS + 2];
-        expert_affine_codes<BITS>(step + 8 * (128 / GROUP), w);
+        expert_affine_codes<BITS>(step + header_bytes, w);
         _Pragma("unroll") for (uint t = 0; t < EXPERT_TOKENS; ++t) {
             if (t < count) {
                 d[t] = expert_affine_fold<BITS, GROUP>(
-                    (device const float *)step, w,
+                    step, header, w,
                     (device const float4 *)(activated + ulong(first + t) * params.columns + b * 128), d[t]);
             }
         }
@@ -1017,7 +1009,7 @@ kernel void stream_expert_down_affine_t(device const uchar *planes [[buffer(0)]]
         partial[simd_group][t][lane] = d[t];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint t = simd_group; t < count; t += split) {
+    for (uint t = simd_group; row < params.rows && t < count; t += split) {
         float total = partial[0][t][lane];
         for (uint s = 1; s < EXPERT_AFFINE_SPLIT; ++s) {
             total += s < split ? partial[s][t][lane] : 0.0f;
@@ -1047,8 +1039,9 @@ kernel void stream_expert_gate_up_one_row_affine_t(device const uchar *gate_plan
     if (group.x >= items[0]) {
         return;
     }
-    constexpr uint HEADER = 8 * (128 / GROUP);
-    constexpr uint STEP = HEADER + 16 * BITS;
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
     constexpr uint WORDS = 4 * BITS;
     const uint split = min(EXPERT_AFFINE_SPLIT, params.steps);
     const uint expert = work[3 * group.x];
@@ -1061,14 +1054,14 @@ kernel void stream_expert_gate_up_one_row_affine_t(device const uchar *gate_plan
     device const float *x = input + ulong(order[first] / params.top_k) * params.columns;
     float acc = 0.0f;
     for (uint b = g; b < params.steps; b += split) {
-        device const uchar *step = plane + block_offset(row, b, params.steps, STEP, 5);
+        device const uchar *step = plane + block_offset(row, b, params.steps, step_bytes, 5);
         uint w[WORDS + 2];
-        expert_affine_codes<BITS>(step + HEADER, w);
-        acc = expert_affine_fold<BITS, GROUP>((device const float *)step, w, (device const float4 *)(x + b * 128), acc);
+        expert_affine_codes<BITS>(step + header_bytes, w);
+        acc = expert_affine_fold<BITS, GROUP>(step, header, w, (device const float4 *)(x + b * 128), acc);
     }
     partial[simd_group][lane] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group == 0) {
+    if (simd_group == 0 && row < params.rows) {
         float gate_total = partial[0][lane];
         float up_total = partial[EXPERT_AFFINE_SPLIT][lane];
         for (uint s = 1; s < EXPERT_AFFINE_SPLIT; ++s) {
@@ -1179,22 +1172,24 @@ struct LoneRowsParams {
     // each plane's rows, then the first threadgroup of each plane (the grid's last past the last plane)
     uint rows[LONE_MOST_PLANES];
     uint first[LONE_MOST_PLANES + 1];
+    // the planes' step header (`AFFINE_HEADER_*`)
+    uint header;
 };
 
 // One lane's partial sum `g` of its row over a plane: the steps `b = g, g + LONE_SPLIT, ...` in increasing order.
 template <uint BITS, uint GROUP>
-inline float lone_partial(device const uchar *plane, device const float *input, uint row, uint g, uint steps) {
+inline float lone_partial(device const uchar *plane, device const float *input, uint row, uint g, uint steps,
+                          uint header) {
     #pragma clang fp contract(off)
-    constexpr uint HEADER = 8 * (128 / GROUP);
-    constexpr uint STEP = HEADER + 16 * BITS;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
     constexpr uint WORDS = 4 * BITS;
     float acc = 0.0f;
     for (uint b = g; b < steps; b += LONE_SPLIT) {
-        device const uchar *step = plane + block_offset(row, b, steps, STEP, 5);
+        device const uchar *step = plane + block_offset(row, b, steps, step_bytes, 5);
         uint w[WORDS + 2];
-        expert_affine_codes<BITS>(step + HEADER, w);
-        acc = expert_affine_fold<BITS, GROUP>((device const float *)step, w, (device const float4 *)(input + b * 128),
-                                              acc);
+        expert_affine_codes<BITS>(step + header_bytes, w);
+        acc = expert_affine_fold<BITS, GROUP>(step, header, w, (device const float4 *)(input + b * 128), acc);
     }
     return acc;
 }
@@ -1224,7 +1219,7 @@ kernel void stream_lone_rows_affine_t(device const uchar *plane0 [[buffer(0)]],
     device const uchar *plane = p == 0 ? plane0 : p == 1 ? plane1 : p == 2 ? plane2 : plane3;
     device float *output = p == 0 ? output0 : p == 1 ? output1 : p == 2 ? output2 : output3;
     const uint row = (tile.x - params.first[p]) * 32 + lane;
-    partial[simd_group][lane] = lone_partial<BITS, GROUP>(plane, input, row, simd_group, params.steps);
+    partial[simd_group][lane] = lone_partial<BITS, GROUP>(plane, input, row, simd_group, params.steps, params.header);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_group == 0 && row < params.rows[p]) {
         float total = partial[0][lane];
@@ -1252,7 +1247,7 @@ kernel void stream_lone_gated_affine_t(device const uchar *gate [[buffer(0)]],
     const uint row = tile.x * 32 + lane;
     const uint g = simd_group % LONE_SPLIT;
     partial[simd_group][lane] =
-        lone_partial<BITS, GROUP>(simd_group < LONE_SPLIT ? gate : up, input, row, g, params.steps);
+        lone_partial<BITS, GROUP>(simd_group < LONE_SPLIT ? gate : up, input, row, g, params.steps, params.header);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_group == 0 && row < params.rows[0]) {
         float gate_total = partial[0][lane];
@@ -1280,7 +1275,7 @@ kernel void stream_lone_gated_affine_t(device const uchar *gate [[buffer(0)]],
         device const uchar *gate [[buffer(0)]], device const uchar *up [[buffer(1)]],                                \
         device const float *input [[buffer(2)]], device float *activated [[buffer(3)]],                              \
         constant LoneRowsParams &params [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],                  \
-        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);;
 #define STREAM_LONE_WIDTH(bits)                                                                                       \
     STREAM_LONE_INSTANCE(bits, 32)                                                                                    \
     STREAM_LONE_INSTANCE(bits, 64)                                                                                    \

@@ -5,8 +5,10 @@
 // =============================================================================
 
 //! **What the layout is** (`decisions/ADR-0016-amendment-2026-10-07-mlx-affine-resident.md`). A row is cut into steps of
-//! [`AFFINE_STEP_COLUMNS`] columns. A step is a header — one `(scale, bias)` pair of `f32` per
-//! group, in column order — followed by the step's codes at their stored width. The codes of eight
+//! [`AFFINE_STEP_COLUMNS`] columns. A step is a header — one `(scale, bias)` pair per group, in
+//! column order, in the layout's header width ([`AffineResident::header`]: `f32` by default, or the
+//! release's own `BF16` or `F16` where a backend keeps the release's width) — followed by the step's
+//! codes at their stored width. The codes of eight
 //! consecutive columns are a *chunk*: exactly `bits` bytes of MLX's own little-endian bit stream,
 //! copied unchanged. A step holds its even chunks before its odd ones, so each half of a gfx1201
 //! wave reads one contiguous run of `8 · bits` bytes. Rows are interleaved in groups of
@@ -14,7 +16,8 @@
 //! bias `+0`.
 //!
 //! **Exact.** Every byte of code is copied, never decoded and re-encoded; F16 and BF16 scales and
-//! biases widen to `f32` exactly. A value read back is `fma(s, q, b)` in `f32`, which is MLX's
+//! biases widen to `f32` exactly under an `f32` header and are copied as stored under a header of
+//! their own width (a header narrower than the release's is refused, never rounded). A value read back is `fma(s, q, b)` in `f32`, which is MLX's
 //! affine value correctly rounded and, for a GGUF `Q4_1` or `Q5_1` source, the registry's.
 
 use super::{ExecutionArtifactRefusal, ExecutionArtifactResult, INTERLEAVE_ROWS, refusal};
@@ -54,17 +57,35 @@ fn invalid(message: String) -> ExecutionArtifactRefusal {
 pub struct AffineResident {
     bits: u32,
     group: usize,
+    header: AffineScaleEncoding,
 }
 
 impl AffineResident {
-    /// The layout of `bits` a code at `group` values a scale, refused outside MLX's own settings.
+    /// The layout of `bits` a code at `group` values a scale, its pairs `f32`, refused outside MLX's own settings.
     pub fn new(bits: u32, group: usize) -> ExecutionArtifactResult<Self> {
         if !AFFINE_BITS.contains(&bits) || !AFFINE_GROUPS.contains(&group) {
             return Err(invalid(format!(
                 "an affine quantization of {bits} bits at group {group} has no resident layout"
             )));
         }
-        Ok(Self { bits, group })
+        Ok(Self {
+            bits,
+            group,
+            header: AffineScaleEncoding::F32,
+        })
+    }
+
+    /// **The same setting with its pairs kept in `header`**: `F32` (every pair widened exactly), or a release's own
+    /// `BF16` or `F16` (its pairs copied as stored; only a release in that encoding is written into it).
+    #[must_use]
+    pub const fn with_header(self, header: AffineScaleEncoding) -> Self {
+        Self { header, ..self }
+    }
+
+    /// The encoding a step's `(scale, bias)` pairs are kept in.
+    #[must_use]
+    pub const fn header(self) -> AffineScaleEncoding {
+        self.header
     }
 
     #[must_use]
@@ -83,10 +104,10 @@ impl AffineResident {
         (self.group / 32).trailing_zeros()
     }
 
-    /// Bytes of `(scale, bias)` pairs at the head of a step.
+    /// Bytes of `(scale, bias)` pairs at the head of a step: two values of the header's width a group.
     #[must_use]
     pub const fn header_bytes(self) -> usize {
-        8 * (AFFINE_STEP_COLUMNS / self.group)
+        2 * self.header.width() * (AFFINE_STEP_COLUMNS / self.group)
     }
 
     /// Bytes of codes in a step: 128 codes of `bits`.
@@ -170,7 +191,9 @@ pub enum AffineScaleEncoding {
 }
 
 impl AffineScaleEncoding {
-    const fn width(self) -> usize {
+    /// Bytes one scale or bias takes.
+    #[must_use]
+    pub const fn width(self) -> usize {
         match self {
             Self::F16 | Self::Bf16 => 2,
             Self::F32 => 4,
@@ -184,6 +207,29 @@ impl AffineScaleEncoding {
             Self::F32 => word(bytes, at)?,
             Self::Bf16 => u32::from(half(bytes, at)?) << 16,
             Self::F16 => f16_to_f32_bits(half(bytes, at)?),
+        })
+    }
+
+    /// **The stored scale or bias at `at` as a header of `header` keeps it**: widened to `f32` bits under an `F32`
+    /// header, its own bits under a header of its own encoding; any other header is refused (never rounded).
+    fn kept(self, header: Self, bytes: &[u8], at: usize) -> ExecutionArtifactResult<u32> {
+        match header {
+            Self::F32 => self.widen(bytes, at),
+            _ if header == self => Ok(u32::from(half(bytes, at)?)),
+            _ => Err(invalid(format!(
+                "an affine release's {self:?} scales cannot be kept in a {header:?} header"
+            ))),
+        }
+    }
+
+    /// **The `f32` value of one stored scale or bias** of this encoding, `value` its bits (a half in the low sixteen),
+    /// widened exactly.
+    #[must_use]
+    pub fn value(self, value: u32) -> f32 {
+        f32::from_bits(match self {
+            Self::F32 => value,
+            Self::Bf16 => value << 16,
+            Self::F16 => f16_to_f32_bits(value as u16),
         })
     }
 }
@@ -335,8 +381,8 @@ fn place_rows(
             .ok_or_else(|| refusal("affine scale offset overflows"))?;
         for group in 0..groups {
             let at = first_pair + group * width;
-            pairs.push(source.encoding.widen(source.scales, at)?);
-            pairs.push(source.encoding.widen(source.biases, at)?);
+            pairs.push(source.encoding.kept(layout.header(), source.scales, at)?);
+            pairs.push(source.encoding.kept(layout.header(), source.biases, at)?);
         }
         let first_code = row
             .checked_mul(row_bytes)
@@ -497,8 +543,10 @@ fn place_row(
         let own = pairs
             .get(step * per_step..(step + 1) * per_step)
             .ok_or_else(|| refusal("an affine row has fewer pairs than steps"))?;
+        let width = layout.header().width();
         for (slot, pair) in own.iter().enumerate() {
-            span_mut(target, 4 * slot, 4)?.copy_from_slice(&pair.to_le_bytes());
+            let kept = pair.to_le_bytes();
+            span_mut(target, width * slot, width)?.copy_from_slice(span(&kept, 0, width)?);
         }
         for chunk in 0..chunks {
             let run = span(stream, (step * chunks + chunk) * bits, bits)?;
@@ -542,8 +590,17 @@ pub fn read_affine_resident_row(
                 });
             let code = (window >> (bit % 8)) & mask;
             let group = column / layout.group();
-            let scale = f32::from_bits(word(source, 8 * group)?);
-            let bias = f32::from_bits(word(source, 8 * group + 4)?);
+            let width = layout.header().width();
+            let slot = |at: usize| -> ExecutionArtifactResult<f32> {
+                let value = if width == 4 {
+                    word(source, at)?
+                } else {
+                    u32::from(half(source, at)?)
+                };
+                Ok(layout.header().value(value))
+            };
+            let scale = slot(2 * width * group)?;
+            let bias = slot(2 * width * group + width)?;
             values.push(scale.mul_add(code as f32, bias));
         }
     }
@@ -632,7 +689,10 @@ mod tests {
                     AffineScaleEncoding::Bf16,
                     AffineScaleEncoding::F32,
                 ] {
-                    let layout = AffineResident::new(bits, group).expect("a setting");
+                    // the pairs widened to `f32`, and kept in the release's own width (a half header of
+                    // the other half encoding refused)
+                    let wide = AffineResident::new(bits, group).expect("a setting");
+                    let own = wide.with_header(encoding);
                     let (rows, columns) = (33_usize, 256_usize);
                     let codes: Vec<u32> = (0..rows * columns)
                         .map(|index| (index as u32 * 7 + 3) % (1 << bits))
@@ -656,42 +716,76 @@ mod tests {
                             pair[width - 1] &= 0xbf;
                         }
                     }
-                    let source = AffineSource {
-                        layout,
-                        rows,
-                        columns,
-                        words: &words,
-                        scales: &scales,
-                        biases: &biases,
-                        encoding,
-                    };
-                    let mut destination =
-                        vec![0xa5_u8; layout.tensor_bytes(rows, columns).expect("bytes")];
-                    assert_eq!(
-                        write_affine_resident(&source, &mut destination),
-                        Ok(destination.len())
-                    );
-                    for row in [0_usize, 1, 31, 32] {
-                        let values = read_affine_resident_row(layout, &destination, row, columns)
-                            .expect("a row");
-                        for (column, value) in values.iter().enumerate() {
-                            let at = (row * columns / group + column / group) * width;
-                            let scale = f32::from_bits(encoding.widen(&scales, at).unwrap());
-                            let bias = f32::from_bits(encoding.widen(&biases, at).unwrap());
-                            let expected =
-                                scale.mul_add(codes[row * columns + column] as f32, bias);
+                    if encoding != AffineScaleEncoding::F32 {
+                        let other = if encoding == AffineScaleEncoding::Bf16 {
+                            AffineScaleEncoding::F16
+                        } else {
+                            AffineScaleEncoding::Bf16
+                        };
+                        for header in [other, AffineScaleEncoding::F32] {
+                            let layout = wide.with_header(header);
+                            let source = AffineSource {
+                                layout,
+                                rows,
+                                columns,
+                                words: &words,
+                                scales: &scales,
+                                biases: &biases,
+                                encoding,
+                            };
+                            let mut destination =
+                                vec![0_u8; layout.tensor_bytes(rows, columns).expect("bytes")];
+                            let written = write_affine_resident(&source, &mut destination);
                             assert_eq!(
-                                value.to_bits(),
-                                expected.to_bits(),
-                                "{bits} bits, group {group}, {encoding:?}: row {row} column {column}"
+                                written.is_ok(),
+                                header == AffineScaleEncoding::F32,
+                                "{encoding:?} scales into a {header:?} header"
                             );
                         }
                     }
-                    for padding in [33_usize, 127] {
-                        let values =
-                            read_affine_resident_row(layout, &destination, padding, columns)
-                                .expect("a padding row");
-                        assert!(values.iter().all(|value| value.to_bits() == 0));
+                    for layout in [wide, own] {
+                        assert_eq!(
+                            layout.header_bytes(),
+                            2 * layout.header().width() * (128 / group)
+                        );
+                        let source = AffineSource {
+                            layout,
+                            rows,
+                            columns,
+                            words: &words,
+                            scales: &scales,
+                            biases: &biases,
+                            encoding,
+                        };
+                        let mut destination =
+                            vec![0xa5_u8; layout.tensor_bytes(rows, columns).expect("bytes")];
+                        assert_eq!(
+                            write_affine_resident(&source, &mut destination),
+                            Ok(destination.len())
+                        );
+                        for row in [0_usize, 1, 31, 32] {
+                            let values =
+                                read_affine_resident_row(layout, &destination, row, columns)
+                                    .expect("a row");
+                            for (column, value) in values.iter().enumerate() {
+                                let at = (row * columns / group + column / group) * width;
+                                let scale = f32::from_bits(encoding.widen(&scales, at).unwrap());
+                                let bias = f32::from_bits(encoding.widen(&biases, at).unwrap());
+                                let expected =
+                                    scale.mul_add(codes[row * columns + column] as f32, bias);
+                                assert_eq!(
+                                    value.to_bits(),
+                                    expected.to_bits(),
+                                    "{bits} bits, group {group}, {encoding:?}: row {row} column {column}"
+                                );
+                            }
+                        }
+                        for padding in [33_usize, 127] {
+                            let values =
+                                read_affine_resident_row(layout, &destination, padding, columns)
+                                    .expect("a padding row");
+                            assert!(values.iter().all(|value| value.to_bits() == 0));
+                        }
                     }
                 }
             }

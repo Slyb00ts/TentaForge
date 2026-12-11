@@ -23,7 +23,7 @@ use crate::device_tests::{Opened, open};
 use crate::kernels::ExpertOperands;
 use crate::shape::{BlockFormat, DeltaShape, GateShape, RmsNormShape, ValueHeadOrder};
 use crate::stream_shape::{EXPERT_TOKENS, ExpertStack, RoutedShape, StreamReadShape};
-use tenta_execution_artifact::{AffineResident, INTERLEAVE_ROWS};
+use tenta_execution_artifact::{AffineResident, AffineScaleEncoding, INTERLEAVE_ROWS};
 use tenta_schedule::plane::{Kind, Plane};
 
 /// The fixture: a stream of four branches of 256, a low rank of 32, eight experts of 256 (two a row) and a shared
@@ -489,14 +489,17 @@ fn expert_stack(
                     for step in 0..steps {
                         let at = expert * plane + block_at(row, step, steps, step_bytes);
                         let header: Vec<(f32, f32)> = (0..groups)
-                            .map(|_| (0.004 + numbers.value(0.002).abs(), numbers.value(0.03)))
+                            .map(|g| {
+                                let pair =
+                                    (0.004 + numbers.value(0.002).abs(), numbers.value(0.03));
+                                crate::test_support::write_affine_pair(
+                                    setting,
+                                    &mut resident[at..at + step_bytes],
+                                    g,
+                                    pair,
+                                )
+                            })
                             .collect();
-                        for (g, (scale, bias)) in header.iter().enumerate() {
-                            resident[at + 8 * g..at + 8 * g + 4]
-                                .copy_from_slice(&scale.to_le_bytes());
-                            resident[at + 8 * g + 4..at + 8 * g + 8]
-                                .copy_from_slice(&bias.to_le_bytes());
-                        }
                         for chunk in 0..16 {
                             let codes: Vec<u64> =
                                 (0..8).map(|_| numbers.next() >> (64 - bits)).collect();
@@ -505,7 +508,7 @@ fn expert_stack(
                                 .enumerate()
                                 .fold(0_u64, |word, (j, code)| word | code << (j * bits));
                             let stored = (chunk % 2) * 8 + chunk / 2;
-                            let from = at + 8 * groups + stored * bits;
+                            let from = at + setting.header_bytes() + stored * bits;
                             resident[from..from + bits]
                                 .copy_from_slice(&packed.to_le_bytes()[..bits]);
                             for (j, code) in codes.iter().enumerate() {
@@ -793,9 +796,14 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
     // held to the decode road's), over forty rows (ten positions an expert, one tile each) and over 300 (about 75 an expert: a whole tile
     // of 64 and a short one)
     let (bf16, exact) = (Some(ExpertOperands::Bf16), Some(ExpertOperands::Exact));
+    // the stacks' pairs in a release's own `BF16` (the native-format rule), on the decode road and the prompt's
+    let own = setting.with_header(AffineScaleEncoding::Bf16);
     for (seed, format, prompt, rows) in [
         (11_u64, BlockFormat::Q4K, None, FIXTURE_ROWS),
         (12, BlockFormat::Affine(setting), None, FIXTURE_ROWS),
+        (15, BlockFormat::Affine(own), None, FIXTURE_ROWS),
+        (15, BlockFormat::Affine(own), exact, 40),
+        (15, BlockFormat::Affine(own), bf16, 40),
         (12, BlockFormat::Affine(setting), bf16, FIXTURE_ROWS),
         (12, BlockFormat::Affine(setting), exact, FIXTURE_ROWS),
         (13, BlockFormat::Affine(setting), bf16, 40),
@@ -855,8 +863,7 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
                         &weights.down.0[expert * plane..(expert + 1) * plane],
                         hidden,
                         width,
-                        setting.bits(),
-                        setting.group(),
+                        setting,
                         &batch.activated[position * width..(position + 1) * width],
                     );
                     assert_eq!(
@@ -1370,12 +1377,16 @@ fn lone_plane(numbers: &mut Numbers, plane: super::LonePlane) -> Vec<u8> {
         .map(|_| (numbers.next() >> 56) as u8)
         .collect();
     let pairs = 128 / plane.setting.group();
-    for at in (0..matrix.len()).step_by(plane.setting.step_bytes()) {
+    let step = plane.setting.step_bytes();
+    for at in (0..matrix.len()).step_by(step) {
         for pair in 0..pairs {
-            let scale = numbers.value(0.05);
-            let bias = numbers.value(0.5);
-            matrix[at + 8 * pair..at + 8 * pair + 4].copy_from_slice(&scale.to_le_bytes());
-            matrix[at + 8 * pair + 4..at + 8 * pair + 8].copy_from_slice(&bias.to_le_bytes());
+            let values = (numbers.value(0.05), numbers.value(0.5));
+            crate::test_support::write_affine_pair(
+                plane.setting,
+                &mut matrix[at..at + step],
+                pair,
+                values,
+            );
         }
     }
     matrix
@@ -1409,7 +1420,7 @@ fn lone_alone(
 /// **A lone decode row's products in fewer launches are its lone products bit for bit**: four planes over one input in
 /// one launch (Qwen4-35B-A3B's recurrent mixer's shapes and a row count no whole number of groups) and the shared
 /// expert's gate and up with `gated_silu_f32`'s activation, each against `gemv_lone_row` alone, under activations from
-/// 1e-3 to 30 of both signs.
+/// 1e-3 to 30 of both signs, the steps' pairs `f32` and `BF16`.
 #[test]
 #[ignore = "runs on the Metal device"]
 fn a_lone_rows_products_in_fewer_launches_are_its_lone_products_bit_for_bit() {
@@ -1420,84 +1431,95 @@ fn a_lone_rows_products_in_fewer_launches_are_its_lone_products_bit_for_bit() {
     let stream = compile(&opened);
     let device = &opened.device;
     let mut numbers = Numbers(0x5eed_1a0e);
-    let setting = |bits, group| AffineResident::new(bits, group).expect("a setting");
     let plane = |setting, rows, columns| super::LonePlane {
         setting,
         rows,
         columns,
     };
-    for size in [1e-3_f32, 1.0, 30.0] {
-        // four planes, one launch
-        for (width, group, columns, rows) in [
-            (8, 64, 2_048, [8_192, 4_096, 32, 101]),
-            (4, 32, 1_024, [96, 33, 64, 7]),
-        ] {
-            let planes = rows.map(|rows| plane(setting(width, group), rows, columns));
-            let matrices: Vec<Vec<u8>> = planes
-                .iter()
-                .map(|p| lone_plane(&mut numbers, *p))
-                .collect();
-            let weights: Vec<MetalBuffer> = matrices.iter().map(|m| upload(device, m)).collect();
-            let mut values = numbers.values(columns as usize, size);
-            values[0] = -0.0;
-            let input = upload(device, &bytes(&values));
-            let mut outputs: Vec<MetalBuffer> = planes
-                .iter()
-                .map(|p| upload(device, &vec![0xee_u8; p.rows as usize * 4]))
-                .collect();
-            {
-                let [o0, o1, o2, o3] = &mut outputs[..] else {
-                    unreachable!("four outputs")
-                };
+    // the steps' pairs `f32`, then a release's own `BF16` at the groups that keep it (the native-format rule)
+    for header in [AffineScaleEncoding::F32, AffineScaleEncoding::Bf16] {
+        let setting = |bits, group: usize| {
+            let setting = AffineResident::new(bits, group).expect("a setting");
+            if group <= 64 {
+                setting.with_header(header)
+            } else {
+                setting
+            }
+        };
+        for size in [1e-3_f32, 1.0, 30.0] {
+            // four planes, one launch
+            for (width, group, columns, rows) in [
+                (8, 64, 2_048, [8_192, 4_096, 32, 101]),
+                (4, 32, 1_024, [96, 33, 64, 7]),
+            ] {
+                let planes = rows.map(|rows| plane(setting(width, group), rows, columns));
+                let matrices: Vec<Vec<u8>> = planes
+                    .iter()
+                    .map(|p| lone_plane(&mut numbers, *p))
+                    .collect();
+                let weights: Vec<MetalBuffer> =
+                    matrices.iter().map(|m| upload(device, m)).collect();
+                let mut values = numbers.values(columns as usize, size);
+                values[0] = -0.0;
+                let input = upload(device, &bytes(&values));
+                let mut outputs: Vec<MetalBuffer> = planes
+                    .iter()
+                    .map(|p| upload(device, &vec![0xee_u8; p.rows as usize * 4]))
+                    .collect();
+                {
+                    let [o0, o1, o2, o3] = &mut outputs[..] else {
+                        unreachable!("four outputs")
+                    };
+                    device
+                        .run(&[stream
+                            .lone_rows(
+                                planes,
+                                [&weights[0], &weights[1], &weights[2], &weights[3]],
+                                &input,
+                                [o0, o1, o2, o3],
+                            )
+                            .expect("four planes")])
+                        .expect("ran");
+                }
+                for (at, p) in planes.iter().enumerate() {
+                    assert_eq!(
+                        bits(&floats(&outputs[at], p.rows as usize)),
+                        bits(&lone_alone(&opened, *p, &weights[at], &input)),
+                        "plane {at} of {p:?} at size {size}"
+                    );
+                }
+            }
+            // the shared expert's gate and up with its activation
+            for (width, group, rows, columns) in [(8, 128, 512, 2_048), (4, 64, 101, 1_024)] {
+                let p = plane(setting(width, group), rows, columns);
+                let (gate, up) = (lone_plane(&mut numbers, p), lone_plane(&mut numbers, p));
+                let (gate, up) = (upload(device, &gate), upload(device, &up));
+                let values = numbers.values(columns as usize, size);
+                let input = upload(device, &bytes(&values));
+                let mut activated = upload(device, &vec![0xee_u8; rows as usize * 4]);
                 device
                     .run(&[stream
-                        .lone_rows(
-                            planes,
-                            [&weights[0], &weights[1], &weights[2], &weights[3]],
-                            &input,
-                            [o0, o1, o2, o3],
-                        )
-                        .expect("four planes")])
+                        .lone_gated(p, (&gate, &up), &input, &mut activated)
+                        .expect("the gated pair")])
                     .expect("ran");
-            }
-            for (at, p) in planes.iter().enumerate() {
+                let (g, u) = (
+                    upload(device, &bytes(&lone_alone(&opened, p, &gate, &input))),
+                    upload(device, &bytes(&lone_alone(&opened, p, &up, &input))),
+                );
+                let mut want = zeroed(device, rows as usize * 4);
+                let shape = crate::shape::ElementwiseShape::new(rows).expect("a shape");
+                device
+                    .run(&[opened
+                        .kernels
+                        .gated_silu_f32(shape, &g, &u, &mut want)
+                        .expect("the activation")])
+                    .expect("ran");
                 assert_eq!(
-                    bits(&floats(&outputs[at], p.rows as usize)),
-                    bits(&lone_alone(&opened, *p, &weights[at], &input)),
-                    "plane {at} of {p:?} at size {size}"
+                    bits(&floats(&activated, rows as usize)),
+                    bits(&floats(&want, rows as usize)),
+                    "the gated pair {p:?} at size {size}"
                 );
             }
-        }
-        // the shared expert's gate and up with its activation
-        for (width, group, rows, columns) in [(8, 128, 512, 2_048), (4, 64, 101, 1_024)] {
-            let p = plane(setting(width, group), rows, columns);
-            let (gate, up) = (lone_plane(&mut numbers, p), lone_plane(&mut numbers, p));
-            let (gate, up) = (upload(device, &gate), upload(device, &up));
-            let values = numbers.values(columns as usize, size);
-            let input = upload(device, &bytes(&values));
-            let mut activated = upload(device, &vec![0xee_u8; rows as usize * 4]);
-            device
-                .run(&[stream
-                    .lone_gated(p, (&gate, &up), &input, &mut activated)
-                    .expect("the gated pair")])
-                .expect("ran");
-            let (g, u) = (
-                upload(device, &bytes(&lone_alone(&opened, p, &gate, &input))),
-                upload(device, &bytes(&lone_alone(&opened, p, &up, &input))),
-            );
-            let mut want = zeroed(device, rows as usize * 4);
-            let shape = crate::shape::ElementwiseShape::new(rows).expect("a shape");
-            device
-                .run(&[opened
-                    .kernels
-                    .gated_silu_f32(shape, &g, &u, &mut want)
-                    .expect("the activation")])
-                .expect("ran");
-            assert_eq!(
-                bits(&floats(&activated, rows as usize)),
-                bits(&floats(&want, rows as usize)),
-                "the gated pair {p:?} at size {size}"
-            );
         }
     }
 }
@@ -1505,7 +1527,9 @@ fn a_lone_rows_products_in_fewer_launches_are_its_lone_products_bit_for_bit() {
 /// **A pass of one row's route and slot order in one launch writes the two kernels' words**: `stream_route_order_one_row`
 /// against `stream_route_f32` then `stream_route_order`, every output word for word (the ids, the weights and the gate's
 /// bits, the order, the slots' places, the offsets, the work list and its length), over Qwen4-35B-A3B's 256 experts
-/// and eight a row and the fixture's eight and two, with logits of every size, ties, infinities and a NaN.
+/// and eight a row and the fixture's eight and two, with logits of every size, ties, infinities and a NaN; and a pass of
+/// many rows of NaN, infinities and all-NaN logits picks each row's top k exactly (the host definition's experts, never
+/// more), its words the one-row kernel's.
 #[test]
 #[ignore = "runs on the Metal device"]
 fn a_one_row_route_and_order_in_one_launch_is_the_two_kernels_words() {
@@ -1621,13 +1645,130 @@ fn a_one_row_route_and_order_in_one_launch_is_the_two_kernels_words() {
                 );
             }
         }
+        // a pass of many rows whose logits are not all numbers: each row picks exactly top k distinct experts, the
+        // host definition's (`route_row`: a number above every NaN, the lower index on ties), and its words are the
+        // one-row kernel's over its own logits
+        type Special<'a> = &'a dyn Fn(usize, &mut [f32]);
+        let special: [Special; 9] = [
+            &|_, _| {},
+            &|e, row| row[e / 3] = f32::NAN,
+            &|e, row| {
+                row[1] = f32::INFINITY;
+                row[e / 2] = f32::NEG_INFINITY;
+            },
+            &|e, row| row[..e].iter_mut().for_each(|value| *value = f32::NAN),
+            &|e, row| row[..e].iter_mut().for_each(|value| *value = f32::INFINITY),
+            &|e, row| {
+                row[..e]
+                    .iter_mut()
+                    .for_each(|value| *value = f32::NEG_INFINITY)
+            },
+            &|e, row| {
+                row[..e]
+                    .iter_mut()
+                    .step_by(2)
+                    .for_each(|value| *value = f32::NAN);
+                row[e - 1] = f32::INFINITY;
+            },
+            &|e, row| {
+                row[..e]
+                    .iter_mut()
+                    .step_by(3)
+                    .for_each(|value| *value = f32::NEG_INFINITY);
+                row[e / 4] = f32::NAN;
+                row[e] = f32::NAN;
+            },
+            &|e, row| {
+                row[..e].iter_mut().for_each(|value| *value = f32::NAN);
+                row[e - 2] = 0.5;
+            },
+        ];
+        let rows = special.len();
+        let mut all = Vec::with_capacity(rows * (experts + 1));
+        for change in &special {
+            let mut row = numbers.values(experts + 1, 3.0);
+            change(experts, &mut row);
+            all.extend_from_slice(&row);
+        }
+        let shape = RoutedShape::new(rows, 64, experts, top_k, 512).expect("a router");
+        let logits = upload(device, &bytes(&all));
+        let [mut ids, mut weights, mut gates] =
+            [shape.slot_bytes(), shape.slot_bytes(), shape.gate_bytes()]
+                .map(|bytes| upload(device, &vec![0xee_u8; bytes]));
+        device
+            .run(&[stream
+                .route(shape, &logits, &mut ids, &mut weights, &mut gates)
+                .expect("the route")])
+            .expect("ran");
+        let (ids, weights, gates) = (
+            words(&ids, rows * top_k),
+            words(&weights, rows * top_k),
+            words(&gates, rows),
+        );
+        let one_row = RoutedShape::new(1, 64, experts, top_k, 512).expect("a router");
+        for (row, row_logits) in all.chunks(experts + 1).enumerate() {
+            let mine = &ids[row * top_k..(row + 1) * top_k];
+            let want = tenta_schedule::routed::route_row(&row_logits[..experts], top_k);
+            assert_eq!(
+                mine,
+                want.experts.as_slice(),
+                "row {row} of {experts} experts, {top_k} a row: the host definition's experts"
+            );
+            let logits = upload(device, &bytes(row_logits));
+            let [
+                mut one_ids,
+                mut one_weights,
+                mut one_gates,
+                mut order,
+                mut slot_of,
+                mut offsets,
+                mut work,
+                mut items,
+            ] = [
+                one_row.slot_bytes(),
+                one_row.slot_bytes(),
+                one_row.gate_bytes(),
+                one_row.slot_bytes(),
+                one_row.slot_bytes(),
+                one_row.offset_bytes(),
+                one_row.work_bytes(),
+                4,
+            ]
+            .map(|bytes| upload(device, &vec![0xee_u8; bytes]));
+            device
+                .run(&[stream
+                    .route_order_one_row(
+                        one_row,
+                        &logits,
+                        (&mut one_ids, &mut one_weights, &mut one_gates),
+                        &mut order,
+                        &mut slot_of,
+                        &mut offsets,
+                        &mut work,
+                        &mut items,
+                    )
+                    .expect("the route and order")])
+                .expect("ran");
+            assert_eq!(words(&one_ids, top_k), mine, "row {row}'s ids alone");
+            assert_eq!(
+                words(&one_weights, top_k),
+                &weights[row * top_k..(row + 1) * top_k],
+                "row {row}'s weights alone"
+            );
+            assert_eq!(
+                words(&one_gates, 1)[0],
+                gates[row],
+                "row {row}'s gate alone"
+            );
+        }
     }
 }
 
 /// **A pass of one row's grouped gate and up products on SIMD groups of their own are the grouped kernel's words**:
 /// `stream_expert_gate_up_one_row_affine` against `stream_expert_gate_up_affine` over the same route and order, at
 /// Qwen4-35B-A3B's expert shape (256 experts, eight a row, 512 by 2,048, 4-bit groups of 64) and at the fixture's (eight,
-/// two a row, 256 by 256, 8-bit groups of 32, whose single step leaves SIMD groups idle), under inputs of every size.
+/// two a row, 256 by 256, 8-bit groups of 32, whose single step leaves SIMD groups idle), under inputs of every size, the
+/// planes' pairs `f32` and `BF16`.
 #[test]
 #[ignore = "runs on the Metal device"]
 fn a_one_row_gate_and_up_on_their_own_groups_are_the_grouped_kernels_words() {
@@ -1638,15 +1779,22 @@ fn a_one_row_gate_and_up_on_their_own_groups_are_the_grouped_kernels_words() {
     let stream = compile(&opened);
     let device = &opened.device;
     let mut numbers = Numbers(0x5eed_9a7e);
-    for (experts, top_k, hidden, width, bits_, group) in [
+    for ((experts, top_k, hidden, width, bits_, group), header) in [
         (256_usize, 8_usize, 2_048_usize, 512_usize, 4_u32, 64_usize),
         (8, 2, 256, 256, 8, 32),
-    ] {
-        let format = BlockFormat::Affine(AffineResident::new(bits_, group).expect("a setting"));
+    ]
+    .into_iter()
+    .flat_map(|case| {
+        [AffineScaleEncoding::F32, AffineScaleEncoding::Bf16].map(|header| (case, header))
+    }) {
+        let setting = AffineResident::new(bits_, group)
+            .expect("a setting")
+            .with_header(header);
+        let format = BlockFormat::Affine(setting);
         let shape = RoutedShape::new(1, hidden, experts, top_k, width).expect("a routed block");
         let stack = ExpertStack::of(&expert_plane(format, width, hidden), format).expect("a stack");
         let plane = super::LonePlane {
-            setting: AffineResident::new(bits_, group).expect("a setting"),
+            setting,
             rows: (width * experts) as u32,
             columns: hidden as u32,
         };

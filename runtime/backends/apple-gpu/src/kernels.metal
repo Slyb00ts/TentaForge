@@ -819,10 +819,50 @@ inline ulong block_offset(uint row, uint b, uint blocks_per_row, uint block_byte
     return ((group * blocks_per_row + ulong(b)) * per_group + within) * block_bytes;
 }
 
+// **An MLX affine step's header** (`tenta_execution_artifact::AffineResident::header`): its `(scale, bias)` pairs, one
+// a group in column order, kept as `f32` (AFFINE_HEADER_F32) or in the release's own `BF16` or `F16` (the native-format
+// rule), each widened here exactly to the `f32` an `f32` header holds, so every product reads the same values whatever
+// the width. A header of a half width is a whole number of 8-byte words (the plan keeps one only at groups of at most
+// 64), so the codes after it lie where an `f32` header's do on their own alignment.
+//
+// A pipeline of an affine product is built for one header (function constant 0, `KernelSet`'s `ByHeader`): its width is
+// then a constant of the code, so no step reads it at run time. A pipeline built without it (a gather, the W8A8 block
+// product) reads the word the host passes.
+constant uint AFFINE_HEADER_F32 = 0;
+constant uint AFFINE_HEADER_BF16 = 1;
+constant uint AFFINE_HEADER_F16 = 2;
+constant uint affine_header_given [[function_constant(0)]];
+constant bool affine_header_fixed = is_function_constant_defined(affine_header_given);
+constant uint affine_header_built = affine_header_fixed ? affine_header_given : AFFINE_HEADER_F32;
+
+// The header a pipeline was built for, else `passed`.
+inline uint affine_header_of(uint passed) {
+    return affine_header_fixed ? affine_header_built : passed;
+}
+
+// Bytes of a step's header at `group` values a pair.
+inline uint affine_header_bytes(uint group, uint passed) {
+    const uint header = affine_header_of(passed);
+    return (header == AFFINE_HEADER_F32 ? 8u : 4u) * (128u / group);
+}
+
+// Group `g`'s `(scale, bias)` of the step at `step`, as `f32`.
+inline float2 affine_pair(device const uchar *step, uint g, uint passed) {
+    const uint header = affine_header_of(passed);
+    if (header == AFFINE_HEADER_F32) {
+        return ((device const float2 *)step)[g];
+    }
+    const ushort2 kept = ((device const ushort2 *)step)[g];
+    if (header == AFFINE_HEADER_BF16) {
+        return float2(as_type<float>(uint(kept.x) << 16), as_type<float>(uint(kept.y) << 16));
+    }
+    return float2(as_type<half2>(kept));
+}
+
 // A resident chunk preserves eight source codes byte for byte, with even chunks before odd ones.
 inline float affine_weight(device const uchar *weights, uint row, uint column,
-                            uint steps, uint shift, uint bits, uint group) {
-    uint header_bytes = 8 * (128 / group);
+                            uint steps, uint shift, uint bits, uint group, uint header) {
+    uint header_bytes = affine_header_bytes(group, header);
     uint step_bytes = header_bytes + 16 * bits;
     device const uchar *source = weights + block_offset(row, column / 128, steps, step_bytes, shift);
     uint within = column % 128;
@@ -835,18 +875,9 @@ inline float affine_weight(device const uchar *weights, uint row, uint column,
         code |= uint(source[byte + 1]) << 8;
     }
     code = (code >> (bit % 8)) & ((1u << bits) - 1u);
-    device const float *header = reinterpret_cast<device const float *>(source);
-    uint pair = 2 * (within / group);
-    return fma(header[pair], float(code), header[pair + 1]);
+    const float2 pair = affine_pair(source, within / group, header);
+    return fma(pair.x, float(code), pair.y);
 }
-
-struct AffineGemvParams {
-    uint rows;
-    uint steps;
-    uint shift;
-    uint bits;
-    uint group;
-};
 
 
 struct AffineGatherParams {
@@ -856,6 +887,8 @@ struct AffineGatherParams {
     uint shift;
     uint bits;
     uint group;
+    // `AFFINE_HEADER_*`
+    uint header;
 };
 
 kernel void affine_rows_f32(device const uchar *weights [[buffer(0)]],
@@ -871,7 +904,7 @@ kernel void affine_rows_f32(device const uchar *weights [[buffer(0)]],
     }
     for (uint column = tid; column < columns; column += 256) {
         output[ulong(token) * columns + column] = affine_weight(
-            weights, row, column, params.steps, params.shift, params.bits, params.group);
+            weights, row, column, params.steps, params.shift, params.bits, params.group, params.header);
     }
 }
 
@@ -3498,6 +3531,18 @@ struct GemmParams {
     uint group;
     // The virtual K groups of the product's order (`nax_decode_*`'s SIMD groups).
     uint split;
+};
+
+// `GemmParams` of an MLX affine product, its steps' header (`AFFINE_HEADER_*`) after them.
+struct AffineGemmParams {
+    uint tokens;
+    uint rows;
+    uint columns;
+    uint group_shift;
+    uint bits;
+    uint group;
+    uint split;
+    uint header;
 };
 
 // What a 32-wide chunk of k starting at k0 shares across every element of it: the block it lies

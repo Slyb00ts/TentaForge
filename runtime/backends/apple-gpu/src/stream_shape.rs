@@ -538,11 +538,15 @@ impl ExpertStack {
         }
     }
 
-    /// `(bits, group)` of an affine stack, zero for every other.
-    fn setting(self) -> [u32; 2] {
+    /// `(bits, group, header)` of an affine stack (the header as `AFFINE_HEADER_*`), zero for every other.
+    fn setting(self) -> [u32; 3] {
         match self.format {
-            BlockFormat::Affine(setting) => [setting.bits(), setting.group() as u32],
-            _ => [0, 0],
+            BlockFormat::Affine(setting) => [
+                setting.bits(),
+                setting.group() as u32,
+                affine_header(setting),
+            ],
+            _ => [0, 0, 0],
         }
     }
 
@@ -573,6 +577,19 @@ impl ExpertStack {
         second: Self,
         top_k: usize,
     ) -> Result<Vec<u8>, MetalError> {
+        let mut fields = self.fields(rows, columns, second, top_k)?;
+        fields.push(self.setting()[2]);
+        Ok(words(&fields))
+    }
+
+    /// The fields [`Self::words`] and [`Self::prompt_words`] share, through the pass's experts a row.
+    fn fields(
+        self,
+        rows: usize,
+        columns: usize,
+        second: Self,
+        top_k: usize,
+    ) -> Result<Vec<u32>, MetalError> {
         let k = Self::KERNEL;
         let block = self.block_columns();
         if columns == 0 || !columns.is_multiple_of(block) {
@@ -584,7 +601,7 @@ impl ExpertStack {
                 ),
             ));
         }
-        let [bits, group] = self.setting();
+        let [bits, group, _] = self.setting();
         if matches!(self.format, BlockFormat::Affine(_))
             && (group == 0 || !128_u32.is_multiple_of(group) || !(2..=8).contains(&bits))
         {
@@ -607,7 +624,7 @@ impl ExpertStack {
                 ),
             ));
         }
-        Ok(words(&[
+        Ok(vec![
             narrow(k, rows, "rows")?,
             narrow(k, columns, "columns")?,
             narrow(k, columns / block, "steps")?,
@@ -617,10 +634,11 @@ impl ExpertStack {
             bits,
             group,
             narrow(k, top_k, "top k")?,
-        ]))
+        ])
     }
 
-    /// `ExpertPromptParams` of a prompt chunk's product on the matrix units: [`Self::words`] and the layer's experts.
+    /// `ExpertPromptParams` of a prompt chunk's product on the matrix units: [`Self::words`]' fields, the layer's experts,
+    /// then the planes' header.
     ///
     /// # Errors
     ///
@@ -639,18 +657,29 @@ impl ExpertStack {
                 format!("a prompt chunk's expert product of {:?}", self.format),
             ));
         }
-        let mut block = self.words(rows, columns, second, top_k)?;
-        block.extend(words(&[narrow(
+        let mut fields = self.fields(rows, columns, second, top_k)?;
+        fields.push(narrow(
             "nax_expert_gate_up_affine_prompt",
             experts,
             "experts",
-        )?]));
-        Ok(block)
+        )?);
+        fields.push(self.setting()[2]);
+        Ok(words(&fields))
     }
 
     /// Bytes the stack holds for `experts` experts.
     pub(crate) const fn stack_bytes(self, experts: usize) -> usize {
         self.plane_bytes * experts
+    }
+}
+
+/// **An affine step's header as the kernels name it** (`AFFINE_HEADER_*` in `kernels.metal`): its `(scale, bias)` pairs
+/// as `f32` (0), or in the release's own `BF16` (1) or `F16` (2), which every reader widens exactly.
+pub(crate) const fn affine_header(setting: tenta_execution_artifact::AffineResident) -> u32 {
+    match setting.header() {
+        tenta_execution_artifact::AffineScaleEncoding::F32 => 0,
+        tenta_execution_artifact::AffineScaleEncoding::Bf16 => 1,
+        tenta_execution_artifact::AffineScaleEncoding::F16 => 2,
     }
 }
 
@@ -716,7 +745,8 @@ mod tests {
         let q4 = Plane::row_major(0, 512, 2048, Kind::Q4, 144);
         let stack = ExpertStack::of(&q4, BlockFormat::Q4K).expect("a Q4_K stack");
         assert_eq!(stack.plane_bytes, 512 * 8 * 144);
-        assert_eq!(stack.words(512, 2048, stack, 8).expect("words").len(), 36);
+        // nine fields and the header word
+        assert_eq!(stack.words(512, 2048, stack, 8).expect("words").len(), 40);
         assert!(stack.words(512, 2000, stack, 8).is_err());
         assert!(ExpertStack::of(&q4, BlockFormat::Q40).is_err());
         let setting = AffineResident::new(4, 64).expect("affine 4/64");

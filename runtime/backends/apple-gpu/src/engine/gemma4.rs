@@ -636,22 +636,26 @@ impl PromptCuts {
     /// **Gives up the cut held**: its kept rows go back among the spares, its drafter's taps to their buffer, and its call
     /// counts one give-up more.
     fn drop_held(&mut self) {
-        if let Some(cut) = self.held.take() {
-            self.spares
-                .extend(cut.kept.into_iter().map(|(_, buffer)| buffer));
-            if cut.capture.is_some() {
-                self.capture = cut.capture;
-            }
-            match self
-                .given_up
-                .iter_mut()
-                .find(|(seat, ..)| *seat == cut.seat)
-            {
-                Some(entry) if entry.1 == cut.first => entry.2 += 1,
-                Some(entry) => *entry = (cut.seat, cut.first, 1),
-                None => self.given_up.push((cut.seat, cut.first, 1)),
+        if let Some((seat, first)) = self.release_held() {
+            match self.given_up.iter_mut().find(|(held, ..)| *held == seat) {
+                Some(entry) if entry.1 == first => entry.2 += 1,
+                Some(entry) => *entry = (seat, first, 1),
+                None => self.given_up.push((seat, first, 1)),
             }
         }
+    }
+
+    /// **Lets the cut held go without counting it against its call**: its kept rows go back among the spares and its
+    /// drafter's taps to their buffer, as [`Self::drop_held`] gives them, for a word that moves no seat (a drafter's
+    /// attach or detach), so the call's next pass may cut again. Answers the call's `(seat, first position)`.
+    fn release_held(&mut self) -> Option<(usize, usize)> {
+        let cut = self.held.take()?;
+        self.spares
+            .extend(cut.kept.into_iter().map(|(_, buffer)| buffer));
+        if cut.capture.is_some() {
+            self.capture = cut.capture;
+        }
+        Some((cut.seat, cut.first))
     }
 
     /// Whether the cut held keeps the rows of `role`.
@@ -915,9 +919,10 @@ impl DenseEngine {
     }
 
     /// **Keeps the drafter's second capture** a cut pass's segments write (made at the attach, priced with it), or lets
-    /// it go (`None`, the drafter detached). Either way a cut held is given up: its taps were the drafter's before.
+    /// it go (`None`, the drafter detached). Either way a cut held is let go (its taps were the drafter's before),
+    /// counting no give-up against its call: the attach moved no seat.
     pub(super) fn keep_cut_capture(&mut self, buffer: Option<MetalBuffer>) {
-        self.cuts.drop_held();
+        self.cuts.release_held();
         self.cuts.capture = buffer;
     }
 
@@ -2518,5 +2523,45 @@ impl DenseEngine {
             self.follow_drafter(device, &counted);
         }
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::{Gemma4Cut, Pick, PromptCuts};
+
+    fn held(seat: usize, first: usize) -> Gemma4Cut {
+        Gemma4Cut {
+            seat,
+            first,
+            tokens: Vec::new(),
+            pick: Pick::Nothing,
+            rows: Vec::new(),
+            next: 0,
+            kept: Vec::new(),
+            capture: None,
+        }
+    }
+
+    /// **A give-up counts against its call; a drafter's attach lets the cut go uncounted** (ABI 80): `drop_held` counts
+    /// one give-up of the held call each time, `release_held` (the attach's and the detach's) lets the cut go and counts
+    /// nothing, so an attach between two segments never pushes a call toward its whole pass.
+    #[test]
+    fn a_drafters_attach_lets_a_cut_go_uncounted() {
+        let mut cuts = PromptCuts {
+            held: Some(held(3, 512)),
+            ..PromptCuts::default()
+        };
+        cuts.drop_held();
+        assert!(cuts.held.is_none());
+        assert_eq!(cuts.given_up, [(3, 512, 1)]);
+        cuts.held = Some(held(3, 512));
+        assert_eq!(cuts.release_held(), Some((3, 512)));
+        assert!(cuts.held.is_none());
+        assert_eq!(cuts.given_up, [(3, 512, 1)], "a release counts nothing");
+        assert_eq!(cuts.release_held(), None);
+        cuts.held = Some(held(3, 512));
+        cuts.drop_held();
+        assert_eq!(cuts.given_up, [(3, 512, 2)]);
     }
 }

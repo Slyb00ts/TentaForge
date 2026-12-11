@@ -98,7 +98,12 @@ pub fn plane_of(
     source: &ResidentMetadataSource,
     kernel_stride: fn(Kind) -> usize,
 ) -> io::Result<Plane> {
-    let kind = match source.destination_encoding {
+    plane_of_kind(source, kind_of(source)?, kernel_stride)
+}
+
+/// The plane kind a record's destination encoding names (an MLX affine record's setting by [`affine_of`]).
+fn kind_of(source: &ResidentMetadataSource) -> io::Result<Kind> {
+    Ok(match source.destination_encoding {
         3 | 7 => Kind::Q4,
         4 | 8 => Kind::Q6,
         // `Q5_K` resident interleaved: the registry's code for `gguf-q5-k` in the ADR-0016 layout
@@ -116,7 +121,21 @@ pub fn plane_of(
                 "destination encoding {other} is not a resident matrix format"
             )));
         }
-    };
+    })
+}
+
+/// **[`plane_of`] for a record whose kind the caller knows**: a routed-stream plan's MLX affine plane whose pairs keep
+/// the release's own width ([`tenta_execution_artifact::AffineResident::with_header`]), which its step bytes alone do
+/// not name.
+///
+/// # Errors
+///
+/// As [`plane_of`].
+pub fn plane_of_kind(
+    source: &ResidentMetadataSource,
+    kind: Kind,
+    kernel_stride: fn(Kind) -> usize,
+) -> io::Result<Plane> {
     let columns = usize::try_from(source.destination_columns)
         .map_err(|_| invalid("a plane is wider than a usize can name".to_owned()))?;
     if columns == 0 || columns % kind.block_columns() != 0 {

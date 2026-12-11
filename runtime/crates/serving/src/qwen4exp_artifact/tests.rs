@@ -334,6 +334,7 @@ fn a_small_release_produces_checkpoint_form_metadata() {
         &tenta_execution_artifact::interleaved_format_recipes(),
         release_stride,
         &[StreamForm::LlamaCpp],
+        tenta_schedule::stream::StreamAffineHeaders::Widened,
     )
     .expect_err("the checkpoint form refused");
     assert!(refusal.to_string().contains("do not read"), "{refusal}");
@@ -421,6 +422,7 @@ fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
             tenta_execution_artifact::StreamForm::LlamaCpp,
             tenta_execution_artifact::StreamForm::Checkpoint,
         ],
+        tenta_schedule::stream::StreamAffineHeaders::Widened,
     )
     .expect("the plan");
     let parts = plan.stream.as_ref().expect("the stream parts");

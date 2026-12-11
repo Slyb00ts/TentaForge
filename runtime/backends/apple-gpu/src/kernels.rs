@@ -277,7 +277,15 @@ const DELTA_COLUMN_BLOCKS: usize = 4;
 /// count, a batch or a caller, so every row of every pass sums in one order.
 pub(crate) fn product_split(shape: GemvShape) -> usize {
     let format = shape.format();
-    let weight_bytes = shape.weight_bytes();
+    // an affine matrix is measured at its `f32`-header bytes, so the header width a release keeps its pairs in (the
+    // native-format rule) moves no row's order
+    let weight_bytes = match format {
+        BlockFormat::Affine(setting) => {
+            let wide = setting.with_header(tenta_execution_artifact::AffineScaleEncoding::F32);
+            shape.weight_bytes() / setting.step_bytes() * wide.step_bytes()
+        }
+        _ => shape.weight_bytes(),
+    };
     if let BlockFormat::Affine(setting) = format
         && weight_bytes > NAXD_SMALL_BYTES
         && AFFINE_ONE_ACCUMULATOR
@@ -342,6 +350,74 @@ pub(crate) const AFFINE_ONE_ACCUMULATOR: [(u32, AffineShapeClass); 2] = [
     (8, AffineShapeClass::ReducingBy(3)),
     (4, AffineShapeClass::ReducingBy(4)),
 ];
+
+/// **An affine kernel's pipelines, each built for the header width it reads** (function constant 0 of
+/// `kernels.metal`, [`affine_header`]'s code): the width is a constant of the code, so no step of a product reads it at
+/// run time (a runtime word cost Qwen4-35B-A3B's decode 1.2 ms a step). One entry a setting of the family, in its own
+/// order; the `f32` header at every group, the half widths only at the groups of at most 64 that keep one
+/// ([`tenta_schedule::stream::StreamAffineHeaders`]).
+pub(crate) struct ByHeader(Vec<[Option<MetalPipeline>; 3]>);
+
+impl ByHeader {
+    /// The family's pipelines: `names` each a function and the group its setting reads (`None` a function that reads
+    /// the group from its words, built for every header).
+    pub(crate) fn build(
+        device: &MetalDevice,
+        library: &crate::device::MetalLibrary,
+        names: impl IntoIterator<Item = (String, Option<usize>)>,
+    ) -> Result<Self, MetalError> {
+        let mut entries = Vec::new();
+        for (name, group) in names {
+            let mut entry: [Option<MetalPipeline>; 3] = [None, None, None];
+            for (code, slot) in entry.iter_mut().enumerate() {
+                if code == 0 || group.is_none_or(|group| group <= 64) {
+                    *slot = Some(device.pipeline_with(library, &name, &[code as u32])?);
+                }
+            }
+            entries.push(entry);
+        }
+        Ok(Self(entries))
+    }
+
+    /// The family with each pipeline kept only where it runs `threads` threads a threadgroup.
+    pub(crate) fn written_for(mut self, threads: usize) -> Self {
+        for slot in self.0.iter_mut().flatten() {
+            if slot
+                .as_ref()
+                .is_some_and(|pipeline| pipeline.max_threads_per_threadgroup() < threads)
+            {
+                *slot = None;
+            }
+        }
+        self
+    }
+
+    /// The pipeline of entry `index` built for `setting`'s header.
+    pub(crate) fn of(
+        &self,
+        index: usize,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> Option<&MetalPipeline> {
+        self.0
+            .get(index)?
+            .get(affine_header(setting) as usize)?
+            .as_ref()
+    }
+
+    /// [`Self::of`], refused by name where no pipeline reads the setting.
+    pub(crate) fn at(
+        &self,
+        kernel: &'static str,
+        index: usize,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> Result<&MetalPipeline, MetalError> {
+        self.of(index, setting)
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel,
+                reason: format!("no pipeline reads {setting:?}"),
+            })
+    }
+}
 
 /// The widths with a one-accumulator prompt product and decode tile (`nax_affine_gemm_one_b*`,
 /// `nax_decode_affine_one_b*`), in their order: the widths of [`AFFINE_ONE_ACCUMULATOR`].
@@ -618,14 +694,14 @@ impl ExpertOperands {
 /// **The pipeline of a prompt chunk's expert product over `stack`**: an MLX affine width and group's, refused for any
 /// other encoding.
 fn expert_prompt_pipeline<'a>(
-    pipelines: &'a [MetalPipeline],
+    pipelines: &'a ByHeader,
     stack: crate::stream_shape::ExpertStack,
     kernel: &'static str,
 ) -> Result<&'a MetalPipeline, MetalError> {
     match stack.format {
         BlockFormat::Affine(setting) => {
             crate::stream_shape::affine_expert_index(setting.bits(), setting.group())
-                .and_then(|index| pipelines.get(index))
+                .and_then(|index| pipelines.of(index, setting))
         }
         _ => None,
     }
@@ -706,27 +782,27 @@ struct MppKernels {
     /// A lone decode row's affine product in its own order, one pipeline a setting: the widths of
     /// [`tenta_execution_artifact::AFFINE_BITS`] in their order, each at the groups of
     /// [`tenta_execution_artifact::AFFINE_GROUPS`] in theirs ([`KernelSet::gemv_lone_row`]).
-    vec_decode_affine_lone_row: Vec<MetalPipeline>,
+    vec_decode_affine_lone_row: ByHeader,
     nax_decode_f16: MetalPipeline,
     nax_decode_f16_s16: MetalPipeline,
     /// The affine decode tile, one pipeline a width of [`tenta_execution_artifact::AFFINE_BITS`] in their order: split
     /// four ways and (`_s8`) eight.
-    nax_decode_affine: Vec<MetalPipeline>,
-    nax_decode_affine_s8: Vec<MetalPipeline>,
+    nax_decode_affine: ByHeader,
+    nax_decode_affine_s8: ByHeader,
     /// The one-accumulator affine decode tile (`nax_decode_affine_one_t`), one pipeline a width of
     /// [`AFFINE_ONE_BITS`] and group of `AFFINE_GROUPS`, the groups of a width side by side.
-    nax_decode_affine_one: Vec<MetalPipeline>,
+    nax_decode_affine_one: ByHeader,
     /// The affine prompt product (`nax_affine_gemm_t`), one pipeline a width and group: `AFFINE_BITS` by
     /// `AFFINE_GROUPS`, the groups of a width side by side.
-    nax_affine_gemm: Vec<MetalPipeline>,
+    nax_affine_gemm: ByHeader,
     /// The one-accumulator affine prompt product, laid out as [`Self::nax_decode_affine_one`].
-    nax_affine_gemm_one: Vec<MetalPipeline>,
+    nax_affine_gemm_one: ByHeader,
     /// A prompt chunk's grouped MLX affine expert products of the Stream program (`nax_expert_*_affine_prompt_*`), one
     /// pipeline a width and group in `crate::stream_shape::affine_expert_index`'s order.
-    nax_expert_gate_up_prompt: Vec<MetalPipeline>,
-    nax_expert_down_prompt: Vec<MetalPipeline>,
-    simd_expert_gate_up_prompt: Vec<MetalPipeline>,
-    simd_expert_down_prompt: Vec<MetalPipeline>,
+    nax_expert_gate_up_prompt: ByHeader,
+    nax_expert_down_prompt: ByHeader,
+    simd_expert_gate_up_prompt: ByHeader,
+    simd_expert_down_prompt: ByHeader,
     nax_decode_bf16: MetalPipeline,
     nax_decode_bf16_s16: MetalPipeline,
     nax_decode_mxfp4: MetalPipeline,
@@ -1100,6 +1176,18 @@ impl KernelSet {
         );
         let library = device.compile(&combined)?;
         let pipeline = |name: &str| device.pipeline(&library, name);
+        // a family `<stem>_b<bits>_g<group>` over `widths` by `AFFINE_GROUPS`, the groups of a width side by side
+        let by_header = |widths: &[u32], stem: &str| {
+            ByHeader::build(
+                device,
+                &library,
+                widths.iter().flat_map(|bits| {
+                    tenta_execution_artifact::AFFINE_GROUPS
+                        .iter()
+                        .map(move |group| (format!("{stem}_b{bits}_g{group}"), Some(*group)))
+                }),
+            )
+        };
         let mpp = {
             (|| -> Result<MppKernels, MetalError> {
                 let mut chunk = Vec::new();
@@ -1249,109 +1337,49 @@ impl KernelSet {
                     nax_decode_q40_s16: pipeline("nax_decode_q40_s16")?,
                     nax_decode_q40_f32: pipeline("nax_decode_q40_f32")?,
                     vec_decode_q40_lone_row: pipeline("vec_decode_q40_lone_row")?,
-                    vec_decode_affine_lone_row: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| {
-                                    format!("vec_decode_affine_lone_row_b{bits}_g{group}")
-                                })
-                        })
-                        .map(|name| pipeline(&name))
-                        .collect::<Result<_, _>>()?,
+                    vec_decode_affine_lone_row: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "vec_decode_affine_lone_row",
+                    )?,
                     nax_decode_q40_s16_f32: pipeline("nax_decode_q40_s16_f32")?,
                     nax_decode_f16: pipeline("nax_decode_f16")?,
                     nax_decode_f16_s16: pipeline("nax_decode_f16_s16")?,
-                    nax_decode_affine: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .map(|bits| pipeline(&format!("nax_decode_affine_b{bits}")))
-                        .collect::<Result<_, _>>()?,
-                    nax_decode_affine_s8: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .map(|bits| pipeline(&format!("nax_decode_affine_s8_b{bits}")))
-                        .collect::<Result<_, _>>()?,
-                    nax_affine_gemm: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| pipeline(&format!("nax_affine_gemm_b{bits}_g{group}")))
-                        .collect::<Result<_, _>>()?,
-                    nax_affine_gemm_one: AFFINE_ONE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| {
-                            pipeline(&format!("nax_affine_gemm_one_b{bits}_g{group}"))
-                        })
-                        .collect::<Result<_, _>>()?,
-                    nax_expert_gate_up_prompt: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| {
-                            pipeline(&format!(
-                                "nax_expert_gate_up_affine_prompt_bf16_b{bits}_g{group}"
-                            ))
-                        })
-                        .collect::<Result<_, _>>()?,
-                    nax_expert_down_prompt: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| {
-                            pipeline(&format!(
-                                "nax_expert_down_affine_prompt_bf16_b{bits}_g{group}"
-                            ))
-                        })
-                        .collect::<Result<_, _>>()?,
-                    simd_expert_gate_up_prompt: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| {
-                            pipeline(&format!(
-                                "simd_expert_gate_up_affine_prompt_b{bits}_g{group}"
-                            ))
-                        })
-                        .collect::<Result<_, _>>()?,
-                    simd_expert_down_prompt: tenta_execution_artifact::AFFINE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| {
-                            pipeline(&format!("simd_expert_down_affine_prompt_b{bits}_g{group}"))
-                        })
-                        .collect::<Result<_, _>>()?,
-                    nax_decode_affine_one: AFFINE_ONE_BITS
-                        .iter()
-                        .flat_map(|bits| {
-                            tenta_execution_artifact::AFFINE_GROUPS
-                                .iter()
-                                .map(move |group| (bits, group))
-                        })
-                        .map(|(bits, group)| {
-                            pipeline(&format!("nax_decode_affine_one_b{bits}_g{group}"))
-                        })
-                        .collect::<Result<_, _>>()?,
+                    nax_decode_affine: ByHeader::build(
+                        device,
+                        &library,
+                        tenta_execution_artifact::AFFINE_BITS
+                            .iter()
+                            .map(|bits| (format!("nax_decode_affine_b{bits}"), None)),
+                    )?,
+                    nax_decode_affine_s8: ByHeader::build(
+                        device,
+                        &library,
+                        tenta_execution_artifact::AFFINE_BITS
+                            .iter()
+                            .map(|bits| (format!("nax_decode_affine_s8_b{bits}"), None)),
+                    )?,
+                    nax_affine_gemm: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_affine_gemm",
+                    )?,
+                    nax_affine_gemm_one: by_header(&AFFINE_ONE_BITS, "nax_affine_gemm_one")?,
+                    nax_expert_gate_up_prompt: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_expert_gate_up_affine_prompt_bf16",
+                    )?,
+                    nax_expert_down_prompt: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_expert_down_affine_prompt_bf16",
+                    )?,
+                    simd_expert_gate_up_prompt: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "simd_expert_gate_up_affine_prompt",
+                    )?,
+                    simd_expert_down_prompt: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "simd_expert_down_affine_prompt",
+                    )?,
+                    nax_decode_affine_one: by_header(&AFFINE_ONE_BITS, "nax_decode_affine_one")?,
                     nax_decode_bf16: pipeline("nax_decode_bf16")?,
                     nax_decode_bf16_s16: pipeline("nax_decode_bf16_s16")?,
                     nax_decode_mxfp4: pipeline("nax_decode_mxfp4")?,
@@ -2966,15 +2994,7 @@ impl KernelSet {
             });
         }
         if let BlockFormat::Affine(setting) = shape.format() {
-            return self.gemv_nax_decode_affine(
-                shape,
-                setting.bits(),
-                setting.group() as u32,
-                tokens,
-                weights,
-                input,
-                output,
-            );
+            return self.gemv_nax_decode_affine(shape, setting, tokens, weights, input, output);
         }
         let simd_groups = self.decode_simd_groups(shape);
         self.gemv_nax_decode_spread(shape, tokens, simd_groups, weights, input, output)
@@ -2990,8 +3010,7 @@ impl KernelSet {
     fn gemv_nax_decode_affine<'a>(
         &'a self,
         shape: GemvShape,
-        bits: u32,
-        group: u32,
+        setting: tenta_execution_artifact::AffineResident,
         tokens: u32,
         weights: impl KernelInput<'a>,
         input: impl KernelInput<'a>,
@@ -3009,9 +3028,9 @@ impl KernelSet {
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
         if split == 1 {
-            return self
-                .gemv_nax_decode_affine_one(shape, bits, group, tokens, weights, input, output);
+            return self.gemv_nax_decode_affine_one(shape, setting, tokens, weights, input, output);
         }
+        let (bits, group) = (setting.bits(), setting.group() as u32);
         let width = tenta_execution_artifact::AFFINE_BITS
             .iter()
             .position(|known| *known == bits)
@@ -3020,8 +3039,13 @@ impl KernelSet {
                 reason: format!("an affine width of {bits} bits has no decode tile"),
             })?;
         let pipeline = match split {
-            NAXD_SPLIT => &mpp.nax_decode_affine[width],
-            NAXD_SPLIT_SMALL_AFFINE => &mpp.nax_decode_affine_s8[width],
+            NAXD_SPLIT => mpp
+                .nax_decode_affine
+                .at("gemv_nax_decode", width, setting)?,
+            NAXD_SPLIT_SMALL_AFFINE => {
+                mpp.nax_decode_affine_s8
+                    .at("gemv_nax_decode", width, setting)?
+            }
             other => {
                 return Err(MetalError::InvalidShape {
                     kernel: "gemv_nax_decode",
@@ -3059,6 +3083,7 @@ impl KernelSet {
                     bits,
                     group,
                     split as u32,
+                    affine_header(setting),
                 ])),
             ],
             [
@@ -3078,13 +3103,13 @@ impl KernelSet {
     fn gemv_nax_decode_affine_one<'a>(
         &'a self,
         shape: GemvShape,
-        bits: u32,
-        group: u32,
+        setting: tenta_execution_artifact::AffineResident,
         tokens: u32,
         weights: impl KernelInput<'a>,
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (bits, group) = (setting.bits(), setting.group() as u32);
         let refused = || MetalError::InvalidShape {
             kernel: "gemv_nax_decode",
             reason: format!(
@@ -3103,8 +3128,11 @@ impl KernelSet {
             .iter()
             .position(|known| *known == group as usize)
             .ok_or_else(refused)?;
-        let pipeline = &mpp.nax_decode_affine_one
-            [width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping];
+        let pipeline = mpp.nax_decode_affine_one.at(
+            "gemv_nax_decode",
+            width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
+            setting,
+        )?;
         if !shape.columns().is_multiple_of(128) {
             let product = GemmShape::new(shape.format(), tokens, shape.rows(), shape.columns())?
                 .with_group_shift(shape.group_shift())?;
@@ -3135,6 +3163,7 @@ impl KernelSet {
                     bits,
                     group,
                     1,
+                    affine_header(setting),
                 ])),
             ],
             [
@@ -3315,7 +3344,9 @@ impl KernelSet {
             at_least("weights", weights.byte_len(), shape.weight_bytes())?;
             at_least("input", input.byte_len(), shape.columns() as usize * 4)?;
             at_least("output", output.byte_len(), shape.rows() as usize * 4)?;
-            let pipeline = &mpp.vec_decode_affine_lone_row[index];
+            let pipeline =
+                mpp.vec_decode_affine_lone_row
+                    .at("vec_decode_affine_lone_row", index, setting)?;
             return Ok(MetalDispatch::checked(
                 pipeline,
                 vec![
@@ -3330,6 +3361,7 @@ impl KernelSet {
                         setting.bits(),
                         setting.group() as u32,
                         LONE_AFFINE_SPLIT,
+                        affine_header(setting),
                     ])),
                 ],
                 [(shape.rows() as usize).div_ceil(32), 1, 1],
@@ -5342,7 +5374,7 @@ impl KernelSet {
         } else {
             (&mpp.i8_block_gemm[format][1], 128)
         };
-        let [bits, group] = affine_setting(shape.format());
+        let [bits, group, header] = affine_setting(shape.format());
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -5358,6 +5390,7 @@ impl KernelSet {
                     shape.group_shift(),
                     bits,
                     group,
+                    header,
                 ])),
             ],
             [rows.div_ceil(64), (tokens as usize).div_ceil(tile), 1],
@@ -5629,7 +5662,13 @@ impl KernelSet {
             kernel: "nax_affine_gemm",
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
-        let [bits, group] = affine_setting(matrix.format());
+        let [bits, group, header] = affine_setting(matrix.format());
+        let BlockFormat::Affine(setting) = matrix.format() else {
+            return Err(MetalError::InvalidShape {
+                kernel: "nax_affine_gemm",
+                reason: format!("{:?} is no affine format", matrix.format()),
+            });
+        };
         let width = tenta_execution_artifact::AFFINE_BITS
             .iter()
             .position(|known| *known == bits)
@@ -5655,9 +5694,17 @@ impl KernelSet {
                         "an affine width of {bits} bits has no one-accumulator product"
                     ),
                 })?;
-            &mpp.nax_affine_gemm_one[one * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping]
+            mpp.nax_affine_gemm_one.at(
+                "nax_affine_gemm",
+                one * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
+                setting,
+            )?
         } else {
-            &mpp.nax_affine_gemm[width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping]
+            mpp.nax_affine_gemm.at(
+                "nax_affine_gemm",
+                width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
+                setting,
+            )?
         };
         at_least("weights", weights.byte_len(), matrix.weight_bytes())?;
         at_least(
@@ -5680,6 +5727,7 @@ impl KernelSet {
                     bits,
                     group,
                     self.product_split_of(matrix) as u32,
+                    header,
                 ])),
             ],
             [
@@ -5923,12 +5971,19 @@ pub(crate) fn i8_block_format(format: BlockFormat, columns: u32) -> Option<usize
     }
 }
 
-fn affine_setting(format: BlockFormat) -> [u32; 2] {
+/// `(bits, group, header)` of an affine format ([`affine_header`]), zero for every other.
+fn affine_setting(format: BlockFormat) -> [u32; 3] {
     match format {
-        BlockFormat::Affine(setting) => [setting.bits(), setting.group() as u32],
-        _ => [0, 0],
+        BlockFormat::Affine(setting) => [
+            setting.bits(),
+            setting.group() as u32,
+            affine_header(setting),
+        ],
+        _ => [0, 0, 0],
     }
 }
+
+pub(crate) use crate::stream_shape::affine_header;
 
 /// A kernel written for exactly `threads` threads per threadgroup, refused when its pipeline
 /// cannot run that many, so the refusal comes when the dispatch is made rather than at `run`.

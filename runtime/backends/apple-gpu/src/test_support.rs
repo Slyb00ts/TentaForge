@@ -85,9 +85,10 @@ fn run_with_half<'a>(
 pub(crate) use crate::kernels::accumulation_is_ordered;
 
 /// **The definition of a lone decode row's affine product** (`vec_decode_affine_lone_row_b<bits>`, the exception of
-/// 2026-12-05 widened to the MLX affine step on 2026-12-07): `weights` in the affine resident layout (128-wide steps, a
-/// step a header of one `(scale, bias)` pair of `f32` a group then its chunks of eight codes, even chunks before odd,
-/// rows in groups of 32), `rows × columns`, against one row of `f32` activations. A row's steps are shared out to
+/// 2026-12-05 widened to the MLX affine step on 2026-12-07): `weights` in the affine resident layout of `setting`
+/// (128-wide steps, a step a header of one `(scale, bias)` pair a group in the setting's header width, each widened
+/// exactly to `f32`, then its chunks of eight codes, even chunks before odd, rows in groups of 32), `rows × columns`,
+/// against one row of `f32` activations. A row's steps are shared out to
 /// `LONE_AFFINE_SPLIT` partial sums, step `b` to sum `b % LONE_AFFINE_SPLIT`, in increasing order; in a step, for each
 /// scale group in column order, `qx` is one `fma` chain from +0.0 over the group's activations against their codes in
 /// column order, `xs` the activations added one after another from +0.0, and the sum becomes
@@ -96,17 +97,18 @@ pub(crate) fn lone_row_affine_oracle(
     weights: &[u8],
     rows: usize,
     columns: usize,
-    bits: u32,
-    group: usize,
+    setting: tenta_execution_artifact::AffineResident,
     input: &[f32],
 ) -> Vec<f32> {
+    let (bits, group) = (setting.bits(), setting.group());
     let split = crate::kernels::LONE_AFFINE_SPLIT as usize;
     let steps = columns / 128;
     let groups_per_step = 128 / group;
-    let header = 8 * groups_per_step;
-    let step_bytes = header + 16 * bits as usize;
+    let header = setting.header_bytes();
+    let width = setting.header().width();
+    let step_bytes = setting.step_bytes();
     let mask = (1_u64 << bits) - 1;
-    let word = |at: usize| f32::from_le_bytes(weights[at..at + 4].try_into().expect("four bytes"));
+    let word = |at: usize| affine_header_value(setting, &weights[at..at + width]);
     (0..rows)
         .map(|row| {
             let mut partial = vec![0.0_f32; split];
@@ -130,7 +132,8 @@ pub(crate) fn lone_row_affine_oracle(
                                 xs += value;
                             }
                         }
-                        *sum = word(at + 8 * g).mul_add(qx, word(at + 8 * g + 4).mul_add(xs, *sum));
+                        let pair = at + 2 * width * g;
+                        *sum = word(pair).mul_add(qx, word(pair + width).mul_add(xs, *sum));
                     }
                 }
             }
@@ -139,6 +142,59 @@ pub(crate) fn lone_row_affine_oracle(
                 .fold(partial[0], |total, value| total + value)
         })
         .collect()
+}
+
+/// **A header value of an affine step as `f32`**: `bytes` one scale or bias in `setting`'s header width, widened
+/// exactly (an `f32` as stored, a `BF16` as the top half of an `f32`, an `F16` by its own value).
+pub(crate) fn affine_header_value(
+    setting: tenta_execution_artifact::AffineResident,
+    bytes: &[u8],
+) -> f32 {
+    let bits = bytes
+        .iter()
+        .rev()
+        .fold(0_u32, |value, byte| value << 8 | u32::from(*byte));
+    setting.header().value(bits)
+}
+
+/// **Writes group `g`'s `(scale, bias)` into the header of the affine step `step`** in `setting`'s header width and
+/// answers the two values as a reader widens them: an `f32` as given, a half rounded toward zero (`BF16` its top
+/// sixteen bits; `F16` its sign, rebiased exponent and top ten mantissa bits, or below F16's normals its subnormal).
+pub(crate) fn write_affine_pair(
+    setting: tenta_execution_artifact::AffineResident,
+    step: &mut [u8],
+    g: usize,
+    (scale, bias): (f32, f32),
+) -> (f32, f32) {
+    let width = setting.header().width();
+    let half = |value: f32| -> u16 {
+        let bits = value.to_bits();
+        match setting.header() {
+            tenta_execution_artifact::AffineScaleEncoding::Bf16 => (bits >> 16) as u16,
+            _ => {
+                let sign = ((bits >> 16) & 0x8000) as u16;
+                let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                assert!(exponent < 31, "{value} is past F16's range");
+                if exponent < 1 {
+                    // a subnormal F16: the magnitude in units of 2^-24, rounded toward zero
+                    sign | (value.abs() * 16_777_216.0) as u16
+                } else {
+                    sign | ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+                }
+            }
+        }
+    };
+    let mut kept = [0.0_f32; 2];
+    for (at, value) in [scale, bias].into_iter().enumerate() {
+        let to = 2 * width * g + width * at;
+        if width == 4 {
+            step[to..to + 4].copy_from_slice(&value.to_le_bytes());
+        } else {
+            step[to..to + 2].copy_from_slice(&half(value).to_le_bytes());
+        }
+        kept[at] = affine_header_value(setting, &step[to..to + width]);
+    }
+    (kept[0], kept[1])
 }
 
 /// **The definition of a lone decode row's `Q4_0` product** (`vec_decode_q40_lone_row`, the owner's exception of

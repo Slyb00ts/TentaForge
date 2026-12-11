@@ -2591,7 +2591,10 @@ impl HybridEngine {
                             expert_operands,
                         )
                     })?;
-                } else if one_row && gate_stack.is_affine() && gate_stack.pairs_with(up_stack) {
+                } else if one_row
+                    && gate_stack.pairs_with(up_stack)
+                    && matches!(gate_stack.format, BlockFormat::Affine(setting) if sk.gate_up_one_row_serves(setting))
+                {
                     // a pass of one row: each work item one slot, the gate's and the up's partial sums on SIMD groups
                     // of their own (`stream_expert_gate_up_one_row_affine`, the grouped kernel's words)
                     batch.encode(move |set| {
@@ -3041,9 +3044,10 @@ impl HybridEngine {
                 None => return Ok(false),
             }
         }
-        if planes
-            .iter()
-            .any(|plane| plane.setting != planes[0].setting || plane.columns != planes[0].columns)
+        if !sk.lone_rows_serve(planes[0].setting).0
+            || planes.iter().any(|plane| {
+                plane.setting != planes[0].setting || plane.columns != planes[0].columns
+            })
         {
             return Ok(false);
         }
@@ -3086,7 +3090,7 @@ impl HybridEngine {
         ) else {
             return Ok(false);
         };
-        if plane != up_plane {
+        if plane != up_plane || !sk.lone_rows_serve(plane.setting).1 {
             return Ok(false);
         }
         let (gate, up) = (self.weights(arena, gate)?, self.weights(arena, up)?);

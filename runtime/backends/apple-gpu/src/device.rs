@@ -725,7 +725,8 @@ impl MetalDevice {
     }
 
     /// A compute pipeline for `function` of `library`. The kernels of this backend assume 32-lane
-    /// SIMD groups, so a pipeline of any other width is refused.
+    /// SIMD groups, so a pipeline of any other width is refused. A function that declares function
+    /// constants is built with none set (each reads its own fallback; `pipeline_with` sets them).
     pub fn pipeline(
         &self,
         library: &MetalLibrary,
@@ -735,6 +736,9 @@ impl MetalDevice {
             .library
             .function(function)
             .ok_or_else(|| MetalError::MissingFunction(function.to_owned()))?;
+        if compiled.has_constants() {
+            return self.pipeline_with(library, function, &[]);
+        }
         self.pipeline_of(function, &compiled)
     }
 

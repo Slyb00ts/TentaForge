@@ -685,11 +685,15 @@ fn a_small_image_of_each_form_lands_in_the_programs_arena() {
         match form {
             StreamForm::LlamaCpp => assert_eq!(kinds, (Kind::Q4, Kind::Q4)),
             StreamForm::Checkpoint => {
-                let setting = |bits, group| {
-                    Kind::Affine(
-                        tenta_execution_artifact::AffineResident::new(bits, group)
-                            .expect("a setting"),
-                    )
+                // the release's own `BF16` pairs where the group keeps them (at most 64), `f32` past it
+                let setting = |bits, group: usize| {
+                    let setting = tenta_execution_artifact::AffineResident::new(bits, group)
+                        .expect("a setting");
+                    Kind::Affine(if group <= 64 {
+                        setting.with_header(tenta_execution_artifact::AffineScaleEncoding::Bf16)
+                    } else {
+                        setting
+                    })
                 };
                 assert_eq!(kinds, (setting(4, 64), setting(4, 128)));
                 assert_eq!(

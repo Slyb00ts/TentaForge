@@ -7,7 +7,7 @@
 //              recipes, or its place in the vector arena as the value a kernel reads, a merged pair cut into the planes
 //              the mixed layer names and a split pair joined where the engine reads one plane, and the stream's gated
 //              residual reads, the shared expert and the n-gram layer beside them.
-// Example: let plan = stream_plan(&metadata, &recipes, kernel_block_bytes, &[StreamForm::LlamaCpp])?;
+// Example: let plan = stream_plan(&metadata, &recipes, kernel_block_bytes, &[StreamForm::LlamaCpp], StreamAffineHeaders::Widened)?;
 // =============================================================================
 
 //! **The file's bytes arrive as the metadata places them** (row-major, as stored) and an engine whose products read
@@ -41,7 +41,7 @@ use tenta_execution_artifact::{
 };
 use tenta_ngram::{AffineParameter, RowEncoding};
 
-use crate::dense::{affine_of, plane_of};
+use crate::dense::{plane_of, plane_of_kind};
 use crate::manifest::ArenaSource;
 use crate::mixed::{Layer, MixedPlan, RoutedLayer};
 use crate::plane::{Kind, Plane};
@@ -65,13 +65,26 @@ pub enum StreamTarget {
     },
 }
 
+/// **The width an MLX affine plane's `(scale, bias)` pairs land in**: the engine's, as its kernels read them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamAffineHeaders {
+    /// Every pair widened to `f32` exactly (the resident layout's default).
+    Widened,
+    /// Each pair in the release's own width (the native-format rule): a `BF16` or `F16` release's pairs as stored,
+    /// an `F32` release's as `f32`; at a group of 128 every pair `f32` (a half header there would take the `f32` one's
+    /// eight bytes once its codes are aligned).
+    AsStored,
+}
+
 /// **An MLX affine matrix's scales and biases** beside its codes: each `(source, (first byte, bytes))` of the rows the
-/// destination reads, and their encoding (`F32`, `BF16` or `F16`).
+/// destination reads, their encoding (`F32`, `BF16` or `F16`) and, for a plane, the resident layout they land in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamParameters {
     pub scales: (u32, (u64, u64)),
     pub biases: (u32, (u64, u64)),
     pub encoding: u32,
+    /// The plane's layout (its setting and header width); `None` for a vector, which lands as `f32` values.
+    pub resident: Option<AffineResident>,
 }
 
 /// **One destination**: a source (or rows of one) and where it lands.
@@ -177,6 +190,7 @@ struct Placer<'a> {
     form: StreamForm,
     recipes: &'a [ResidentFormatRecipe],
     kernel_stride: fn(Kind) -> usize,
+    headers: StreamAffineHeaders,
     arena: u64,
     vectors: u64,
     destinations: Vec<StreamDestination>,
@@ -237,6 +251,7 @@ impl<'a> Placer<'a> {
             scales: part(affine.scales)?,
             biases: part(affine.biases)?,
             encoding: affine.parameter,
+            resident: None,
         })
     }
 
@@ -347,9 +362,44 @@ impl<'a> Placer<'a> {
         let mut whole: Option<ResidentMetadataSource> = None;
         let (mut stored_total, mut real_total) = (0_u64, 0_u64);
         let mut experts = None;
+        let mut plane_layout: Option<AffineResident> = None;
         for (at, (tensor, rows)) in parts.iter().enumerate() {
             let resolved = self.resolve(tensor)?;
-            let recipe = self.recipe(tensor, &resolved)?;
+            let mut recipe = self.recipe(tensor, &resolved)?;
+            // an affine plane's layout: its setting, its pairs in the width the engine keeps them
+            let layout = match &resolved.affine {
+                Some(affine) => {
+                    // a half header keeps its step on whole 8-byte words only at groups of at most 64 (at 128 its four
+                    // bytes would be the `f32` header's eight once aligned, so it saves nothing there and is widened)
+                    let header = match self.headers {
+                        StreamAffineHeaders::AsStored if affine.group <= 64 => {
+                            scale_encoding(affine.parameter)
+                        }
+                        _ => AffineScaleEncoding::F32,
+                    };
+                    let layout = usize::try_from(affine.group)
+                        .ok()
+                        .and_then(|group| AffineResident::new(affine.bits, group).ok())
+                        .ok_or_else(|| invalid(format!("{} names no MLX setting", tensor.name)))?
+                        .with_header(header);
+                    recipe.block_bytes = u32::try_from(layout.step_bytes())
+                        .map_err(|_| invalid("a step past 32 bits".to_owned()))?;
+                    recipe.scale_prefix_bytes = u32::try_from(layout.header_bytes())
+                        .map_err(|_| invalid("a header past 32 bits".to_owned()))?;
+                    Some(layout)
+                }
+                None => None,
+            };
+            match (&plane_layout, at) {
+                (_, 0) => plane_layout = layout,
+                (held, _) if *held != layout => {
+                    return Err(invalid(format!(
+                        "{} is not in the affine layout of the record before it; the plan reads them as one plane",
+                        tensor.name
+                    )));
+                }
+                _ => {}
+            }
             match &shared {
                 Some((first, k)) if *first != recipe || *k != tensor.k => {
                     return Err(invalid(format!(
@@ -425,7 +475,10 @@ impl<'a> Placer<'a> {
             record.destination_row_padding = narrow(&tensor.name, stored - real)?;
             record.destination_block_bytes = recipe.block_bytes;
             let parameters = match &resolved.affine {
-                Some(affine) => Some(self.parameters(tensor, affine, all_rows, (first, last))?),
+                Some(affine) => Some(StreamParameters {
+                    resident: layout,
+                    ..self.parameters(tensor, affine, all_rows, (first, last))?
+                }),
                 None => None,
             };
             if whole.is_none() {
@@ -450,7 +503,10 @@ impl<'a> Placer<'a> {
         whole.destination_rows = narrow(&name, stored_total)?;
         whole.destination_groups = narrow(&name, real_total.div_ceil(32))?;
         whole.destination_row_padding = narrow(&name, stored_total - real_total)?;
-        let mut plane = plane_of(&whole, self.kernel_stride)?;
+        let mut plane = match plane_layout {
+            Some(layout) => plane_of_kind(&whole, Kind::Affine(layout), self.kernel_stride)?,
+            None => plane_of(&whole, self.kernel_stride)?,
+        };
         if let Some(rows_each) = experts {
             // one expert's plane; `bytes` the whole stack (the routed block reads expert `e` at `e` planes past it)
             plane.rows =
@@ -542,7 +598,8 @@ fn in_prediction_block(name: &str, layers: usize) -> bool {
 
 /// **The mixed plan of a routed-stream member kept as stored**: the shared tensor list, in the form the stream block
 /// records (llama.cpp's where the metadata carries no block), placed by the engine's `recipes` (one a source encoding,
-/// or an MLX affine setting, the engine keeps a matrix in) at its `kernel_stride`.
+/// or an MLX affine setting, the engine keeps a matrix in) at its `kernel_stride`, an MLX affine plane's pairs in
+/// `headers`' width.
 ///
 /// # Errors
 ///
@@ -555,6 +612,7 @@ pub fn stream_plan(
     recipes: &[ResidentFormatRecipe],
     kernel_stride: fn(Kind) -> usize,
     reads: &[StreamForm],
+    headers: StreamAffineHeaders,
 ) -> io::Result<MixedPlan> {
     if metadata.schedule_class != STREAM_SCHEDULE_CLASS {
         return Err(invalid(format!(
@@ -586,6 +644,7 @@ pub fn stream_plan(
         form,
         recipes,
         kernel_stride,
+        headers,
         arena: 0,
         vectors: 0,
         destinations: Vec::new(),
@@ -999,7 +1058,9 @@ fn relay(destination: &StreamDestination, parts: &[Vec<u8>]) -> io::Result<Strea
                     };
                     tenta_execution_artifact::write_affine_resident(
                         &AffineSource {
-                            layout: affine_of(record)?,
+                            layout: parameters.resident.ok_or_else(|| {
+                                invalid(format!("{} names no affine layout", record.name))
+                            })?,
                             rows: narrow(record.destination_rows)?
                                 - narrow(record.destination_row_padding)?,
                             columns: narrow(record.destination_columns)?,
@@ -1179,6 +1240,7 @@ mod tests {
             scales: (1, (0, 4)),
             biases: (2, (0, 4)),
             encoding: STREAM_GGUF_BF16,
+            resident: None,
         };
         let values = landed(
             &vector(encoding, 128, StreamVectorRead::AsStored, Some(parameters)),
