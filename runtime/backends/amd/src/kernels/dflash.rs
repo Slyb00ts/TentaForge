@@ -525,8 +525,9 @@ pub type SelectorRows = (Vec<u32>, Vec<f32>, Vec<f32>);
 pub const SELECTOR_TOP_K: usize = 16;
 
 /// **A DFlash 2 drafter's candidate selector**: its hidden projection on the card, its codebooks
-/// in host memory, and the host-visible buffers a draft pass leaves its candidates in.
-struct Selector {
+/// in host memory, and the host-visible buffers a draft pass leaves its candidates in. Shared by this
+/// drafter and the shared drafter of `kernels::gemma4::dflash` (Qwen4-35B-A3B's DFlash 2 drafter).
+pub(crate) struct Selector {
     projection: Plane,
     rank: usize,
     /// **The image's host tables, as the load wrote them**: both `BF16 [vocabulary, rank]`
@@ -1503,47 +1504,7 @@ impl DFlashDrafter {
         let mut negative_zero = device(native, sizes.negative_zero)?;
         let words = negative_zero.size() / 4;
         negative_zero.write(0, &NEGATIVE_ZERO_BITS.to_le_bytes().repeat(words))?;
-        let selector = match shape.selector {
-            None => None,
-            Some(selector) => {
-                if selector.top_k != SELECTOR_TOP_K {
-                    return Err(refused(format!(
-                        "a selector of top {}; the program answers {SELECTOR_TOP_K}",
-                        selector.top_k
-                    )));
-                }
-                let codebook = |kind: DFlashTable| -> io::Result<std::ops::Range<usize>> {
-                    let placed = layout
-                        .placed_table(kind)
-                        .map_err(|error| refused(error.to_string()))?;
-                    let start = placed.offset - layout.device_bytes();
-                    let range = start..start + placed.bytes();
-                    let words = shape.vocabulary as usize * selector.rank;
-                    if tables.get(range.clone()).is_none() || placed.bytes() != 2 * words {
-                        return Err(refused(
-                            "a codebook is not BF16 [vocabulary, rank] inside the host tables",
-                        ));
-                    }
-                    Ok(range)
-                };
-                let predecessor = codebook(DFlashTable::PredecessorCodebook)?;
-                let successor = codebook(DFlashTable::SuccessorCodebook)?;
-                let slices = selector_slices(shape.vocabulary as usize);
-                Some(Selector {
-                    slices,
-                    partial_indices: host(native, (rows * slices * SELECTOR_TOP_K * 4) as u64)?,
-                    partial_values: host(native, (rows * slices * SELECTOR_TOP_K * 4) as u64)?,
-                    projection: q8_plane(&layout, DFlashMatrix::SelectorProjection, 0)?,
-                    rank: selector.rank,
-                    tables,
-                    predecessor,
-                    successor,
-                    hidden: host(native, (rows * selector.rank * 4) as u64)?,
-                    indices: host(native, (rows * SELECTOR_TOP_K * 4) as u64)?,
-                    values: host(native, (rows * SELECTOR_TOP_K * 4) as u64)?,
-                })
-            }
-        };
+        let selector = Selector::load(native, &layout, &shape, tables, rows)?;
         Ok(Self {
             shape,
             weights,
@@ -3064,13 +3025,7 @@ impl DFlashDrafter {
                     b.logits.va()
                 }
             };
-            let mut projected = gemm(
-                &selector.projection,
-                selector.hidden.va(),
-                b.tile.va(),
-                base,
-                compact,
-            )?;
+            let mut projected = selector.projection_plan(b.tile.va(), base, compact)?;
             projected.barrier = false;
             plan.push(projected);
             if split.is_some() {
@@ -3081,37 +3036,10 @@ impl DFlashDrafter {
                 });
             }
             let scanned = requests.len() * want;
-            let top = |indices: u64, values: u64, rows: usize, input: u64, count: usize| Dispatch {
-                program: Program::F32Top16,
-                barrier: true,
-                workgroups: rows as u32,
-                arguments: vec![
-                    (0, indices),
-                    (8, values),
-                    (16, input),
-                    (24, (count as u64) | ((count as u64) << 32)),
-                ],
-            };
-            if selector.slices == 1 {
-                plan.push(top(
-                    selector.indices.va(),
-                    selector.values.va(),
-                    scanned,
-                    logits,
-                    vocabulary,
-                ));
-            } else {
-                // Each slice's sixteen, every slice of every row a workgroup; then each row's
-                // sixteen of its slices' candidates — on the host, which reads the slices'
-                // candidates anyway (TF-P02-095 S28, [`merge_slices`]).
-                plan.push(top(
-                    selector.partial_indices.va(),
-                    selector.partial_values.va(),
-                    scanned * selector.slices,
-                    logits,
-                    vocabulary / selector.slices,
-                ));
-            }
+            // Each slice's sixteen, every slice of every row a workgroup; then each row's sixteen of
+            // its slices' candidates — on the host, which reads the slices' candidates anyway
+            // (TF-P02-095 S28, [`merge_slices`]).
+            plan.push(selector.top_plan(logits, scanned, vocabulary));
             if let Some(trace) = &self.trace {
                 plan.push(copy(
                     trace.logits.va(),
@@ -3320,6 +3248,101 @@ pub(crate) fn row_top(row: &[f32]) -> Option<[usize; SELECTOR_TOP_K]> {
 }
 
 impl Selector {
+    /// **The selector of `shape`** (`None` for a drafter without one), its codebooks read in place in the image's host
+    /// `tables` laid out by `layout`, and host-visible buffers for `rows` proposal rows.
+    ///
+    /// # Errors
+    /// A selector of another width than the program's sixteen, a codebook that is not `BF16 [vocabulary, rank]` inside
+    /// the tables, or an allocation refused.
+    pub(crate) fn load(
+        native: &NativeContext,
+        layout: &DFlashLayout,
+        shape: &DFlashShape,
+        tables: Vec<u8>,
+        rows: usize,
+    ) -> io::Result<Option<Self>> {
+        let Some(selector) = shape.selector else {
+            return Ok(None);
+        };
+        if selector.top_k != SELECTOR_TOP_K {
+            return Err(refused(format!(
+                "a selector of top {}; the program answers {SELECTOR_TOP_K}",
+                selector.top_k
+            )));
+        }
+        let codebook = |kind: DFlashTable| -> io::Result<std::ops::Range<usize>> {
+            let placed = layout
+                .placed_table(kind)
+                .map_err(|error| refused(error.to_string()))?;
+            let start = placed.offset - layout.device_bytes();
+            let range = start..start + placed.bytes();
+            let words = shape.vocabulary as usize * selector.rank;
+            if tables.get(range.clone()).is_none() || placed.bytes() != 2 * words {
+                return Err(refused(
+                    "a codebook is not BF16 [vocabulary, rank] inside the host tables",
+                ));
+            }
+            Ok(range)
+        };
+        let predecessor = codebook(DFlashTable::PredecessorCodebook)?;
+        let successor = codebook(DFlashTable::SuccessorCodebook)?;
+        let slices = selector_slices(shape.vocabulary as usize);
+        Ok(Some(Self {
+            slices,
+            partial_indices: host(native, (rows * slices * SELECTOR_TOP_K * 4) as u64)?,
+            partial_values: host(native, (rows * slices * SELECTOR_TOP_K * 4) as u64)?,
+            projection: q8_plane(layout, DFlashMatrix::SelectorProjection, 0)?,
+            rank: selector.rank,
+            tables,
+            predecessor,
+            successor,
+            hidden: host(native, (rows * selector.rank * 4) as u64)?,
+            indices: host(native, (rows * SELECTOR_TOP_K * 4) as u64)?,
+            values: host(native, (rows * SELECTOR_TOP_K * 4) as u64)?,
+        }))
+    }
+
+    /// **The projection of the proposal rows' half tile `tile`** (`compact` rows, a power of two of whole tiles) into
+    /// the selector's hidden rows, the image at `base`.
+    ///
+    /// # Errors
+    /// A product the plane refuses.
+    pub(crate) fn projection_plan(
+        &self,
+        tile: u64,
+        base: u64,
+        compact: usize,
+    ) -> io::Result<Dispatch> {
+        gemm(&self.projection, self.hidden.va(), tile, base, compact)
+    }
+
+    /// **The top sixteen of each of `scanned` rows of `logits`** (`vocabulary` columns a row), into the selector's
+    /// candidates: one scan a row, or each slice's sixteen where the row is cut into slices ([`merge_slices`] then
+    /// keeps a row's sixteen on the host).
+    pub(crate) fn top_plan(&self, logits: u64, scanned: usize, vocabulary: usize) -> Dispatch {
+        let top = |indices: u64, values: u64, rows: usize, count: usize| Dispatch {
+            program: Program::F32Top16,
+            barrier: true,
+            workgroups: rows as u32,
+            arguments: vec![
+                (0, indices),
+                (8, values),
+                (16, logits),
+                (24, (count as u64) | ((count as u64) << 32)),
+            ],
+        };
+        if self.slices == 1 {
+            top(self.indices.va(), self.values.va(), scanned, vocabulary)
+        } else {
+            top(
+                self.partial_indices.va(),
+                self.partial_values.va(),
+                scanned * self.slices,
+                vocabulary / self.slices,
+            )
+        }
+    }
+
     /// **Each of the first `rows` proposal rows' sixteen candidates**, as vocabulary indices, and
     /// their logits: a sliced row's positions among its slices' candidates turned back into the
     /// indices they name.
@@ -3423,7 +3446,7 @@ impl Selector {
     /// at temperature zero): at each proposal row, the candidate whose logit plus
     /// `Σ_r pred[previous][r] · h[r] · succ[candidate][r]` is largest, the first in the program's
     /// order among equals, becomes the next token and the next row's predecessor.
-    fn walk(
+    pub(crate) fn walk(
         &self,
         requests: &[DraftRequest],
         want: usize,
@@ -3877,7 +3900,7 @@ fn conv_coefficients(
 }
 
 /// One side of a drafter convolution: `side` 0 is the one before the mixer or MLP, 1 the one after.
-fn conv(
+pub(crate) fn conv(
     output: u64,
     input: u64,
     weights: u64,

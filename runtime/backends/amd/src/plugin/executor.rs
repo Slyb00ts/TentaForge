@@ -7911,6 +7911,76 @@ fn lend_dspine(
     ))
 }
 
+/// **The shared DFlash 2 drafter of `dir`** (a reference export's `config.json` and `model.safetensors`, converted as the
+/// server converts it, `DFlashImage::convert_dflash2`) loaded beside `target`'s mixed engine as the drafter load seals it
+/// (`kernels::gemma4::dflash::Gemma4Drafter`, its image on the target's card and its codebooks in host memory), for
+/// `seats` seats over a window of `window` positions. Answers its seat context and its shape.
+#[cfg(test)]
+pub(crate) fn load_shared_dflash_for_a_test(
+    target: &SeatContextRepr,
+    dir: &std::path::Path,
+    seats: usize,
+    window: usize,
+) -> std::io::Result<(SeatContextRepr, tenta_execution_artifact::DFlashShape)> {
+    let config = std::fs::read(dir.join("config.json"))?;
+    let weights = std::fs::read(dir.join("model.safetensors"))?;
+    let image = tenta_serving::dflash::DFlashImage::convert_dflash2(&config, &weights, 16)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    drop(weights);
+    let mut guard = backend();
+    let record = guard
+        .workspaces
+        .get(&target.workspace.0.raw)
+        .map(|record| (record.device, record.security, record.policy))
+        .ok_or_else(|| std::io::Error::other("no such workspace"))?;
+    let model = guard
+        .models
+        .get_mut(&target.model.0.raw)
+        .ok_or_else(|| std::io::Error::other("no such model"))?;
+    let resident::ResidentEngine::Mixed(engine) = model.last_stage_for_a_test() else {
+        return Err(std::io::Error::other("not the mixed engine"));
+    };
+    let card = engine.card().clone();
+    // (a capture of the drafter load's prompt pass, as wide as any of this engine's)
+    let rows = crate::kernels::precision::FP8_PROMPT_PASS;
+    let (on_card, tables) = image.bytes.split_at(image.layout.device_bytes());
+    let mut on = crate::memory::MemoryBuffer::allocate(
+        &card,
+        crate::kernels::qwen::allocation_bytes(on_card.len() as u64),
+        crate::memory::MemoryKind::DeviceData,
+    )?;
+    on.hold_as(crate::memory::ChargedAs::Weights);
+    on.write(0, on_card)?;
+    let drafter = crate::kernels::gemma4::dflash::Gemma4Drafter::new(
+        &card,
+        image.shape.clone(),
+        (std::rc::Rc::new(on), tables.to_vec()),
+        (seats, window, rows),
+    )?;
+    let (raw, generation) = guard.raw();
+    guard.drafters.insert(
+        raw,
+        resident::LoadedDrafter {
+            device: record.0,
+            physical: u64::from(card.gpu_id()),
+            snapshot: ContentHashRepr::ZERO,
+            shape: resident::ResidentDrafterShape::DFlash(image.shape.clone()),
+            drafter: None,
+            gemma4: Some(Box::new(drafter)),
+        },
+    );
+    let device = DeviceHandle::new(record.0, generation);
+    let workspace = guard.workspace_for_a_test(device, raw, record.1, record.2);
+    Ok((
+        SeatContextRepr {
+            model: ModelHandle::new(raw, generation),
+            workspace,
+            ..*target
+        },
+        image.shape,
+    ))
+}
+
 /// **Every card of model `raw`, as a split drafter leaves it**: `(whether it drafts with a split rank,
 /// whether it keeps one detached, its free bytes now)`, in rank order.
 #[cfg(test)]

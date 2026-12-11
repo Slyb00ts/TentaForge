@@ -6090,6 +6090,29 @@ impl LoadedModel {
         Ok(())
     }
 
+    /// **Whether the shared DFlash 2 drafter can attach to this model**: a routed stream whole on one card (no span, no
+    /// group, no member), the drafter not lent elsewhere, and the engine's own checks
+    /// (`ScheduleEngine::shared_drafter_refusal`).
+    fn admit_stream_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
+        let lent = drafter
+            .gemma4
+            .as_deref()
+            .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
+        if self.spanned() || self.tensor || self.member.is_some() || self.member_link.is_some() {
+            return Err(stream_drafter_refused());
+        }
+        let ResidentEngine::Mixed(engine) = self.drafting_engine() else {
+            return Err(stream_drafter_refused());
+        };
+        match engine.shared_drafter_refusal(lent) {
+            None => Ok(()),
+            Some(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                Err(AmdPluginRefusal::DrafterSeatsHeld)
+            }
+            Some(error) => Err(verify_refusal(&error)),
+        }
+    }
+
     pub fn admit_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
         self.admit_vocabulary_head()?;
         self.admit_unfenced()?;
@@ -6101,6 +6124,9 @@ impl LoadedModel {
         }
         if drafts_in_gemma4(drafter) {
             return self.admit_gemma4_drafter(drafter);
+        }
+        if drafts_in_the_stream(drafter) {
+            return self.admit_stream_drafter(drafter);
         }
         let ResidentEngine::Mixed(engine) = self.drafting_engine() else {
             return Err(AmdPluginRefusal::VerifyRefused(
@@ -6165,6 +6191,30 @@ impl LoadedModel {
             return engine
                 .attach_gemma4_dflash(lent)
                 .map_err(|error| verify_refusal(&error));
+        }
+        if drafts_in_the_stream(drafter) {
+            self.admit_stream_drafter(drafter)?;
+            let lent = drafter
+                .gemma4
+                .take()
+                .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
+            let ResidentEngine::Mixed(engine) = self.last_stage() else {
+                drafter.gemma4 = Some(lent);
+                return Err(stream_drafter_refused());
+            };
+            engine
+                .attach_shared_drafter(lent)
+                .map_err(|(error, returned)| {
+                    drafter.gemma4 = Some(returned);
+                    if error.kind() == io::ErrorKind::ResourceBusy {
+                        AmdPluginRefusal::DrafterSeatsHeld
+                    } else {
+                        verify_refusal(&error)
+                    }
+                })?;
+            // the card verifies with a shadow now
+            self.set_group_drafts(true);
+            return Ok(());
         }
         let shipped = match drafter.drafter.as_deref() {
             Some(lent) => self.shipped_captures(lent.target_layers())?,
@@ -6577,6 +6627,11 @@ impl LoadedModel {
         {
             return DetachedDrafter::Gemma4(drafter);
         }
+        if let ResidentEngine::Mixed(engine) = self.last_stage()
+            && let Some(drafter) = engine.detach_shared_drafter()
+        {
+            return DetachedDrafter::Gemma4(drafter);
+        }
         let detached = match self.last_stage() {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
@@ -6868,6 +6923,31 @@ impl LoadedModel {
             ResidentEngine::PostNorm(_) => Err(post_norm_refused("drafter")),
             ResidentEngine::Mixed(engine) => {
                 let position = engine.folded_positions(crate::kernels::chunk::Seat::admitted(seat));
+                // **the shared DFlash 2 drafter** (`kernels::schedule::shared_drafter`): a seat whose context does not
+                // stand at its position proposes nothing, the empty answer
+                if engine.drafts_shared() {
+                    if engine
+                        .lacks_verify_shadow(seat)
+                        .map_err(|error| AmdPluginRefusal::DraftPassFailed(error.to_string()))?
+                    {
+                        engine.note_draft_asked(seat);
+                        return Err(AmdPluginRefusal::PoolRoomShort(
+                            engine.verify_shadow_room_short(seat, 1).detail,
+                        ));
+                    }
+                    let span = tenta_device::hot_trace::Span::start();
+                    let proposed = engine
+                        .shared_draft(seat, position, last_token, out.len())
+                        .map_err(|error| AmdPluginRefusal::DraftPassFailed(error.to_string()))?;
+                    span.stop(tenta_device::hot_trace::Point::AmdDraftPass);
+                    let written = proposed.len().min(out.len());
+                    out.get_mut(..written)
+                        .ok_or(AmdPluginRefusal::MalformedStepPayload(
+                            "a draft destination",
+                        ))?
+                        .copy_from_slice(proposed.get(..written).unwrap_or_default());
+                    return Ok(written);
+                }
                 // a seat the ring pool left without a ring has no proposal: the empty answer, not a refusal
                 if engine.lacks_drafter_ring(seat) {
                     return Ok(0);
@@ -7791,6 +7871,11 @@ impl LoadedModel {
                     engine
                         .commit_verified(&planned)
                         .map_err(|error| verify_refusal(&error))?;
+                    // the shared DFlash 2 drafter keeps the context its target kept
+                    for (slot, kept) in commits {
+                        let (first, _) = self.pending[*slot as usize].unwrap_or((0, 0));
+                        engine.shared_drafter_keep(*slot as usize, (first + kept) as usize);
+                    }
                 }
                 ResidentEngine::Dense(engine) => {
                     for (slot, kept) in commits {
@@ -9133,7 +9218,22 @@ impl ResidentDrafterShape {
 /// **Whether `drafter` drafts inside Gemma 4's program**: a DFlash shape whose layers attend under their own windows
 /// (z-lab's Gemma 4 31B drafter, ADR-0016 amendment of 2026-12-07).
 fn drafts_in_gemma4(drafter: &LoadedDrafter) -> bool {
-    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape) if shape.has_layer_windows())
+    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape)
+        if shape.has_layer_windows() && !crate::kernels::gemma4::dflash::stream_geometry(shape))
+}
+
+/// **Whether `drafter` is the mixed engine's shared DFlash 2 drafter**: every layer sliding, its convolutions and its
+/// selector (RadixArk's Qwen4-35B-A3B drafter, ADR-0016 amendment of 2026-12-09), cut as Gemma 4's drafter is.
+fn drafts_in_the_stream(drafter: &LoadedDrafter) -> bool {
+    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape)
+        if crate::kernels::gemma4::dflash::stream_geometry(shape))
+}
+
+fn stream_drafter_refused() -> AmdPluginRefusal {
+    AmdPluginRefusal::VerifyRefused(
+        "the shared DFlash 2 drafter drafts only beside a routed stream whole on one card"
+            .to_owned(),
+    )
 }
 
 fn gemma4_drafter_refused() -> AmdPluginRefusal {
@@ -10219,13 +10319,18 @@ impl PendingLoad {
                     let drafter = crate::kernels::gemma4::dflash::Gemma4Drafter::new(
                         &context,
                         dflash.clone(),
-                        std::rc::Rc::new(image),
-                        seats,
-                        // its contexts address the target's served window (zero names none: the whole-backed pool's)
-                        usize::try_from(policy.selected_context)
-                            .ok()
-                            .filter(|&window| window > 0)
-                            .unwrap_or(crate::kernels::gemma4::dflash::GEMMA4_DRAFT_POSITIONS),
+                        (std::rc::Rc::new(image), tables),
+                        (
+                            seats,
+                            // its contexts address the target's served window (zero names none: the whole-backed
+                            // pool's)
+                            usize::try_from(policy.selected_context)
+                                .ok()
+                                .filter(|&window| window > 0)
+                                .unwrap_or(crate::kernels::gemma4::dflash::GEMMA4_DRAFT_POSITIONS),
+                            // the mixed engine's drafter captures its target's widest pass (ABI 22's pass at least)
+                            precision.pass,
+                        ),
                     )
                     .map_err(|error| load_refusal(&error))?;
                     return Ok(LoadedDrafter {

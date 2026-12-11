@@ -451,6 +451,58 @@ impl DrafterBuffers {
     }
 }
 
+impl DrafterBuffers {
+    /// **The bytes of every pass buffer** (all but the context arena, whose extents are records of `P` or backed apart),
+    /// each allocation as the device takes it (`allocated`: its granules); a buffer of no bytes is no allocation.
+    #[must_use]
+    pub fn pass_bytes(&self, allocated: impl Fn(usize) -> u64) -> u64 {
+        [
+            self.capture,
+            self.accumulated,
+            self.part,
+            self.tile,
+            self.key,
+            self.value,
+            self.hidden,
+            self.normed,
+            self.query,
+            self.attended,
+            self.projected,
+            self.gate,
+            self.up,
+            self.logits,
+            self.conv_kernels,
+            self.convolved,
+            self.selector_hidden,
+            self.candidates,
+        ]
+        .into_iter()
+        .filter(|bytes| *bytes > 0)
+        .map(allocated)
+        .sum()
+    }
+}
+
+/// **The device bytes a shared drafter's plan holds besides its image and its contexts** (one definition every backend
+/// prices from, a backend adding only its own rows: its attention's scratch, its queue): the pass buffers of
+/// [`DrafterBuffers::of`] for `append_rows` rows appended at once and `capture_rows` captured, and the block table of
+/// `seats` seats over a served window of `window` positions with the rings [`ring_count`] keeps, each allocation as
+/// `allocated` takes it. The contexts' extents are records of the target's `P`, priced there.
+///
+/// # Errors
+/// A geometry the block table refuses.
+pub fn shared_drafter_bytes(
+    shape: &DFlashShape,
+    (seats, window): (usize, usize),
+    (append_rows, capture_rows): (usize, usize),
+    allocated: impl Fn(usize) -> u64,
+) -> io::Result<u64> {
+    let mut contexts = DraftContexts::new(seats, window, shape.kv_width())?;
+    contexts.ring_windows(ring_count(shape, seats));
+    let table = allocated(contexts.table_bytes().len());
+    Ok(DrafterBuffers::of(shape, append_rows, capture_rows).pass_bytes(allocated) + table)
+}
+
 /// **The rings a drafter's sliding layers keep** ([`DraftContexts::ring_windows`]): [`RINGS`] beside a full layer (the
 /// sliding layers never reserve more than they did when every layer kept every position, Gemma 4's), one a seat where every
 /// layer slides (Qwen4's: the table then backs nothing on the device, so every seat that drafts holds a ring).

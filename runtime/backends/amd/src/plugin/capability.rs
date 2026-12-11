@@ -107,7 +107,7 @@ pub fn dflash_drafter_device_bytes(
     window: usize,
 ) -> std::io::Result<u64> {
     if shape.has_layer_windows() {
-        return gemma4_dflash_device_bytes(shape, seats, window);
+        return gemma4_dflash_device_bytes(shape, (seats, window), append_rows);
     }
     crate::kernels::dflash::DFlashDrafter::device_bytes(shape, seats, append_rows)
 }
@@ -115,10 +115,14 @@ pub fn dflash_drafter_device_bytes(
 /// **The device bytes Gemma 4's DFlash drafter takes** (a shape whose layers attend under their own windows, ADR-0016
 /// amendment of 2026-12-07): its image's card part and every buffer it allocates. Its context pool is not in it: every
 /// extent of it is a record of the target card's `P` (the coordinator's design of 2026-12-08).
+///
+/// The mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4-35B-A3B's) is priced by the same function:
+/// its pass buffers and block table are the shared plan's (`draft_contexts::shared_drafter_bytes`), its capture as wide
+/// as the target's widest pass (`append_rows`, the packed prompt pass at least), its rings records of `P`.
 fn gemma4_dflash_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
-    seats: usize,
-    window: usize,
+    (seats, window): (usize, usize),
+    append_rows: usize,
 ) -> std::io::Result<u64> {
     let layout = tenta_execution_artifact::DFlashLayout::of(shape).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
@@ -131,7 +135,10 @@ fn gemma4_dflash_device_bytes(
         crate::kernels::qwen::allocation_bytes(layout.device_bytes() as u64).div_ceil(granule)
             * granule
             + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(
-                shape, cwsr_size, seats, window,
+                shape,
+                cwsr_size,
+                (seats, window),
+                crate::kernels::gemma4::dflash::Feed::of(shape, append_rows),
             )?,
     )
 }
@@ -169,7 +176,10 @@ pub fn dflash_drafter_one_budget_bytes(
     use crate::kernels::dflash::DFlashDrafter;
     // Gemma 4's drafter holds its own context pool and no ring of the budget
     if shape.has_layer_windows() {
-        return Ok((gemma4_dflash_device_bytes(shape, seats, window)?, 0));
+        return Ok((
+            gemma4_dflash_device_bytes(shape, (seats, window), append_rows)?,
+            0,
+        ));
     }
     Ok((
         DFlashDrafter::device_bytes_in(

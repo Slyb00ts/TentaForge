@@ -437,6 +437,7 @@ pub enum Program {
     AttentionFlashDspineSeatsH16,
     /// The same over one rank's eight heads of a group of four.
     AttentionFlashDspineSeatsH8,
+    AttentionFlashQwen4DflashSlidingSeats,
     /// **Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft** (ADR-0016
     /// amendment of 2026-12-07): sixty-four heads of 128 over eight key heads, causal within 2,047
     /// positions behind the query.
@@ -925,7 +926,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 274;
+    pub const COUNT: usize = 275;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1002,6 +1003,7 @@ impl Program {
         Self::AttentionFlashGemma4DflashSlidingSeats,
         Self::AttentionFlashGemma4DflashFullSeats,
         Self::AttentionFlashDspineSeatsH8,
+        Self::AttentionFlashQwen4DflashSlidingSeats,
         Self::DspineRowScale,
         Self::DspineMessage,
         Self::DspineFinish,
@@ -1313,6 +1315,9 @@ impl Program {
                 "emit_attention_flash_gemma4_dflash_full_seats"
             }
             Self::AttentionFlashDspineSeatsH8 => "emit_attention_flash_dspine_seats_h8",
+            Self::AttentionFlashQwen4DflashSlidingSeats => {
+                "emit_attention_flash_qwen4_dflash_sliding_seats"
+            }
             Self::DspineRowScale => "emit_dspine_row_scale",
             Self::DspineMessage => "emit_dspine_message",
             Self::DspineFinish => "emit_dspine_finish",
@@ -1621,6 +1626,9 @@ impl Program {
                 emitter.emit_attention_flash_gemma4_dflash_full_seats()
             }
             Self::AttentionFlashDspineSeatsH8 => emitter.emit_attention_flash_dspine_seats_h8(),
+            Self::AttentionFlashQwen4DflashSlidingSeats => {
+                emitter.emit_attention_flash_qwen4_dflash_sliding_seats()
+            }
             Self::DspineRowScale => emitter.emit_dspine_row_scale(),
             Self::DspineMessage => emitter.emit_dspine_message(),
             Self::DspineFinish => emitter.emit_dspine_finish(),
@@ -1936,6 +1944,9 @@ impl Program {
             }
             Self::AttentionFlashDspineSeatsH8 => {
                 Some("attention_flash_dspine_seats_h8_gfx1201_v1.s")
+            }
+            Self::AttentionFlashQwen4DflashSlidingSeats => {
+                Some("attention_flash_qwen4_dflash_sliding_seats_gfx1201_v1.s")
             }
             Self::DspineRowScale => Some("dspine_row_scale_gfx1201_v1.s"),
             Self::DspineMessage => Some("dspine_message_gfx1201_v1.s"),
@@ -2262,6 +2273,7 @@ impl Program {
             Self::AttentionFlashGemma4DflashSlidingSeats
             | Self::AttentionFlashGemma4DflashFullSeats => 32,
             Self::AttentionFlashDspineSeatsH8 => 32,
+            Self::AttentionFlashQwen4DflashSlidingSeats => 32,
             Self::DspineRowScale => 256,
             Self::DspineMessage => 256,
             Self::DspineFinish => 256,
@@ -2550,6 +2562,7 @@ impl Program {
             Self::AttentionFlashGemma4DflashSlidingSeats
             | Self::AttentionFlashGemma4DflashFullSeats => 0,
             Self::AttentionFlashDspineSeatsH8 => 0,
+            Self::AttentionFlashQwen4DflashSlidingSeats => 0,
             // the workgroup's 256 partial sums
             Self::DspineRowScale => 1024,
             Self::DspineMessage => 0,

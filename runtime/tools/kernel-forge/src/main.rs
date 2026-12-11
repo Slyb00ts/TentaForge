@@ -350,6 +350,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_dspine_seats_h8(),
             "attention_flash_dspine_seats_h8_gfx1201_v1.s",
         ),
+        "attention-flash-qwen4-dflash-sliding-seats" => (
+            kernels::attention_flash_wide::write_qwen4_dflash_sliding_seats(),
+            "attention_flash_qwen4_dflash_sliding_seats_gfx1201_v1.s",
+        ),
         "dspine-rank-sum" => (
             kernels::dspine::write_rank_sum(),
             "dspine_rank_sum_gfx1201_v1.s",
@@ -1328,6 +1332,10 @@ const EVERY: &[(&str, &str)] = &[
     (
         "attention-flash-dspine-seats-h8",
         "attention_flash_dspine_seats_h8",
+    ),
+    (
+        "attention-flash-qwen4-dflash-sliding-seats",
+        "attention_flash_qwen4_dflash_sliding_seats",
     ),
     ("dspine-rank-sum", "dspine_rank_sum"),
     ("dspine-row-scale", "dspine_row_scale"),

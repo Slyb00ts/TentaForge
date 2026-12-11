@@ -512,6 +512,30 @@ pub fn write_gemma4_dflash_full_seats() -> String {
     emit_with(GEMMA4_DFLASH_FULL, false, true)
 }
 
+/// **Qwen4-35B-A3B's DFlash 2 drafter's attention** (`RadixArk/Qwen4-35B-A3B-Dflash2`, ADR-0016 amendment of
+/// 2026-12-09): every layer sliding, sixteen heads of one hundred and twenty-eight over two key heads, a query row of
+/// 2,048 and a cache row of 256, **causal** within the window of 2,048 (a key at most 2,047 positions behind its query),
+/// [`GEMMA4_DFLASH_KEY_SPLITS`] splits. Its draft block is eight rows: a tile's rows past the seat's tokens are held to
+/// its last and not stored, and the causal walk ends at the tile's last row, so the rows past the block read keys
+/// they mask. Everything else is Gemma 4's drafter's sliding program.
+const QWEN4_DFLASH_SLIDING: Geometry = Geometry {
+    query_stride: 2048,
+    heads: 16,
+    kv_stride: 256,
+    ..GEMMA4_DFLASH_SLIDING
+};
+
+/// Workgroups one seat of the all-seats Qwen4 DFlash 2 attention takes, as a shift: a block of up to sixteen rows,
+/// sixteen heads and [`GEMMA4_DFLASH_KEY_SPLITS`] splits.
+pub const QWEN4_DFLASH_SEAT_SHIFT: u32 = 7;
+const _: () = assert!(1 << QWEN4_DFLASH_SEAT_SHIFT == 16 * GEMMA4_DFLASH_KEY_SPLITS);
+const _: () = assert!(QWEN4_DFLASH_SEAT_SHIFT == QWEN4_DFLASH_SLIDING.seat_shift());
+
+/// Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft in one dispatch.
+pub fn write_qwen4_dflash_sliding_seats() -> String {
+    emit_with(QWEN4_DFLASH_SLIDING, false, true)
+}
+
 const GEMMA_SLIDING: Geometry = Geometry {
     head_dim: 256,
     query_stride: 1024,
@@ -1712,6 +1736,14 @@ fn emit_body(
                 } else {
                     "no mask, every query of the block over the seat's whole drafter context and every row of the block"
                 },
+                geometry.key_splits
+            ),
+        )
+    } else if HEAD_DIM == 128 && HEADS == 16 && CAUSAL && radius == Some(2047) && seats {
+        Source::new(
+            "attention_flash_qwen4_dflash_sliding_seats_gfx1201_v1.s",
+            &format!(
+                "Project-owned gfx1201 block attention of Qwen4-35B-A3B's DFlash 2 drafter over every seat of a draft in one dispatch: sixteen heads of one hundred and twenty-eight elements over two key heads, causal, every query of the block over the seat's drafter context and the block's rows up to its own, a key at most 2047 positions behind its query, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's ring row. A block of eight rows holds its tile's rows past it to its last and stores none of them. A prologue reads each workgroup's seat record (the arguments a dispatch of that seat alone carries), so a seat's rows are the bits they are alone.",
                 geometry.key_splits
             ),
         )

@@ -115,36 +115,37 @@ use super::{
     attention_flash_h64x32_bidirectional_program, attention_flash_h128_program,
     attention_flash_h128x32_program, attention_flash_int4_keys_fp8_values_program,
     attention_flash_int4_keys_program, attention_flash_mha128_program, attention_flash_program,
-    attention_flash_wide_grid_h6_program, attention_flash_wide_grid_h12_program,
-    attention_flash_wide_grid_program, attention_flash_wide_h6_program,
-    attention_flash_wide_h12_program, attention_flash_wide_int4_keys_fp8_values_program,
-    attention_flash_wide_program, attention_flash_wide_q8_program,
-    attention_flash_wide_q16_kv2_program, attention_flash_wide_q16_program,
-    attention_fp8_fold_program, attention_fp8_program, attention_fp8_shared3_program,
-    attention_fp8_shared4_program, attention_fp8_shared5_program, attention_fp8_shared6_program,
-    attention_grid_merge_program, attention_prefill_program, attention_wide_grid_program,
-    attention_wide_indexed_program, attention_wide_int4_keys_fp8_values_program,
-    attention_wide_program, attention_wide_rows_program, attention_wide_tiled_program,
-    bf16_gemm_f16_program, bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program,
-    bf16_gemm_f16_t32_program, bf16_rerank_program, chain_ids_program, conv_causal_program,
-    copy_flat_program, copy_list_program, delta_chunked_program, delta_rule_f16_program,
-    delta_rule_program, delta_rule_sigmoid_program, delta_split_program, delta_wmma_program,
-    dflash_conv_program, dspine_finish_program, dspine_message_program, dspine_rank_sum_program,
-    dspine_resolve_program, dspine_row_scale_program, elementwise_program,
-    embed_gather_bf16_program, embed_gather_program, embed_gather_q4_program,
-    embed_gather_q5_program, embed_gather_q6_program, embed_gather_q8_program,
-    f16_gemm_f16_program, f16_gemm_f16_t16_program, f16_gemm_f16_t32_program, f32_add_program,
-    f32_argmax_program, f32_dot_program, f32_top16_program, fp4_probe_program,
-    fp8_channel_activation_program, fp8_channel_maximum_program, fp8_channel_r32_t16_program,
-    fp8_channel_r64_t16_program, fp8_channel_r64_t64_program, fp8_channel_t256_program,
-    fp8_decode_probe_program, fp8_probe_program, fp8_quantize_half_program, gated_silu_program,
-    gated_silu_q8_program, half_flat_mx_program, half_flat_program, half_fp8_program,
-    head_norm_rotary_fp8_program, head_norm_rotary_program, head_norm_rotary_rows_program,
-    int4_dot_probe_program, kv_append_batched_128_program, kv_append_batched_256_program,
-    kv_append_batched_384_program, kv_append_batched_512_indexed_program,
-    kv_append_batched_512_program, kv_append_batched_2048_program,
-    kv_append_batched_int4_keys_fp8_values_program, kv_append_batched_int4_keys_program,
-    kv_append_batched_program, kv_append_fp8_h128_keys1_program, kv_append_fp8_h128_keys2_program,
+    attention_flash_qwen4_dflash_sliding_seats_program, attention_flash_wide_grid_h6_program,
+    attention_flash_wide_grid_h12_program, attention_flash_wide_grid_program,
+    attention_flash_wide_h6_program, attention_flash_wide_h12_program,
+    attention_flash_wide_int4_keys_fp8_values_program, attention_flash_wide_program,
+    attention_flash_wide_q8_program, attention_flash_wide_q16_kv2_program,
+    attention_flash_wide_q16_program, attention_fp8_fold_program, attention_fp8_program,
+    attention_fp8_shared3_program, attention_fp8_shared4_program, attention_fp8_shared5_program,
+    attention_fp8_shared6_program, attention_grid_merge_program, attention_prefill_program,
+    attention_wide_grid_program, attention_wide_indexed_program,
+    attention_wide_int4_keys_fp8_values_program, attention_wide_program,
+    attention_wide_rows_program, attention_wide_tiled_program, bf16_gemm_f16_program,
+    bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program, bf16_gemm_f16_t32_program,
+    bf16_rerank_program, chain_ids_program, conv_causal_program, copy_flat_program,
+    copy_list_program, delta_chunked_program, delta_rule_f16_program, delta_rule_program,
+    delta_rule_sigmoid_program, delta_split_program, delta_wmma_program, dflash_conv_program,
+    dspine_finish_program, dspine_message_program, dspine_rank_sum_program, dspine_resolve_program,
+    dspine_row_scale_program, elementwise_program, embed_gather_bf16_program, embed_gather_program,
+    embed_gather_q4_program, embed_gather_q5_program, embed_gather_q6_program,
+    embed_gather_q8_program, f16_gemm_f16_program, f16_gemm_f16_t16_program,
+    f16_gemm_f16_t32_program, f32_add_program, f32_argmax_program, f32_dot_program,
+    f32_top16_program, fp4_probe_program, fp8_channel_activation_program,
+    fp8_channel_maximum_program, fp8_channel_r32_t16_program, fp8_channel_r64_t16_program,
+    fp8_channel_r64_t64_program, fp8_channel_t256_program, fp8_decode_probe_program,
+    fp8_probe_program, fp8_quantize_half_program, gated_silu_program, gated_silu_q8_program,
+    half_flat_mx_program, half_flat_program, half_fp8_program, head_norm_rotary_fp8_program,
+    head_norm_rotary_program, head_norm_rotary_rows_program, int4_dot_probe_program,
+    kv_append_batched_128_program, kv_append_batched_256_program, kv_append_batched_384_program,
+    kv_append_batched_512_indexed_program, kv_append_batched_512_program,
+    kv_append_batched_2048_program, kv_append_batched_int4_keys_fp8_values_program,
+    kv_append_batched_int4_keys_program, kv_append_batched_program,
+    kv_append_fp8_h128_keys1_program, kv_append_fp8_h128_keys2_program,
     kv_append_fp8_h128_keys3_program, kv_append_fp8_h128_keys4_program, kv_append_fp8_h128_program,
     kv_append_fp8_r256_program, kv_append_fp8_r512_program, kv_append_fp8_r1024_program,
     kv_append_program, kv_pack_int4_program, kv_pack_nvfp4_program, l2_row_program,
@@ -1158,6 +1159,12 @@ pub(super) fn build_attention_flash_dspine_seats_h8(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, attention_flash_dspine_seats_h8_spec())
+}
+
+pub(super) fn build_attention_flash_qwen4_dflash_sliding_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_qwen4_dflash_sliding_seats_spec())
 }
 
 pub(super) fn build_dspine_row_scale(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -4558,6 +4565,19 @@ fn attention_flash_gemma4_dflash_full_seats_spec() -> ModuleSpec {
     }
 }
 
+/// Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft: the DSpine seats
+/// program's body at sixteen heads over two key heads, the same register file and seat records.
+fn attention_flash_qwen4_dflash_sliding_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-qwen4-dflash-sliding-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_qwen4_dflash_sliding_seats_program().to_vec(),
+    }
+}
+
 /// The same at one rank's eight heads of a group of four.
 fn attention_flash_dspine_seats_h8_spec() -> ModuleSpec {
     ModuleSpec {
@@ -7222,6 +7242,9 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
             Ok(attention_flash_dspine_seats_h16_spec())
         }
         "gfx1201-attention-flash-dspine-seats-h8-v1" => Ok(attention_flash_dspine_seats_h8_spec()),
+        "gfx1201-attention-flash-qwen4-dflash-sliding-seats-v1" => {
+            Ok(attention_flash_qwen4_dflash_sliding_seats_spec())
+        }
         "gfx1201-attention-flash-gemma4-dflash-sliding-seats-v1" => {
             Ok(attention_flash_gemma4_dflash_sliding_seats_spec())
         }

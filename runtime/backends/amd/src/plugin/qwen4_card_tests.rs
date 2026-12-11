@@ -62,6 +62,15 @@ struct Loaded {
 
 /// The model loaded under `plan` (`None` loads with no plan: the exact delta rule) for a window of `context` positions.
 fn load(plan: Option<Vec<PrecisionRoleRepr>>, context: u64) -> Option<Loaded> {
+    load_asking(plan, context, &QUESTIONS)
+}
+
+/// [`load`] with `questions` as its prompts.
+fn load_asking(
+    plan: Option<Vec<PrecisionRoleRepr>>,
+    context: u64,
+    questions: &[&str],
+) -> Option<Loaded> {
     let file = std::path::PathBuf::from(tenta_test_models::path(
         "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
     ));
@@ -105,7 +114,7 @@ fn load(plan: Option<Vec<PrecisionRoleRepr>>, context: u64) -> Option<Loaded> {
         },
     );
     let encoder = model.encoder_without_framing().expect("an encoder");
-    let prompts = QUESTIONS
+    let prompts = questions
         .iter()
         .map(|question| {
             encoder
@@ -1200,6 +1209,358 @@ fn qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record() {
     assert_eq!(
         after_differing, 0,
         "a step after a commit differs from the plain steps' step"
+    );
+    drop(loaded);
+    executor::reset();
+}
+
+// ---- the shared DFlash 2 drafter on the routed stream (ADR-0016 amendment of 2026-12-09) ---------------------------
+
+/// Greedy steps a drafted continuation runs, a draft before each.
+const DRAFTED_STEPS: usize = 160;
+
+/// Proposals a draft asks: the drafter's block of eight less its anchor.
+const DRAFT_WANT: usize = 7;
+
+/// The drafter's seats in the test: the three prompts, alone and together.
+const DRAFT_SEATS: [usize; 3] = [0, 1, 2];
+
+/// The test's prompts, one a kind: code, mathematics and prose, each several hundred tokens.
+const DRAFT_QUESTIONS: [&str; 3] = [
+    "Here is a Rust function that parses a list of key=value pairs separated by semicolons into a map:\n\n\
+     ```rust\nuse std::collections::HashMap;\n\nfn parse(input: &str) -> HashMap<String, String> {\n    \
+     let mut map = HashMap::new();\n    for part in input.split(';') {\n        let part = part.trim();\n        \
+     if part.is_empty() {\n            continue;\n        }\n        let mut pieces = part.splitn(2, '=');\n        \
+     let key = pieces.next().unwrap().trim().to_string();\n        let value = pieces.next().unwrap_or(\"\").trim()\
+     .to_string();\n        map.insert(key, value);\n    }\n    map\n}\n```\n\nRewrite it so that it returns a \
+     `Result<HashMap<String, String>, ParseError>`, where `ParseError` is an enum with the variants `EmptyKey`, \
+     `MissingValue { key: String }` and `DuplicateKey { key: String }`. Keep the trimming rules, reject a part \
+     whose key is empty, reject a part with no `=`, and reject a key that appears twice. Implement `Display` and \
+     `std::error::Error` for `ParseError`. Then write five unit tests with `#[test]`: one for a valid input of \
+     three pairs, one for each of the three errors, and one for an input made only of separators and spaces. \
+     Show the whole file.",
+    "Solve the following problems step by step, showing every intermediate result.\n\n\
+     1. A tank holds 1,200 litres. Pipe A fills it in 6 hours and pipe B in 9 hours, while a drain empties a full \
+     tank in 12 hours. Starting from empty with all three open, how long does the tank take to fill?\n\
+     2. Find all real solutions of x^4 - 5x^2 + 4 = 0, and verify each one by substitution.\n\
+     3. The sum of the first n terms of an arithmetic sequence is 3n^2 + 2n. Find the first term, the common \
+     difference and the 20th term.\n\
+     4. A box contains 5 red, 4 blue and 3 green balls. Three balls are drawn without replacement. What is the \
+     probability that all three have different colours? Give the answer as a reduced fraction.\n\
+     5. Compute the derivative of f(x) = x^3 * ln(x) - e^(2x) / (x + 1), and evaluate it at x = 1, to four \
+     decimal places.\n\nNumber each answer as the problem it solves and end each with a line that states the \
+     result alone.",
+    "Continue the following story for about six paragraphs, keeping its tone, its tense and its narrator.\n\n\
+     The lighthouse on Kerr Point had not been lit for eleven years when my aunt left it to me. I remember the \
+     letter better than the funeral: a single page in her slanting hand, telling me that the keys were under the \
+     third stone of the garden wall, that the lamp still turned if you oiled it, and that I was to be careful of \
+     the ninth step of the stair, which had never been right since the storm of the year I was born. I took the \
+     night ferry from the mainland with one suitcase and a box of her books, and the captain, who had known her, \
+     would not take my money. The island was smaller than I had imagined it from her stories, a long grey back of \
+     rock with a village of perhaps forty houses at one end and the lighthouse at the other, and between them \
+     nothing but heather, a road of crushed shells and the wind, which did not stop once in all the time I lived \
+     there. The keys were where she said. The ninth step creaked under my foot the first evening and I laughed \
+     out loud in the empty tower, and then, from somewhere above me, something laughed back.",
+];
+
+impl Loaded {
+    /// One draft of seat `slot` after `anchor` (the token at the position it holds, not yet fed): the proposals.
+    fn draft(&mut self, slot: usize, anchor: u32) -> Vec<u32> {
+        let seat = self.host.seat(&self.text, slot as u32);
+        let mut proposals = vec![0_u32; DRAFT_WANT];
+        let written = self
+            .host
+            .adapter
+            .draft(self.text.executable, &seat, anchor, &mut proposals)
+            .expect("a draft");
+        proposals.truncate(written as usize);
+        proposals
+    }
+
+    /// Seat `slot` cut to nothing and `prompt` prefilled in one `prefill_chunk_run` word of chunks of
+    /// [`crate::kernels::working::CHUNK_TOKENS`], answering the prompt's last row.
+    fn prompt_run(&mut self, slot: usize, prompt: &[u32]) -> Vec<f32> {
+        self.side.release(slot as u32);
+        self.host.fresh_seat(&self.text, slot as u32, 4_096);
+        let chunk = crate::kernels::working::CHUNK_TOKENS;
+        let keys: Vec<SideRowKey> = prompt
+            .iter()
+            .enumerate()
+            .map(|(position, token)| SideRowKey {
+                slot: slot as u32,
+                token: *token,
+                position: position as u64,
+            })
+            .collect();
+        let histories = self.stage(&keys);
+        let inputs: Vec<PrefillChunkInput<'_>> = prompt
+            .chunks(chunk)
+            .enumerate()
+            .map(|(at, tokens)| PrefillChunkInput {
+                slot: slot as u32,
+                decides: at * chunk + tokens.len() == prompt.len(),
+                decode_row: false,
+                first_position: (at * chunk) as u64,
+                tokens,
+                prompt_end: prompt.len() as u64,
+            })
+            .collect();
+        let mut row = vec![0.0_f32; self.vocabulary];
+        let mut completed = 0_u64;
+        let seat = self.host.seat(&self.text, 0);
+        self.host
+            .adapter
+            .prefill_chunk_run(
+                self.text.executable,
+                &seat,
+                &inputs,
+                &mut [row.as_mut_slice()],
+                &mut completed,
+            )
+            .expect("the run");
+        assert_eq!(completed, inputs.len() as u64, "every chunk written");
+        self.side.commit(histories);
+        row
+    }
+}
+
+/// **A drafted continuation**: every seat's greedy tokens from its prompt's row on, and the draft asked before each
+/// step (`seats[i]`'s drafts, a step's in order).
+struct Drafted {
+    tokens: Vec<Vec<u32>>,
+    drafts: Vec<Vec<Vec<u32>>>,
+}
+
+/// **`seats` stepped [`DRAFTED_STEPS`] greedy tokens together**, one word of every seat's row a step, a draft of each
+/// seat asked before each word; `rows` are the seats' prompts' last rows.
+fn drafted_steps(
+    loaded: &mut Loaded,
+    seats: &[usize],
+    rows: &[Vec<f32>],
+    prompts: &[Vec<u32>],
+) -> Drafted {
+    let mut tokens: Vec<Vec<u32>> = rows.iter().map(|row| vec![argmax(row)]).collect();
+    let mut drafts: Vec<Vec<Vec<u32>>> = vec![Vec::new(); seats.len()];
+    for step in 0..DRAFTED_STEPS {
+        for (index, slot) in seats.iter().enumerate() {
+            let anchor = tokens[index][step];
+            drafts[index].push(loaded.draft(*slot, anchor));
+        }
+        let words: Vec<(usize, u32, u64)> = seats
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                (
+                    *slot,
+                    tokens[index][step],
+                    (prompts[index].len() + step) as u64,
+                )
+            })
+            .collect();
+        let rows = loaded.steps(&words);
+        for (index, row) in rows.iter().enumerate() {
+            tokens[index].push(argmax(row));
+        }
+    }
+    Drafted { tokens, drafts }
+}
+
+/// **The leading proposals of each draft its seat's greedy continuation takes**: a draft before step `i` proposes the
+/// tokens after `tokens[i]`, held to `tokens[i + 1..]`.
+fn accepted(drafted: &Drafted, seat: usize) -> Vec<usize> {
+    let tokens = &drafted.tokens[seat];
+    drafted.drafts[seat]
+        .iter()
+        .enumerate()
+        .filter(|(step, _)| step + DRAFT_WANT < tokens.len())
+        .map(|(step, proposals)| {
+            proposals
+                .iter()
+                .zip(&tokens[step + 1..])
+                .take_while(|(proposed, taken)| proposed == taken)
+                .count()
+        })
+        .collect()
+}
+
+/// **The shared DFlash 2 drafter drafts on the routed stream: a draft is its seat's own, alone and beside two other
+/// seats, after a packed prompt pass and after a chunk run, and its proposals are the target's greedy continuation**
+/// (ADR-0016 amendment of 2026-12-09; NVIDIA measured about 3.5 tokens a round pooled).
+///
+/// RadixArk's Qwen4-35B-A3B DFlash 2 drafter is converted as the server converts it, loaded as the drafter load seals it
+/// and attached through group 22's word. Three prompts (code, mathematics, prose) are each prefilled alone in one
+/// `prefill_rows` call and stepped [`DRAFTED_STEPS`] greedy tokens in plain words of one row, a draft asked before each
+/// step; then the three are prefilled together in one packed `prefill_rows` call and stepped in words of three rows,
+/// and then each is prefilled again in one `prefill_chunk_run` word of 256-token chunks and stepped alone. Every
+/// target row and every draft must be the lone run's, and every draft's leading proposals that the continuation takes
+/// are counted: the acceptance printed is the mean taken a draft, and the tokens a verify round would commit (one more).
+/// Last, each prompt is drafted as serving drafts it: a draft, its verify word, a commit of what the target takes and
+/// the next draft; the continuation must be the greedy one and every draft the plain steps' draft at that position.
+///
+/// **Mutation caught:** a tap taken from the wrong layer or before the read (acceptance near zero), a capture or an
+/// append that reads another seat's rows or another pass's (a batched or chunk-run draft unlike the lone one), a
+/// context the append leaves behind its seat's position (every draft empty).
+#[test]
+#[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_shared_drafter_drafts_its_seats_own_continuation() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let dir = std::path::PathBuf::from(tenta_test_models::path(
+        "drafter-cache/radixark-qwen4-35b-a3b-dflash2",
+    ));
+    if !dir.join("model.safetensors").exists() {
+        eprintln!("SKIPPED: {} is absent", dir.display());
+        return;
+    }
+    let Some(mut loaded) = load_asking(None, 4_096, &DRAFT_QUESTIONS) else {
+        return;
+    };
+    let target = loaded.host.seat(&loaded.text, 0);
+    let (drafter, shape) =
+        executor::load_shared_dflash_for_a_test(&target, &dir, SEATS, 4_096).expect("the drafter");
+    eprintln!(
+        "drafter layers={} heads={}/{} block={} taps={:?}",
+        shape.layers, shape.heads, shape.kv_heads, shape.block_size, shape.target_layers
+    );
+    executor::backend()
+        .attach_drafter(&target, &drafter)
+        .expect("the drafter attached");
+    let encoder_prompts = loaded.prompts.clone();
+    eprintln!(
+        "prompts tokens={:?}",
+        encoder_prompts.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    // alone: each prompt in its own call, its steps in words of one row
+    let mut alone = Drafted {
+        tokens: Vec::new(),
+        drafts: Vec::new(),
+    };
+    for (index, slot) in DRAFT_SEATS.iter().enumerate() {
+        let row = loaded.prompts_packed(&[*slot]).remove(0);
+        let one = drafted_steps(
+            &mut loaded,
+            &[*slot],
+            &[row],
+            &encoder_prompts[index..=index],
+        );
+        alone.tokens.extend(one.tokens);
+        alone.drafts.extend(one.drafts);
+    }
+    // together: one packed prompt call of the three, steps in words of three rows
+    let rows = loaded.prompts_packed(&DRAFT_SEATS);
+    let together = drafted_steps(&mut loaded, &DRAFT_SEATS, &rows, &encoder_prompts);
+    // each again through one chunk run, alone
+    let mut run = Drafted {
+        tokens: Vec::new(),
+        drafts: Vec::new(),
+    };
+    for (index, slot) in DRAFT_SEATS.iter().enumerate() {
+        let row = loaded.prompt_run(*slot, &encoder_prompts[index]);
+        let one = drafted_steps(
+            &mut loaded,
+            &[*slot],
+            &[row],
+            &encoder_prompts[index..=index],
+        );
+        run.tokens.extend(one.tokens);
+        run.drafts.extend(one.drafts);
+    }
+    // each again, alone, as serving drafts: a draft, its verify, a commit of what the target takes, the next draft
+    let mut verified = (0_usize, 0_usize, 0_usize);
+    for (index, slot) in DRAFT_SEATS.iter().enumerate() {
+        let prompt = &encoder_prompts[index];
+        let row = loaded.prompts_packed(&[*slot]).remove(0);
+        let mut tokens = vec![argmax(&row)];
+        while tokens.len() < DRAFTED_STEPS {
+            let step = tokens.len() - 1;
+            let anchor = tokens[step];
+            let proposals = loaded.draft(*slot, anchor);
+            verified.0 += usize::from(proposals != alone.drafts[index][step]);
+            let mut run = vec![anchor];
+            run.extend(&proposals);
+            let rows = loaded.verify(&[(*slot, (prompt.len() + step) as u64, run.clone())]);
+            let mut kept = 1;
+            while kept < run.len() && argmax(&rows[kept - 1]) == run[kept] {
+                kept += 1;
+            }
+            loaded.commit(&[(*slot, kept)]);
+            tokens.extend(&run[1..kept]);
+            tokens.push(argmax(&rows[kept - 1]));
+            verified.1 += 1;
+            verified.2 += kept;
+        }
+        let compared = tokens.len().min(alone.tokens[index].len());
+        assert_eq!(
+            tokens[..compared],
+            alone.tokens[index][..compared],
+            "a verified continuation is not the greedy one"
+        );
+    }
+    eprintln!(
+        "verified: rounds={} tokens_a_round={:.3} drafts_unlike_alone={}",
+        verified.1,
+        verified.2 as f64 / verified.1.max(1) as f64,
+        verified.0
+    );
+    assert_eq!(
+        verified.0, 0,
+        "a draft after a verify's commit is not the plain steps' draft"
+    );
+    let kinds = ["code", "maths", "prose"];
+    let mut pooled = (0_usize, 0_usize);
+    let mut differing_drafts = (0_usize, 0_usize);
+    for (index, kind) in kinds.iter().enumerate() {
+        let taken = accepted(&alone, index);
+        let empty = alone.drafts[index]
+            .iter()
+            .filter(|draft| draft.is_empty())
+            .count();
+        let sum: usize = taken.iter().sum();
+        pooled.0 += sum;
+        pooled.1 += taken.len();
+        let unlike = |other: &Drafted| {
+            other.drafts[index]
+                .iter()
+                .zip(&alone.drafts[index])
+                .filter(|(one, two)| one != two)
+                .count()
+        };
+        differing_drafts.0 += unlike(&together);
+        differing_drafts.1 += unlike(&run);
+        eprintln!(
+            "{kind}: drafts={} empty={empty} mean_taken={:.3} round={:.3} batched_tokens_equal={} run_tokens_equal={} \
+             batched_drafts_differing={} run_drafts_differing={}",
+            taken.len(),
+            sum as f64 / taken.len().max(1) as f64,
+            1.0 + sum as f64 / taken.len().max(1) as f64,
+            together.tokens[index] == alone.tokens[index],
+            run.tokens[index] == alone.tokens[index],
+            unlike(&together),
+            unlike(&run),
+        );
+        assert!(empty == 0, "{kind}: a seat drafted nothing");
+    }
+    let mean = pooled.0 as f64 / pooled.1.max(1) as f64;
+    eprintln!(
+        "pooled: drafts={} mean_taken={mean:.3} round={:.3}",
+        pooled.1,
+        1.0 + mean
+    );
+    for index in 0..DRAFT_SEATS.len() {
+        assert_eq!(
+            together.tokens[index], alone.tokens[index],
+            "a batched target row moved"
+        );
+        assert_eq!(
+            run.tokens[index], alone.tokens[index],
+            "a chunk run's target row moved"
+        );
+    }
+    assert_eq!(differing_drafts, (0, 0), "a draft is not its seat's own");
+    assert!(
+        mean > 1.0,
+        "the drafter's proposals are not the target's continuation"
     );
     drop(loaded);
     executor::reset();

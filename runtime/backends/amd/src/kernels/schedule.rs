@@ -5648,6 +5648,7 @@ impl StatePageTake {
 }
 
 mod routed;
+mod shared_drafter;
 mod sparse_index;
 mod stream_layer;
 
@@ -6583,6 +6584,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionFlashGemma4DflashSlidingSeats
         | Program::AttentionFlashGemma4DflashFullSeats
         | Program::AttentionFlashDspineSeatsH8
+        | Program::AttentionFlashQwen4DflashSlidingSeats
         | Program::DspineRowScale
         | Program::DspineMessage
         | Program::DspineFinish
@@ -10001,6 +10003,9 @@ pub struct ScheduleEngine {
     /// **The DFlash drafter attached to this target** (TF-P02-021), or `None`. Every pass that
     /// writes target keys also captures and appends the drafter's context while one is attached.
     drafter: Option<Box<crate::kernels::drafter::Drafter>>,
+    /// **The shared DFlash 2 drafter** (Qwen4-35B-A3B's, `schedule::shared_drafter`), or `None`: fed inside the routed
+    /// stream's passes, drafting on this card's queue.
+    shared_drafter: Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
     /// **The drafter's target layers this stage hands over** (multi-GPU slice E2), when the model
     /// spans cards and its drafter sits on a later stage's card: after each of these layers the
     /// pass copies its rows into the next seam part (`1 + position`), where the drafter's stage
@@ -12079,6 +12084,7 @@ impl ScheduleEngine {
             fitted_to,
             pool_block_bytes: key_row.bytes(a_block) as u64,
             drafter: None,
+            shared_drafter: None,
             shipped: Vec::new(),
             selected: Vec::new(),
             prefetched: Vec::new(),
@@ -20790,7 +20796,16 @@ impl ScheduleEngine {
                     })
                 });
                 match read {
-                    Ok(read) => plan.extend(read),
+                    Ok(read) => {
+                        plan.extend(read);
+                        // the shared drafter's tap of the layer before (`schedule::shared_drafter`)
+                        plan.extend(self.shared_drafter_tap(
+                            index,
+                            count,
+                            work.core.normed.va(),
+                            segment.is_some(),
+                        ));
+                    }
                     Err(error) => {
                         if reached_card {
                             settle_folds(&mut self.state_positions, &folds, false);
@@ -23209,6 +23224,10 @@ impl ScheduleEngine {
         // there left every seat's state exactly as it was; from here on the pass has been handed to
         // the queue, and a submission that fails leaves the state at a position nothing can name.
         plan.extend(drafter_tail);
+        // the shared drafter's append of the pass's rows, a cut pass's at its last segment (`schedule::shared_drafter`)
+        if encode.is_none() && !cutting {
+            plan.extend(self.shared_drafter_append(pass, real, segment.is_some()));
+        }
         if let Some(w4a8) = self.w4a8.as_ref() {
             w4a8_rewrite(&mut plan, &w4a8.targets());
         }
