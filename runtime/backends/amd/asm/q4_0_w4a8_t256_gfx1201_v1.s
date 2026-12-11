@@ -114,9 +114,8 @@
         s_mov_b32 s33, 0x4e4c4a48
         s_mov_b32 s34, 0xcaccced0
         s_mov_b32 s35, 0xb8c0c4c8
-        s_mov_b32 s36, 0x0f0f0f0f
         s_mov_b32 s37, 0x07070707
-        s_mov_b32 s38, 0x08080808
+        s_mov_b32 s38, 0x04040404
         s_add_i32 s39, s10, -1
         v_mov_b32 v8, 0
         v_mov_b32 v9, 0
@@ -289,82 +288,58 @@
         global_load_dword v224, v247, s[6:7] offset:52
         // each nibble q as the E4M3 code of q - 8: values 0..7 the low nibbles of bytes 0..7, 8..15 of
         // bytes 8..15, 16..31 the high nibbles of the same; a piece is a lane's eight bytes
-        v_and_b32 v235, s36, v225
-        v_and_b32 v230, s37, v235
+        v_and_b32 v230, s37, v225
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v236, v234, v232, v231
-        v_and_b32 v235, s36, v226
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v236, v232, v231, v234
+        v_and_b32 v230, s37, v226
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v237, v234, v232, v231
-        v_and_b32 v235, s36, v227
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v237, v232, v231, v234
+        v_and_b32 v230, s37, v227
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v238, v234, v232, v231
-        v_and_b32 v235, s36, v228
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v238, v232, v231, v234
+        v_and_b32 v230, s37, v228
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v239, v234, v232, v231
+        v_lshrrev_b32 v233, 1, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v239, v232, v231, v234
         v_lshrrev_b32 v235, 4, v225
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v240, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v240, v232, v231, v234
         v_lshrrev_b32 v235, 4, v226
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v241, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v241, v232, v231, v234
         v_lshrrev_b32 v235, 4, v227
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v242, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v242, v232, v231, v234
         v_lshrrev_b32 v235, 4, v228
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v243, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v243, v232, v231, v234
         ds_store_b64 v248, v[236:237] offset:0
         ds_store_b64 v248, v[238:239] offset:128
         ds_store_b64 v248, v[240:241] offset:2048
@@ -636,82 +611,58 @@
         global_load_dword v224, v247, s[6:7] offset:88
         // each nibble q as the E4M3 code of q - 8: values 0..7 the low nibbles of bytes 0..7, 8..15 of
         // bytes 8..15, 16..31 the high nibbles of the same; a piece is a lane's eight bytes
-        v_and_b32 v235, s36, v225
-        v_and_b32 v230, s37, v235
+        v_and_b32 v230, s37, v225
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v236, v234, v232, v231
-        v_and_b32 v235, s36, v226
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v236, v232, v231, v234
+        v_and_b32 v230, s37, v226
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v237, v234, v232, v231
-        v_and_b32 v235, s36, v227
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v237, v232, v231, v234
+        v_and_b32 v230, s37, v227
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v238, v234, v232, v231
-        v_and_b32 v235, s36, v228
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v238, v232, v231, v234
+        v_and_b32 v230, s37, v228
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v239, v234, v232, v231
+        v_lshrrev_b32 v233, 1, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v239, v232, v231, v234
         v_lshrrev_b32 v235, 4, v225
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v240, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v240, v232, v231, v234
         v_lshrrev_b32 v235, 4, v226
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v241, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v241, v232, v231, v234
         v_lshrrev_b32 v235, 4, v227
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v242, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v242, v232, v231, v234
         v_lshrrev_b32 v235, 4, v228
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v243, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v243, v232, v231, v234
         ds_store_b64 v248, v[236:237] offset:9216
         ds_store_b64 v248, v[238:239] offset:9344
         ds_store_b64 v248, v[240:241] offset:11264
@@ -983,82 +934,58 @@
         global_load_dword v224, v247, s[6:7] offset:124
         // each nibble q as the E4M3 code of q - 8: values 0..7 the low nibbles of bytes 0..7, 8..15 of
         // bytes 8..15, 16..31 the high nibbles of the same; a piece is a lane's eight bytes
-        v_and_b32 v235, s36, v225
-        v_and_b32 v230, s37, v235
+        v_and_b32 v230, s37, v225
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v236, v234, v232, v231
-        v_and_b32 v235, s36, v226
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v236, v232, v231, v234
+        v_and_b32 v230, s37, v226
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v237, v234, v232, v231
-        v_and_b32 v235, s36, v227
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v237, v232, v231, v234
+        v_and_b32 v230, s37, v227
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v238, v234, v232, v231
-        v_and_b32 v235, s36, v228
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v238, v232, v231, v234
+        v_and_b32 v230, s37, v228
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v239, v234, v232, v231
+        v_lshrrev_b32 v233, 1, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v239, v232, v231, v234
         v_lshrrev_b32 v235, 4, v225
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v240, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v240, v232, v231, v234
         v_lshrrev_b32 v235, 4, v226
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v241, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v241, v232, v231, v234
         v_lshrrev_b32 v235, 4, v227
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v242, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v242, v232, v231, v234
         v_lshrrev_b32 v235, 4, v228
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v243, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v243, v232, v231, v234
         ds_store_b64 v248, v[236:237] offset:0
         ds_store_b64 v248, v[238:239] offset:128
         ds_store_b64 v248, v[240:241] offset:2048
@@ -1333,82 +1260,58 @@
         global_load_dword v224, v247, s[6:7] offset:16
         // each nibble q as the E4M3 code of q - 8: values 0..7 the low nibbles of bytes 0..7, 8..15 of
         // bytes 8..15, 16..31 the high nibbles of the same; a piece is a lane's eight bytes
-        v_and_b32 v235, s36, v225
-        v_and_b32 v230, s37, v235
+        v_and_b32 v230, s37, v225
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v236, v234, v232, v231
-        v_and_b32 v235, s36, v226
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v236, v232, v231, v234
+        v_and_b32 v230, s37, v226
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v237, v234, v232, v231
-        v_and_b32 v235, s36, v227
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v237, v232, v231, v234
+        v_and_b32 v230, s37, v227
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v238, v234, v232, v231
-        v_and_b32 v235, s36, v228
-        v_and_b32 v230, s37, v235
+        v_lshrrev_b32 v233, 1, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v238, v232, v231, v234
+        v_and_b32 v230, s37, v228
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v239, v234, v232, v231
+        v_lshrrev_b32 v233, 1, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v239, v232, v231, v234
         v_lshrrev_b32 v235, 4, v225
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v240, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v225
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v240, v232, v231, v234
         v_lshrrev_b32 v235, 4, v226
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v241, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v226
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v241, v232, v231, v234
         v_lshrrev_b32 v235, 4, v227
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v242, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v227
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v242, v232, v231, v234
         v_lshrrev_b32 v235, 4, v228
-        v_and_b32 v235, s36, v235
         v_and_b32 v230, s37, v235
         v_perm_b32 v232, s33, s32, v230
         v_perm_b32 v231, s35, s34, v230
-        v_and_b32 v233, s38, v235
-        v_lshlrev_b32 v234, 5, v233
-        v_lshrrev_b32 v233, 3, v233
-        v_sub_nc_u32 v234, v234, v233
-        v_bfi_b32 v243, v234, v232, v231
+        v_lshrrev_b32 v233, 5, v228
+        v_and_or_b32 v234, v233, s38, 0x03020100
+        v_perm_b32 v243, v232, v231, v234
         ds_store_b64 v248, v[236:237] offset:9216
         ds_store_b64 v248, v[238:239] offset:9344
         ds_store_b64 v248, v[240:241] offset:11264

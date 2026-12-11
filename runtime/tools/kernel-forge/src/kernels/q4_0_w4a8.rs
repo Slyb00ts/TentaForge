@@ -31,8 +31,9 @@
 //! **The weights** are staged a 64-value slab (two 32-blocks) at a time through the group segment in fragment order,
 //! two buffers, one barrier a slab: thread `t` the row `t % 128` and the slab's block `t / 128` (a wave-uniform
 //! parity, so the realignment of an even block's codes, which sit two bytes past a dword, is a branch and not a select).
-//! A code nibble `q` becomes the E4M3 code of `q − 8` by two `v_perm_b32` lookups (`q ≥ 8` and `q < 8`) chosen per
-//! byte by a mask of bit 3. The block's `f16` scale is widened to `f32` beside the codes.
+//! A code nibble `q` becomes the E4M3 code of `q − 8` by two `v_perm_b32` lookups (`q ≥ 8` and `q < 8`) and a third
+//! `v_perm_b32` that picks each byte from one of them by bit 3 (selector `k + 4` the positive lookup's byte `k`, `k` the
+//! negative's; 2026-12-11, two operations fewer a dword than a byte mask and a bit-field insert, the same codes). The block's `f16` scale is widened to `f32` beside the codes.
 
 use crate::asm::{LoadQueue, Source};
 
@@ -237,9 +238,8 @@ pub fn write() -> String {
     out.line(&format!("s_mov_b32 s33, {:#010x}", POSITIVE[1]));
     out.line(&format!("s_mov_b32 s34, {:#010x}", NEGATIVE[0]));
     out.line(&format!("s_mov_b32 s35, {:#010x}", NEGATIVE[1]));
-    out.line("s_mov_b32 s36, 0x0f0f0f0f");
     out.line("s_mov_b32 s37, 0x07070707");
-    out.line("s_mov_b32 s38, 0x08080808");
+    out.line("s_mov_b32 s38, 0x04040404");
     out.line("s_add_i32 s39, s10, -1");
     for i in 0..TM {
         for j in 0..TN {
@@ -316,23 +316,26 @@ pub fn write() -> String {
             "bytes 8..15, 16..31 the high nibbles of the same; a piece is a lane's eight bytes",
         );
         for (half, w) in (0..2).flat_map(|half| (0..4).map(move |w| (half, w))) {
-            // half 0 the low nibbles (matrix step 0), 1 the high (step 1); w the code dword
+            // half 0 the low nibbles (matrix step 0), 1 the high (step 1); w the code dword; a nibble's low three
+            // bits index both tables, its bit 3 picks the positive table's byte (selector `k + 4`) or the negative's
+            // (`k`) in a third permute
             if half == 0 {
-                out.line(&format!("v_and_b32 v{nibbles}, s36, v{}", code(w)));
+                out.line(&format!("v_and_b32 v{idx}, s37, v{}", code(w)));
             } else {
                 out.line(&format!("v_lshrrev_b32 v{nibbles}, 4, v{}", code(w)));
-                out.line(&format!("v_and_b32 v{nibbles}, s36, v{nibbles}"));
+                out.line(&format!("v_and_b32 v{idx}, s37, v{nibbles}"));
             }
-            out.line(&format!("v_and_b32 v{idx}, s37, v{nibbles}"));
             out.line(&format!("v_perm_b32 v{positive}, s33, s32, v{idx}"));
             out.line(&format!("v_perm_b32 v{negative}, s35, s34, v{idx}"));
-            out.line(&format!("v_and_b32 v{high}, s38, v{nibbles}"));
-            out.line(&format!("v_lshlrev_b32 v{mask}, 5, v{high}"));
-            out.line(&format!("v_lshrrev_b32 v{high}, 3, v{high}"));
-            out.line(&format!("v_sub_nc_u32 v{mask}, v{mask}, v{high}"));
+            out.line(&format!(
+                "v_lshrrev_b32 v{high}, {}, v{}",
+                1 + 4 * half,
+                code(w)
+            ));
+            out.line(&format!("v_and_or_b32 v{mask}, v{high}, s38, 0x03020100"));
             // matrix step `half`, the lane half `w / 2`, the dword `w % 2` of the piece
             out.line(&format!(
-                "v_bfi_b32 v{}, v{mask}, v{positive}, v{negative}",
+                "v_perm_b32 v{}, v{positive}, v{negative}, v{mask}",
                 piece(4 * half + w)
             ));
         }
@@ -602,18 +605,39 @@ mod tests {
         }
     }
 
-    /// **The mask of bit 3 is a whole byte**: `(h << 5) - (h >> 3)` is `0xff` in every byte whose nibble is at least 8.
+    /// **The decode's three permutes give every nibble its E4M3 code of `q − 8`** (2026-12-11): for every code byte of
+    /// a dword (each of its two nibbles through each byte position), the program's operations, modelled as the
+    /// instructions compute them (`v_perm_b32` picking byte `sel` of `{S0, S1}`, `S1` the low word), answer the tables'
+    /// code. Mutation (the selector's shift off by one, or the two tables swapped in the last permute) fails it.
     #[test]
-    fn the_byte_mask_is_whole_bytes() {
-        for pattern in 0..16_u32 {
-            let nibbles: u32 = (0..4)
-                .map(|byte| (if pattern >> byte & 1 == 1 { 9 } else { 3 }) << (8 * byte))
-                .sum();
-            let high = nibbles & 0x0808_0808;
-            let mask = (high << 5).wrapping_sub(high >> 3);
+    fn the_three_permutes_decode_every_nibble() {
+        let perm = |s0: u32, s1: u32, sel: u32| -> u32 {
+            let bytes = (u64::from(s0) << 32) | u64::from(s1);
+            (0..4)
+                .map(|k| (((bytes >> (8 * ((sel >> (8 * k)) & 7))) & 0xff) as u32) << (8 * k))
+                .sum()
+        };
+        let code_of = |q: u32| -> u32 {
+            let table = if q >= 8 { POSITIVE } else { NEGATIVE };
+            (table[((q & 7) / 4) as usize] >> (8 * ((q & 7) % 4))) & 0xff
+        };
+        for (low, high) in (0..16_u32).flat_map(|low| (0..16_u32).map(move |high| (low, high))) {
             for byte in 0..4 {
-                let expected = if pattern >> byte & 1 == 1 { 0xff } else { 0 };
-                assert_eq!((mask >> (8 * byte)) & 0xff, expected, "{pattern:#x} {byte}");
+                let word = (low | high << 4) << (8 * byte) | 0x5a5a_5a5a & !(0xff << (8 * byte));
+                for half in 0..2 {
+                    let nibbles = if half == 0 { word } else { word >> 4 };
+                    let index = nibbles & 0x0707_0707;
+                    let positive = perm(POSITIVE[1], POSITIVE[0], index);
+                    let negative = perm(NEGATIVE[1], NEGATIVE[0], index);
+                    let select = ((word >> (1 + 4 * half)) & 0x0404_0404) | 0x0302_0100;
+                    let codes = perm(positive, negative, select);
+                    let q = if half == 0 { low } else { high };
+                    assert_eq!(
+                        (codes >> (8 * byte)) & 0xff,
+                        code_of(q),
+                        "{low} {high} {byte} {half}"
+                    );
+                }
             }
         }
     }
