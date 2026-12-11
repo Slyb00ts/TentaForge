@@ -117,15 +117,10 @@ pub(crate) enum PassAnswered {
 
 /// **The query rows one dispatch of a prompt's selected attention takes** (`attention_prompt_selected`): a run of a wide
 /// pass is walked in pieces of this many rows from its first, one after another, as its passes of the prompt pass walk
-/// them. One dispatch of 2,048 rows takes the device longer than four of 512, more the deeper it stands
-/// (`stream_engine_tests::qwen4_35b_a3b_wide_pass_cost_by_kernel`, `--diagnostics apple-profile`, diagnostic, M5 Max,
-/// 2026-12-10: 430 against 309 ms at position 16,384, 1,167 against 740 at 65,536, 1,810 against 1,051 at 120,832); in
-/// pieces a wide pass of 2,048 rows is faster than four of 512 at every depth (`qwen4_35b_a3b_wide_pass_cost_by_position`,
-/// the calls' wall, diagnostic: 587 against 614 ms at 0, 764 against 866 at 16,384, 1,270 against 1,365 at 65,536,
-/// 1,844 against 1,992 at 120,832; whole, 1,948 against 1,423 at 65,536). Those figures are the walk over a fragment's
-/// union of chunks that each row's own list replaced on 2026-12-11; its pieces of 512 cost what passes of 512 cost
-/// (`qwen4_35b_a3b_wide_pass_cost_by_kernel`, diagnostic: 104 against 102 ms at 120,832, 83 against 85 at 16,384). A
-/// row's bits are the same in any piece (`qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
+/// them. Each row walks its own selected blocks, so a piece of 512 costs what a pass of 512 costs and a wide pass of
+/// 2,048 rows is faster than four of 512 at every depth: the figures are in
+/// `evidence/TF-P02-140/apple-qwen4-qsa-prefill-20261211.md`. A row's bits are the same in any piece
+/// (`qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
 pub(crate) const ATTENTION_PIECE_ROWS: usize = crate::placement::METAL_PROMPT_PASS as usize;
 
 /// **The most runs a packed prompt pass carries** ([`HybridEngine::step_prompts`]): the device picks it can stage at

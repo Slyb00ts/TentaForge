@@ -1191,8 +1191,9 @@ kernel void stream_qsa_scores_f32(device const float *queries [[buffer(0)]],
     const uint group_rows = min(params.group_rows, QSA_SCORE_ROWS);
     const uint first_row = group.y * group_rows;
     const uint rows_here = min(group_rows, params.rows - first_row);
-    for (uint i = t; i < QSA_SCORE_ROWS * QSA_HEADS * QSA_WIDTH; i += QSA_SCORE_THREADS) {
-        q[i] = i < rows_here * QSA_HEADS * QSA_WIDTH ? queries[ulong(first_row) * QSA_HEADS * QSA_WIDTH + i] : 0.0f;
+    // only the group's own rows: the tiled path below runs only where the group is whole
+    for (uint i = t; i < rows_here * QSA_HEADS * QSA_WIDTH; i += QSA_SCORE_THREADS) {
+        q[i] = queries[ulong(first_row) * QSA_HEADS * QSA_WIDTH + i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint visible[QSA_SCORE_ROWS];

@@ -100,9 +100,12 @@ pub const SELECTED_ATTENTION_WIDTH: u32 = 256;
 pub const SELECTED_GROUP_MOST: u32 = 16;
 /// **The first position whose prompt row walks its own list of selected blocks** (`attention_prompt_selected`); a row
 /// before it walks the cache as it lies under its mask, sixteen rows sharing each chunk's reads. Chosen by a row's
-/// position alone, so a row's bits stay its own. The two walks' device time for 2,048 rows (`--diagnostics
-/// apple-profile`, M5 Max, 2026-12-11, diagnostic): the shared walk about 14.7 ms for each 1,000 positions of depth
-/// (44 ms from 2,048, 255 ms from 16,384), a row's own list 70 to 100 ms at any depth past the budget.
+/// position alone, so a row's bits stay its own. The two walks' device time for 2,048 rows by band
+/// (`stream_engine_tests::qwen4_35b_a3b_selected_walk_cost_by_band`, `--diagnostics apple-profile`, M5 Max,
+/// 2026-12-11, diagnostic): from 2,048, 45 ms the shared walk against 68 its own list; from 4,096, 75 against 70; from
+/// 6,144, 104 against 74; from 16,384, 254 against 84. The shared walk grows about 14.5 ms each 1,024 positions of
+/// depth, a row's own list about 1.5, so they cross a little past 4,096 (a later cut-over is at most 2 ms a prompt
+/// faster); the shared walk loses every band past 6,144.
 pub const SELECTED_LIST_FROM: u32 = 4_096;
 
 /// **The rows of a prompt run from `history` that walk the cache as it lies** (`KernelSet::attention_prompt_selected`):
@@ -4619,7 +4622,7 @@ impl KernelSet {
     /// rows share its pass. A half
     /// cache of heads of [`SELECTED_ATTENTION_WIDTH`], at most [`SELECTED_GROUP_MOST`] query heads a key head; a mask of
     /// at most the rule's blocks past [`SELECTED_LIST_FROM`] (the budget and the open block, with room for fifteen more:
-    /// the kernel's list holds no more).
+    /// a row whose mask sets more is written NaN, never walked short; `SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`).
     ///
     /// # Errors
     ///
@@ -6332,5 +6335,84 @@ mod partials_chunk_tests {
         let shape = crate::shape::Gemma4AttentionShape::new(paging, (8, 1, 256), 1, 64, 0, None)
             .expect("a shape");
         assert_eq!(shape.chunks(), 2);
+    }
+}
+
+#[cfg(test)]
+mod selected_list_tests {
+    use tenta_schedule::qsa;
+
+    /// **The most blocks a deep row's list holds** (`SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`): the shared rule's
+    /// budget and the open block, rounded up to a chunk's sixteen blocks. A mask that sets more writes its row NaN.
+    const SELECTED_LIST_BLOCKS: usize = 528;
+
+    /// **The shared rule never selects more blocks than a deep row's list holds**: `tenta_schedule::qsa::select_words`
+    /// over the last positions of windows that are and are not multiples of 64, up to the served 135,168, under scores
+    /// random, all equal, ascending, descending and not numbers, and a score row longer than the complete blocks, sets
+    /// at most the budget and the open block, none past the row's own; the kernel's list (`SELECTED_LIST_BLOCKS` of
+    /// `kernels_mpp.metal`) is that, rounded up to a chunk's sixteen blocks.
+    #[test]
+    fn the_rule_never_selects_more_than_the_list_holds() {
+        assert!(
+            super::MPP_SOURCE.contains(&format!(
+                "constant uint SELECTED_LIST_BLOCKS = {SELECTED_LIST_BLOCKS};"
+            )),
+            "the kernel's list is SELECTED_LIST_BLOCKS"
+        );
+        assert_eq!(
+            SELECTED_LIST_BLOCKS,
+            (qsa::BUDGET_BLOCKS + 1).next_multiple_of(16)
+        );
+        let mut windows: Vec<usize> = (1..=2_112).step_by(37).collect();
+        windows.extend((2_048..=135_168).step_by(4_096));
+        windows.extend((2_048..=135_168).step_by(4_099));
+        windows.extend([
+            2_050, 2_051, 2_052, 2_053, 4_096, 4_097, 65_536, 65_601, 135_105, 135_167, 135_168,
+        ]);
+        let mut state = 0x9e37_79b9_u32;
+        for window in windows {
+            for position in window.saturating_sub(5)..window {
+                let complete = qsa::visible_blocks(position);
+                let attended = qsa::attended_blocks(position);
+                let random: Vec<f32> = (0..complete + 3)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        (state % 2_001) as f32 / 100.0 - 10.0
+                    })
+                    .collect();
+                let kinds: [Vec<f32>; 5] = [
+                    random,
+                    vec![1.0; complete],
+                    (0..complete).map(|block| block as f32).collect(),
+                    (0..complete).map(|block| -(block as f32)).collect(),
+                    (0..complete)
+                        .map(|block| {
+                            if block % 2 == 0 {
+                                f32::NAN
+                            } else {
+                                f32::INFINITY
+                            }
+                        })
+                        .collect(),
+                ];
+                for (kind, scores) in kinds.iter().enumerate() {
+                    let words = qsa::select_words(scores, position);
+                    assert_eq!(words.len(), qsa::mask_words(attended));
+                    let set: usize = words.iter().map(|word| word.count_ones() as usize).sum();
+                    assert!(
+                        set <= qsa::BUDGET_BLOCKS + 1,
+                        "{set} blocks at {position} (scores of kind {kind})"
+                    );
+                    let past = (attended..words.len() * 32)
+                        .any(|block| words[block / 32] >> (block % 32) & 1 == 1);
+                    assert!(
+                        !past,
+                        "a block past the row at {position} (scores of kind {kind})"
+                    );
+                }
+            }
+        }
     }
 }

@@ -848,7 +848,7 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
 /// about one in sixteen; each with the open block. Each row against the oracle's `attend` and against the bitmap form
 /// (`stream_masked_attention_f16`) within a bound (half queries and half weights against `f32`); each row alone, and the
 /// rows cut in passes off every grid (at 13, at the list walk's first row, and at 13, 47 and 50), their bits in the one
-/// pass.
+/// pass. Under a mask of every block (past the list's room), a deep row is NaN and a shallow row a number.
 #[test]
 #[ignore = "runs on the Metal device"]
 #[allow(clippy::too_many_lines)]
@@ -930,7 +930,7 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         floats(output, count * row_values)
     };
     // a span's rows in the dispatches the engine gives them: the shallow ones, then the deep ones
-    let selected = |span: std::ops::Range<usize>| -> Vec<f32> {
+    let selected_under = |masks: &[u32], span: std::ops::Range<usize>| -> Vec<f32> {
         let count = span.len();
         let query = upload(
             device,
@@ -981,6 +981,7 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         }
         gated(&mut output, span)
     };
+    let selected = |span: std::ops::Range<usize>| selected_under(&masks, span);
     let bitmap = {
         let shape =
             MaskedAttentionShape::new(heads, kv_heads, width, mask_stride).expect("a shape");
@@ -1048,6 +1049,24 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
     eprintln!(
         "the selected prompt attention: the worst distance {worst_oracle:e} to the oracle, {worst_bitmap:e} to the bitmap"
     );
+    // a mask past the list's room (every block, about 1,030 of them): a deep row is NaN, never a short walk
+    let every = vec![u32::MAX; prompt * mask_stride];
+    let poisoned = selected_under(&every, 0..prompt);
+    for row in 0..prompt {
+        let got = &poisoned[row * row_values..(row + 1) * row_values];
+        let position = history + row;
+        if position >= crate::kernels::SELECTED_LIST_FROM as usize {
+            assert!(
+                got.iter().all(|value| value.is_nan()),
+                "the row at {position} under every block is not NaN"
+            );
+        } else {
+            assert!(
+                got.iter().all(|value| value.is_finite()),
+                "the shallow row at {position} under every block"
+            );
+        }
+    }
 }
 
 // ---- the n-gram layer ----

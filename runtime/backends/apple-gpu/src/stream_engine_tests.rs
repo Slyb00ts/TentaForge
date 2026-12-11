@@ -2545,8 +2545,13 @@ fn qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own() {
 /// wall clock of its call (`profile` false), or each set's isolated device time by kernel under `--diagnostics
 /// apple-profile` (`profile` true, every dispatch its own command buffer).
 fn wide_cost_by_position(profile: bool) {
-    const WINDOW: usize = 126_976;
-    const POSITIONS: [usize; 4] = [0, 16_384, 65_536, 120_832];
+    cost_at_positions(profile, 126_976, &[0, 16_384, 65_536, 120_832], &[512]);
+}
+
+/// [`wide_cost_by_position`]'s passes at `positions` of a `window`-position seat: at each, one pass of 2,048 rows, then
+/// 2,048 rows in passes of each of `narrow`'s rows in turn, each set labelled by the position it starts at.
+#[allow(clippy::too_many_lines)]
+fn cost_at_positions(profile: bool, window: usize, positions: &[usize], narrow: &[usize]) {
     if profile
         && let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
             profile: Some(None),
@@ -2570,7 +2575,7 @@ fn wide_cost_by_position(profile: bool) {
         .encode(&code_text(CODE_CHARACTERS))
         .into_iter()
         .cycle()
-        .take(WINDOW - 256)
+        .take(window - 256)
         .collect();
     let landed = land(device, &directory);
     let arena = ArenaView {
@@ -2581,13 +2586,13 @@ fn wide_cost_by_position(profile: bool) {
     let mut side =
         tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
             .expect("the side rows");
-    let mut engine = wide_engine(device, &landed, &arena, 1, WINDOW, Some(2_048));
+    let mut engine = wide_engine(device, &landed, &arena, 1, window, Some(2_048));
     let seat = engine
         .acquire(device)
         .expect("acquired")
         .expect("a free seat");
     engine
-        .reserve(device, seat, WINDOW - 256)
+        .reserve(device, seat, window - 256)
         .expect("the promise");
     let mut held = 0_usize;
     let pass = |engine: &mut HybridEngine, side: &mut _, held: &mut usize, rows: usize| {
@@ -2609,22 +2614,33 @@ fn wide_cost_by_position(profile: bool) {
         *held += rows;
         seconds
     };
-    for position in POSITIONS {
+    for &position in positions {
         while held < position {
             let rows = 2_048.min(position - held);
             pass(&mut engine, &mut side, &mut held, rows);
         }
         crate::device::profile_clear();
+        let at = held;
         let wide = pass(&mut engine, &mut side, &mut held, 2_048);
-        crate::device::profile_report(&format!("one pass of 2,048 rows at {position}"));
-        let narrow: f64 = (0..4)
-            .map(|_| pass(&mut engine, &mut side, &mut held, 512))
-            .sum();
-        crate::device::profile_report(&format!("four passes of 512 rows at {}", position + 2_048));
+        crate::device::profile_report(&format!("one pass of 2,048 rows at {at}"));
+        let mut line = format!("WIDECOST at {at}: one pass of 2,048 {:.1} ms", wide * 1e3);
+        for &rows in narrow {
+            let at = held;
+            let seconds: f64 = (0..2_048 / rows)
+                .map(|_| pass(&mut engine, &mut side, &mut held, rows))
+                .sum();
+            crate::device::profile_report(&format!(
+                "{} passes of {rows} rows at {at}",
+                2_048 / rows
+            ));
+            line += &format!(
+                ", {} of {rows} from {at} {:.1} ms",
+                2_048 / rows,
+                seconds * 1e3
+            );
+        }
         eprintln!(
-            "WIDECOST at {position}: one pass of 2,048 {:.1} ms, four of 512 {:.1} ms (diagnostic, wall of the calls{})",
-            wide * 1e3,
-            narrow * 1e3,
+            "{line} (diagnostic, wall of the calls{})",
             if profile { ", under the profile" } else { "" }
         );
     }
@@ -2636,6 +2652,17 @@ fn wide_cost_by_position(profile: bool) {
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
 fn qwen4_35b_a3b_wide_pass_cost_by_position() {
     wide_cost_by_position(false);
+}
+
+/// **The selected prompt attention's walks by band** (diagnostic, never a gate): [`wide_cost_by_position`]'s passes under
+/// `--diagnostics apple-profile` from 0 to 24,576, in passes of 2,048, 512 and 128 rows (a packed pass's run of
+/// one of four seats), where a row's walk (`kernels::SELECTED_LIST_FROM`) is chosen; built
+/// once with each cut-over, the two walks' kernel times per band give it. Run it alone.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_selected_walk_cost_by_band -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_selected_walk_cost_by_band() {
+    cost_at_positions(true, 36_864, &[0, 6_144, 12_288, 18_432], &[512, 128]);
 }
 
 /// [`wide_cost_by_position`] by kernel under `--diagnostics apple-profile` (diagnostic). Run it alone.

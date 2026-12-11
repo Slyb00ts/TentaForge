@@ -2243,7 +2243,7 @@ CHUNK_INSTANCES("fp8_256", 1, 256)
 // - **A deep row walks exactly its own blocks.** It builds the ascending list of the blocks its mask sets (the budget's
 //   512 and the open block at most) in threadgroup memory and walks those positions as one gapless sequence: walked
 //   position `v` is block `list[v / 4]`'s position `v % 4`, the open block's positions past the row cut by the walked
-//   length. The walk is `attention_prompt_rows`' over that sequence on the matrix units, chunks of 64 walked positions in
+//   length; a mask past the list's room writes the row NaN. The walk is `attention_prompt_rows`' over that sequence on the matrix units, chunks of 64 walked positions in
 //   ascending order, a SIMD group's sixteen fragment rows the query heads of one key head of the one row (rows past the
 //   group's heads repeat them and are not written). No other row shares its walk.
 // - **A shallow row walks the cache as it lies** (where its span is short, sixteen rows sharing a chunk's reads cost
@@ -2449,7 +2449,17 @@ inline void attention_prompt_selected_row(device const float *query, device cons
         }
         count += simd_sum(set);
     }
-    count = min(count, SELECTED_LIST_BLOCKS);
+    if (count > SELECTED_LIST_BLOCKS) {
+        // A list the shared rule never makes (its budget and the open block are 513): the row's heads are written NaN,
+        // so the host's no-number rule names the row, never a walk cut short.
+        for (uint h = 0; h < group; ++h) {
+            device float *poisoned = output + (ulong(token) * query_heads + kv_head * group + h) * D;
+            for (uint e = lane; e < D; e += 32) {
+                poisoned[e] = NAN;
+            }
+        }
+        return;
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     // The walked length: every listed block whole but the last, cut at the row's own position.
     uint walked = 0;
