@@ -45,8 +45,9 @@ use crate::emitter::gemma4_program::{
     Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
-    TiledShape, attention_for_wave, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
-    tiled_attention_arguments, tiled_attention_workgroups, tiled_slot_tiles,
+    TiledShape, attention_for_wave, decode_region_bytes, gemma4_row_entry,
+    gemma4_spread_region_bytes, tiled_attention, tiled_attention_arguments,
+    tiled_attention_workgroups, tiled_slot_tiles,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -913,9 +914,9 @@ pub(crate) fn gemma4_working_set_of(
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let figures = Figures::of(block);
     let width = block.layers.len() * figures.per_layer;
-    let lanes = KvRows::of(shape)
-        .map(|rows| gemma4_lanes(&rows).lanes().len())
-        .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
+    let rows =
+        KvRows::of(shape).ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
+    let lanes = gemma4_lanes(&rows).lanes().len();
     let allocated = |bytes: u64| bytes.max(4).next_multiple_of(4096);
     let mut runner = WhisperRunner::<Gemma4Kernel>::card_bytes().to_vec();
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
@@ -938,7 +939,7 @@ pub(crate) fn gemma4_working_set_of(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
     ));
     scratch.push(allocated(records_bytes(block.layers.len())));
-    scratch.push(allocated(gemma4_spread_region_bytes(block.query_heads)));
+    scratch.push(allocated(spread_region_of(block, rows.row_elements())));
     scratch.push(allocated(cut_rows_bytes(&figures, width, wave_rows) as u64));
     scratch.extend(fp8_prompt.iter().map(|bytes| allocated(*bytes as u64)));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
@@ -1849,6 +1850,19 @@ pub(crate) fn gemma4_fp8_cache_runs(shape: &ModelShape) -> bool {
         })
 }
 
+/// **The spread region a model's programs walk through**: its heads' region, sized for E2B's and E4B's decode programs
+/// only where a full layer of the model runs them.
+fn spread_region_of(block: &Gemma4Metadata, row_elements: usize) -> u64 {
+    let decode = block
+        .layers
+        .iter()
+        .filter_map(|layer| layer_attention(block, layer, row_elements))
+        .map(decode_region_bytes)
+        .max()
+        .unwrap_or(0);
+    gemma4_spread_region_bytes(block.query_heads, decode)
+}
+
 /// The refusal of a Gemma 4 layer the tiled attention's programs do not hold (kernel-forge's `GEMMA4_ATTENTION_PROGRAMS`:
 /// E2B's, E4B's and the 12B's shapes).
 pub(crate) const TILED_SHAPE_REFUSED: &str = "a Gemma 4 layer whose query heads, key heads, window and pool row no tiled attention program is written for";
@@ -2685,7 +2699,7 @@ impl Gemma4Engine {
         // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back)
         let mut spread = MemoryBuffer::allocate(
             context,
-            gemma4_spread_region_bytes(whole.query_heads).next_multiple_of(4096),
+            spread_region_of(whole, rows.row_elements()).next_multiple_of(4096),
             MemoryKind::DeviceData,
         )?;
         spread.zero()?;

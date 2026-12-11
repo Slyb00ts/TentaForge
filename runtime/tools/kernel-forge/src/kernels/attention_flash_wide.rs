@@ -116,9 +116,10 @@ struct Walk {
 }
 
 /// **More units for the keys past a depth** (the 31B's full layers, 2026-12-08). Range `k` below `from_ranges` is unit
-/// `k mod units()`'s as before; range `k` from it is unit `k mod units`'s, so the walk's first units go on from their
-/// last range below the depth (`from_ranges` a multiple of `units`, the step from it `units()` ranges) and the units
-/// past them start at it. The units past the first fold as workgroups of `pairs` after the first workgroups, each such
+/// `k mod units()`'s as before; range `k` from it is unit `(k - from_ranges) mod units`'s (`k mod units`'s where
+/// `from_ranges` is a multiple of `units`, the 31B's), so the walk's first units go on from their last range below the
+/// depth (`from_ranges` a multiple of `units()`, the step from it `units()` ranges) and the units past them start at
+/// `from_ranges` plus their index (E2B's row, 2026-12-11). The units past the first fold as workgroups of `pairs` after the first workgroups, each such
 /// workgroup a row saw no key of left out of the row. A row whose keys all lie below the depth answers the walk's bits
 /// without it; a row's bits are a function of its own position.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -851,7 +852,7 @@ fn gemma4_attention_file(geometry: Geometry) -> &'static str {
         .or_else(|| {
             GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS
                 .into_iter()
-                .find(|program| decode_deep(program.shape.geometry()) == geometry)
+                .find(|program| decode_deep(program.shape) == geometry)
         })
         .map(|program| program.file)
         .expect("a Gemma 4 attention program is one of the table's")
@@ -861,7 +862,8 @@ fn gemma4_attention_file(geometry: Geometry) -> &'static str {
 /// by the deep walk** (2026-12-11): the per-head programs of [`GEMMA4_ATTENTION_PROGRAMS`] at eight heads over one key
 /// head (a pool row of 512) and over two (1,024) as head-rows programs ([`write_gemma4_head_rows_attention`]: a tile's
 /// sixteen rows a key head's eight or four query heads over two or four tokens, each key and value tile read once a
-/// key head), their walk given [`GEMMA4_DEEP_UNITS`] units from [`GEMMA4_DEEP_FROM_POSITIONS`] on. Every row's products,
+/// key head), E4B's walk given [`GEMMA4_DEEP_UNITS`] units from [`GEMMA4_DEEP_FROM_POSITIONS`] on and E2B's its own row's
+/// ([`gemma4_decode_deep_walk`]). Every row's products,
 /// softmax and folds are the per-head walk's, so a row below the depth answers the table's program's bits. The AMD
 /// backend runs them on a decode or verify word's rows only, a prompt word's rows on the table's programs (a token is a
 /// prompt token or a decode token, never both): a prompt wave already fills the card, and the deep walk's workgroups
@@ -905,30 +907,75 @@ pub const GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS: [Gemma4AttentionProgram; 2] = [
     },
 ];
 
-/// The program of [`GEMMA4_DECODE_DEEP_PROGRAMS`] or [`GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS`] kernel-forge names
-/// `kernel`, and whether it is the head-rows form.
-pub fn gemma4_decode_deep_program(kernel: &str) -> Option<(Gemma4AttentionProgram, bool)> {
+/// **[`GEMMA4_DECODE_DEEP_PROGRAMS`] with every unit of the walk a workgroup of its own** (2026-12-11): a decode word of
+/// few seats deep in their keys walks a key head's history on each unit's own compute unit, the units' sums folded in
+/// the head-rows program's order ([`shared_fold`]), so every row answers that program's bits.
+pub const GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS: [Gemma4AttentionProgram; 2] = [
+    Gemma4AttentionProgram {
+        shape: GEMMA4_DECODE_DEEP_PROGRAMS[0].shape,
+        kernel: "gemma4-attention-head-rows-spread-full-deep",
+        file: "gemma4_attention_head_rows_spread_full_deep_gfx1201_v1.s",
+    },
+    Gemma4AttentionProgram {
+        shape: GEMMA4_DECODE_DEEP_PROGRAMS[1].shape,
+        kernel: "gemma4-attention-head-rows-spread-full-kv2-deep",
+        file: "gemma4_attention_head_rows_spread_full_kv2_deep_gfx1201_v1.s",
+    },
+];
+
+/// The form of a program of the decode tables: per head, head rows, or head rows with every unit a workgroup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Gemma4DecodeForm {
+    /// [`GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS`].
+    PerHead,
+    /// [`GEMMA4_DECODE_DEEP_PROGRAMS`].
+    HeadRows,
+    /// [`GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS`].
+    Spread,
+}
+
+/// The program of the decode tables kernel-forge names `kernel`, and its form.
+pub(crate) fn gemma4_decode_deep_program(
+    kernel: &str,
+) -> Option<(Gemma4AttentionProgram, Gemma4DecodeForm)> {
     GEMMA4_DECODE_DEEP_PROGRAMS
         .into_iter()
-        .map(|program| (program, true))
+        .map(|program| (program, Gemma4DecodeForm::HeadRows))
         .chain(
             GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS
                 .into_iter()
-                .map(|program| (program, false)),
+                .map(|program| (program, Gemma4DecodeForm::PerHead)),
+        )
+        .chain(
+            GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS
+                .into_iter()
+                .map(|program| (program, Gemma4DecodeForm::Spread)),
         )
         .find(|(program, _)| program.kernel == kernel)
 }
 
-/// A full layer's geometry with the deep walk ([`GEMMA4_DECODE_DEEP_PROGRAMS`]).
-const fn decode_deep(geometry: Geometry) -> Geometry {
+/// **A decode shape's deep walk** (gfx1201's rows of the AMD backend's `gemma4_walk_rule`): E2B's one key head walks by
+/// its own row ([`GEMMA4_E2B_DEEP_FROM_POSITIONS`], [`GEMMA4_E2B_DEEP_UNITS`]), E4B's by the 31B's.
+pub const fn gemma4_decode_deep_walk(shape: Gemma4Attention) -> (usize, usize) {
+    if shape.key_heads == 1 {
+        (GEMMA4_E2B_DEEP_FROM_POSITIONS, GEMMA4_E2B_DEEP_UNITS)
+    } else {
+        (GEMMA4_DEEP_FROM_POSITIONS, GEMMA4_DEEP_UNITS)
+    }
+}
+
+/// A full layer's geometry with its shape's deep walk ([`GEMMA4_DECODE_DEEP_PROGRAMS`]).
+const fn decode_deep(shape: Gemma4Attention) -> Geometry {
+    let geometry = shape.geometry();
     let Some(walk) = geometry.walk else {
         return geometry;
     };
+    let (from, units) = gemma4_decode_deep_walk(shape);
     Geometry {
         walk: Some(Walk {
             deep: Some(DeepWalk {
-                from_ranges: GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS,
-                units: GEMMA4_DEEP_UNITS,
+                from_ranges: from / GEMMA4_FULL_RANGE_POSITIONS,
+                units,
             }),
             ..walk
         }),
@@ -936,16 +983,39 @@ const fn decode_deep(geometry: Geometry) -> Geometry {
     }
 }
 
-/// **[`write_gemma4_attention`] with the deep walk**: a program of [`GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS`].
-pub fn write_gemma4_decode_deep_per_head_attention(shape: Gemma4Attention) -> String {
-    emit_with(decode_deep(shape.geometry()), false, true)
+/// **E2B's full layers' decode walk takes [`GEMMA4_E2B_DEEP_UNITS`] units from here** (gfx1201's row of the AMD
+/// backend's `gemma4_walk_rule`, 2026-12-11): one key head is a few workgroups a seat, so a lone decode row walks by more
+/// units from a shallower depth than the 31B's. Served on card 1, one client at 8K / 32K / 64K / 128K: 228.9 / 198.5 /
+/// 171.4 / 136.6 t/s, where 16 units from 8,192 decoded 208.0 / 165.3 / 133.4 / 95.6, 32 from 4,096 214.8 / 190.5 /
+/// 167.6 / 134.0, 16 from 1,024 221.3 / 179.5 at 8K and 32K, and 64 from 1,024 lost 1 to 3 % to 32 there
+/// (`evidence/TF-P02-104/amd-gemma4-e2b-decode-units-20261211.md`).
+pub const GEMMA4_E2B_DEEP_FROM_POSITIONS: usize = 1024;
+/// **Units of E2B's full layers' decode walk past [`GEMMA4_E2B_DEEP_FROM_POSITIONS`]** (the same row).
+pub const GEMMA4_E2B_DEEP_UNITS: usize = 32;
+const _: () = assert!(
+    (GEMMA4_E2B_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS)
+        .is_multiple_of(GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS)
+        && GEMMA4_E2B_DEEP_UNITS.is_multiple_of(GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS)
+        && GEMMA4_E2B_DEEP_FROM_POSITIONS
+            >= GEMMA4_FULL_RANGE_POSITIONS * GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS
+);
+
+/// **Bytes of the spread region E2B's or E4B's programs take at `heads` heads, their decode walk `units` units past its
+/// depth** (their decode programs': the deep walk's workgroups' layout and the spread form's units'), at least
+/// [`gemma4_spread_region_bytes`].
+pub const fn gemma4_decode_deep_region_bytes(heads: usize, units: usize) -> usize {
+    let groups = gemma4_spread_layout(heads, 512, units / GEMMA4_FULL_WALK_PAIRS)[2];
+    let units = gemma4_shared_layout(heads, 512, units)[2];
+    let deep = if groups > units { groups } else { units };
+    let base = gemma4_spread_region_bytes(heads);
+    if deep > base { deep } else { base }
 }
 
-/// **[`write_gemma4_head_rows_attention`] at a per-head shape with the deep walk**: a program of
-/// [`GEMMA4_DECODE_DEEP_PROGRAMS`].
-pub fn write_gemma4_decode_deep_attention(shape: Gemma4Attention) -> String {
+/// **[`write_gemma4_decode_deep_attention`] with every unit a workgroup**: a program of
+/// [`GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS`].
+pub fn write_gemma4_decode_deep_spread_attention(shape: Gemma4Attention) -> String {
     emit_body(
-        decode_deep(shape.geometry()),
+        head_rows_spread(decode_deep(shape)),
         false,
         true,
         false,
@@ -953,6 +1023,17 @@ pub fn write_gemma4_decode_deep_attention(shape: Gemma4Attention) -> String {
         true,
         false,
     )
+}
+
+/// **[`write_gemma4_attention`] with the deep walk**: a program of [`GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS`].
+pub fn write_gemma4_decode_deep_per_head_attention(shape: Gemma4Attention) -> String {
+    emit_with(decode_deep(shape), false, true)
+}
+
+/// **[`write_gemma4_head_rows_attention`] at a per-head shape with the deep walk**: a program of
+/// [`GEMMA4_DECODE_DEEP_PROGRAMS`].
+pub fn write_gemma4_decode_deep_attention(shape: Gemma4Attention) -> String {
+    emit_body(decode_deep(shape), false, true, false, false, true, false)
 }
 
 /// **Waves Gemma 4's sliding layers' key walk is shared by** (gfx1201's row of the AMD backend's
@@ -1033,10 +1114,10 @@ pub const fn gemma4_spread_counter_bytes(heads: usize) -> usize {
 
 /// **Bytes of the spread region both of a model's Gemma 4 attention programs take at `heads` heads**: the larger of
 /// the two layouts' ends. Every part of both layouts is a multiple of the heads, so the region is
-/// `heads · gemma4_spread_region_bytes(1)` (the AMD backend's `GEMMA4_SPREAD_REGION_BYTES_A_HEAD`). A full layer's
-/// layout is its deep walk's workgroups' (E2B's and E4B's per-head full layers walk a deep row by them).
+/// `heads · gemma4_spread_region_bytes(1)` (the AMD backend's `GEMMA4_SPREAD_REGION_BYTES_A_HEAD`). E2B's and E4B's
+/// decode programs take more ([`gemma4_decode_deep_region_bytes`]).
 pub const fn gemma4_spread_region_bytes(heads: usize) -> usize {
-    let full = gemma4_spread_layout(heads, 512, GEMMA4_DEEP_UNITS / GEMMA4_FULL_WALK_PAIRS)[2];
+    let full = gemma4_spread_layout(heads, 512, GEMMA4_FULL_WALK_GROUPS)[2];
     let sliding = gemma4_spread_layout(heads, 256, GEMMA4_SLIDING_WALK_GROUPS)[2];
     if full > sliding { full } else { sliding }
 }
@@ -1271,7 +1352,13 @@ pub const GEMMA4_HEAD_ROWS_SPREAD_ATTENTION_FP8: (&str, &str) = (
 fn gemma4_head_rows_file(geometry: Geometry) -> &'static str {
     if let Some(program) = GEMMA4_DECODE_DEEP_PROGRAMS
         .into_iter()
-        .find(|program| decode_deep(program.shape.geometry()) == geometry)
+        .find(|program| decode_deep(program.shape) == geometry)
+    {
+        return program.file;
+    }
+    if let Some(program) = GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS
+        .into_iter()
+        .find(|program| head_rows_spread(decode_deep(program.shape)) == geometry)
     {
         return program.file;
     }
@@ -4792,10 +4879,18 @@ fn shared_fold(
         out.line(&format!("v_exp_f32 v{factor}, v{factor}"));
         out.line("s_nop 1");
     };
-    // the workgroups past the first two (the deep walk's), at most two
+    // the workgroups past the first two (the deep walk's), at most six: the first two's maxima and totals in the bank's
+    // first registers, the others' past the registers the fold below works in
     let groups = walk.all_units() / per_group;
-    assert!(groups == 2 || groups == 4);
-    let deep_maximum = |group: usize| bank + 2 * (group - 2);
+    assert!((2..=8).contains(&groups) && groups.is_power_of_two());
+    assert!(bank_len >= 13 + 2 * groups.saturating_sub(4));
+    let deep_maximum = |group: usize| {
+        if group < 4 {
+            bank + 2 * (group - 2)
+        } else {
+            bank + 13 + 2 * (group - 4)
+        }
+    };
     // the units' pairs' address of a workgroup's first unit
     let unit_pairs_at = row + 2;
     out.comment("**every workgroup's fold of its units**, one workgroup an iteration (s92 its first unit), in the order the deep");
@@ -5111,7 +5206,7 @@ fn fold_slots(
         top,
         negbig,
     } = registers;
-    assert!((2..=4).contains(&groups) && den == maxv + 1);
+    assert!((2..=8).contains(&groups) && den == maxv + 1);
     let maximum = |group: usize| bank + 2 * group;
     let factor = |group: usize| bank + 2 * groups + group;
     let quads = 2 * dim_tiles;
@@ -5613,7 +5708,7 @@ fn spread_fold(
             "global_store_dword v{counter}, v{one}, s[70:71] scope:SCOPE_DEV"
         ));
         out.line("s_mov_b32 exec_lo, s80");
-        assert!(bank_len >= 12);
+        assert!(bank_len >= 3 * (deep.units / per_group).max(4));
         fold_slots(
             out,
             deep.units / per_group,
@@ -5902,10 +5997,6 @@ mod tests {
         for heads in [8, 16, 32] {
             for (head_dim, groups) in [
                 (512, GEMMA4_FULL_WALK_GROUPS),
-                (
-                    512,
-                    super::GEMMA4_DEEP_UNITS / super::GEMMA4_FULL_WALK_PAIRS,
-                ),
                 (256, GEMMA4_SLIDING_WALK_GROUPS),
             ] {
                 let [pairs_at, sums_at, end] = gemma4_spread_layout(heads, head_dim, groups);
@@ -5921,6 +6012,16 @@ mod tests {
                 gemma4_spread_region_bytes(heads),
                 heads * gemma4_spread_region_bytes(1)
             );
+            // E2B's and E4B's decode programs: the deep walk's workgroups and the spread form's units, past the counters
+            for most in [super::GEMMA4_E2B_DEEP_UNITS, super::GEMMA4_DEEP_UNITS] {
+                let deep = super::gemma4_decode_deep_region_bytes(heads, most);
+                let [pairs_at, _, end] =
+                    gemma4_spread_layout(heads, 512, most / super::GEMMA4_FULL_WALK_PAIRS);
+                assert!(gemma4_spread_counter_bytes(heads) <= pairs_at && end <= deep);
+                let [pairs_at, _, end] = super::gemma4_shared_layout(heads, 512, most);
+                assert!(gemma4_spread_counter_bytes(heads) <= pairs_at && end <= deep);
+                assert!(gemma4_spread_region_bytes(heads) <= deep);
+            }
         }
         for program in GEMMA4_ATTENTION_PROGRAMS {
             let text = super::write_gemma4_attention(program.shape);

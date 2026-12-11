@@ -137,6 +137,8 @@ mod gemma4_attention_head_rows_full_kv2_deep;
 mod gemma4_attention_head_rows_full_q16_kv2_fp8;
 mod gemma4_attention_head_rows_full_q32_kv4;
 mod gemma4_attention_head_rows_full_q32_kv4_fp8;
+mod gemma4_attention_head_rows_spread_full_deep;
+mod gemma4_attention_head_rows_spread_full_kv2_deep;
 mod gemma4_attention_head_rows_spread_full_q32_kv4;
 mod gemma4_attention_head_rows_spread_full_q32_kv4_fp8;
 mod gemma4_attention_shared_full_q16_kv2;
@@ -763,6 +765,8 @@ pub enum Instruction {
     Gemma4AttentionHeadRowsFullKv2DeepProgram,
     Gemma4AttentionTiledFullDeepProgram,
     Gemma4AttentionTiledFullKv2DeepProgram,
+    Gemma4AttentionHeadRowsSpreadFullDeepProgram,
+    Gemma4AttentionHeadRowsSpreadFullKv2DeepProgram,
     Gemma4AttentionTiledSlidingQ16Kv8Program,
     Gemma4AttentionTiledFullQ16Kv1Program,
     Gemma4AttentionTiledSlidingQ32Kv16Program,
@@ -8179,6 +8183,15 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_head_rows_full_kv2_deep::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionHeadRowsSpreadFullDeepProgram => {
+                output.extend_from_slice(&gemma4_attention_head_rows_spread_full_deep::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionHeadRowsSpreadFullKv2DeepProgram => {
+                output
+                    .extend_from_slice(&gemma4_attention_head_rows_spread_full_kv2_deep::program());
+                return Ok(());
+            }
             Instruction::Gemma4AttentionTiledFullKv2Program => {
                 output.extend_from_slice(&gemma4_attention_tiled_full_kv2::program());
                 return Ok(());
@@ -9872,6 +9885,28 @@ impl Emitter {
         )
     }
 
+    /// **Gemma 4: E2B's full layers' decode attention on head rows and the deep walk, every unit a workgroup**
+    /// (2026-12-11).
+    pub fn emit_gemma4_attention_head_rows_spread_full_deep(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionHeadRowsSpreadFullDeep,
+        )
+    }
+
+    /// **Gemma 4: E4B's full layers' decode attention on head rows and the deep walk, every unit a workgroup**
+    /// (2026-12-11).
+    pub fn emit_gemma4_attention_head_rows_spread_full_kv2_deep(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep,
+        )
+    }
+
     /// **Gemma 4: the 12B's sliding layers' attention, sixteen heads over eight key heads, every seat of a wave.**
     pub fn emit_gemma4_attention_tiled_sliding_q16_kv8(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(
@@ -11525,6 +11560,14 @@ fn gemma4_attention_head_rows_full_deep_program() -> [Instruction; 1] {
 
 fn gemma4_attention_head_rows_full_kv2_deep_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionHeadRowsFullKv2DeepProgram]
+}
+
+fn gemma4_attention_head_rows_spread_full_deep_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionHeadRowsSpreadFullDeepProgram]
+}
+
+fn gemma4_attention_head_rows_spread_full_kv2_deep_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionHeadRowsSpreadFullKv2DeepProgram]
 }
 
 fn gemma4_attention_tiled_sliding_q16_kv8_program() -> [Instruction; 1] {

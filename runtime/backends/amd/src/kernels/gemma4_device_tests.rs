@@ -1809,7 +1809,13 @@ fn spread_region_bytes(reading: Reading) -> u64 {
     } else {
         reading.heads as u32
     };
-    crate::emitter::gemma4_program::gemma4_spread_region_bytes(heads)
+    // (E2B's and E4B's full layers run their decode programs, sized for them)
+    let decode = match (reading.heads, reading.key_heads, reading.window) {
+        (8, 1, None) => crate::emitter::gemma4_program::GEMMA4_E2B_REGION_BYTES,
+        (8, 2, None) => crate::emitter::gemma4_program::GEMMA4_E4B_REGION_BYTES,
+        _ => 0,
+    };
+    crate::emitter::gemma4_program::gemma4_spread_region_bytes(heads, decode)
 }
 
 /// The attention's reference: the scores binary32 fused products in ascending order (the card's), the weights and the
@@ -2262,9 +2268,12 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
 /// 41,600 positions (lone rows at a range's and a walk cycle's edges, at the depth and past it, and 200 consecutive rows
 /// across it). The per-head form's rows against the `f64` reference within the tiled bound, the deep walk's rows apart,
 /// each lone row alone the bits it has in the batch, and the 200 rows cut into two chunks the bits they have as one
-/// wave; the head-rows form answers the per-head form's bits on the lone rows as one wave and on verify blocks of 7 and
-/// 16 rows across the depth. On gfx1201 the rows below the depth answered the prompt word's per-head programs' digest,
-/// bit for bit, when the deep programs landed.
+/// wave; the head-rows form and its spread form (every unit a workgroup) answer the per-head form's bits on the lone rows
+/// as one wave and each alone and on verify blocks of 7 and 16 rows across the depth, and a NaN or an infinite query
+/// element leaves its row's head with no number and every other head and row its bits. On gfx1201 the first nine rows
+/// answered the prompt word's per-head programs' digest, bit for bit, when the deep programs landed; E2B's walk from
+/// 1,024 positions by 32 units (its own row, 2026-12-11) moved its rows past 2,048 positions, its digest of the nine
+/// `d38346d700ce4828` since (E4B's `23cd1b0813ea01e4` unchanged).
 ///
 /// **Mutation caught.** A deep workgroup's sums folded out of order or into another head's, a unit past the first
 /// walking a range of the first units, or the workgroups of a seat's slot other than the deep walk's moves rows past the
@@ -2274,18 +2283,20 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
 fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
     let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    for (key_heads, per_head, program, head_rows) in [
+    for (key_heads, per_head, program, head_rows, spread) in [
         (
             1,
             Gemma4Kernel::AttentionTiledFull,
             Gemma4Kernel::AttentionTiledFullDeep,
             Gemma4Kernel::AttentionHeadRowsFullDeep,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullDeep,
         ),
         (
             2,
             Gemma4Kernel::AttentionTiledFullKv2,
             Gemma4Kernel::AttentionTiledFullKv2Deep,
             Gemma4Kernel::AttentionHeadRowsFullKv2Deep,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep,
         ),
     ] {
         let row = key_heads * 512;
@@ -2318,11 +2329,21 @@ fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
             crate::emitter::gemma4_program::attention_for_wave(
                 per_head,
                 1,
-                (1, 41_600),
+                (3, 41_600),
                 (false, false)
             ),
             head_rows,
             "a decode word reads them by {head_rows:?}"
+        );
+        assert_eq!(
+            crate::emitter::gemma4_program::attention_for_wave(
+                per_head,
+                1,
+                (1, crate::emitter::gemma4_program::GEMMA4_E_SPREAD_FROM),
+                (false, false)
+            ),
+            spread,
+            "a lone deep decode row reads them by {spread:?}"
         );
         assert_eq!(
             crate::emitter::gemma4_program::attention_for_wave(
@@ -2387,7 +2408,12 @@ fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
         let (mut worst, mut worst_deep) = (0.0_f64, 0.0_f64);
         for (at, &row) in sampled.iter().enumerate() {
             let length = rows[row].1 as u32 + 1;
-            if rule.full_units_of_row(length) > rule.pairs * rule.groups {
+            let units = if key_heads == 1 {
+                rule.e2b_full_units_of_row(length)
+            } else {
+                rule.full_units_of_row(length)
+            };
+            if units > rule.pairs * rule.groups {
                 worst_deep = worst_deep.max(distance(at, row));
             } else {
                 worst = worst.max(distance(at, row));
@@ -2420,26 +2446,80 @@ fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
                 .count()
             })
             .sum();
-        // the head-rows form: the lone rows as one wave, and verify blocks of 7 and 16 rows across the depth
-        let differing =
-            |rows: &[(usize, usize)], queries: &[f32], runner: &mut WhisperRunner<Gemma4Kernel>| {
-                by_program(head_rows, rows, queries, runner)
-                    .iter()
-                    .zip(&by_program(program, rows, queries, runner))
-                    .filter(|(a, b)| a.to_bits() != b.to_bits())
-                    .count()
-            };
+        // the head-rows form and its spread form: the lone rows as one wave and each alone (one client's decode row),
+        // and verify blocks of 7 and 16 rows across the depth, against the per-head form's bits
         let blocks: Vec<(usize, usize)> = (4089..4096)
             .map(|position| (1, position))
             .chain((8185..8201).map(|position| (2, position)))
             .collect();
         let block_queries = attention_queries(blocks.len(), width, 71);
-        let head_rows_against = differing(&rows[..lone], &queries[..lone * width], &mut runner)
-            + differing(&blocks, &block_queries, &mut runner);
-        println!(
-            "gemma4_deep_head_rows {head_rows:?} head_rows_against_per_head={head_rows_against}"
-        );
-        assert_eq!(head_rows_against, 0, "{head_rows:?}");
+        let block_batch = by(&blocks, &block_queries, &mut runner);
+        for form in [head_rows, spread] {
+            let against = |got: &[f32], want: &[f32]| {
+                got.iter()
+                    .zip(want)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            };
+            let wave = against(
+                &by_program(form, &rows[..lone], &queries[..lone * width], &mut runner),
+                &batch[..lone * width],
+            ) + against(
+                &by_program(form, &blocks, &block_queries, &mut runner),
+                &block_batch,
+            );
+            let alone: usize = (0..lone)
+                .map(|row| {
+                    against(
+                        &by_program(
+                            form,
+                            &rows[row..=row],
+                            &queries[row * width..(row + 1) * width],
+                            &mut runner,
+                        ),
+                        &batch[row * width..(row + 1) * width],
+                    )
+                })
+                .sum();
+            // **a NaN or an infinite query element** (one head of a row below the depth, one past it): that head of
+            // the row answers no number, every other head and row its bits
+            let mut edge = queries[..lone * width].to_vec();
+            let (nan_row, inf_row) = (3, lone - 2);
+            edge[nan_row * width + 7] = f32::NAN;
+            edge[inf_row * width + 3 * 512 + 100] = f32::INFINITY;
+            let edged = by_program(form, &rows[..lone], &edge, &mut runner);
+            let poisoned = |row: usize, head: usize| {
+                edged[row * width + head * 512..row * width + (head + 1) * 512]
+                    .iter()
+                    .filter(|value| value.is_finite())
+                    .count()
+            };
+            let (nan_finite, inf_finite) = (poisoned(nan_row, 0), poisoned(inf_row, 3));
+            let kept = (0..lone * width)
+                .filter(|at| {
+                    let (row, head) = (at / width, at % width / 512);
+                    !((row, head) == (nan_row, 0) || (row, head) == (inf_row, 3))
+                })
+                .filter(|&at| edged[at].to_bits() != batch[at].to_bits())
+                .count();
+            println!(
+                "gemma4_deep_form {form:?} wave_against_per_head={wave} alone_against_per_head={alone} nan_head_finite={nan_finite} inf_head_finite={inf_finite} others_moved={kept}"
+            );
+            assert_eq!(wave, 0, "{form:?}");
+            assert_eq!(alone, 0, "{form:?}");
+            assert_eq!(
+                nan_finite, 0,
+                "{form:?}: a NaN query's head answers no number"
+            );
+            assert_eq!(
+                inf_finite, 0,
+                "{form:?}: an infinite query's head answers no number"
+            );
+            assert_eq!(
+                kept, 0,
+                "{form:?}: the other heads and rows keep their bits"
+            );
+        }
         println!(
             "gemma4_deep_per_head {program:?} rows={} finite={finite}/{} worst_relative={worst:.3e} worst_relative_deep={worst_deep:.3e} alone_against_batch={alone} chunks_against_wave={chunked} digest_below_depth={:016x}",
             rows.len(),

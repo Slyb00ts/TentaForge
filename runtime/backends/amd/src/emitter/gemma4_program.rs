@@ -232,8 +232,9 @@ pub(crate) enum Gemma4Kernel {
     AttentionHeadRowsSpreadFullQ32Kv4,
     /// **E2B's and E4B's full layers' decode attention, a tile's rows a key head's query heads, a row past the depth
     /// walked by the deep walk** (2026-12-11): [`Self::AttentionTiledFull`]'s and [`Self::AttentionTiledFullKv2`]'s
-    /// rows, eight query heads over two tokens and four over four a tile, given [`GEMMA4_DEEP_UNITS`] units from
-    /// [`GEMMA4_DEEP_FROM_POSITIONS`] on, a row below the depth their bits. A decode or verify word's rows run them, a
+    /// rows, eight query heads over two tokens and four over four a tile, E4B's given [`GEMMA4_DEEP_UNITS`] units from
+    /// [`GEMMA4_DEEP_FROM_POSITIONS`] on and E2B's [`GEMMA4_E2B_DEEP_UNITS`] from [`GEMMA4_E2B_DEEP_FROM_POSITIONS`] on
+    /// (its own row, 2026-12-11), a row below the depth their bits. A decode or verify word's rows run them, a
     /// prompt word's rows the per-head programs ([`attention_for_wave`]).
     AttentionHeadRowsFullDeep,
     AttentionHeadRowsFullKv2Deep,
@@ -241,10 +242,15 @@ pub(crate) enum Gemma4Kernel {
     /// [`GEMMA4_HEAD_ROWS_WIDEST`]; every row the head-rows programs' bits.
     AttentionTiledFullDeep,
     AttentionTiledFullKv2Deep,
+    /// **The head-rows deep programs with every unit of the walk a workgroup of its own** (2026-12-11): a decode word of
+    /// at most [`GEMMA4_E_SPREAD_SEATS`] seats, the deepest reaching [`GEMMA4_E_SPREAD_FROM`] positions, walks a key
+    /// head's history on each unit's own compute unit; every row the head-rows programs' bits.
+    AttentionHeadRowsSpreadFullDeep,
+    AttentionHeadRowsSpreadFullKv2Deep,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 68] = [
+    pub(crate) const ALL: [Self; 70] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -313,6 +319,8 @@ impl Gemma4Kernel {
         Self::AttentionHeadRowsFullKv2Deep,
         Self::AttentionTiledFullDeep,
         Self::AttentionTiledFullKv2Deep,
+        Self::AttentionHeadRowsSpreadFullDeep,
+        Self::AttentionHeadRowsSpreadFullKv2Deep,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -403,7 +411,9 @@ impl Gemma4Kernel {
             }
             // one pair of the walk
             Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
-            | Self::AttentionHeadRowsSpreadFullQ32Kv4 => 64,
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4
+            | Self::AttentionHeadRowsSpreadFullDeep
+            | Self::AttentionHeadRowsSpreadFullKv2Deep => 64,
             // a wave each of a key head's query heads' halves
             Self::AttentionSharedFullQ32Kv4
             | Self::AttentionSharedFullQ32Kv4Fp8
@@ -482,7 +492,9 @@ impl Gemma4Kernel {
             | Self::AttentionHeadRowsFullDeep
             | Self::AttentionHeadRowsFullKv2Deep
             | Self::AttentionTiledFullDeep
-            | Self::AttentionTiledFullKv2Deep => TILED_KERNARG_BYTES,
+            | Self::AttentionTiledFullKv2Deep
+            | Self::AttentionHeadRowsSpreadFullDeep
+            | Self::AttentionHeadRowsSpreadFullKv2Deep => TILED_KERNARG_BYTES,
         }
     }
 
@@ -515,7 +527,9 @@ impl Gemma4Kernel {
             | Self::AttentionHeadRowsFullQ16Kv2Fp8 => GEMMA4_FULL_GROUP_SEGMENT,
             // one pair's exchange of partial scores: its units fold through the spread region
             Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
-            | Self::AttentionHeadRowsSpreadFullQ32Kv4 => GEMMA4_EXCHANGE_SEGMENT,
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4
+            | Self::AttentionHeadRowsSpreadFullDeep
+            | Self::AttentionHeadRowsSpreadFullKv2Deep => GEMMA4_EXCHANGE_SEGMENT,
             // the exchange of partial scores, then one staged tile of keys and values
             Self::AttentionSharedFullQ32Kv4
             | Self::AttentionSharedFullQ32Kv4Fp8
@@ -575,6 +589,8 @@ impl Gemma4Kernel {
             Self::AttentionHeadRowsFullKv2Deep => b"tf.gemma4.ahr8k2dp",
             Self::AttentionTiledFullDeep => b"tf.gemma4.att_fulldp",
             Self::AttentionTiledFullKv2Deep => b"tf.gemma4.att_full2d",
+            Self::AttentionHeadRowsSpreadFullDeep => b"tf.gemma4.ahs8k1dp",
+            Self::AttentionHeadRowsSpreadFullKv2Deep => b"tf.gemma4.ahs8k2dp",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -660,6 +676,12 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullKv2Deep => emitter.emit_gemma4_attention_tiled_full_kv2_deep(),
             Self::AttentionHeadRowsFullKv2Deep => {
                 emitter.emit_gemma4_attention_head_rows_full_kv2_deep()
+            }
+            Self::AttentionHeadRowsSpreadFullDeep => {
+                emitter.emit_gemma4_attention_head_rows_spread_full_deep()
+            }
+            Self::AttentionHeadRowsSpreadFullKv2Deep => {
+                emitter.emit_gemma4_attention_head_rows_spread_full_kv2_deep()
             }
             _ => unreachable!("a dense program is built above"),
         }
@@ -1608,6 +1630,11 @@ pub(crate) struct Gemma4WalkRule {
     pub(crate) deep_from_positions: u32,
     /// Units of the 31B's full layers' walk past [`Self::deep_from_positions`].
     pub(crate) deep_units: u32,
+    /// **E2B's own row of the decode walk** (2026-12-11): positions from which its full layers' decode rows walk by
+    /// [`Self::e2b_deep_units`] units; E4B's decode walk is the 31B's row.
+    pub(crate) e2b_deep_from_positions: u32,
+    /// Units of E2B's full layers' decode walk past [`Self::e2b_deep_from_positions`].
+    pub(crate) e2b_deep_units: u32,
 }
 
 impl Gemma4WalkRule {
@@ -1619,6 +1646,18 @@ impl Gemma4WalkRule {
     pub(crate) const fn full_units_of_row(self, length: u32) -> u32 {
         if length > self.deep_from_positions {
             self.deep_units
+        } else {
+            self.pairs * self.groups
+        }
+    }
+
+    /// **The units a decode row of E2B's full layers of `length` positions walks its keys by**: its own row's
+    /// ([`Self::e2b_deep_from_positions`], [`Self::e2b_deep_units`]).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn e2b_full_units_of_row(self, length: u32) -> u32 {
+        if length > self.e2b_deep_from_positions {
+            self.e2b_deep_units
         } else {
             self.pairs * self.groups
         }
@@ -1656,6 +1695,8 @@ pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
             sliding_groups: GEMMA4_SLIDING_WALK_GROUPS,
             deep_from_positions: GEMMA4_DEEP_FROM_POSITIONS,
             deep_units: GEMMA4_DEEP_UNITS,
+            e2b_deep_from_positions: GEMMA4_E2B_DEEP_FROM_POSITIONS,
+            e2b_deep_units: GEMMA4_E2B_DEEP_UNITS,
         },
     }
 }
@@ -1698,7 +1739,16 @@ pub(crate) const GEMMA4_SLIDING_WALK_GROUPS: u32 = 2;
 /// tile, head and half, the larger of a model's two programs' layouts. Every part is a multiple of the heads, so a
 /// model's region is [`gemma4_spread_region_bytes`]. The card's memory; the counters zero when a dispatch starts (the
 /// last arrival sets its counter back).
-pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 2115584;
+pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 1058816;
+/// **Bytes of E2B's region** (kernel-forge's `gemma4_decode_deep_region_bytes(8, GEMMA4_E2B_DEEP_UNITS)`): its decode
+/// programs' deep walk's workgroups and the spread form's units.
+pub(crate) const GEMMA4_E2B_REGION_BYTES: u64 = 135282688;
+/// **Bytes of E4B's region** (kernel-forge's `gemma4_decode_deep_region_bytes(8, GEMMA4_DEEP_UNITS)`).
+pub(crate) const GEMMA4_E4B_REGION_BYTES: u64 = 67649536;
+/// gfx1201's E2B decode depth (kernel-forge's `GEMMA4_E2B_DEEP_FROM_POSITIONS`, emitted into the programs).
+pub(crate) const GEMMA4_E2B_DEEP_FROM_POSITIONS: u32 = 1024;
+/// gfx1201's E2B decode units (kernel-forge's `GEMMA4_E2B_DEEP_UNITS`, emitted into the programs).
+pub(crate) const GEMMA4_E2B_DEEP_UNITS: u32 = 32;
 
 /// Local memory of the shared full walk (kernel-forge's `GEMMA4_SHARED_GROUP_SEGMENT`): the exchange of partial scores
 /// (16 KiB), then one staged tile of keys and of values (16 KiB each).
@@ -1713,12 +1763,27 @@ pub(crate) const GEMMA4_SHARED_REGION_BYTES: u64 = 270_598_144;
 
 /// **Bytes of the spread region of a model of `heads` query heads**: E2B's and E4B's eight take 16,924,672, the 12B's
 /// sixteen twice that; the 31B's thirty-two the shared full walk's region, the larger.
-pub(crate) const fn gemma4_spread_region_bytes(heads: u32) -> u64 {
+///
+/// `decode` is the region a model's full layers' decode programs take ([`decode_region_bytes`], zero for a model that
+/// runs none): only E2B and E4B are sized for their workgroups and units.
+pub(crate) const fn gemma4_spread_region_bytes(heads: u32, decode: u64) -> u64 {
     let spread = heads as u64 * GEMMA4_SPREAD_REGION_BYTES_A_HEAD;
     if heads == 32 && spread < GEMMA4_SHARED_REGION_BYTES {
         GEMMA4_SHARED_REGION_BYTES
+    } else if spread < decode {
+        decode
     } else {
         spread
+    }
+}
+
+/// **The region a layer's program's decode programs take** ([`attention_for_wave`]): E2B's full layers' its own row's,
+/// E4B's the 31B's row's; zero for every other program.
+pub(crate) const fn decode_region_bytes(kernel: Gemma4Kernel) -> u64 {
+    match kernel {
+        Gemma4Kernel::AttentionTiledFull => GEMMA4_E2B_REGION_BYTES,
+        Gemma4Kernel::AttentionTiledFullKv2 => GEMMA4_E4B_REGION_BYTES,
+        _ => 0,
     }
 }
 
@@ -1874,11 +1939,13 @@ impl Gemma4Kernel {
             Self::AttentionTiledSliding => (8, 1, Some(512), 512),
             Self::AttentionTiledFull
             | Self::AttentionHeadRowsFullDeep
-            | Self::AttentionTiledFullDeep => (8, 1, None, 512),
+            | Self::AttentionTiledFullDeep
+            | Self::AttentionHeadRowsSpreadFullDeep => (8, 1, None, 512),
             Self::AttentionTiledSlidingKv2 => (8, 2, Some(512), 1024),
             Self::AttentionTiledFullKv2
             | Self::AttentionHeadRowsFullKv2Deep
-            | Self::AttentionTiledFullKv2Deep => (8, 2, None, 1024),
+            | Self::AttentionTiledFullKv2Deep
+            | Self::AttentionHeadRowsSpreadFullKv2Deep => (8, 2, None, 1024),
             Self::AttentionTiledSlidingQ16Kv8 => (16, 8, Some(1024), 2048),
             Self::AttentionTiledFullQ16Kv1 => (16, 1, None, 2048),
             Self::AttentionTiledSlidingQ32Kv16 => (32, 16, Some(1024), 4096),
@@ -1915,6 +1982,8 @@ pub(crate) fn tiled_attention(shape: TiledShape) -> Option<Gemma4Kernel> {
                 | Gemma4Kernel::AttentionHeadRowsFullKv2Deep
                 | Gemma4Kernel::AttentionTiledFullDeep
                 | Gemma4Kernel::AttentionTiledFullKv2Deep
+                | Gemma4Kernel::AttentionHeadRowsSpreadFullDeep
+                | Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep
         ) && kernel.tiled_shape() == Some(shape)
     })
 }
@@ -1999,6 +2068,8 @@ pub(crate) const fn attention_for_wave(
         Gemma4Kernel::AttentionTiledFull if !prompt_word => {
             if widest_rows > GEMMA4_HEAD_ROWS_WIDEST {
                 Gemma4Kernel::AttentionTiledFullDeep
+            } else if seats <= GEMMA4_E_SPREAD_SEATS && deepest >= GEMMA4_E_SPREAD_FROM {
+                Gemma4Kernel::AttentionHeadRowsSpreadFullDeep
             } else {
                 Gemma4Kernel::AttentionHeadRowsFullDeep
             }
@@ -2006,6 +2077,8 @@ pub(crate) const fn attention_for_wave(
         Gemma4Kernel::AttentionTiledFullKv2 if !prompt_word => {
             if widest_rows > GEMMA4_HEAD_ROWS_WIDEST {
                 Gemma4Kernel::AttentionTiledFullKv2Deep
+            } else if seats <= GEMMA4_E_SPREAD_SEATS && deepest >= GEMMA4_E_SPREAD_FROM {
+                Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep
             } else {
                 Gemma4Kernel::AttentionHeadRowsFullKv2Deep
             }
@@ -2025,6 +2098,14 @@ pub(crate) const GEMMA4_HEAD_ROWS_SPREAD_SEATS: usize = 2;
 /// ahead from the shallowest depth measured, 2,047; a shallower walk is a few ranges, where every unit's publication
 /// and the fold are most of the call).
 pub(crate) const GEMMA4_HEAD_ROWS_SPREAD_FROM: usize = 2048;
+/// **The most seats a decode word of E2B or E4B runs the spread form for** (gfx1201, 2026-12-11, the 31B's row).
+pub(crate) const GEMMA4_E_SPREAD_SEATS: usize = 2;
+/// **Positions from which the deepest seat of such a word runs the spread form** (gfx1201, 2026-12-11, served on card 1,
+/// E2B one client under its 32-unit walk from 1,024 positions, the head-rows form against the spread form from 2,048:
+/// 228.8 against 224.0 t/s at 8K and 198.7 against 197.3 at 32K, 170.3 against 171.8 at 64K and 133.1 against 136.5 at
+/// 128K): a unit a workgroup pays its global fold, which the head-rows form's four pairs a workgroup fold in local memory,
+/// and is ahead only where each unit walks many ranges. `evidence/TF-P02-104/amd-gemma4-e2b-decode-units-20261211.md`.
+pub(crate) const GEMMA4_E_SPREAD_FROM: usize = 49152;
 
 /// **Whether a program is a head-rows program**: a tile's sixteen rows a key head's query heads over its tokens.
 const fn head_rows(kernel: Gemma4Kernel) -> bool {
@@ -2037,6 +2118,8 @@ const fn head_rows(kernel: Gemma4Kernel) -> bool {
             | Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4
             | Gemma4Kernel::AttentionHeadRowsFullDeep
             | Gemma4Kernel::AttentionHeadRowsFullKv2Deep
+            | Gemma4Kernel::AttentionHeadRowsSpreadFullDeep
+            | Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep
     )
 }
 
@@ -2065,8 +2148,11 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
             Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8
             | Gemma4Kernel::AttentionHeadRowsFullQ32Kv4
             | Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8
-            | Gemma4Kernel::AttentionHeadRowsFullDeep
             | Gemma4Kernel::AttentionHeadRowsFullKv2Deep => rule.deep_units / rule.pairs,
+            // (E2B's: its own row's units, a workgroup each in the spread form)
+            Gemma4Kernel::AttentionHeadRowsFullDeep => rule.e2b_deep_units / rule.pairs,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullDeep => rule.e2b_deep_units,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep => rule.deep_units,
             _ => rule.groups,
         };
         return match kernel.tiled_shape() {
@@ -2094,10 +2180,13 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     }
     // (E2B's and E4B's per-head decode programs: a head's deep walk's workgroups, those past the first two ending at once
     // where they hold no range of the tile)
-    if matches!(
-        kernel,
-        Gemma4Kernel::AttentionTiledFullDeep | Gemma4Kernel::AttentionTiledFullKv2Deep
-    ) {
+    if matches!(kernel, Gemma4Kernel::AttentionTiledFullDeep) {
+        return match kernel.tiled_shape() {
+            Some(shape) => shape.heads * (rule.e2b_deep_units / rule.pairs),
+            None => 0,
+        };
+    }
+    if matches!(kernel, Gemma4Kernel::AttentionTiledFullKv2Deep) {
         return match kernel.tiled_shape() {
             Some(shape) => shape.heads * (rule.deep_units / rule.pairs),
             None => 0,
@@ -2422,10 +2511,10 @@ mod tests {
         assert_eq!(shift(Gemma4Kernel::AttentionSharedFullQ32Kv4, 16), 10);
         assert_eq!(shift(Gemma4Kernel::AttentionTiledSlidingQ32Kv16Fp8, 1), 6);
         assert_eq!(shift(Gemma4Kernel::AttentionTiledFull, 16), 8);
-        // E2B's and E4B's decode programs: a tile's key heads times the deep walk's four workgroups, a decode wave's
-        // slot one tile, a tile two tokens of E2B's eight query heads and four of E4B's four; a prompt word keeps the
-        // per-head programs
-        assert_eq!(shift(Gemma4Kernel::AttentionHeadRowsFullDeep, 1), 2);
+        // E2B's and E4B's decode programs: a tile's key heads times the deep walk's workgroups (E2B's eight of its own
+        // row's 32 units, E4B's four), a decode wave's slot one tile, a tile two tokens of E2B's eight query heads and
+        // four of E4B's four; a prompt word keeps the per-head programs
+        assert_eq!(shift(Gemma4Kernel::AttentionHeadRowsFullDeep, 1), 3);
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionHeadRowsFullKv2Deep, 3, 1, 1),
             3 * 8
@@ -2437,11 +2526,12 @@ mod tests {
             tiled_attention_workgroups(Gemma4Kernel::AttentionHeadRowsFullKv2Deep, 1, 4, 7),
             2 * 8
         );
+        // few seats deep in their keys run the spread form (the same bits), more seats or a shallow one the head rows
         assert_eq!(
             attention_for_wave(
                 Gemma4Kernel::AttentionTiledFullKv2,
                 1,
-                (1, 100_000),
+                (GEMMA4_E_SPREAD_SEATS + 1, 100_000),
                 (false, false)
             ),
             Gemma4Kernel::AttentionHeadRowsFullKv2Deep
@@ -2450,10 +2540,37 @@ mod tests {
             attention_for_wave(
                 Gemma4Kernel::AttentionTiledFull,
                 1,
-                (1, 100_000),
+                (1, GEMMA4_E_SPREAD_FROM - 1),
                 (false, false)
             ),
             Gemma4Kernel::AttentionHeadRowsFullDeep
+        );
+        assert_eq!(
+            attention_for_wave(
+                Gemma4Kernel::AttentionTiledFull,
+                1,
+                (GEMMA4_E_SPREAD_SEATS, GEMMA4_E_SPREAD_FROM),
+                (false, false)
+            ),
+            Gemma4Kernel::AttentionHeadRowsSpreadFullDeep
+        );
+        assert_eq!(
+            attention_for_wave(
+                Gemma4Kernel::AttentionTiledFullKv2,
+                16,
+                (1, 100_000),
+                (false, false)
+            ),
+            Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep
+        );
+        // the spread form: a workgroup a unit of the deep walk, E2B's by its own row
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionHeadRowsSpreadFullDeep, 2, 1, 1),
+            2 * GEMMA4_E2B_DEEP_UNITS
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep, 1, 1, 1),
+            2 * GEMMA4_DEEP_UNITS
         );
         assert_eq!(
             attention_for_wave(
@@ -2484,8 +2601,22 @@ mod tests {
         assert_eq!(rule.full_units_of_row(8192), 8);
         assert_eq!(rule.full_units_of_row(8193), 16);
         assert_eq!(rule.full_units_of_row(122_880), 16);
-        assert_eq!(gemma4_spread_region_bytes(8), 16_924_672);
-        assert_eq!(gemma4_spread_region_bytes(16), 2 * 16_924_672);
+        // a model's region by the programs it runs: E2B's and E4B's decode programs take theirs, the 12B its heads'
+        assert_eq!(gemma4_spread_region_bytes(8, 0), 8_470_528);
+        assert_eq!(gemma4_spread_region_bytes(16, 0), 2 * 8_470_528);
+        for kernel in [
+            Gemma4Kernel::AttentionTiledFull,
+            Gemma4Kernel::AttentionTiledFullKv2,
+        ] {
+            assert_eq!(
+                gemma4_spread_region_bytes(8, decode_region_bytes(kernel)),
+                decode_region_bytes(kernel)
+            );
+        }
+        assert_eq!(
+            decode_region_bytes(Gemma4Kernel::AttentionTiledFullQ16Kv1),
+            0
+        );
         // a pair's rank's full layers: its shared walk's sixteen units a key head, its head rows' four workgroups
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ16Kv2Fp8, 1, 1, 1),

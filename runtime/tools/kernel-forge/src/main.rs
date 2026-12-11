@@ -123,16 +123,23 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             program.file,
         ));
     }
-    if let Some((program, head_rows)) =
-        kernels::attention_flash_wide::gemma4_decode_deep_program(kernel)
+    if let Some((program, form)) = kernels::attention_flash_wide::gemma4_decode_deep_program(kernel)
     {
         return Some((
-            if head_rows {
-                kernels::attention_flash_wide::write_gemma4_decode_deep_attention(program.shape)
-            } else {
-                kernels::attention_flash_wide::write_gemma4_decode_deep_per_head_attention(
-                    program.shape,
-                )
+            match form {
+                kernels::attention_flash_wide::Gemma4DecodeForm::HeadRows => {
+                    kernels::attention_flash_wide::write_gemma4_decode_deep_attention(program.shape)
+                }
+                kernels::attention_flash_wide::Gemma4DecodeForm::PerHead => {
+                    kernels::attention_flash_wide::write_gemma4_decode_deep_per_head_attention(
+                        program.shape,
+                    )
+                }
+                kernels::attention_flash_wide::Gemma4DecodeForm::Spread => {
+                    kernels::attention_flash_wide::write_gemma4_decode_deep_spread_attention(
+                        program.shape,
+                    )
+                }
             },
             program.file,
         ));
@@ -1666,6 +1673,14 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-tiled-full-kv2-deep",
         "gemma4_attention_tiled_full_kv2_deep",
+    ),
+    (
+        "gemma4-attention-head-rows-spread-full-deep",
+        "gemma4_attention_head_rows_spread_full_deep",
+    ),
+    (
+        "gemma4-attention-head-rows-spread-full-kv2-deep",
+        "gemma4_attention_head_rows_spread_full_kv2_deep",
     ),
     (
         "gemma4-attention-tiled-sliding-q16-kv8",
@@ -3555,6 +3570,33 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::attention_flash_wide::gemma4_spread_region_bytes(1) as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SPREAD_REGION_BYTES_A_HEAD",
+        },
+        // **E2B's and E4B's decode programs**: their regions at their eight heads, and E2B's walk
+        HostConstant {
+            generated: kernels::attention_flash_wide::gemma4_decode_deep_region_bytes(
+                8,
+                kernels::attention_flash_wide::GEMMA4_E2B_DEEP_UNITS,
+            ) as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_E2B_REGION_BYTES",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::gemma4_decode_deep_region_bytes(
+                8,
+                kernels::attention_flash_wide::GEMMA4_DEEP_UNITS,
+            ) as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_E4B_REGION_BYTES",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_E2B_DEEP_FROM_POSITIONS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_E2B_DEEP_FROM_POSITIONS",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_E2B_DEEP_UNITS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_E2B_DEEP_UNITS",
         },
         // **Gemma 4 31B's shared full walk**: its local memory and its region
         HostConstant {
