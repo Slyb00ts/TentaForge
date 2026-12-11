@@ -2608,7 +2608,8 @@ impl LoadedModel {
                 drafter.release(seat);
             }
         }
-        // the mixed engine's shared DFlash 2 drafter holds no context an image gave it
+        // the mixed engine's shared DFlash 2 drafter keeps the context an image's drafter part gave it, and holds none
+        // otherwise
         if let ResidentEngine::Mixed(engine) = self.last_stage()
             && !usize::try_from(positions)
                 .is_ok_and(|positions| engine.shared_drafter_holds(seat, positions))
@@ -4690,6 +4691,13 @@ impl LoadedModel {
                     // The drafter positions this card's page carries, for the header (ADR-0053
                     // amendment of 2026-10-25); zero on a card with no drafter.
                     card.ring = u32::try_from(engine.snapshot_ring(share.handle)).unwrap_or(0);
+                    // the shared drafter's window past the page, where the handle keeps one (ADR-0054 amendment of
+                    // 2026-12-11)
+                    let (bytes, positions) = engine.shared_drafter_part(share.handle);
+                    if positions > 0 {
+                        card.state_bytes += bytes;
+                        card.ring = positions;
+                    }
                     match engine.export_handle(&held.blocks, share.handle) {
                         Ok(bytes) => cards.push(bytes),
                         Err(error) => {

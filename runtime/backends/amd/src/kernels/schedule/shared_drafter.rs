@@ -327,6 +327,169 @@ impl ScheduleEngine {
             .is_some_and(|drafter| drafter.holds_context_at(seat, positions))
     }
 
+    // ---- the drafter's part of a prefix, seat or parked image (ADR-0054 amendment of 2026-12-11) ----------------------
+
+    /// **The records arenas the shared drafter's part of an image lies in, as a transfer names them**: arena
+    /// `DRAFTER_RINGS + k` is the drafter's `k`-th image arena (`Gemma4Drafter::image_arenas`: the table's layers' keys,
+    /// their values, then the sliding layers' keys, their values), a block `b` its slot `b`. Records, not blocks of the
+    /// pool's arenas: a block id of the drafter's is no id of the pool's, and a pool with a disk tier reads its own ids
+    /// past the card's as the tier's. None without the shared drafter (the hybrid drafter's rings take those ids).
+    pub(super) fn shared_drafter_records(
+        &self,
+    ) -> Vec<(tenta_pool_runtime::ArenaId, super::RecordArena)> {
+        let Some(drafter) = self.shared_drafter.as_deref() else {
+            return Vec::new();
+        };
+        drafter
+            .image_arenas()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (base, stride))| {
+                let arena = super::DRAFTER_RINGS
+                    .0
+                    .checked_add(u32::try_from(index).ok()?)?;
+                Some((
+                    tenta_pool_runtime::ArenaId(arena),
+                    super::RecordArena::Strided {
+                        base,
+                        stride,
+                        slots: u64::from(u32::MAX),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// **The shared drafter's part of `handle`'s prefix image** (`(bytes, drafter positions)` of the card's header record,
+    /// past its page): the window the handle keeps behind its end; `(0, 0)` with no drafter or a handle that keeps none.
+    pub(crate) fn shared_drafter_part(&mut self, handle: u64) -> (u64, u32) {
+        let Some(drafter) = self.shared_drafter.as_deref_mut() else {
+            return (0, 0);
+        };
+        let Some(image) = drafter.image_of(handle) else {
+            return (0, 0);
+        };
+        match u32::try_from(image.positions) {
+            Ok(positions) => (drafter.image_bytes(image.positions) as u64, positions),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// **The shared drafter's part of `seat`'s own image at `positions`** (a seat image or a park): its context from zero
+    /// and the window behind its end, every pass that wrote them run first; `None` with no drafter, a seat whose context
+    /// does not stand at `positions` whole from zero, or a wait the card refuses (the image then carries the target
+    /// alone, and the seat that takes it drafts once it has written a window).
+    pub(super) fn shared_drafter_seat_image(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> Option<tenta_pool_runtime::draft_contexts::DraftContextImage> {
+        self.shared_drafter.as_ref()?;
+        if let Err(error) = self.runner.wait_left_work() {
+            eprintln!("tenta-backend-amd shared_drafter_image_wait_failed {error}");
+            return None;
+        }
+        self.shared_drafter
+            .as_deref_mut()?
+            .seat_image(seat)
+            .filter(|image| image.positions == positions)
+    }
+
+    /// Whether a shared DFlash 2 drafter is attached to this card (its images carry its part).
+    pub(crate) fn shared_drafter_attached(&self) -> bool {
+        self.shared_drafter.is_some()
+    }
+
+    /// The bytes of the shared drafter's part of an image of `positions` positions; zero with no drafter.
+    pub(super) fn shared_drafter_image_bytes(&self, positions: usize) -> usize {
+        self.shared_drafter
+            .as_deref()
+            .map_or(0, |drafter| drafter.image_bytes(positions))
+    }
+
+    /// **The pieces of the shared drafter's part of an image**, from `at` in the card's part, and their bytes: every table
+    /// layer's keys of `image.blocks` then its values, layer by layer, then every sliding layer's keys of `image.window`
+    /// then its values, in runs of blocks that lie together ([`Self::shared_drafter_records`]). Refused where the bytes are
+    /// not the part's.
+    pub(super) fn shared_drafter_pieces(
+        &self,
+        image: &tenta_pool_runtime::draft_contexts::DraftContextImage,
+        at: usize,
+    ) -> io::Result<(Vec<crate::kernels::transfer::ImagePiece>, usize)> {
+        let drafter = self
+            .shared_drafter
+            .as_deref()
+            .ok_or_else(|| io::Error::other("a drafter part on a card with no drafter"))?;
+        let (full, sliding) = drafter.image_layers();
+        let arenas = drafter.image_arenas();
+        let mut pieces = Vec::new();
+        let mut bytes = 0_usize;
+        for (first, layers, blocks) in
+            [(0, full, &image.blocks), (2 * full, sliding, &image.window)]
+        {
+            let runs = crate::kernels::transfer::block_runs(blocks);
+            for layer in 0..layers {
+                for index in [first + layer, first + layers + layer] {
+                    let (_, block) = arenas
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| io::Error::other("a drafter part past its arenas"))?;
+                    let arena = u32::try_from(index)
+                        .ok()
+                        .and_then(|index| super::DRAFTER_RINGS.0.checked_add(index))
+                        .ok_or_else(|| io::Error::other("a drafter arena past an id"))?;
+                    for (block_first, length) in &runs {
+                        let length = *length * usize::try_from(block).map_err(io::Error::other)?;
+                        pieces.push(crate::kernels::transfer::ImagePiece {
+                            image: at + bytes,
+                            place: tenta_pool_runtime::Loc::Record {
+                                arena: tenta_pool_runtime::ArenaId(arena),
+                                slot: *block_first,
+                                offset: 0,
+                            },
+                            bytes: length,
+                        });
+                        bytes += length;
+                    }
+                }
+            }
+        }
+        if bytes != drafter.image_bytes(image.positions) {
+            return Err(io::Error::other(format!(
+                "a drafter part of {bytes} bytes where its positions take {}",
+                drafter.image_bytes(image.positions)
+            )));
+        }
+        Ok((pieces, bytes))
+    }
+
+    /// **An image's shared drafter part of `part` bytes adopted by the empty `seat` at `positions`**: where `part` is this
+    /// drafter's part of those positions, the seat's context from zero and a ring reaching the window are mapped (every
+    /// pass queued before run first: a ring block the seat takes may have been read by one), and the answer names the
+    /// blocks the part lands in, so the seat drafts from its first row as the seat the image left would have. Anything
+    /// else (no drafter, a part of another size, a pool that cannot hold it) lets the seat's context go and answers `None`:
+    /// the part is passed over and the seat drafts once it has written a window.
+    pub(super) fn shared_drafter_adopt(
+        &mut self,
+        seat: usize,
+        positions: usize,
+        part: usize,
+    ) -> Option<tenta_pool_runtime::draft_contexts::DraftContextImage> {
+        let drafter = self.shared_drafter.as_deref()?;
+        if part == 0 || part != drafter.image_bytes(positions) {
+            self.shared_drafter_release(seat);
+            return None;
+        }
+        if let Err(error) = self.runner.wait_left_work() {
+            eprintln!("tenta-backend-amd shared_drafter_adopt_wait_failed {error}");
+            self.shared_drafter_release(seat);
+            return None;
+        }
+        self.shared_drafter
+            .as_deref_mut()?
+            .adopt_image(seat, positions)
+    }
+
     /// The bytes of `P` the shared drafter's backed context extents no block or ring holds take (a room road's to give).
     pub(super) fn shared_drafter_spare_bytes(&self) -> u64 {
         self.shared_drafter

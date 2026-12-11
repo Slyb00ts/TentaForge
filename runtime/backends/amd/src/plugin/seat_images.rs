@@ -161,8 +161,12 @@ impl LoadedModel {
     }
 
     /// Every card's part of `seat`, or `None` for a seat that moves as no image now.
-    fn image_parts(&mut self, seat: usize) -> AmdPluginResult<Option<Vec<SeatPart>>> {
-        Ok(self.image_parts_or_why(seat)?.ok())
+    fn image_parts(
+        &mut self,
+        seat: usize,
+        with_drafter: bool,
+    ) -> AmdPluginResult<Option<Vec<SeatPart>>> {
+        Ok(self.image_parts_or_why(seat, with_drafter)?.ok())
     }
 
     /// **Every card's part of `seat`, or why it moves as no image now**: a card's own reason
@@ -172,6 +176,7 @@ impl LoadedModel {
     fn image_parts_or_why(
         &mut self,
         seat: usize,
+        with_drafter: bool,
     ) -> AmdPluginResult<Result<Vec<SeatPart>, &'static str>> {
         if self.member.is_some() {
             return Ok(Err("member"));
@@ -182,7 +187,7 @@ impl LoadedModel {
         let mut parts = Vec::with_capacity(cards.len());
         for card in cards {
             match card
-                .seat_image_part(seat)
+                .seat_image_part(seat, with_drafter)
                 .map_err(|error| super::error::device_refusal(&error))?
             {
                 Ok(part) => parts.push(part),
@@ -206,8 +211,9 @@ impl LoadedModel {
     pub(super) fn seat_image_parts(
         &mut self,
         seat: usize,
+        with_drafter: bool,
     ) -> AmdPluginResult<Option<Vec<SeatPart>>> {
-        self.image_parts(seat)
+        self.image_parts(seat, with_drafter)
     }
 
     /// The take of an import of group 44, as the first window's of group 43: `Err(short)` a miss or
@@ -232,10 +238,11 @@ impl LoadedModel {
         destination: &mut [u8],
     ) -> AmdPluginResult<(u64, Option<AmdPluginRefusal>)> {
         let seat = self.image_seat(image.seat.slot)?;
+        let with_drafter = image.flags & SeatImageRepr::FLAG_WITH_DRAFTER != 0;
         let none = |why: &'static str| Ok((0, Some(AmdPluginRefusal::SeatImageNone(why))));
         if image.image_bytes == 0 {
             self.seat_image.queried = None;
-            let parts = match self.image_parts_or_why(seat)? {
+            let parts = match self.image_parts_or_why(seat, with_drafter)? {
                 Ok(parts) => parts,
                 Err(why) => return none(why),
             };
@@ -269,7 +276,7 @@ impl LoadedModel {
         if !asked {
             return Ok((0, None));
         }
-        let Some(parts) = self.image_parts(seat)? else {
+        let Some(parts) = self.image_parts(seat, with_drafter)? else {
             return Ok((0, None));
         };
         let unchanged = self
@@ -498,6 +505,10 @@ impl LoadedModel {
         if positions == 0 {
             return header_miss();
         }
+        // each card's state part the header names (its page, then a drafter's part where it carries one)
+        let Some(named) = tenta_pool_runtime::transfer::seat_image_parts(first) else {
+            return header_miss();
+        };
         // **an image a card can never hold is a miss before any card takes anything** (no promise,
         // no record, no spill on any card): every card's figures asked first, the whole image on the
         // card (this road places no lead in a host store)
@@ -521,7 +532,8 @@ impl LoadedModel {
         if let Some(mut cards) = self.image_cards() {
             held = crate::kernels::schedule::hold_group_map(&mut cards);
             for (index, card) in cards.iter_mut().enumerate() {
-                match card.take_seat_image(seat_of, positions) {
+                let state_bytes = named.get(index).map_or(0, |(_, state)| *state);
+                match card.take_seat_image(seat_of, positions, state_bytes) {
                     Ok(Ok(part)) => parts.push(part),
                     Ok(Err(pool)) => {
                         short = Some(ImageShort::of(pool));
@@ -634,8 +646,10 @@ impl LoadedModel {
     }
 
     /// **`get_seat_image_limits`**: group 30's window, the largest image a seat gives (every block of
-    /// the window and the state page on every card), no range (a hybrid seat moves whole), no drafter
-    /// section, reads that wait for the card's queue, and a host tier that frees card memory.
+    /// the window, the state page and the shared drafter's part on every card), no range (a hybrid
+    /// seat moves whole), a drafter section where a card's shared DFlash 2 drafter is attached (its
+    /// context past the page, adopted by the seat that takes the image), reads that wait for the
+    /// card's queue, and a host tier that frees card memory.
     pub fn seat_image_limits(&mut self) -> AmdPluginResult<SeatImageLimitsRepr> {
         let window = self.window;
         let widest = self.image_cards().map_or(0, |cards| {
@@ -654,7 +668,10 @@ impl LoadedModel {
             window_bytes: PREFIX_TRANSFER_WINDOW_BYTES as u64,
             max_image_bytes,
             ranged: 0,
-            carries_drafter: 0,
+            carries_drafter: u32::from(
+                self.image_cards()
+                    .is_some_and(|cards| cards.iter().any(|card| card.shared_drafter_attached())),
+            ),
             seat_reads_unfenced: 0,
             host_tier_reachable: 1,
             reserved: 0,

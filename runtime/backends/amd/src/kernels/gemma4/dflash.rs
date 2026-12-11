@@ -1309,7 +1309,15 @@ impl Gemma4Drafter {
         self.contexts.image_of(handle)
     }
 
-    /// **An image's drafter part adopted by the empty `seat`** (the import of a prefix the tier below kept): the extents
+    /// **The drafter's part of `seat`'s own image** (a seat image or a parked seat), `None` for a seat whose context is not
+    /// whole from zero with its window: the append in flight settled first, so the blocks hold what it wrote.
+    pub(crate) fn seat_image(&mut self, seat: usize) -> Option<DraftContextImage> {
+        self.settle();
+        self.contexts.seat_image(seat)
+    }
+
+    /// **An image's drafter part adopted by the empty `seat`** (the import of a prefix the tier below kept, or of a seat's
+    /// own image at any position): the extents
     /// its blocks and a whole ring take backed first, then the shared adoption, its table rows written. `None`, the seat
     /// drafting nothing until it starts again, where the pool cannot hold it.
     pub(crate) fn adopt_image(

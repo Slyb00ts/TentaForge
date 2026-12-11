@@ -733,11 +733,20 @@ impl tenta_pool_runtime::transfer::TransferWords for LoadedModel {
     }
 
     fn drafter_parts(&mut self, handle: u64) -> Option<Vec<(u64, u32)>> {
-        let ranks = self.dense_ranks()?;
+        // a dense rank's whole state part, or the shared drafter's part past a mixed card's page
+        if let Some(ranks) = self.dense_ranks() {
+            return Some(
+                ranks
+                    .into_iter()
+                    .map(|rank| rank.drafter_part(handle))
+                    .collect(),
+            );
+        }
+        let engines = self.snapshot_engines()?;
         Some(
-            ranks
+            engines
                 .into_iter()
-                .map(|rank| rank.drafter_part(handle))
+                .map(|engine| engine.shared_drafter_part(handle))
                 .collect(),
         )
     }
@@ -1108,9 +1117,10 @@ impl tenta_pool_runtime::transfer::SeatWords for LoadedModel {
     }
 
     /// AMD's image carries the drafter's section whatever the flags ask (its group 43's too).
-    fn seat_parts(&mut self, slot: u32, _flags: u32) -> AmdPluginResult<Option<Vec<Self::Part>>> {
+    fn seat_parts(&mut self, slot: u32, flags: u32) -> AmdPluginResult<Option<Vec<Self::Part>>> {
+        let with_drafter = flags & SeatImageRepr::FLAG_WITH_DRAFTER != 0;
         Ok(self
-            .seat_image_parts(slot as usize)?
+            .seat_image_parts(slot as usize, with_drafter)?
             .map(|parts| parts.into_iter().map(seat_image_part).collect()))
     }
 

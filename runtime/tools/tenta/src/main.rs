@@ -9493,6 +9493,15 @@ fn serve_over_http(
                     counts.gate_undrafted,
                     counts.gate_cut_held,
                 );
+                // **What the lone gate did** (`tenta_serving`'s lone gate: a request alone judged by time).
+                println!(
+                    "tenta lone_gate model={} held_steps={} measures={} measure_steps={} reprobes={}",
+                    model.label(),
+                    counts.lone_held_steps,
+                    counts.lone_measures,
+                    counts.lone_measure_steps,
+                    counts.lone_reprobes,
+                );
             }
             // **What preemption by swap did, a line a round** (ADR-0055).
             let (driver, swaps) = model.preemption_counts();

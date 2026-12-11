@@ -286,7 +286,13 @@ fn moved_through_group_30(
     answered
 }
 
-fn seat_image(loaded: &Loaded, slot: usize, len: u64, offset: u64, bytes: u64) -> SeatImageRepr {
+fn seat_image(
+    loaded: &Loaded,
+    slot: usize,
+    (len, flags): (u64, u32),
+    offset: u64,
+    bytes: u64,
+) -> SeatImageRepr {
     SeatImageRepr {
         struct_size: std::mem::size_of::<SeatImageRepr>(),
         seat: loaded.host.seat(&loaded.text, slot as u32),
@@ -294,18 +300,24 @@ fn seat_image(loaded: &Loaded, slot: usize, len: u64, offset: u64, bytes: u64) -
         len,
         offset,
         image_bytes: bytes,
-        flags: 0,
+        flags,
         reserved: 0,
     }
 }
 
-/// **Seat `from`'s image at `len` read out through group 43 and imported into the empty seat `to`**, `from` let go.
-fn moved_through_group_43(loaded: &mut Loaded, from: usize, to: usize, len: u64) {
+/// **Seat `from`'s image at `len` read out through group 43 under `flags` and imported into the empty seat `to`**, `from`
+/// let go; answers the image's bytes.
+fn moved_through_group_43(
+    loaded: &mut Loaded,
+    from: usize,
+    to: usize,
+    (len, flags): (u64, u32),
+) -> u64 {
     let record = loaded.record(from, len as usize);
     let bytes = loaded
         .host
         .adapter
-        .export_seat(&seat_image(loaded, from, len, 0, 0), &mut [])
+        .export_seat(&seat_image(loaded, from, (len, flags), 0, 0), &mut [])
         .expect("the query");
     assert!(bytes > 0, "a seat standing at {len} gives an image");
     let mut image = vec![0_u8; bytes as usize];
@@ -317,7 +329,7 @@ fn moved_through_group_43(loaded: &mut Loaded, from: usize, to: usize, len: u64)
             .host
             .adapter
             .export_seat(
-                &seat_image(loaded, from, len, offset, bytes),
+                &seat_image(loaded, from, (len, flags), offset, bytes),
                 &mut image[offset as usize..(offset + length) as usize],
             )
             .expect("a window");
@@ -342,7 +354,7 @@ fn moved_through_group_43(loaded: &mut Loaded, from: usize, to: usize, len: u64)
             .host
             .adapter
             .import_seat(
-                &seat_image(loaded, to, len, offset, bytes),
+                &seat_image(loaded, to, (len, 0), offset, bytes),
                 &image[offset as usize..(offset + length) as usize],
             )
             .expect("a window");
@@ -359,7 +371,8 @@ fn moved_through_group_43(loaded: &mut Loaded, from: usize, to: usize, len: u64)
         "the imported seat's n-gram history and open ring slots are the seat's that left",
     );
     loaded.side.drop_handle(u64::MAX);
-    eprintln!("group 43: a seat at {len} positions moved as {bytes} bytes");
+    eprintln!("group 43: a seat at {len} positions moved as {bytes} bytes (flags {flags})");
+    bytes
 }
 
 /// **A Qwen4 prefix handle answers as a cold run, bit for bit** (ADR-0053 on the routed stream: the snapshot page
@@ -374,11 +387,13 @@ fn moved_through_group_43(loaded: &mut Loaded, from: usize, to: usize, len: u64)
 /// through group 30, dropped and imported under a new handle, and the seat that takes it answers the cold rows; a cold
 /// seat standing mid-block is moved through group 43 into another seat and steps the cold rows. Last, the shared DFlash 2
 /// drafter is attached and a seat attached to a handle published with it drafts, before every decode step, the cold
-/// seat's draft.
+/// seat's draft; the handle then moves out and back through group 30, and a seat mid-block through group 43 with the
+/// drafter's part, and each drafts the cold seat's drafts from its first decode step.
 ///
 /// **Mutation caught:** a page whose window run leaves the rings out or stops at the windows (the rows after the attach
 /// select other blocks), a restore that does not clear or does not copy the history (the n-gram rows differ), an image
-/// that carries the windows short, a handle whose drafter window is not copied into the attached seat's ring.
+/// that carries the windows short, a handle whose drafter window is not copied into the attached seat's ring, an image
+/// whose drafter part is left out, adopted at other blocks or short of a seat's last partial block (the drafts differ).
 #[test]
 #[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
 #[allow(clippy::too_many_lines)]
@@ -467,7 +482,7 @@ fn qwen4_prefix_handles_and_images_answer_the_cold_rows() {
     assert_cold("the long handle through group 30", &imported, &cold[3]);
     // ---- a seat mid-block through group 43 ---------------------------------------------------------------------------
     let row = loaded.write_from(7, 0, &prompts[1]);
-    moved_through_group_43(&mut loaded, 7, 4, prompts[1].len() as u64);
+    let plain = moved_through_group_43(&mut loaded, 7, 4, (prompts[1].len() as u64, 0));
     let moved = loaded.decode(&[(4, &prompts[1], row)], false).remove(0);
     assert_cold(
         "a seat at place 1 of its block through group 43",
@@ -577,6 +592,57 @@ fn qwen4_prefix_handles_and_images_answer_the_cold_rows() {
         "prefix: an attached seat drafts the cold seat's {} drafts, alone and in a word of two ({taken} proposals taken \
          by the greedy continuation of prompt 0)",
         DECODES
+    );
+    // ---- the drafter's part travels with an image: group 30 and group 43 (ADR-0054 amendment of 2026-12-11) ----------
+    for slot in 0..SEATS {
+        loaded.side.release(slot as u32);
+        loaded
+            .host
+            .adapter
+            .truncate_seat(&loaded.host.seat(&loaded.text, slot as u32), 0)
+            .expect("cut to nothing");
+    }
+    let landed = moved_through_group_30(&mut loaded, (4, PREFIX_SHORT), (6, 5));
+    assert_eq!(
+        landed, PREFIX_SHORT as u64,
+        "the drafted image lands at the handle's end"
+    );
+    loaded.side.attach_tokens(6, &short);
+    let row = loaded.write_from(6, PREFIX_SHORT, &prompts[0]);
+    let imported = loaded.decode(&[(6, &prompts[0], row)], true).remove(0);
+    assert_cold(
+        "a drafted seat on the short handle through group 30",
+        &imported,
+        &cold_drafted[0],
+    );
+    loaded.drop_handle(5);
+    let cold_mid = loaded.cold(0, &prompts[1], true);
+    assert!(
+        same_rows(&cold_mid, &cold[1]),
+        "the drafter moved no target row"
+    );
+    let row = loaded.write_from(7, 0, &prompts[1]);
+    let carried = moved_through_group_43(
+        &mut loaded,
+        7,
+        4,
+        (prompts[1].len() as u64, SeatImageRepr::FLAG_WITH_DRAFTER),
+    );
+    assert!(
+        carried > plain,
+        "a drafted seat's image carries the drafter's part ({carried} against {plain} bytes)"
+    );
+    let moved = loaded.decode(&[(4, &prompts[1], row)], true).remove(0);
+    assert_cold(
+        "a drafted seat at place 1 of its block through group 43",
+        &moved,
+        &cold_mid,
+    );
+    eprintln!(
+        "prefix: a drafted handle through group 30 and a drafted seat at {} through group 43 ({} bytes of drafter part) \
+         draft the cold seat's drafts at once",
+        prompts[1].len(),
+        carried - plain
     );
     drop(loaded);
     executor::reset();

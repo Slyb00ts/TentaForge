@@ -145,27 +145,35 @@ impl ImageLayout {
             })
     }
 
-    /// **Whether an image of `self`'s layout is admitted where the model writes `expected`**: [`Self::same_shape`], or,
-    /// for the dense engine, the same in every word but a card's state part and drafter positions, where the model writes
-    /// none (ADR-0054 amendment of 2026-12-11): a dense card's state part is the drafter's context of its `ring`
-    /// positions, which the card adopts where it is its own drafter's part of the image and passes over otherwise, so
-    /// the target's part is imported alone. A mixed engine's state part is the model's own and stays exact.
+    /// **Whether an image of `self`'s layout is admitted where the model writes `expected`**: [`Self::same_shape`], or the
+    /// same in every word but a card's state part and drafter positions, where the image carries a drafter's part past the
+    /// state the model writes (ADR-0054 amendment of 2026-12-11):
+    /// - a dense card's state part is the drafter's context of its `ring` positions, beside a model that writes none;
+    /// - a mixed card's state part is the model's own page, then a shared drafter's context of the image's positions (its
+    ///   `ring` the image's positions), beside a model whose page carries no drafter section.
+    ///
+    /// The card adopts the part where it is its own drafter's and passes over it otherwise, so the target's part is
+    /// imported alone. A mixed card's page itself stays exact.
     #[must_use]
     pub fn admits(&self, expected: &Self) -> bool {
         if self.same_shape(expected) {
             return true;
         }
-        self.engine == ENGINE_DENSE
-            && expected.engine == ENGINE_DENSE
+        let dense = self.engine == ENGINE_DENSE;
+        self.engine == expected.engine
+            && (dense || self.engine == ENGINE_MIXED)
             && self.positions == expected.positions
             && self.cards.len() == expected.cards.len()
             && self.lanes == expected.lanes
             && self.cards.iter().zip(&expected.cards).all(|(card, model)| {
-                model.state_bytes == 0
+                let part = card.state_bytes.checked_sub(model.state_bytes);
+                (!dense || model.state_bytes == 0)
                     && model.ring == 0
+                    && part.is_some()
                     && (card.ring == 0 || u64::from(card.ring) == self.positions)
+                    && (dense || (card.ring == 0) == (part == Some(0)))
                     && CardLayout {
-                        state_bytes: 0,
+                        state_bytes: model.state_bytes,
                         ring: 0,
                         ..*card
                     } == *model

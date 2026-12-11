@@ -8993,6 +8993,17 @@ impl AdapterModelStepExecutor {
                 )
             });
         self.drafter_attached = attached && declared && self.verify_offered;
+        // **what a seat image carries is read again with the drafter attached** (ADR-0054 amendment of 2026-12-11): a
+        // backend whose drafter's part travels with a seat image answers `carries_drafter` only once it is attached,
+        // and the executor was built before the attach
+        if self.drafter_attached && self.seat_image.is_some() {
+            let predicates = self
+                .resources
+                .execution()
+                .capabilities(self.resources.device())
+                .map_or(0, |blob| blob.predicates);
+            self.read_seat_image_limits(predicates);
+        }
         self
     }
 
@@ -14519,6 +14530,12 @@ pub struct SpeculationCounts {
     /// **Seats held plain beside a prompt whose passes are cut for the decoders**
     /// ([`SpeculationTally::hold_beside_a_cut_prompt`]): each time a drafting seat was held.
     pub gate_cut_held: u64,
+    /// **What the lone gate did** (`crate::lone_gate`): plain steps it held a request judged plain to, measures of the
+    /// plain price and the plain steps they took, and probes of a judged request.
+    pub lone_held_steps: u64,
+    pub lone_measures: u64,
+    pub lone_measure_steps: u64,
+    pub lone_reprobes: u64,
     /// Asks the drafter answered with no proposal (its context unknown for the seat, or the AMD ring pool dry:
     /// the seat has no ring). Those requests draft by prompt lookup.
     pub drafter_empty: u64,
@@ -14568,6 +14585,12 @@ impl SpeculationCounts {
             gate_reprobes: self.gate_reprobes.saturating_sub(earlier.gate_reprobes),
             gate_undrafted: self.gate_undrafted.saturating_sub(earlier.gate_undrafted),
             gate_cut_held: self.gate_cut_held.saturating_sub(earlier.gate_cut_held),
+            lone_held_steps: self.lone_held_steps.saturating_sub(earlier.lone_held_steps),
+            lone_measures: self.lone_measures.saturating_sub(earlier.lone_measures),
+            lone_measure_steps: self
+                .lone_measure_steps
+                .saturating_sub(earlier.lone_measure_steps),
+            lone_reprobes: self.lone_reprobes.saturating_sub(earlier.lone_reprobes),
             drafter_empty: self.drafter_empty.saturating_sub(earlier.drafter_empty),
             lanes: self.lanes,
             lane_limited_rounds: self
@@ -14931,6 +14954,11 @@ impl Drop for LiveSeat {
 
 impl SpeculationTally {
     fn counts(&self) -> SpeculationCounts {
+        let lone = self
+            .lone
+            .try_borrow()
+            .map(|lone| lone.counts())
+            .unwrap_or_default();
         SpeculationCounts {
             verify_steps: self.verify_steps.get(),
             verifies_refused: self.verifies_refused.get(),
@@ -14952,6 +14980,10 @@ impl SpeculationTally {
             gate_reprobes: self.gate_reprobes.get(),
             gate_undrafted: self.gate_undrafted.get(),
             gate_cut_held: self.gate_cut_held.get(),
+            lone_held_steps: lone.held_steps,
+            lone_measures: lone.measures,
+            lone_measure_steps: lone.measure_steps,
+            lone_reprobes: lone.reprobes,
             lanes: self.lanes.get(),
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
@@ -18537,6 +18569,10 @@ impl ExecutorBackend {
     /// **Whether this request, alone and `length` positions long, steps plain** (`crate::lone_gate`): the executor's last
     /// lone round read first, then the gate asked once for the length.
     fn lone_plain(&self, tally: &SpeculationTally, length: u64) -> bool {
+        let rewinds = self
+            .executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.seats_rewind());
         let sample =
             self.executor
                 .try_borrow()
@@ -18564,7 +18600,7 @@ impl ExecutorBackend {
         if let Some(sample) = sample {
             lone.note(sample);
         }
-        let plain = lone.plain_now(length);
+        let plain = lone.plain_now(length, rewinds);
         if gate_trace() {
             let (verify, plain_seconds, floor, held) = lone.trace();
             eprintln!(

@@ -166,11 +166,12 @@ pub struct RingCopy {
     pub blocks: Vec<(usize, usize)>,
 }
 
-/// **The drafter's part of a prefix image** (ADR-0054 amendment of 2026-12-11, as ADR-0053's amendment of 2026-10-25 carried
-/// it in a recurrent snapshot): a context from zero of `positions` positions, whose full layers' keys and values lie in the
-/// table's `blocks` (every block of the positions, in order) and whose sliding layers' window lies in the rings' pool
-/// `window` (the rings' blocks of the table's blocks [`image_window_head`]` .. positions / DRAFT_BLOCK`, in order; empty
-/// without rings). A device's image of it is every full layer's keys of `blocks` then their values, layer by layer, then
+/// **The drafter's part of a prefix or seat image** (ADR-0054 amendment of 2026-12-11, as ADR-0053's amendment of
+/// 2026-10-25 carried it in a recurrent snapshot): a context from zero of `positions` positions, whose full layers' keys and
+/// values lie in the table's `blocks` (every block the positions reach, in order) and whose sliding layers' window lies in
+/// the rings' pool `window` (the rings' blocks of the table's blocks [`image_window_head`]` .. positions.div_ceil(DRAFT_BLOCK)`,
+/// in order; empty without rings). A prefix's positions are whole blocks; a seat's stand anywhere, its last block copied
+/// whole ([`DraftContexts::seat_image`]). A device's image of it is every full layer's keys of `blocks` then their values, layer by layer, then
 /// every sliding layer's keys of `window` then their values ([`drafter_image_bytes`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftContextImage {
@@ -186,9 +187,9 @@ pub const fn image_window_head(positions: usize) -> usize {
     (positions / DRAFT_BLOCK).saturating_sub(WINDOW_BLOCKS)
 }
 
-/// **The bytes of the drafter's part of a prefix image of `positions` positions** ([`DraftContextImage`]): `full` layers' keys
-/// and values of every block, and `sliding` layers' keys and values of the window's blocks (`sliding` zero without
-/// rings), half precision at a key row of `kv_width`.
+/// **The bytes of the drafter's part of an image of `positions` positions** ([`DraftContextImage`]): `full` layers' keys and
+/// values of every block the positions reach, and `sliding` layers' keys and values of the window's blocks (`sliding` zero
+/// without rings), half precision at a key row of `kv_width`.
 #[must_use]
 pub const fn drafter_image_bytes(
     positions: usize,
@@ -196,7 +197,7 @@ pub const fn drafter_image_bytes(
     kv_width: usize,
 ) -> usize {
     let block = DRAFT_BLOCK * kv_width * 2;
-    let blocks = positions / DRAFT_BLOCK;
+    let blocks = positions.div_ceil(DRAFT_BLOCK);
     let window = blocks - image_window_head(positions);
     2 * block * (blocks * full + window * sliding)
 }
@@ -2082,7 +2083,7 @@ impl DraftContexts {
     pub fn image_of(&self, handle: u64) -> Option<DraftContextImage> {
         let held = self.prefixes.get(&handle)?;
         let positions = held.positions;
-        if held.blocks.len() != positions / DRAFT_BLOCK {
+        if held.blocks.len() != positions.div_ceil(DRAFT_BLOCK) {
             return None;
         }
         let window = match self.rings.as_ref() {
@@ -2090,7 +2091,7 @@ impl DraftContexts {
             Some(rings) => {
                 let (ring, _) = held.window?;
                 let slots = rings.slots_of(ring);
-                (image_window_head(positions)..positions / DRAFT_BLOCK)
+                (image_window_head(positions)..positions.div_ceil(DRAFT_BLOCK))
                     .map(|block| slots.get(block % RING_BLOCKS).copied().flatten())
                     .collect::<Option<Vec<u32>>>()?
             }
@@ -2102,9 +2103,43 @@ impl DraftContexts {
         })
     }
 
+    /// **The drafter's part of `seat`'s own image** (a seat image or a parked seat, the ADR-0054 amendment of 2026-12-11 as
+    /// a seat carries it): its context from zero through where it stands, at any position (its last block, partly written,
+    /// named whole), named as a prefix's is ([`Self::image_of`]), so the empty seat that takes the image adopts it
+    /// ([`Self::adopt_image`]) and drafts what this seat would have. `None` for a seat that holds no context, one started
+    /// past zero, one whose table does not map every block it reaches, or one whose ring does not hold the window behind
+    /// its end: it drafts nothing there, and its image carries the target's part alone.
+    #[must_use]
+    pub fn seat_image(&self, seat: usize) -> Option<DraftContextImage> {
+        let positions = self.held(seat).filter(|positions| *positions > 0)?;
+        if self.base(seat) != 0 || !self.window_ready(seat, positions) {
+            return None;
+        }
+        let end = positions.div_ceil(DRAFT_BLOCK);
+        let blocks = (0..end)
+            .map(|block| self.table.mapped(seat, block).ok().flatten())
+            .collect::<Option<Vec<u32>>>()?;
+        let window = match self.rings.as_ref() {
+            None => Vec::new(),
+            Some(rings) => {
+                let ring = rings.of_seat.get(seat).copied().flatten()?;
+                let slots = rings.slots_of(ring);
+                (image_window_head(positions)..end)
+                    .map(|block| slots.get(block % RING_BLOCKS).copied().flatten())
+                    .collect::<Option<Vec<u32>>>()?
+            }
+        };
+        Some(DraftContextImage {
+            positions,
+            blocks,
+            window,
+        })
+    }
+
     /// **An image's drafter part adopted by the empty `seat`** (ADR-0054 amendment of 2026-12-11; the import of a prefix the
-    /// tier below kept): its context from zero through `positions`, the table's blocks mapped and, where the sliding layers
-    /// keep rings, a ring taken from zero that reaches the window, as a seat that wrote its prompt holds them. The answer
+    /// tier below kept, or of a seat's own image at any position): its context from zero through `positions`, the table's
+    /// blocks mapped and, where the sliding layers keep rings, a ring taken from zero that reaches the window, as a seat
+    /// that wrote its prompt holds them. The answer
     /// names the blocks the device copies the image's part into, so the seat drafts from its first row as after an attach
     /// on the card. `None`, the seat drafting nothing until it starts again, where the pool cannot hold the context (the
     /// published prefixes' blocks given back first, oldest first, as for a seat's own rows), a write fails, or a lone request
@@ -2117,11 +2152,7 @@ impl DraftContexts {
         write: &mut RowWrite<'_>,
     ) -> Option<DraftContextImage> {
         self.release(seat);
-        if seat >= self.held.len()
-            || positions == 0
-            || !positions.is_multiple_of(DRAFT_BLOCK)
-            || !self.verdict.opens(positions)
-        {
+        if seat >= self.held.len() || positions == 0 || !self.verdict.opens(positions) {
             return None;
         }
         let adopted = self.adopt_blocks(seat, positions, write);
@@ -2139,7 +2170,7 @@ impl DraftContexts {
         write: &mut RowWrite<'_>,
     ) -> Option<DraftContextImage> {
         self.row(seat, positions, write).ok()?;
-        let end = positions / DRAFT_BLOCK;
+        let end = positions.div_ceil(DRAFT_BLOCK);
         let blocks = (0..end)
             .map(|block| self.table.mapped(seat, block).ok().flatten())
             .collect::<Option<Vec<u32>>>()?;
@@ -2980,6 +3011,58 @@ mod tests {
         contexts.verdict.lost_from = Some(4096);
         assert_eq!(contexts.adopt_image(2, 4096, &mut write), None);
         assert_eq!(contexts.held(2), None);
+    }
+
+    /// **A seat's own image names its context at any position, and the seat that takes it drafts at once** (a seat image or
+    /// a park carrying the drafter's part): a seat standing at 4,101 positions, past a block's start, names the 257 table
+    /// blocks its positions reach and the 129 ring blocks from the draft's reach behind its end to its last block, and its
+    /// bytes count the last block whole. Let go, its image is adopted by another empty seat, which holds the context at
+    /// 4,101, drafts there at once and names the blocks it was given. A seat holding nothing, one started past zero and one
+    /// whose ring holds less than the window name no part.
+    ///
+    /// **Mutation caught:** the last block of an unaligned seat left out (a window short of the rows a draft reads), the
+    /// window counted from the end rounded up (a block too few), an adoption refused off a block's start, or a seat started
+    /// past zero named (an image of rows it never wrote).
+    #[test]
+    fn a_seats_own_image_is_named_at_any_position_and_adopted_whole() {
+        let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
+        let mut write = no_write();
+        contexts.ring_windows(RINGS);
+        back_rings_for(&mut contexts, 3 * RING_BLOCKS);
+        assert_eq!(contexts.seat_image(0), None);
+        let runs = contexts.plan_append(&[(0, 0, 4101, 0)], &mut write);
+        contexts.appended(&runs);
+        let image = contexts.seat_image(0).expect("a seat holding its window");
+        assert_eq!(image.positions, 4101);
+        assert_eq!((image.blocks.len(), image.window.len()), (257, 129));
+        assert_eq!(image_window_head(4101), 128);
+        assert_eq!(
+            drafter_image_bytes(4101, (1, 4), 1024),
+            2 * 16 * 1024 * 2 * (257 + 129 * 4)
+        );
+        // a seat started past zero holds no context from zero
+        contexts.start_at(2, 300);
+        let runs = contexts.plan_append(&[(2, 300, 40, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.seat_image(2), None);
+        // a seat whose ring was taken past zero holds less than a window until it has written a radius
+        contexts.release(2);
+        let runs = contexts.plan_append(&[(2, 0, 64, 0)], &mut write);
+        contexts.appended(&runs);
+        if let Some(rings) = contexts.rings.as_mut() {
+            put(&mut rings.from, 2, 32);
+        }
+        assert_eq!(contexts.seat_image(2), None);
+        contexts.release(2);
+        contexts.release(0);
+        let adopted = contexts
+            .adopt_image(1, 4101, &mut write)
+            .expect("an empty pool holds the image");
+        assert_eq!((adopted.blocks.len(), adopted.window.len()), (257, 129));
+        assert_eq!(contexts.held(1), Some(4101));
+        assert!(contexts.window_ready(1, 4101));
+        assert!(contexts.can_draft(1, 4101, &mut write));
+        assert_eq!(contexts.seat_image(1), Some(adopted));
     }
 
     /// **A pool's arena spans its blocks and the block past them, never the reach of the largest pool**: 64 blocks (one

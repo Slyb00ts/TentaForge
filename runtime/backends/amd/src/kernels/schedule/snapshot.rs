@@ -943,10 +943,12 @@ impl ScheduleEngine {
 
     /// **The pieces of the export of a prefix handle's `blocks` and its snapshot page**, and the
     /// part's bytes: every attention layer's key bytes of the blocks, then their value bytes, then
-    /// the page. A handle whose page was taken under another layout (a drafter attached or given back
-    /// since) is not this layout's state part: a miss.
+    /// the page, then the shared drafter's window the handle keeps where it keeps one (the part the
+    /// header names, `Self::shared_drafter_part`; ADR-0054 amendment of 2026-12-11). A handle whose
+    /// page was taken under another layout (a drafter attached or given back since) is not this
+    /// layout's state part: a miss.
     fn export_pieces(
-        &self,
+        &mut self,
         blocks: &[u32],
         handle: u64,
     ) -> io::Result<(Vec<crate::kernels::transfer::ImagePiece>, usize)> {
@@ -978,7 +980,16 @@ impl ScheduleEngine {
             },
             bytes: state,
         });
-        Ok((pieces, kv + state))
+        let image = self
+            .shared_drafter
+            .as_deref_mut()
+            .and_then(|drafter| drafter.image_of(handle));
+        let Some(image) = image else {
+            return Ok((pieces, kv + state));
+        };
+        let (more, carried) = self.shared_drafter_pieces(&image, kv + state)?;
+        pieces.extend(more);
+        Ok((pieces, kv + state + carried))
     }
 
     /// **Begins the export of a prefix handle's `blocks` and its snapshot page through this card's
@@ -1203,6 +1214,10 @@ impl ScheduleEngine {
                 },
             );
         }
+        // (the shared DFlash 2 drafter's image arenas take the same ids: the two drafters never attach together)
+        for (arena, records) in self.shared_drafter_records() {
+            resolve = resolve.with_records(arena, records);
+        }
         resolve
     }
 
@@ -1337,10 +1352,16 @@ impl ScheduleEngine {
         let blocks = positions / block.max(1);
         let room = self.pool.table.room_for(index).unwrap_or(0);
         let section = self.snapshot_layout(0)?.ring;
-        let ring_fits = ring == 0
-            || (section > 0
-                && ring <= crate::kernels::dflash::RING_SNAPSHOT_POSITIONS
-                && ring <= positions);
+        // (a part past the page is a shared drafter's of the image's positions, adopted or passed over at the map)
+        let carried = state.saturating_sub(page);
+        let ring_fits = if carried > 0 {
+            section == 0 && ring == positions
+        } else {
+            ring == 0
+                || (section > 0
+                    && ring <= crate::kernels::dflash::RING_SNAPSHOT_POSITIONS
+                    && ring <= positions)
+        };
         if index >= self.seats()
             || !ring_fits
             || positions == 0
@@ -1352,7 +1373,7 @@ impl ScheduleEngine {
             || !self.pool.table.shares()
             // an imported text prefix under image runs set ahead would turn them wrongly
             || !self.rope_is_plain(index)
-            || page != state
+            || state < page
             || kv_image_bytes(layers, blocks, (key, value))? != kv
             || room < blocks
         {
@@ -1468,18 +1489,37 @@ impl ScheduleEngine {
         // restore took is pinned against reclaim until the import ends (the seat takes no word, so
         // it goes idle while the copies still write the ring)
         let mapped = started.elapsed();
-        let (plan, landing) = self.state_restore_plan(index, 0, positions, ring)?;
+        let page = self.transfer_shape()?.3;
+        let carried = state.saturating_sub(page);
+        let page_ring = if carried > 0 { 0 } else { ring };
+        let (plan, landing) = self.state_restore_plan(index, 0, positions, page_ring)?;
         self.pin_drafter_seat(index, true);
         let state_pieces = restore_pieces(&plan, 0, kv, &self.transfer_resolve())?;
         if state_pieces
             .last()
-            .is_some_and(|piece| piece.image + piece.bytes > kv + state)
+            .is_some_and(|piece| piece.image + piece.bytes > kv + page)
         {
             return Err(io::Error::other(
                 "a restore plan reaches past the image part's state",
             ));
         }
         pieces.extend(state_pieces);
+        // **the shared drafter's part past the page** (ADR-0054 amendment of 2026-12-11): adopted where it is this
+        // drafter's part of the positions, its bytes landing in the seat's context, so the seat drafts at once; passed over
+        // (named by no piece) otherwise, the seat drafting once it has written a window
+        let mut adopted = false;
+        if let Some(image) = self.shared_drafter_adopt(index, positions, carried) {
+            match self.shared_drafter_pieces(&image, kv + page) {
+                Ok((more, _)) => {
+                    pieces.extend(more);
+                    adopted = true;
+                }
+                Err(error) => {
+                    self.shared_drafter_release(index);
+                    eprintln!("tenta-backend-amd shared_drafter_image_refused {error}");
+                }
+            }
+        }
         // every plan before the copies (the spills, the rows, the clearing) has finished
         let restored = started.elapsed();
         self.runner.finish_pending()?;
@@ -1488,7 +1528,7 @@ impl ScheduleEngine {
         let phases = format!(
             "tenta-backend-amd import_map seat={index} blocks={total} stored={lead} parts={parts} \
              room_ms={:.1} backing_ms={:.1} extents={} spilling_ms={:.1} spilled={} \
-             rows_ms={:.1} restore_ms={:.1} wait_ms={:.1}",
+             rows_ms={:.1} restore_ms={:.1} wait_ms={:.1} drafter_part={carried} drafter_adopted={adopted}",
             ms(room),
             ms(self.pool.kv_use.backing.saturating_sub(backing)),
             self.pool

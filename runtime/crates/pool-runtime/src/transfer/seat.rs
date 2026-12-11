@@ -117,6 +117,22 @@ pub fn seat_image_bytes(parts: &[(u64, u64)]) -> u64 {
             .sum::<u64>()
 }
 
+/// **Every card's `(key/value bytes, state bytes)` the header at the start of `first` names**, in rank order, or `None` for
+/// bytes shorter than a header, without the magic, or naming no card or more than [`SEAT_IMAGE_MOST_CARDS`]: what an
+/// import reads before any card takes, a card's state part longer than its own page carrying a drafter's part.
+#[must_use]
+pub fn seat_image_parts(first: &[u8]) -> Option<Vec<(u64, u64)>> {
+    seat_image_end(first)?;
+    let long = |at: usize| Some(u64::from_le_bytes(first.get(at..at + 8)?.try_into().ok()?));
+    let cards = usize::try_from(long(24)?).ok()?;
+    if cards == 0 || cards > SEAT_IMAGE_MOST_CARDS {
+        return None;
+    }
+    (0..cards)
+        .map(|card| Some((long(32 + 16 * card)?, long(40 + 16 * card)?)))
+        .collect()
+}
+
 /// **The range's end the header at the start of `first` states**, or `None` for bytes shorter than
 /// a header or without the magic.
 #[must_use]

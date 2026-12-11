@@ -46,11 +46,17 @@ pub(crate) struct LoneRoundSample {
 pub(crate) const LONE_FIRST_VERIFY_ROUNDS: u32 = 3;
 /// Plain steps a measure of the plain price takes.
 pub(crate) const LONE_PLAIN_ROUNDS: u32 = 2;
-/// **Plain steps a measure takes before it reads one** (2026-12-11): the first plain step after a verify round carries
-/// that round's commit (a recurrent seat's commit replays its kept rows on the device), and the first steps of a chain
-/// (a measure's steps ride it where the seat's executor chains, [`LoneGate::plain_run`]) start it. Qwen4-35B-A3B on one
-/// R9700 read 11.1 ms for that step and 9.5 for the next, so a measure of two read 10.3 ms where a plain step of the
-/// request chained costs 8.6, and its prose answer drafted at 109 t/s against 116 with speculation off.
+/// **Plain steps a measure takes before it reads one, on a model whose seats cannot rewind** (2026-12-11): there the
+/// first plain step after a verify round carries that round's commit (a recurrent seat's commit replays its kept rows on
+/// the device), and the first steps of a chain (a measure's steps ride it where the seat's executor chains,
+/// [`LoneGate::plain_run`]) start it. Qwen4-35B-A3B on one R9700 read 11.1 ms for that step and 9.5 for the next, so a
+/// measure of two read 10.3 ms where a plain step of the request chained costs 8.6, and its prose answer drafted at 109
+/// t/s against 116 with speculation off.
+///
+/// **A model whose seats rewind passes over none** (the 3090's bisect, 2026-12-11): its commit replays nothing and its
+/// steps do not chain, so the step after a verify is an ordinary plain step, and the extra step a measure took, with
+/// the lower price it read, re-measured a Gemma 4 31B code answer on a pair of sm_86 cards every eighth of its length:
+/// 31 to 33 plain steps over 512 tokens where it took 7, 139.7 t/s against 148.2.
 pub(crate) const LONE_PLAIN_SKIP: u32 = 1;
 /// **A plain price holds while the request is within an eighth of the length it was measured at** (a plain step's
 /// cost grows with the length its attention reads).
@@ -113,6 +119,18 @@ pub(crate) struct LoneGate {
     acceptance_probes: u32,
     /// The position last asked of [`Self::acceptance_probe`] and its answer (a position is asked more than once).
     asked_probe: Option<(u64, bool)>,
+    /// What the gate did since the start (kept by a reset; the start line's `lone_gate`).
+    counts: LoneCounts,
+}
+
+/// **What the lone gate did since the start** (`tenta serve`'s `lone_gate` line): plain steps it held a judged request
+/// to, measures of the plain price it took and the plain steps they took, and probes of a judged request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoneCounts {
+    pub(crate) held_steps: u64,
+    pub(crate) measures: u64,
+    pub(crate) measure_steps: u64,
+    pub(crate) reprobes: u64,
 }
 
 impl LoneGate {
@@ -121,6 +139,7 @@ impl LoneGate {
         *self = Self {
             seen: self.seen,
             floor: self.floor,
+            counts: self.counts,
             ..Self::default()
         };
     }
@@ -191,6 +210,11 @@ impl LoneGate {
         })
     }
 
+    /// What the gate did since the start.
+    pub(crate) const fn counts(&self) -> LoneCounts {
+        self.counts
+    }
+
     /// Whether the run was judged plain.
     #[cfg(test)]
     pub(crate) const fn held_plain(&self) -> bool {
@@ -250,34 +274,38 @@ impl LoneGate {
     }
 
     /// **Whether the round of a request `length` positions long steps plain** (asked once a round, by the request
-    /// alone): a measure of the plain price under way, or a request judged plain.
-    pub(crate) fn plain_now(&mut self, length: u64) -> bool {
+    /// alone): a measure of the plain price under way, or a request judged plain. `rewinds`: the model's seats rewind, so
+    /// a measure passes over no step ([`LONE_PLAIN_SKIP`]).
+    pub(crate) fn plain_now(&mut self, length: u64, rewinds: bool) -> bool {
         if let Some((at, plain)) = self.decided
             && at == length
         {
             return plain;
         }
-        let plain = self.decide(length);
+        let plain = self.decide(length, rewinds);
         self.decided = Some((length, plain));
         plain
     }
 
-    fn decide(&mut self, length: u64) -> bool {
+    fn decide(&mut self, length: u64, rewinds: bool) -> bool {
         if self.held_plain {
             if self.held_steps < LONE_REPROBE_PLAIN || self.reprobes >= LONE_REPROBES {
                 self.held_steps = self.held_steps.saturating_add(1);
+                self.counts.held_steps = self.counts.held_steps.saturating_add(1);
                 return true;
             }
             // **a probe**: judged afresh on its own rounds, against the plain price measured
             self.held_plain = false;
             self.held_steps = 0;
             self.reprobes += 1;
+            self.counts.reprobes = self.counts.reprobes.saturating_add(1);
             self.verify = (0.0, 0.0);
             self.verify_rounds = 0;
             return false;
         }
         if self.plain_wanted > 0 {
             self.plain_wanted -= 1;
+            self.counts.measure_steps = self.counts.measure_steps.saturating_add(1);
             return true;
         }
         let verify = self.verify_price();
@@ -291,6 +319,7 @@ impl LoneGate {
             let judged = self.verify_rounds >= LONE_JUDGE_ROUNDS;
             if verify >= self.plain.0 && judged {
                 self.held_plain = true;
+                self.counts.held_steps = self.counts.held_steps.saturating_add(1);
                 return true;
             }
             return false;
@@ -302,8 +331,11 @@ impl LoneGate {
         {
             return false;
         }
-        self.plain_wanted = LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS - 1;
-        self.skipping = LONE_PLAIN_SKIP;
+        let skip = if rewinds { 0 } else { LONE_PLAIN_SKIP };
+        self.plain_wanted = skip + LONE_PLAIN_ROUNDS - 1;
+        self.skipping = skip;
+        self.counts.measures = self.counts.measures.saturating_add(1);
+        self.counts.measure_steps = self.counts.measure_steps.saturating_add(1);
         self.measuring = LONE_PLAIN_ROUNDS;
         self.plain_fresh = 0;
         self.plain = (0.0, 0.0);
@@ -338,9 +370,9 @@ mod tests {
         let mut length = start;
         let first = gate.seen.map_or(0, |seen| seen + 1);
         for dispatch in first..first + rounds {
-            let stepped_plain = gate.plain_now(length);
+            let stepped_plain = gate.plain_now(length, false);
             // asked again at the same length: the same answer, nothing spent
-            assert_eq!(gate.plain_now(length), stepped_plain);
+            assert_eq!(gate.plain_now(length, false), stepped_plain);
             if stepped_plain {
                 plain_rounds += 1;
                 gate.note(sample(dispatch, false, 1, plain));
@@ -406,11 +438,47 @@ mod tests {
         // a cold verify round (the first after plain steps) is no sample: it never judges
         let mut gate = LoneGate::default();
         for dispatch in 0..10 {
-            assert!(!gate.plain_now(dispatch));
+            assert!(!gate.plain_now(dispatch, false));
             gate.note(LoneRoundSample {
                 warm: false,
                 ..sample(dispatch, true, 1, 1.0)
             });
+        }
+    }
+
+    /// **On a model whose seats rewind a measure passes over no step** (the 3090's bisect of 2026-12-11): the step after
+    /// a verify there is an ordinary plain step, so a measure takes [`LONE_PLAIN_ROUNDS`] steps and reads them all, and a
+    /// paying request measures once; on a model whose seats cannot rewind it passes over [`LONE_PLAIN_SKIP`] first. The
+    /// counts the start line prints say so.
+    ///
+    /// **Mutation caught:** the skip taken on a rewinding model, or a measure or its steps not counted.
+    #[test]
+    fn a_rewinding_models_measure_passes_over_no_step() {
+        for (rewinds, steps) in [
+            (true, LONE_PLAIN_ROUNDS),
+            (false, LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS),
+        ] {
+            let mut gate = LoneGate::default();
+            let mut length = 2_000;
+            let mut plain = 0;
+            for dispatch in 0..256 {
+                if gate.plain_now(length, rewinds) {
+                    plain += 1;
+                    gate.note(sample(dispatch, false, 1, 0.022));
+                    length += 1;
+                } else {
+                    gate.note(sample(dispatch, true, 2, 0.030));
+                    length += 2;
+                }
+            }
+            assert_eq!(plain, u64::from(steps), "rewinds={rewinds}");
+            let counts = gate.counts();
+            assert_eq!(counts.measures, 1);
+            assert_eq!(counts.measure_steps, u64::from(steps));
+            assert_eq!((counts.held_steps, counts.reprobes), (0, 0));
+            // a reset keeps them: they count since the start
+            gate.reset();
+            assert_eq!(gate.counts(), counts);
         }
     }
 
@@ -430,7 +498,7 @@ mod tests {
         let mut dispatch = gate.seen.map_or(0, |seen| seen + 1);
         let last = dispatch + 512;
         while dispatch < last {
-            if gate.plain_now(length) {
+            if gate.plain_now(length, false) {
                 plain_rounds += 1;
                 row += 1;
                 gate.note(sample(dispatch, false, 1, plain));

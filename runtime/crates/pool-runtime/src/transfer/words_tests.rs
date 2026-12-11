@@ -435,6 +435,38 @@ fn a_dense_exports_header_carries_each_cards_drafter_part() {
     );
 }
 
+/// **A snapshot export's header carries a shared drafter's part past each page** (ADR-0054 amendment of 2026-12-11,
+/// Qwen4's drafter on the mixed engine): a card whose drafter holds the handle's context is longer by its part, its
+/// drafter positions the handle's, and the next card's range follows; a card that carries none keeps its page and the
+/// ring its snapshot names, and the image's length without the part is refused before anything moves.
+///
+/// **Mutation caught:** the drafter parts read on the dense road alone (a snapshot export of the page alone, its drafter
+/// context lost), a part that replaces the page instead of following it, or a card of no part whose ring is cleared.
+#[test]
+fn a_snapshot_exports_header_carries_a_drafter_part_past_each_page() {
+    let mut model = model();
+    model.words.rings = Some(vec![0, 12]);
+    model.words.drafter = Some(vec![(2048, 64), (0, 0)]);
+    let image = IMAGE + 2048;
+    assert!(
+        enqueue_export_prefix(&mut model, &transfer(9, IMAGE, 0), &segments(image), 7).is_err()
+    );
+    assert!(model.book.moves.is_empty());
+    enqueue_export_prefix(&mut model, &transfer(9, image, 0), &segments(image), 7).unwrap();
+    let mut expected = layout(2);
+    expected.cards[0].state_bytes = 4096 + 2048;
+    expected.cards[0].ring = 64;
+    expected.cards[1].ring = 12;
+    assert_eq!(model.words.headers[0].1, expected.header());
+    assert!(
+        model
+            .words
+            .asked
+            .iter()
+            .any(|asked| asked.contains("ranges=[(96, 14432), (14432, 26720)]"))
+    );
+}
+
 /// **A header write that fails after the cards' jobs began gives every begun job up and records no
 /// move** (the review of 3a-4: the old body refused without giving them up, so they ran against a
 /// move never recorded).

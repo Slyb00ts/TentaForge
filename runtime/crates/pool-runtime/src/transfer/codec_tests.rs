@@ -701,6 +701,14 @@ fn both_headers_are_their_bytes_with_a_nonzero_ring() {
     );
     assert_eq!(seat_image_end(&seat), Some(4_097));
     assert_eq!(seat_image_end(&seat[..191]), None, "short of a header");
+    assert_eq!(seat_image_parts(&seat), Some(parts.to_vec()));
+    assert_eq!(seat_image_parts(&seat[..191]), None, "short of a header");
+    let mut none = seat;
+    none[24..32].copy_from_slice(&0_u64.to_le_bytes());
+    assert_eq!(seat_image_parts(&none), None, "no card");
+    let mut many = seat;
+    many[24..32].copy_from_slice(&11_u64.to_le_bytes());
+    assert_eq!(seat_image_parts(&many), None, "past the most cards");
     let mut other = seat;
     other[7] ^= 1;
     assert_eq!(seat_image_end(&other), None, "another magic");
@@ -900,4 +908,42 @@ fn a_dense_cards_drafter_part_is_admitted_beside_a_model_that_writes_none() {
     let mut more = mixed.clone();
     more.cards[0].state_bytes = 40;
     assert!(!more.admits(&mixed));
+}
+
+/// **A mixed card's page is followed by a shared drafter's part of the image's positions, admitted beside a model that
+/// writes the page alone** (ADR-0054 amendment of 2026-12-11, Qwen4's shared drafter on the mixed engine): an image whose
+/// first card carries a part past its page, its drafter positions the image's, and whose second card carries none, is
+/// admitted and longer by the part; a part with no drafter positions, positions of another length, a page shorter than
+/// the model's and another target part are refused (drafter positions with no part are a page's own section, ADR-0053's,
+/// which the card bounds).
+///
+/// **Mutation caught:** the mixed engine's state compared whole (the drafter's part refused), a part admitted with no or
+/// other drafter positions, the page's own bytes left unchecked, or the target part left unchecked.
+#[test]
+fn a_mixed_cards_drafter_part_follows_its_page() {
+    let mut model = layout();
+    for card in &mut model.cards {
+        card.ring = 0;
+    }
+    let mut carried = model.clone();
+    carried.cards[0].state_bytes = 32 + 48;
+    carried.cards[0].ring = 2048;
+    let parsed = ImageLayout::parse_header(&carried.header()).expect("a header");
+    assert!(parsed.admits(&model) && !parsed.same_shape(&model));
+    assert_eq!(
+        parsed.image_bytes(),
+        model.image_bytes().map(|bytes| bytes + 48)
+    );
+    let mut unnamed = carried.clone();
+    unnamed.cards[0].ring = 0;
+    assert!(!unnamed.admits(&model));
+    let mut short = carried.clone();
+    short.cards[0].ring = 1024;
+    assert!(!short.admits(&model));
+    let mut page = carried.clone();
+    page.cards[0].state_bytes = 16;
+    assert!(!page.admits(&model));
+    let mut other = carried.clone();
+    other.cards[1].kv_bytes = 72;
+    assert!(!other.admits(&model));
 }

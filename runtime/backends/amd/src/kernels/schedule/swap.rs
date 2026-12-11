@@ -46,6 +46,9 @@ pub(crate) struct ParkedSeat {
     blocks: usize,
     buffer: MemoryBuffer,
     rope: tenta_schedule::imrope::SeatRope,
+    /// The bytes of the shared drafter's part parked past the blocks (zero: none, the seat drafting
+    /// once restored only after it has written a window).
+    drafter: usize,
 }
 
 /// **The parked seats of this card and the bytes it may hold**: zero holds nothing, and every park
@@ -172,8 +175,14 @@ impl ScheduleEngine {
     }
 
     /// **The host bytes a parked seat of `positions` positions takes on this card**: its state
-    /// page and its blocks of every attention layer.
+    /// page, its blocks of every attention layer and the shared drafter's part of its context.
     pub fn parked_seat_bytes(&self, positions: usize) -> io::Result<u64> {
+        let (page, kv) = self.parked_target_bytes(positions)?;
+        Ok((page + kv + self.shared_drafter_image_bytes(positions)) as u64)
+    }
+
+    /// The state page's and the blocks' bytes of a parked seat of `positions` positions.
+    fn parked_target_bytes(&self, positions: usize) -> io::Result<(usize, usize)> {
         let blocks = positions.div_ceil(self.geometry.block_positions().max(1));
         let (key_bytes, value_bytes) = self.kv_block_bytes()?;
         let page = self.snapshot_layout(0)?.bytes;
@@ -181,7 +190,45 @@ impl ScheduleEngine {
             .checked_mul(key_bytes + value_bytes)
             .and_then(|block| block.checked_mul(self.working.keys.len()))
             .ok_or_else(|| refused(io::ErrorKind::InvalidInput, "a seat too wide to park"))?;
-        Ok((page + kv) as u64)
+        Ok((page, kv))
+    }
+
+    /// **The copies of the shared drafter's part of `image` and `host + at`**, toward the host
+    /// (`out`) or back onto the card: every piece of the part ([`Self::shared_drafter_pieces`]) at
+    /// the drafter's own addresses, in the part's order.
+    fn shared_drafter_copies(
+        &self,
+        image: &tenta_pool_runtime::draft_contexts::DraftContextImage,
+        host: u64,
+        out: bool,
+    ) -> io::Result<(Vec<Dispatch>, usize)> {
+        let (pieces, bytes) = self.shared_drafter_pieces(image, 0)?;
+        let arenas = self
+            .shared_drafter
+            .as_deref()
+            .map(crate::kernels::gemma4::dflash::Gemma4Drafter::image_arenas)
+            .unwrap_or_default();
+        let mut plan = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let tenta_pool_runtime::Loc::Record {
+                arena,
+                slot,
+                offset,
+            } = piece.place
+            else {
+                return Err(io::Error::other("a drafter piece that is no record"));
+            };
+            let (base, stride) = arena
+                .0
+                .checked_sub(super::DRAFTER_RINGS.0)
+                .and_then(|index| arenas.get(index as usize).copied())
+                .ok_or_else(|| io::Error::other("a drafter piece past its arenas"))?;
+            let card = base + u64::from(slot) * stride + offset;
+            let near = host + piece.image as u64;
+            let (destination, source) = if out { (near, card) } else { (card, near) };
+            plan.push(copy_exact(destination, source, piece.bytes, false)?);
+        }
+        Ok((plan, bytes))
     }
 
     /// **The host bytes this card's parked seats may hold**; zero holds none. Refused while any
@@ -327,7 +374,22 @@ impl ScheduleEngine {
             layout.bytes,
             true,
         )?);
+        // **the shared drafter's context of the seat past its blocks** (ADR-0054 amendment of
+        // 2026-12-11, as a seat image carries it): restored with the seat, which drafts at once
+        let mut drafter = 0;
+        if let Some(image) = self.shared_drafter_seat_image(index, positions) {
+            let (_, kv) = self.parked_target_bytes(positions)?;
+            let (copies, bytes) =
+                self.shared_drafter_copies(&image, host + (layout.bytes + kv) as u64, true)?;
+            if buffer.size() >= layout.bytes + kv + bytes {
+                plan.extend(copies);
+                drafter = bytes;
+            }
+        }
         self.submit_copies(&plan)?;
+        eprintln!(
+            "tenta-backend-amd park_seat seat={index} positions={positions} handle={handle} drafter_part={drafter}"
+        );
         let rope = self.seat_rope.get(index).cloned().unwrap_or_default();
         self.parked_seats.held.push(ParkedSeat {
             handle,
@@ -335,6 +397,7 @@ impl ScheduleEngine {
             blocks,
             buffer,
             rope,
+            drafter,
         });
         Ok(())
     }
@@ -375,8 +438,9 @@ impl ScheduleEngine {
     /// parked positions (the caller promised them first), its bytes and state page copied in, and
     /// the seat then stands exactly where it stood. Answers the positions and the physical blocks
     /// it was given, which every rank of a group must answer alike. The parked copy is kept until
-    /// the host drops it. The seat's drafter context starts empty there, as after an attach
-    /// (ADR-0053 decision 6): a draft only proposes.
+    /// the host drops it. The hybrid drafter's context starts empty there, as after an attach
+    /// (ADR-0053 decision 6): a draft only proposes; the shared DFlash 2 drafter's is restored with
+    /// the seat where it was parked with it.
     pub fn restore_seat(
         &mut self,
         seat: crate::kernels::chunk::Seat,
@@ -430,13 +494,13 @@ impl ScheduleEngine {
             .physical(index, blocks)
             .map_err(io::Error::other)?
             .ok_or_else(|| refused(io::ErrorKind::Unsupported, "a grid card parks no seat"))?;
-        let (host, rope) = self
+        let (host, rope, drafter) = self
             .parked_seats
             .held
             .iter()
             .find(|parked| parked.handle == handle)
             .filter(|parked| parked.blocks == blocks)
-            .map(|parked| (parked.buffer.va(), parked.rope.clone()))
+            .map(|parked| (parked.buffer.va(), parked.rope.clone(), parked.drafter))
             .ok_or_else(|| refused(io::ErrorKind::NotFound, "a parked seat nobody holds"))?;
         let (states, windows) = (
             self.working.state_records.va(),
@@ -467,7 +531,27 @@ impl ScheduleEngine {
             layout.bytes,
             false,
         )?);
+        // the shared drafter's part adopted where it was parked with the seat (a part this drafter
+        // cannot take now leaves the seat drafting once it has written a window)
+        let mut adopted = false;
+        if let Some(image) = self.shared_drafter_adopt(index, positions, drafter) {
+            let (_, kv) = self.parked_target_bytes(positions)?;
+            match self.shared_drafter_copies(&image, host + (layout.bytes + kv) as u64, false) {
+                Ok((copies, _)) => {
+                    plan.extend(copies);
+                    adopted = true;
+                }
+                Err(error) => {
+                    self.shared_drafter_release(index);
+                    eprintln!("tenta-backend-amd shared_drafter_image_refused {error}");
+                }
+            }
+        }
         self.submit_copies(&plan)?;
+        eprintln!(
+            "tenta-backend-amd unpark_seat seat={index} positions={positions} handle={handle} drafter_part={drafter} \
+             drafter_adopted={adopted}"
+        );
         if let Some(held) = self.state_positions.get_mut(index) {
             *held = positions;
         }

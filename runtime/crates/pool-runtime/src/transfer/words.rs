@@ -116,8 +116,9 @@ pub trait TransferWords: TransferModel {
     /// Each card's drafter positions of `handle`'s snapshot, in rank order; `None` for a model of no
     /// snapshot cards.
     fn snapshot_rings(&mut self, handle: u64) -> Option<Vec<u32>>;
-    /// **Each card's drafter part of `handle`'s image of the dense engine**, `(state bytes, drafter positions)` in rank
-    /// order ([`ImageLayout::admits`], ADR-0054 amendment of 2026-12-11); `None` where no card carries one (the default).
+    /// **Each card's drafter part of `handle`'s image**, `(bytes, drafter positions)` in rank order, past the card's state
+    /// part (a dense card's whole state part, a mixed card's after its page; [`ImageLayout::admits`], ADR-0054 amendment of
+    /// 2026-12-11); `(0, 0)` a card that carries none, and `None` where no card carries one (the default).
     fn drafter_parts(&mut self, _handle: u64) -> Option<Vec<(u64, u32)>> {
         None
     }
@@ -196,17 +197,7 @@ pub fn enqueue_export_prefix<T: TransferWords + ?Sized>(
     model.admit_unfenced()?;
     let sharing = model.sharing();
     match sharing {
-        Some(Sharing::Blocks) => {
-            for ((bytes, ring), card) in model
-                .drafter_parts(share.handle)
-                .unwrap_or_default()
-                .into_iter()
-                .zip(layout.cards.iter_mut())
-            {
-                card.state_bytes = bytes;
-                card.ring = ring;
-            }
-        }
+        Some(Sharing::Blocks) => {}
         Some(Sharing::Snapshots) if held.snapshot => {
             let rings = model
                 .snapshot_rings(share.handle)
@@ -216,6 +207,19 @@ pub fn enqueue_export_prefix<T: TransferWords + ?Sized>(
             }
         }
         _ => return Err(refused("an export of a model that moves no image")),
+    }
+    // each card's drafter part past its state part (a dense card's is its whole state part; a mixed card's follows its
+    // page), its positions the handle's ([`ImageLayout::admits`])
+    for ((bytes, ring), card) in model
+        .drafter_parts(share.handle)
+        .unwrap_or_default()
+        .into_iter()
+        .zip(layout.cards.iter_mut())
+    {
+        if ring > 0 {
+            card.state_bytes += bytes;
+            card.ring = ring;
+        }
     }
     if layout.image_bytes() != Some(transfer.image_bytes) {
         return Err(refused("an export of another image length"));

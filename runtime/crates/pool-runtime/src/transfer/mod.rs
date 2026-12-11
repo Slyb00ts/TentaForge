@@ -64,6 +64,7 @@ pub use regions::{RegionWords, register_region, transfer_async_limits, unregiste
 pub use seat::{
     SEAT_IMAGE_BLOCK_POSITIONS, SEAT_IMAGE_HEADER_BYTES, SEAT_IMAGE_MAGIC, SEAT_IMAGE_MOST_CARDS,
     SeatImageRange, admit_seat_image_range, seat_image_bytes, seat_image_end, seat_image_header,
+    seat_image_parts,
 };
 pub use seat_words::{
     SeatTaken, SeatWords, ending_export_chain, enqueue_export_seat, enqueue_import_seat,

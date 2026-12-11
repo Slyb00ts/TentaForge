@@ -25689,7 +25689,7 @@ pub(crate) mod tests {
         let squeezed: String = swap.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(squeezed.contains(
             "letrope=self.seat_rope.get(index).cloned().unwrap_or_default();\
-             self.parked_seats.held.push(ParkedSeat{handle,positions,blocks,buffer,rope,});"
+             self.parked_seats.held.push(ParkedSeat{handle,positions,blocks,buffer,rope,drafter,});"
         ));
         assert!(squeezed.contains("ifletSome(held)=self.seat_rope.get_mut(index){*held=rope;}"));
         let snapshot = code_without_comments(include_str!("schedule/snapshot.rs"));

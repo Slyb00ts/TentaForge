@@ -98,13 +98,19 @@ impl Image {
 
     /// The engine over this image on `context`'s card beside a test pool of `size`, the arena whole on the card.
     fn engine(&self, context: &NativeContext, size: PoolSize) -> Rig {
-        self.engine_placed(context, size, false)
+        self.engine_placed(context, size, false, false)
     }
 
     /// The engine over this image beside a test pool of `size`: the arena whole on the card, or (`table_in_host`) its
     /// head there and the per-layer token table's part in registered host pages, as `place_gather_part` places it
-    /// where the card is short.
-    fn engine_placed(&self, context: &NativeContext, size: PoolSize, table_in_host: bool) -> Rig {
+    /// where the card is short; its FP8 prompt products built where `fp8_prompt` says (a prompt word reads them).
+    fn engine_placed(
+        &self,
+        context: &NativeContext,
+        size: PoolSize,
+        table_in_host: bool,
+        fp8_prompt: bool,
+    ) -> Rig {
         let [_, part] =
             tenta_execution_artifact::gemma4_weight_parts(&self.metadata).expect("the parts");
         let on_card = if table_in_host {
@@ -144,7 +150,7 @@ impl Image {
             &self.constants,
             size.positions,
             None,
-            false,
+            fp8_prompt,
         )
         .expect("the engine");
         let pool = TestPool::new(context, &engine, size);
@@ -1127,13 +1133,13 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
     let image = Image::read(E2B);
     let context = card();
     let (prompt, decodes) = (tokens(300, 53), tokens(4, 59));
-    let mut whole = image.engine_placed(&context, POOL, false);
+    let mut whole = image.engine_placed(&context, POOL, false, false);
     let want: Vec<Vec<u32>> = seat_rows(&mut whole, &prompt, prompt.len(), &decodes)
         .iter()
         .map(|row| bits(row))
         .collect();
     drop(whole);
-    let mut split = image.engine_placed(&context, POOL, true);
+    let mut split = image.engine_placed(&context, POOL, true, false);
     let got: Vec<Vec<u32>> = seat_rows(&mut split, &prompt, prompt.len(), &decodes)
         .iter()
         .map(|row| bits(row))
@@ -1767,6 +1773,119 @@ fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
         bits(answered[2].as_ref().expect("the third row")),
         bits(&rows[2])
     );
+}
+
+/// **A NaN hidden row on the 31B's FP8 prompt road reaches its own no-token pick and no other seat's row** (the rule
+/// that a NaN propagates to the no-token pick on every road, for Gemma 4 31B's FP8 prompt mode): one token's embedding
+/// is made NaN (a Q6_K block's scale, or a half-precision element where the image holds the table so), and a seat
+/// whose 200-token prompt holds it at position 100 runs as a prompt word, its 256-token FP8 tile through every layer.
+/// Its last row (100 positions past the NaN, reading its keys and values on the sliding and the full layers) answers a
+/// row of nothing but NaN alone and the greedy pick's no-token record ([`GreedyPickRepr::NONE_TOKEN`]) alone and in a
+/// batch; a second seat's prompt in the same step answers the bits it answers alone, every value finite but the
+/// poisoned token's own logit (the head is the embedding's table).
+///
+/// **Mutations caught.** A token scale taken over the tile instead of the token (the NaN token's scale reaching every
+/// row) or a walk that reads another seat's blocks makes the second seat's row NaN; a clamp that turned a NaN key code
+/// into a number answers the first seat a finite row.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_nan_hidden_row_on_the_fp8_prompt_road_reaches_its_own_no_token_pick() {
+    use tenta_device::plugin::repr::GreedyPickRepr;
+    const POISONED: u32 = 1_000;
+    let mut image = Image::read(THIRTY_ONE);
+    // the 31B's hidden row and Gemma 4's vocabulary
+    let (hidden, vocabulary) = (5376_usize, 262_144_usize);
+    let table = image
+        .metadata
+        .sources
+        .iter()
+        .find(|source| source.name == "token_embd.weight" && source.destination_span == 0)
+        .expect("the embedding");
+    let (at, bytes) = (
+        table.destination_offset as usize,
+        table.destination_length as usize,
+    );
+    assert!(bytes.is_multiple_of(vocabulary), "the table's rows");
+    let row_bytes = bytes / vocabulary;
+    let row = at + POISONED as usize * row_bytes;
+    if row_bytes == hidden * 2 {
+        // a half-precision table (either half form): its first element NaN
+        image.weights[row..row + 2].copy_from_slice(&0x7fc0_u16.to_le_bytes());
+    } else {
+        // Q6_K: 210 bytes a 256-value block, its scale the last two
+        assert_eq!(row_bytes, hidden / 256 * 210, "the table's encoding");
+        image.weights[row + 208..row + 210].copy_from_slice(&0x7e00_u16.to_le_bytes());
+    }
+    let context = card();
+    let mut rig = image.engine_placed(
+        &context,
+        PoolSize {
+            blocks: 64,
+            seats: 4,
+            positions: 256,
+        },
+        false,
+        true,
+    );
+    let mut poisoned = tokens(200, 83);
+    poisoned[100] = POISONED;
+    let clean = tokens(200, 89);
+    assert!(!clean.contains(&POISONED));
+    let prompt = |rig: &mut Rig, asks: &[(usize, &[u32])], draws: &[RowDraw]| -> StepAnswers {
+        let asks: Vec<Ask<'_>> = asks
+            .iter()
+            .map(|(seat, tokens)| Ask {
+                seat: *seat,
+                tokens,
+                first: 0,
+                logits: true,
+            })
+            .collect();
+        rig.engine.prompt_word = true;
+        let answers = rig.step_drawn(&asks, draws).expect("a prompt word");
+        rig.engine.prompt_word = false;
+        answers
+    };
+    let seats: Vec<usize> = (0..4).map(|_| rig.open_seat().expect("a seat")).collect();
+    let (rows, _) = prompt(&mut rig, &[(seats[0], &poisoned)], &[RowDraw::Row]);
+    let alone = rows[0].clone().expect("the poisoned row");
+    let (_, picked_alone) = prompt(&mut rig, &[(seats[1], &poisoned)], &[RowDraw::Greedy]);
+    let (rows, _) = prompt(&mut rig, &[(seats[2], &clean)], &[RowDraw::Row]);
+    let clean_alone = rows[0].clone().expect("the clean row");
+    for seat in &seats {
+        rig.close_seat(*seat);
+    }
+    let seats: Vec<usize> = (0..2).map(|_| rig.open_seat().expect("a seat")).collect();
+    let (rows, picked_batch) = prompt(
+        &mut rig,
+        &[(seats[0], &poisoned), (seats[1], &clean)],
+        &[RowDraw::Greedy, RowDraw::Row],
+    );
+    let clean_batch = rows[1].clone().expect("the clean row in the batch");
+    let none = GreedyPickRepr::of_row(&alone);
+    let nan = alone.iter().filter(|value| value.is_nan()).count();
+    let differ = bits(&clean_alone)
+        .iter()
+        .zip(bits(&clean_batch))
+        .filter(|(a, b)| **a != *b)
+        .count();
+    // (the head is the embedding's table, so every row's logit of the poisoned token is NaN)
+    let finite_but_the_poisoned = |row: &[f32]| {
+        row.iter()
+            .enumerate()
+            .all(|(token, value)| value.is_finite() != (token == POISONED as usize))
+    };
+    println!(
+        "gemma4_fp8_nan_row nan={nan} of={} pick_alone={picked_alone:?} pick_batch={picked_batch:?} clean_finite_but_the_poisoned={} clean_differ={differ}",
+        alone.len(),
+        finite_but_the_poisoned(&clean_alone),
+    );
+    assert_eq!(nan, alone.len(), "the poisoned row holds a number");
+    assert_eq!(none.token, GreedyPickRepr::NONE_TOKEN);
+    assert_eq!(picked_alone, vec![Picked::Greedy(none)]);
+    assert_eq!(picked_batch, vec![Picked::Greedy(none)]);
+    assert!(finite_but_the_poisoned(&clean_alone));
+    assert_eq!(differ, 0, "the clean seat's row moved beside the NaN row");
 }
 
 /// **A sampled pick under a soft-cap is the one definition of its capped row** (ABI 71, ADR-0016 amendment of

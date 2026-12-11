@@ -216,9 +216,15 @@ impl ScheduleEngine {
     /// past its positions is no miss** (the ordinary `BUSY` contract, `plugin::error`): a batched
     /// step refused for room after this seat's row was mapped leaves the seat holding the block its
     /// next position writes in, unwritten; the image is the blocks of its positions, as a park's is.
+    ///
+    /// **`with_drafter`** (group 43's `FLAG_WITH_DRAFTER`) appends the shared DFlash 2 drafter's
+    /// context of the seat past its page where it holds one whole from zero at the seat's positions
+    /// (ADR-0054 amendment of 2026-12-11, as a prefix image carries it): the seat that takes the
+    /// image adopts it and drafts at once. A seat whose drafter holds no such context moves without.
     pub(crate) fn seat_image_part(
-        &self,
+        &mut self,
         seat: usize,
+        with_drafter: bool,
     ) -> io::Result<Result<SeatPart, &'static str>> {
         let positions = self.state_positions.get(seat).copied().unwrap_or(0);
         let block = self.geometry.block_positions().max(1);
@@ -248,7 +254,30 @@ impl ScheduleEngine {
             .table
             .region_blocks(seat, blocks)
             .map_err(io::Error::other)?;
-        Ok(Ok(self.part_of(positions, physical, seat)?))
+        let mut part = self.part_of(positions, physical, seat)?;
+        if with_drafter && let Some(image) = self.shared_drafter_seat_image(seat, positions) {
+            self.append_drafter_part(&mut part, &image)?;
+        }
+        Ok(Ok(part))
+    }
+
+    /// **Appends the shared drafter's part of `image` past `part`'s page**: its pieces as the
+    /// part's last segments, its bytes counted in the part's state bytes (the header's card state,
+    /// which an import reads as the page and the part past it).
+    fn append_drafter_part(
+        &self,
+        part: &mut SeatPart,
+        image: &tenta_pool_runtime::draft_contexts::DraftContextImage,
+    ) -> io::Result<()> {
+        let at = in_part(part.bytes())?;
+        let (pieces, bytes) = self.shared_drafter_pieces(image, at)?;
+        part.segments.extend(
+            pieces
+                .into_iter()
+                .map(|piece| (piece.image as u64, piece.place, piece.bytes as u64)),
+        );
+        part.state_bytes += bytes as u64;
+        Ok(())
     }
 
     /// The part of a seat standing at `positions` over `blocks`, its state at its own record (each
@@ -292,10 +321,13 @@ impl ScheduleEngine {
         let block = self.geometry.block_positions().max(1) as u64;
         let blocks = window.div_ceil(block);
         let page = image_page_bytes_most(&self.record_layout);
+        let drafter =
+            usize::try_from(window).map_or(0, |window| self.shared_drafter_image_bytes(window));
         blocks
             .saturating_mul((key + value) as u64)
             .saturating_mul(layers as u64)
             .saturating_add(page as u64)
+            .saturating_add(drafter as u64)
     }
 
     /// **Reads `into.len()` bytes of `part` from `from`** through this card's banks (the shared
@@ -438,10 +470,16 @@ impl ScheduleEngine {
     /// seat's record taken. `Ok(Err(short))` is the pool that could not give ([`SeatImageShort`]),
     /// with nothing taken; a seat that is not empty is refused by a [`SeatImageRefusal`]. Answers
     /// this card's part to write into.
+    ///
+    /// **`state_bytes`** is the card's state part the image's header names: past this card's page,
+    /// the shared drafter's part of the positions, adopted by the seat so it drafts at once and
+    /// written by the image (a part this drafter cannot take leaves the part without it, and the
+    /// header then names what this card does not take: a miss).
     pub(crate) fn take_seat_image(
         &mut self,
         seat: crate::kernels::chunk::Seat,
         positions: usize,
+        state_bytes: u64,
     ) -> io::Result<Result<SeatPart, SeatImageShort>> {
         let index = seat.index();
         // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
@@ -495,7 +533,16 @@ impl ScheduleEngine {
         if self.snapshot_layout(index)?.states.len() > 1 {
             self.clear_carried_state_of(index)?;
         }
-        Ok(Ok(self.part_of(positions, blocks, index)?))
+        let mut part = self.part_of(positions, blocks, index)?;
+        let carried = usize::try_from(state_bytes.saturating_sub(part.state_bytes)).unwrap_or(0);
+        if carried > 0
+            && let Some(image) = self.shared_drafter_adopt(index, positions, carried)
+            && let Err(error) = self.append_drafter_part(&mut part, &image)
+        {
+            self.shared_drafter_release(index);
+            eprintln!("tenta-backend-amd shared_drafter_image_refused {error}");
+        }
+        Ok(Ok(part))
     }
 
     /// **The seat stands at `positions` once its image is written**: its folded positions, and a
