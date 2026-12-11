@@ -208,11 +208,13 @@ use super::{
 };
 use super::{
     gemma4_attention_head_rows_full_deep_program, gemma4_attention_head_rows_full_kv2_deep_program,
+    gemma4_attention_head_rows_full_q16_kv1_deep_program,
     gemma4_attention_head_rows_full_q16_kv2_fp8_program,
     gemma4_attention_head_rows_full_q32_kv4_fp8_program,
     gemma4_attention_head_rows_full_q32_kv4_program,
     gemma4_attention_head_rows_spread_full_deep_program,
     gemma4_attention_head_rows_spread_full_kv2_deep_program,
+    gemma4_attention_head_rows_spread_full_q16_kv1_deep_program,
     gemma4_attention_head_rows_spread_full_q32_kv4_fp8_program,
     gemma4_attention_head_rows_spread_full_q32_kv4_program,
     gemma4_attention_shared_full_q16_kv2_fp8_program, gemma4_attention_shared_full_q16_kv2_program,
@@ -221,9 +223,9 @@ use super::{
     gemma4_attention_tiled_full_deep_program, gemma4_attention_tiled_full_kv2_deep_program,
     gemma4_attention_tiled_full_kv2_program, gemma4_attention_tiled_full_program,
     gemma4_attention_tiled_full_q4_kv1_program, gemma4_attention_tiled_full_q8_kv1_row1024_program,
-    gemma4_attention_tiled_full_q16_kv1_program, gemma4_attention_tiled_sliding_kv2_program,
-    gemma4_attention_tiled_sliding_program, gemma4_attention_tiled_sliding_q4_kv1_program,
-    gemma4_attention_tiled_sliding_q8_kv4_program,
+    gemma4_attention_tiled_full_q16_kv1_deep_program, gemma4_attention_tiled_full_q16_kv1_program,
+    gemma4_attention_tiled_sliding_kv2_program, gemma4_attention_tiled_sliding_program,
+    gemma4_attention_tiled_sliding_q4_kv1_program, gemma4_attention_tiled_sliding_q8_kv4_program,
     gemma4_attention_tiled_sliding_q16_kv8_fp8_program,
     gemma4_attention_tiled_sliding_q16_kv8_program,
     gemma4_attention_tiled_sliding_q32_kv16_fp8_program,
@@ -1405,6 +1407,15 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep => {
             gemma4_attention_head_rows_spread_full_kv2_deep_spec()
         }
+        Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep => {
+            gemma4_attention_head_rows_full_q16_kv1_deep_spec()
+        }
+        Gemma4Kernel::AttentionTiledFullQ16Kv1Deep => {
+            gemma4_attention_tiled_full_q16_kv1_deep_spec()
+        }
+        Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep => {
+            gemma4_attention_head_rows_spread_full_q16_kv1_deep_spec()
+        }
         Gemma4Kernel::AttentionTiledSlidingQ16Kv8 => gemma4_attention_tiled_sliding_q16_kv8_spec(),
         Gemma4Kernel::AttentionTiledFullQ16Kv1 => gemma4_attention_tiled_full_q16_kv1_spec(),
         Gemma4Kernel::AttentionTiledSlidingQ32Kv16 => {
@@ -1613,6 +1624,42 @@ fn gemma4_attention_head_rows_full_kv2_deep_spec() -> ModuleSpec {
 }
 
 /// [`gemma4_attention_head_rows_full_deep_spec`]'s program, every unit of the walk a workgroup of its own (2026-12-11):
+/// The 12B's full layers' decode attention on head rows and the deep walk, a tile one token of its one key head's sixteen query heads (2026-12-11): thirty-two granules, denormals kept.
+fn gemma4_attention_head_rows_full_q16_kv1_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-head-rows-full-q16-kv1-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep.source_ir(),
+        program: gemma4_attention_head_rows_full_q16_kv1_deep_program().to_vec(),
+    }
+}
+
+/// The 12B's full layers' decode attention, the per-head form of the deep walk (2026-12-11): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_full_q16_kv1_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-full-q16-kv1-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledFullQ16Kv1Deep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledFullQ16Kv1Deep.source_ir(),
+        program: gemma4_attention_tiled_full_q16_kv1_deep_program().to_vec(),
+    }
+}
+
+/// The 12B's full layers' decode attention on head rows and the deep walk, every unit a workgroup (2026-12-11): thirty-two granules, denormals kept.
+fn gemma4_attention_head_rows_spread_full_q16_kv1_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-head-rows-spread-full-q16-kv1-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep.source_ir(),
+        program: gemma4_attention_head_rows_spread_full_q16_kv1_deep_program().to_vec(),
+    }
+}
+
 /// thirty-two granules, denormals kept.
 fn gemma4_attention_head_rows_spread_full_deep_spec() -> ModuleSpec {
     ModuleSpec {
@@ -7268,6 +7315,15 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-gemma4-attention-head-rows-spread-full-kv2-deep-v1" => Ok(gemma4_spec(
             Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep,
+        )),
+        "gfx1201-gemma4-attention-head-rows-full-q16-kv1-deep-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep))
+        }
+        "gfx1201-gemma4-attention-tiled-full-q16-kv1-deep-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ16Kv1Deep))
+        }
+        "gfx1201-gemma4-attention-head-rows-spread-full-q16-kv1-deep-v1" => Ok(gemma4_spec(
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep,
         )),
         "gfx1201-gemma4-attention-tiled-sliding-q16-kv8-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSlidingQ16Kv8))

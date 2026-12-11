@@ -74,8 +74,8 @@ where several decode at once.
 - **Gemma 4 31B MLX.** DGX Spark against `mlx_lm` on MLX CUDA: prompt 1.26× to 1.47×, one client's decode 1.04× to
   1.09×, eight clients 6× to 8×. Apple GPU against `mlx_lm`: prompt 12 % to 21 % behind; one client's decode level
   (−2 % at 4-bit, +4 % at 8-bit); eight clients 4× to 5×.
-- **Gemma 4 12B.** One R9700 against llama.cpp: prompt 1.56× at 2K to 1.98× at 120K; one client's decode 4 % behind,
-  eight clients 1.8×. RTX 4090: prompt 1.07× to 1.63× up to 8K; one client's decode 3 % behind, 8 and 32 clients 1.4× to
+- **Gemma 4 12B.** One R9700 against llama.cpp: prompt 1.56× at 2K to 1.98× at 120K; one client's decode 1.15× to
+  1.19× (2K to 128K), eight clients 1.8×. RTX 4090: prompt 1.07× to 1.63× up to 8K; one client's decode 3 % behind, 8 and 32 clients 1.4× to
   2.2×. DGX Spark: prompt 1.19× to 1.30×; one client's decode 7 % behind, 8 and 32 clients level. Apple GPU: prompt
   1.05× to 1.17×.
 - **Gemma 4 E4B.** One R9700 against llama.cpp: prompt 1.3× to 2.3× (2K to 128K); one client's decode level at 8K and

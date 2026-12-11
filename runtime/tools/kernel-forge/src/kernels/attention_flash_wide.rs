@@ -858,17 +858,18 @@ fn gemma4_attention_file(geometry: Geometry) -> &'static str {
         .expect("a Gemma 4 attention program is one of the table's")
 }
 
-/// **E2B's and E4B's full layers' decode attention, a tile's rows a key head's query heads, a row past the depth walked
-/// by the deep walk** (2026-12-11): the per-head programs of [`GEMMA4_ATTENTION_PROGRAMS`] at eight heads over one key
-/// head (a pool row of 512) and over two (1,024) as head-rows programs ([`write_gemma4_head_rows_attention`]: a tile's
-/// sixteen rows a key head's eight or four query heads over two or four tokens, each key and value tile read once a
-/// key head), E4B's walk given [`GEMMA4_DEEP_UNITS`] units from [`GEMMA4_DEEP_FROM_POSITIONS`] on and E2B's its own row's
+/// **E2B's, E4B's and the 12B's full layers' decode attention, a tile's rows a key head's query heads, a row past the
+/// depth walked by the deep walk** (2026-12-11): the per-head programs of [`GEMMA4_ATTENTION_PROGRAMS`] at eight heads
+/// over one key head (a pool row of 512), over two (1,024) and at sixteen over one (the 12B's, 2,048) as head-rows
+/// programs ([`write_gemma4_head_rows_attention`]: a tile's sixteen rows a key head's eight, four or sixteen query heads
+/// over two, four or one token, each key and value tile read once a key head), E4B's walk given [`GEMMA4_DEEP_UNITS`]
+/// units from [`GEMMA4_DEEP_FROM_POSITIONS`] on and one key head's (E2B's and the 12B's) E2B's own row's
 /// ([`gemma4_decode_deep_walk`]). Every row's products,
 /// softmax and folds are the per-head walk's, so a row below the depth answers the table's program's bits. The AMD
 /// backend runs them on a decode or verify word's rows only, a prompt word's rows on the table's programs (a token is a
 /// prompt token or a decode token, never both): a prompt wave already fills the card, and the deep walk's workgroups
 /// took a 128K prompt of E4B from 16.2 to 27.5 s.
-pub const GEMMA4_DECODE_DEEP_PROGRAMS: [Gemma4AttentionProgram; 2] = [
+pub const GEMMA4_DECODE_DEEP_PROGRAMS: [Gemma4AttentionProgram; 3] = [
     Gemma4AttentionProgram {
         shape: Gemma4Attention {
             heads: 8,
@@ -889,12 +890,22 @@ pub const GEMMA4_DECODE_DEEP_PROGRAMS: [Gemma4AttentionProgram; 2] = [
         kernel: "gemma4-attention-head-rows-full-kv2-deep",
         file: "gemma4_attention_head_rows_full_kv2_deep_gfx1201_v1.s",
     },
+    Gemma4AttentionProgram {
+        shape: Gemma4Attention {
+            heads: 16,
+            key_heads: 1,
+            window: None,
+            kv_row: 2048,
+        },
+        kernel: "gemma4-attention-head-rows-full-q16-kv1-deep",
+        file: "gemma4_attention_head_rows_full_q16_kv1_deep_gfx1201_v1.s",
+    },
 ];
 
 /// **[`GEMMA4_DECODE_DEEP_PROGRAMS`]' per-head form**: the same shapes and walk, a tile sixteen tokens of one head, for
 /// a decode or verify word a seat of which holds more rows than a head-rows slot ([`write_gemma4_attention`] with the
 /// deep walk); every row the head-rows program's bits.
-pub const GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS: [Gemma4AttentionProgram; 2] = [
+pub const GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS: [Gemma4AttentionProgram; 3] = [
     Gemma4AttentionProgram {
         shape: GEMMA4_DECODE_DEEP_PROGRAMS[0].shape,
         kernel: "gemma4-attention-tiled-full-deep",
@@ -905,12 +916,17 @@ pub const GEMMA4_DECODE_DEEP_PER_HEAD_PROGRAMS: [Gemma4AttentionProgram; 2] = [
         kernel: "gemma4-attention-tiled-full-kv2-deep",
         file: "gemma4_attention_tiled_full_kv2_deep_gfx1201_v1.s",
     },
+    Gemma4AttentionProgram {
+        shape: GEMMA4_DECODE_DEEP_PROGRAMS[2].shape,
+        kernel: "gemma4-attention-tiled-full-q16-kv1-deep",
+        file: "gemma4_attention_tiled_full_q16_kv1_deep_gfx1201_v1.s",
+    },
 ];
 
 /// **[`GEMMA4_DECODE_DEEP_PROGRAMS`] with every unit of the walk a workgroup of its own** (2026-12-11): a decode word of
 /// few seats deep in their keys walks a key head's history on each unit's own compute unit, the units' sums folded in
 /// the head-rows program's order ([`shared_fold`]), so every row answers that program's bits.
-pub const GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS: [Gemma4AttentionProgram; 2] = [
+pub const GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS: [Gemma4AttentionProgram; 3] = [
     Gemma4AttentionProgram {
         shape: GEMMA4_DECODE_DEEP_PROGRAMS[0].shape,
         kernel: "gemma4-attention-head-rows-spread-full-deep",
@@ -920,6 +936,11 @@ pub const GEMMA4_DECODE_DEEP_SPREAD_PROGRAMS: [Gemma4AttentionProgram; 2] = [
         shape: GEMMA4_DECODE_DEEP_PROGRAMS[1].shape,
         kernel: "gemma4-attention-head-rows-spread-full-kv2-deep",
         file: "gemma4_attention_head_rows_spread_full_kv2_deep_gfx1201_v1.s",
+    },
+    Gemma4AttentionProgram {
+        shape: GEMMA4_DECODE_DEEP_PROGRAMS[2].shape,
+        kernel: "gemma4-attention-head-rows-spread-full-q16-kv1-deep",
+        file: "gemma4_attention_head_rows_spread_full_q16_kv1_deep_gfx1201_v1.s",
     },
 ];
 
@@ -954,8 +975,9 @@ pub(crate) fn gemma4_decode_deep_program(
         .find(|(program, _)| program.kernel == kernel)
 }
 
-/// **A decode shape's deep walk** (gfx1201's rows of the AMD backend's `gemma4_walk_rule`): E2B's one key head walks by
-/// its own row ([`GEMMA4_E2B_DEEP_FROM_POSITIONS`], [`GEMMA4_E2B_DEEP_UNITS`]), E4B's by the 31B's.
+/// **A decode shape's deep walk** (gfx1201's rows of the AMD backend's `gemma4_walk_rule`): one key head (E2B's and the
+/// 12B's full layers) walks by E2B's row ([`GEMMA4_E2B_DEEP_FROM_POSITIONS`], [`GEMMA4_E2B_DEEP_UNITS`]), E4B's two by
+/// the 31B's.
 pub const fn gemma4_decode_deep_walk(shape: Gemma4Attention) -> (usize, usize) {
     if shape.key_heads == 1 {
         (GEMMA4_E2B_DEEP_FROM_POSITIONS, GEMMA4_E2B_DEEP_UNITS)
@@ -1765,7 +1787,7 @@ fn emit_body(
                     == GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS
                     && (walk.groups == 2 || walk.pairs == 1))
                 && GROUP.is_power_of_two()
-                && GROUP < TILE),
+                && GROUP <= TILE),
         "a tile of a key head's query heads is the full layers' split-head spread walk"
     );
     // tokens a query tile holds, as a shift: sixteen, or the tile's share of a key head's query heads

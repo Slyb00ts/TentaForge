@@ -134,11 +134,13 @@ mod gated_silu_q8;
 mod gelu_tanh_half;
 mod gemma4_attention_head_rows_full_deep;
 mod gemma4_attention_head_rows_full_kv2_deep;
+mod gemma4_attention_head_rows_full_q16_kv1_deep;
 mod gemma4_attention_head_rows_full_q16_kv2_fp8;
 mod gemma4_attention_head_rows_full_q32_kv4;
 mod gemma4_attention_head_rows_full_q32_kv4_fp8;
 mod gemma4_attention_head_rows_spread_full_deep;
 mod gemma4_attention_head_rows_spread_full_kv2_deep;
+mod gemma4_attention_head_rows_spread_full_q16_kv1_deep;
 mod gemma4_attention_head_rows_spread_full_q32_kv4;
 mod gemma4_attention_head_rows_spread_full_q32_kv4_fp8;
 mod gemma4_attention_shared_full_q16_kv2;
@@ -151,6 +153,7 @@ mod gemma4_attention_tiled_full_deep;
 mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_full_kv2_deep;
 mod gemma4_attention_tiled_full_q16_kv1;
+mod gemma4_attention_tiled_full_q16_kv1_deep;
 mod gemma4_attention_tiled_full_q4_kv1;
 mod gemma4_attention_tiled_full_q8_kv1_row1024;
 mod gemma4_attention_tiled_sliding;
@@ -767,6 +770,9 @@ pub enum Instruction {
     Gemma4AttentionTiledFullKv2DeepProgram,
     Gemma4AttentionHeadRowsSpreadFullDeepProgram,
     Gemma4AttentionHeadRowsSpreadFullKv2DeepProgram,
+    Gemma4AttentionHeadRowsFullQ16Kv1DeepProgram,
+    Gemma4AttentionTiledFullQ16Kv1DeepProgram,
+    Gemma4AttentionHeadRowsSpreadFullQ16Kv1DeepProgram,
     Gemma4AttentionTiledSlidingQ16Kv8Program,
     Gemma4AttentionTiledFullQ16Kv1Program,
     Gemma4AttentionTiledSlidingQ32Kv16Program,
@@ -8192,6 +8198,20 @@ impl Emitter {
                     .extend_from_slice(&gemma4_attention_head_rows_spread_full_kv2_deep::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionHeadRowsFullQ16Kv1DeepProgram => {
+                output.extend_from_slice(&gemma4_attention_head_rows_full_q16_kv1_deep::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionTiledFullQ16Kv1DeepProgram => {
+                output.extend_from_slice(&gemma4_attention_tiled_full_q16_kv1_deep::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionHeadRowsSpreadFullQ16Kv1DeepProgram => {
+                output.extend_from_slice(
+                    &gemma4_attention_head_rows_spread_full_q16_kv1_deep::program(),
+                );
+                return Ok(());
+            }
             Instruction::Gemma4AttentionTiledFullKv2Program => {
                 output.extend_from_slice(&gemma4_attention_tiled_full_kv2::program());
                 return Ok(());
@@ -9907,6 +9927,36 @@ impl Emitter {
         )
     }
 
+    /// **Gemma 4: the 12B's full layers' decode attention on head rows and the deep walk, a tile one token of its one key head's sixteen query heads** (2026-12-11).
+    pub fn emit_gemma4_attention_head_rows_full_q16_kv1_deep(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep,
+        )
+    }
+
+    /// **Gemma 4: the 12B's full layers' decode attention, the per-head form of the deep walk** (2026-12-11).
+    pub fn emit_gemma4_attention_tiled_full_q16_kv1_deep(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionTiledFullQ16Kv1Deep,
+        )
+    }
+
+    /// **Gemma 4: the 12B's full layers' decode attention on head rows and the deep walk, every unit a workgroup** (2026-12-11).
+    pub fn emit_gemma4_attention_head_rows_spread_full_q16_kv1_deep(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep,
+        )
+    }
+
     /// **Gemma 4: the 12B's sliding layers' attention, sixteen heads over eight key heads, every seat of a wave.**
     pub fn emit_gemma4_attention_tiled_sliding_q16_kv8(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(
@@ -11568,6 +11618,18 @@ fn gemma4_attention_head_rows_spread_full_deep_program() -> [Instruction; 1] {
 
 fn gemma4_attention_head_rows_spread_full_kv2_deep_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionHeadRowsSpreadFullKv2DeepProgram]
+}
+
+fn gemma4_attention_head_rows_full_q16_kv1_deep_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionHeadRowsFullQ16Kv1DeepProgram]
+}
+
+fn gemma4_attention_tiled_full_q16_kv1_deep_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledFullQ16Kv1DeepProgram]
+}
+
+fn gemma4_attention_head_rows_spread_full_q16_kv1_deep_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionHeadRowsSpreadFullQ16Kv1DeepProgram]
 }
 
 fn gemma4_attention_tiled_sliding_q16_kv8_program() -> [Instruction; 1] {

@@ -1809,10 +1809,11 @@ fn spread_region_bytes(reading: Reading) -> u64 {
     } else {
         reading.heads as u32
     };
-    // (E2B's and E4B's full layers run their decode programs, sized for them)
+    // (E2B's, E4B's and the 12B's full layers run their decode programs, sized for them)
     let decode = match (reading.heads, reading.key_heads, reading.window) {
         (8, 1, None) => crate::emitter::gemma4_program::GEMMA4_E2B_REGION_BYTES,
         (8, 2, None) => crate::emitter::gemma4_program::GEMMA4_E4B_REGION_BYTES,
+        (16, 1, None) => crate::emitter::gemma4_program::GEMMA4_12B_REGION_BYTES,
         _ => 0,
     };
     crate::emitter::gemma4_program::gemma4_spread_region_bytes(heads, decode)
@@ -2263,8 +2264,9 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
     }
 }
 
-/// **E2B's and E4B's full layers' decode programs walk a row past the depth by the deep walk** (2026-12-11): eight
-/// query heads over one key head (E2B, a pool row of 512) and over two (E4B, 1,024), three seats whose rows reach
+/// **E2B's, E4B's and the 12B's full layers' decode programs walk a row past the depth by the deep walk** (2026-12-11):
+/// eight query heads over one key head (E2B, a pool row of 512) and over two (E4B, 1,024), and sixteen over one (the
+/// 12B, its full layers' head in a pool row of 2,048, walked by E2B's row), three seats whose rows reach
 /// 41,600 positions (lone rows at a range's and a walk cycle's edges, at the depth and past it, and 200 consecutive rows
 /// across it). The per-head form's rows against the `f64` reference within the tiled bound, the deep walk's rows apart,
 /// each lone row alone the bits it has in the batch, and the 200 rows cut into two chunks the bits they have as one
@@ -2273,42 +2275,55 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
 /// element leaves its row's head with no number and every other head and row its bits. On gfx1201 the first nine rows
 /// answered the prompt word's per-head programs' digest, bit for bit, when the deep programs landed; E2B's walk from
 /// 1,024 positions by 32 units (its own row, 2026-12-11) moved its rows past 2,048 positions, its digest of the nine
-/// `d38346d700ce4828` since (E4B's `23cd1b0813ea01e4` unchanged).
+/// `d38346d700ce4828` since (E4B's `23cd1b0813ea01e4` unchanged); the 12B's nine `a51c55ec28641506` when its decode
+/// programs landed (2026-12-11).
 ///
 /// **Mutation caught.** A deep workgroup's sums folded out of order or into another head's, a unit past the first
 /// walking a range of the first units, or the workgroups of a seat's slot other than the deep walk's moves rows past the
 /// bound or moves bits between the batch and the chunks.
 #[test]
 #[ignore = "opens /dev/kfd"]
-fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
+fn e2b_e4b_and_12b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
     let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    for (key_heads, per_head, program, head_rows, spread) in [
+    for (heads, key_heads, row, per_head, program, head_rows, spread) in [
         (
+            8,
             1,
+            512,
             Gemma4Kernel::AttentionTiledFull,
             Gemma4Kernel::AttentionTiledFullDeep,
             Gemma4Kernel::AttentionHeadRowsFullDeep,
             Gemma4Kernel::AttentionHeadRowsSpreadFullDeep,
         ),
         (
+            8,
             2,
+            1024,
             Gemma4Kernel::AttentionTiledFullKv2,
             Gemma4Kernel::AttentionTiledFullKv2Deep,
             Gemma4Kernel::AttentionHeadRowsFullKv2Deep,
             Gemma4Kernel::AttentionHeadRowsSpreadFullKv2Deep,
         ),
+        (
+            16,
+            1,
+            2048,
+            Gemma4Kernel::AttentionTiledFullQ16Kv1,
+            Gemma4Kernel::AttentionTiledFullQ16Kv1Deep,
+            Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep,
+        ),
     ] {
-        let row = key_heads * 512;
         let pool = Pool::of_arenas(1, row, 3100, &[130, 316, 2600], 2600);
         let cards = PoolCards::new(&context, &pool);
         let reading = Reading {
             place: RowPlace {
                 row: 0,
                 offset: 0,
-                width: row / 2,
+                width: key_heads * 256,
             },
-            heads: 8,
+            heads,
             key_heads,
             head: 512,
             window: None,
@@ -2316,7 +2331,7 @@ fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
         assert_eq!(
             crate::emitter::gemma4_program::tiled_attention(
                 crate::emitter::gemma4_program::TiledShape {
-                    heads: 8,
+                    heads: heads as u32,
                     key_heads: key_heads as u32,
                     window: None,
                     row_halves: row as u32,
@@ -2355,7 +2370,7 @@ fn e2b_and_e4b_full_layers_walk_a_deep_row_alone_in_a_batch_and_in_chunks() {
             program,
             "a decode word of a seat past sixteen rows reads them by {program:?}"
         );
-        let width = 8 * 512;
+        let width = heads * 512;
         let mut rows: Vec<(usize, usize)> =
             [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 1100), (0, 2047)]
                 .into_iter()

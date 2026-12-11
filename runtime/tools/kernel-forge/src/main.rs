@@ -1683,6 +1683,18 @@ const EVERY: &[(&str, &str)] = &[
         "gemma4_attention_head_rows_spread_full_kv2_deep",
     ),
     (
+        "gemma4-attention-head-rows-full-q16-kv1-deep",
+        "gemma4_attention_head_rows_full_q16_kv1_deep",
+    ),
+    (
+        "gemma4-attention-tiled-full-q16-kv1-deep",
+        "gemma4_attention_tiled_full_q16_kv1_deep",
+    ),
+    (
+        "gemma4-attention-head-rows-spread-full-q16-kv1-deep",
+        "gemma4_attention_head_rows_spread_full_q16_kv1_deep",
+    ),
+    (
         "gemma4-attention-tiled-sliding-q16-kv8",
         "gemma4_attention_tiled_sliding_q16_kv8",
     ),
@@ -3587,6 +3599,15 @@ fn host_constants() -> Vec<HostConstant> {
             ) as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_E4B_REGION_BYTES",
+        },
+        // **The 12B's decode programs**: their region at its sixteen heads, under E2B's walk
+        HostConstant {
+            generated: kernels::attention_flash_wide::gemma4_decode_deep_region_bytes(
+                16,
+                kernels::attention_flash_wide::GEMMA4_E2B_DEEP_UNITS,
+            ) as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_12B_REGION_BYTES",
         },
         HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_E2B_DEEP_FROM_POSITIONS as u64,
