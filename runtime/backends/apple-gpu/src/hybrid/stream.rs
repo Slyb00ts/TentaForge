@@ -19,7 +19,11 @@
 //! `(taps - 1) · dilation` rows of the convolution's input, a recurrent place). Rings and history are places of
 //! `recurrent`, so a seat's record, its clear and its swap carry them as they carry the delta rule's state.
 
-use super::{FLUSH_LAYERS, FLUSH_MAX_ROWS, HybridEngine, Seat, malformed, vector_view};
+use super::dflash::DflashDrive;
+use super::{
+    CAPTURE, FLUSH_LAYERS, FLUSH_MAX_ROWS, HybridEngine, Seat, VerifyBuffers, kept_bound,
+    malformed, vector_view,
+};
 use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::engine::{
     ArenaView, LayerSource, PassAnswers, PickBuffers, encode_picks, format_of, narrow,
@@ -93,6 +97,8 @@ pub(crate) struct PassCut {
     blocks: Vec<u8>,
     next: usize,
     kept: Vec<MetalBuffer>,
+    /// The drafter's taps its segments captured ([`MetalStream::cut_capture`]), where a drafter follows the pass.
+    capture: Option<MetalBuffer>,
 }
 
 /// **The layers the next pass runs** (ABI 80): set by `step_from` for a pass it cuts, taken by the pass whatever it
@@ -183,6 +189,12 @@ pub(crate) struct MetalStream {
     walked: Vec<MetalBuffer>,
     /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
     cut_layer_time: Option<std::time::Duration>,
+    /// **The drafter's capture a cut prompt pass writes its taps into** (ABI 80, a DFlash drafter attached): the passes
+    /// run between its segments capture into the engine's own capture or the drafter's stash and leave this one alone,
+    /// and the pass's last segment copies it into the engine's capture, so the drafter follows the cut pass with the
+    /// taps an uncut pass captures. Cut at the first cut pass that follows a drafter (a chunk's rows of every tap,
+    /// priced with the drafter), held by [`PassCut::capture`] between segments.
+    cut_capture: Option<MetalBuffer>,
     /// Tests: the segments the cut passes ran.
     #[cfg(test)]
     pub(crate) segments_run: usize,
@@ -292,6 +304,7 @@ impl MetalStream {
             cut_spares: Vec::new(),
             walked: Vec::new(),
             cut_layer_time: None,
+            cut_capture: None,
             #[cfg(test)]
             segments_run: 0,
             #[cfg(test)]
@@ -346,11 +359,24 @@ impl MetalStream {
         Ok(())
     }
 
-    /// **Gives up the cut held**: its kept rows go back among the spares.
+    /// **Gives up the cut held**: its kept rows go back among the spares, its drafter's taps to their buffer.
     fn drop_cut(&mut self) {
         if let Some(cut) = self.pass_cut.take() {
             self.cut_spares.extend(cut.kept);
+            if cut.capture.is_some() {
+                self.cut_capture = cut.capture;
+            }
         }
+    }
+
+    /// **The bytes a replay row takes in each of the program's own buffers of a Replay record**, past the recurrent
+    /// layers' (`HybridEngine::replay_row_bytes`): each attention layer's projected index row (`QSA_PROJECTED` floats,
+    /// whose raw key its ring keeps), then the n-gram layer's normed row (its history's row, `hidden · branches` floats).
+    pub(super) fn replay_row_bytes(&self) -> Vec<usize> {
+        let width = (self.figures.hidden * self.figures.branches) as usize * 4;
+        std::iter::repeat_n(QSA_PROJECTED * 4, self.places.rings.len())
+            .chain(std::iter::once(width))
+            .collect()
     }
 
     /// Tests: the bytes the pass's kept scratch holds, in whole pages as Metal allocates them, and what a cut keeps.
@@ -381,6 +407,9 @@ struct RunInfo {
     count: usize,
     offset: usize,
     extra_at: Option<usize>,
+    /// Where a checkpointing run's checkpoint sits in the set, and its first row among the call's replay rows.
+    verify_at: Option<usize>,
+    save_at: Option<usize>,
     /// The run alone, as the program's per-seat kernels read it (its record and table word zero: the seat's own ring,
     /// history and table row are bound to it).
     rows: StreamRows,
@@ -493,7 +522,8 @@ impl HybridEngine {
     }
 
     /// **Whether the Stream program cuts a lone prompt pass of `seat`** (ABI 80): whole on the device (no streamed
-    /// weights, no disk tier), no drafter, MTP head or feature dump following its passes, the cut's spare rows and walked
+    /// weights, no disk tier), no MTP head, DSpine drafter or feature dump following its passes (a DFlash drafter's taps
+    /// go to the cut's own capture, landed at its last segment, TF-P02-140), the cut's spare rows and walked
     /// record cut ([`MetalStream::cut_kept_rows`]), each recurrent place of the seat as wide as its walked buffer and a
     /// whole number of the copy's four words, and no test's layer instrument.
     fn cuts_prompt_passes(&self, seat: usize) -> bool {
@@ -510,7 +540,6 @@ impl HybridEngine {
             && self.stream_window.is_none()
             && self.mtp.is_none()
             && self.dspine.is_none()
-            && crate::hybrid::dflash::DrafterHost::dflash_slot(self).is_none()
             && self.dump.is_none()
             && program.cut_spares.len() + program.pass_cut.as_ref().map_or(0, |cut| cut.kept.len())
                 == 2
@@ -593,14 +622,14 @@ impl HybridEngine {
     }
 
     /// **Whether the Stream program runs prompt passes past one seat's chunk**: whole on the device (no streamed
-    /// weights, no disk-tier window) and no drafter, MTP head or feature dump following its passes (each follows a pass
-    /// of one seat's chunk).
+    /// weights, no disk-tier window) and no MTP head, DSpine drafter or feature dump following its passes (each follows a
+    /// pass of one seat's chunk). A DFlash drafter follows a wide or packed pass (TF-P02-140): its taps are captured in
+    /// the pass, at the wide word's rows (`drafter_capture_rows`), and its follow walks them in windows of the prompt
+    /// pass's rows.
     ///
-    /// Of these only the feature dump (a diagnostic) can stand on a Stream program engine: its load refuses streamed
-    /// weights (`STREAMED_STREAM_PROGRAM`), and its engine refuses the key/value disk tier and every drafter by name
-    /// ([`Self::refuse_for_stream`]). So an offered word's scratch, cut and priced at the word, is held for nothing only
-    /// under that diagnostic, and a packed pass meets no tier to let go and no drafter to note a prompt's end to (the
-    /// review of the packing series, its three Mediums); the checks stay so a road that lifts a refusal cannot run wide
+    /// Of the others only the feature dump (a diagnostic) can stand on a Stream program engine: its load refuses
+    /// streamed weights (`STREAMED_STREAM_PROGRAM`), and its engine refuses the key/value disk tier and every drafter but
+    /// a DFlash one by name ([`Self::refuse_for_stream`]); the checks stay so a road that lifts a refusal cannot run wide
     /// unseen.
     fn runs_wide_prompts(&self) -> bool {
         self.program.is_some()
@@ -608,7 +637,6 @@ impl HybridEngine {
             && self.stream_window.is_none()
             && self.mtp.is_none()
             && self.dspine.is_none()
-            && crate::hybrid::dflash::DrafterHost::dflash_slot(self).is_none()
             && self.dump.is_none()
     }
 
@@ -734,7 +762,7 @@ impl HybridEngine {
                 self.clear(device, seat)?;
             }
         }
-        // the note of where a lone call's prompt ends is no packed pass's (no drafter follows one)
+        // the note of where a lone call's prompt ends is no packed pass's (a drafter follows each of its runs whole)
         self.prompt_end = None;
         self.set_segment_next(None);
         let pass_runs: Vec<super::PassRun<'_>> = runs
@@ -759,6 +787,17 @@ impl HybridEngine {
                     self.pool
                         .set_occupancy(seat, seconds * tokens.len() as f64 / total as f64);
                 }
+                // the DFlash drafter follows every run from its rows of the pass's taps
+                let mut row = 0_usize;
+                let followed: Vec<(usize, usize, usize, usize)> = runs
+                    .iter()
+                    .map(|&(seat, first, tokens, _)| {
+                        let run = (seat, first, tokens.len(), row);
+                        row += tokens.len();
+                        run
+                    })
+                    .collect();
+                self.follow_drafter(device, &followed);
                 Ok(answers)
             }
             Err(refusal) if !self.pass_encoded => {
@@ -783,11 +822,180 @@ impl HybridEngine {
         self.program.is_some()
     }
 
+    /// The seats this engine's pool holds.
+    pub(crate) fn seat_count(&self) -> usize {
+        self.pool.seats()
+    }
+
+    /// **Tests: `seat`'s record as the device holds it**: each recurrent place's bytes in [`HybridEngine::recurrent`]'s
+    /// order, each marked whether it is an attention layer's ring (of which only the open block's slots are read: a
+    /// slot of a closed block is written again before it is read).
+    #[cfg(test)]
+    pub(crate) fn stream_record_bytes(&self, seat: usize) -> Vec<(bool, Vec<u8>)> {
+        let rings = self
+            .program
+            .as_deref()
+            .map(|program| program.places.rings.clone())
+            .unwrap_or_default();
+        self.recurrent
+            .iter()
+            .enumerate()
+            .map(|(index, place)| {
+                let buffer = if seat == self.active {
+                    self.seat.get(*place)
+                } else {
+                    self.states
+                        .get(seat)
+                        .and_then(|own| own.get(index))
+                        .and_then(Option::as_ref)
+                };
+                (
+                    rings.contains(place),
+                    buffer
+                        .map(|buffer| buffer.as_bytes().to_vec())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
     /// **The refusal of `what` for a Stream program engine**, by name, before anything changes; `Ok` for any other.
     pub(crate) fn refuse_for_stream(&self, what: &str) -> AppleResult<()> {
         if self.runs_stream_program() {
             return Err(not_run(what));
         }
+        Ok(())
+    }
+
+    /// **Keeps the second capture a cut prompt pass's segments write** (the DFlash drafter's, cut at its attach).
+    pub(super) fn keep_cut_capture(&mut self, buffer: MetalBuffer) {
+        if let Some(program) = self.program.as_deref_mut() {
+            program.cut_capture = Some(buffer);
+        }
+    }
+
+    /// Tests: **the two capture buffers a Stream program's drafter holds**, by address: the live one the scratch keeps and
+    /// the cut one the program keeps (`None` where it is not where it rests between passes).
+    #[cfg(test)]
+    pub(crate) fn drafter_capture_buffers(&self) -> (Option<usize>, Option<usize>) {
+        let at = |buffer: &MetalBuffer| buffer.as_bytes().as_ptr() as usize;
+        (
+            self.scratch.kept(CAPTURE).map(at),
+            self.program
+                .as_deref()
+                .and_then(|program| program.cut_capture.as_ref())
+                .map(at),
+        )
+    }
+
+    /// **Lets the drafter's cut capture go** (the drafter detached), the one a held cut carries with it.
+    pub(super) fn drop_cut_capture(&mut self) {
+        if let Some(program) = self.program.as_deref_mut() {
+            program.cut_capture = None;
+            if let Some(cut) = program.pass_cut.as_mut() {
+                cut.capture = None;
+            }
+        }
+    }
+
+    /// **The order the delta rule reads its value heads in**: the Stream program's release form's, else llama.cpp's tiled
+    /// order (every Qwen3.5-style model). A replay runs the rule in the pass's own order.
+    pub(super) fn delta_order(&self) -> crate::shape::ValueHeadOrder {
+        self.program
+            .as_deref()
+            .map_or(crate::shape::ValueHeadOrder::Tiled, |program| {
+                crate::stream_program::value_head_order(program.form)
+            })
+    }
+
+    /// **The rows a replay of `kept` rows from position `first` walks on the Stream program** (one run, the seat's record
+    /// bound at its own places), as the kernels read them; `None` for any other engine.
+    pub(super) fn stream_replay_rows(
+        &self,
+        first: usize,
+        kept: usize,
+    ) -> AppleResult<Option<Vec<u8>>> {
+        if self.program.is_none() {
+            return Ok(None);
+        }
+        let rows = StreamRows::new(&[StreamSeatRun {
+            first_position: narrow(first, "position")?,
+            rows: narrow(kept, "tokens")?,
+            record: 0,
+            table: 0,
+        }])?;
+        Ok(Some(rows.bytes()))
+    }
+
+    /// **The Stream program's part of a verify's replay** ([`HybridEngine::replay`], the seat brought and its record
+    /// restored from its checkpoint): each attention layer's ring takes the kept rows' raw index keys again
+    /// (`qsa_ring` over their saved projected rows) and the n-gram layer's history their normed rows (`ngram_keep`), the
+    /// pass's own kernels over the kept run alone, so the open block's ring slots and the history are those `kept` plain
+    /// steps leave. `saves` is the slot of the first of the program's saved buffers (after the recurrent layers'),
+    /// `rows_slot` the kept run's rows ([`Self::stream_replay_rows`]), `row_at` the seat's first row among the call's
+    /// saves. Nothing for another engine or no kept row.
+    pub(super) fn stream_replay<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        saves: usize,
+        rows_slot: usize,
+        (first, row_at, kept): (usize, usize, usize),
+    ) -> AppleResult<()> {
+        let Some(program) = self.program.as_deref() else {
+            return Ok(());
+        };
+        if kept == 0 {
+            return Ok(());
+        }
+        let rows = StreamRows::new(&[StreamSeatRun {
+            first_position: narrow(first, "position")?,
+            rows: narrow(kept, "tokens")?,
+            record: 0,
+            table: 0,
+        }])?;
+        let qsa = QsaShape::for_rows(&rows, QSA_PROJECTED, self.epsilon)?;
+        let sk = &program.kernels;
+        let rows_length = kept * STREAM_ROW_WORDS * 4;
+        let projected_row = QSA_PROJECTED * 4;
+        for (ordinal, ring) in program.places.rings.iter().copied().enumerate() {
+            let saved = saves + ordinal;
+            let run_rows = rows.clone();
+            batch.encode(move |set| {
+                let ([rows_buffer, projected], [ring]) = set.slots([rows_slot, saved], [ring])?;
+                sk.qsa_ring(
+                    qsa,
+                    &run_rows,
+                    MetalView::new(rows_buffer, 0, rows_length)?,
+                    MetalView::new(projected, row_at * projected_row, kept * projected_row)?,
+                    ring,
+                )
+            })?;
+        }
+        let f = program.figures;
+        let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+        let ngram = NgramShape::new(
+            size(f.hidden)?,
+            size(f.branches)?,
+            size(f.table_conv_kernel)?,
+            size(f.table_conv_dilation)?,
+            self.epsilon,
+        )?;
+        let history = program
+            .places
+            .history
+            .ok_or_else(|| malformed("no n-gram history place".to_owned()))?;
+        let saved = saves + program.places.rings.len();
+        let width = size(f.hidden * f.branches)? * 4;
+        batch.encode(move |set| {
+            let ([rows_buffer, normed], [history]) = set.slots([rows_slot, saved], [history])?;
+            sk.ngram_keep(
+                ngram,
+                &rows,
+                MetalView::new(rows_buffer, 0, rows_length)?,
+                MetalView::new(normed, row_at * width, kept * width)?,
+                history,
+            )
+        })?;
         Ok(())
     }
 
@@ -833,9 +1041,6 @@ impl HybridEngine {
                     .to_owned(),
             ));
         }
-        if verify {
-            return Err(not_run("a verify pass"));
-        }
         if runs.iter().any(|run| run.images.is_some()) {
             return Err(not_run("image rows"));
         }
@@ -847,6 +1052,37 @@ impl HybridEngine {
         if self.stream_window.is_some() {
             return Err(not_run("a seat whose blocks stand on the disk tier"));
         }
+        // **A verify's records** (group 22): a run of more than one row checkpoints its seat's record and saves what a
+        // commit of fewer rows replays (the recurrent layers' inputs, each attention layer's projected index rows, the
+        // n-gram layer's normed rows), the records taken before the pass takes any buffer, as the hybrid's pass takes them
+        let checkpointing: Vec<(usize, usize)> = if verify {
+            runs.iter()
+                .filter(|run| run.tokens.len() > 1)
+                .map(|run| (run.seat, run.tokens.len()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let saved_at = self.take_verify_records(device, &checkpointing)?;
+        let saved: Vec<(usize, usize)> = checkpointing
+            .iter()
+            .zip(&saved_at)
+            .map(|(&(seat, _), &at)| (seat, at))
+            .collect();
+        let save_at_of = |seat: usize| {
+            saved
+                .iter()
+                .find(|(candidate, _)| *candidate == seat)
+                .map(|(_, at)| *at)
+        };
+        // **The DFlash drafter's taps** (TF-P02-140): tap `k` is layer `target_layers[k] + 1`'s attention read (the mixed
+        // stream that layer's mixer takes), copied inside the pass right after it, so every road feeds the drafter; a pass
+        // the drafter passes over (ABI 48) captures nothing
+        let capture_layers: Vec<usize> = if std::mem::take(&mut self.pass_over) {
+            Vec::new()
+        } else {
+            self.dflash_capture_layers()
+        };
         // **A packed prompt pass** (`step_prompts`): every run a prompt chunk, the last row of each deciding run answered
         let each_run = answered == PassAnswered::EachRun;
         if each_run && (verify || !self.prompt_rows || picked.len() != runs.len()) {
@@ -924,6 +1160,8 @@ impl HybridEngine {
                 count: run.tokens.len(),
                 offset: count,
                 extra_at: None,
+                verify_at: None,
+                save_at: save_at_of(run.seat),
                 scores_at: scores_end,
                 mask_at: mask_end,
                 qsa,
@@ -1062,9 +1300,27 @@ impl HybridEngine {
             Vec::new()
         };
         let mut own_at: Option<usize> = None;
+        // (TF-P02-140) a cut pass's taps go to its own capture, carried from segment to segment and landed at its last
+        let mut cut_capture: Option<MetalBuffer> =
+            if segment.is_some() && !capture_layers.is_empty() {
+                resumed
+                    .as_mut()
+                    .and_then(|cut| cut.capture.take())
+                    .or_else(|| {
+                        self.program
+                            .as_deref_mut()
+                            .and_then(|program| program.cut_capture.take())
+                    })
+            } else {
+                None
+            };
+        let mut stash_rows: Option<usize> = None;
+        let mut captures = false;
+        let mut saves_at = 0_usize;
         self.fresh_product_group();
         self.i8_ready.set(false);
-        self.rows_mode.set(runs.len() > 1 && !prompt_pass);
+        self.rows_mode
+            .set(verify || (runs.len() > 1 && !prompt_pass));
         let mut set = std::mem::take(&mut self.seat);
         let pick_capacity = picks.lend(&mut set);
         let base = set.len();
@@ -1092,6 +1348,66 @@ impl HybridEngine {
                     };
                     set.push(buffer);
                 }
+            }
+            // **The drafter's capture** (`base + ROLES`): a short pass's into the drafter's stash, its follow planned for
+            // later; a cut pass's into its own taps; any other into the engine's capture, read by the follow after the
+            // pass (a one-word placeholder where no drafter follows)
+            let capture_bytes = capture_layers.len() * hidden * count * 4;
+            let capture = if capture_layers.is_empty() {
+                self.scratch_take_within(device, CAPTURE, 4)?
+            } else if segment.is_some() {
+                captures = true;
+                // **the cut capture is the attach's, never one allocated while serving** (priced with the drafter,
+                // `dspine::dflash_stream_capture_bytes`): a cut pass that finds none as wide is refused by name
+                match cut_capture.take() {
+                    Some(own) if own.byte_len() >= capture_bytes => own,
+                    Some(own) => {
+                        if let Some(program) = self.program.as_deref_mut() {
+                            program.cut_capture = Some(own);
+                        }
+                        return Err(malformed(format!(
+                            "a cut prompt pass's taps take {capture_bytes} bytes, past the drafter's cut capture"
+                        )));
+                    }
+                    None => {
+                        return Err(malformed(
+                            "a cut prompt pass's taps with no cut capture held".to_owned(),
+                        ));
+                    }
+                }
+            } else {
+                captures = true;
+                self.capture_stash = None;
+                let stash = self
+                    .dflash_stash_at(device, count)
+                    .and_then(|at| self.dflash_take_stash().map(|stash| (at, stash)));
+                match stash {
+                    Some((at, stash)) => {
+                        stash_rows = Some(at);
+                        stash
+                    }
+                    None => self.scratch_take_within(device, CAPTURE, capture_bytes.max(4))?,
+                }
+            };
+            set.push(capture);
+            // **A verify's checkpoints and replay rows** (each checkpointing run's checkpoint, in run order, then the
+            // call's replay rows once), before the other seats' places
+            for info in &mut infos {
+                if info.save_at.is_none() {
+                    continue;
+                }
+                let own = match self.verify.get_mut(info.seat).and_then(Option::take) {
+                    Some(buffers) => buffers,
+                    None => {
+                        return Err(malformed("a verify run with no checkpoint".to_owned()));
+                    }
+                };
+                info.verify_at = Some(set.len());
+                set.extend(own.checkpoint);
+            }
+            saves_at = set.len();
+            if let Some(saves) = self.call_saves.as_mut() {
+                set.append(&mut saves.buffers);
             }
             for info in &mut infos {
                 if info.seat == active {
@@ -1198,6 +1514,55 @@ impl HybridEngine {
                     })?;
                 }
             }
+            // **a verify's checkpoint**: each checkpointing run's record (every recurrent place: the recurrent layers'
+            // states and windows, the rings, the n-gram history) copied before the pass writes it
+            for (run, info) in infos.iter().enumerate() {
+                if let Some(verify_at) = info.verify_at {
+                    for (index, place) in this.recurrent.iter().enumerate() {
+                        let (source_slot, target) = (place_slot(run, *place)?, verify_at + index);
+                        batch.encode(move |set| {
+                            let ([source], [destination]) = set.slots([source_slot], [target])?;
+                            kernels.copy_f32((source.byte_len() / 4) as u32, source, destination)
+                        })?;
+                    }
+                }
+            }
+            // a verify's replay rows: each checkpointing run's rows of `source` (`row_bytes` a row) copied to its rows
+            // among the call's in `target`
+            macro_rules! save_rows {
+                ($source:expr, $target:expr, $row_bytes:expr) => {{
+                    let (source_slot, target, row_bytes): (usize, usize, usize) =
+                        ($source, $target, $row_bytes);
+                    for info in &infos {
+                        let Some(save_at) = info.save_at else {
+                            continue;
+                        };
+                        let (at, length) = (info.offset * row_bytes, info.count * row_bytes);
+                        let saved_at = save_at * row_bytes;
+                        batch.encode(move |set| {
+                            let ([source], [destination]) = set.slots([source_slot], [target])?;
+                            kernels.copy_f32(
+                                (length / 4) as u32,
+                                MetalView::new(source, at, length)?,
+                                MetalViewMut::new(destination, saved_at, length)?,
+                            )
+                        })?;
+                    }
+                }};
+            }
+            // the replay rows' buffers past the recurrent layers' triples: each attention layer's, then the n-gram's
+            let recurrent_layers = this
+                .seats
+                .iter()
+                .filter(|seat| matches!(seat, Seat::Recurrence { .. }))
+                .count();
+            let (index_saves, ngram_saves) = (
+                saves_at + 3 * recurrent_layers,
+                saves_at + 3 * recurrent_layers + program.places.rings.len(),
+            );
+            let capture_slot = base + ROLES;
+            let capture_stride = stash_rows.map_or(count, |_| super::DFLASH_STASH_ROWS);
+            let capture_first = stash_rows.unwrap_or(0);
             if !goes_on {
                 batch.encode(move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
@@ -1373,6 +1738,8 @@ impl HybridEngine {
                             normed,
                         )
                     })?;
+                    // a verify's normed n-gram rows, which a shorter commit's history replays from
+                    save_rows!(nnormed_slot, ngram_saves, width * 4);
                     let taps = ngram_shape.taps();
                     for (run, info) in infos.iter().enumerate() {
                         let history_slot = place_slot(run, history)?;
@@ -1417,6 +1784,25 @@ impl HybridEngine {
                     })?;
                 }
                 read!(stream_layer.attn, read_shape, branches);
+                // **A DFlash tap** (TF-P02-140): the drafter's target layer `L` is read as layer `L + 1`'s mixed stream,
+                // the block input its mixer takes, `stride` rows a tap
+                if let Some(captured) = capture_layers
+                    .iter()
+                    .position(|target| target + 1 == layer_index)
+                {
+                    let source_slot = slot(BLOCK_INPUT);
+                    let row_bytes = count * hidden * 4;
+                    let at_bytes = (captured * capture_stride + capture_first) * hidden * 4;
+                    let words = narrow(count * hidden, "capture")?;
+                    batch.encode(move |set| {
+                        let ([source], [target]) = set.slots([source_slot], [capture_slot])?;
+                        kernels.copy_f32(
+                            words,
+                            MetalView::new(source, 0, row_bytes)?,
+                            MetalViewMut::new(target, at_bytes, row_bytes)?,
+                        )
+                    })?;
+                }
                 match (*kind, layer.qkv, layer.query) {
                     (
                         Seat::Recurrence {
@@ -1462,6 +1848,11 @@ impl HybridEngine {
                         let taps = size(f.conv_kernel)?;
                         let (channel_row, gate_row, inner_row) =
                             (channels * 4, value_heads * 4, inner * 4);
+                        // a verify's inputs of the recurrence, which a shorter commit replays from
+                        let saves = saves_at + 3 * recurrent_ordinal;
+                        save_rows!(mixed, saves, channel_row);
+                        save_rows!(alpha, saves + 1, gate_row);
+                        save_rows!(beta, saves + 2, gate_row);
                         let mut first_dispatch = true;
                         for (run, info) in infos.iter().enumerate() {
                             let run_rows = narrow(info.count, "tokens")?;
@@ -1668,6 +2059,12 @@ impl HybridEngine {
                         let (rows_slot, turns_slot, partials_slot) =
                             (slot(RUN_ROWS), slot(TURNS), slot(PARTIALS));
                         let (query_gain, key_gain) = (index.query_norm, index.key_norm);
+                        // a verify's projected index rows, whose raw keys a shorter commit's ring replays from
+                        save_rows!(
+                            index_slot,
+                            index_saves + attention_ordinal - 1,
+                            QSA_PROJECTED * 4
+                        );
                         for (run, info) in infos.iter().enumerate() {
                             let table = tables[run];
                             let ring_slot = place_slot(run, ring)?;
@@ -2173,6 +2570,53 @@ impl HybridEngine {
         } else {
             Vec::new().into_iter()
         };
+        // **the drafter's capture**: the stash back to the drafter, its follow planned; a cut segment's taps kept with
+        // its cut, the last segment's landed as the engine's capture; any other read by the follow after the pass. A capture
+        // no follow read goes back to the scratch, never dropped (it is one of the drafter's two)
+        if let Some(unread) = self.capture.take() {
+            self.scratch.keep_within(CAPTURE, unread, self.capture_kept);
+        }
+        let mut cut_taps: Option<MetalBuffer> = None;
+        if let Some(capture) = tail.next() {
+            if !captures {
+                self.scratch.keep_within(
+                    CAPTURE,
+                    capture,
+                    kept_bound(CAPTURE, self.partials_kept, self.capture_kept),
+                );
+            } else if stash_rows.is_some() {
+                self.dflash_return_stash(capture);
+                self.capture_stash = stash_rows;
+            } else if segment.is_some() {
+                if cutting && outcome.is_ok() {
+                    cut_taps = Some(capture);
+                } else if outcome.is_ok() {
+                    // **the two captures swap** (TF-P02-140): the cut one, holding the last segment's taps, is the live
+                    // one the follow reads and the scratch keeps; the live one the scratch held is the next cut pass's.
+                    // Nothing is allocated or dropped: the attach's two buffers stay the only two
+                    let live = self.scratch.take_kept(CAPTURE);
+                    if let Some(program) = self.program.as_deref_mut() {
+                        program.cut_capture = live;
+                    }
+                    self.capture = Some(capture);
+                } else if let Some(program) = self.program.as_deref_mut() {
+                    program.cut_capture = Some(capture);
+                }
+            } else {
+                self.capture = Some(capture);
+            }
+        }
+        // a verify's checkpoints back to their seats, its replay rows to the call
+        for info in &infos {
+            if info.verify_at.is_none() {
+                continue;
+            }
+            let checkpoint: Vec<MetalBuffer> = tail.by_ref().take(places).collect();
+            if let Some(slot) = self.verify.get_mut(info.seat) {
+                *slot = Some(VerifyBuffers { checkpoint });
+            }
+        }
+        self.keep_call_saves(tail.by_ref(), outcome.is_ok(), &saved);
         // (ABI 80) a segment cut before the last layer keeps its stream rows and their next norm, the spares taking
         // their roles in the scratch
         let mut cut_kept = Vec::new();
@@ -2236,13 +2680,17 @@ impl HybridEngine {
                         blocks: blocks?,
                         next: segment.to,
                         kept: cut_kept,
+                        capture: cut_taps,
                     });
                     return Err(AppleRefusal::PromptPassCut);
                 }
             }
         }
-        for info in &infos {
-            self.pool.set_held(info.seat, info.first + info.count);
+        // a verify's seats stand where their commit puts them
+        if !verify {
+            for info in &infos {
+                self.pool.set_held(info.seat, info.first + info.count);
+            }
         }
         Ok(answer)
     }

@@ -1251,7 +1251,11 @@ impl AppleBackend {
             .get(&model)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?
             .precision;
-        Ok(precision.effective(record.chunk as u64, record.engine.prompt_product()))
+        Ok(precision.effective(
+            record.chunk as u64,
+            record.engine.prompt_product(),
+            record.engine.verify_lanes(),
+        ))
     }
 
     // ---- weight streaming (ADR-0040, ABI 15 group 19) -----------------------------------------

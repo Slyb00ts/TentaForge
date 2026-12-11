@@ -619,11 +619,13 @@ struct VerifyBuffers {
 }
 
 /// **The replay rows of one verify call** (the memory contract's C3: not a seat's for life): per recurrent layer the
-/// pass's inputs of the recurrence (the convolution's input rows, then the two gate rows) of every checkpointing run of
-/// the call, packed run after run, cut for the call's rows alone. A record of the pool's budget while a seat of the call
-/// has not committed, given back with the last commit.
+/// pass's inputs of the recurrence (the convolution's input rows, then the two gate rows), and on the Stream program
+/// after them each attention layer's projected index rows (its ring's raw keys) and the n-gram layer's normed rows (its
+/// history), of every checkpointing run of the call, packed run after run, cut for the call's rows alone, one buffer a
+/// width of [`HybridEngine::replay_row_bytes`]. A record of the pool's budget while a seat of the call has not committed,
+/// given back with the last commit.
 struct VerifySaves {
-    buffers: Vec<[MetalBuffer; 3]>,
+    buffers: Vec<MetalBuffer>,
     /// The call's seats that have not committed.
     holders: usize,
     /// The Replay record of the shared table they are (taken "at least this wide", one spare kept, the widest).
@@ -738,8 +740,9 @@ const APPLE_GIVE_BACK_ORDER: tenta_pool_runtime::GiveBackOrder =
         &[tenta_pool_runtime::RecordKind::State],
     ]);
 
-/// **The replay rows behind a free Replay slot**: per recurrent layer the three buffers, and what they are charged.
-type ReplaySet = (Vec<[MetalBuffer; 3]>, u64);
+/// **The replay rows behind a free Replay slot**: a buffer a width of [`HybridEngine::replay_row_bytes`], and what they
+/// are charged.
+type ReplaySet = (Vec<MetalBuffer>, u64);
 
 /// **The hybrid engine's records as the shared table's device** (`tenta_pool_runtime::RecordDevice`, ADR-0069 step 4):
 /// a State or a Shadow record (a seat's state, a verify checkpoint: one shape) is a set of recurrent buffers, a Replay
@@ -760,9 +763,9 @@ struct StateRecords<'a> {
     bytes: u64,
     /// Whether a spare taken is cleared (a State take: the seat starts from zero).
     clear: bool,
-    /// The bytes of a replay row's three buffers a recurrent layer (convolution input, two gates), the layers, and the
-    /// rows a Replay map is cut for.
-    replay_shape: ([usize; 3], usize, usize),
+    /// The bytes of a replay row in each of a Replay record's buffers ([`HybridEngine::replay_row_bytes`]), and the rows
+    /// a Replay map is cut for.
+    replay_shape: (Vec<usize>, usize),
 }
 
 impl StateRecords<'_> {
@@ -837,15 +840,10 @@ impl tenta_pool_runtime::RecordDevice for StateRecords<'_> {
         }
         let holding = self.pool.holding();
         if ask.kind == tenta_pool_runtime::RecordKind::Replay {
-            let ([conv, alpha, beta], layers, rows) = self.replay_shape;
-            let made: AppleResult<Vec<[MetalBuffer; 3]>> = (0..layers)
-                .map(|_| {
-                    Ok([
-                        device.allocate_as(holding, (rows * conv).max(4))?,
-                        device.allocate_as(holding, (rows * alpha).max(4))?,
-                        device.allocate_as(holding, (rows * beta).max(4))?,
-                    ])
-                })
+            let (widths, rows) = &self.replay_shape;
+            let made: AppleResult<Vec<MetalBuffer>> = widths
+                .iter()
+                .map(|width| Ok(device.allocate_as(holding, (rows * width).max(4))?))
                 .collect();
             // a map the device refused shrinks the budget (plan 3.5)
             let set = match self.pool.backed(bytes, free, made) {
@@ -1718,12 +1716,7 @@ impl HybridEngine {
             .iter()
             .map(|place| self.seat.get(*place).map_or(0, MetalBuffer::byte_len))
             .collect();
-        let (channels, heads) = (self.widths.channels(), self.widths.value_heads);
-        let replay_shape = (
-            [channels * 4, heads * 4, heads * 4],
-            self.recurrent.len() / 2,
-            replay_rows,
-        );
+        let replay_shape = (self.replay_row_bytes(), replay_rows);
         let Self {
             records,
             record_sets,
@@ -1971,12 +1964,12 @@ impl HybridEngine {
             .iter()
             .flatten()
             .chain(&self.call_saves)
-            .flat_map(|saves| saves.buffers.iter().flatten())
+            .flat_map(|saves| saves.buffers.iter())
             .chain(
                 self.replay_sets
                     .iter()
                     .flatten()
-                    .flat_map(|set| set.0.iter().flatten()),
+                    .flat_map(|set| set.0.iter()),
             )
             .map(MetalBuffer::allocated_bytes)
             .sum();
@@ -2740,7 +2733,7 @@ impl HybridEngine {
         let wide = self.wide_pass_rows().ok_or_else(|| {
             AppleRefusal::NotComputed(
                 "a wide prompt pass on an engine that runs none (no wide word offered, streamed weights, a disk-tier \
-                 window, or a drafter, MTP head or feature dump following its passes)"
+                 window, or a DSpine drafter, MTP head or feature dump following its passes)"
                     .to_owned(),
             )
         })?;
@@ -3255,17 +3248,38 @@ impl HybridEngine {
     /// The bytes the replay rows of a call of `rows` rows are charged (`OneBudget(P)`), each buffer in whole pages; 0
     /// without a budget.
     fn saves_record_bytes(&self, rows: usize) -> u64 {
-        let (channels, heads) = (self.widths.channels(), self.widths.value_heads);
-        let layers = self.recurrent.len() / 2;
-        self.ring_charge(layers, rows * channels * 4)
-            + 2 * self.ring_charge(layers, rows * heads * 4)
+        self.replay_row_bytes()
+            .iter()
+            .map(|width| self.ring_charge(1, rows * width))
+            .sum()
     }
 
     /// The exact bytes the replay rows of a call of `rows` rows hold (what `StateRecords` allocates for them).
     fn saves_exact_bytes(&self, rows: usize) -> u64 {
+        self.replay_row_bytes()
+            .iter()
+            .map(|width| (rows * width).max(4) as u64)
+            .sum()
+    }
+
+    /// **The bytes a replay row takes in each buffer of a Replay record**, in the record's order: per recurrent layer the
+    /// convolution's input row and the two gate rows; on the Stream program then each attention layer's projected index
+    /// row (its ring replays from it) and the n-gram layer's normed row (its history replays from it).
+    fn replay_row_bytes(&self) -> Vec<usize> {
         let (channels, heads) = (self.widths.channels(), self.widths.value_heads);
-        let layers = (self.recurrent.len() / 2) as u64;
-        layers * ((rows * channels * 4).max(4) + 2 * (rows * heads * 4).max(4)) as u64
+        let recurrent_layers = self
+            .seats
+            .iter()
+            .filter(|seat| matches!(seat, Seat::Recurrence { .. }))
+            .count();
+        let mut widths: Vec<usize> =
+            std::iter::repeat_n([channels * 4, heads * 4, heads * 4], recurrent_layers)
+                .flatten()
+                .collect();
+        if let Some(program) = self.program.as_deref() {
+            widths.extend(program.replay_row_bytes());
+        }
+        widths
     }
 
     /// **Whether a spare Replay record (free, with memory) holds `parts`**: one a take reaches without a map. A record a
@@ -3315,7 +3329,7 @@ impl HybridEngine {
     /// charged). Rows a failed replay lost buffers of, and every rows of a pool cut by seats (which prices the rows a
     /// seat, never a spare beside fresh ones), are unmapped before they are given.
     fn give_saves(&mut self, saves: VerifySaves) -> AppleResult<()> {
-        let whole = saves.buffers.len() == self.recurrent.len() / 2;
+        let whole = saves.buffers.len() == self.replay_row_bytes().len();
         let at = tenta_pool_runtime::RecordSlot {
             table: tenta_pool_runtime::RecordTable::Replay,
             slot: saves.slot,
@@ -3556,9 +3570,18 @@ impl HybridEngine {
 
     /// **Rebuilds `seat`'s recurrent state after `kept` of the rows its verify ran**: every state
     /// and window is restored from the checkpoint, then each recurrent layer takes the kept rows of
-    /// the convolution, the L2 norm and the delta rule again from the inputs the pass saved.
+    /// the convolution, the L2 norm and the delta rule again from the inputs the pass saved. On the Stream program the
+    /// rings and the n-gram history are restored with them and the kept rows' raw index keys and normed n-gram rows
+    /// written again by the pass's own kernels ([`Self::stream_replay`]), so the record is the one `kept` plain steps
+    /// leave.
     #[allow(clippy::too_many_lines)]
     fn replay(&mut self, device: &MetalDevice, seat: usize, kept: usize) -> AppleResult<()> {
+        let first = self
+            .pending
+            .get(seat)
+            .copied()
+            .flatten()
+            .map_or(0, |pending| pending.first);
         let Some(mut own) = self.verify.get_mut(seat).and_then(Option::take) else {
             // a record mapped behind no buffers is unmapped, as a failed replay's
             let _ = self.lose_checkpoint(seat);
@@ -3594,13 +3617,17 @@ impl HybridEngine {
             let channels = widths.channels();
             // The restored state, then the call's replay rows, then the scratch of the replayed rows (never read after).
             set.append(&mut own.checkpoint);
-            for save in lent.drain(..) {
-                set.extend(save);
-            }
+            set.append(&mut lent);
             let (convolved_slot, delta_slot) = (set.len(), set.len() + 1);
+            let stream_rows_slot = set.len() + 2;
             if kept > 0 {
                 set.push(device.allocate((kept * channels * 4).max(4))?);
                 set.push(device.allocate((kept * widths.inner() * 4).max(4))?);
+                if let Some(rows) = self.stream_replay_rows(first, kept)? {
+                    let mut buffer = device.allocate(rows.len().max(4))?;
+                    buffer.as_bytes_mut()[..rows.len()].copy_from_slice(&rows);
+                    set.push(buffer);
+                }
             }
             let this: &Self = self;
             let kernels = &this.kernels;
@@ -3631,7 +3658,8 @@ impl HybridEngine {
                     value_heads,
                     state,
                     (state as f32).sqrt().recip(),
-                )?;
+                )?
+                .with_order(this.delta_order())?;
                 let mut ordinal = 0_usize;
                 for (layer, seat_kind) in this.plan.layers.iter().zip(&this.seats) {
                     let Seat::Recurrence { state, window } = *seat_kind else {
@@ -3669,15 +3697,20 @@ impl HybridEngine {
                         )
                     })?;
                 }
+                // the Stream program's rings and history, from the saves past the recurrent layers'
+                this.stream_replay(
+                    &mut batch,
+                    base + places + 3 * ordinal,
+                    stream_rows_slot,
+                    (first, row_at, kept),
+                )?;
             }
             batch.finish()?;
             // Hand the buffers back: scratch dropped, the checkpoint to its seat, the replay rows to their call.
             set.truncate(convolved_slot);
             let mut extras = set.split_off(base).into_iter();
             own.checkpoint = extras.by_ref().take(places).collect();
-            while let (Some(a), Some(b), Some(c)) = (extras.next(), extras.next(), extras.next()) {
-                lent.push([a, b, c]);
-            }
+            lent.extend(extras);
             self.seat = set;
             Ok(())
         })();
@@ -3862,6 +3895,150 @@ impl HybridEngine {
                 .map_or(0, stream::MetalStream::scratch_bytes)
     }
 
+    /// **The records a verify's checkpointing runs take before the pass takes any buffer** (`checkpointing`: each such
+    /// run's seat and rows, in run order): the call's replay rows, cut for those rows alone (the memory contract's C3),
+    /// each run's at its offset among them, made before any checkpoint is taken (so a refusal here takes nothing) and under
+    /// `OneBudget(P)` charged as a record until the call's last seat commits (the spare where it is wide enough, else new
+    /// ones; rows a pass that failed before its teardown left go to the spare first); then each seat's Shadow record (a
+    /// spare state or checkpoint of the shared table first, else one mapped and charged: spare records give way, the caches
+    /// are cut down past their live blocks). A checkpoint the budget cannot hold refuses the pass before any buffer is
+    /// taken, as the host's shortage `records-short bytes=<N> need=shadow` (`BUSY`, nothing moved). Answers each run's
+    /// first row among the call's replay rows. The hybrid's pass and the Stream program's take them alike.
+    fn take_verify_records(
+        &mut self,
+        device: &MetalDevice,
+        checkpointing: &[(usize, usize)],
+    ) -> AppleResult<Vec<usize>> {
+        if let Some(left) = self.call_saves.take() {
+            self.give_saves(left)?;
+        }
+        let mut save_rows = 0_usize;
+        let mut saved_at = Vec::with_capacity(checkpointing.len());
+        for &(_, count) in checkpointing {
+            saved_at.push(save_rows);
+            save_rows += count;
+        }
+        let holders = checkpointing.len();
+        if save_rows > 0 {
+            // a Replay record of the shared table: a spare at least this wide, else one mapped, the room made for it before
+            // the part is the rows' exact bytes (a spare is taken only where it holds at least as many rows; the charge,
+            // in whole pages, can be one figure for several row counts)
+            let bytes = self.saves_record_bytes(save_rows);
+            let parts = [tenta_pool_runtime::RecordPart {
+                place: tenta_pool_runtime::RecordPlace::Card(0),
+                bytes: self.saves_exact_bytes(save_rows),
+            }];
+            if !self.replay_spare_holds(&parts) {
+                self.room_for_record(device, bytes)?;
+            }
+            let taken =
+                self.with_records(Some(device), false, save_rows, |records, device_records| {
+                    records.take_replay(device_records, &parts, (bytes, bytes))
+                })?;
+            let slot = match taken {
+                tenta_pool_runtime::TakeOutcome::Taken { slot, .. } => slot,
+                tenta_pool_runtime::TakeOutcome::Dry { .. }
+                | tenta_pool_runtime::TakeOutcome::NoSlot => {
+                    return Err(no_room(&self.pool, bytes));
+                }
+            };
+            let buffers = self
+                .replay_sets
+                .get_mut(slot as usize)
+                .and_then(Option::take)
+                .ok_or(AppleRefusal::OutOfRange)?
+                .0;
+            self.call_saves = Some(VerifySaves {
+                buffers,
+                holders,
+                slot,
+            });
+        }
+        for &(seat, _) in checkpointing {
+            if self.verify.get(seat).is_some_and(Option::is_none) {
+                let bytes = self.checkpoint_record_bytes();
+                // **a checkpoint the budget cannot back is the host's shortage, by the sentence it matches**
+                // (`records-short bytes=<N> need=shadow`, `BUSY`): refused before the pass takes any buffer or writes
+                // any state, so the verify moved nothing
+                let shadow_short = || AppleRefusal::RecordsShort {
+                    bytes,
+                    need: "shadow",
+                };
+                if self.spare_state_count() == 0 {
+                    self.room_for_record(device, bytes)
+                        .map_err(|refusal| match refusal {
+                            AppleRefusal::BudgetShort { .. } | AppleRefusal::RoomShort(_) => {
+                                shadow_short()
+                            }
+                            other => other,
+                        })?;
+                }
+                let parts = [tenta_pool_runtime::RecordPart {
+                    place: tenta_pool_runtime::RecordPlace::Card(0),
+                    bytes,
+                }];
+                let taken =
+                    self.with_records(Some(device), false, 0, |records, device_records| {
+                        records.take_mapped(
+                            device_records,
+                            tenta_pool_runtime::RecordKind::Shadow,
+                            seat,
+                            &parts,
+                            (bytes, bytes),
+                        )
+                    })?;
+                let slot = match taken {
+                    tenta_pool_runtime::TakeOutcome::Taken { slot, .. } => slot,
+                    tenta_pool_runtime::TakeOutcome::Dry { .. }
+                    | tenta_pool_runtime::TakeOutcome::NoSlot => {
+                        return Err(shadow_short());
+                    }
+                };
+                let checkpoint = self
+                    .record_sets
+                    .get_mut(slot as usize)
+                    .and_then(Option::take)
+                    .ok_or(AppleRefusal::OutOfRange)?;
+                self.verify[seat] = Some(VerifyBuffers { checkpoint });
+            }
+        }
+        Ok(saved_at)
+    }
+
+    /// **The call's replay rows go to the call** (each checkpointing seat, `(seat, its first row among them)`, holding
+    /// its rows until it commits), the rows of a pass that failed given back at once; `saves` the buffers the pass's set
+    /// held, in [`Self::replay_row_bytes`]'s order. The hybrid's pass and the Stream program's hand them back alike.
+    fn keep_call_saves(
+        &mut self,
+        saves: impl Iterator<Item = MetalBuffer>,
+        ran: bool,
+        checkpointing: &[(usize, usize)],
+    ) {
+        let Some(mut call_saves) = self.call_saves.take() else {
+            return;
+        };
+        let widths = self.replay_row_bytes().len();
+        call_saves.buffers.extend(saves.take(widths));
+        if ran && call_saves.buffers.len() == widths {
+            let call = match self.verify_saves.iter().position(Option::is_none) {
+                Some(free) => free,
+                None => {
+                    self.verify_saves.push(None);
+                    self.verify_saves.len() - 1
+                }
+            };
+            for &(seat, save_at) in checkpointing {
+                if let Some(slot) = self.verify_rows_at.get_mut(seat) {
+                    *slot = Some((call, save_at));
+                }
+            }
+            self.verify_saves[call] = Some(call_saves);
+        } else {
+            // a failed pass's rows are no call's: the shared table keeps them as a spare while they are whole
+            let _ = self.give_saves(call_saves);
+        }
+    }
+
     /// **One pass over `runs`**, one command buffer: each run is a seat and the tokens it takes at
     /// the positions it holds. The norms, products, feed-forward and head run over every run's rows
     /// at once, so the weights are read once for all the seats; attention, the cache append, the
@@ -3947,108 +4124,18 @@ impl HybridEngine {
             });
             count += run.tokens.len();
         }
-        // **The call's replay rows, cut for its checkpointing rows alone** (the memory contract's C3), each run's at its
-        // offset among them, made before any checkpoint is taken (so a refusal here takes nothing) and under `OneBudget(P)`
-        // charged as a record until the call's last seat commits: the spare where it is wide enough, else new ones. Rows a
-        // pass that failed before its teardown left go to the spare first.
-        if let Some(left) = self.call_saves.take() {
-            self.give_saves(left)?;
-        }
-        let mut save_rows = 0_usize;
-        for info in &mut infos {
-            if info.checkpointing {
-                info.save_at = save_rows;
-                save_rows += info.count;
-            }
-        }
-        let holders = infos.iter().filter(|info| info.checkpointing).count();
-        if save_rows > 0 {
-            // a Replay record of the shared table: a spare at least this wide, else one mapped, the room made for it before
-            // the part is the rows' exact bytes (a spare is taken only where it holds at least as many rows; the charge,
-            // in whole pages, can be one figure for several row counts)
-            let bytes = self.saves_record_bytes(save_rows);
-            let parts = [tenta_pool_runtime::RecordPart {
-                place: tenta_pool_runtime::RecordPlace::Card(0),
-                bytes: self.saves_exact_bytes(save_rows),
-            }];
-            if !self.replay_spare_holds(&parts) {
-                self.room_for_record(device, bytes)?;
-            }
-            let taken =
-                self.with_records(Some(device), false, save_rows, |records, device_records| {
-                    records.take_replay(device_records, &parts, (bytes, bytes))
-                })?;
-            let slot = match taken {
-                tenta_pool_runtime::TakeOutcome::Taken { slot, .. } => slot,
-                tenta_pool_runtime::TakeOutcome::Dry { .. }
-                | tenta_pool_runtime::TakeOutcome::NoSlot => {
-                    return Err(no_room(&self.pool, bytes));
-                }
-            };
-            let buffers = self
-                .replay_sets
-                .get_mut(slot as usize)
-                .and_then(Option::take)
-                .ok_or(AppleRefusal::OutOfRange)?
-                .0;
-            self.call_saves = Some(VerifySaves {
-                buffers,
-                holders,
-                slot,
-            });
-        }
-        // **A checkpointing seat's Shadow record is taken before the pass takes any buffer** (a spare state or checkpoint
-        // of the shared table first, else one mapped and charged: spare records give way, the caches are cut down past
-        // their live blocks); a checkpoint the budget cannot hold refuses the pass, before any buffer is taken, as the
-        // host's shortage `records-short bytes=<N> need=shadow` (`BUSY`, nothing moved).
-        for info in &infos {
-            if info.checkpointing && self.verify.get(info.seat).is_some_and(Option::is_none) {
-                let bytes = self.checkpoint_record_bytes();
-                // **a checkpoint the budget cannot back is the host's shortage, by the sentence it matches**
-                // (`records-short bytes=<N> need=shadow`, `BUSY`): refused before the pass takes any buffer or writes
-                // any state, so the verify moved nothing
-                let shadow_short = || AppleRefusal::RecordsShort {
-                    bytes,
-                    need: "shadow",
-                };
-                if self.spare_state_count() == 0 {
-                    self.room_for_record(device, bytes)
-                        .map_err(|refusal| match refusal {
-                            AppleRefusal::BudgetShort { .. } | AppleRefusal::RoomShort(_) => {
-                                shadow_short()
-                            }
-                            other => other,
-                        })?;
-                }
-                let parts = [tenta_pool_runtime::RecordPart {
-                    place: tenta_pool_runtime::RecordPlace::Card(0),
-                    bytes,
-                }];
-                let seat = info.seat;
-                let taken =
-                    self.with_records(Some(device), false, 0, |records, device_records| {
-                        records.take_mapped(
-                            device_records,
-                            tenta_pool_runtime::RecordKind::Shadow,
-                            seat,
-                            &parts,
-                            (bytes, bytes),
-                        )
-                    })?;
-                let slot = match taken {
-                    tenta_pool_runtime::TakeOutcome::Taken { slot, .. } => slot,
-                    tenta_pool_runtime::TakeOutcome::Dry { .. }
-                    | tenta_pool_runtime::TakeOutcome::NoSlot => {
-                        return Err(shadow_short());
-                    }
-                };
-                let checkpoint = self
-                    .record_sets
-                    .get_mut(slot as usize)
-                    .and_then(Option::take)
-                    .ok_or(AppleRefusal::OutOfRange)?;
-                self.verify[seat] = Some(VerifyBuffers { checkpoint });
-            }
+        let checkpointing: Vec<(usize, usize)> = infos
+            .iter()
+            .filter(|info| info.checkpointing)
+            .map(|info| (info.seat, info.count))
+            .collect();
+        let saved_at = self.take_verify_records(device, &checkpointing)?;
+        for (info, at) in infos
+            .iter_mut()
+            .filter(|info| info.checkpointing)
+            .zip(saved_at)
+        {
+            info.save_at = at;
         }
         let tokens: Vec<u32> = runs
             .iter()
@@ -4402,9 +4489,7 @@ impl HybridEngine {
             // the call's replay rows, once, after the checkpoints
             let saves_at = set.len();
             if let Some(saves) = self.call_saves.as_mut() {
-                for save in saves.buffers.drain(..) {
-                    set.extend(save);
-                }
+                set.append(&mut saves.buffers);
             }
             for info in &mut infos {
                 if info.seat == active {
@@ -5152,31 +5237,12 @@ impl HybridEngine {
         }
         // **The call's replay rows go to the call**, each checkpointing seat holding its rows until it commits; a pass that
         // failed gives them and their charge back at once
-        if let Some(mut saves) = self.call_saves.take() {
-            for _ in 0..places / 2 {
-                if let (Some(a), Some(b), Some(c)) = (tail.next(), tail.next(), tail.next()) {
-                    saves.buffers.push([a, b, c]);
-                }
-            }
-            if outcome.is_ok() && saves.buffers.len() == places / 2 {
-                let call = match self.verify_saves.iter().position(Option::is_none) {
-                    Some(free) => free,
-                    None => {
-                        self.verify_saves.push(None);
-                        self.verify_saves.len() - 1
-                    }
-                };
-                for info in infos.iter().filter(|info| info.checkpointing) {
-                    if let Some(slot) = self.verify_rows_at.get_mut(info.seat) {
-                        *slot = Some((call, info.save_at));
-                    }
-                }
-                self.verify_saves[call] = Some(saves);
-            } else {
-                // a failed pass's rows are no call's: the shared table keeps them as a spare while they are whole
-                let _ = self.give_saves(saves);
-            }
-        }
+        let saved: Vec<(usize, usize)> = infos
+            .iter()
+            .filter(|info| info.checkpointing)
+            .map(|info| (info.seat, info.save_at))
+            .collect();
+        self.keep_call_saves(tail.by_ref(), outcome.is_ok(), &saved);
         for info in &infos {
             if info.extra_at.is_none() {
                 continue;

@@ -129,6 +129,12 @@ impl PassScratch {
         Ok(())
     }
 
+    /// **Takes the buffer kept as `role`'s**, leaving none: a buffer another holder swaps in (the DFlash drafter's two
+    /// captures beside a Stream program, `hybrid::stream`), never dropped or allocated here.
+    pub(crate) fn take_kept(&mut self, role: usize) -> Option<MetalBuffer> {
+        self.kept.get_mut(role).and_then(Option::take)
+    }
+
     /// Keeps `buffer` as `role`'s working buffer, the wider of it and the one kept.
     /// Tests: the buffer kept as `role`'s, where one is.
     #[cfg(test)]

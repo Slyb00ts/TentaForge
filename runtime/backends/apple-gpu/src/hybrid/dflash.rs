@@ -544,6 +544,19 @@ pub(crate) trait DrafterHost {
     fn drafter_stashes(&self) -> bool;
     /// Gives a capture the follow has read back to the target's scratch.
     fn drafter_keep_capture(&mut self, buffer: MetalBuffer);
+    /// **The rows the target's widest pass captures** (the capture kept from the attach): the prompt pass's, and on the
+    /// Metal Stream program its wide word where one is offered (its follow walks that pass in windows of the prompt
+    /// pass's rows).
+    fn drafter_capture_rows(&self) -> usize {
+        crate::placement::pass_rows(self.drafter_pass_chunk()) as usize
+    }
+    /// Whether the target cuts a prompt pass by layers with the drafter following (ABI 80, the Stream program): its
+    /// segments capture into a second capture of [`Self::drafter_capture_rows`], kept from the attach.
+    fn drafter_cuts_passes(&self) -> bool {
+        false
+    }
+    /// Keeps the second capture a cut pass's segments write ([`Self::drafter_cuts_passes`]).
+    fn drafter_keep_cut_capture(&mut self, _buffer: MetalBuffer) {}
     fn drafter_seats(&self) -> usize;
     fn drafter_held(&self, seat: usize) -> usize;
     fn drafter_verify_pending(&self, seat: usize) -> bool;
@@ -743,8 +756,14 @@ pub(crate) trait DflashDrive: DrafterHost {
                 declared.block_size.saturating_sub(1),
             ))?,
         ];
-        let capture =
-            device.allocate(crate::dspine::dflash_capture_bytes(declared, pass).max(4))?;
+        let capture_bytes =
+            crate::dspine::dflash_capture_bytes(declared, self.drafter_capture_rows().max(pass));
+        let capture = device.allocate(capture_bytes.max(4))?;
+        let cut_capture = if self.drafter_cuts_passes() {
+            Some(device.allocate(capture_bytes.max(4))?)
+        } else {
+            None
+        };
         // the planned follows' stash where the target plans them, priced with the drafter
         let stash = if self.drafter_stashes() {
             Some(device.allocate(
@@ -756,6 +775,9 @@ pub(crate) trait DflashDrive: DrafterHost {
         // charged once every buffer is made, so a refused one leaves no charge and no kept capture behind
         self.drafter_hold_rings(charge)?;
         self.drafter_capture_at(capture);
+        if let Some(cut_capture) = cut_capture {
+            self.drafter_keep_cut_capture(cut_capture);
+        }
         *self.dflash_slot_mut() = Some(Box::new(DflashState {
             weights,
             keys,
@@ -1140,7 +1162,9 @@ pub(crate) trait DflashDrive: DrafterHost {
     }
 
     /// **Appends the context's keys and values for the rows a pass captured into a buffer of its
-    /// own**, after the planned follows, one command buffer for every run.
+    /// own**, after the planned follows: one command buffer for every run, a pass wider than the prompt pass's rows
+    /// (the Stream program's wide word, a cut pass's landed taps) walked in windows of those rows, each one follow of
+    /// its rows (the follow's priced buffers and a ring's slide hold one prompt pass's rows, never a wide word's).
     fn dflash_follow(
         &mut self,
         device: &MetalDevice,
@@ -1163,14 +1187,45 @@ pub(crate) trait DflashDrive: DrafterHost {
             .dflash_slot()
             .as_ref()
             .map_or(0, |state| state.held.len());
-        let mut plan = DflashPending::for_seats(seats);
-        plan.reach(total);
-        if !self.dflash_plan(runs, 0, &mut plan)? {
-            self.drafter_keep_capture(captured);
-            return Ok(());
+        let window =
+            (crate::placement::pass_rows(self.drafter_pass_chunk()) as usize).clamp(1, total);
+        let mut held = Some(captured);
+        let mut from = 0_usize;
+        let mut outcome = Ok(());
+        while from < total && outcome.is_ok() {
+            let to = (from + window).min(total);
+            // each run's rows inside the window, at their rows from the window's start
+            let part: Vec<DflashRun> = runs
+                .iter()
+                .filter_map(|run| {
+                    let (start, end) = (run.row.max(from), (run.row + run.count).min(to));
+                    (start < end).then(|| DflashRun {
+                        seat: run.seat,
+                        first: run.first + (start - run.row),
+                        count: end - start,
+                        row: start - from,
+                    })
+                })
+                .collect();
+            let mut plan = DflashPending::for_seats(seats);
+            plan.reach(to - from);
+            match self.dflash_plan(&part, 0, &mut plan) {
+                Ok(true) => {
+                    let Some(captured) = held.take() else {
+                        outcome = Err(AppleRefusal::OutOfRange);
+                        break;
+                    };
+                    let (encoded, back) =
+                        self.dflash_follow_encode(device, captured, (total, from), &plan);
+                    held = back;
+                    outcome = encoded;
+                }
+                Ok(false) => {}
+                Err(refusal) => outcome = Err(refusal),
+            }
+            from = to;
         }
         // the capture goes back to the target's scratch, kept from pass to pass (the drafter's charge prices it)
-        let (outcome, held) = self.dflash_follow_encode(device, captured, total, &plan);
         if let Some(buffer) = held {
             self.drafter_keep_capture(buffer);
         }
@@ -1285,7 +1340,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         let outcome = match state.stash.take() {
             Some(stash) => {
                 let (outcome, stash) =
-                    self.dflash_follow_encode(device, stash, DFLASH_STASH_ROWS, &pending);
+                    self.dflash_follow_encode(device, stash, (DFLASH_STASH_ROWS, 0), &pending);
                 if let (Some(stash), Some(state)) = (stash, self.dflash_slot_mut().as_mut()) {
                     state.stash = Some(stash);
                 }
@@ -1405,7 +1460,7 @@ pub(crate) trait DflashDrive: DrafterHost {
     }
 
     /// **The follow's device work**: the captured rows (`stride` rows a target layer, `plan.rows`
-    /// of them read) projected into every layer's context keys and values and written to their ring
+    /// of them read from row `from`) projected into every layer's context keys and values and written to their ring
     /// rows, after the plan's slides. A row is written only while its seat still holds it where the
     /// plan put it (the seat's ring exists, its context reaches past the row and its base is the
     /// plan's); a slide only while its seat's base is the one it made. Answers the outcome and the
@@ -1415,7 +1470,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         &mut self,
         device: &MetalDevice,
         captured: MetalBuffer,
-        stride: usize,
+        (stride, from): (usize, usize),
         plan: &DflashPending,
     ) -> (AppleResult<()>, Option<MetalBuffer>) {
         let total = plan.rows;
@@ -1474,7 +1529,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         let outcome = self.dflash_follow_device(
             device,
             &mut held,
-            stride,
+            (stride, from),
             total,
             &targets,
             &plan.positions,
@@ -1488,7 +1543,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         &mut self,
         device: &MetalDevice,
         captured: &mut Option<MetalBuffer>,
-        stride: usize,
+        (stride, from): (usize, usize),
         total: usize,
         targets: &[u32],
         positions: &[u32],
@@ -1515,7 +1570,9 @@ pub(crate) trait DflashDrive: DrafterHost {
         let table = floats(&rotary.table(shape.rope_base, &positions[..total])?);
         let targets: Vec<u8> = targets.iter().flat_map(|word| word.to_le_bytes()).collect();
         let layers_captured = shape.target_layers.len();
-        if captured.as_ref().map_or(0, MetalBuffer::byte_len) < layers_captured * stride * d * 4 {
+        if from + total > stride
+            || captured.as_ref().map_or(0, MetalBuffer::byte_len) < layers_captured * stride * d * 4
+        {
             return Err(AppleRefusal::OutOfRange);
         }
         self.drafter_set_rows_mode(true);
@@ -1601,7 +1658,8 @@ pub(crate) trait DflashDrive: DrafterHost {
             for index in 0..layers_captured {
                 batch.encode(move |set| {
                     let ([source], [out]) = set.slots([slot(CAPTURED)], [slot(INPUT)])?;
-                    let view = MetalView::new(source, index * stride * d * 4, total * d * 4)?;
+                    let view =
+                        MetalView::new(source, (index * stride + from) * d * 4, total * d * 4)?;
                     kernels.copy_f32(copy_words, view, out)
                 })?;
                 let context = weights.matrix(DFlashMatrix::Context, index)?;
@@ -2310,8 +2368,27 @@ impl DrafterHost for HybridEngine {
         }
     }
 
+    /// On the Stream program a tap is the layer after its target's read ([`HybridEngine::stream_pass`]), so the last
+    /// layer is no target.
     fn drafter_target_layers(&self) -> usize {
-        self.plan.layers.len()
+        self.plan.layers.len() - usize::from(self.runs_stream_program())
+    }
+
+    fn drafter_capture_rows(&self) -> usize {
+        let pass = crate::placement::pass_rows(self.pass_chunk) as usize;
+        if self.runs_stream_program() {
+            pass.max(self.wide_pass.unwrap_or(0) as usize)
+        } else {
+            pass
+        }
+    }
+
+    fn drafter_cuts_passes(&self) -> bool {
+        self.runs_stream_program()
+    }
+
+    fn drafter_keep_cut_capture(&mut self, buffer: MetalBuffer) {
+        self.keep_cut_capture(buffer);
     }
 
     fn drafter_pass_chunk(&self) -> u64 {
@@ -2438,6 +2515,7 @@ impl HybridEngine {
     pub(crate) fn detach_dflash(&mut self) {
         self.dflash = None;
         self.capture = None;
+        self.drop_cut_capture();
         self.release_drafter_rings(false);
     }
 
@@ -2480,6 +2558,28 @@ impl HybridEngine {
     #[cfg(test)]
     pub(crate) fn drafter_planned_rows(&self) -> usize {
         self.dspine_planned_rows() + self.dflash.as_ref().map_or(0, |state| state.pending.rows)
+    }
+
+    /// **Tests: `seat`'s drafter context as its ring holds it** (the planned follows run first): each layer's key rows,
+    /// then each layer's value rows, from the ring's base up to what the seat holds; `None` for a seat no ring holds.
+    #[cfg(test)]
+    pub(crate) fn dflash_context_bytes(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+    ) -> Option<Vec<u8>> {
+        self.dflash_flush(device);
+        let state = self.dflash.as_ref()?;
+        let ring = state.ring_index(seat)?;
+        let held = state.held.get(seat).copied().flatten()?;
+        let base = *state.base.get(seat)?;
+        let row = state.weights.shape.kv_width() * 2;
+        let (at, length) = (ring * state.ring * row, (held - base) * row);
+        let mut bytes = Vec::with_capacity(2 * state.keys.len() * length);
+        for buffer in state.keys.iter().chain(&state.values) {
+            bytes.extend_from_slice(buffer.as_bytes().get(at..at + length)?);
+        }
+        Some(bytes)
     }
 
     /// Tests: the ring of the DFlash pool `seat` holds, how many rings the pool has, and the

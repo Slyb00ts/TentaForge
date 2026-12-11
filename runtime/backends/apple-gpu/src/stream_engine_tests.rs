@@ -2672,3 +2672,611 @@ fn qwen4_35b_a3b_selected_walk_cost_by_band() {
 fn qwen4_35b_a3b_wide_pass_cost_by_kernel() {
     wide_cost_by_position(true);
 }
+
+/// **An engine of the program for the verify and drafter tests**: `seats` seats of [`DRAFT_WINDOW`] positions under
+/// `--decode-precision exact` (a lone decode row runs the batch's tile, so a verify row is its plain step's bits), its
+/// scratch cut at the prompt pass, offered `wide` before the cut.
+fn verify_engine(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    seats: usize,
+    wide: Option<u64>,
+) -> HybridEngine {
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats,
+            window: DRAFT_WINDOW,
+            pool_blocks: seats * DRAFT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    engine.set_lone_decode_row(false);
+    engine.set_wide_pass(wide).expect("the wide word");
+    engine
+        .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+        .expect("the cut");
+    engine.touch_arena(device, arena).expect("the arena bound");
+    engine
+}
+
+/// The window of [`verify_engine`]'s seats.
+const DRAFT_WINDOW: usize = 4_096;
+
+/// **`prompt` written on `seat` from zero in passes of the prompt pass** (prompt rows marked), the host's side rows
+/// staged and committed for each.
+fn write_prompt(
+    device: &MetalDevice,
+    arena: &ArenaView<'_>,
+    engine: &mut HybridEngine,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    seat: usize,
+    prompt: &[u32],
+) {
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    let mut at = 0_usize;
+    for pass in prompt.chunks(chunk) {
+        let keys: Vec<_> = pass
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| key(seat, *token, at + offset))
+            .collect();
+        let histories = staged(side, engine, &keys);
+        engine.set_prompt_rows(true);
+        engine
+            .step_from(device, arena, seat, at, pass, pass.len(), Pick::Logits)
+            .expect("a prompt pass");
+        engine.set_prompt_rows(false);
+        side.commit(histories);
+        at += pass.len();
+    }
+}
+
+/// One plain decode step of `seat` taking `token` at `at`: its row's bits.
+fn plain_step(
+    device: &MetalDevice,
+    arena: &ArenaView<'_>,
+    engine: &mut HybridEngine,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    (seat, at, token): (usize, usize, u32),
+) -> Vec<u32> {
+    let histories = staged(side, engine, &[key(seat, token, at)]);
+    let rows = engine
+        .step_batch(device, arena, &[(seat, at, token)], &[Pick::Logits])
+        .expect("a decode step")
+        .rows;
+    side.commit(histories);
+    rows.iter().map(|value| value.to_bits()).collect()
+}
+
+/// **Whether two records of a Stream seat standing at `held` positions are one**: every recurrent place's bytes, and of
+/// an attention layer's ring the open block's slots alone (a closed block's slot is written again before it is read: a
+/// run writes the last open block's slots, a plain step its own).
+fn records_agree(
+    left: &[(bool, Vec<u8>)],
+    right: &[(bool, Vec<u8>)],
+    held: usize,
+) -> Option<usize> {
+    let open = (held % tenta_schedule::qsa::BLOCK_POSITIONS) * tenta_schedule::qsa::INDEX_WIDTH * 4;
+    left.iter().zip(right).position(|((ring, a), (_, b))| {
+        if *ring {
+            a[..open] != b[..open]
+        } else {
+            a != b
+        }
+    })
+}
+
+/// **A verify pass of the Metal Stream program is its seat's plain decode steps, and a commit of `j` kept rows leaves
+/// the record `j` plain steps leave** (TF-P02-140, AMD's `qwen4_card_tests` rule for the routed-stream verify): Qwen4-35B-A3B
+/// under `--decode-precision exact`, eight rows (the DFlash 2 drafter's block) verified after a 2,101-token prompt
+/// (past the indexer's 2,050 positions, so the selection runs) alone, and beside a 700-token prompt's seat in one pass;
+/// for every `j` from 0 to 8 each verify row is the plain step's bits, the record after the commit (the recurrent layers'
+/// states and windows, the n-gram history, each ring's open slots) is byte for byte the one after `j` plain steps, the
+/// seat stands at its prompt and `j`, and its next plain step (the draft's token `j`) answers the plain row `j`.
+///
+/// Mutations, each seen to fail once: the replay without its value-head order (`with_order` dropped: a recurrent
+/// layer's state after a commit of 1), the rings' replay left out (`stream_replay`'s `qsa_ring`: an open ring slot after a
+/// commit of 1), the history's left out (its `ngram_keep`: the history after a commit of 1). (A verify's `rows_mode` is
+/// not caught: eight rows are under the matrix product's floor and take the decode tile either way.)
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
+    const ROWS: usize = 8;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let long: &[u32] = &code[..2_101];
+    let short: &[u32] = &code[3_000..3_700];
+    let long_draft: &[u32] = &code[5_000..5_000 + ROWS];
+    let short_draft: &[u32] = &code[6_000..6_000 + ROWS];
+    let landed = land(device, &directory);
+    let vocabulary = landed.metadata.shape.vocabulary;
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut engine = verify_engine(device, &landed, &arena, 3, None);
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let seat_of = |engine: &mut HybridEngine,
+                   side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                   prompt: &[u32]| {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + 64)
+            .expect("the promise");
+        write_prompt(device, &arena, engine, side, seat, prompt);
+        seat
+    };
+    let give_back = |engine: &mut HybridEngine,
+                     side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                     seat: usize| {
+        engine.release(device, seat).expect("released");
+        engine.retire(device, seat).expect("retired");
+        side.release(seat as u32);
+    };
+    // the references: each prompt's eight plain steps, its rows and its record after each
+    let mut references = Vec::new();
+    for (prompt, draft) in [(long, long_draft), (short, short_draft)] {
+        let seat = seat_of(&mut engine, &mut side, prompt);
+        let mut records = vec![engine.stream_record_bytes(seat)];
+        let mut rows = Vec::new();
+        for (offset, token) in draft.iter().enumerate() {
+            rows.push(plain_step(
+                device,
+                &arena,
+                &mut engine,
+                &mut side,
+                (seat, prompt.len() + offset, *token),
+            ));
+            records.push(engine.stream_record_bytes(seat));
+        }
+        give_back(&mut engine, &mut side, seat);
+        references.push((rows, records));
+    }
+    let verify = |engine: &mut HybridEngine,
+                  side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                  runs: &[(usize, usize, &[u32])]| {
+        let keys: Vec<_> = runs
+            .iter()
+            .flat_map(|&(seat, first, tokens)| {
+                tokens
+                    .iter()
+                    .enumerate()
+                    .map(move |(offset, token)| key(seat, *token, first + offset))
+            })
+            .collect();
+        let rows = side.stage_verify(&keys).expect("the verify's side rows");
+        engine.stage_side_rows(rows).expect("staged");
+        let total: usize = runs.iter().map(|run| run.2.len()).sum();
+        let answer = engine
+            .verify_batch(device, &arena, runs, &vec![Pick::Logits; total])
+            .expect("a verify pass")
+            .rows;
+        assert_eq!(answer.len(), total * vocabulary);
+        answer
+            .chunks_exact(vocabulary)
+            .map(|row| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let commit = |engine: &mut HybridEngine,
+                  side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                  seat: usize,
+                  kept: usize| {
+        engine
+            .commit_verified(device, seat, kept)
+            .expect("the commit");
+        side.commit_kept(seat as u32, kept);
+    };
+    let check = |engine: &HybridEngine,
+                 seat: usize,
+                 prompt: usize,
+                 which: usize,
+                 kept: usize,
+                 how: &str| {
+        let (_, records) = &references[which];
+        assert_eq!(
+            engine.seat_figures(seat).expect("figures").held_positions,
+            (prompt + kept) as u64,
+            "{how}: the seat stands at its prompt and {kept}"
+        );
+        if let Some(place) = records_agree(
+            &engine.stream_record_bytes(seat),
+            &records[kept],
+            prompt + kept,
+        ) {
+            panic!(
+                "{how}: recurrent place {place} after a commit of {kept} is not {kept} plain steps'"
+            );
+        }
+    };
+    for kept in 0..=ROWS {
+        // alone
+        let seat = seat_of(&mut engine, &mut side, long);
+        let rows = verify(&mut engine, &mut side, &[(seat, long.len(), long_draft)]);
+        for (row, (got, want)) in rows.iter().zip(&references[0].0).enumerate() {
+            assert!(
+                got == want,
+                "alone: verify row {row} is not its plain step's"
+            );
+        }
+        commit(&mut engine, &mut side, seat, kept);
+        check(&engine, seat, long.len(), 0, kept, "alone");
+        if kept < ROWS {
+            let next = plain_step(
+                device,
+                &arena,
+                &mut engine,
+                &mut side,
+                (seat, long.len() + kept, long_draft[kept]),
+            );
+            assert!(
+                next == references[0].0[kept],
+                "alone: the step after a commit of {kept} is not plain row {kept}"
+            );
+        }
+        give_back(&mut engine, &mut side, seat);
+        // beside another seat in one pass, the other keeping `ROWS - kept`
+        let (first, second) = (
+            seat_of(&mut engine, &mut side, long),
+            seat_of(&mut engine, &mut side, short),
+        );
+        let rows = verify(
+            &mut engine,
+            &mut side,
+            &[
+                (first, long.len(), long_draft),
+                (second, short.len(), short_draft),
+            ],
+        );
+        for (row, got) in rows.iter().enumerate() {
+            let want = if row < ROWS {
+                &references[0].0[row]
+            } else {
+                &references[1].0[row - ROWS]
+            };
+            assert!(
+                got == want,
+                "batch: verify row {row} is not its plain step's"
+            );
+        }
+        commit(&mut engine, &mut side, first, kept);
+        commit(&mut engine, &mut side, second, ROWS - kept);
+        check(&engine, first, long.len(), 0, kept, "batch");
+        check(&engine, second, short.len(), 1, ROWS - kept, "batch beside");
+        give_back(&mut engine, &mut side, first);
+        give_back(&mut engine, &mut side, second);
+        eprintln!("kept {kept}: rows and records are the plain steps', alone and in a batch");
+    }
+}
+
+/// **A DFlash 2 draft on the Metal Stream program is its seat's own bits, whatever road its prompt took and whatever
+/// seats draft beside it** (TF-P02-140, AMD's `stream_dflash` card rule): Qwen4-35B-A3B under `--decode-precision exact`
+/// with RadixArk's drafter attached, one 2,600-token prompt written four ways (in passes of 512, in wide passes of
+/// 2,048, packed beside another seat's prompt, and cut at its layers' ends with another seat's decode rows between the
+/// segments); each seat's drafter context (every layer's ring keys and values) is byte for byte the first's, its draft
+/// alone the first's, and the four drafting in one call the same drafts. Then three plain steps on one seat and a
+/// verify of eight rows kept at three on another leave the same context and the same next draft.
+///
+/// The drafter holds exactly two captures from its attach, the live one and the cut one: every completed cut pass swaps
+/// them (two or more in a row on one seat), an uncut pass keeps both, and after every road they are the attach's two.
+///
+/// Mutations, each seen to fail once: a follow window read from the capture's first row (`dflash_follow_device`'s `from`
+/// not added: the wide road's context); a cut segment's taps landed as the engine's capture before its last segment
+/// (`cut_taps` not kept: the cut road's context); a packed pass not followed (`step_prompts`' `follow_drafter` dropped:
+/// the packed road's context); the live capture not handed to the cut slot at a completed cut pass (`take_kept` dropped:
+/// the swap's check). Which layer a tap reads is held by the draft's agreement with the text, printed (a
+/// diagnostic), not by this rule: every road reads the same layer.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_dflash_drafts_are_their_seats_own_on_every_road -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release and its 790 MB DFlash 2 drafter"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_dflash_drafts_are_their_seats_own_on_every_road() {
+    use crate::hybrid::{DflashDrive as _, DflashRequest};
+    const DRAFTED: usize = 7;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+    )
+    .expect("the entry");
+    let drafter = std::path::PathBuf::from(tenta_test_models::path(&format!(
+        "drafter-cache/{}",
+        entry.id
+    )));
+    if !directory.is_dir() || !drafter.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} or drafter-cache/{} is not under the test-models directory\n",
+            entry.id
+        );
+        return;
+    }
+    let image = tenta_serving::dflash::load_pinned(entry, &drafter, 8).expect("the drafter");
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let prompt: &[u32] = &code[..2_600];
+    let other: &[u32] = &code[4_000..5_100];
+    let anchor = code[2_600];
+    let continued: &[u32] = &code[2_601..2_609];
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut engine = verify_engine(device, &landed, &arena, 6, Some(2_048));
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&image.bytes),
+            &image.shape,
+        )
+        .expect("the drafter attached");
+    engine
+        .keep_verify_partials(device)
+        .expect("the verify partials kept");
+    // the drafter's two captures, the attach's: the live one and the cut one
+    let attached = engine.drafter_capture_buffers();
+    let (Some(live), Some(spare)) = attached else {
+        panic!("the attach holds two captures: {attached:?}");
+    };
+    assert_ne!(live, spare, "two captures");
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut seats = Vec::new();
+    for _ in 0..5 {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + 64)
+            .expect("the promise");
+        seats.push(seat);
+    }
+    let (passes, wide, packed, beside, cut) = (seats[0], seats[1], seats[2], seats[3], seats[4]);
+    let keys = |seat: usize, from: usize, tokens: &[u32]| -> Vec<_> {
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| key(seat, *token, from + offset))
+            .collect()
+    };
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    // in passes of 512
+    write_prompt(device, &arena, &mut engine, &mut side, passes, prompt);
+    // in wide passes of 2,048
+    let histories = staged(&mut side, &mut engine, &keys(wide, 0, prompt));
+    engine.set_prompt_rows(true);
+    engine
+        .step_wide(device, &arena, wide, 0, prompt, chunk, Pick::Logits)
+        .expect("a wide prompt");
+    engine.set_prompt_rows(false);
+    side.commit(histories);
+    // packed beside another seat's prompt, chunk by chunk
+    let (mine, theirs): (Vec<&[u32]>, Vec<&[u32]>) = (
+        prompt.chunks(chunk).collect(),
+        other.chunks(chunk).collect(),
+    );
+    for (index, tokens) in mine.iter().enumerate() {
+        let mut runs = vec![(packed, index * chunk, *tokens, Pick::Logits)];
+        if let Some(tokens) = theirs.get(index) {
+            runs.push((beside, index * chunk, *tokens, Pick::Logits));
+        }
+        let all: Vec<_> = runs
+            .iter()
+            .flat_map(|&(seat, from, tokens, _)| keys(seat, from, tokens))
+            .collect();
+        let histories = staged(&mut side, &mut engine, &all);
+        engine.set_prompt_rows(true);
+        engine
+            .step_prompts(device, &arena, &runs)
+            .expect("a packed prompt pass");
+        engine.set_prompt_rows(false);
+        side.commit(histories);
+    }
+    // cut at its layers' ends, the packed road's other seat decoding between the segments
+    let mut beside_at = other.len();
+    let mut segments_between = 0_usize;
+    let mut cut_passes_in_a_row = 0_usize;
+    for (index, tokens) in mine.iter().enumerate() {
+        let from = index * chunk;
+        let mut was_cut = false;
+        let before = engine.drafter_capture_buffers();
+        loop {
+            let histories = staged(&mut side, &mut engine, &keys(cut, from, tokens));
+            engine.set_prompt_rows(true);
+            engine.set_prompt_cut(Some(std::time::Duration::from_millis(1)));
+            let answer = engine.step_from(
+                device,
+                &arena,
+                cut,
+                from,
+                tokens,
+                tokens.len(),
+                Pick::Logits,
+            );
+            engine.set_prompt_cut(None);
+            engine.set_prompt_rows(false);
+            match answer {
+                Ok(_) => {
+                    side.commit(histories);
+                    // a cut pass that completed swapped the two captures, allocating none
+                    if was_cut {
+                        cut_passes_in_a_row += 1;
+                        assert_eq!(
+                            engine.drafter_capture_buffers(),
+                            (before.1, before.0),
+                            "a completed cut pass swaps the live and the cut capture"
+                        );
+                    } else {
+                        assert_eq!(
+                            engine.drafter_capture_buffers(),
+                            before,
+                            "an uncut pass keeps both"
+                        );
+                    }
+                    break;
+                }
+                Err(crate::refusal::AppleRefusal::PromptPassCut) => {
+                    was_cut = true;
+                    segments_between += 1;
+                    plain_step(
+                        device,
+                        &arena,
+                        &mut engine,
+                        &mut side,
+                        (beside, beside_at, anchor),
+                    );
+                    beside_at += 1;
+                }
+                Err(refusal) => panic!("a cut pass refused: {refusal}"),
+            }
+        }
+    }
+    eprintln!(
+        "the cut road ran {segments_between} decode rows of another seat between its segments"
+    );
+    assert!(
+        cut_passes_in_a_row >= 2,
+        "two cut passes in a row on one seat ({cut_passes_in_a_row})"
+    );
+    eprintln!(
+        "{cut_passes_in_a_row} cut passes in a row on one seat, each swapping the two captures"
+    );
+    let mut held = [
+        engine.drafter_capture_buffers().0,
+        engine.drafter_capture_buffers().1,
+    ];
+    held.sort_unstable();
+    let mut first = [Some(live), Some(spare)];
+    first.sort_unstable();
+    assert_eq!(
+        held, first,
+        "the attach's two captures are the only two, after every road"
+    );
+    let roads = [
+        ("passes", passes),
+        ("wide", wide),
+        ("packed", packed),
+        ("cut", cut),
+    ];
+    let reference = engine
+        .dflash_context_bytes(device, passes)
+        .expect("the first road's context");
+    let draft = |engine: &mut HybridEngine, seats: &[usize]| {
+        let requests: Vec<_> = seats
+            .iter()
+            .map(|&seat| DflashRequest { seat, anchor })
+            .collect();
+        engine
+            .dflash_draft(device, &arena, &requests, DRAFTED)
+            .expect("a draft")
+    };
+    let first_draft = draft(&mut engine, &[passes]);
+    assert_eq!(first_draft[0].len(), DRAFTED, "a whole draft");
+    for (road, seat) in roads {
+        assert!(
+            engine.dflash_context_bytes(device, seat).as_ref() == Some(&reference),
+            "{road}: the drafter context is the first road's"
+        );
+        assert_eq!(
+            draft(&mut engine, &[seat]),
+            first_draft,
+            "{road}: its draft alone"
+        );
+    }
+    let together = draft(&mut engine, &roads.map(|(_, seat)| seat));
+    assert!(
+        together
+            .iter()
+            .all(|proposals| *proposals == first_draft[0]),
+        "four seats drafting in one call draft alone's: {together:?}"
+    );
+    let matched = first_draft[0]
+        .iter()
+        .zip(&code[2_601..])
+        .take_while(|(drafted, written)| drafted == written)
+        .count();
+    eprintln!(
+        "every road's context and draft is the first's: {:?} ({:?} written; {matched} of the text's next tokens \
+         proposed, a diagnostic)",
+        tokenizer.decode(&first_draft[0]),
+        tokenizer.decode(&code[2_601..2_601 + DRAFTED]),
+    );
+    // three plain steps against a verify of eight kept at three
+    for (offset, token) in continued.iter().take(3).enumerate() {
+        plain_step(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            (passes, prompt.len() + offset, *token),
+        );
+    }
+    let verify_keys = keys(wide, prompt.len(), continued);
+    let rows = side
+        .stage_verify(&verify_keys)
+        .expect("the verify's side rows");
+    engine.stage_side_rows(rows).expect("staged");
+    engine
+        .verify_batch(
+            device,
+            &arena,
+            &[(wide, prompt.len(), continued)],
+            &vec![Pick::Logits; continued.len()],
+        )
+        .expect("a verify pass");
+    engine.commit_verified(device, wide, 3).expect("the commit");
+    side.commit_kept(wide as u32, 3);
+    assert!(
+        engine.dflash_context_bytes(device, wide) == engine.dflash_context_bytes(device, passes),
+        "a verify kept at three leaves three plain steps' context"
+    );
+    let next = |engine: &mut HybridEngine, seat: usize| {
+        engine
+            .dflash_draft(
+                device,
+                &arena,
+                &[DflashRequest {
+                    seat,
+                    anchor: continued[3],
+                }],
+                DRAFTED,
+            )
+            .expect("a draft")
+    };
+    assert_eq!(
+        next(&mut engine, wide),
+        next(&mut engine, passes),
+        "the draft after a verify kept at three is three plain steps'"
+    );
+}

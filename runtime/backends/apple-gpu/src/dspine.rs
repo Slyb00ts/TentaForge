@@ -574,6 +574,20 @@ pub fn dflash_fixed_past_image_bytes(
         .saturating_add(dflash_working_bytes(shape, seats, chunk))
 }
 
+/// **What a DFlash drafter's taps take past [`dflash_fixed_past_image_bytes`] beside a Metal Stream program target whose
+/// widest pass is `widest` rows** (TF-P02-140): the capture kept from the attach at that pass's rows in place of the prompt
+/// pass's, and a second capture as wide, the one a prompt pass cut by its layers (ABI 80) writes its segments' taps into
+/// (`hybrid::stream`'s `cut_capture`). Zero for a widest pass no wider than the prompt pass but the second capture.
+#[must_use]
+pub fn dflash_stream_capture_bytes(shape: &DFlashShape, chunk: usize, widest: usize) -> u64 {
+    let page = |bytes: usize| bytes.max(4).next_multiple_of(BUFFER_PAGE) as u64;
+    let pass = crate::placement::pass_rows(chunk as u64) as usize;
+    let rows = pass.max(widest);
+    page(dflash_capture_bytes(shape, rows))
+        .saturating_sub(page(dflash_capture_bytes(shape, pass)))
+        .saturating_add(page(dflash_capture_bytes(shape, rows)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

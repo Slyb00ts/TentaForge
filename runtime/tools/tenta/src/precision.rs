@@ -2216,6 +2216,18 @@ pub(crate) fn load_plan() -> Option<&'static [Role]> {
     plan_of_model(selected())
 }
 
+/// **The widest prompt word the selected model's plan offers a seat** (`prompt-pass` `parameters[2]`, ADR-0050 amendment
+/// of 2026-12-08), where one is named: the Apple GPU's Stream program cuts its scratch and a DFlash drafter's captures at
+/// it (`backend::apple_stream_capture_rows`).
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn planned_prompt_word() -> Option<usize> {
+    load_plan()?
+        .iter()
+        .find(|entry| entry.role == role::PROMPT_PASS)
+        .and_then(|entry| usize::try_from(entry.parameters[2]).ok())
+        .filter(|word| *word > 0)
+}
+
 /// Model `index`'s plan: as a setter replanned it, else its start-up plan.
 fn plan_of_model(index: usize) -> Option<&'static [Role]> {
     let changed = REPLANNED

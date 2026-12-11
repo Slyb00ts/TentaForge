@@ -1011,6 +1011,16 @@ mod imp {
         }
 
         /// **The prompt product the engine runs**, as its effective plan answers it.
+        /// **The seats this engine verifies a side-reading model's rows for** (`verify-lanes`, TF-P02-140): a Metal Stream
+        /// program engine's seats, zero for every other engine (it reads no side rows, so the host gates none of its verifies
+        /// on lanes).
+        pub(crate) fn verify_lanes(&self) -> u64 {
+            match self {
+                Self::Hybrid(engine) if engine.runs_stream_program() => engine.seat_count() as u64,
+                _ => 0,
+            }
+        }
+
         pub(crate) fn prompt_product(&self) -> crate::precision::PromptProduct {
             if self.prompt_int8_runs() {
                 crate::precision::PromptProduct::Int8
@@ -2610,8 +2620,11 @@ mod imp {
             image: &[u8],
             declared: &crate::model_load::DrafterShape,
         ) -> crate::refusal::AppleResult<()> {
-            if let Self::Hybrid(engine) = &*self {
-                engine.refuse_for_stream("a drafter")?;
+            // (TF-P02-140) the Stream program follows a DFlash drafter alone
+            if let Self::Hybrid(engine) = &*self
+                && !matches!(declared, crate::model_load::DrafterShape::DFlash(_))
+            {
+                engine.refuse_for_stream("a drafter other than a DFlash one")?;
             }
             let attached = match &mut *self {
                 Self::Hybrid(engine) => match declared {
@@ -2707,8 +2720,11 @@ mod imp {
             image: (usize, usize),
             declared: &crate::model_load::DrafterShape,
         ) -> crate::refusal::AppleResult<()> {
-            if let Self::Hybrid(engine) = &*self {
-                engine.refuse_for_stream("a drafter")?;
+            // (TF-P02-140) the Stream program follows a DFlash drafter alone
+            if let Self::Hybrid(engine) = &*self
+                && !matches!(declared, crate::model_load::DrafterShape::DFlash(_))
+            {
+                engine.refuse_for_stream("a drafter other than a DFlash one")?;
             }
             let attached = match (&mut *self, declared) {
                 (Self::Hybrid(engine), crate::model_load::DrafterShape::DSpine(shape)) => {
@@ -3040,9 +3056,6 @@ mod imp {
             ring: usize,
             kept: usize,
         ) -> crate::refusal::AppleResult<()> {
-            if let Self::Hybrid(engine) = &*self {
-                engine.refuse_for_stream("a drafter")?;
-            }
             match self {
                 Self::Hybrid(engine) => {
                     engine.detach_mtp();
@@ -3066,9 +3079,6 @@ mod imp {
             ring: (usize, usize),
             rings: usize,
         ) -> crate::refusal::AppleResult<()> {
-            if let Self::Hybrid(engine) = &*self {
-                engine.refuse_for_stream("a drafter")?;
-            }
             match self {
                 Self::Hybrid(engine) => {
                     engine.detach_mtp();
@@ -3723,6 +3733,10 @@ mod imp {
         }
 
         pub(crate) fn prompt_product(&self) -> crate::precision::PromptProduct {
+            match *self {}
+        }
+
+        pub(crate) fn verify_lanes(&self) -> u64 {
             match *self {}
         }
 

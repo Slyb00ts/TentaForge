@@ -103,8 +103,10 @@ pub struct DraftClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetMatch {
     pub architecture: &'static str,
-    /// The vocabulary's SHA-256, lowercase hexadecimal; empty for an entry built from its target.
-    pub vocabulary: &'static str,
+    /// The vocabulary's SHA-256s, lowercase hexadecimal, one for each door its target's token list is read through
+    /// ([`tenta_model_formats::vocabulary_digest`] of a GGUF's `tokenizer.ggml.*` arrays, or of the arrays an MLX
+    /// release's door writes from its own tokenizer: the same ids, other bytes); empty for an entry built from its target.
+    pub vocabularies: &'static [&'static str],
     pub classes: &'static [DraftClass],
     /// The base models (hub repository ids) or the own names a target may name; empty for an entry built from its
     /// target.
@@ -342,7 +344,7 @@ const ZLAB_GEMMA4_31B: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "gemma4",
-        vocabulary: GEMMA4_VOCABULARY,
+        vocabularies: &[GEMMA4_VOCABULARY],
         classes: &[GEMMA4_31B_Q4_0, GEMMA4_31B_MXFP4, GEMMA4_31B_MLX],
         lineages: &["google/gemma-4-31B-it", "google/gemma-4-31B"],
     },
@@ -371,6 +373,18 @@ const QWEN4_35B_A3B_Q4K: DraftClass = DraftClass {
     hidden: 2048,
 };
 
+/// An MLX affine release of Qwen4 35B-A3B (the `oQ4e` release with its MTP head): the release door keeps each matrix's
+/// code words as `I32` tensors, the bulk of the file, as [`GEMMA4_31B_MLX`]'s.
+const QWEN4_35B_A3B_MLX: DraftClass = DraftClass {
+    bulk: Encoding::I32,
+    ..QWEN4_35B_A3B_Q4K
+};
+
+/// The vocabulary digest of an MLX release of Qwen4 35B-A3B: its `tiktoken.model` written by the release door as
+/// `tokenizer.ggml.*` arrays (the Qwen 3.5 ids, no merges), so not the GGUF's [`QWEN35_VOCABULARY`].
+const QWEN4_RELEASE_VOCABULARY: &str =
+    "b3c50415d2596e0438f83b82e23a8e7082fc549c1feff26ff8995c430df17c9b";
+
 /// **RadixArk's DFlash 2 drafter for Qwen4 35B-A3B**: its target ids name layers 19 to 35, each tap the attention read of
 /// the layer after it (the last, 36, inside the class's 40). The GGUF names itself `Qwen4-35B-A3B` and declares no base;
 /// a fine-tune names the hub repository as its base. Its vocabulary is the Qwen 3.5 one.
@@ -379,8 +393,8 @@ const RADIXARK_QWEN4_35B_A3B: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "qwen4exp",
-        vocabulary: QWEN35_VOCABULARY,
-        classes: &[QWEN4_35B_A3B_Q4K],
+        vocabularies: &[QWEN35_VOCABULARY, QWEN4_RELEASE_VOCABULARY],
+        classes: &[QWEN4_35B_A3B_Q4K, QWEN4_35B_A3B_MLX],
         lineages: &["Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B"],
     },
     repository: "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -405,7 +419,7 @@ const SPEAKLEASH_BIELIK_MINITRON_7B: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "llama",
-        vocabulary: "81a19905d6b04a04b7bf1f4d163bcbb705929fb2cf95dc21e84573fd90289d96",
+        vocabularies: &["81a19905d6b04a04b7bf1f4d163bcbb705929fb2cf95dc21e84573fd90289d96"],
         classes: &[DraftClass {
             kind: Kind::DenseNative,
             bulk: Encoding::Q4K,
@@ -439,7 +453,7 @@ const SPEAKLEASH_BIELIK_11B: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "llama",
-        vocabulary: "669b6a6a9bf9fcec5fb94f73cd45f3fcdec6b2929dfdf32840266300f0daa24a",
+        vocabularies: &["669b6a6a9bf9fcec5fb94f73cd45f3fcdec6b2929dfdf32840266300f0daa24a"],
         classes: &[DraftClass {
             kind: Kind::DenseNative,
             bulk: Encoding::Q4K,
@@ -474,7 +488,7 @@ const MIRAI_QWEN38_27B: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "qwen35",
-        vocabulary: QWEN35_VOCABULARY,
+        vocabularies: &[QWEN35_VOCABULARY],
         classes: QWEN38_27B_CONVERSIONS,
         lineages: QWEN38_27B_LINEAGES,
     },
@@ -534,7 +548,7 @@ const ZLAB_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "qwen35",
-        vocabulary: QWEN35_VOCABULARY,
+        vocabularies: &[QWEN35_VOCABULARY],
         classes: &[QWEN38_27B_STOCK],
         lineages: QWEN38_27B_LINEAGES,
     },
@@ -560,7 +574,7 @@ const INCOAI_QWEN38_27B_FP8: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "qwen35",
-        vocabulary: QWEN35_VOCABULARY,
+        vocabularies: &[QWEN35_VOCABULARY],
         classes: QWEN38_27B_CONVERSIONS,
         lineages: QWEN38_27B_LINEAGES,
     },
@@ -586,7 +600,7 @@ const TENCENT_QWEN38_27B_DSPINE: DrafterEntry = DrafterEntry {
     kind: DrafterKind::DSpine,
     target: TargetMatch {
         architecture: "qwen35",
-        vocabulary: QWEN35_VOCABULARY,
+        vocabularies: &[QWEN35_VOCABULARY],
         classes: &[QWEN38_27B_MIXED, QWEN38_27B_MXFP4],
         lineages: QWEN38_27B_LINEAGES,
     },
@@ -625,7 +639,7 @@ const MTP_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
     kind: DrafterKind::Mtp,
     target: TargetMatch {
         architecture: "qwen35",
-        vocabulary: "",
+        vocabularies: &[],
         classes: &[QWEN38_27B_STOCK],
         lineages: &[],
     },
@@ -758,14 +772,20 @@ impl DrafterEntry {
             if self.target.classes.is_empty() {
                 return refuse("a kind built from its target names the classes it drafts for");
             }
-            if !self.target.vocabulary.is_empty() || !self.target.lineages.is_empty() {
+            if !self.target.vocabularies.is_empty() || !self.target.lineages.is_empty() {
                 return refuse(
                     "a kind built from its target reads the target's own head, whatever its vocabulary",
                 );
             }
             return Ok(());
         }
-        if !is_lower_hex(self.target.vocabulary, 64) {
+        if self.target.vocabularies.is_empty()
+            || !self
+                .target
+                .vocabularies
+                .iter()
+                .all(|digest| is_lower_hex(digest, 64))
+        {
             return refuse("its target vocabulary is not a 64-digit SHA-256");
         }
         if self.target.classes.is_empty() || self.target.lineages.is_empty() {
@@ -837,7 +857,8 @@ impl DrafterEntry {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        matched.vocabulary == vocabulary && target.lineage.names_one_of(matched.lineages)
+        matched.vocabularies.contains(&vocabulary.as_str())
+            && target.lineage.names_one_of(matched.lineages)
     }
 }
 
@@ -1121,7 +1142,7 @@ mod drafter_tests {
             kind: DrafterKind::DFlash,
             target: TargetMatch {
                 architecture: "qwen35",
-                vocabulary: QWEN35_VOCABULARY,
+                vocabularies: &[QWEN35_VOCABULARY],
                 classes: &[QWEN38_27B_MIXED],
                 lineages: &["Qwen/Qwen3.8-27B"],
             },
@@ -1436,6 +1457,17 @@ mod drafter_tests {
         };
         assert!(ids(&qwen4(wider, &["Qwen4-35B-A3B"])).is_empty());
         assert!(ids(&qwen4(QWEN4_35B_A3B_Q4K, &["Other-35B"])).is_empty());
+        // the MLX release, as its door reads it: its own vocabulary digest, `I32` bulk, its base named, its MTP head
+        let mut release = qwen4(QWEN4_35B_A3B_MLX, &[]);
+        release.lineage.base_models = vec!["Qwen/Qwen4-35B-A3B".to_owned()];
+        release.predicts = true;
+        for (at, byte) in release.vocabulary.iter_mut().enumerate() {
+            *byte =
+                u8::from_str_radix(&QWEN4_RELEASE_VOCABULARY[2 * at..2 * at + 2], 16).expect("hex");
+        }
+        assert_eq!(ids(&release), [SERVING_QWEN4_DFLASH]);
+        release.vocabulary[0] ^= 1;
+        assert!(ids(&release).is_empty());
         let mut other = qwen4(QWEN4_35B_A3B_Q4K, &["Qwen4-35B-A3B"]);
         other.architecture = "qwen35".to_owned();
         assert!(ids(&other).is_empty());
@@ -1579,7 +1611,7 @@ mod drafter_tests {
         };
         assert_eq!(
             ids(&bielik(
-                SPEAKLEASH_BIELIK_MINITRON_7B.target.vocabulary,
+                SPEAKLEASH_BIELIK_MINITRON_7B.target.vocabularies[0],
                 40,
                 &[
                     "minitron-Bielik-7B-v3.0-Instruct",
@@ -1591,7 +1623,7 @@ mod drafter_tests {
         );
         assert_eq!(
             ids(&bielik(
-                SPEAKLEASH_BIELIK_11B.target.vocabulary,
+                SPEAKLEASH_BIELIK_11B.target.vocabularies[0],
                 50,
                 &["Bielik-11B-v3.0-Instruct", "Bielik-11B-v3.0"],
                 &["speakleash/Bielik-11B-v3-Base-20250730"]

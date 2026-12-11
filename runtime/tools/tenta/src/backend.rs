@@ -2205,7 +2205,9 @@ pub(crate) fn mixed_pass_spans_cards(backend: Backend) -> bool {
 /// stream shape there, captures its drafter's taps inside the pass, its 2,048-row wide passes whole, so a draft after a
 /// run is the draft after the words, bit for bit (`stream_dflash_card_tests`, TF-P02-140; a drafted Qwen4 prompt off the
 /// run fell from 2,578 to 1,354 t/s at 2K, `evidence/TF-P02-140/gb10-tenta-qwen4-dflash2-cells-20261210.md`). Elsewhere a
-/// drafter keeps a lone prompt off the run (NVIDIA's dense engine among them).
+/// drafter keeps a lone prompt off the run (NVIDIA's dense engine among them). The Apple GPU's Metal Stream program feeds
+/// it too (TF-P02-140): its taps are captured inside each pass of the run, a wide pass's followed in windows of the
+/// prompt pass.
 pub(crate) const fn chunk_run_feeds_drafter(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -2214,6 +2216,8 @@ pub(crate) const fn chunk_run_feeds_drafter(
         Backend::Amd => true,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => shape.stream.stream_present == 1,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => shape.stream.stream_present == 1,
         _ => {
             let _ = shape;
             false
@@ -3230,6 +3234,18 @@ fn apple_drafter_stashes(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool 
     shape.recurrence_present != 0 || shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE
 }
 
+/// **The widest pass a Metal Stream program target captures a DFlash drafter's taps over** (TF-P02-140), for a target
+/// whose shape states a stream: the wide word the start `offered` its seats (`prompt-pass` `parameters[2]`,
+/// [`crate::precision::planned_prompt_word`]; the engine's scratch and its captures are cut at it), else zero, the ordinary pass
+/// rows ([`apple_dspine::dflash_stream_capture_bytes`] takes the wider of the two). `None` for every other target.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+fn apple_stream_capture_rows(
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    offered: Option<usize>,
+) -> Option<usize> {
+    (shape.stream.stream_present != 0).then(|| offered.unwrap_or(0))
+}
+
 /// **The device bytes a DFlash drafter takes on the Apple GPU beside a target with `seats` seats**,
 /// as the card holds them once it is attached (measured against the placement ledger to the page,
 /// 2026-10-27): the drafter model's own image as loaded (the card part and the host tables, which the
@@ -3244,7 +3260,7 @@ fn dflash_apple_device_bytes(
     shape: &tenta_serving::dflash::DFlashShape,
     seats: usize,
     rings_charged: bool,
-    target_recurrent: bool,
+    (target_recurrent, stream_rows): (bool, Option<usize>),
 ) -> std::io::Result<u64> {
     let card_part = tenta_serving::dflash::device_image_bytes(shape).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
@@ -3269,7 +3285,11 @@ fn dflash_apple_device_bytes(
             seats,
             prefill_chunk_tokens(),
             target_recurrent,
-        )))
+        ))
+        // a Stream program target's taps: the capture at its wide word and the cut pass's own (TF-P02-140)
+        .saturating_add(stream_rows.map_or(0, |rows| {
+            apple_dspine::dflash_stream_capture_bytes(shape, prefill_chunk_tokens(), rows)
+        })))
 }
 
 /// Whether the NVIDIA card the process serves from shares the host's memory (a GB10): keeping the target's embedding in
@@ -3459,7 +3479,13 @@ pub(crate) fn drafter_device_bytes(
                     shape,
                     seats,
                     false,
-                    apple_drafter_stashes(target.shape),
+                    (
+                        apple_drafter_stashes(target.shape),
+                        apple_stream_capture_rows(
+                            target.shape,
+                            crate::precision::planned_prompt_word(),
+                        ),
+                    ),
                 )));
             }
             // the MTP head's per-seat key and value caches are records of `P` cut for the rows a seat reaches
@@ -3519,9 +3545,20 @@ pub(crate) fn drafter_device_bytes(
             ),
         ),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => Some(apple(
-            dflash_apple_device_bytes(shape, seats, true, apple_drafter_stashes(target.shape)),
-        )),
+        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
+            Some(apple(dflash_apple_device_bytes(
+                shape,
+                seats,
+                true,
+                (
+                    apple_drafter_stashes(target.shape),
+                    apple_stream_capture_rows(
+                        target.shape,
+                        crate::precision::planned_prompt_word(),
+                    ),
+                ),
+            )))
+        }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => Some(apple(
             apple_dspine::dspine_device_bytes(shape, seats, prefill_chunk_tokens()),
@@ -3605,13 +3642,16 @@ pub(crate) fn serving_drafters(
     if backend == Backend::AppleGpu && runs_drafter_kind(backend, DrafterKind::DSpine) {
         // measured on the stock Q4_K_M file too (slice A5), so its twin comes first
         // Gemma 4 31B drafts by default here too, inside Gemma's program of the dense engine (ADR-0016 amendment of
-        // 2026-12-07); the catalogue matches it to the 31B's classes alone
+        // 2026-12-07); the catalogue matches it to the 31B's classes alone. **Qwen4 35B-A3B drafts with its DFlash 2
+        // drafter beside the Metal Stream program** (TF-P02-140), its taps captured inside every pass; the catalogue
+        // matches it to its own classes alone
         return &[
             SERVING_DSPINE_STOCK,
             SERVING_DSPINE,
             SERVING_BIELIK_DFLASH[0],
             SERVING_BIELIK_DFLASH[1],
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+            tenta_serving::dflash::SERVING_QWEN4_DFLASH,
             SERVING_DEFAULT,
         ];
     }
@@ -6465,6 +6505,68 @@ pub(crate) mod drafter_sizing_tests {
         assert!(fixed > 0 && fixed < 1 << 30, "{fixed}");
     }
 
+    /// **The Apple GPU offers Qwen4 35B-A3B's DFlash 2 drafter beside the Metal Stream program and prices its taps as
+    /// the engine holds them** (TF-P02-140): listed with every other Apple drafter; a stream target's charge is a
+    /// recurrent target's with the capture at the wide word's rows and a second one as wide for a cut pass
+    /// (`apple_dspine::dflash_stream_capture_bytes`); its run feeds the drafter, a hybrid target's does not; and its
+    /// verifies grow no partials at the window.
+    ///
+    /// **Mutation caught:** the drafter left out of the Apple list; the stream's captures left out of its price, priced
+    /// for a hybrid target, or priced at the 2,048-row word where none is offered; the Apple arm of
+    /// `chunk_run_feeds_drafter` dropped; a stream target's partials priced as a hybrid's at the window.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_offers_and_prices_the_qwen4_drafter() {
+        let shape = qwen4_dflash2();
+        assert!(
+            serving_drafters(Backend::AppleGpu, &[], DrafterPlace::OneCard)
+                .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
+        );
+        let hybrid = qwen38_27b();
+        let mut stream = hybrid;
+        stream.stream.stream_present = 1;
+        let word = Some(2_048);
+        assert_eq!(apple_stream_capture_rows(&hybrid, word), None);
+        assert_eq!(apple_stream_capture_rows(&stream, word), Some(2_048));
+        assert_eq!(apple_stream_capture_rows(&stream, None), Some(0));
+        let price = |target, offered| {
+            dflash_apple_device_bytes(
+                &shape,
+                8,
+                false,
+                (true, apple_stream_capture_rows(target, offered)),
+            )
+            .expect("a plan")
+        };
+        // two captures of five taps of 2,048 rows of 2,048 floats, less the prompt pass's one the fixed part holds
+        let captures =
+            apple_dspine::dflash_stream_capture_bytes(&shape, prefill_chunk_tokens(), 2_048);
+        let tap = |rows: usize| (5 * rows * 2_048 * 4) as u64;
+        assert_eq!(
+            captures,
+            2 * tap(2_048) - tap(prefill_chunk_tokens().max(128))
+        );
+        assert_eq!(price(&stream, word), price(&hybrid, word) + captures);
+        // no word offered: the capture at the pass rows the fixed part holds, and the cut capture as wide
+        let pass = prefill_chunk_tokens().max(128);
+        assert_eq!(
+            apple_dspine::dflash_stream_capture_bytes(&shape, prefill_chunk_tokens(), 0),
+            tap(pass)
+        );
+        assert_eq!(price(&stream, None), price(&hybrid, None) + tap(pass));
+        assert!(chunk_run_feeds_drafter(Backend::AppleGpu, &stream));
+        assert!(!chunk_run_feeds_drafter(Backend::AppleGpu, &hybrid));
+        // a Stream program's verify keeps no partials past the target's own, whatever the window (its attention's are
+        // its runs' over the indexer's selection): 8.5 GB at Qwen4's 1,048,576 positions had been charged to the drafter
+        assert_eq!(
+            apple_dspine::verify_partials_growth_bytes(&stream, 1_048_576).expect("the growth"),
+            0
+        );
+        assert!(
+            apple_dspine::verify_partials_growth_bytes(&hybrid, 1_048_576).expect("the growth") > 0
+        );
+    }
+
     /// **Qwen4 35B-A3B's DFlash 2 drafter is priced as the stream program's child allocates it** (TF-P02-140): the shared
     /// drafter's allocations beside the program's head activations, not as the hybrid engine's drafter: on a GB10 (unified) beside 2,048-row passes over a 262,144-position window, its fixed
     /// part under the one byte budget, the arenas beside a pool of seats only, and a seat's record its row's reach.
@@ -6978,16 +7080,16 @@ pub(crate) mod drafter_sizing_tests {
                 },
                 "{seats} seats"
             );
-            let plan =
-                dflash_apple_device_bytes(&shape, seats as usize, true, true).expect("a plan");
+            let plan = dflash_apple_device_bytes(&shape, seats as usize, true, (true, None))
+                .expect("a plan");
             assert_eq!(plan, held + working, "{seats} seats");
             // under the one byte budget the rings are records of `P`: the fixed part alone
-            let fixed =
-                dflash_apple_device_bytes(&shape, seats as usize, false, true).expect("a plan");
+            let fixed = dflash_apple_device_bytes(&shape, seats as usize, false, (true, None))
+                .expect("a plan");
             assert_eq!(fixed, held - ring + working, "{seats} seats");
             // a dense target's follows run at once: no stash
-            let dense =
-                dflash_apple_device_bytes(&shape, seats as usize, false, false).expect("a plan");
+            let dense = dflash_apple_device_bytes(&shape, seats as usize, false, (false, None))
+                .expect("a plan");
             assert_eq!(dense, fixed - STASH, "{seats} seats");
         }
     }

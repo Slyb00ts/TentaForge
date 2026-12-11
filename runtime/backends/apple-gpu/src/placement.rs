@@ -824,7 +824,12 @@ pub(crate) fn verify_partials_kept_bytes(
                 positions,
             );
         }
-        if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
+        // a Metal Stream program's attention (QSA) sizes its partials by the pass's own runs over the indexer's
+        // selection, in the program's scratch, never by the window: its engine keeps the target's own figure
+        // (`hybrid::stream`'s pass scratch cut, TF-P02-140)
+        if crate::encoder_layout::EncoderFamily::of(shape).is_some()
+            || shape.stream.stream_present == 1
+        {
             return Some(PASS_PARTIALS_KEPT_BYTES);
         }
         if shape.recurrence_present != 0 {
