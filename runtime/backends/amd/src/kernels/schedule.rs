@@ -10091,6 +10091,10 @@ pub struct ScheduleEngine {
     /// **The seats this card's seat-image jobs move** (ABI 54 group 44), by ticket: no spill chooses
     /// their blocks and their drafter rings are pinned until the job is retired.
     moving_seats: Vec<(u64, usize)>,
+    /// **The prefix exports in flight on the copy queue**, by ticket, and the export through the banks: each prefix's
+    /// shared drafter part pinned while they read it (`pin_drafter_prefix`).
+    exporting_prefixes: Vec<(u64, u64)>,
+    banks_export: Option<u64>,
     /// **The seats an export chain holds between its windows** (ABI 55): no spill chooses their blocks.
     export_holds: Vec<usize>,
     /// **The seats parked whole in host memory, by the host's handle** (ADR-0055), and the bytes
@@ -12016,6 +12020,8 @@ impl ScheduleEngine {
             import_chains: Vec::new(),
             export_phases: Vec::new(),
             moving_seats: Vec::new(),
+            exporting_prefixes: Vec::new(),
+            banks_export: None,
             export_holds: Vec::new(),
             parked_seats: swap::ParkedSeats::default(),
             verify_rows: if attention.gemma() {

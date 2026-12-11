@@ -959,6 +959,24 @@ pub struct DraftContexts {
     extent_blocks: Option<usize>,
     /// **The sliding layers' rings** ([`Self::ring_windows`]); `None` where every layer keeps every position in the table.
     rings: Option<Rings>,
+    /// **What a copy in flight reads or writes** ([`Self::pin_seat`], [`Self::pin_prefix`]): each seat's and each
+    /// prefix's count of pins (a seat is pinned or not), and what was asked of a pinned prefix meanwhile (`true` its drop, `false` its window's
+    /// forgetting), done once its last pin goes.
+    pinned_seats: std::collections::HashSet<usize>,
+    pinned_prefixes: HashMap<u64, u32>,
+    deferred: HashMap<u64, bool>,
+}
+
+/// One more pin of `key`, or one fewer (none left: the key goes).
+fn pin<K: std::hash::Hash + Eq>(pins: &mut HashMap<K, u32>, key: K, pinned: bool) {
+    if pinned {
+        *pins.entry(key).or_insert(0) += 1;
+    } else if let Some(count) = pins.get_mut(&key) {
+        *count -= 1;
+        if *count == 0 {
+            pins.remove(&key);
+        }
+    }
 }
 
 fn other(error: impl std::fmt::Debug) -> io::Error {
@@ -998,6 +1016,9 @@ impl DraftContexts {
             published: 0,
             extent_blocks: None,
             rings: None,
+            pinned_seats: std::collections::HashSet::new(),
+            pinned_prefixes: HashMap::new(),
+            deferred: HashMap::new(),
         })
     }
 
@@ -1234,7 +1255,9 @@ impl DraftContexts {
     fn oldest_window(&self, keep: Option<u64>) -> Option<(u64, usize)> {
         self.prefixes
             .iter()
-            .filter(|(handle, _)| Some(**handle) != keep)
+            .filter(|(handle, _)| {
+                Some(**handle) != keep && !self.pinned_prefixes.contains_key(*handle)
+            })
             .filter_map(|(handle, held)| held.window.map(|(ring, _)| (held.order, *handle, ring)))
             .min()
             .map(|(_, handle, ring)| (handle, ring))
@@ -1257,6 +1280,11 @@ impl DraftContexts {
     /// seat needed, or extents given back under pressure. The prefix's full layers stay, and a seat that attaches it
     /// drafts once it has written a radius, as before the window was kept.
     pub fn forget_window(&mut self, handle: u64) {
+        // (a copy in flight reads the window: forgotten once it lands, [`Self::pin_prefix`])
+        if self.pinned_prefixes.contains_key(&handle) {
+            self.deferred.entry(handle).or_insert(false);
+            return;
+        }
         let Some((ring, _)) = self
             .prefixes
             .get_mut(&handle)
@@ -1406,8 +1434,20 @@ impl DraftContexts {
             return Vec::new();
         };
         if !rings.pieces() {
+            // (past the seats' rings and every pinned window, [`Self::pin_prefix`])
+            let pinned_top = rings
+                .holder
+                .iter()
+                .zip(&rings.slots)
+                .filter(|(holder, _)| {
+                    matches!(holder, Some(RingHolder::Prefix(handle)) if self.pinned_prefixes.contains_key(handle))
+                })
+                .flat_map(|(_, slots)| slots.iter().flatten())
+                .map(|block| *block as usize + 1)
+                .max()
+                .unwrap_or(0);
             let run = rings.backed_run();
-            let spare = run.saturating_sub(rings.extents_of(0) + keep);
+            let spare = run.saturating_sub(rings.extents_of(pinned_top) + keep);
             return (run - spare..run).rev().collect();
         }
         let holder = |ring: usize| rings.holder.get(ring).copied().flatten();
@@ -1416,7 +1456,10 @@ impl DraftContexts {
             .clone()
             .filter(|ring| holder(*ring).is_none())
             .collect();
-        spare.extend(backed.filter(|ring| matches!(holder(*ring), Some(RingHolder::Prefix(_)))));
+        spare.extend(backed.filter(|ring| {
+            matches!(holder(*ring), Some(RingHolder::Prefix(handle))
+                if !self.pinned_prefixes.contains_key(&handle))
+        }));
         spare.truncate(spare.len().saturating_sub(keep));
         spare
     }
@@ -1433,6 +1476,19 @@ impl DraftContexts {
             if extents.iter().any(|extent| rings.seat_holds_in(*extent)) {
                 return Err(io::Error::other(
                     "a drafter ring held in an extent given back",
+                ));
+            }
+            let blocks = rings.extent_blocks;
+            let pinned_in = rings.holder.iter().zip(&rings.slots).any(|(holder, slots)| {
+                matches!(holder, Some(RingHolder::Prefix(handle)) if self.pinned_prefixes.contains_key(handle))
+                    && slots
+                        .iter()
+                        .flatten()
+                        .any(|block| extents.contains(&(*block as usize / blocks)))
+            });
+            if pinned_in {
+                return Err(io::Error::other(
+                    "a pinned prefix's window held in an extent given back",
                 ));
             }
             for &extent in extents {
@@ -1750,7 +1806,8 @@ impl DraftContexts {
     pub fn let_go(&mut self, seats: &[usize]) -> usize {
         let mut gone = 0;
         for &seat in seats {
-            if self.held(seat).is_some() {
+            // (a copy in flight reads or writes its context: let go at a later pass, [`Self::pin_seat`])
+            if self.held(seat).is_some() && !self.pinned_seats.contains(&seat) {
                 self.release(seat);
                 gone += 1;
             }
@@ -1779,7 +1836,7 @@ impl DraftContexts {
         {
             self.verdict.lost_at(held);
         }
-        idle.retain(|seat| self.held(*seat).is_some());
+        idle.retain(|seat| self.held(*seat).is_some() && !self.pinned_seats.contains(seat));
         self.let_go(&idle);
         idle
     }
@@ -2203,8 +2260,42 @@ impl DraftContexts {
         })
     }
 
+    /// **`seat`'s context pinned, or a pin taken off** (a seat image's or a park's copy in flight reads it, an import's
+    /// writes it, ADR-0054 amendment of 2026-12-11): an idle seat pinned is not let go ([`Self::let_go`]); its owner's
+    /// own release still gives it back, the copies ended first. A seat is pinned or not (its owner's transfer words pin
+    /// and unpin it as they pin a hybrid drafter's ring), never counted.
+    pub fn pin_seat(&mut self, seat: usize, pinned: bool) {
+        if pinned {
+            self.pinned_seats.insert(seat);
+        } else {
+            self.pinned_seats.remove(&seat);
+        }
+    }
+
+    /// **A published prefix pinned, or a pin taken off** (its image's export in flight reads its blocks and window): no
+    /// pressure takes it while pinned (a seat's mapping gives back older prefixes, a ring older windows, a room road
+    /// spare extents), and a drop or a window's forgetting asked meanwhile is done once its last pin goes.
+    pub fn pin_prefix(&mut self, handle: u64, pinned: bool) {
+        pin(&mut self.pinned_prefixes, handle, pinned);
+        if !pinned
+            && !self.pinned_prefixes.contains_key(&handle)
+            && let Some(drop) = self.deferred.remove(&handle)
+        {
+            if drop {
+                self.drop_prefix(handle);
+            } else {
+                self.forget_window(handle);
+            }
+        }
+    }
+
     /// **A prefix handle dropped**: the drafter's references on its blocks given back, and its window's ring.
     pub fn drop_prefix(&mut self, handle: u64) {
+        // (a copy in flight reads its blocks: dropped once it lands, [`Self::pin_prefix`])
+        if self.pinned_prefixes.contains_key(&handle) {
+            self.deferred.insert(handle, true);
+            return;
+        }
         self.forget_window(handle);
         if let Some(held) = self.prefixes.remove(&handle) {
             let _ = self.table.unshare(&held.blocks);
@@ -2216,6 +2307,7 @@ impl DraftContexts {
         let Some(handle) = self
             .prefixes
             .iter()
+            .filter(|(handle, _)| !self.pinned_prefixes.contains_key(*handle))
             .min_by_key(|(_, held)| held.order)
             .map(|(handle, _)| *handle)
         else {
@@ -2955,6 +3047,51 @@ mod tests {
         }
         contexts.attach(3, 10, 4096, &mut write);
         assert_eq!(contexts.held(3), Some(4096));
+    }
+
+    /// **What a copy in flight reads is pinned** (the review of `cf7e23048`, its M3): a prefix pinned keeps its window and
+    /// blocks against every pressure (its extent is no spare one, a forgetting or a drop asked meanwhile waits for the last
+    /// pin), and a seat pinned is not let go idle.
+    ///
+    /// **Mutation caught:** a pinned prefix's ring counted spare, a window forgotten or a handle dropped under its pin, a
+    /// deferred drop never done once the pin goes, or a pinned seat let go.
+    #[test]
+    fn a_copy_in_flight_pins_what_it_reads() {
+        let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
+        let mut write = no_write();
+        contexts.ring_windows(RINGS);
+        let extents = contexts.ring_extents_for(3 * RING_BLOCKS).len();
+        back_rings(&mut contexts, extents);
+        let runs = contexts.plan_append(&[(0, 0, 4096, 0)], &mut write);
+        contexts.appended(&runs);
+        assert!(contexts.publish(0, 7, 4096).is_some());
+        contexts.release(0);
+        let spare = contexts.ring_spare_extents(0);
+        assert!(!spare.is_empty());
+        // pinned twice (two exports in flight): no spare extent holds its window, nothing takes it
+        contexts.pin_prefix(7, true);
+        contexts.pin_prefix(7, true);
+        assert!(contexts.ring_spare_extents(0).len() < spare.len());
+        assert!(contexts.ring_given_back(&spare).is_err());
+        contexts.forget_window(7);
+        contexts.drop_prefix(7);
+        assert!(contexts.keeps_window(7) && contexts.image_of(7).is_some());
+        contexts.pin_prefix(7, false);
+        assert!(contexts.keeps_window(7));
+        // the last pin off: the drop asked meanwhile is done
+        contexts.pin_prefix(7, false);
+        assert!(!contexts.keeps_window(7) && contexts.image_of(7).is_none());
+        // a seat pinned past the idle passes is not let go; unpinned, it is at the next pass
+        let runs = contexts.plan_append(&[(1, 0, 23, 0)], &mut write);
+        contexts.appended(&runs);
+        contexts.pin_seat(1, true);
+        for _ in 0..2 * DRAFTER_IDLE_PASSES {
+            assert!(contexts.note_pass(&[(1, 1)], false).is_empty());
+        }
+        assert_eq!(contexts.held(1), Some(23));
+        contexts.pin_seat(1, false);
+        assert_eq!(contexts.note_pass(&[(1, 1)], false), [1]);
+        assert_eq!(contexts.held(1), None);
     }
 
     /// **A handle's image names its blocks and window, and an import adopts them so its seat drafts at once** (ADR-0054

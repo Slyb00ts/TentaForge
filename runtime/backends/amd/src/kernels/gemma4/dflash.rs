@@ -1341,6 +1341,17 @@ impl Gemma4Drafter {
         self.contexts.held(seat) == Some(positions)
     }
 
+    /// **`seat`'s context pinned while a copy in flight reads or writes it** (the shared bookkeeping's `pin_seat`).
+    pub(crate) fn pin_seat(&mut self, seat: usize, pinned: bool) {
+        self.contexts.pin_seat(seat, pinned);
+    }
+
+    /// **A published prefix pinned while its image's export reads it** (the shared bookkeeping's `pin_prefix`): a drop
+    /// asked meanwhile is done once its last pin goes.
+    pub(crate) fn pin_prefix(&mut self, handle: u64, pinned: bool) {
+        self.contexts.pin_prefix(handle, pinned);
+    }
+
     /// **A prefix handle dropped** (`drop_prefix`).
     pub(crate) fn drop_prefix(&mut self, handle: u64) {
         self.contexts.drop_prefix(handle);

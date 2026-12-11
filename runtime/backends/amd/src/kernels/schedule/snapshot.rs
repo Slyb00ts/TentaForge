@@ -999,6 +999,8 @@ impl ScheduleEngine {
         use crate::kernels::transfer::CopyDirection;
         self.end_transfer();
         let (pieces, bytes) = self.export_pieces(blocks, handle)?;
+        self.pin_drafter_prefix(handle, true);
+        self.banks_export = Some(handle);
         // every plan that wrote what the copies read has finished
         self.runner.finish_pending()?;
         self.runner.wait_behind()?;
@@ -1054,6 +1056,8 @@ impl ScheduleEngine {
             &resolve,
         )?;
         self.note_export(ticket, "prefix", &pieces, &resolve, started);
+        self.pin_drafter_prefix(handle, true);
+        self.exporting_prefixes.push((ticket, handle));
         Ok(bytes)
     }
 
@@ -1084,6 +1088,7 @@ impl ScheduleEngine {
     /// back). The banks and the jobs stay.
     pub fn end_transfer(&mut self) {
         self.transfer.end(&self.transfer_resolve());
+        self.banks_export_ended();
         if let Some(target) = self.importing.take() {
             self.pin_drafter_seat(target.index, false);
         }
@@ -1142,12 +1147,33 @@ impl ScheduleEngine {
         if let Some(drafter) = self.drafter.as_deref_mut() {
             drafter.pin_ring(seat, pinned);
         }
+        // the shared DFlash 2 drafter's context too: no idle let-go takes it while a copy reads or writes it
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.pin_seat(seat, pinned);
+        }
+    }
+
+    /// **Pins or unpins a published prefix's shared drafter part** while an export of its image reads it (the review of
+    /// `cf7e23048`, its M3): no seat's mapping, ring or room road takes its blocks or window meanwhile, and a drop asked
+    /// meanwhile is done at the unpin. Nothing on a card without the shared drafter.
+    fn pin_drafter_prefix(&mut self, handle: u64, pinned: bool) {
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.pin_prefix(handle, pinned);
+        }
     }
 
     /// **Ends an export through the banks in progress on this card**, and nothing else.
     pub fn end_export(&mut self) {
         if self.transfer.direction() == Some(crate::kernels::transfer::CopyDirection::Out) {
             self.transfer.end(&self.transfer_resolve());
+        }
+        self.banks_export_ended();
+    }
+
+    /// The export through the banks ended: its prefix's drafter part unpinned.
+    fn banks_export_ended(&mut self) {
+        if let Some(handle) = self.banks_export.take() {
+            self.pin_drafter_prefix(handle, false);
         }
     }
 
@@ -1273,6 +1299,18 @@ impl ScheduleEngine {
         Ok(())
     }
 
+    /// The job `ticket` no longer reads a prefix it exports: the prefix's drafter part unpinned.
+    fn prefix_export_ended(&mut self, ticket: u64) {
+        while let Some(at) = self
+            .exporting_prefixes
+            .iter()
+            .position(|(job, _)| *job == ticket)
+        {
+            let (_, handle) = self.exporting_prefixes.remove(at);
+            self.pin_drafter_prefix(handle, false);
+        }
+    }
+
     /// The seat-image job `ticket` no longer moves its seat: its ring unpinned.
     fn seat_move_ended(&mut self, ticket: u64) {
         if let Some(at) = self.moving_seats.iter().position(|(job, _)| *job == ticket) {
@@ -1293,6 +1331,7 @@ impl ScheduleEngine {
         let resolve = self.transfer_resolve();
         self.transfer.abandon_job(ticket, &resolve);
         self.seat_move_ended(ticket);
+        self.prefix_export_ended(ticket);
     }
 
     /// **The bytes the pool lacks for `seat` to take an image of `positions` now**, `None` where it
@@ -1780,6 +1819,7 @@ impl ScheduleEngine {
         }
         self.export_collected(ticket, progress.state);
         self.seat_move_ended(ticket);
+        self.prefix_export_ended(ticket);
         Some(progress)
     }
 

@@ -376,19 +376,18 @@ impl ScheduleEngine {
     }
 
     /// **The shared drafter's part of `seat`'s own image at `positions`** (a seat image or a park): its context from zero
-    /// and the window behind its end, every pass that wrote them run first; `None` with no drafter, a seat whose context
-    /// does not stand at `positions` whole from zero, or a wait the card refuses (the image then carries the target
-    /// alone, and the seat that takes it drafts once it has written a window).
+    /// and the window behind its end; `None` with no drafter or a seat whose context does not stand at `positions` whole
+    /// from zero (the image then carries the target alone, and the seat that takes it drafts once it has written a window).
+    ///
+    /// **Only the drafter's own work is waited** (the review of `cf7e23048`, its M2): its append in flight, the one plan
+    /// that writes a context (`Gemma4Drafter::seat_image` settles it). Every road that then copies the part out waits the
+    /// card's compute queue before its first copy (`begin_seat_stream`, `enqueue_pieces`; a park's copies are a plan of
+    /// that queue), so no chained round is drained here, inside a tier word.
     pub(super) fn shared_drafter_seat_image(
         &mut self,
         seat: usize,
         positions: usize,
     ) -> Option<tenta_pool_runtime::draft_contexts::DraftContextImage> {
-        self.shared_drafter.as_ref()?;
-        if let Err(error) = self.runner.wait_left_work() {
-            eprintln!("tenta-backend-amd shared_drafter_image_wait_failed {error}");
-            return None;
-        }
         self.shared_drafter
             .as_deref_mut()?
             .seat_image(seat)
@@ -464,11 +463,15 @@ impl ScheduleEngine {
     }
 
     /// **An image's shared drafter part of `part` bytes adopted by the empty `seat` at `positions`**: where `part` is this
-    /// drafter's part of those positions, the seat's context from zero and a ring reaching the window are mapped (every
-    /// pass queued before run first: a ring block the seat takes may have been read by one), and the answer names the
-    /// blocks the part lands in, so the seat drafts from its first row as the seat the image left would have. Anything
-    /// else (no drafter, a part of another size, a pool that cannot hold it) lets the seat's context go and answers `None`:
-    /// the part is passed over and the seat drafts once it has written a window.
+    /// drafter's part of those positions, the seat's context from zero and a ring reaching the window are mapped, and the
+    /// answer names the blocks the part lands in, so the seat drafts from its first row as the seat the image left would
+    /// have. Anything else (no drafter, a part of another size, a pool that cannot hold it) lets the seat's context go and
+    /// answers `None`: the part is passed over and the seat drafts once it has written a window.
+    ///
+    /// **Only the drafter's own work is waited** (its append in flight, `Gemma4Drafter::adopt_image`): a ring block the seat
+    /// takes may still be read by a pass queued before, and every road that writes the part waits the card's compute
+    /// queue before its first copy (`begin_seat_stream`, `enqueue_pieces`, an import chain's window, the unpark's plan on
+    /// that queue), so the copies land after it. No chained round is drained here, inside a tier word.
     pub(super) fn shared_drafter_adopt(
         &mut self,
         seat: usize,
@@ -477,11 +480,6 @@ impl ScheduleEngine {
     ) -> Option<tenta_pool_runtime::draft_contexts::DraftContextImage> {
         let drafter = self.shared_drafter.as_deref()?;
         if part == 0 || part != drafter.image_bytes(positions) {
-            self.shared_drafter_release(seat);
-            return None;
-        }
-        if let Err(error) = self.runner.wait_left_work() {
-            eprintln!("tenta-backend-amd shared_drafter_adopt_wait_failed {error}");
             self.shared_drafter_release(seat);
             return None;
         }

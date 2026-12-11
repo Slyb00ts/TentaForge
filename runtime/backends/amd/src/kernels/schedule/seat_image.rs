@@ -473,8 +473,9 @@ impl ScheduleEngine {
     ///
     /// **`state_bytes`** is the card's state part the image's header names: past this card's page,
     /// the shared drafter's part of the positions, adopted by the seat so it drafts at once and
-    /// written by the image (a part this drafter cannot take leaves the part without it, and the
-    /// header then names what this card does not take: a miss).
+    /// written by the image. A part of this drafter's size it cannot adopt now (a ring pool dry, a
+    /// verdict closed) is passed over, its bytes landing nowhere; a part of another size leaves the
+    /// part without it, and the header then names what this card does not take: a miss.
     pub(crate) fn take_seat_image(
         &mut self,
         seat: crate::kernels::chunk::Seat,
@@ -535,12 +536,25 @@ impl ScheduleEngine {
         }
         let mut part = self.part_of(positions, blocks, index)?;
         let carried = usize::try_from(state_bytes.saturating_sub(part.state_bytes)).unwrap_or(0);
-        if carried > 0
-            && let Some(image) = self.shared_drafter_adopt(index, positions, carried)
-            && let Err(error) = self.append_drafter_part(&mut part, &image)
-        {
-            self.shared_drafter_release(index);
-            eprintln!("tenta-backend-amd shared_drafter_image_refused {error}");
+        if carried > 0 {
+            let adopted = match self.shared_drafter_adopt(index, positions, carried) {
+                Some(image) => match self.append_drafter_part(&mut part, &image) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.shared_drafter_release(index);
+                        eprintln!("tenta-backend-amd shared_drafter_image_refused {error}");
+                        false
+                    }
+                },
+                None => false,
+            };
+            // **a drafter part this card cannot adopt is passed over** (the review of `cf7e23048`, its M1: a ring pool dry,
+            // a lone request's verdict closed): where the header names exactly this drafter's part of the positions, its
+            // bytes are counted in the card's state and land nowhere (no segment names them, as group 30's import and an
+            // unpark pass them over), so the image is taken and the seat drafts once it has written a window
+            if !adopted && carried == self.shared_drafter_image_bytes(positions) {
+                part.state_bytes += carried as u64;
+            }
         }
         Ok(Ok(part))
     }
