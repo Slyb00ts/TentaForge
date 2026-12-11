@@ -345,6 +345,16 @@ pub fn drafter_ring_record_bytes_by_rank(
     Ok(records)
 }
 
+/// **The bytes of the card's one budget one drafting seat's ring takes beside the mixed engine** (the shared DFlash 2
+/// drafter, every layer sliding: Qwen4-35B-A3B's): its sliding layers' keys and values over the extents a ring reaches,
+/// in the ledger's granules. `None` for every other DFlash drafter (its ring is [`drafter_ring_record_bytes_by_rank`]'s).
+#[must_use]
+pub fn shared_drafter_seat_record_bytes(
+    shape: &tenta_execution_artifact::DFlashShape,
+) -> Option<u64> {
+    crate::kernels::gemma4::dflash::Gemma4Drafter::seat_ring_record_bytes(shape)
+}
+
 /// **The host bytes this backend's DSpine drafter holds**: its codebook and the walk's two tables.
 pub fn dspine_drafter_host_bytes(
     shape: &tenta_execution_artifact::DSpineShape,

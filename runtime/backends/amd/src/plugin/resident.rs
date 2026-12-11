@@ -1926,6 +1926,18 @@ impl LoadedModel {
             ResidentEngine::Dense(engine) if report.one_budget => engine.account_cap().unwrap_or(0),
             _ => 0,
         };
+        // the verify lanes of a routed stream whole on one card (role 12): its verify shadows; none elsewhere
+        report.verify_lanes = match &self.engine {
+            ResidentEngine::Mixed(engine)
+                if !self.spanned()
+                    && !self.tensor
+                    && self.member.is_none()
+                    && self.member_link.is_none() =>
+            {
+                engine.stream_verify_lanes() as u64
+            }
+            _ => 0,
+        };
         super::precision::effective_plan(&report, &self.plan)
     }
 }
@@ -2595,6 +2607,13 @@ impl LoadedModel {
             if !adopted {
                 drafter.release(seat);
             }
+        }
+        // the mixed engine's shared DFlash 2 drafter holds no context an image gave it
+        if let ResidentEngine::Mixed(engine) = self.last_stage()
+            && !usize::try_from(positions)
+                .is_ok_and(|positions| engine.shared_drafter_holds(seat, positions))
+        {
+            engine.shared_drafter_release(seat);
         }
     }
 

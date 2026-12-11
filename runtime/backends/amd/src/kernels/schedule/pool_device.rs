@@ -1924,7 +1924,8 @@ impl AmdPoolEngine for ScheduleEngine {
     }
 
     fn spare_record_bytes(&self) -> u64 {
-        self.records().spare_record_bytes()
+        // (and the shared drafter's spare context extents, records of `P` its give-back returns)
+        self.records().spare_record_bytes() + self.shared_drafter_spare_bytes()
     }
 
     fn records_still_wanted(&self, region: Option<usize>, optional: bool) -> u64 {

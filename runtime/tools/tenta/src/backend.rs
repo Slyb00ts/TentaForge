@@ -2401,15 +2401,18 @@ pub(crate) fn pass_cost(
 
 /// **The verify rows a DFlash 2 drafter's run carries, by live requests, on `backend`'s card** over a
 /// group of `ranks` cards (`tenta_backend_amd::kernels::dflash::dflash_verify_rows`); `None` where no
-/// backend has a table (the serving policy shapes the run there).
+/// backend has a table (the serving policy shapes the run there). AMD's table was measured on the hybrid Qwen 3.8 27B
+/// (the 2026-11-11 depth sweep); a routed-stream target (Qwen4-35B-A3B) has none, so its round gate prices every round
+/// (8 clients drafted 410 t/s against 435 off under the hybrid's forced row).
 pub(crate) fn dflash_verify_rows(
     backend: Backend,
     ranks: usize,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
 ) -> Option<[usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE]> {
     match backend {
-        Backend::Amd => Some(tenta_backend_amd::kernels::dflash::dflash_verify_rows(
-            ranks,
-        )),
+        Backend::Amd if shape.stream.stream_present == 0 => Some(
+            tenta_backend_amd::kernels::dflash::dflash_verify_rows(ranks),
+        ),
         _ => None,
     }
 }
@@ -2568,7 +2571,7 @@ pub(crate) fn compose_pass_rules(
     }
     let drafter_verify_rows = match facts.drafter_table {
         DrafterTable::DSpine { devices } => dspine_verify_rows(backend, devices),
-        DrafterTable::DFlash { devices } => dflash_verify_rows(backend, devices),
+        DrafterTable::DFlash { devices } => dflash_verify_rows(backend, devices, facts.shape),
         DrafterTable::DFlashBlock => dflash_block_verify_rows(backend, facts.shape),
         DrafterTable::None => None,
     };
@@ -3351,6 +3354,11 @@ pub(crate) fn drafter_snapshot_section_bytes(backend: Backend, sizing: &DrafterS
     let DrafterSizing::DFlash(shape) = sizing else {
         return 0;
     };
+    // AMD's page carries the hybrid engine's drafter context alone: Gemma 4's drafter drafts beside a model of no
+    // snapshot, and the mixed engine's shared DFlash 2 drafter (Qwen4's) puts none in a routed stream's page
+    if backend == Backend::Amd && shape.has_layer_windows() {
+        return 0;
+    }
     let (positions, row) = if backend == Backend::Amd {
         (
             u64::try_from(tenta_backend_amd::kernels::dflash::RING_SNAPSHOT_POSITIONS)
@@ -3569,12 +3577,23 @@ pub(crate) fn serving_drafters(
     }
     // **AMD drafts Qwen 3.8 27B with DFlash 2 by default** (owner, 2026-12-09, once the round gate's adaptive verify
     // landed): on one R9700 it is level with DSpine at 32 clients and 25 % and 23 % faster at 8 and 1
-    // (`evidence/TF-P02-104/adaptive-verification-amd-20261209.md`); DSpine stays the operator's `--drafter-id`
+    // (`evidence/TF-P02-104/adaptive-verification-amd-20261209.md`); DSpine stays the operator's `--drafter-id`.
+    // **Qwen4 35B-A3B drafts with its DFlash 2 drafter beside the mixed engine's routed stream** (TF-P02-140), which
+    // hosts it whole on one card (`hosted`: a span by layers or a member attaches none, and a tensor group's attach is
+    // refused by name); the catalogue matches each drafter to its own classes alone
     if backend == Backend::Amd {
-        return &[
-            tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
-            SERVING_DEFAULT,
-        ];
+        return if hosted {
+            &[
+                tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+                tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+                SERVING_DEFAULT,
+            ]
+        } else {
+            &[
+                tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+                SERVING_DEFAULT,
+            ]
+        };
     }
     // a file whose head the backend's DSpine drafter cannot read keeps DFlash 2 ([`drafts_for_target`])
     if runs_drafter_kind(backend, DrafterKind::DSpine)
@@ -3757,14 +3776,24 @@ pub(crate) fn drafter_seat_record_bytes(
                 )
             }),
         ]),
-        (Backend::Amd, DrafterSizing::DFlash(shape)) => drafter_ring_record_bytes_by_rank(
-            DrafterRingKind::DFlash {
-                shape,
-                append_rows: prefill_chunk_tokens(),
-            },
-            1,
-        )
-        .ok(),
+        // the mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4's) maps a ring a seat, its sliding layers'
+        // extents; every other DFlash drafter its ring
+        (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+            tenta_backend_amd::plugin::capability::shared_drafter_seat_record_bytes(shape)
+                .map_or_else(
+                    || {
+                        drafter_ring_record_bytes_by_rank(
+                            DrafterRingKind::DFlash {
+                                shape,
+                                append_rows: prefill_chunk_tokens(),
+                            },
+                            1,
+                        )
+                        .ok()
+                    },
+                    |record| Some(vec![record]),
+                )
+        }
         (Backend::Amd, DrafterSizing::DSpine(shape)) => drafter_ring_record_bytes_by_rank(
             DrafterRingKind::DSpine {
                 shape,
@@ -6322,6 +6351,70 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_296_381_440);
     }
 
+    /// RadixArk's Qwen4 35B-A3B DFlash 2 drafter's shape (every layer sliding, its convolutions and its selector).
+    fn qwen4_dflash2() -> tenta_serving::dflash::DFlashShape {
+        tenta_serving::dflash::DFlashShape {
+            model_dim: 2048,
+            hidden_dim: 6144,
+            block_size: 8,
+            mask_token: 248_077,
+            target_layers: vec![19, 23, 27, 31, 35],
+            layers: 5,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: vec![Some(2047); 5],
+        }
+    }
+
+    /// **AMD offers Qwen4 35B-A3B's DFlash 2 drafter where the mixed engine hosts it, and prices it as the engine
+    /// holds it** (TF-P02-140): listed for a model hosted on one card and for no span or member; a drafting seat asks
+    /// its ring's extents (ten arenas over the three extents a ring of 136 blocks reaches, each extent charged a 2 MiB
+    /// granule), not the hybrid engine's ring; a snapshot page carries none of its context; and its fixed part is the
+    /// backend's answer through the shared tables (`capability::dflash_drafter_one_budget_bytes`).
+    ///
+    /// **Mutation caught:** the drafter left out of AMD's list or listed for a span; the seat's record taken from the
+    /// hybrid drafter's ring; a snapshot section planned for it.
+    #[test]
+    fn amd_offers_and_prices_the_qwen4_drafter() {
+        let shape = qwen4_dflash2();
+        assert!(
+            serving_drafters(Backend::Amd, &[], true)
+                .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
+        );
+        assert!(
+            !serving_drafters(Backend::Amd, &[], false)
+                .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
+        );
+        for hosted in [false, true] {
+            assert!(
+                serving_drafters(Backend::Amd, &[], hosted)
+                    .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
+            );
+        }
+        let record = drafter_seat_record_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape), None);
+        assert_eq!(record, Some(vec![10 * 3 * (2 << 20)]));
+        assert_eq!(
+            drafter_snapshot_section_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape)),
+            0
+        );
+        let (fixed, ring) = tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
+            &shape, 32, 2048, 262_144,
+        )
+        .expect("priced");
+        assert_eq!(ring, 0, "its rings are records of P, asked a seat");
+        assert!(fixed > 0 && fixed < 1 << 30, "{fixed}");
+    }
+
     /// **Qwen4 35B-A3B's DFlash 2 drafter is priced as the stream program's child allocates it** (TF-P02-140): the shared
     /// drafter's allocations beside the program's head activations, not as the hybrid engine's drafter: on a GB10 (unified) beside 2,048-row passes over a 262,144-position window, its fixed
     /// part under the one byte budget, the arenas beside a pool of seats only, and a seat's record its row's reach.
@@ -7620,6 +7713,30 @@ mod pass_rules_tests {
         }
     }
 
+    /// **AMD's DFlash 2 verify table is the hybrid's alone** (TF-P02-140): a hybrid target reads the measured row, a
+    /// routed-stream target (Qwen4-35B-A3B) none, so its round gate prices every round.
+    ///
+    /// **Mutation caught:** the table given to the stream shape too (its 8-client rounds verify whole, as served).
+    #[test]
+    fn amd_gives_its_dflash_verify_table_to_the_hybrid_alone() {
+        let shape = qwen38_27b();
+        let mut stream = shape;
+        stream.stream.stream_present = 1;
+        for (shape, tabled) in [(&shape, true), (&stream, false)] {
+            let (rules, _) = compose_pass_rules(
+                Backend::Amd,
+                hybrid(shape, DrafterTable::DFlash { devices: 1 }),
+                fixed(),
+            );
+            assert_eq!(
+                rules.drafter_verify_rows.is_some(),
+                tabled,
+                "stream_present {}",
+                shape.stream.stream_present
+            );
+        }
+    }
+
     /// **AMD packs a routed-stream model's prompt chunks on one card alone** (TF-P02-140): a call carries the mixed
     /// engine's packed pass there, and one chunk for a model without the stream block, a model whose seats rewind or a
     /// model over two cards.
@@ -8211,11 +8328,13 @@ mod pass_rules_tests {
             !serving_drafters(Backend::Nvidia, &[], false)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
-        // AMD's row stays whatever the composition
-        assert_eq!(
-            serving_drafters(Backend::Amd, &[], false),
-            serving_drafters(Backend::Amd, &[], true)
-        );
+        // AMD lists Gemma 4's drafter whatever the composition (its own test pins Qwen4's, TF-P02-140)
+        for hosted in [false, true] {
+            assert!(
+                serving_drafters(Backend::Amd, &[], hosted)
+                    .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
+            );
+        }
     }
 
     /// **The Apple GPU's row is today's**: mixed rounds refused by name, its DSpine table its own sweep's and its round

@@ -13426,7 +13426,9 @@ mod drafter_candidate_tests {
     #[test]
     fn amd_drafts_with_dspine_only_where_it_reads_the_head() {
         use crate::backend::{Backend, drafts_for_target, dspine_passed_over, serving_drafters};
-        use tenta_serving::dflash::{DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_DFLASH};
+        use tenta_serving::dflash::{
+            DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH,
+        };
         for target in [mixed_target(), mxfp4_target()] {
             let targets = std::slice::from_ref(&target);
             for kind in [DrafterKind::DSpine, DrafterKind::DFlash] {
@@ -13444,7 +13446,7 @@ mod drafter_candidate_tests {
             assert_eq!(ids.first().copied(), Some(SERVING_DEFAULT), "{target:?}");
             assert_eq!(
                 serving_drafters(Backend::Amd, targets, true),
-                &[SERVING_GEMMA4_DFLASH, SERVING_DEFAULT],
+                &[SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, SERVING_DEFAULT],
                 "{target:?}: {ids:?}"
             );
             assert_eq!(
@@ -13458,6 +13460,11 @@ mod drafter_candidate_tests {
         }
         assert_eq!(
             serving_drafters(Backend::Amd, &[], true),
+            &[SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, SERVING_DEFAULT]
+        );
+        // a span by layers or a member hosts no Qwen4 drafter (TF-P02-140)
+        assert_eq!(
+            serving_drafters(Backend::Amd, &[], false),
             &[SERVING_GEMMA4_DFLASH, SERVING_DEFAULT]
         );
         // a file DSpine does not name is not "passed over": it never was DSpine's

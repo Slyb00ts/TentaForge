@@ -14282,6 +14282,10 @@ impl ScheduleEngine {
         if let Some(drafter) = self.drafter.as_deref_mut() {
             drafter.truncate(region, positions);
         }
+        // a seat cut to nothing gives its shared drafter context back (a recurrent seat is cut to nothing or not at all)
+        if positions == 0 {
+            self.shared_drafter_release(region);
+        }
         if let Some(slot) = self.prefetched.get_mut(region) {
             *slot = None;
         }
@@ -17550,6 +17554,24 @@ impl ScheduleEngine {
             && (self.drafter.is_some() || self.group_drafts || self.verifies_asked)
     }
 
+    /// **The verify lanes a routed stream whole on this card holds** (`verify-lanes`, ADR-0050 amendment of 2026-10-28):
+    /// its verify shadows, the most seats a verify word carries runs of more than one row for (a seat past them is the
+    /// verify's own `BUSY`); zero for every other model, which answers no lanes and verifies as it did. A routed stream's
+    /// seat reads side rows, and the host verifies such a model only where its plan answers lanes
+    /// (`side_reading_model_verifies`): this one verifies its seats over their shadows (`25cf338ed`).
+    #[must_use]
+    pub(crate) fn stream_verify_lanes(&self) -> usize {
+        if self.stream.is_none()
+            || self.tensor.is_some()
+            || self.stage.is_some()
+            || self.verify_rows == 0
+            || self.recurrent_layers == 0
+        {
+            return 0;
+        }
+        self.state_pages.shadow_slots()
+    }
+
     /// **Whether `seat` finds no verify shadow the one byte budget can back now** (the memory
     /// contract's C2.3, asked on every card by the draft word before it proposes): a seat that holds
     /// a backed shadow, or whose shadow a backed record can be now ([`Self::back_record`]), answers
@@ -17682,6 +17704,10 @@ impl ScheduleEngine {
                 device: &mut pool_device::EngineRecords::new(self),
             },
         )?;
+        drop(records);
+        // the shared drafter's context extents no block or ring holds (records of `P`, as Gemma 4's are on the dense
+        // engine)
+        self.give_back_shared_drafter_extents()?;
         // the records given back settle once the card has retired them (a give-back of no slot)
         let context = self.runner.context().clone();
         self.working.state_records.give_back(&context, &[])

@@ -67,6 +67,9 @@ pub(crate) fn capability_rows() -> Vec<Row> {
             crate::kernels::working::CHUNK_TOKENS as u64,
             crate::kernels::working::longest_pass() as u64,
         ),
+        // `verify-lanes` (ADR-0050 amendment of 2026-10-28): the verify shadows the mixed engine holds for a routed stream
+        // whole on one card, answered in the effective plan alone (`ModelReport::verify_lanes`); no plan sizes them
+        Row::native(role::VERIFY_LANES),
         // a DSpine drafter of a group of two or four split over the group's cards (TF-P02-104 S4)
         Row::native(role::DRAFTER_SPLIT).with_parameter(0, 1),
         // how the pool is accounted: 1 is the one byte budget for everything a sequence holds, the
@@ -692,6 +695,8 @@ fn planned_answer(
         ),
         // a tier of no byte, another encoding, an unnamed seal or a third parameter is no spelling
         role::KV_DISK_STORE => Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED),
+        // the lanes are the engine's verify shadows, cut with its pool: a plan sizes none (a REQUIRED entry is refused)
+        role::VERIFY_LANES => Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED),
         _ => {
             if row.computes(entry.encoding) && entry.parameters == [0; 4] {
                 Role::answer(entry, entry.encoding, [0; 4], Role::REASON_HONOURED)
@@ -745,6 +750,11 @@ pub(crate) struct ModelReport {
     /// **Whether the prompt's attention is exact whatever the prompt part** (Gemma 4's engine where its FP8 prompt
     /// narrows the weights' products alone: a half-precision cache, or a tensor group's rank): set by the model.
     pub attention_exact: bool,
+    /// **The verify lanes the model's engine holds** (`verify-lanes`, ADR-0050 amendment of 2026-10-28): the verify
+    /// shadows of the mixed engine serving a routed stream whole on one card, which the host gates a side-reading model's
+    /// verify on (`side_reading_model_verifies`); zero answers no entry, so every other model verifies as it did, the
+    /// host limiting no round to lanes: set by the model.
+    pub verify_lanes: u64,
 }
 
 impl ModelReport {
@@ -781,6 +791,7 @@ impl ModelReport {
             cache,
             pass,
             attention_exact: false,
+            verify_lanes: 0,
         }
     }
 }
@@ -890,6 +901,8 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
         .filter(|row| row.role != role::LONE_DECODE_ROW || precision.lone_decode_row)
         // the split delta rule is answered only where the plan named it and the load runs it (role 25)
         .filter(|row| row.role != role::DELTA_RULE_PRODUCT || precision.delta_split)
+        // the verify lanes only where the engine holds them (role 12)
+        .filter(|row| row.role != role::VERIFY_LANES || report.verify_lanes > 0)
         .map(|row| {
             let asked = plan.iter().find(|entry| entry.role == row.role).copied();
             let base = asked.unwrap_or(Role {
@@ -1062,6 +1075,11 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                     };
                     Role::answer(&base, Role::NATIVE, rows, reason)
                 }
+                role::VERIFY_LANES => settle(
+                    Role::NATIVE,
+                    [report.verify_lanes, 0, 0, 0],
+                    Role::REASON_NOT_COMPUTED,
+                ),
                 role::DRAFTER_SPLIT => settle(
                     Role::NATIVE,
                     [u64::from(report.drafter_split), 0, 0, 0],
@@ -1641,6 +1659,41 @@ mod tests {
         assert!(!row(role::DECODE_ACTIVATION).computes(MXFP4));
         assert!(row(role::KV_CACHE_KEY).computes(FP16) && row(role::KV_CACHE_KEY).computes(72));
         assert!(row(role::TENSOR_PARALLEL_EXCHANGE).computes(FP8_E4M3));
+    }
+
+    /// **The verify lanes are answered only where the engine holds them** (ADR-0050 amendment of 2026-10-28): the effective
+    /// plan names `verify-lanes` with the engine's shadows in `parameters[0]`, and no entry where it holds none (every model
+    /// but a routed stream whole on one card, which then verifies as it did); a plan sizes no lanes, so an entry asked is
+    /// not computed and a REQUIRED one refused.
+    ///
+    /// **Mutation caught:** the row filtered out (a Qwen4 seat never verifies), answered for a model of no lanes (the host
+    /// would limit a hybrid's rounds), or the lanes left out of the answer.
+    #[test]
+    fn the_verify_lanes_are_answered_where_the_engine_holds_them() {
+        let lanes = |verify_lanes: u64| {
+            let mut report = ModelReport::of(
+                ModelPrecision::EXACT,
+                &[(None, None)],
+                CacheStreams::HALF,
+                256,
+            );
+            report.verify_lanes = verify_lanes;
+            effective_plan(&report, &[])
+                .into_iter()
+                .find(|entry| entry.role == role::VERIFY_LANES)
+        };
+        assert!(lanes(0).is_none());
+        let answered = lanes(32).expect("the entry");
+        assert_eq!(answered.parameters, [32, 0, 0, 0]);
+        assert_eq!(answered.encoding, Role::NATIVE);
+        assert_eq!(answered.requirement, Role::UNNAMED);
+        let asked = |requirement| Role {
+            parameters: [8, 0, 0, 0],
+            ..request(role::VERIFY_LANES, requirement, Role::NATIVE)
+        };
+        let (_, answers) = resolve_plan(&[asked(Role::PREFERRED)], None).expect("resolved");
+        assert!(!answers[0].honoured());
+        assert!(resolve_plan(&[asked(Role::REQUIRED)], None).is_err());
     }
 
     /// **The W4A4 model's declared default resolves to the S21 modes**: FP8 products, the MXFP4

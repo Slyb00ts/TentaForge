@@ -119,8 +119,9 @@ impl ScheduleEngine {
     }
 
     /// **The copy of layer `layer`'s attention read into the drafter's tap** (`read`: the `count` rows of `x` the read
-    /// left), where layer `layer - 1` is a tap; a cut pass's into its own capture. Nothing elsewhere, or for a pass wider
-    /// than the capture (its seats then append nothing and draft nothing until they start again).
+    /// left), where layer `layer - 1` is a tap; a cut pass's into its own capture. Nothing elsewhere. A pass wider than the
+    /// capture copies the capture's rows: its rows past them are padding where its real rows fit, and where they do not
+    /// its seats let their contexts go at the append ([`Self::shared_drafter_append`]).
     pub(super) fn shared_drafter_tap(
         &self,
         layer: usize,
@@ -130,12 +131,20 @@ impl ScheduleEngine {
     ) -> Option<Dispatch> {
         let drafter = self.shared_drafter.as_deref()?;
         let (slot, rows) = drafter.pass_tap(layer.checked_sub(1)?, cut)?;
-        (count <= rows).then(|| copy_dispatch(slot, read, count * self.shape.hidden * 4, true))
+        Some(copy_dispatch(
+            slot,
+            read,
+            count.min(rows) * self.shape.hidden * 4,
+            true,
+        ))
     }
 
     /// **The drafter's append of the pass's real rows**, queued behind the pass: each run of a seat's consecutive rows
-    /// continues its context (a run from position zero starts it). A pass the drafter cannot follow leaves its seats
-    /// drafting nothing until they start again; the target's pass is not refused for it.
+    /// continues its context (a run from position zero starts it). **A seat whose append cannot be planned lets its
+    /// context go**: a pass wider than the capture, a budget that maps no extent for its blocks or ring (the shared
+    /// `DraftContexts::plan_append` forgets it), or an append the image's planes refuse. Its ring and blocks go back, and
+    /// it drafts nothing (its draft is the empty answer, so it steps plain and its text is the same) until a run from
+    /// position zero starts it again; the target's pass is never refused for it.
     pub(super) fn shared_drafter_append(
         &mut self,
         pass: Pass<'_>,
@@ -149,6 +158,13 @@ impl ScheduleEngine {
             .into_iter()
             .map(|run| (run.seat, run.first, run.length, run.row))
             .collect();
+        // (no tap was copied for a pass past the capture: its seats' contexts cannot continue)
+        if !drafter.captures_pass(real) {
+            for (seat, ..) in runs {
+                drafter.release(seat);
+            }
+            return Vec::new();
+        }
         match drafter.pass_append(&runs, cut) {
             Ok(plan) => plan,
             Err(error) => {
@@ -159,6 +175,48 @@ impl ScheduleEngine {
                 Vec::new()
             }
         }
+    }
+
+    /// **`seat` lets its drafter context go** (a cut to nothing, a release, an image imported into it): its ring and
+    /// blocks go back to the drafter's free lists, and the extents that leaves spare are the room roads' to give back
+    /// ([`Self::give_back_shared_drafter_extents`]), as Gemma 4's are on the dense engine. The seat drafts nothing until a
+    /// run from position zero starts it again.
+    pub(crate) fn shared_drafter_release(&mut self, seat: usize) {
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.release(seat);
+        }
+    }
+
+    /// **Whether the shared drafter keeps `seat`'s context at exactly `positions`** (an image's drafter part adopted);
+    /// `false` with no drafter.
+    pub(crate) fn shared_drafter_holds(&self, seat: usize, positions: usize) -> bool {
+        self.shared_drafter
+            .as_deref()
+            .is_some_and(|drafter| drafter.holds_context_at(seat, positions))
+    }
+
+    /// The bytes of `P` the shared drafter's backed context extents no block or ring holds take (a room road's to give).
+    pub(super) fn shared_drafter_spare_bytes(&self) -> u64 {
+        self.shared_drafter
+            .as_deref()
+            .map_or(0, Gemma4Drafter::spare_context_bytes)
+    }
+
+    /// **The shared drafter's context extents no block or ring holds, given back** (beside the engine's spare records, the
+    /// card's queue waited first: a pass queued before may still write a ring let go since): the bytes they held.
+    ///
+    /// # Errors
+    /// A wait the card refuses.
+    pub(super) fn give_back_shared_drafter_extents(&mut self) -> io::Result<u64> {
+        let bytes = self.shared_drafter_spare_bytes();
+        if bytes == 0 {
+            return Ok(0);
+        }
+        self.runner.wait_behind()?;
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.give_back_spare_extents(0);
+        }
+        Ok(bytes)
     }
 
     /// **A verify's commit on the shared drafter**: `seat` keeps `positions` of its context.

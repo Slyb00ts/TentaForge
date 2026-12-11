@@ -422,6 +422,25 @@ impl Gemma4Drafter {
             + runner)
     }
 
+    /// **The bytes of `P` one drafting seat's ring takes on the mixed engine** (the ring rule of 2026-11-19: what a request
+    /// that may draft asks room for beside its promise): every sliding layer's keys and values over the extents a ring of
+    /// [`RING_BLOCKS`] blocks reaches, each extent charged in the ledger's whole granules as [`Self::map_extent`] maps it.
+    /// `None` for a drafter that is not the mixed engine's ([`stream_geometry`]: Gemma 4's contexts are promised with
+    /// their seat's blocks on the dense engine).
+    #[must_use]
+    pub(crate) fn seat_ring_record_bytes(shape: &DFlashShape) -> Option<u64> {
+        if !stream_geometry(shape) {
+            return None;
+        }
+        let arenas = 2 * shape
+            .windows
+            .iter()
+            .filter(|window| window.is_some())
+            .count();
+        let extents = RING_BLOCKS.div_ceil(CONTEXT_EXTENT_BLOCKS);
+        Some(arenas as u64 * extents as u64 * granule_bytes(extent_bytes(shape.kv_width())))
+    }
+
     /// **The bytes its context pool takes backed whole**: every extent of every layer's keys and values (beside a target
     /// that backs its own pool whole at the cut, where no extent is a record of `P`).
     /// A drafter whose every layer slides (the mixed engine's) attaches only beside a target under one budget, where
