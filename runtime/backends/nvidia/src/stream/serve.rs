@@ -115,6 +115,51 @@ impl StepEngine for NvidiaStreamEngine {
         NvidiaStreamEngine::stage_side_rows(self, rows)
     }
 
+    fn chain_supported(&self) -> bool {
+        self.chains()
+    }
+
+    fn chain_would_drain(&self, rows: &[StepRow]) -> bool {
+        self.chain_drains(rows)
+    }
+
+    fn submit_greedy(
+        &mut self,
+        rows: &[StepRow],
+        chain: Option<crate::engine::ChainPlan>,
+        slot: usize,
+    ) -> Result<crate::engine::CardStepFlight, EngineError> {
+        self.chain_submit(rows, chain.as_ref(), slot)
+    }
+
+    fn collect_greedy(
+        &self,
+        flight: &crate::engine::CardStepFlight,
+        slot: usize,
+    ) -> Result<Vec<[u32; 4]>, EngineError> {
+        self.chain_collect(flight, slot)
+    }
+
+    fn step_done(&self, flight: &crate::engine::CardStepFlight) -> Result<bool, EngineError> {
+        flight.is_complete().map_err(crate::engine::fail)
+    }
+
+    fn reads_side_rows(&self) -> bool {
+        true
+    }
+
+    fn chains_behind(&self) -> bool {
+        NvidiaStreamEngine::chains_behind(self)
+    }
+
+    fn stage_side_rows_behind(
+        &mut self,
+        keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), EngineError> {
+        self.chain_stage_behind(keys, rows)
+    }
+
     fn state_pages_missing(&self, seats: &[usize]) -> usize {
         self.pages_missing(seats)
     }
@@ -440,8 +485,8 @@ impl StepEngine for NvidiaStreamEngine {
     }
 
     /// A seat's shadow page under the one budget (a record of `P`, taken at a verify and given back at its commit).
-    fn one_budget_verify_record(&self) -> u64 {
-        self.verify_shadow_record()
+    fn one_budget_shadow_record(&self) -> u64 {
+        self.shadow_record()
     }
 
     /// **A shared DFlash 2 drafter** (Qwen4's, `stream::dflash`) attaches as the program's child; any other is refused by

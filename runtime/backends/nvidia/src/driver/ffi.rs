@@ -3157,6 +3157,54 @@ impl PinnedBuffer {
     }
 }
 
+impl PinnedBuffer {
+    /// **Stores `value` in the four bytes at `offset` after every write before it** (a release store: a card that reads
+    /// the word at `value` reads every byte the host wrote before it, as [`Stream::wait_word_at_least`] does).
+    ///
+    /// # Errors
+    /// A word that leaves the buffer or is not four-byte aligned.
+    pub fn store_word_release(&mut self, offset: usize, value: u32) -> Result<(), DriverError> {
+        if offset.checked_add(4).is_none_or(|end| end > self.bytes) || !offset.is_multiple_of(4) {
+            return Err(refusal(
+                "store_word_release",
+                "a word that leaves the pinned buffer or is unaligned",
+            ));
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: four aligned bytes inside the live allocation this value owns exclusively (`&mut self`).
+        unsafe {
+            self.pointer
+                .cast::<u8>()
+                .add(offset)
+                .cast::<u32>()
+                .write_volatile(value);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Stream {
+    /// **Queues a wait for the mapped host word at device address `word` to read at least `value`**
+    /// (`cuStreamWaitValue32`, a wrapping compare): what is queued after it runs once the host stores the word
+    /// ([`PinnedBuffer::store_word_release`]). Only on a card whose open-time probe passed ([`Card::stream_wait_gate`]).
+    ///
+    /// # Errors
+    /// A driver refusal (nothing queued).
+    pub fn wait_word_at_least(&self, word: u64, value: u32) -> Result<(), DriverError> {
+        self.card.bind()?;
+        // SAFETY: a live stream and a mapped host word's device address the caller keeps allocated while the wait stands.
+        self.card.driver.check("cuStreamWaitValue32", unsafe {
+            (self.card.driver.entries.stream_wait_value32)(
+                self.handle,
+                word,
+                value,
+                CU_STREAM_WAIT_VALUE_GEQ,
+            )
+        })
+    }
+}
+
 /// **Pinned chunks as host memory** (the key/value disk tier's queue over the host store, `engine::deep_store`): the shared copy queue reads (a sink) and writes (a rise): each
 /// chunk's first byte with its allocation's write access, and its bytes.
 pub(crate) struct PinnedPlaces {

@@ -802,6 +802,30 @@ pub(crate) trait StepEngine {
     ) -> Result<(), EngineError> {
         Err(EngineError("this model's step reads no side rows".into()))
     }
+    /// **Whether this engine's steps read the host's side rows** (ABI 78: a routed-stream model's n-gram rows).
+    fn reads_side_rows(&self) -> bool {
+        false
+    }
+    /// **Whether a chained round of this engine may read its tokens from the round before** (ABI 79, `side-rows-behind`):
+    /// its side rows land behind it by [`Self::stage_side_rows_behind`]. A side-reading engine that answers `false` is
+    /// given every token.
+    fn chains_behind(&self) -> bool {
+        false
+    }
+    /// **The side rows of the chained round waiting behind** (ABI 79): `keys` one a step of the round in its order (the
+    /// shared book's, `None` for a step whose source pick was no token), `rows` the rows the host read for them.
+    ///
+    /// # Errors
+    /// No round waiting, keys or rows that are not its, or a driver refusal.
+    fn stage_side_rows_behind(
+        &mut self,
+        _keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+        _rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), EngineError> {
+        Err(EngineError(
+            "this engine stages no side rows behind a round".into(),
+        ))
+    }
     /// How many of `seats` would take a state page they do not hold yet.
     fn state_pages_missing(&self, _seats: &[usize]) -> usize {
         0
@@ -846,9 +870,9 @@ pub(crate) trait StepEngine {
     fn prompt_cut_grid(&self) -> u64 {
         0
     }
-    /// The bytes one seat's verify lane takes as a record of `P` (zero where the lanes are no records, and in every mode
-    /// but the one budget).
-    fn one_budget_verify_record(&self) -> u64 {
+    /// The bytes one seat's shadow takes as a record of `P`: a verify lane's, or the page a cut prompt chunk walks its
+    /// record in (zero where neither is a record, and in every mode but the one budget).
+    fn one_budget_shadow_record(&self) -> u64 {
         0
     }
     /// The bytes one seat's ring of a drafter of `shape` would take as a record of `P` (zero outside the one budget).
@@ -1363,7 +1387,7 @@ impl StepEngine for Engine {
         self.dflash_one_ring_record_bytes()
     }
 
-    fn one_budget_verify_record(&self) -> u64 {
+    fn one_budget_shadow_record(&self) -> u64 {
         self.verify_lane_record()
     }
 
@@ -2626,7 +2650,7 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **The card `p` backs one request of blocks of `block_bytes`** beside the seal's records, one seat's own (its page,
-    /// its drafter `ring`, its verify lane) and the slack, at most the table's card
+    /// its drafter `ring`, its shadow: a verify lane or a prompt cut's page) and the slack, at most the table's card
     /// ([`crate::engine::tier_store::tier_card_blocks`]).
     fn tier_card_under(&self, p: u64, block_bytes: u64, ring: u64) -> usize {
         crate::engine::tier_store::tier_card_blocks(
@@ -2636,7 +2660,7 @@ impl<E: StepEngine> ServedModel<E> {
                 crate::engine::tier_store::one_seat_records(
                     self.engine.state_page_bytes(),
                     ring,
-                    self.engine.one_budget_verify_record(),
+                    self.engine.one_budget_shadow_record(),
                 ),
                 self.engine.one_budget_fixed_slack(),
             ),
@@ -2647,7 +2671,7 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// **Holds the store that is the tier to one region at a time** (decision 9, `BlockTable::hold_the_store_for_one_region`)
     /// over the card the pool's budget can ever back ([`crate::engine::tier_store::tier_card_blocks`]: `P` beside the
-    /// records the seal holds whole, one seat's own records (its state page, its drafter ring, its verify lane where
+    /// records the seal holds whole, one seat's own records (its state page, its drafter ring, its shadow where
     /// that is a record) and the arenas' slack, at most the table's card). **The tiered request's floor is the spill
     /// rule's keep tail** ([`crate::engine::tier_store::tier_floor_blocks`]): what it holds on the
     /// card above it gives way to the requests the card holds. **A drafter attaches after the seal**, so its ring reads
@@ -6788,7 +6812,7 @@ mod tests {
             }
         }
 
-        fn one_budget_verify_record(&self) -> u64 {
+        fn one_budget_shadow_record(&self) -> u64 {
             self.one_verify_record
         }
 

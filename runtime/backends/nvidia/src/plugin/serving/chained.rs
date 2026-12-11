@@ -169,7 +169,8 @@ impl<E: StepEngine> ServedModel<E> {
         steps: &[ChainedStepRepr],
     ) -> NvidiaResult<()> {
         // a model that never chains is told so in its own words: only a live step is a wait the contract names
-        if !self.can_defer() || !self.engine.chain_supported() {
+        // (every engine that chains defers a step but the Stream engine, whose plain passes stay synchronous)
+        if self.images.is_some() || !self.engine.chain_supported() {
             return Err(NvidiaRefusal::StepInFlight(
                 "this model cannot take a chained step",
             ));
@@ -259,6 +260,18 @@ impl<E: StepEngine> ServedModel<E> {
                 "a seat with a ring drains its chain once a block",
             ));
         }
+        // **a side-reading round that reads the previous picks takes its side rows behind it** (ABI 79): every step reads
+        // one, on an engine that waits for them; any other such round is given its tokens (a declined enqueue runs that
+        // road on the host)
+        let behind = asks.iter().any(|ask| ask.previous) && self.engine.chains_behind();
+        if asks.iter().any(|ask| ask.previous)
+            && self.engine.reads_side_rows()
+            && (!behind || !asks.iter().all(|ask| ask.previous))
+        {
+            return Err(NvidiaRefusal::StepInFlight(
+                "a side-reading round is given its tokens",
+            ));
+        }
         // admitted: the settle before the first effect (the pool's blocks mapped)
         self.settle_before_enqueue();
         let pool = chained_pool_refusal;
@@ -330,7 +343,36 @@ impl<E: StepEngine> ServedModel<E> {
                 started,
             }),
         );
+        if behind {
+            // a settle leaves it on the card until its side rows are staged behind it
+            self.chained.rounds.await_side_rows(key);
+        }
         self.chained.pick_slots.push_back((key, pick_slot));
+        Ok(())
+    }
+
+    /// **`stage_side_rows_behind`** (ABI 79, group 50): the side rows of the oldest live chained round, which waits on
+    /// the card for them, keyed by the picks the host collected (the shared book's keys,
+    /// [`ChainedRounds::side_rows_behind`]); admitted whole before any effect, the round then released.
+    ///
+    /// # Errors
+    /// A ticket that is not the oldest live round waiting for its rows, rows that are not its keys (`INVALID`), or the
+    /// engine's refusal.
+    pub(crate) fn stage_side_rows_behind(
+        &mut self,
+        ticket: u64,
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> NvidiaResult<()> {
+        let keys = self.chained.rounds.side_rows_behind(ticket)?;
+        if !tenta_pool_runtime::side_rows::rows_are_the_keys(&keys, rows) {
+            return Err(NvidiaRefusal::MalformedStruct(
+                "side rows behind a chained round that are not its rows",
+            ));
+        }
+        self.engine
+            .stage_side_rows_behind(&keys, rows)
+            .map_err(engine_failed("engine-stage-side-rows-behind"))?;
+        self.chained.rounds.mark_staged_behind(ticket);
         Ok(())
     }
 

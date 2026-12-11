@@ -2124,19 +2124,25 @@ impl SharedPrefixes {
         candidates
     }
 
-    /// **The positions no handle but `handles` holds, and which of `handles` hold them**, less what the seats' paths in
-    /// `mapped` reach ([`BlockRadix::held_only_by`]): what giving them back together frees,
-    /// where no one of them is the last holder of a conversation's earlier turns.
+    /// **A chain weighing over this tree** whose seats' paths are `mapped` (`BlockRadix::weigh_chain`): what giving a
+    /// chain of handles back together frees, where no one of them is the last holder of a conversation's earlier turns,
+    /// grown one handle at a time by [`Self::weigh_into`].
     #[must_use]
-    pub fn held_only_by(
+    pub fn weigh_chain(
         &self,
-        handles: &std::collections::BTreeSet<u64>,
         mapped: &[((PrefixScope, BlockKey), &[u32])],
-    ) -> (usize, std::collections::BTreeSet<u64>) {
+    ) -> tenta_cache::ChainWeighing {
         let mapped: Vec<(&(PrefixScope, BlockKey), &[u32])> =
             mapped.iter().map(|(key, tokens)| (key, *tokens)).collect();
-        let (blocks, holders) = self.tree.held_only_by(handles, &mapped);
-        (blocks.saturating_mul(self.tree.block_tokens()), holders)
+        self.tree.weigh_chain(&mapped)
+    }
+
+    /// **`handle` joins `weighing`'s chain**: the positions no handle but the chain's holds now, less what the seats'
+    /// paths reach (`BlockRadix::weigh_into`).
+    pub fn weigh_into(&self, weighing: &mut tenta_cache::ChainWeighing, handle: u64) -> usize {
+        self.tree
+            .weigh_into(weighing, handle)
+            .saturating_mul(self.tree.block_tokens())
     }
 
     /// **`handle` was published from the seat `slot`** (TF-P02-120b): the seat shares the handle's

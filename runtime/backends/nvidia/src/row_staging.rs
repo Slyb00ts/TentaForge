@@ -144,6 +144,14 @@ impl RowStaging {
         Ok(())
     }
 
+    /// Whether `bytes` more fit the current region after what this epoch put.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        self.used
+            .next_multiple_of(ALIGN)
+            .checked_add(bytes)
+            .is_some_and(|end| end <= self.regions[self.epoch & 1].len())
+    }
+
     /// Ends the uploads made so far: records the fence behind their copies on `stream`.
     ///
     /// # Errors

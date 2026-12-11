@@ -240,10 +240,11 @@ impl NvidiaStreamEngine {
             .ok_or_else(|| EngineError("verification is not enabled".into()))
     }
 
-    /// The bytes a seat's verify shadow takes as a record of `P` (a page), zero before [`Self::enable_verify`] and outside
-    /// the one budget.
-    pub(crate) fn verify_shadow_record(&self) -> u64 {
-        if self.verify.is_some() && self.is_one_budget() {
+    /// **The bytes a seat's shadow takes as a record of `P`** (a page): a verify lane's once [`Self::enable_verify`] ran,
+    /// or the page a cut prompt chunk walks its record in (ABI 80, `stream::cut`, the one budget's); zero outside the one
+    /// budget. A seat holds one shadow at most, a verify run's or a cut's.
+    pub(crate) fn shadow_record(&self) -> u64 {
+        if self.is_one_budget() && (self.verify.is_some() || self.cut_kept.is_some()) {
             self.snapshot_bytes()
         } else {
             0
@@ -459,6 +460,11 @@ impl NvidiaStreamEngine {
         }
         // the drafter appends every verify row behind the pass and keeps of each run what its commit keeps
         self.drafter_follow(&rows)
+    }
+
+    /// Whether a verify run waits for its commit.
+    pub(crate) fn verify_pending(&self) -> bool {
+        self.verify.as_ref().is_some_and(|v| !v.pending.is_empty())
     }
 
     /// The shadows free by count.

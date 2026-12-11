@@ -19,7 +19,7 @@
 //! layer over the same bits.
 //!
 //! **Between segments** inside a pass the residual stream (every branch of every row) and the seat table the pass read
-//! are copied into buffers of their own ([`super::Buffers::cut_stream`], [`super::Buffers::cut_table`]) at their exact
+//! are copied into buffers of their own ([`CutKept`], allocated under the one budget only) at their exact
 //! bytes, the pending write of the segment's last layer launched first (the next read's fused write and norm are the
 //! same bits as the two launched in turn). The rows' ids, positions, lengths, the seat arrays and the staged n-gram rows
 //! are the host's, written again at the next segment. A pass's end ends its segment; the next pass is written whole
@@ -47,6 +47,51 @@ use super::{NvidiaStreamEngine, R};
 /// priced by nothing else), none outside it, where every pass runs whole.
 pub(crate) const fn cut_pages(one_budget: bool) -> usize {
     if one_budget { 1 } else { 0 }
+}
+
+/// **The bytes of a cut pass's kept stream and table** (the floor's rows: every branch of the stream, every block of the
+/// table), in [`CutKept::new`]'s order; none outside the one budget, where no pass is cut.
+pub(crate) fn cut_sizes(
+    shape: &super::StreamEngineShape,
+    limits: &crate::engine::EngineLimits,
+    one_budget: bool,
+) -> Vec<u64> {
+    if !one_budget {
+        return Vec::new();
+    }
+    let floor = limits.max_rows.min(super::STREAM_MAX_ROWS) as u64;
+    vec![
+        floor * u64::from(shape.stream_width()) * 4,
+        floor * limits.max_blocks as u64 * 4,
+    ]
+}
+
+/// **A cut pass's stream and table kept between its segments** (ABI 80).
+pub(crate) struct CutKept {
+    stream: crate::driver::DeviceBuffer,
+    table: crate::driver::DeviceBuffer,
+}
+
+impl CutKept {
+    /// The two buffers of [`cut_sizes`], `None` outside the one budget.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn new(
+        card: &std::sync::Arc<crate::driver::Card>,
+        shape: &super::StreamEngineShape,
+        limits: &crate::engine::EngineLimits,
+        one_budget: bool,
+    ) -> R<Option<Self>> {
+        let sizes = cut_sizes(shape, limits, one_budget);
+        let [stream, table] = sizes.as_slice() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            stream: crate::engine::zeros(card, *stream as usize)?,
+            table: crate::engine::zeros(card, *table as usize)?,
+        }))
+    }
 }
 
 /// **The share of the layers a first segment runs** before a segment was timed: an eighth, as AMD's and the Apple GPU's.
@@ -102,13 +147,14 @@ impl NvidiaStreamEngine {
     /// **Whether this engine cuts a lone prompt chunk** (ABI 80): no drafter follows its passes (a drafter's taps are
     /// captured inside the pass, a slot a pass).
     pub(crate) fn cuts_prompt_passes(&self) -> bool {
-        self.drafter.is_none()
+        self.drafter.is_none() && self.cut_kept.is_some()
     }
 
     /// **One budgeted prompt chunk of one seat's `rows`** in passes of `pass_rows` (the call's lone chunk; `head` where
     /// its last row is read): the call's cut goes on where it holds one of the same key, a new chunk starts otherwise.
-    /// Each segment runs the layers the last segment's time a layer puts within `budget` (at least one), never past its
-    /// pass's end; a chunk whose last pass reaches its last layer ends as the uncut road does and answers
+    /// Each segment runs the layers the last segment's time a layer puts within what is left of `budget` (at least one),
+    /// never past its pass's end; at a pass's end the call goes on into the next pass while a layer's time is left. A
+    /// chunk whose last pass reaches its last layer ends as the uncut road does and answers
     /// [`CutStep::Ran`]. A chunk with no shadow page to walk in runs whole, its passes in order.
     ///
     /// # Errors
@@ -170,11 +216,30 @@ impl NvidiaStreamEngine {
                 return Err(error);
             }
         }
-        let segment = self.cut_segment(budget);
-        if segment.is_err() {
-            self.drop_cut();
+        // a pass's end within the budget goes on into the next pass while a layer's time is left, so a segment ends at a
+        // pass's end only where the budget does
+        let started = Instant::now();
+        loop {
+            let left = budget.saturating_sub(started.elapsed());
+            match self.cut_segment(left) {
+                Err(error) => {
+                    self.drop_cut();
+                    return Err(error);
+                }
+                Ok(CutStep::Ran) => return Ok(CutStep::Ran),
+                Ok(CutStep::Cut) => {
+                    let at_a_pass_start = self
+                        .held_cut()
+                        .as_ref()
+                        .is_some_and(|cut| cut.shape.is_none());
+                    let left = budget.saturating_sub(started.elapsed());
+                    let layer = self.cut_layer_time.unwrap_or(Duration::MAX);
+                    if !(at_a_pass_start && left >= layer) {
+                        return Ok(CutStep::Cut);
+                    }
+                }
+            }
         }
-        segment
     }
 
     /// **Gives up the cut that walks any of `seats`** (ABI 80): a word moved the seat.
@@ -265,6 +330,13 @@ impl NvidiaStreamEngine {
         )
     }
 
+    /// The kept stream and table (the one budget's; a cut is never started without them).
+    fn kept(&self) -> R<&CutKept> {
+        self.cut_kept
+            .as_ref()
+            .ok_or_else(|| EngineError("a prompt pass cut outside the one budget".into()))
+    }
+
     /// **A device copy of `bytes` from the start of `from` to the start of `to`** on the engine's stream.
     fn copy_kept(
         &self,
@@ -306,8 +378,9 @@ impl NvidiaStreamEngine {
         put_words(&b.pages, &pages)?;
         put_words(&b.starts, &le_words(std::iter::once(0)))?;
         put_words(&b.counts, &le_words(std::iter::once(shape.m)))?;
-        self.copy_kept(&b.cut_stream, &b.stream, stream)?;
-        self.copy_kept(&b.cut_table, &b.table, table)?;
+        let kept = self.kept()?;
+        self.copy_kept(&kept.stream, &b.stream, stream)?;
+        self.copy_kept(&kept.table, &b.table, table)?;
         Ok(cut)
     }
 
@@ -358,8 +431,9 @@ impl NvidiaStreamEngine {
                 self.write_pending(&shape, written)?;
                 let (stream, table) = self.kept_bytes(&shape);
                 let b = &self.buffers;
-                self.copy_kept(&b.stream, &b.cut_stream, stream)?;
-                self.copy_kept(&b.table, &b.cut_table, table)?;
+                let kept = self.kept()?;
+                self.copy_kept(&b.stream, &kept.stream, stream)?;
+                self.copy_kept(&b.table, &kept.table, table)?;
             }
             self.stream.synchronize().map_err(fail)
         })();

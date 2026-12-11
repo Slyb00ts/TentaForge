@@ -1937,6 +1937,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::chain_supported(&**engine),
             Self::Dense(engine) => StepEngine::chain_supported(&**engine),
             Self::DenseGroup(group) => group.engine.chain_supported(),
+            Self::Stream(engine) => StepEngine::chain_supported(&**engine),
             _ => false,
         }
     }
@@ -1946,6 +1947,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::chain_would_drain(&**engine, rows),
             Self::Dense(engine) => StepEngine::chain_would_drain(&**engine, rows),
             Self::DenseGroup(group) => group.engine.chain_would_drain(rows),
+            Self::Stream(engine) => StepEngine::chain_would_drain(&**engine, rows),
             _ => true,
         }
     }
@@ -1966,6 +1968,7 @@ impl StepEngine for NvidiaResidentEngine {
                     slot,
                 )
             }),
+            Self::Stream(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }
@@ -1979,6 +1982,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
             Self::Dense(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
             Self::DenseGroup(group) => group.engine.collect_greedy(flight, slot),
+            Self::Stream(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }
@@ -1988,7 +1992,32 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::step_done(&**engine, flight),
             Self::Dense(engine) => StepEngine::step_done(&**engine, flight),
             Self::DenseGroup(group) => group.engine.step_done(flight),
+            Self::Stream(engine) => StepEngine::step_done(&**engine, flight),
             _ => Err(EngineError("this engine steps synchronously".into())),
+        }
+    }
+
+    fn reads_side_rows(&self) -> bool {
+        matches!(self, Self::Stream(_))
+    }
+
+    fn chains_behind(&self) -> bool {
+        match self {
+            Self::Stream(engine) => StepEngine::chains_behind(&**engine),
+            _ => false,
+        }
+    }
+
+    fn stage_side_rows_behind(
+        &mut self,
+        keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Stream(engine) => StepEngine::stage_side_rows_behind(&mut **engine, keys, rows),
+            _ => Err(EngineError(
+                "this engine stages no side rows behind a round".into(),
+            )),
         }
     }
 
@@ -2955,10 +2984,10 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn one_budget_verify_record(&self) -> u64 {
+    fn one_budget_shadow_record(&self) -> u64 {
         match self {
-            Self::Card(engine) => StepEngine::one_budget_verify_record(&**engine),
-            Self::Stream(engine) => StepEngine::one_budget_verify_record(&**engine),
+            Self::Card(engine) => StepEngine::one_budget_shadow_record(&**engine),
+            Self::Stream(engine) => StepEngine::one_budget_shadow_record(&**engine),
             _ => 0,
         }
     }

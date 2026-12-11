@@ -94,6 +94,8 @@ mod release_golden_tests;
 #[cfg(test)]
 mod speech_tests;
 #[cfg(test)]
+mod stream_chain_card_tests;
+#[cfg(test)]
 mod stream_chunk_run_card_tests;
 #[cfg(test)]
 mod stream_cut_card_tests;

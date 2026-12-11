@@ -31,11 +31,12 @@ const DECODE_STEPS: usize = 192;
 const BUDGET_MS: u16 = 1;
 
 /// The served model of the test.
-type Served = crate::plugin::serving::ServedModel<crate::plugin::span::NvidiaResidentEngine>;
+pub(super) type Served =
+    crate::plugin::serving::ServedModel<crate::plugin::span::NvidiaResidentEngine>;
 
 /// **One `prefill_rows` word of `chunk` under `cut_ms`** (zero: none), its side rows staged as the host stages them:
 /// `true` where the pass ran to its end (its side rows committed), `false` where it stopped at a layer's end.
-fn write(
+pub(super) fn write(
     model: &mut Served,
     side: &mut NgramSideRows,
     chunk: &PrefillChunkIn,
@@ -63,7 +64,7 @@ fn write(
 }
 
 /// **One decode step of `slot`** (`token` at `position`), its side rows staged as the host stages them: its row.
-fn step(
+pub(super) fn step(
     model: &mut Served,
     side: &mut NgramSideRows,
     vocabulary: usize,

@@ -113,6 +113,30 @@ impl std::fmt::Display for BlockRadixRefusal {
 
 impl std::error::Error for BlockRadixRefusal {}
 
+/// **A chain of handles weighed together** ([`BlockRadix::weigh_chain`], [`BlockRadix::weigh_into`]): the
+/// nodes the seats' paths reach, the handles weighed, the nodes they hold alone and those nodes' holders.
+#[derive(Clone, Debug, Default)]
+pub struct ChainWeighing {
+    reached: BTreeSet<usize>,
+    handles: BTreeSet<u64>,
+    counted: BTreeSet<usize>,
+    holders: BTreeSet<u64>,
+}
+
+impl ChainWeighing {
+    /// The blocks no handle but the weighed ones holds, less those a seat's path reaches.
+    #[must_use]
+    pub fn blocks(&self) -> usize {
+        self.counted.len()
+    }
+
+    /// The weighed handles that hold those blocks.
+    #[must_use]
+    pub const fn holders(&self) -> &BTreeSet<u64> {
+        &self.holders
+    }
+}
+
 /// **The prefix tree of one served model, over blocks of `block_tokens` tokens, keyed by scope.**
 #[derive(Clone, Debug)]
 pub struct BlockRadix<S: Ord + Clone> {
@@ -507,13 +531,25 @@ impl<S: Ord + Clone> BlockRadix<S> {
     /// (each a scope and its tokens: what a seat still maps). A host weighs a chain of handles by it:
     /// a conversation's turns published at their own ends share every block of the turn before
     /// ([`Self::insert_ending`] subsumes none of them), so no one of them is the last holder of
-    /// those blocks and only giving them back together frees them.
+    /// those blocks and only giving them back together frees them. The whole set at once; a host
+    /// that grows the set one handle at a time weighs it with [`Self::weigh_chain`].
     #[must_use]
     pub fn held_only_by(
         &self,
         handles: &BTreeSet<u64>,
         mapped: &[(&S, &[u32])],
     ) -> (usize, BTreeSet<u64>) {
+        let mut weighing = self.weigh_chain(mapped);
+        for handle in handles {
+            self.weigh_into(&mut weighing, *handle);
+        }
+        (weighing.blocks(), weighing.holders)
+    }
+
+    /// **A chain weighing that holds no handle yet**, its seats' paths `mapped` walked once
+    /// ([`Self::held_only_by`]'s answer, grown by [`Self::weigh_into`]).
+    #[must_use]
+    pub fn weigh_chain(&self, mapped: &[(&S, &[u32])]) -> ChainWeighing {
         let mut reached = BTreeSet::new();
         for (scope, tokens) in mapped {
             let Some(mut at) = self.roots.get(*scope).copied() else {
@@ -530,25 +566,36 @@ impl<S: Ord + Clone> BlockRadix<S> {
                 at = child;
             }
         }
-        let (mut walked, mut blocks, mut holders) = (BTreeSet::new(), 0, BTreeSet::new());
-        for handle in handles {
-            let mut at = self.handles.get(handle).map(|entry| entry.node);
-            // (a node walked before had its parents walked with it)
-            while let Some(index) = at.filter(|index| walked.insert(*index)) {
-                let Some(node) = self.node(index) else {
-                    break;
-                };
-                if !node.holders.is_empty()
-                    && !reached.contains(&index)
-                    && node.holders.is_subset(handles)
-                {
-                    blocks += 1;
-                    holders.extend(node.holders.iter().copied());
-                }
-                at = node.parent;
-            }
+        ChainWeighing {
+            reached,
+            ..ChainWeighing::default()
         }
-        (blocks, holders)
+    }
+
+    /// **`handle` joins the weighed chain**, and the blocks the chain now holds alone are answered. Only
+    /// the nodes on `handle`'s path can change: a node is held by every handle whose path runs through it,
+    /// so one off the path does not name `handle`, and whether its holders lie among the chain is what it
+    /// was. So a chain of `n` handles is weighed in `n` walks of their paths, never `n` walks of the whole
+    /// chain (the watermark weighed every cached handle at every boundary so: 0.9 ms a round with the
+    /// cache full, one R9700 serving Qwen4-35B-A3B, 2026-12-11).
+    pub fn weigh_into(&self, weighing: &mut ChainWeighing, handle: u64) -> usize {
+        weighing.handles.insert(handle);
+        let mut at = self.handles.get(&handle).map(|entry| entry.node);
+        while let Some(index) = at {
+            let Some(node) = self.node(index) else {
+                break;
+            };
+            if !weighing.counted.contains(&index)
+                && !node.holders.is_empty()
+                && !weighing.reached.contains(&index)
+                && node.holders.is_subset(&weighing.handles)
+            {
+                weighing.counted.insert(index);
+                weighing.holders.extend(node.holders.iter().copied());
+            }
+            at = node.parent;
+        }
+        weighing.blocks()
     }
 
     /// **Every handle no live request has pinned, used longest ago first**: the order a host weighs
@@ -896,5 +943,129 @@ mod tests {
         );
         assert_eq!(tree.handles(), 1);
         assert_eq!(tree.nodes(), 2);
+    }
+
+    /// **The whole walk a chain weighing must answer**: every node on a path of `handles` whose holders are all among
+    /// them and no seat's path in `mapped` reaches, and those nodes' holders (the definition, walked from scratch).
+    fn chain_by_the_whole_walk(
+        tree: &BlockRadix<u64>,
+        handles: &BTreeSet<u64>,
+        mapped: &[(&u64, &[u32])],
+    ) -> (usize, BTreeSet<u64>) {
+        let mut reached = BTreeSet::new();
+        for (scope, tokens) in mapped {
+            let Some(mut at) = tree.roots.get(*scope).copied() else {
+                continue;
+            };
+            for block in tokens.chunks_exact(tree.block_tokens) {
+                let Some(child) = tree
+                    .node(at)
+                    .and_then(|node| node.children.get(block).copied())
+                else {
+                    break;
+                };
+                reached.insert(child);
+                at = child;
+            }
+        }
+        let mut nodes = BTreeSet::new();
+        for handle in handles {
+            let mut at = tree.handles.get(handle).map(|entry| entry.node);
+            while let Some(index) = at {
+                nodes.insert(index);
+                at = tree.node(index).and_then(|node| node.parent);
+            }
+        }
+        let mut holders = BTreeSet::new();
+        let mut counted = 0;
+        for index in nodes {
+            let node = tree.node(index).unwrap();
+            if !node.holders.is_empty()
+                && !reached.contains(&index)
+                && node.holders.is_subset(handles)
+            {
+                counted += 1;
+                holders.extend(node.holders.iter().copied());
+            }
+        }
+        (counted, holders)
+    }
+
+    /// **A chain weighed one handle at a time answers the whole walk after every handle**, over random trees of two
+    /// scopes: prefixes published subsuming their shorter ones (left in the tree until given back, as the host does),
+    /// handles at their own ends subsuming none (a ring's, Gemma 4's `prefix-at-own-end`, and a conversation's turns),
+    /// drops, attaches and seats still mapping a path (a live ring's seat), in random weighing orders.
+    ///
+    /// **Mutation caught:** a weighing that stops at a node walked for an earlier handle (the whole walk's shortcut,
+    /// wrong once the chain grows: a node an earlier handle passed may be held alone once a later one joins), or one
+    /// that forgets the seats' paths.
+    #[test]
+    fn a_chain_weighed_one_handle_at_a_time_answers_the_whole_walk() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _round in 0..200 {
+            let mut tree = BlockRadix::<u64>::new(4).unwrap();
+            let mut held: Vec<u64> = Vec::new();
+            let mut paths: Vec<(u64, Vec<u32>)> = Vec::new();
+            for handle in 1..=(4 + next(20)) {
+                let scope = next(2);
+                let depth = 1 + next(6) as usize;
+                let values: Vec<u32> = (0..depth).map(|_| next(3) as u32).collect();
+                let tokens = blocks(&values);
+                let inserted = if next(2) == 0 {
+                    tree.insert(&scope, &tokens, handle)
+                } else {
+                    tree.insert_ending(&scope, &tokens, &[], handle)
+                };
+                if inserted.is_ok() {
+                    held.push(handle);
+                    paths.push((scope, tokens));
+                    tree.touch(handle);
+                }
+                // a drop now and then, of any handle held
+                if !held.is_empty() && next(5) == 0 {
+                    let gone = held.remove(next(held.len() as u64) as usize);
+                    tree.remove(gone).unwrap();
+                }
+            }
+            // attached handles are pinned (their weight is the same: a pin names no node)
+            for handle in &held {
+                if next(3) == 0 {
+                    tree.pin(*handle);
+                }
+            }
+            // seats still mapping a path: a published one cut or grown, or another
+            let seats: Vec<(u64, Vec<u32>)> = (0..next(3))
+                .map(|_| {
+                    let (scope, mut tokens) = paths[next(paths.len() as u64) as usize].clone();
+                    let keep = 4 * next(1 + tokens.len() as u64 / 4) as usize;
+                    tokens.truncate(keep);
+                    tokens.extend(blocks(&[next(3) as u32]));
+                    (scope, tokens)
+                })
+                .collect();
+            let mapped: Vec<(&u64, &[u32])> = seats
+                .iter()
+                .map(|(scope, tokens)| (scope, tokens.as_slice()))
+                .collect();
+            let mut order = held.clone();
+            for at in (1..order.len()).rev() {
+                order.swap(at, next(at as u64 + 1) as usize);
+            }
+            let mut weighing = tree.weigh_chain(&mapped);
+            let mut chain = BTreeSet::new();
+            for handle in order {
+                chain.insert(handle);
+                let blocks = tree.weigh_into(&mut weighing, handle);
+                let whole = chain_by_the_whole_walk(&tree, &chain, &mapped);
+                assert_eq!((blocks, weighing.holders().clone()), whole);
+                assert_eq!(tree.held_only_by(&chain, &mapped), whole);
+            }
+        }
     }
 }

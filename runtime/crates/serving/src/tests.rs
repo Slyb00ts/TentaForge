@@ -2929,6 +2929,9 @@ struct ScriptedSteps {
     records_per_seat: usize,
     /// Whether `kv_pool_figures` answers the pool's blocks and free blocks (the budget and what it leaves).
     reports_pool: bool,
+    /// **How many times a cached handle's holding was asked** (`prefix_holding` naming a handle): what a room road's
+    /// weighing of the cached prefixes costs the loop.
+    holding_asks: std::cell::Cell<usize>,
     /// **Whether demotions move asynchronously** (ABI 54, H1): `enqueue_demotion` takes them and `collect_moves` hands
     /// them back after one more poll, their images in registered regions.
     moves_async: bool,
@@ -3489,6 +3492,7 @@ impl ScriptedSteps {
             budget: None,
             records_per_seat: 0,
             reports_pool: false,
+            holding_asks: std::cell::Cell::new(0),
             moves_async: false,
             async_moves: Vec::new(),
             move_pool: Vec::new(),
@@ -5536,6 +5540,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     ) -> Option<(usize, usize)> {
         if !self.shares {
             return None;
+        }
+        if handle.is_some() {
+            self.holding_asks.set(self.holding_asks.get() + 1);
         }
         let seat = slot.get() as usize;
         // A handle frees what of its chain no seat maps; a seat its own positions, and its shared
@@ -28834,6 +28841,63 @@ fn an_idle_timer_demotion_yields_to_a_prompt_being_written_for_a_bound_and_no_lo
         share_words(&world, "enqueue-export").len(),
         1,
         "a timer demotion past its bound did not start beside prompts written back to back"
+    );
+}
+
+/// **A boundary with room past its low watermark weighs no cached prefix, and the 30-minute timer still demotes** (one
+/// R9700 serving Qwen4-35B-A3B, 2026-12-11: the watermark weighed every cached handle at every boundary only to read the
+/// high mark, 0.9 ms a round with the cache full and a lone client's decode 18 % slower than with the cache off): the
+/// boundaries above the low mark with a seat live ask no handle's holding, and a prefix idle past its timer still has its
+/// export enqueued.
+///
+/// **Mutation caught:** the high mark weighed before the low mark is checked: every boundary asks the handles.
+#[test]
+fn a_boundary_above_its_low_watermark_weighs_no_cached_prefix_and_the_timer_still_demotes() {
+    use std::time::{Duration, Instant};
+    let idle = crate::prefix_tiers::IdleDemotion {
+        to_ram: Some(Duration::from_secs(30 * 60)),
+        to_disk: None,
+    };
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.reports_pool = true;
+    steps.card_blocks = Some(100_000);
+    steps.moves_async = true;
+    let mut world = tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES).idling(idle),
+    );
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let used = Instant::now();
+    // a lone client decoding beside the cache: no boundary is the quiet one
+    world.seat(&generation()).expect("a live request");
+    world.steps.borrow().holding_asks.set(0);
+    for _ in 0..8 {
+        world
+            .runtime
+            .demote_at_the_watermark_at(used + Duration::from_secs(60))
+            .expect("a boundary inside the timer");
+    }
+    assert_eq!(
+        world.steps.borrow().holding_asks.get(),
+        0,
+        "a boundary with room past its low watermark weighed the cached prefixes"
+    );
+    assert!(
+        share_words(&world, "enqueue-export").is_empty(),
+        "a prefix left inside its timer"
+    );
+    for _ in 0..2 {
+        world
+            .runtime
+            .demote_at_the_watermark_at(used + Duration::from_secs(30 * 60 + 30))
+            .expect("a boundary past the timer");
+    }
+    assert_eq!(
+        share_words(&world, "enqueue-export").len(),
+        1,
+        "the timer's demotion did not start above the low watermark"
     );
 }
 

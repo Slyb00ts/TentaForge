@@ -34,6 +34,7 @@
 //! every pass and its recorded graphs. A verify pass whose runs are of one length replays a recorded graph too
 //! (`graph::verify_graph_key`).
 
+pub(crate) mod chain;
 pub(crate) mod cut;
 pub(crate) mod dflash;
 mod graph;
@@ -660,10 +661,6 @@ pub(crate) struct Buffers {
     pub(crate) index_q_rotated: DeviceBuffer,
     pub(crate) index_scores: DeviceBuffer,
     pub(crate) select: DeviceBuffer,
-    /// **A cut prompt pass's stream kept between its segments** (ABI 80, `stream::cut`): every branch of the floor's rows.
-    pub(crate) cut_stream: DeviceBuffer,
-    /// **A cut prompt pass's seat table kept between its segments**: the floor's rows at every block.
-    pub(crate) cut_table: DeviceBuffer,
 }
 
 /// **The bytes of every step buffer of an engine of `shape` over `limits` for passes of `rows` rows**, in [`Buffers`]'
@@ -815,10 +812,6 @@ pub(crate) fn step_sizes(
             floor * shape.index_blocks(limits.max_blocks) * 4,
         ),
         ("select", floor * shape.select_words(limits.max_blocks) * 4),
-        // a prompt pass cut at a layer's end keeps its stream and its table between segments (ABI 80, `stream::cut`): a
-        // cut pass is one call's chunk, never wider than the floor
-        ("cut_stream", floor * stream * 4),
-        ("cut_table", floor * limits.max_blocks as u64 * 4),
     ]
 }
 
@@ -917,13 +910,28 @@ pub(crate) fn working_parts(
     }
     // verification's saved sets and run arrays (fixed: the shadows are pages)
     sizes.extend(verify::verify_sizes(shape, limits));
+    // a cut prompt pass's kept stream and table, under the one budget only (ABI 80)
+    sizes.extend(cut::cut_sizes(shape, limits, one_budget));
     let e = &shape.engine;
     tenta_pool_runtime::WorkingParts {
         pass_scratch: held::held_allocations(sizes, integrated),
         host_resident_weights: u64::from(e.vocabulary) * u64::from(e.hidden) / 32
             * Q8_BLOCK_BYTES as u64,
+        // a chained round's pinned staging, pick slots and turn pages (`stream::chain`)
+        host_held: chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape))
+            .iter()
+            .sum(),
         ..tenta_pool_runtime::WorkingParts::default()
     }
+}
+
+/// **The bytes of one n-gram side row**: the table's row in its encoding (ABI 78), `table_heads` of them a step row; zero
+/// for a width the encoding cannot hold (refused at the build).
+#[must_use]
+pub(crate) fn side_row_bytes(shape: &StreamEngineShape) -> usize {
+    RowEncoding::Iq4Nl
+        .row_bytes(shape.table_width as usize)
+        .unwrap_or(0)
 }
 
 /// **The key/value pool's arenas, `(blocks, bytes a block)`**: a key and a value pool of `pool_blocks` blocks for every
@@ -1219,6 +1227,16 @@ pub struct NvidiaStreamEngine {
     /// **The prompt pass a cut left at a layer's end** (ABI 80, `stream::cut`), given up by any other pass naming its
     /// seats and by every word that moves them.
     pub(crate) pass_cut: Mutex<Option<cut::ChunkCut>>,
+    /// **A cut pass's stream and table kept between its segments**, allocated under the one budget only (`None`: no pass
+    /// is cut).
+    pub(crate) cut_kept: Option<cut::CutKept>,
+    /// **The pinned memory a chained greedy round goes through** (group 41, ABI 79; `stream::chain`).
+    pub(crate) chain: Mutex<chain::ChainMemory>,
+    /// Whether a pass's row words go through the chain's staging in the stream's order (a chained round's) rather than
+    /// synchronous copies.
+    pub(crate) staged_puts: std::cell::Cell<bool>,
+    /// Whether a chained round's token-dependent words land behind it (ABI 79): its pass writes none of them.
+    pub(crate) behind_rows: std::cell::Cell<bool>,
     /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
     pub(crate) cut_layer_time: Option<std::time::Duration>,
     /// The segments the cut passes ran (tests and the served count).
@@ -1543,6 +1561,13 @@ impl NvidiaStreamEngine {
             .map_err(|refusal| EngineError(format!("the card's transfer side: {refusal:?}")))?;
         kv_maps.append(&mut lane_maps);
         let page_bytes = shape.page_bytes(state_format);
+        let cut_kept = cut::CutKept::new(card, &shape, &limits, one_budget)?;
+        // a chained round's pinned memory; its turn only where a stream of the card waits on a host word (the open probe)
+        let chain_memory = chain::ChainMemory::new(
+            card,
+            &chain::chain_pinned_pieces(&shape, &limits, side_row_bytes),
+            card.stream_wait_gate().is_ok(),
+        )?;
         let card = Arc::clone(card);
         Ok(EngineCut::new(fill, move |fill: &mut WeightFill| {
             let embedding = fill
@@ -1583,6 +1608,10 @@ impl NvidiaStreamEngine {
                 verify: None,
                 drafter: None,
                 pass_cut: Mutex::new(None),
+                cut_kept,
+                chain: Mutex::new(chain_memory),
+                staged_puts: std::cell::Cell::new(false),
+                behind_rows: std::cell::Cell::new(false),
                 cut_layer_time: None,
                 cut_segments: 0,
                 last_per_seat: 0,
@@ -1947,8 +1976,6 @@ impl NvidiaStreamEngine {
             index_q_rotated: take("index_q_rotated")?,
             index_scores: take("index_scores")?,
             select: take("select")?,
-            cut_stream: take("cut_stream")?,
-            cut_table: take("cut_table")?,
         };
         buffers.cos.write(&words(&cos)).map_err(fail)?;
         buffers.sin.write(&words(&sin)).map_err(fail)?;

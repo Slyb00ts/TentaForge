@@ -264,8 +264,13 @@ impl NvidiaStreamEngine {
                 )));
             }
         }
-        // the host's n-gram rows of every row, in the pass's order (ABI 78): looked up now, nothing taken on a miss
-        let table_bytes = self.side_rows_of(rows)?;
+        // the host's n-gram rows of every row, in the pass's order (ABI 78): looked up now, nothing taken on a miss; a
+        // chained round behind one in flight takes them at its stage (ABI 79, `stream::chain`)
+        let table_bytes = if self.behind_rows.get() {
+            Vec::new()
+        } else {
+            self.side_rows_of(rows)?
+        };
         let missing = self.pages_missing(
             &rows
                 .iter()
@@ -286,7 +291,7 @@ impl NvidiaStreamEngine {
         // the host's rows: the stream, the n-gram table rows, the ids and the positions
         self.put_rows(rows, &table_bytes)?;
         let b = &self.buffers;
-        let put = put_words;
+        let put = |buffer: &DeviceBuffer, bytes: &[u8]| self.put(buffer, bytes);
         // the seat arrays a piece's launches read from its entry: a pass of whole seats one entry a seat (a seat's rows from
         // `s per`), a wide pass one entry a piece (its seat's page, its rows from the piece's own first)
         match pieces {
@@ -361,7 +366,7 @@ impl NvidiaStreamEngine {
         let mut stream = Vec::with_capacity(rows.len() * hidden * branches * 4);
         let mut row_values = vec![0_f32; hidden];
         let mut row_bytes = Vec::with_capacity(hidden * 4);
-        for row in rows {
+        for row in rows.iter().filter(|_| !self.behind_rows.get()) {
             self.embedding_row(row.token, &mut row_values)?;
             row_bytes.clear();
             row_bytes.extend(row_values.iter().flat_map(|v| v.to_le_bytes()));
@@ -370,11 +375,29 @@ impl NvidiaStreamEngine {
             }
         }
         let b = &self.buffers;
-        put_words(&b.stream, &stream)?;
-        put_words(&b.table_rows, table_bytes)?;
-        put_words(&b.ids, &le_words(rows.iter().map(|r| r.token)))?;
-        put_words(&b.pos, &le_words(rows.iter().map(|r| r.position)))?;
-        put_words(&b.lens, &le_words(rows.iter().map(|r| r.position + 1)))
+        if !self.behind_rows.get() {
+            self.put(&b.stream, &stream)?;
+            self.put(&b.table_rows, table_bytes)?;
+            self.put(&b.ids, &le_words(rows.iter().map(|r| r.token)))?;
+        }
+        self.put(&b.pos, &le_words(rows.iter().map(|r| r.position)))?;
+        self.put(&b.lens, &le_words(rows.iter().map(|r| r.position + 1)))
+    }
+
+    /// **A row word written into `buffer`**: through the chain's staging in the stream's order where a chained round is
+    /// written ([`super::chain`]), synchronously otherwise.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn put(&self, buffer: &DeviceBuffer, bytes: &[u8]) -> R<()> {
+        if !self.staged_puts.get() {
+            return put_words(buffer, bytes);
+        }
+        let view = buffer.view(0, bytes.len()).map_err(fail)?;
+        self.chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(&view, bytes, &self.stream)
     }
 
     /// **Each row's seat table cut to `table_blocks` blocks** into `b.table` (a row a seat table: what every kernel of the
@@ -391,7 +414,7 @@ impl NvidiaStreamEngine {
                 table.extend_from_slice(&block.to_le_bytes());
             }
         }
-        put_words(&self.buffers.table, &table)
+        self.put(&self.buffers.table, &table)
     }
 
     /// **A pass's launches**: every layer (the n-gram layer at the table's), then the head where `head`. Every argument is

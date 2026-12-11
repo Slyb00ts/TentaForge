@@ -111,7 +111,7 @@ pub mod radix;
 #[cfg(all(test, feature = "runtime"))]
 mod tests;
 
-pub use block_radix::{BlockRadix, BlockRadixHit, BlockRadixRefusal};
+pub use block_radix::{BlockRadix, BlockRadixHit, BlockRadixRefusal, ChainWeighing};
 pub use capacity::{
     BlockTable, BlocksPast, CacheGeometry, CachePosition, CacheRegion, CapacityRefusal,
     CapacityResult, GeometryField, PlannedFill, PlannedShift, PlannedSpill, Renumbered, Shifted,

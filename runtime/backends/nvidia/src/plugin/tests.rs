@@ -297,7 +297,7 @@ const PINNED_GROUPS: [&str; 38] = [
     "prompt-chunk-run",
     "step-side-rows",
 ];
-const PINNED_PREDICATE_BITS: &str = "0x5def9bffeffbf403";
+const PINNED_PREDICATE_BITS: &str = "0xddef9bffeffbf403";
 
 #[test]
 fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
@@ -312,6 +312,7 @@ fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
         .with(CapabilityPredicate::ServingSupport)
         .with(CapabilityPredicate::ModelStepRows)
         .with(CapabilityPredicate::StepSideRows)
+        .with(CapabilityPredicate::SideRowsBehind)
         .with(CapabilityPredicate::SpeculativeVerify)
         .with(CapabilityPredicate::SpeculativeDraft)
         .with(CapabilityPredicate::CacheSharing)

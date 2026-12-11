@@ -22461,7 +22461,14 @@ impl ExecutorFlowRuntime {
             .iter()
             .map(|(key, tokens)| (*key, tokens.as_slice()))
             .collect();
-        let mut weighed = std::collections::BTreeSet::new();
+        // (the chain is weighed one handle at a time: each handle's path walked once, the seats' paths once)
+        let mut weighing = self
+            .shared
+            .try_borrow()
+            .ok()
+            .filter(|_| chains)
+            .map(|shared| shared.weigh_chain(&mapped));
+        let mut weighed_any = false;
         let mut held_before = 0_usize;
         let mut chosen = Vec::new();
         let mut closed = 0_usize;
@@ -22513,11 +22520,11 @@ impl ExecutorFlowRuntime {
             }
             let mut freed = freed;
             if chains && !written_live {
-                weighed.insert(handle);
-                let held = self
-                    .shared
-                    .try_borrow()
-                    .map_or(0, |shared| shared.held_only_by(&weighed, &mapped).0);
+                weighed_any = true;
+                let held = match (weighing.as_mut(), self.shared.try_borrow()) {
+                    (Some(weighing), Ok(shared)) => shared.weigh_into(weighing, handle),
+                    _ => 0,
+                };
                 // (in the card's blocks, the whole held positions against those before, so a block cut twice is not)
                 let added = executor
                     .prefix_spill_room(handle, held)
@@ -22532,12 +22539,8 @@ impl ExecutorFlowRuntime {
         }
         // **the earlier turns a chain's room needs go with it**, weighed at nothing: their blocks are counted once, on the
         // handle whose weighing found them
-        if chains && !weighed.is_empty() {
-            let holders = self.shared.try_borrow().map_or_else(
-                |_| std::collections::BTreeSet::new(),
-                |shared| shared.held_only_by(&weighed, &mapped).1,
-            );
-            for handle in holders {
+        if weighed_any && let Some(weighing) = weighing {
+            for &handle in weighing.holders() {
                 if !chosen.iter().any(|(chosen, _)| *chosen == handle) {
                     chosen.push((handle, 0));
                 }
@@ -23167,7 +23170,9 @@ impl ExecutorFlowRuntime {
             usize::try_from(blocks).unwrap_or(usize::MAX),
             usize::try_from(free).unwrap_or(usize::MAX),
         );
-        let (low, high) = demotion_watermarks(blocks, self.cached_room(blocks, RoomFor::Request));
+        // (the low mark is the pool's share alone: the high mark's weighing of every cached handle is asked only under it,
+        // never at a boundary with room to spare)
+        let low = demotion_watermarks(blocks, Vec::new()).0;
         // **the room a seating reclaims at once counts as free** (ADR-0052 amendment of 2026-12-11): a cached prefix whose
         // image a tier below already holds is given back the moment a seating needs its blocks
         let free = free
@@ -23191,6 +23196,7 @@ impl ExecutorFlowRuntime {
         if free >= low || waiting {
             return Ok(());
         }
+        let high = demotion_watermarks(blocks, self.cached_room(blocks, RoomFor::Request)).1;
         // **cached prefixes are copied below ahead of need, never moved** (the same amendment): each keeps its card blocks,
         // so a hit still attaches on the card, and a seating short of room reclaims them at once. While a seat is live only
         // a prefix somebody came back for is copied (a prompt seen once is dropped when its room is needed, as vLLM's
@@ -31022,10 +31028,11 @@ impl FlowRuntime for ExecutorFlowRuntime {
             usize::try_from(blocks).unwrap_or(usize::MAX),
             usize::try_from(free).unwrap_or(usize::MAX),
         );
-        let (low, high) = demotion_watermarks(blocks, self.cached_room(blocks, RoomFor::Request));
+        let low = demotion_watermarks(blocks, Vec::new()).0;
         if free >= low {
             return Ok(());
         }
+        let high = demotion_watermarks(blocks, self.cached_room(blocks, RoomFor::Request)).1;
         // idle cached prefixes first, oldest first, then the least recently used idle seats something below keeps
         // (parked or imaged where a tier has room, or begun by a cached prefix; then cut to nothing), until the high
         // watermark or no such seat is left ([`Self::take_a_kept_idle_seat_back`])

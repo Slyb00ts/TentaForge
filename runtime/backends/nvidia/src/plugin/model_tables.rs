@@ -1289,14 +1289,38 @@ extern "C" fn stage_side_rows(
     })
 }
 
-/// The step side rows group (ABI 78): one word.
+/// **`stage_side_rows_behind`** (ABI 79): the side rows of the chained round of `ticket` that waits on the card for them,
+/// staged on the model without settling it (a settle would wait on the very round the word releases).
+extern "C" fn stage_side_rows_behind(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    rows: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let Some(rows) = ffi::read_step_side_rows(rows) else {
+            return Status::INVALID;
+        };
+        if seat.slot != 0 {
+            return Status::INVALID;
+        }
+        finish_unit(with_seat_observing(
+            &seat,
+            GroupFunction::StageSideRowsBehind,
+            |served, _| served.stage_side_rows_behind(ticket, &rows),
+        ))
+    })
+}
+
+/// The step side rows group (ABI 78, ABI 79): two words.
 #[must_use]
 pub(crate) fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
     tenta_device::plugin::api::StepSideRowsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
         stage_side_rows: Some(stage_side_rows),
-        // ABI 79: the Stream engine enqueues no step before its token is known yet (`side-rows-behind` undeclared)
-        stage_side_rows_behind: None,
+        stage_side_rows_behind: Some(stage_side_rows_behind),
     }
 }
 
