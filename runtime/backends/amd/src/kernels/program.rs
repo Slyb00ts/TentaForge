@@ -153,8 +153,8 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// of its cache (key blocks of seventeen rows) 271 in a hundred and fifty-four, and the prompt's delta rule over split
 /// bfloat16 halves (ADR-0050 amendment of 2026-12-10) 274 in a hundred and fifty-five, and its sparse prompt attention's
 /// head rows (a wave a key head's query heads over two tokens, ADR-0068 §9) 276 in a hundred and fifty-six, and an MLX
-/// release's FP8 prompt product and the 4- and 8-bit affine column forms (Gemma 4 31B, 2026-12-11) 279 in a hundred and
-/// fifty-seven.
+/// release's FP8 prompt product (Gemma 4 31B, 2026-12-11) 277 in the same, and the 4- and 8-bit affine column forms
+/// (2026-12-11) 279 in a hundred and fifty-seven.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.

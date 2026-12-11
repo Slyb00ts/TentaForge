@@ -438,10 +438,13 @@ pub fn geometry_blocks(window: usize, seats: usize) -> usize {
     seats.saturating_mul(blocks_a_seat)
 }
 
-/// A seat's row reaches its whole window and a block past it (the draft block, and a tile past its rows).
+/// A seat's row reaches its whole window, rounded up to whole blocks, and a block past it (the draft block, and a tile
+/// past its rows). **A window that is not a whole number of blocks is rounded, never refused**: `tenta run` serves a
+/// request's own window (its prompt and its `--predict`, 101 positions for a short ask), and a table refuses a geometry
+/// whose positions end inside a block, so such a run left its drafter out (`EmptyGeometry { field: BlockPositions }`).
 const fn row_positions(window: usize) -> usize {
     let window = if window > DRAFT_BLOCK {
-        window
+        window.next_multiple_of(DRAFT_BLOCK)
     } else {
         DRAFT_BLOCK
     };
@@ -2673,6 +2676,18 @@ mod tests {
         assert_eq!(next_draft(10, &[7, 1, 2], &[8, 2, 5]), Some((11, 8)));
         assert_eq!(next_draft(0, &[7], &[4]), Some((1, 4)));
         assert_eq!(next_draft(0, &[7, 1], &[4]), None);
+    }
+
+    /// **A served window that ends inside a block takes its drafter's contexts**: the seat's row is rounded up to whole
+    /// blocks, so a `tenta run` of 101 positions keeps the drafter, and a window of whole blocks keeps its row.
+    ///
+    /// **Mutation caught:** the row left at the window's own positions (the table refuses the geometry).
+    #[test]
+    fn a_window_inside_a_block_is_rounded_to_whole_blocks() {
+        let contexts = DraftContexts::new(1, 101, 1024).expect("a window of 101 positions");
+        assert_eq!(geometry_blocks(101, 1), 9);
+        assert_eq!(geometry_blocks(4096, 1), 258);
+        drop(contexts);
     }
 
     /// **A run read back names the seat's next draft only with its greedy picks**: a verify run picked greedily is drafted
