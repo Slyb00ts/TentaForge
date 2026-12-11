@@ -244,7 +244,7 @@ impl DspineAttentionShape {
         Ok(())
     }
 }
-const RMS_NORM_THREADS: usize = 256;
+pub(crate) const RMS_NORM_THREADS: usize = 256;
 
 /// The columns a thread of `gemma4_post_norm_f32`'s narrow form holds in registers (`GEMMA4_POST_NORM_HELD` of
 /// `kernels.metal`): a row past this many a thread takes the wide form.

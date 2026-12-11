@@ -36,7 +36,7 @@ use crate::shape::{
     GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing,
     RotaryShape,
 };
-use crate::stream_kernels::StreamKernels;
+use crate::stream_kernels::{LonePlane, StreamKernels};
 use crate::stream_pass_shape::{
     MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
     QSA_TURNS, QsaShape, STREAM_ROW_WORDS, StreamRows, StreamSeatRun, qsa_turns,
@@ -1918,14 +1918,23 @@ impl HybridEngine {
                                 "a recurrent layer lost one of its planes".to_owned(),
                             ));
                         };
-                        for (index, (plane, rows_read, output)) in [
+                        let products = [
                             (qkv_plane, channels, slot(MIXED)),
                             (z_plane, inner, slot(Z)),
                             (alpha_plane, value_heads, slot(ALPHA)),
                             (beta_plane, value_heads, slot(BETA)),
-                        ]
-                        .into_iter()
-                        .enumerate()
+                        ];
+                        let fused = this.stream_lone_four(
+                            &mut batch,
+                            sk,
+                            lone,
+                            rows,
+                            arena,
+                            products,
+                            slot(BLOCK_INPUT),
+                        )?;
+                        for (index, (plane, rows_read, output)) in
+                            products.into_iter().enumerate().filter(|_| !fused)
                         {
                             this.stream_product(
                                 &mut batch,
@@ -2027,18 +2036,17 @@ impl HybridEngine {
                         }
                         recurrent_ordinal += 1;
                         let attended = slot(ATTENDED);
+                        // the output norm and its sigmoid gate in one launch (`stream_norm_gate_f32`, the two kernels'
+                        // words)
                         batch.encode(move |set| {
-                            let ([input], [output]) = set.slots([delta_out], [attended])?;
-                            kernels.rms_norm_f32(
+                            let ([input, gate], [output]) =
+                                set.slots([delta_out, z], [attended])?;
+                            sk.norm_gate(
                                 delta_norm,
-                                input,
-                                vector_view(vectors, ssm_norm, state)?,
+                                delta_gate,
+                                (input, vector_view(vectors, ssm_norm, state)?, gate),
                                 output,
                             )
-                        })?;
-                        batch.encode(move |set| {
-                            let ([gate], [values]) = set.slots([z], [attended])?;
-                            kernels.sigmoid_gate_f32(delta_gate, gate, values)
                         })?;
                         this.stream_product(
                             &mut batch,
@@ -2081,14 +2089,23 @@ impl HybridEngine {
                             .get(attention_ordinal)
                             .ok_or(AppleRefusal::OutOfRange)?;
                         attention_ordinal += 1;
-                        for (index, (plane, rows_read, output)) in [
+                        let products = [
                             (query_plane, 2 * attended_width, slot(QPROJ)),
                             (key_plane, kv, slot(KEY)),
                             (value_plane, kv, slot(VALUE)),
                             (index_plane, QSA_PROJECTED, slot(INDEX)),
-                        ]
-                        .into_iter()
-                        .enumerate()
+                        ];
+                        let fused = this.stream_lone_four(
+                            &mut batch,
+                            sk,
+                            lone,
+                            rows,
+                            arena,
+                            products,
+                            slot(BLOCK_INPUT),
+                        )?;
+                        for (index, (plane, rows_read, output)) in
+                            products.into_iter().enumerate().filter(|_| !fused)
                         {
                             this.stream_product(
                                 &mut batch,
@@ -2425,9 +2442,20 @@ impl HybridEngine {
                 // (logits, rule, order), each step of one beside the same step of the other, so neither waits behind
                 // the other's barriers; then the routed products and the combine. No dispatch of one chain reads or
                 // writes what the other's write.
+                // a lone decode row's gate, up and activation are one launch (`stream_lone_gated_affine`)
+                let shared_fused = this.stream_lone_gated(
+                    &mut batch,
+                    sk,
+                    lone,
+                    rows,
+                    arena,
+                    (shared_gate_plane, shared_up_plane, shared_width),
+                    (x, sact),
+                )?;
                 for (index, (plane, output)) in [(shared_gate_plane, sgate), (shared_up_plane, sup)]
                     .into_iter()
                     .enumerate()
+                    .filter(|_| !shared_fused)
                 {
                     this.stream_product(
                         &mut batch,
@@ -2453,15 +2481,62 @@ impl HybridEngine {
                         logits,
                     )
                 })?;
-                batch.encode(move |set| {
-                    let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
-                    kernels.gated_silu_f32(shared_activation, gate, up, output)
-                })?;
-                batch.encode_unordered(move |set| {
-                    let ([logits], [ids, weights, gates]) =
-                        set.slots([route_logits], [ids, weights, gates])?;
-                    sk.route(routed_shape, logits, ids, weights, gates)
-                })?;
+                // **A pass of one row** routes and orders its slots in one launch
+                // (`stream_route_order_one_row`, the two kernels' words); with the shared expert's gate, up and
+                // activation one launch beside the logits, the route waits on the logits behind its own barrier and the
+                // shared down product runs beside it
+                let one_row = routed_shape.rows() == 1;
+                if !shared_fused {
+                    batch.encode(move |set| {
+                        let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
+                        kernels.gated_silu_f32(shared_activation, gate, up, output)
+                    })?;
+                }
+                if one_row {
+                    macro_rules! route_order {
+                        ($encode:ident) => {
+                            batch.$encode(move |set| {
+                                let (
+                                    [logits],
+                                    [ids, weights, gates, order, slot_of, offsets, work, items],
+                                ) = set.slots(
+                                    [route_logits],
+                                    [
+                                        ids, weights, gates, order_slot, slot_of, offsets, work,
+                                        items,
+                                    ],
+                                )?;
+                                sk.route_order_one_row(
+                                    routed_shape,
+                                    logits,
+                                    (ids, weights, gates),
+                                    order,
+                                    slot_of,
+                                    offsets,
+                                    work,
+                                    items,
+                                )
+                            })?
+                        };
+                    }
+                    if shared_fused {
+                        route_order!(encode);
+                    } else {
+                        route_order!(encode_unordered);
+                    }
+                } else if shared_fused {
+                    batch.encode(move |set| {
+                        let ([logits], [ids, weights, gates]) =
+                            set.slots([route_logits], [ids, weights, gates])?;
+                        sk.route(routed_shape, logits, ids, weights, gates)
+                    })?;
+                } else {
+                    batch.encode_unordered(move |set| {
+                        let ([logits], [ids, weights, gates]) =
+                            set.slots([route_logits], [ids, weights, gates])?;
+                        sk.route(routed_shape, logits, ids, weights, gates)
+                    })?;
+                }
                 this.stream_product(
                     &mut batch,
                     lone,
@@ -2472,13 +2547,20 @@ impl HybridEngine {
                     sact,
                     shared,
                     slot(HALF),
-                    true,
+                    // the fused gate and up left no half copy and no pending quantization: a down plane off the lone
+                    // road makes its own conversion
+                    !(shared_fused
+                        && this
+                            .lone_plane(lone, rows, shared_down_plane, hidden)
+                            .is_some()),
                 )?;
-                batch.encode_unordered(move |set| {
-                    let ([ids], [order, slot_of, offsets, work, items]) =
-                        set.slots([ids], [order_slot, slot_of, offsets, work, items])?;
-                    sk.order(routed_shape, ids, order, slot_of, offsets, work, items)
-                })?;
+                if !one_row {
+                    batch.encode_unordered(move |set| {
+                        let ([ids], [order, slot_of, offsets, work, items]) =
+                            set.slots([ids], [order_slot, slot_of, offsets, work, items])?;
+                        sk.order(routed_shape, ids, order, slot_of, offsets, work, items)
+                    })?;
+                }
                 // **A prompt chunk's MLX affine expert products** (the delta rule) run over the pass's slots sorted by
                 // expert, as MLX's `gather_qmm`: bf16 operands on the matrix units by default, `f32` ones under
                 // `--prompt-precision exact`; every other pass's in a decode row's own order
@@ -2507,6 +2589,35 @@ impl HybridEngine {
                             offsets,
                             outputs,
                             expert_operands,
+                        )
+                    })?;
+                } else if one_row && gate_stack.is_affine() && gate_stack.pairs_with(up_stack) {
+                    // a pass of one row: each work item one slot, the gate's and the up's partial sums on SIMD groups
+                    // of their own (`stream_expert_gate_up_one_row_affine`, the grouped kernel's words)
+                    batch.encode(move |set| {
+                        let ([input, order, work, items], [activated]) =
+                            set.slots([x, order_slot, work, items], [activated])?;
+                        sk.gate_up_one_row(
+                            routed_shape,
+                            gate_stack,
+                            up_stack,
+                            (gate_view, up_view),
+                            input,
+                            (order, work, items),
+                            activated,
+                        )
+                    })?;
+                    batch.encode(move |set| {
+                        let ([activated, work, items], [outputs]) =
+                            set.slots([activated, work, items], [outputs])?;
+                        sk.down(
+                            routed_shape,
+                            down_stack,
+                            down_view,
+                            activated,
+                            work,
+                            items,
+                            outputs,
                         )
                     })?;
                 } else {
@@ -2540,6 +2651,10 @@ impl HybridEngine {
                         )
                     })?;
                 }
+                let next = parts
+                    .layers
+                    .get(layer_index + 1)
+                    .map_or(parts.final_mix.norm, |next| next.attn.norm);
                 let y = slot(Y);
                 batch.encode(move |set| {
                     let ([outputs, slot_of, weights, shared, gates], [combined]) =
@@ -2554,10 +2669,6 @@ impl HybridEngine {
                         combined,
                     )
                 })?;
-                let next = parts
-                    .layers
-                    .get(layer_index + 1)
-                    .map_or(parts.final_mix.norm, |next| next.attn.norm);
                 write_stream!(next);
             }
             let _ = (attention_ordinal, recurrent_ordinal);
@@ -2884,6 +2995,109 @@ impl HybridEngine {
             half,
             convert,
         )
+    }
+
+    /// **The lone plane of a product** where [`Self::stream_product`] would run it as a lone decode row's
+    /// (`vec_decode_affine_lone_row`): an MLX affine plane of 32-row groups, no tensor scale, whole 128-wide steps.
+    fn lone_plane(&self, lone: bool, tokens: u32, plane: Plane, rows: usize) -> Option<LonePlane> {
+        let format = format_of(plane.kind).ok()?;
+        let columns = u32::try_from(plane.columns).ok()?;
+        match format {
+            BlockFormat::Affine(setting)
+                if lone
+                    && tokens == 1
+                    && plane.group_shift == 5
+                    && plane.tensor_scale.to_bits() == 1.0_f32.to_bits()
+                    && self.kernels.lone_row_serves(format, columns) =>
+            {
+                Some(LonePlane {
+                    setting,
+                    rows: u32::try_from(rows).ok()?,
+                    columns,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// **Four products of one input in one launch** (a lone decode row, `stream_lone_rows_affine`): each output row the
+    /// bits [`Self::stream_product`]'s lone road gives it. Answers false, encoding nothing, where any of the four would
+    /// not take that road or the four differ in setting or input width; the caller then runs them one by one.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_lone_four<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        sk: &'s StreamKernels,
+        lone: bool,
+        tokens: u32,
+        arena: &ArenaView<'s>,
+        products: [(Plane, usize, usize); 4],
+        input: usize,
+    ) -> AppleResult<bool> {
+        let mut planes = Vec::with_capacity(4);
+        for (plane, rows, _) in products {
+            match self.lone_plane(lone, tokens, plane, rows) {
+                Some(lone_plane) => planes.push(lone_plane),
+                None => return Ok(false),
+            }
+        }
+        if planes
+            .iter()
+            .any(|plane| plane.setting != planes[0].setting || plane.columns != planes[0].columns)
+        {
+            return Ok(false);
+        }
+        let planes: [LonePlane; 4] = [planes[0], planes[1], planes[2], planes[3]];
+        let weights = [
+            self.weights(arena, products[0].0)?,
+            self.weights(arena, products[1].0)?,
+            self.weights(arena, products[2].0)?,
+            self.weights(arena, products[3].0)?,
+        ];
+        let outputs = products.map(|(_, _, output)| output);
+        batch.encode(move |set| {
+            let ([source], targets) = set.slots([input], outputs)?;
+            sk.lone_rows(planes, weights, source, targets)
+        })?;
+        // as the lone road leaves them (`stream_product`): no half copy stands, no quantization is pending
+        self.half_ready.set(false);
+        self.half_given.set(false);
+        self.qdq_pending.set(false);
+        Ok(true)
+    }
+
+    /// **The shared expert's gate and up with its activation in one launch** (a lone decode row,
+    /// `stream_lone_gated_affine`): `activated` the bits the two lone products and `gated_silu_f32` give it. Answers
+    /// false, encoding nothing, where either product would not take the lone road or the two differ.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_lone_gated<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        sk: &'s StreamKernels,
+        lone: bool,
+        tokens: u32,
+        arena: &ArenaView<'s>,
+        (gate, up, rows): (Plane, Plane, usize),
+        (input, activated): (usize, usize),
+    ) -> AppleResult<bool> {
+        let (Some(plane), Some(up_plane)) = (
+            self.lone_plane(lone, tokens, gate, rows),
+            self.lone_plane(lone, tokens, up, rows),
+        ) else {
+            return Ok(false);
+        };
+        if plane != up_plane {
+            return Ok(false);
+        }
+        let (gate, up) = (self.weights(arena, gate)?, self.weights(arena, up)?);
+        batch.encode(move |set| {
+            let ([source], [target]) = set.slots([input], [activated])?;
+            sk.lone_gated(plane, (gate, up), source, target)
+        })?;
+        self.half_ready.set(false);
+        self.half_given.set(false);
+        self.qdq_pending.set(false);
+        Ok(true)
     }
 
     /// **An expert tensor's stack and its planes in the arena**: every expert's plane of the tensor, from its offset.

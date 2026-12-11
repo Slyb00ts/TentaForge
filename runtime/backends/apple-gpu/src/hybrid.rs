@@ -3804,6 +3804,8 @@ impl HybridEngine {
                 widest,
                 self.pool.window() as u64,
             )?;
+            // the one-word capture placeholder a pass no drafter follows takes (`stream_program::stream_held` prices it)
+            self.scratch.cut(device, [(CAPTURE, 4)])?;
             // (ABI 80) the records a cut prompt pass walks, one a run of the widest packed pass (ABI 82), each one buffer
             // as wide as each of the seat's recurrent places
             let places: Vec<usize> = self

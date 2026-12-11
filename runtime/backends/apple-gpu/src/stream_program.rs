@@ -794,6 +794,9 @@ pub(crate) fn stream_held(
     ]
     .into_iter()
     .chain(std::iter::repeat_n(record, records).flatten())
+    // the hybrid scratch's one-word capture placeholder, taken by a pass no drafter follows (an attached drafter's
+    // capture is priced with the drafter)
+    .chain([4])
     .map(|bytes| bytes.max(4));
     Ok(crate::placement::StreamHeld {
         vector_bytes: (program.plan.vector_values.len() as u64)

@@ -54,6 +54,8 @@ pub(crate) struct StreamKernels {
     route_logits_prompt: MetalPipeline,
     route: MetalPipeline,
     order: MetalPipeline,
+    /// A pass of one row's route and slot order in one launch.
+    route_order_one_row: MetalPipeline,
     combine: MetalPipeline,
     /// One a format of [`EXPERT_FORMATS`], in its order.
     gate_up: Vec<MetalPipeline>,
@@ -62,6 +64,9 @@ pub(crate) struct StreamKernels {
     /// [`crate::kernels::KernelSet::expert_gate_up_prompt`]).
     affine_gate_up: Vec<MetalPipeline>,
     affine_down: Vec<MetalPipeline>,
+    /// A pass of one row's MLX affine gate and up products, the gate's and the up's partial sums on SIMD groups of
+    /// their own ([`StreamKernels::gate_up_one_row`]), in [`affine_expert_index`]'s order.
+    affine_gate_up_one_row: Vec<MetalPipeline>,
     qsa_prep: MetalPipeline,
     qsa_ring: MetalPipeline,
     qsa_scores: MetalPipeline,
@@ -71,6 +76,92 @@ pub(crate) struct StreamKernels {
     ngram_gate: MetalPipeline,
     ngram_conv: MetalPipeline,
     ngram_keep: MetalPipeline,
+    /// The Gated DeltaNet's output norm and sigmoid gate in one launch.
+    norm_gate: MetalPipeline,
+    /// A lone decode row's dense products, one an MLX affine width and group in [`affine_expert_index`]'s order: up to
+    /// four planes over one input in one launch, and the shared expert's gate and up with its activation.
+    lone_rows: Vec<MetalPipeline>,
+    lone_gated: Vec<MetalPipeline>,
+}
+
+/// **A lone decode row's plane** for [`StreamKernels::lone_rows`] and its kin: an MLX affine plane of 32-row groups
+/// (`group_shift` 5), `rows` over `columns`, the columns whole 128-wide steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LonePlane {
+    pub(crate) setting: tenta_execution_artifact::AffineResident,
+    pub(crate) rows: u32,
+    pub(crate) columns: u32,
+}
+
+/// The partial sums a lone row's product meets in group order (`LONE_SPLIT` in `stream.metal`, the oracle's
+/// [`crate::kernels::LONE_AFFINE_SPLIT`]).
+pub(crate) const LONE_SPLIT: usize = 8;
+
+impl LonePlane {
+    fn refused(self, reason: &str) -> MetalError {
+        MetalError::InvalidShape {
+            kernel: "stream_lone_rows_affine",
+            reason: format!("{self:?}: {reason}"),
+        }
+    }
+
+    fn steps(self) -> Result<u32, MetalError> {
+        if self.columns == 0 || !self.columns.is_multiple_of(128) || self.rows == 0 {
+            return Err(self.refused("no whole 128-wide steps, or no rows"));
+        }
+        Ok(self.columns / 128)
+    }
+
+    /// The plane's bytes: whole 32-row groups of `steps` steps.
+    pub(crate) fn weight_bytes(self) -> usize {
+        (self.rows as usize).div_ceil(32)
+            * 32
+            * (self.columns as usize / 128)
+            * self.setting.step_bytes()
+    }
+
+    fn groups(self) -> u32 {
+        self.rows.div_ceil(32)
+    }
+
+    fn index(self, pipelines: &[MetalPipeline]) -> Result<&MetalPipeline, MetalError> {
+        affine_expert_index(self.setting.bits(), self.setting.group())
+            .and_then(|index| pipelines.get(index))
+            .ok_or_else(|| self.refused("no lone-row product of this width and group"))
+    }
+
+    /// `[columns, steps, planes, rows[4], first[5]]` of `planes`, which share this plane's setting and columns.
+    fn words(planes: &[Self]) -> Result<(Vec<u8>, u32), MetalError> {
+        let first = planes.first().ok_or_else(|| MetalError::InvalidShape {
+            kernel: "stream_lone_rows_affine",
+            reason: "no plane".to_owned(),
+        })?;
+        let steps = first.steps()?;
+        if planes.len() > 4
+            || planes.iter().any(|plane| {
+                plane.setting != first.setting || plane.columns != first.columns || plane.rows == 0
+            })
+        {
+            return Err(
+                first.refused("more than four planes, or planes of another setting or input")
+            );
+        }
+        let mut fields = vec![first.columns, steps, planes.len() as u32];
+        let mut rows = [0_u32; 4];
+        let mut starts = [0_u32; 5];
+        let mut at = 0_u32;
+        for (index, plane) in planes.iter().enumerate() {
+            rows[index] = plane.rows;
+            starts[index] = at;
+            at += plane.groups();
+        }
+        for start in starts.iter_mut().skip(planes.len()) {
+            *start = at;
+        }
+        fields.extend(rows);
+        fields.extend(starts);
+        Ok((crate::stream_shape::words(&fields), at))
+    }
 }
 
 fn at_least(argument: &'static str, actual: usize, needed: usize) -> Result<(), MetalError> {
@@ -161,7 +252,8 @@ impl StreamKernels {
             gate_up.push(pipeline(&format!("stream_expert_gate_up_{name}"))?);
             down.push(pipeline(&format!("stream_expert_down_{name}"))?);
         }
-        let (mut affine_gate_up, mut affine_down) = (Vec::new(), Vec::new());
+        let (mut affine_gate_up, mut affine_down, mut affine_gate_up_one_row) =
+            (Vec::new(), Vec::new(), Vec::new());
         for bits in tenta_execution_artifact::AFFINE_BITS {
             for group in tenta_execution_artifact::AFFINE_GROUPS {
                 let setting = format!("b{bits}_g{group}");
@@ -169,6 +261,17 @@ impl StreamKernels {
                     "stream_expert_gate_up_affine_{setting}"
                 ))?);
                 affine_down.push(pipeline(&format!("stream_expert_down_affine_{setting}"))?);
+                affine_gate_up_one_row.push(pipeline(&format!(
+                    "stream_expert_gate_up_one_row_affine_{setting}"
+                ))?);
+            }
+        }
+        let (mut lone_rows, mut lone_gated) = (Vec::new(), Vec::new());
+        for bits in tenta_execution_artifact::AFFINE_BITS {
+            for group in tenta_execution_artifact::AFFINE_GROUPS {
+                let setting = format!("b{bits}_g{group}");
+                lone_rows.push(pipeline(&format!("stream_lone_rows_affine_{setting}"))?);
+                lone_gated.push(pipeline(&format!("stream_lone_gated_affine_{setting}"))?);
             }
         }
         Ok(Self {
@@ -180,11 +283,13 @@ impl StreamKernels {
             route_logits_prompt: pipeline("stream_route_logits_prompt_f32")?,
             route: pipeline("stream_route_f32")?,
             order: pipeline("stream_route_order")?,
+            route_order_one_row: pipeline("stream_route_order_one_row")?,
             combine: pipeline("stream_combine_f32")?,
             gate_up,
             down,
             affine_gate_up,
             affine_down,
+            affine_gate_up_one_row,
             qsa_prep: pipeline("stream_qsa_prep_f32")?,
             qsa_ring: pipeline("stream_qsa_ring_f32")?,
             qsa_scores: pipeline("stream_qsa_scores_f32")?,
@@ -194,7 +299,121 @@ impl StreamKernels {
             ngram_gate: pipeline("stream_ngram_gate_f32")?,
             ngram_conv: pipeline("stream_ngram_conv_f32")?,
             ngram_keep: pipeline("stream_ngram_keep_f32")?,
+            norm_gate: pipeline("stream_norm_gate_f32")?,
+            lone_rows,
+            lone_gated,
         })
+    }
+
+    /// **The Gated DeltaNet's output norm and gate in one launch** (`stream_norm_gate_f32`): `output` the words
+    /// [`crate::kernels::KernelSet::rms_norm_f32`] of `input` then [`crate::kernels::KernelSet::sigmoid_gate_f32`] of
+    /// `gate` give it, for a gate whose rows lie at the values' own places (`gate_stride` the row's width).
+    pub(crate) fn norm_gate<'a>(
+        &'a self,
+        norm: crate::shape::RmsNormShape,
+        gated: crate::shape::GateShape,
+        (input, weight, gate): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if gated.gate_stride() != gated.width()
+            || norm.input_stride() != norm.columns()
+            || u64::from(norm.rows()) * u64::from(norm.columns())
+                != u64::from(gated.rows()) * u64::from(gated.width())
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_norm_gate_f32",
+                reason: format!("{norm:?} beside {gated:?}: the gate is not at the values' places"),
+            });
+        }
+        at_least("input", input.byte_len(), norm.input_bytes())?;
+        at_least("weight", weight.byte_len(), norm.weight_bytes())?;
+        at_least("gate", gate.byte_len(), gated.gate_bytes())?;
+        at_least("output", output.byte_len(), norm.matrix_bytes())?;
+        Ok(MetalDispatch::checked(
+            &self.norm_gate,
+            vec![
+                input.bind(),
+                weight.bind(),
+                gate.bind(),
+                output.bind(),
+                MetalBinding::Inline(crate::stream_shape::words(&[
+                    norm.columns(),
+                    norm.epsilon().to_bits(),
+                    norm.input_stride(),
+                ])),
+            ],
+            [norm.rows() as usize, 1, 1],
+            [
+                fixed_threads(&self.norm_gate, crate::kernels::RMS_NORM_THREADS)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **Four planes over one lone decode row in one launch** (`lone-decode-row`): `outputs[p] = input · planes[p]ᵀ`,
+    /// each row in `vec_decode_affine_lone_row`'s order (its bits [`crate::test_support::lone_row_affine_oracle`]'s); the
+    /// planes share their setting and their input.
+    pub(crate) fn lone_rows<'a, W: KernelInput<'a>, O: KernelOutput<'a>>(
+        &'a self,
+        planes: [LonePlane; 4],
+        weights: [W; 4],
+        input: impl KernelInput<'a>,
+        outputs: [O; 4],
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (words, groups) = LonePlane::words(&planes)?;
+        let pipeline = planes[0].index(&self.lone_rows)?;
+        at_least("input", input.byte_len(), planes[0].columns as usize * 4)?;
+        let mut bindings = Vec::with_capacity(10);
+        for (plane, weights) in planes.iter().zip(weights) {
+            at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+            bindings.push(weights.bind());
+        }
+        bindings.push(input.bind());
+        for (plane, output) in planes.iter().zip(outputs) {
+            at_least("output", output.byte_len(), plane.rows as usize * 4)?;
+            bindings.push(output.bind());
+        }
+        bindings.push(MetalBinding::Inline(words));
+        Ok(MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [groups as usize, 1, 1],
+            [fixed_threads(pipeline, LONE_SPLIT * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// **The shared expert's gate and up over one lone decode row, with its activation** (`lone-decode-row`):
+    /// `activated[r] = (g / (1 + exp(-g))) * u`, `gated_silu_f32`'s form over the two lone rows' sums of `gate` and `up`.
+    pub(crate) fn lone_gated<'a>(
+        &'a self,
+        plane: LonePlane,
+        (gate, up): (impl KernelInput<'a>, impl KernelInput<'a>),
+        input: impl KernelInput<'a>,
+        activated: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (words, groups) = LonePlane::words(&[plane])?;
+        let pipeline = plane.index(&self.lone_gated)?;
+        at_least("gate", gate.byte_len(), plane.weight_bytes())?;
+        at_least("up", up.byte_len(), plane.weight_bytes())?;
+        at_least("input", input.byte_len(), plane.columns as usize * 4)?;
+        at_least("activated", activated.byte_len(), plane.rows as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                gate.bind(),
+                up.bind(),
+                input.bind(),
+                activated.bind(),
+                MetalBinding::Inline(words),
+            ],
+            [groups as usize, 1, 1],
+            [fixed_threads(pipeline, 2 * LONE_SPLIT * SIMD_WIDTH)?, 1, 1],
+        ))
     }
 
     /// **The stream's grouped norm**: `normed[row][b] = (R_b · inverse_b) · gain_b` for every branch of every row.
@@ -439,6 +658,59 @@ impl StreamKernels {
         ))
     }
 
+    /// **A pass of one row's route and its slot order in one launch** (`stream_route_order_one_row`): what
+    /// [`Self::route`] then [`Self::order`] write, word for word (a device test holds them so).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn route_order_one_row<'a>(
+        &'a self,
+        shape: RoutedShape,
+        logits: impl KernelInput<'a>,
+        (ids, weights, gates): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        order: impl KernelOutput<'a>,
+        slot_of: impl KernelOutput<'a>,
+        offsets: impl KernelOutput<'a>,
+        work: impl KernelOutput<'a>,
+        items: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.rows() != 1 {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_route_order_one_row",
+                reason: format!("a pass of {} rows", shape.rows()),
+            });
+        }
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("weights", weights.byte_len(), shape.slot_bytes())?;
+        at_least("gates", gates.byte_len(), shape.gate_bytes())?;
+        at_least("order", order.byte_len(), shape.slot_bytes())?;
+        at_least("slot_of", slot_of.byte_len(), shape.slot_bytes())?;
+        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+        at_least("work", work.byte_len(), shape.work_bytes())?;
+        at_least("items", items.byte_len(), 4)?;
+        let threads = fixed_threads(&self.route_order_one_row, ROUTE_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.route_order_one_row,
+            vec![
+                logits.bind(),
+                ids.bind(),
+                weights.bind(),
+                gates.bind(),
+                order.bind(),
+                slot_of.bind(),
+                offsets.bind(),
+                work.bind(),
+                items.bind(),
+                MetalBinding::Inline(shape.route_words()),
+            ],
+            [1, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
     /// **The grouped gate and up products with their activation**: each sorted position's `width` activated values
     /// from its row of `input` and its expert's planes in the two stacks, in a decode row's own order (a prompt chunk's
     /// MLX affine products run on the matrix units, [`crate::kernels::KernelSet::expert_gate_up_prompt`]).
@@ -497,6 +769,73 @@ impl StreamKernels {
             ],
             shape.expert_groups(gate, shape.width()),
             [threads, 1, 1],
+        ))
+    }
+
+    /// **A pass of one row's grouped MLX affine gate and up products** (`stream_expert_gate_up_one_row_affine`): every
+    /// work item holds one slot, and the gate's and the up's partial sums run on SIMD groups of their own; each
+    /// activated word is [`Self::gate_up`]'s (a device test holds them so). An affine pair of stacks alone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_up_one_row<'a>(
+        &'a self,
+        shape: RoutedShape,
+        gate: ExpertStack,
+        up: ExpertStack,
+        (gate_planes, up_planes): (impl KernelInput<'a>, impl KernelInput<'a>),
+        input: impl KernelInput<'a>,
+        (order, work, items): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        activated: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "stream_expert_gate_up_one_row",
+            reason,
+        };
+        if shape.rows() != 1 || !gate.pairs_with(up) {
+            return Err(refused(format!(
+                "a pass of {} rows, or stacks that do not pair",
+                shape.rows()
+            )));
+        }
+        let BlockFormat::Affine(setting) = gate.format else {
+            return Err(refused(format!("a stack of {:?}", gate.format)));
+        };
+        let pipeline = affine_expert_index(setting.bits(), setting.group())
+            .and_then(|index| self.affine_gate_up_one_row.get(index))
+            .ok_or_else(|| refused(format!("no product of {setting:?}")))?;
+        let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
+        at_least(
+            "gate_planes",
+            gate_planes.byte_len(),
+            gate.stack_bytes(shape.experts()),
+        )?;
+        at_least(
+            "up_planes",
+            up_planes.byte_len(),
+            up.stack_bytes(shape.experts()),
+        )?;
+        at_least("input", input.byte_len(), shape.hidden_bytes())?;
+        at_least("order", order.byte_len(), shape.slot_bytes())?;
+        at_least("work", work.byte_len(), shape.work_bytes())?;
+        at_least("items", items.byte_len(), 4)?;
+        at_least("activated", activated.byte_len(), shape.activated_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                gate_planes.bind(),
+                up_planes.bind(),
+                input.bind(),
+                order.bind(),
+                work.bind(),
+                items.bind(),
+                activated.bind(),
+                MetalBinding::Inline(words),
+            ],
+            shape.expert_groups(gate, shape.width()),
+            [fixed_threads(pipeline, 2 * 8 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 

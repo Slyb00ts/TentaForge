@@ -1303,6 +1303,7 @@ fn ablate(
             "expert products",
             &[
                 "stream_expert_gate_up_affine_b4_g64",
+                "stream_expert_gate_up_one_row_affine_b4_g64",
                 "stream_expert_down_affine_b4_g64",
             ],
         ),
@@ -1312,9 +1313,18 @@ fn ablate(
                 "vec_decode_affine_lone_row_b8_g64",
                 "vec_decode_affine_lone_row_b8_g128",
                 "vec_decode_affine_lone_row_b6_g64",
+                "stream_lone_rows_affine_b8_g64",
+                "stream_lone_gated_affine_b8_g128",
             ],
         ),
-        ("route", &["stream_route_logits_f32", "stream_route_f32"]),
+        (
+            "route",
+            &[
+                "stream_route_logits_f32",
+                "stream_route_f32",
+                "stream_route_order_one_row",
+            ],
+        ),
         ("order", &["stream_route_order"]),
         (
             "QSA indexer",
