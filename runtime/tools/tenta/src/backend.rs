@@ -2520,6 +2520,7 @@ pub(crate) fn pass_rules(
             // the Apple GPU packs prompt chunks up to the word it took ([`apple_wide_pass_word`]); NVIDIA's ring words ride
             // the same parameter (ABI 77) and pack nothing (the review of the packing series, its High)
             prefill_call_rows: match (backend, facts.plan.offered_word) {
+                #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
                 (Backend::AppleGpu, word) if word > 0 => word,
                 _ => packed_prefill_rows(backend, seats_rewind, shape, cards),
             },
