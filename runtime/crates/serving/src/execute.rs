@@ -14719,6 +14719,9 @@ pub(crate) struct SpeculationTally {
     /// **The one seat past the break-even let draft on the pool's acceptance alone** ([`Self::hold_past_break_even`]):
     /// its own verifies say whether the others draft; `None` once its request is gone.
     break_even_probe: std::cell::Cell<Option<RequestSlotId>>,
+    /// **The open probe's verifies of its own and the rounds since its last one** ([`Self::hold_past_break_even`]): a
+    /// probe that drafts no verify for [`BREAK_EVEN_PROBE_QUIET_ROUNDS`] rounds is let go.
+    break_even_probe_quiet: std::cell::Cell<(u32, u32)>,
     /// **Whether a prompt whose passes are cut for the decoders waits for the round being gathered**
     /// ([`FlowRuntime::note_cut_prompt_waits`]).
     cut_prompt_waits: std::cell::Cell<bool>,
@@ -15343,6 +15346,11 @@ impl SpeculationTally {
     /// At eight seats a lone probe is held plain after one three-token round (R9700, Qwen4-35B-A3B), so it never
     /// reached the four trials of its own that released the others before.
     ///
+    /// **A probe that does not draft is let go** (2026-12-11): one that verifies nothing of its own for
+    /// [`BREAK_EVEN_PROBE_QUIET_ROUNDS`] rounds (the round gate or its own price held it plain) is let go as one judged
+    /// not to pay, and stays the probe until its request ends: on a model whose seats cannot rewind no round beside a
+    /// drafting seat rides the chain.
+    ///
     /// **A lost probe is no probe** (the review of 2d2decd3c): a probe let go before it was judged (the let-go count, a
     /// lone gate) is forgotten, and the pool may open another. **At or below the row's first point nothing is held or
     /// let go**, measured or not.
@@ -15381,24 +15389,41 @@ impl SpeculationTally {
         ) else {
             return turn;
         };
-        // a probe let go before it was judged is lost: the pool may open another
+        // a probe let go before it was judged is lost: the pool may open another (but one let go for its quiet rounds
+        // was judged by them)
         if let Some(probe) = self.break_even_probe.get()
             && gone.contains(&probe)
             && !judged(probe)
+            && self.break_even_probe_quiet.get().1 < BREAK_EVEN_PROBE_QUIET_ROUNDS
         {
             self.break_even_probe.set(None);
         }
-        // a probe judged and not paying drafts no more; it stays the probe until its request ends
+        // a probe judged and not paying drafts no more, and nor does one that verified nothing of its own for
+        // `BREAK_EVEN_PROBE_QUIET_ROUNDS` rounds (the gate or its own price held it plain: its draft does not pay at the
+        // load); either stays the probe until its request ends
         if let Some(probe) = self.break_even_probe.get()
             && needed.is_some()
-            && judged(probe)
-            && !clears(self.expected_rate(probe))
             && !gone.contains(&probe)
             && seats.contains(&probe)
         {
-            drafting.remove(&probe);
-            gone.insert(probe);
-            turn.let_go = Some(probe);
+            let verifies = self.own_verifies(probe);
+            let (seen, quiet) = self.break_even_probe_quiet.get();
+            let quiet = if verifies > seen {
+                0
+            } else {
+                quiet.saturating_add(1)
+            };
+            self.break_even_probe_quiet.set((verifies, quiet));
+            let spent = if judged(probe) {
+                !clears(self.expected_rate(probe))
+            } else {
+                quiet >= BREAK_EVEN_PROBE_QUIET_ROUNDS
+            };
+            if spent {
+                drafting.remove(&probe);
+                gone.insert(probe);
+                turn.let_go = Some(probe);
+            }
         }
         // whether a live seat's own verifies pay at the live seats
         let shown_pays = verified
@@ -15415,6 +15440,8 @@ impl SpeculationTally {
             }
             if pool_pays && self.break_even_probe.get().is_none() {
                 self.break_even_probe.set(Some(slot));
+                self.break_even_probe_quiet
+                    .set((self.own_verifies(slot), 0));
                 return true;
             }
             false
@@ -15807,6 +15834,13 @@ const BREAK_EVEN_TRIALS: f64 = 4.0;
 /// plain by the round gate after one or two three-token rounds, so it never reached [`BREAK_EVEN_TRIALS`] trials of its
 /// own and the held seats were never released, even on a code and maths load that pays.
 const BREAK_EVEN_VERIFIES: u32 = 2;
+
+/// **The rounds an unjudged break-even probe may go without a verify of its own** ([`SpeculationTally::hold_past_break_even`],
+/// 2026-12-11) before it is let go: on a model whose seats cannot rewind no round beside a drafting seat rides the chain,
+/// so a probe the round gate or its own price holds plain costs every seat its chained step. Eight summaries after a
+/// maths request on one R9700 (Qwen4-35B-A3B, DFlash 2) left the chain for 80 to 205 of their 256 rounds, its probe
+/// verifying once or never, and decoded 3.5 to 6 % under speculation off. Eight, as [`SEAT_LET_GO_ROUNDS`].
+const BREAK_EVEN_PROBE_QUIET_ROUNDS: u32 = 8;
 
 /// **What one round's break-even rule decided** ([`SpeculationTally::hold_past_break_even`]): the seats held, the seats
 /// released, and the probe let go, each told to the executor.
@@ -33263,6 +33297,67 @@ mod adaptive_draft_tests {
         joined.truncate(2);
         let turn = tally.hold_past_break_even(&seats[1..3]);
         assert_eq!((turn.held.len(), turn.released), (0, vec![seats[2]]));
+    }
+
+    /// **A probe that verifies nothing of its own for [`super::BREAK_EVEN_PROBE_QUIET_ROUNDS`] rounds is let go and
+    /// stays the probe** (2026-12-11, [`super::SpeculationTally::hold_past_break_even`]): eight summaries after a maths
+    /// request (Qwen4-35B-A3B, DFlash 2, one R9700), the pool's acceptance paying at eight; the probe's rounds were held
+    /// plain by the round gate (or it had no price at eight and its own price drafted nothing), so every round beside it
+    /// left the chain, and once the let-go count dropped it, a held seat (whose drafter context its chained steps had let
+    /// go) became the next probe, in turn for all eight. A probe that verifies keeps drafting; one that goes quiet is let
+    /// go at the eighth quiet round, the held seats stay held, and no second probe opens until its request ends.
+    ///
+    /// **Mutations.** No quiet bound (the rule before: the probe drafts on); the quiet count not reset by a verify; the
+    /// quiet probe forgotten (a second probe opens among the held seats).
+    #[test]
+    fn a_quiet_probe_is_let_go_and_opens_no_other() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = std::rc::Rc::new(super::SpeculationTally::default());
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(2, 0.52), (8, 0.67)],
+        }));
+        tally.pooled_acceptance.set((18.0, 2.0));
+        let seats: Vec<RequestSlotId> = (0..8).map(RequestSlotId::new).collect();
+        let _joined: Vec<super::LiveSeat> = seats
+            .iter()
+            .map(|slot| super::LiveSeat::join(std::rc::Rc::clone(&tally), *slot, true))
+            .collect();
+        assert_eq!(tally.hold_past_break_even(&seats).held, seats[1..].to_vec());
+        assert_eq!(tally.break_even_probe.get(), Some(seats[0]));
+        // quiet rounds short of the bound, one verify among them restarting the count
+        for _ in 1..super::BREAK_EVEN_PROBE_QUIET_ROUNDS {
+            assert_eq!(
+                tally.hold_past_break_even(&seats),
+                super::BreakEvenTurn::default()
+            );
+        }
+        tally.note_acceptance(seats[0], (0.0, 1.0), 1, 1.0);
+        // (the round that reads the verify counts nothing quiet)
+        for _ in 0..super::BREAK_EVEN_PROBE_QUIET_ROUNDS {
+            assert_eq!(
+                tally.hold_past_break_even(&seats),
+                super::BreakEvenTurn::default(),
+                "a verify did not restart the quiet count"
+            );
+        }
+        // the eighth quiet round since its verify lets it go
+        assert_eq!(
+            tally.hold_past_break_even(&seats),
+            super::BreakEvenTurn {
+                let_go: Some(seats[0]),
+                ..super::BreakEvenTurn::default()
+            }
+        );
+        assert!(tally.let_go(seats[0]));
+        // it stays the probe: the held seats stay held, none opens as a second probe
+        for _ in 0..2 * super::BREAK_EVEN_PROBE_QUIET_ROUNDS {
+            assert_eq!(
+                tally.hold_past_break_even(&seats),
+                super::BreakEvenTurn::default()
+            );
+        }
+        assert_eq!(tally.break_even_probe.get(), Some(seats[0]));
+        assert!(seats[1..].iter().all(|slot| tally.undrafted(*slot)));
     }
 
     /// **Two verifies of a probe's own release the held seats where they pay beside the prior** (2026-12-11,
