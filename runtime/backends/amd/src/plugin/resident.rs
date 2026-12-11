@@ -2584,12 +2584,17 @@ impl LoadedModel {
         }
     }
 
-    /// **A seat an image was imported into stands at `positions`** as after its own steps. Gemma 4's drafter holds no
-    /// context for it: the seat drafts nothing until it starts from zero.
+    /// **A seat an image was imported into stands at `positions`** as after its own steps. Gemma 4's drafter keeps the
+    /// context an image's drafter part gave it (ADR-0054 amendment of 2026-12-11); any other holds none for it, and the
+    /// seat drafts nothing until it starts from zero.
     pub(crate) fn note_imported(&mut self, seat: usize, positions: u64) {
         self.mark_written(seat, Some(positions));
         if let Some(drafter) = self.gemma4_drafter_mut() {
-            drafter.release(seat);
+            let adopted = usize::try_from(positions)
+                .is_ok_and(|positions| drafter.holds_context_at(seat, positions));
+            if !adopted {
+                drafter.release(seat);
+            }
         }
     }
 
@@ -4634,9 +4639,11 @@ impl LoadedModel {
                 let Some(ranks) = self.dense_ranks() else {
                     return Ok(0);
                 };
-                // every rank begins its part of the handle's blocks through its own banks
-                for rank in ranks {
-                    match rank.export_blocks(&held.blocks) {
+                // every rank begins its part of the handle's blocks through its own banks, and its drafter's part of the
+                // handle where it holds one (ADR-0054 amendment of 2026-12-11)
+                for (rank, card) in ranks.into_iter().zip(layout.cards.iter_mut()) {
+                    (card.state_bytes, card.ring) = rank.drafter_part(share.handle);
+                    match rank.export_blocks(&held.blocks, share.handle) {
                         Ok(bytes) => cards.push(bytes),
                         Err(error) => {
                             failed = Some(error);
@@ -5023,12 +5030,14 @@ impl LoadedModel {
         // The header must be this model's for these positions in every word but the drafter
         // positions each card's part carries, which the image states and each card bounds at its
         // admission (ADR-0053 amendment of 2026-10-25).
+        // (a dense card's state part is its drafter's, admitted beside a model that writes none: ADR-0054 amendment of
+        // 2026-12-11)
         let Some(parsed) = super::transfer_image::ImageLayout::parse_header(first)
-            .filter(|parsed| parsed.same_shape(&expected))
+            .filter(|parsed| parsed.admits(&expected))
         else {
             return Ok(Err(import_miss::header(share.positions)));
         };
-        if expected.image_bytes() != Some(image_bytes) {
+        if parsed.image_bytes() != Some(image_bytes) {
             return Ok(Err(import_miss::length(
                 image_bytes,
                 expected.image_bytes(),
@@ -5058,10 +5067,22 @@ impl LoadedModel {
                 }
                 let pool = engine.kv_pool();
                 let block_bytes = pool.bytes() / (pool.blocks().max(1) as u64);
-                if let Err(error) = engine.map_import(positions) {
-                    // The seat goes back to nothing: whatever the claim mapped is returned. A card
-                    // that cannot give it back no longer holds a state anyone knows: fenced by name.
+                let part = parsed
+                    .cards
+                    .first()
+                    .and_then(|card| usize::try_from(card.bytes()).ok())
+                    .unwrap_or(0);
+                if let Err(error) = engine.map_import(positions, part) {
+                    // The seat goes back to nothing: whatever the claim mapped is returned (the drafter's context an
+                    // image's part gave it too). A card that cannot give it back no longer holds a state anyone knows:
+                    // fenced by name.
                     engine.end_transfer();
+                    if let Some(drafter) = engine
+                        .gemma4_program_mut()
+                        .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+                    {
+                        drafter.release(seat.index());
+                    }
                     if let Err(released) = engine.truncate_sequence(seat, 0) {
                         let cause = format!(
                             "an import's seat {} could not be given back: {released}",

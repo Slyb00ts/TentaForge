@@ -6955,11 +6955,11 @@ impl NativePrefillEngine {
     /// bytes — the layout [`Self::restore_prefix_bytes`] reads, so the image goes back into any
     /// seat — and answers the bytes. The copy engine starts filling the first two banks at once;
     /// nothing of the cache moves.
-    pub fn export_blocks(&mut self, blocks: &[u32]) -> io::Result<usize> {
+    pub fn export_blocks(&mut self, blocks: &[u32], handle: u64) -> io::Result<usize> {
         use crate::kernels::transfer::CopyDirection;
         self.transfer.end(&self.transfer_resolve());
         self.importing = None;
-        let (pieces, bytes) = self.export_pieces(blocks)?;
+        let (pieces, bytes) = self.export_pieces(blocks, handle)?;
         // every plan that wrote what the copies read has finished
         self.runner.finish_pending()?;
         self.runner.wait_behind()?;
@@ -6978,14 +6978,105 @@ impl NativePrefillEngine {
     }
 
     /// The pieces of the export of a prefix handle's `blocks`, and their bytes: every layer's key
-    /// bytes of the blocks in order, then its value bytes.
+    /// bytes of the blocks in order, then its value bytes; then, where this card's drafter holds the handle's context
+    /// ([`Self::drafter_part`]), the drafter's part of the image (ADR-0054 amendment of 2026-12-11).
     fn export_pieces(
-        &self,
+        &mut self,
         blocks: &[u32],
+        handle: u64,
     ) -> io::Result<(Vec<crate::kernels::transfer::ImagePiece>, usize)> {
         use crate::kernels::transfer::{block_runs, image_pieces};
         let (key, value, _) = self.transfer_block_bytes()?;
-        image_pieces(&self.layer_cache_vas(), &block_runs(blocks), (key, value))
+        let (mut pieces, bytes) =
+            image_pieces(&self.layer_cache_vas(), &block_runs(blocks), (key, value))?;
+        let Some(image) = self
+            .gemma4_program_mut()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+            .and_then(|drafter| drafter.image_of(handle))
+        else {
+            return Ok((pieces, bytes));
+        };
+        let (more, carried) = self.drafter_pieces(&image, bytes)?;
+        pieces.extend(more);
+        Ok((pieces, bytes + carried))
+    }
+
+    /// **This card's drafter part of `handle`'s image** (`(state bytes, drafter positions)` of the card's header record,
+    /// ADR-0054 amendment of 2026-12-11): the bytes of the drafter's context the handle holds from zero, and its
+    /// positions; zero in both where the card holds no drafter or the handle no context of it.
+    pub(crate) fn drafter_part(&mut self, handle: u64) -> (u64, u32) {
+        let Some(drafter) = self
+            .gemma4_program_mut()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+        else {
+            return (0, 0);
+        };
+        let Some(image) = drafter.image_of(handle) else {
+            return (0, 0);
+        };
+        match u32::try_from(image.positions) {
+            Ok(positions) => (drafter.image_bytes(image.positions) as u64, positions),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// **The pieces of a drafter's part of an image**, from `at` in the card's part, and their bytes: every table layer's
+    /// keys of `image.blocks` then their values, then every sliding layer's keys of `image.window` then their values, in
+    /// the drafter's arenas past the target's in [`Self::transfer_resolve`]. Refused where the bytes are not the part's.
+    fn drafter_pieces(
+        &self,
+        image: &tenta_pool_runtime::draft_contexts::DraftContextImage,
+        at: usize,
+    ) -> io::Result<(Vec<crate::kernels::transfer::ImagePiece>, usize)> {
+        use crate::kernels::transfer::block_runs;
+        use tenta_pool_runtime::ArenaId;
+        let drafter = self
+            .gemma4_drafter()
+            .ok_or_else(|| io::Error::other("a drafter part on a card with no drafter"))?;
+        let (full, sliding) = drafter.image_layers();
+        let block =
+            tenta_pool_runtime::draft_contexts::DRAFT_BLOCK * crate::kernels::dflash::CACHE_ROW * 2;
+        let base = 2 * self.key_cache.len();
+        let arena = |index: usize| u32::try_from(base + index).map(ArenaId).ok();
+        let resolve = self.transfer_resolve();
+        let mut pieces = Vec::new();
+        let mut bytes = 0_usize;
+        for (first, layers, blocks) in
+            [(0, full, &image.blocks), (2 * full, sliding, &image.window)]
+        {
+            if layers == 0 || blocks.is_empty() {
+                continue;
+            }
+            let arenas = (0..layers)
+                .map(|layer| Some((arena(first + layer)?, arena(first + layers + layer)?)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| io::Error::other("a drafter arena past an id"))?;
+            let (part, part_bytes) = tenta_pool_runtime::transfer::image_pieces(
+                &resolve,
+                &arenas,
+                &block_runs(blocks),
+                (block, block),
+            )
+            .map_err(io::Error::from)?;
+            pieces.extend(part.into_iter().map(|mut piece| {
+                piece.image += at + bytes;
+                piece
+            }));
+            bytes += part_bytes;
+        }
+        if bytes != drafter.image_bytes(image.positions) {
+            return Err(io::Error::other(format!(
+                "a drafter part of {bytes} bytes where its positions take {}",
+                drafter.image_bytes(image.positions)
+            )));
+        }
+        Ok((pieces, bytes))
+    }
+
+    /// Gemma 4's drafter on this card, where this engine's program holds one.
+    fn gemma4_drafter(&self) -> Option<&crate::kernels::gemma4::dflash::Gemma4Drafter> {
+        self.gemma4_program()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash)
     }
 
     /// **Enqueues the export of a prefix handle's `blocks` straight into `spans`** (ABI 54 group
@@ -6994,12 +7085,12 @@ impl NativePrefillEngine {
     pub(crate) fn enqueue_export(
         &mut self,
         ticket: u64,
-        blocks: &[u32],
+        (blocks, handle): (&[u32], u64),
         spans: &[crate::kernels::transfer::HostSpan],
         within: (usize, usize),
     ) -> io::Result<usize> {
         use crate::kernels::transfer::{CopyDirection, clip_pieces, span_copies};
-        let (whole, bytes) = self.export_pieces(blocks)?;
+        let (whole, bytes) = self.export_pieces(blocks, handle)?;
         // a window of the image (ABI 55) is this part's range `within` of it
         let pieces = clip_pieces(&whole, within)?;
         let resolve = self.transfer_resolve();
@@ -7051,31 +7142,64 @@ impl NativePrefillEngine {
     /// the pieces its key/value bytes land in: every layer's keys then values (the layout
     /// [`Self::export_blocks`] writes), their bytes and the block runs claimed. Every plan before the copies (the row) has
     /// finished.
-    fn import_pieces(&mut self, positions: usize) -> io::Result<ImportPieces> {
+    ///
+    /// **A card's part of `part` bytes past its key/value bytes carries a drafter's part** (ADR-0054 amendment of
+    /// 2026-12-11): where it is this card's drafter's part for `positions`, the drafter adopts the seat's context and
+    /// the part lands in its blocks, so the seat drafts from its first row; otherwise the part is passed over (no piece
+    /// names it) and the seat drafts nothing until it starts again, as before. The answer's bytes are the whole part's.
+    fn import_pieces(&mut self, positions: usize, part: usize) -> io::Result<ImportPieces> {
         use crate::kernels::transfer::image_pieces;
         let (key, value, layers) = self.transfer_block_bytes()?;
         let needed = self.prefix_bytes(positions)?;
         let claimed = self.claim_runs(0, positions, PrefixDirection::In)?;
-        let (pieces, bytes) = image_pieces(&self.layer_cache_vas(), claimed.runs(), (key, value))?;
-        if !needed.is_exactly(bytes) || layers != self.key_cache.len() {
+        let (mut pieces, bytes) =
+            image_pieces(&self.layer_cache_vas(), claimed.runs(), (key, value))?;
+        if !needed.is_exactly(bytes) || layers != self.key_cache.len() || part < bytes {
             return Err(io::Error::other(format!(
                 "a transfer plan addresses {bytes} host bytes of an image the prefix's size is not"
             )));
         }
+        let carried = part - bytes;
+        let seat = self.active_sequence.index();
+        let adopted = self
+            .gemma4_program_mut()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+            .and_then(|drafter| {
+                if carried > 0 && carried == drafter.image_bytes(positions) {
+                    drafter.adopt_image(seat, positions)
+                } else {
+                    drafter.release(seat);
+                    None
+                }
+            });
+        if let Some(image) = adopted {
+            match self.drafter_pieces(&image, bytes) {
+                Ok((more, _)) => pieces.extend(more),
+                Err(error) => {
+                    if let Some(drafter) = self
+                        .gemma4_program_mut()
+                        .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+                    {
+                        drafter.release(seat);
+                    }
+                    eprintln!("tenta-backend-amd gemma4_drafter_image_refused {error}");
+                }
+            }
+        }
         self.runner.finish_pending()?;
         self.runner.wait_behind()?;
-        Ok((pieces, bytes, claimed.runs().to_vec()))
+        Ok((pieces, part, claimed.runs().to_vec()))
     }
 
     /// **Claims the selected, empty seat's first `positions` positions and begins an import of an
     /// image's key/value bytes into them through this card's banks** ([`Self::write_import`], then
     /// [`Self::settle_import`]), copied as the banks fill. A failure leaves the caller to give the
     /// seat back.
-    pub fn map_import(&mut self, positions: usize) -> io::Result<()> {
+    pub fn map_import(&mut self, positions: usize, part: usize) -> io::Result<()> {
         use crate::kernels::transfer::CopyDirection;
         self.transfer.end(&self.transfer_resolve());
         self.importing = None;
-        let (pieces, bytes, _) = self.import_pieces(positions)?;
+        let (pieces, bytes, _) = self.import_pieces(positions, part)?;
         let resolve = self.transfer_resolve();
         self.transfer.begin(
             self.runner.context(),
@@ -7104,7 +7228,8 @@ impl NativePrefillEngine {
         spans: &[crate::kernels::transfer::HostSpan],
     ) -> io::Result<Vec<(u32, usize)>> {
         use crate::kernels::transfer::{CopyDirection, span_copies};
-        let (pieces, _, runs) = self.import_pieces(positions)?;
+        let part = spans.iter().map(|span| span.bytes).sum();
+        let (pieces, _, runs) = self.import_pieces(positions, part)?;
         let resolve = self.transfer_resolve();
         let copies = span_copies(
             &pieces,
@@ -7188,10 +7313,19 @@ impl NativePrefillEngine {
         let (key, value) = self
             .layer_prefix_bytes(self.geometry.block_positions())
             .unwrap_or((0, 0));
-        crate::kernels::transfer::image_resolve(&self.layer_cache_vas(), (key, value))
-            .0
-            // (a pool with a disk tier names its deep ids as the tier's places)
-            .with_deep(self.transfer.deep_geometry())
+        // (Gemma 4's drafter's arenas past the target's: an image's drafter part, ADR-0054 amendment of 2026-12-11)
+        let drafter = self
+            .gemma4_drafter()
+            .map(crate::kernels::gemma4::dflash::Gemma4Drafter::image_arenas)
+            .unwrap_or_default();
+        crate::kernels::transfer::image_resolve_beside(
+            &self.layer_cache_vas(),
+            (key, value),
+            &drafter,
+        )
+        .0
+        // (a pool with a disk tier names its deep ids as the tier's places)
+        .with_deep(self.transfer.deep_geometry())
     }
 
     /// Whether the pool's host store has a disk tier below it (the table's deep slots).

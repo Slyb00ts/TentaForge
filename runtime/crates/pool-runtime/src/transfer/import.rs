@@ -421,8 +421,7 @@ pub fn begin_async_import<T: PrefixImport + ?Sized>(
     if model.read_header(spans, &mut first) != first.len() {
         return Ok(Began::Missed(T::miss_header(share.positions)));
     }
-    let Some(parsed) =
-        ImageLayout::parse_header(&first).filter(|parsed| parsed.same_shape(&expected))
+    let Some(parsed) = ImageLayout::parse_header(&first).filter(|parsed| parsed.admits(&expected))
     else {
         return Ok(Began::Missed(T::miss_header(share.positions)));
     };

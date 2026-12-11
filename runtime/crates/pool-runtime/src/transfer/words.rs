@@ -116,6 +116,11 @@ pub trait TransferWords: TransferModel {
     /// Each card's drafter positions of `handle`'s snapshot, in rank order; `None` for a model of no
     /// snapshot cards.
     fn snapshot_rings(&mut self, handle: u64) -> Option<Vec<u32>>;
+    /// **Each card's drafter part of `handle`'s image of the dense engine**, `(state bytes, drafter positions)` in rank
+    /// order ([`ImageLayout::admits`], ADR-0054 amendment of 2026-12-11); `None` where no card carries one (the default).
+    fn drafter_parts(&mut self, _handle: u64) -> Option<Vec<(u64, u32)>> {
+        None
+    }
     /// The export the group 30 query began through the device's staged road is replaced.
     fn forget_staged(&mut self);
     /// **Every card's job of the export**: `parts` each card's share (`None` a card the window does
@@ -191,7 +196,17 @@ pub fn enqueue_export_prefix<T: TransferWords + ?Sized>(
     model.admit_unfenced()?;
     let sharing = model.sharing();
     match sharing {
-        Some(Sharing::Blocks) => {}
+        Some(Sharing::Blocks) => {
+            for ((bytes, ring), card) in model
+                .drafter_parts(share.handle)
+                .unwrap_or_default()
+                .into_iter()
+                .zip(layout.cards.iter_mut())
+            {
+                card.state_bytes = bytes;
+                card.ring = ring;
+            }
+        }
         Some(Sharing::Snapshots) if held.snapshot => {
             let rings = model
                 .snapshot_rings(share.handle)

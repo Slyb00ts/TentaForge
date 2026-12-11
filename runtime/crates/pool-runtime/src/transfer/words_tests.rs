@@ -25,6 +25,8 @@ pub(super) struct Script {
     pub(super) layout: Option<ImageLayout>,
     pub(super) sharing: Option<Sharing>,
     pub(super) rings: Option<Vec<u32>>,
+    /// Each card's drafter part of a dense image (`drafter_parts`), `None` for none.
+    pub(super) drafter: Option<Vec<(u64, u32)>>,
     /// The card at which `export_cards` fails (its refusal), `None` for none.
     pub(super) fails_at: Option<usize>,
     /// Whether the header write is refused.
@@ -60,6 +62,10 @@ impl TransferWords for Model {
 
     fn snapshot_rings(&mut self, _handle: u64) -> Option<Vec<u32>> {
         self.words.rings.clone()
+    }
+
+    fn drafter_parts(&mut self, _handle: u64) -> Option<Vec<(u64, u32)>> {
+        self.words.drafter.clone()
     }
 
     fn forget_staged(&mut self) {
@@ -379,6 +385,54 @@ fn a_snapshot_exports_header_carries_each_cards_ring() {
     dense.words.sharing = Some(Sharing::Blocks);
     enqueue_export_prefix(&mut dense, &transfer(9, IMAGE, 0), &segments(IMAGE), 7).unwrap();
     assert_eq!(dense.words.headers[0].1, layout(2).header());
+}
+
+/// **A dense export's header carries each card's drafter part** (ADR-0054 amendment of 2026-12-11): the model's layout
+/// names no state part, a card whose drafter holds the handle's context names its part's bytes and positions, the image
+/// is longer by it and each card's range follows, and the length of the image without it is refused before anything
+/// moves.
+///
+/// **Mutation caught:** the drafter parts left out of a dense export's layout (the longer image is refused and the
+/// shorter one exported with a header that names no part).
+#[test]
+fn a_dense_exports_header_carries_each_cards_drafter_part() {
+    let dense_layout = || {
+        let mut layout = layout(2);
+        layout.engine = super::image::ENGINE_DENSE;
+        for card in &mut layout.cards {
+            card.state_bytes = 0;
+        }
+        layout
+    };
+    let mut dense = super::progress_tests::Model::new();
+    dense.book.add_region(0x7000_0000, 1 << 20);
+    dense.words.prefixes.insert(9, held(false));
+    dense.words.layout = Some(dense_layout());
+    dense.words.sharing = Some(Sharing::Blocks);
+    dense.words.drafter = Some(vec![(4096, 64), (0, 0)]);
+    let image = 96 + 8192 + 4096 + 8192;
+    assert!(
+        enqueue_export_prefix(
+            &mut dense,
+            &transfer(9, image - 4096, 0),
+            &segments(image),
+            7
+        )
+        .is_err()
+    );
+    assert!(dense.book.moves.is_empty());
+    enqueue_export_prefix(&mut dense, &transfer(9, image, 0), &segments(image), 7).unwrap();
+    let mut expected = dense_layout();
+    expected.cards[0].state_bytes = 4096;
+    expected.cards[0].ring = 64;
+    assert_eq!(dense.words.headers[0].1, expected.header());
+    assert!(
+        dense
+            .words
+            .asked
+            .iter()
+            .any(|asked| asked.contains("ranges=[(96, 12384), (12384, 20576)]"))
+    );
 }
 
 /// **A header write that fails after the cards' jobs began gives every begun job up and records no

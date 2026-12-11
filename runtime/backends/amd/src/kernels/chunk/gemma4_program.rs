@@ -1314,6 +1314,14 @@ impl NativePrefillEngine {
         matches!(self.program, ProgramPart::Gemma4(_))
     }
 
+    /// Gemma 4's program on this card, where this engine runs it (read only).
+    pub(crate) fn gemma4_program(&self) -> Option<&crate::kernels::gemma4::Gemma4Engine> {
+        match &self.program {
+            ProgramPart::Gemma4(part) => part.engine.as_ref(),
+            _ => None,
+        }
+    }
+
     /// **Gemma 4's program on this card**, where this engine runs it (its drafter's road, ADR-0016 amendment of
     /// 2026-12-07).
     pub(crate) fn gemma4_program_mut(

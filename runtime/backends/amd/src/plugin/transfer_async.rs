@@ -732,6 +732,16 @@ impl tenta_pool_runtime::transfer::TransferWords for LoadedModel {
         )
     }
 
+    fn drafter_parts(&mut self, handle: u64) -> Option<Vec<(u64, u32)>> {
+        let ranks = self.dense_ranks()?;
+        Some(
+            ranks
+                .into_iter()
+                .map(|rank| rank.drafter_part(handle))
+                .collect(),
+        )
+    }
+
     fn forget_staged(&mut self) {
         self.transfer_forget_staged();
     }
@@ -758,7 +768,7 @@ impl tenta_pool_runtime::transfer::TransferWords for LoadedModel {
                     begun += 1;
                     continue;
                 };
-                match rank.enqueue_export(ticket, &held.blocks, part, *within) {
+                match rank.enqueue_export(ticket, (&held.blocks, handle), part, *within) {
                     Ok(bytes) if bytes == end - start => begun += 1,
                     Ok(_) => {
                         failed = Some(refused("a rank's part is not its share of the image"));

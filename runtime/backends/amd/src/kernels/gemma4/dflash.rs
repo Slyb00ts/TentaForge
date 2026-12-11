@@ -38,8 +38,9 @@ use std::io;
 
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
-    self, CONTEXT_EXTENT_BLOCKS, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContexts,
-    DrafterBuffers, RINGS, RingCopy, ring_arena_bytes, ring_bytes,
+    self, CONTEXT_EXTENT_BLOCKS, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContextImage,
+    DraftContexts, DrafterBuffers, RING_BLOCKS, RINGS, RingCopy, drafter_image_bytes,
+    ring_arena_bytes, ring_bytes,
 };
 
 use super::Gemma4Engine;
@@ -840,6 +841,71 @@ impl Gemma4Drafter {
             eprintln!("tenta-backend-amd gemma4_drafter_window_attach_failed {error}");
             self.contexts.forget(seat);
         }
+    }
+
+    // ---- the drafter's part of a prefix image (ADR-0054 amendment of 2026-12-11) ------------------------------------
+
+    /// **Every arena an image's drafter part lies in, as the transfer resolve reads them** (`(va, block bytes)` each):
+    /// the table's layers' keys, then their values, then the sliding layers' keys, then their values (the sliding group
+    /// empty without rings). A block `b` of an arena lies at `va + b * block bytes`, the table's blocks in the table's
+    /// layers and the rings' pool's in the sliding ones.
+    pub(crate) fn image_arenas(&self) -> Vec<(u64, u64)> {
+        let block = (BLOCK * CACHE_ROW * 2) as u64;
+        let mut arenas = Vec::with_capacity(2 * self.keys.len());
+        for ring in [false, true] {
+            for arena in [&self.keys, &self.values] {
+                for (layer, slot) in arena.iter().enumerate() {
+                    if self.ringed(layer) == ring {
+                        arenas.push((slot.va(), block));
+                    }
+                }
+            }
+        }
+        arenas
+    }
+
+    /// The table's layers and the sliding layers an image's drafter part carries (`(full, sliding)`).
+    pub(crate) fn image_layers(&self) -> (usize, usize) {
+        let sliding = (0..self.keys.len())
+            .filter(|&layer| self.ringed(layer))
+            .count();
+        (self.keys.len() - sliding, sliding)
+    }
+
+    /// **The bytes of an image's drafter part of `positions` positions** (the shared `drafter_image_bytes`).
+    pub(crate) fn image_bytes(&self, positions: usize) -> usize {
+        drafter_image_bytes(positions, self.image_layers(), CACHE_ROW)
+    }
+
+    /// **The drafter's part of the prefix image of `handle`**, `None` for a handle that holds no context of it: the append
+    /// in flight settled first, so the blocks hold what it wrote.
+    pub(crate) fn image_of(&mut self, handle: u64) -> Option<DraftContextImage> {
+        self.settle();
+        self.contexts.image_of(handle)
+    }
+
+    /// **An image's drafter part adopted by the empty `seat`** (the import of a prefix the tier below kept): the extents
+    /// its blocks and a whole ring take backed first, then the shared adoption, its table rows written. `None`, the seat
+    /// drafting nothing until it starts again, where the pool cannot hold it.
+    pub(crate) fn adopt_image(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> Option<DraftContextImage> {
+        self.settle();
+        let wanted = self.contexts.blocks_for([(seat, positions + BLOCK, false)]);
+        self.back_blocks(wanted, RING_BLOCKS);
+        let Self {
+            contexts,
+            table_buffer,
+            ..
+        } = self;
+        contexts.adopt_image(seat, positions, &mut |at, row| table_buffer.write(at, row))
+    }
+
+    /// Whether `seat`'s context stands at `positions` (an adopted image's seat keeps it through the import's end).
+    pub(crate) fn holds_context_at(&self, seat: usize, positions: usize) -> bool {
+        self.contexts.held(seat) == Some(positions)
     }
 
     /// **A prefix handle dropped** (`drop_prefix`).

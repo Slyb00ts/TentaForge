@@ -852,3 +852,52 @@ fn an_image_of_ring_lanes_names_them_and_the_two_layouts_refuse_each_other() {
     lone.lanes.truncate(1);
     assert_eq!(ImageLayout::parse_header(&lone.header()), None);
 }
+
+/// **A dense card's state part is its drafter's context, admitted beside a model that writes none** (ADR-0054 amendment of
+/// 2026-12-11): a dense image of ring lanes whose card carries a drafter part of its whole positions is admitted by the
+/// model's layout of no state part and is longer by the part; one of no drafter part is the model's own; a drafter part
+/// of other positions, a target part of other bytes and a mixed engine's other state part are refused.
+///
+/// **Mutation caught:** the admission's state part compared (the drafter's image refused), its drafter positions left
+/// unchecked, its target part left unchecked, or a mixed engine's state relaxed.
+#[test]
+fn a_dense_cards_drafter_part_is_admitted_beside_a_model_that_writes_none() {
+    let mut model = layout();
+    model.engine = ENGINE_DENSE;
+    model.cards.truncate(1);
+    model.cards[0].state_bytes = 0;
+    model.lanes = vec![
+        LaneLayout {
+            window: 0,
+            first_row: 0,
+            rows: 1,
+            head: 0,
+        },
+        LaneLayout {
+            window: 1_024,
+            first_row: 1,
+            rows: 5,
+            head: 64,
+        },
+    ];
+    let mut carried = model.clone();
+    carried.cards[0].state_bytes = 40;
+    carried.cards[0].ring = 2048;
+    let parsed = ImageLayout::parse_header(&carried.header()).expect("a header");
+    assert!(parsed.admits(&model) && !parsed.same_shape(&model));
+    assert_eq!(
+        parsed.image_bytes(),
+        model.image_bytes().map(|bytes| bytes + 40)
+    );
+    assert!(model.admits(&model));
+    let mut short = carried.clone();
+    short.cards[0].ring = 1024;
+    assert!(!short.admits(&model));
+    let mut other = carried.clone();
+    other.cards[0].kv_bytes = 72;
+    assert!(!other.admits(&model));
+    let mixed = layout();
+    let mut more = mixed.clone();
+    more.cards[0].state_bytes = 40;
+    assert!(!more.admits(&mixed));
+}

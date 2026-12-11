@@ -28,6 +28,11 @@
 //! how many of its positions are carried (version 1 wrote zero there, and no drafter section).
 //! Every word but that one is the model's own for the positions; that one is the image's, and a
 //! card bounds it by its section at admission. No version-1 image is read.
+//!
+//! **A dense card's state part is its drafter's context** (ADR-0054 amendment of 2026-12-11): where a handle holds its
+//! drafter's context from zero, the card's state bytes are that context's image and its drafter-positions word the
+//! handle's positions; a card that holds none writes zero in both. A reader admits either
+//! ([`ImageLayout::admits`]), adopting the part where it is its own drafter's and passing over it otherwise.
 
 /// The first bytes of every transfer image.
 pub const MAGIC: &[u8; 8] = b"TFPXFER1";
@@ -137,6 +142,33 @@ impl ImageLayout {
                     ring: model.ring,
                     ..*card
                 } == *model
+            })
+    }
+
+    /// **Whether an image of `self`'s layout is admitted where the model writes `expected`**: [`Self::same_shape`], or,
+    /// for the dense engine, the same in every word but a card's state part and drafter positions, where the model writes
+    /// none (ADR-0054 amendment of 2026-12-11): a dense card's state part is the drafter's context of its `ring`
+    /// positions, which the card adopts where it is its own drafter's part of the image and passes over otherwise, so
+    /// the target's part is imported alone. A mixed engine's state part is the model's own and stays exact.
+    #[must_use]
+    pub fn admits(&self, expected: &Self) -> bool {
+        if self.same_shape(expected) {
+            return true;
+        }
+        self.engine == ENGINE_DENSE
+            && expected.engine == ENGINE_DENSE
+            && self.positions == expected.positions
+            && self.cards.len() == expected.cards.len()
+            && self.lanes == expected.lanes
+            && self.cards.iter().zip(&expected.cards).all(|(card, model)| {
+                model.state_bytes == 0
+                    && model.ring == 0
+                    && (card.ring == 0 || u64::from(card.ring) == self.positions)
+                    && CardLayout {
+                        state_bytes: 0,
+                        ring: 0,
+                        ..*card
+                    } == *model
             })
     }
 

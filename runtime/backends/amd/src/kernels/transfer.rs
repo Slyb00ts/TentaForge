@@ -126,7 +126,20 @@ pub(crate) const CARD_MAX_BATCH_BYTES: Option<u64> = None;
 /// arenas. A block is `va + block * bytes`, card and store ids alike.
 pub(crate) fn image_resolve(
     layers: &[(u64, u64)],
+    block_bytes: (usize, usize),
+) -> (
+    crate::kernels::schedule::AmdResolve,
+    Vec<(ArenaId, ArenaId)>,
+) {
+    image_resolve_beside(layers, block_bytes, &[])
+}
+
+/// **[`image_resolve`] with `beside` arenas past the layers'** (`(va, block bytes)` each, ids from twice the layers on):
+/// Gemma 4's drafter's arenas, where an image carries its part (ADR-0054 amendment of 2026-12-11).
+pub(crate) fn image_resolve_beside(
+    layers: &[(u64, u64)],
     (key_block, value_block): (usize, usize),
+    beside: &[(u64, u64)],
 ) -> (
     crate::kernels::schedule::AmdResolve,
     Vec<(ArenaId, ArenaId)>,
@@ -136,9 +149,11 @@ pub(crate) fn image_resolve(
         .iter()
         .map(|(keys, _)| *keys)
         .chain(layers.iter().map(|(_, values)| *values))
+        .chain(beside.iter().map(|(va, _)| *va))
         .collect();
     let bytes: Vec<u64> = std::iter::repeat_n(key_block as u64, count)
         .chain(std::iter::repeat_n(value_block as u64, count))
+        .chain(beside.iter().map(|(_, bytes)| *bytes))
         .collect();
     let arenas = (0..count)
         .filter_map(|layer| {
