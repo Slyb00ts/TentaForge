@@ -57,17 +57,20 @@ inline float stream_block_total(float partial, threadgroup float *sums, uint lan
 
 // **The grouped norm of one branch of one row** (threadgroup (branch, row), 256 threads): thread t sums the squares of
 // elements t, t + 256, ... in ascending order from +0, then `stream_block_total`; `inverse = 1 / sqrt(total / hidden +
-// eps)` and `n = (x * inverse) * g`.
-kernel void stream_norm_f32(device const float *stream [[buffer(0)]],
-                            device const float *gain [[buffer(1)]],
-                            device float *normed [[buffer(2)]],
-                            constant StreamNormParams &params [[buffer(3)]],
-                            uint2 group [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]],
-                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
+// eps)` and `n = (x * inverse) * g`. Under HALF each normed value is also written rounded to half at its element of
+// `half_normed`: the half copy the next matrix-unit product reads, the bits `f32_to_f16` gives the same float.
+template <bool HALF>
+inline void stream_norm_body(device const float *stream,
+                             device const float *gain,
+                             device float *normed,
+                             device half *half_normed,
+                             constant StreamNormParams &params,
+                             uint2 group,
+                             uint tid,
+                             uint lane,
+                             uint simd_group,
+                             threadgroup float *sums) {
     #pragma clang fp contract(off)
-    threadgroup float sums[STREAM_NORM_THREADS / 32];
     ulong at = (ulong(group.y) * params.branches + group.x) * params.hidden;
     device const float *x = stream + at;
     float partial = 0.0f;
@@ -78,24 +81,56 @@ kernel void stream_norm_f32(device const float *stream [[buffer(0)]],
     float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
     device const float *g = gain + ulong(group.x) * params.hidden;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
-        normed[at + i] = (x[i] * inverse) * g[i];
+        float value = (x[i] * inverse) * g[i];
+        normed[at + i] = value;
+        if (HALF) {
+            half_normed[at + i] = half(value);
+        }
     }
 }
 
-// **The write, then the next read's norm** (threadgroup (branch, row)): `R_b = R_b + y * s_b` for each element the
-// thread owns, written back, and the norm of the written values as `stream_norm_f32` takes it.
-kernel void stream_write_norm_f32(device float *stream [[buffer(0)]],
-                                  device const float *output [[buffer(1)]],
-                                  device const float *scalars [[buffer(2)]],
-                                  device const float *gain [[buffer(3)]],
-                                  device float *normed [[buffer(4)]],
-                                  constant StreamNormParams &params [[buffer(5)]],
-                                  uint2 group [[threadgroup_position_in_grid]],
-                                  uint tid [[thread_index_in_threadgroup]],
-                                  uint lane [[thread_index_in_simdgroup]],
-                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    #pragma clang fp contract(off)
+kernel void stream_norm_f32(device const float *stream [[buffer(0)]],
+                            device const float *gain [[buffer(1)]],
+                            device float *normed [[buffer(2)]],
+                            constant StreamNormParams &params [[buffer(3)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_norm_body<false>(stream, gain, normed, nullptr, params, group, tid, lane, simd_group, sums);
+}
+
+kernel void stream_norm_f16(device const float *stream [[buffer(0)]],
+                            device const float *gain [[buffer(1)]],
+                            device float *normed [[buffer(2)]],
+                            device half *half_normed [[buffer(3)]],
+                            constant StreamNormParams &params [[buffer(4)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_norm_body<true>(stream, gain, normed, half_normed, params, group, tid, lane, simd_group, sums);
+}
+
+// **The write, then the next read's norm** (threadgroup (branch, row)): `R_b = R_b + y * s_b` for each element the
+// thread owns, written back, and the norm of the written values as `stream_norm_f32` takes it (under HALF its half
+// copy too, as `stream_norm_f16` writes it).
+template <bool HALF>
+inline void stream_write_norm_body(device float *stream,
+                                   device const float *output,
+                                   device const float *scalars,
+                                   device const float *gain,
+                                   device float *normed,
+                                   device half *half_normed,
+                                   constant StreamNormParams &params,
+                                   uint2 group,
+                                   uint tid,
+                                   uint lane,
+                                   uint simd_group,
+                                   threadgroup float *sums) {
+    #pragma clang fp contract(off)
     ulong at = (ulong(group.y) * params.branches + group.x) * params.hidden;
     device float *x = stream + at;
     device const float *y = output + ulong(group.y) * params.hidden;
@@ -111,8 +146,43 @@ kernel void stream_write_norm_f32(device float *stream [[buffer(0)]],
     float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
     device const float *g = gain + ulong(group.x) * params.hidden;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
-        normed[at + i] = (x[i] * inverse) * g[i];
+        float value = (x[i] * inverse) * g[i];
+        normed[at + i] = value;
+        if (HALF) {
+            half_normed[at + i] = half(value);
+        }
     }
+}
+
+kernel void stream_write_norm_f32(device float *stream [[buffer(0)]],
+                                  device const float *output [[buffer(1)]],
+                                  device const float *scalars [[buffer(2)]],
+                                  device const float *gain [[buffer(3)]],
+                                  device float *normed [[buffer(4)]],
+                                  constant StreamNormParams &params [[buffer(5)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_write_norm_body<false>(stream, output, scalars, gain, normed, nullptr, params, group, tid, lane, simd_group,
+                                  sums);
+}
+
+kernel void stream_write_norm_f16(device float *stream [[buffer(0)]],
+                                  device const float *output [[buffer(1)]],
+                                  device const float *scalars [[buffer(2)]],
+                                  device const float *gain [[buffer(3)]],
+                                  device float *normed [[buffer(4)]],
+                                  device half *half_normed [[buffer(5)]],
+                                  constant StreamNormParams &params [[buffer(6)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_write_norm_body<true>(stream, output, scalars, gain, normed, half_normed, params, group, tid, lane,
+                                 simd_group, sums);
 }
 
 struct MixScalarsParams {
@@ -366,14 +436,15 @@ inline void stream_route_chances(device const float *row_logits, constant RouteP
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// The chosen experts' weights and the shared expert's gate, `picked` holding the top k in ascending expert order.
 // **The k a route reads**: the shape's `top_k`, held to the threadgroup arrays' bound as `stream_route_top_k` holds it
 // (`RoutedShape::new` refuses a larger one on the host; this keeps every read and write inside `picked` whatever the word
-// says).
+// says). Every route kernel reads its k here; a row's `ids` and `weights` stay `params.top_k` wide, the host's layout,
+// which the host's bound makes the same figure.
 inline uint stream_route_k(constant RouteParams &params) {
     return min(params.top_k, min(params.experts, ROUTE_MOST_TOP_K));
 }
 
+// The chosen experts' weights and the shared expert's gate, `picked` holding the top k in ascending expert order.
 inline void stream_route_answer(device uint *ids, device float *weights, device float *gates,
                                 constant RouteParams &params, uint row, uint tid, threadgroup float *logits,
                                 threadgroup float *chances, threadgroup uint *picked) {
@@ -471,7 +542,7 @@ kernel void stream_route_f32(device const float *row_logits [[buffer(0)]],
     threadgroup float sums[ROUTE_THREADS / 32];
     threadgroup float most[ROUTE_THREADS / 32];
     stream_route_chances(row_logits, params, row, tid, lane, simd_group, logits, chances, sums, most);
-    stream_route_top_k(chances, params.experts, params.top_k, tid, lane, simd_group, winners, picked);
+    stream_route_top_k(chances, params.experts, stream_route_k(params), tid, lane, simd_group, winners, picked);
     stream_route_answer(ids, weights, gates, params, row, tid, logits, chances, picked);
 }
 

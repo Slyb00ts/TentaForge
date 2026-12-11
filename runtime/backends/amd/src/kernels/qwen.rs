@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 208] = [
+pub const COMPARED_ELSEWHERE: [&str; 211] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -171,6 +171,9 @@ pub const COMPARED_ELSEWHERE: [&str; 208] = [
     // `kernels::gemma4_fp8_prompt_device_tests` (Gemma 4 31B's FP8 prompt mode), which holds every row to the host's
     // definition of the block-scaled sum over the E4M3 codes, and a row's bits alone to its bits in a full tile.
     "Q40W4a8T256",
+    // `kernels::gemma4_fp8_prompt_device_tests` (an MLX release's FP8 prompt mode), which holds every row to the host's
+    // definition of the group's scaled and biased sums over the E4M3 codes, and a row's bits alone to its bits in a tile.
+    "MlxAffineQ4W4a8T256",
     // `examples/product-tile-crossover.rs target-planes` (TF-P02-104 S2-3), which holds every row
     // of each to the prompt W4A8 product's bits on the target's planes.
     "Mxfp4W4a8R32T16",
@@ -213,6 +216,7 @@ pub const COMPARED_ELSEWHERE: [&str; 208] = [
     "MlxAffineQ4GemmF16T32",
     "MlxAffineQ4GemmF16T16",
     "MlxAffineQ4GemmF16T1",
+    "MlxAffineQ4GemmF16T1c",
     "MlxAffineQ5GemmF16",
     "MlxAffineQ5GemmF16T32",
     "MlxAffineQ5GemmF16T16",
@@ -225,6 +229,7 @@ pub const COMPARED_ELSEWHERE: [&str; 208] = [
     "MlxAffineQ8GemmF16T32",
     "MlxAffineQ8GemmF16T16",
     "MlxAffineQ8GemmF16T1",
+    "MlxAffineQ8GemmF16T1c",
     "MlxAffineGather",
     // `examples/llama-bidirectional-ops.rs` (TF-P02-079, Nemotron), which holds each to the CPU
     // reference's arithmetic on the card.

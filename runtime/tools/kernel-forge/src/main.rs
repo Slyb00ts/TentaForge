@@ -24,7 +24,7 @@ Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, r
          gemm-q8, gemm-nvfp4, a -t1 variant of each matrix product for a single-token step,
          embed-gather-q8, and
          half-flat / half-flat-mx / silu-half-flat / silu-half-flat-mx, the activations that step reads;
-         mlx-affine-q{2,3,4,5,6,8} with -t32, -t16 and -t1, and mlx-affine-gather
+         mlx-affine-q{2,3,4,5,6,8} with -t32, -t16 and -t1, mlx-affine-q{4,8}-t1c, and mlx-affine-gather
 
 --check rewrites every source in the directory and reports which ones changed, which is how the
 claim that a source reproduces from this tool is kept true. It then assembles each one and compares
@@ -531,6 +531,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "mxfp4-w4a8-t256" => (kernels::mxfp4_w4a8::write(), "mxfp4_w4a8_t256_gfx1201_v1.s"),
         // **The Q4_0 prompt product on the eight-bit matrix instruction** (Gemma 4 31B's FP8 prompt mode).
         "q4-0-w4a8-t256" => (kernels::q4_0_w4a8::write(), "q4_0_w4a8_t256_gfx1201_v1.s"),
+        "mlx-affine-q4-w4a8-t256" => (
+            kernels::affine_w4a8::write(),
+            "mlx_affine_q4_w4a8_t256_gfx1201_v1.s",
+        ),
         // **The MXFP4 prompt product over a plane too narrow for 128-row workgroups** (Gemma 4 31B's 5,376 rows).
         "mxfp4-w4a8-r112-t256" => (
             kernels::mxfp4_w4a8::write_rows(),
@@ -1451,6 +1455,7 @@ const EVERY: &[(&str, &str)] = &[
     ),
     ("mxfp4-w4a8-t256", "mxfp4_w4a8_t256"),
     ("q4-0-w4a8-t256", "q4_0_w4a8_t256"),
+    ("mlx-affine-q4-w4a8-t256", "mlx_affine_q4_w4a8_t256"),
     ("mxfp4-w4a8-r112-t256", "gemma4_mxfp4_w4a8_rows"),
     ("mxfp4-w4a8-r32-t16", "mxfp4_w4a8_r32_t16"),
     ("mxfp4-w4a8-r64-t16", "mxfp4_w4a8_r64_t16"),
@@ -1820,6 +1825,8 @@ const EVERY: &[(&str, &str)] = &[
     ("mlx-affine-q8-t32", "mlx_affine_q8_gemm_f16_t32"),
     ("mlx-affine-q8-t16", "mlx_affine_q8_gemm_f16_t16"),
     ("mlx-affine-q8-t1", "mlx_affine_q8_gemm_f16_t1"),
+    ("mlx-affine-q4-t1c", "mlx_affine_q4_gemm_f16_t1c"),
+    ("mlx-affine-q8-t1c", "mlx_affine_q8_gemm_f16_t1c"),
     ("mlx-affine-gather", "mlx_affine_gather"),
     // **The tensor-graph programs** (TF-P02-080 S6), bound here like every other program; the
     // backend lists them apart from `Program`, in `emitter::graph_program::GraphKernel`.
@@ -3297,7 +3304,7 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
 ];
 
 /// **The MLX affine products' geometry** (TF-P02-079), derived from the family's own list rather
-/// than written out twenty-four times: each product's row group, and the token tile of each tiled
+/// than written out twenty-six times: each product's row group, and the token tile of each tiled
 /// one. The row groups of the tiled products are `GEMM_AFFINE_ROWS_PER_GROUP` and the single
 /// token's `RESIDENT_ROW_GROUP`, as every other single-token product's; the token tiles are the
 /// wide tile's own constant and the narrow and micro constants every product shares. No product of
@@ -3308,8 +3315,14 @@ fn affine_geometry() -> Vec<HostGeometry> {
     let mut entries = Vec::new();
     for (_, _, shape, source, _) in PRODUCTS {
         let (rows_host, rows) = match shape {
-            Shape::Flat => ("backends/amd/src/kernels/qwen.rs", "RESIDENT_ROW_GROUP"),
-            _ => (
+            Shape::Flat | Shape::Column => {
+                ("backends/amd/src/kernels/qwen.rs", "RESIDENT_ROW_GROUP")
+            }
+            Shape::Narrow | Shape::Micro => (
+                "backends/amd/src/kernels/affine.rs",
+                "GEMM_AFFINE_NARROW_ROWS_PER_GROUP",
+            ),
+            Shape::Wide => (
                 "backends/amd/src/kernels/affine.rs",
                 "GEMM_AFFINE_ROWS_PER_GROUP",
             ),
@@ -3334,7 +3347,7 @@ fn affine_geometry() -> Vec<HostGeometry> {
                 "backends/amd/src/kernels/qwen.rs",
                 "GEMM_MICRO_TOKENS_PER_TILE",
             )),
-            Shape::Flat => None,
+            Shape::Flat | Shape::Column => None,
         };
         if let Some((host, constant)) = tokens {
             entries.push(HostGeometry {
@@ -6491,7 +6504,8 @@ mod tests {
 
     /// **The MLX affine family is in `EVERY` whole, under its own names**: every product of
     /// `kernels::mlx_affine::PRODUCTS` and the gather, each paired with the module the family says
-    /// carries it, so the source-of-record, emitter and granule sweeps reach all twenty-five.
+    /// carries it, so the source-of-record, emitter and granule sweeps reach all twenty-seven. The FP8
+    /// prompt's affine product (`mlx-affine-q4-w4a8-t256`) is its own generator's, not the family's.
     #[test]
     fn the_mlx_affine_family_is_listed_whole() {
         use kernels::mlx_affine::{GATHER, PRODUCTS};
@@ -6503,7 +6517,7 @@ mod tests {
         let listed: Vec<(&str, &str)> = EVERY
             .iter()
             .copied()
-            .filter(|(kernel, _)| kernel.starts_with("mlx-affine"))
+            .filter(|(kernel, _)| kernel.starts_with("mlx-affine") && !kernel.contains("w4a8"))
             .collect();
         assert_eq!(listed, family);
         for (kernel, _, _, file, module) in PRODUCTS {

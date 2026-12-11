@@ -4956,8 +4956,13 @@ fn decode_chain_spread(label: &str, seed: u64, shapes: &[(BlockFormat, u32, u32)
 }
 
 /// Inputs of the width-128 delta rule for the column-cut tests: `tokens` rows of 16 key heads and 48 value heads, a
-/// half-precision state, as the 27B's delta layers run it.
-fn delta_inputs(numbers: &mut Numbers, tokens: usize) -> (DeltaShape, [Vec<f32>; 5], Vec<u8>) {
+/// half-precision state, as the 27B's delta layers run it, the value heads read in `order` (llama.cpp's tiling, or the
+/// checkpoint's grouping, Qwen4's).
+fn delta_inputs(
+    numbers: &mut Numbers,
+    tokens: usize,
+    order: crate::shape::ValueHeadOrder,
+) -> (DeltaShape, [Vec<f32>; 5], Vec<u8>) {
     let (key_heads, value_heads, width) = (16usize, 48usize, 128usize);
     let shape = DeltaShape::new(
         tokens as u32,
@@ -4966,7 +4971,9 @@ fn delta_inputs(numbers: &mut Numbers, tokens: usize) -> (DeltaShape, [Vec<f32>;
         width as u32,
         1.0 / (width as f32).sqrt(),
     )
-    .expect("a shape");
+    .expect("a shape")
+    .with_order(order)
+    .expect("an order");
     let channels = shape.channels() as usize;
     let mut mixed: Vec<f32> = (0..tokens * channels)
         .map(|_| numbers.signed_unit())
@@ -4994,7 +5001,7 @@ fn delta_inputs(numbers: &mut Numbers, tokens: usize) -> (DeltaShape, [Vec<f32>;
 /// that column and the head's shared scalars alone, so `gated_delta_blocks` with 1, 2, 4, 8 or 16 threadgroups a head
 /// writes the same output rows and the same state bytes, over one token (decode), a verify-sized run and a prompt chunk;
 /// and so does `gated_delta_parts` (the rows' parts on SIMD groups, met in threadgroup memory), the kernel a pass of at
-/// most `DELTA_PARTS_MOST_TOKENS` rows runs.
+/// most `DELTA_PARTS_MOST_TOKENS` rows runs; in both value-head orders (llama.cpp's tiling and Qwen4's grouping).
 ///
 /// **Mutation.** Meet the parts' sums as `((p0 + p1) + p2) + p3`, or round the state to half only at the call's end:
 /// the parts kernel's bytes differ.
@@ -5009,8 +5016,14 @@ fn the_delta_rule_column_cut_moves_no_bit() {
         return;
     }
     let mut numbers = Numbers(0x0d17_a000);
-    for tokens in [1usize, 2, 5, 16, 17, 64, 300] {
-        let (shape, inputs, state) = delta_inputs(&mut numbers, tokens);
+    for (order, tokens) in [
+        crate::shape::ValueHeadOrder::Tiled,
+        crate::shape::ValueHeadOrder::Grouped,
+    ]
+    .into_iter()
+    .flat_map(|order| [1usize, 2, 5, 16, 17, 64, 300].map(|tokens| (order, tokens)))
+    {
+        let (shape, inputs, state) = delta_inputs(&mut numbers, tokens, order);
         let buffers = inputs
             .each_ref()
             .map(|values| filled(device, &f32_bytes(values)));
@@ -5054,12 +5067,12 @@ fn the_delta_rule_column_cut_moves_no_bit() {
                     for byte in got.0.iter().chain(&got.1) {
                         hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
                     }
-                    eprintln!("DELTA-BYTES tokens={tokens} fnv={hash:016x}");
+                    eprintln!("DELTA-BYTES {order:?} tokens={tokens} fnv={hash:016x}");
                     reference = Some(got);
                 }
                 Some(first) => assert!(
                     *first == got,
-                    "{blocks} threadgroups a head (0: the parts kernel) differ from one over {tokens} tokens"
+                    "{order:?}: {blocks} threadgroups a head (0: the parts kernel) differ from one over {tokens} tokens"
                 ),
             }
         }
@@ -5074,7 +5087,8 @@ fn delta_rule_column_cut_speed() {
     } = &open!();
     let mut numbers = Numbers(0x0d17_a001);
     for tokens in [1usize, 16, 512, 512] {
-        let (shape, inputs, state) = delta_inputs(&mut numbers, tokens);
+        let (shape, inputs, state) =
+            delta_inputs(&mut numbers, tokens, crate::shape::ValueHeadOrder::Tiled);
         let buffers = inputs
             .each_ref()
             .map(|values| filled(device, &f32_bytes(values)));

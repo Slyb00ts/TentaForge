@@ -2594,15 +2594,14 @@ pub(crate) fn compose_pass_rules(
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
-        // (a packed call only where calls pack, and on AMD only with no drafter: its engine cuts no pass that feeds one)
+        // (a packed call only where calls pack; on AMD a drafter attached is fed too: the shared DFlash 2 drafter captures a
+        // cut pass's taps on its own lane and appends them at the last segment, `schedule::shared_drafter`)
         packed_cut: packed_cut(
             backend,
             facts.shape,
             (prefill_chunk_tokens(), facts.plan.offered_word),
         )
-        .filter(|_| {
-            prefill_call_rows > 0 && !(matches!(backend, Backend::Amd) && facts.drafter_attached)
-        }),
+        .filter(|_| prefill_call_rows > 0),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
     };
     (rules, line)
@@ -2709,6 +2708,15 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
     }
 }
 
+/// **The most seats one packed call beside decoders carries on AMD's mixed engine** (ABI 82,
+/// [`tenta_serving::concurrent::PackedCut::seats`]): its packed pass of Qwen4-35B-A3B costs a 256-row chunk about what a
+/// pass of eight does from two seats on (R9700, no decoder waiting: 110 ms for two chunks, 374 ms for seven, 395 ms for
+/// eight), so the host's first two seats reach their first tokens before the next two start, where a call of every
+/// waiting seat answered them all at the last one's time: seven 1.1K arrivals beside a decoder answer first at 0.61 to
+/// 0.65 s where every seat answered at 2.28 s, the last 0.1 to 0.2 s later
+/// (`evidence/TF-P02-140/amd-qwen4-drafted-packed-cut-20261211.md`).
+pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
+
 /// **Whether `backend` cuts a packed prompt call's pass at its layers' ends for this model** (ABI 82, ADR-0013 amendment of
 /// 2026-12-11 on a packed call's cut; [`tenta_serving::concurrent::BackendRules::packed_cut`]): the Apple GPU's Stream
 /// program (a routed-stream model, Qwen4-35B-A3B), which walks a copy of every run's record through the segments of a
@@ -2719,8 +2727,9 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
 /// (`capability::packed_cut_runs`: the pass its engine cuts for the smallest card present over the word, eight at 2,048
 /// over 256 on an R9700), and packs a chunk of two tokens or more
 /// (`ScheduleEngine::prefill_packed_answers`); its packed calls are offered only on one card
-/// (`packed_prefill_rows`) and cut only with no drafter (`compose_pass_rules`). NVIDIA cuts a lone chunk's pass only and
-/// runs a packed call whole, so its stays capped at what the budget writes; so does every other Apple GPU engine's.
+/// (`packed_prefill_rows`), its drafter attached or not. NVIDIA cuts a lone chunk's pass only and
+/// runs a packed call whole, so its stays capped at what the budget writes; so does every other Apple GPU engine's. A call
+/// carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU).
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -2729,8 +2738,13 @@ pub(crate) fn packed_cut(
     match backend {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu if shape.stream.stream_present == 1 => {
-            tenta_backend_apple_gpu::capability::packed_cut_runs(chunk as u64, offered as u64)
-                .map(|(runs, least)| tenta_serving::concurrent::PackedCut { runs, least })
+            tenta_backend_apple_gpu::capability::packed_cut_runs(chunk as u64, offered as u64).map(
+                |(runs, least)| tenta_serving::concurrent::PackedCut {
+                    runs,
+                    least,
+                    seats: runs,
+                },
+            )
         }
         Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 => {
             // (the smallest card present: the engine's pass is halved with its card)
@@ -2743,7 +2757,11 @@ pub(crate) fn packed_cut(
                 (chunk, offered),
                 card_total,
             )
-            .map(|runs| tenta_serving::concurrent::PackedCut { runs, least: 2 })
+            .map(|runs| tenta_serving::concurrent::PackedCut {
+                runs,
+                least: 2,
+                seats: AMD_PACKED_CUT_SEATS.min(runs),
+            })
         }
         _ => {
             let _ = (shape, chunk, offered);
@@ -8004,17 +8022,21 @@ mod pass_rules_tests {
     /// ADR-0013 amendment of 2026-12-11 on a packed call's cut): a routed-stream shape on the Apple GPU under a wide word
     /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
     /// record walked) none; any other shape there none. On AMD a routed-stream shape states one run a whole 256-row
-    /// chunk of its packed pass, of two tokens or more, no more than the pass holds words, and only where calls pack and
-    /// no drafter is attached; a hybrid shape none.
+    /// chunk of its packed pass, of two tokens or more, no more than the pass holds words, and only where calls pack (its
+    /// shared drafter attached or not); a hybrid shape none.
     ///
-    /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, for AMD with a
-    /// drafter attached or on a load whose calls do not pack, or past the records the cut walks or the words the pass
+    /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, withheld from AMD
+    /// with a drafter attached, stated on a load whose calls do not pack, or past the records the cut walks or the words the pass
     /// holds.
     #[test]
     fn a_packed_call_is_cut_by_the_stream_programs_alone() {
         let shape = qwen38_27b();
         let stream = qwen4_35b_a3b();
-        let eight = Some(tenta_serving::concurrent::PackedCut { runs: 8, least: 2 });
+        let eight = Some(tenta_serving::concurrent::PackedCut {
+            runs: 8,
+            least: 2,
+            seats: AMD_PACKED_CUT_SEATS,
+        });
         let packing = |call: usize| DeviceFigures {
             prefill_call_rows: call,
             ..fixed()
@@ -8023,7 +8045,7 @@ mod pass_rules_tests {
             (&shape, DrafterTable::None, 2_048, None),
             (&stream, DrafterTable::None, 2_048, eight),
             (&stream, DrafterTable::None, 0, None),
-            (&stream, DrafterTable::DFlash { devices: 1 }, 2_048, None),
+            (&stream, DrafterTable::DFlash { devices: 1 }, 2_048, eight),
         ] {
             let attached = !matches!(drafter, DrafterTable::None);
             let (rules, _) =
@@ -8044,13 +8066,21 @@ mod pass_rules_tests {
             assert_eq!(packed_cut(Backend::Amd, &stream, (256, 256)), eight);
             assert_eq!(
                 packed_cut(Backend::Amd, &stream, (256, 1_024)),
-                Some(tenta_serving::concurrent::PackedCut { runs: 2, least: 2 })
+                Some(tenta_serving::concurrent::PackedCut {
+                    runs: 2,
+                    least: 2,
+                    seats: 2,
+                })
             );
         }
         assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0)), None);
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
-            let four = Some(tenta_serving::concurrent::PackedCut { runs: 4, least: 32 });
+            let four = Some(tenta_serving::concurrent::PackedCut {
+                runs: 4,
+                least: 32,
+                seats: 4,
+            });
             for (shape, words, cut) in [
                 (&shape, (512, 2_048), None),
                 (&stream, (512, 2_048), four),
@@ -8838,6 +8868,8 @@ pub(crate) mod release_classes {
             family,
             kind,
             bulk,
+            affine_bits: 0,
+            affine_group: 0,
             activation: Working,
             decoder_layers,
             hidden,

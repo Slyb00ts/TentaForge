@@ -899,7 +899,11 @@ fn packed_cut_beside(packed: bool, late: bool, line: usize) -> PackedCut {
         decode_gap: Some(Duration::from_millis(250)),
         prefill_call_rows: 512,
         prompt_cut: Some(line),
-        packed_cut: packed.then_some(tenta_schedule::planner::PackedCut { runs: 4, least: 32 }),
+        packed_cut: packed.then_some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+        }),
         ..BackendRules::UNBATCHED
     });
     world

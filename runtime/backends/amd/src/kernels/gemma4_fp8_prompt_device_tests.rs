@@ -1095,3 +1095,283 @@ fn a_gate_with_no_output_writes_the_tile_bit_for_bit() {
         }
     }
 }
+
+/// **An MLX release's 4-bit, 64-group affine plane** (`write_affine_resident` over `BF16` pairs, as the producer writes
+/// it) and its parts: each row's codes `0..15`, and each group's scale and bias as the layout keeps them (`f32`). The
+/// scales are of either sign between 2^-12 and 2^-6, the biases about `-8 s` (MLX's fit centres a group's codes), and
+/// one row's groups are a code of zero throughout.
+struct AffinePlane {
+    bytes: Vec<u8>,
+    codes: Vec<u8>,
+    scales: Vec<f32>,
+    biases: Vec<f32>,
+}
+
+fn affine_plane(rows: usize, columns: usize, seed: u64) -> AffinePlane {
+    use tenta_execution_artifact::{AffineResident, AffineScaleEncoding, AffineSource};
+    let layout = AffineResident::new(4, 64).expect("the setting");
+    let mut random = Xorshift(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let codes: Vec<u8> = (0..rows * columns)
+        .map(|index| {
+            if index / columns == 9 {
+                0
+            } else {
+                (random.next() >> 40) as u8 & 15
+            }
+        })
+        .collect();
+    let words: Vec<u8> = codes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[low, high]| low | (high << 4))
+        .collect();
+    let groups = rows * columns / 64;
+    let bf16 = |value: f32| ((value.to_bits() >> 16) as u16).to_le_bytes();
+    let widen = |bytes: [u8; 2]| f32::from_bits(u32::from(u16::from_le_bytes(bytes)) << 16);
+    let (mut scales, mut biases, mut scale_bytes, mut bias_bytes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..groups {
+        let bits = random.next();
+        let magnitude =
+            2.0_f32.powi(-12 + (bits % 7) as i32) * (1.0 + (bits >> 8 & 0xff) as f32 / 256.0);
+        let scale = if bits >> 20 & 1 == 1 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        let bias = -8.0 * scale + random.unit() * magnitude;
+        let (scale, bias) = (bf16(scale), bf16(bias));
+        scales.push(widen(scale));
+        biases.push(widen(bias));
+        scale_bytes.extend(scale);
+        bias_bytes.extend(bias);
+    }
+    let mut bytes = vec![0_u8; layout.tensor_bytes(rows, columns).expect("a whole plane")];
+    tenta_execution_artifact::write_affine_resident(
+        &AffineSource {
+            layout,
+            rows,
+            columns,
+            words: &words,
+            scales: &scale_bytes,
+            biases: &bias_bytes,
+            encoding: AffineScaleEncoding::Bf16,
+        },
+        &mut bytes,
+    )
+    .expect("the resident plane");
+    AffinePlane {
+        bytes,
+        codes,
+        scales,
+        biases,
+    }
+}
+
+/// **The affine definition**: `s_t · Σ_p acc_p`, the parts added in part order (part `p` of `P` starting at 128-column
+/// step `steps · p / P`), `acc_p = fma(A_g, b_g, fma(W_g, s_g, ·))` over the part's groups in contraction order from
+/// zero, `W_g = Σ e4m3(a) · q` and `A_g = Σ e4m3(a)` the group's 64 terms summed exactly (in `f64`, then one rounding).
+fn affine_reference(
+    codes: &[u8],
+    scales: &[f32],
+    plane: &AffinePlane,
+    rows: usize,
+    k: usize,
+) -> Vec<f32> {
+    let steps = k / 128;
+    let parts = q4_0_w4a8_parts(rows, steps);
+    let part_of = |group: usize| {
+        (0..parts)
+            .rev()
+            .find(|p| steps * p / parts <= group / 2)
+            .expect("a part")
+    };
+    let mut out = vec![0.0_f32; TOKENS * rows];
+    for t in 0..TOKENS {
+        let activation: Vec<f64> = (0..k)
+            .map(|c| e4m3(code_of(codes, k / 256, t, c)))
+            .collect();
+        for r in 0..rows {
+            let mut sums = vec![0.0_f32; parts];
+            for g in 0..k / 64 {
+                let (mut weighted, mut plain) = (0.0_f64, 0.0_f64);
+                let row = &plane.codes[r * k + 64 * g..r * k + 64 * (g + 1)];
+                for (x, &q) in activation[64 * g..64 * (g + 1)].iter().zip(row) {
+                    weighted += x * f64::from(q);
+                    plain += x;
+                }
+                let group = r * k / 64 + g;
+                let acc = &mut sums[part_of(g)];
+                *acc = (weighted as f32).mul_add(plane.scales[group], *acc);
+                *acc = (plain as f32).mul_add(plane.biases[group], *acc);
+            }
+            let total = sums[1..].iter().fold(sums[0], |total, part| total + part);
+            out[t * rows + r] = total * scales[t];
+        }
+    }
+    out
+}
+
+/// **The affine FP8 road on the card**: the half tile, the quantization's two halves, the eight-bit affine product over
+/// the plane, and the exact affine product beside it.
+fn run_affine(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    weights: &MemoryBuffer,
+    values: &[f32],
+    rows: usize,
+    k: usize,
+) -> Pass {
+    let layout = tenta_execution_artifact::AffineResident::new(4, 64).expect("the setting");
+    let kind = Kind::Affine(layout);
+    let steps = k / 256;
+    let input = buffer(context, &floats(values));
+    let tile = buffer(context, &vec![0; TOKENS * k * 2]);
+    let codes = buffer(context, &vec![0; TOKENS * k]);
+    let scales = buffer(context, &vec![0; TOKENS * 4]);
+    let maxima = buffer(context, &vec![0; TOKENS * W4A8_QUANTIZE_PARTS * 4]);
+    let out = buffer(context, &floats(&vec![f32::NAN; TOKENS * rows]));
+    let exact = buffer(context, &floats(&vec![f32::NAN; TOKENS * rows]));
+    let parts = W4A8_QUANTIZE_PARTS;
+    let workgroups = (TOKENS / 16 * parts) as u32;
+    let mut plane = Plane::row_major(0, rows, k, kind, kernel_block_bytes(kind));
+    plane.group_shift = super::resident::INTERLEAVE.trailing_zeros();
+    let split = q4_0_w4a8_split_bytes(rows, k / 128, TOKENS);
+    let mut region =
+        MemoryBuffer::allocate(context, split.max(4096) as u64, MemoryKind::DeviceData)
+            .expect("the split region");
+    region.zero().expect("zeroed");
+    let product = q4_0_w4a8_dispatch(
+        plane,
+        weights.va(),
+        out.va(),
+        (codes.va(), scales.va()),
+        Some(&region),
+        TOKENS,
+    )
+    .expect("a whole tile");
+    assert_eq!(product.program, Program::MlxAffineQ4W4a8T256);
+    let dispatches = [
+        Dispatch {
+            program: Program::PrefillHalf,
+            workgroups: sliced_workgroups(k, TOKENS),
+            barrier: true,
+            arguments: half_arguments(tile.va(), input.va(), k),
+        },
+        Dispatch {
+            program: Program::MxActivationFp8Maximum,
+            barrier: true,
+            workgroups,
+            arguments: vec![
+                (0, tile.va()),
+                (8, maxima.va()),
+                (24, steps as u64),
+                (28, parts as u64),
+            ],
+        },
+        Dispatch {
+            program: Program::MxActivationFp8,
+            barrier: true,
+            workgroups,
+            arguments: vec![
+                (0, tile.va()),
+                (8, codes.va()),
+                (16, scales.va()),
+                (24, steps as u64),
+                (28, parts as u64),
+                (32, maxima.va()),
+            ],
+        },
+        product,
+        matrix_product(Product {
+            plane,
+            weights: weights.va(),
+            scales: 0,
+            output: exact.va(),
+            activation: tile.va(),
+            tokens: TOKENS,
+            residual: 0,
+            accumulate: false,
+            narrow_long: false,
+        })
+        .expect("a whole tile"),
+    ];
+    for dispatch in &dispatches {
+        push(runner, dispatch);
+    }
+    runner.flush().expect("ran");
+    let mut code_bytes = vec![0; TOKENS * k];
+    codes.read(0, &mut code_bytes).expect("codes");
+    Pass {
+        product: out.read_f32(0, TOKENS * rows).expect("read"),
+        exact: exact.read_f32(0, TOKENS * rows).expect("read"),
+        codes: code_bytes,
+        scales: scales.read_f32(0, TOKENS).expect("scales"),
+    }
+}
+
+/// **Every row of an affine plane's eight-bit product answers its definition within 2^-20 of its token's largest
+/// value**, over 8,192 rows (64 row groups: one part), the 31B's 5,376 rows (42 row groups: three parts, the split's
+/// fold) and 256 rows (three parts of few groups), each at 1,024 columns (eight steps, both groups of a step and the step's back edge), and within
+/// 6 % of the exact affine product (E4M3's 2^-4 a value); every value is finite. Then a token's row is the same bits
+/// whatever the tile's other tokens hold (the batch rule: tokens 0, 37, 128 and 255 kept, the rest replaced once by
+/// other values and once by values a thousand times larger).
+///
+/// **Mutations caught.** A table byte of the codes swapped, a chunk's halves spread in the other order or the odd
+/// chunks read for the even ones move rows by far more than the bound; the bias left out (or added by the scale) fails
+/// the definition by the groups' `b · A`; a part's steps misread fails the 5,376-row plane; a token's scale read from
+/// the wave's first token moves the kept rows.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_affine_eight_bit_product_answers_the_definition_and_the_batch_rule() {
+    const K: usize = 1024;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (rows, seed) in [(8_192, 31_u64), (5_376, 32), (256, 33)] {
+        let plane = affine_plane(rows, K, seed);
+        let weights = buffer(&context, &plane.bytes);
+        let values = activations(TOKENS, K, seed + 100);
+        let pass = run_affine(&context, &mut runner, &weights, &values, rows, K);
+        assert!(
+            pass.product.iter().all(|value| value.is_finite()),
+            "a value not finite"
+        );
+        let want = affine_reference(&pass.codes, &pass.scales, &plane, rows, K);
+        let definition = worst_relative(&pass.product, &want, rows);
+        let exact = worst_relative(&pass.product, &pass.exact, rows);
+        println!(
+            "affine w4a8 {rows} rows ({} parts): definition {definition:.3e}, exact {exact:.3e}",
+            q4_0_w4a8_parts(rows, K / 128)
+        );
+        assert!(
+            definition <= 1.0 / f64::from(1 << 20),
+            "{rows}: {definition}"
+        );
+        assert!(exact <= 0.06, "{rows}: {exact}");
+        const KEPT: [usize; 4] = [0, 37, 128, 255];
+        for (other, factor) in [(seed + 200, 1.0_f32), (seed + 300, 1000.0)] {
+            let mut mixed: Vec<f32> = activations(TOKENS, K, other)
+                .into_iter()
+                .map(|value| value * factor)
+                .collect();
+            for &t in &KEPT {
+                mixed[t * K..(t + 1) * K].copy_from_slice(&values[t * K..(t + 1) * K]);
+            }
+            let batch = run_affine(&context, &mut runner, &weights, &mixed, rows, K);
+            for &t in &KEPT {
+                let row = |pass: &Pass| -> Vec<u32> {
+                    pass.product[t * rows..(t + 1) * rows]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                assert_eq!(
+                    row(&pass),
+                    row(&batch),
+                    "{rows} rows: token {t} beside {other}"
+                );
+            }
+        }
+    }
+}

@@ -785,19 +785,30 @@ pub(crate) fn gemma4_working_set(
             .sum();
         let rows =
             usize::try_from(rows).map_err(|_| invalid("MXFP4 rows past this platform's word"))?;
-        // the split region of the widest `Q4_0` plane the eight-bit product splits
+        // the split region of the widest plane the eight-bit products split: `Q4_0`'s 256-column steps, an MLX
+        // release's 4-bit affine planes' 128-column steps (`fp8_prompt_program`)
         let split = metadata
             .sources
             .iter()
-            .filter(|source| {
-                source.destination_span == 0 && source.destination_encoding == Q4_0_SOURCE
-            })
-            .map(|source| {
-                q4_0_w4a8_split_bytes(
+            .filter(|source| source.destination_span == 0)
+            .filter_map(|source| {
+                let step = match source.destination_encoding {
+                    Q4_0_SOURCE => 256,
+                    MLX_AFFINE_RESIDENT => {
+                        let layout = tenta_schedule::dense::affine_of(
+                            source,
+                            tenta_execution_artifact::AffineScaleEncoding::F32,
+                        )
+                        .ok()?;
+                        fp8_prompt_program(Kind::Affine(layout))?.1
+                    }
+                    _ => return None,
+                };
+                Some(q4_0_w4a8_split_bytes(
                     source.destination_rows as usize,
-                    source.destination_columns as usize / 256,
+                    source.destination_columns as usize / step,
                     gemma4_scratch_rows(true, 1),
-                )
+                ))
             })
             .max()
             .unwrap_or(0);
@@ -823,11 +834,19 @@ pub(crate) fn gemma4_working_set(
     )
 }
 
+/// **How the FP8 prompt products read a layer plane, for their pricing**: an MXFP4 plane by its rows' reference bytes,
+/// a `Q4_0` or affine plane split in its own steps (`fp8_prompt_program`: 256 columns a `Q4_0` step, 128 an affine one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fp8Plane {
+    Referenced,
+    Split(usize),
+}
+
 /// **The FP8 prompt products' bytes rank `rank` of a group of `ranks` holds** (`Fp8Prompt::new` over the rank's planes,
 /// [`layer_planes`]' cut): a wave's E4M3 tile, its scales and maxima (the whole model's figures, as the engine's), one
-/// reference byte a row of each MXFP4 plane the rank reads and the split region of its widest split `Q4_0` plane. Each
-/// layer plane is priced by its own source's stored encoding (`resident`: whether the source of that name is a resident
-/// MXFP4 plane; a release may keep some planes in `Q4_0`), as `Sources::matrix` reads it. The embedding, the per-layer
+/// reference byte a row of each MXFP4 plane the rank reads and the split region of its widest split plane. Each layer
+/// plane is priced by its own source's stored encoding (`plane`: [`Fp8Plane`] of the source of that name; a release may
+/// keep some planes in `Q4_0`), as `Sources::matrix` reads it. The embedding, the per-layer
 /// token table and its projection are `Q6_K`, `BF16` or `F16` planes, which `Fp8Prompt` neither references nor splits,
 /// so they hold none of these bytes. One card is the group of one.
 ///
@@ -838,7 +857,7 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
     block: &Gemma4Metadata,
     shape: &ModelShape,
     (rank, ranks): (usize, usize),
-    resident: &dyn Fn(&str) -> bool,
+    plane: &dyn Fn(&str) -> Fp8Plane,
 ) -> io::Result<Vec<usize>> {
     let heads = gemma4_rank_heads(shape, rank, ranks)?;
     let count = |value: u32| value as usize;
@@ -875,14 +894,15 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
             ]);
         }
         for (source, plane_rows, columns) in planes {
-            if resident(&format!("blk.{index}.{source}")) {
-                rows += plane_rows;
-            } else {
-                split = split.max(q4_0_w4a8_split_bytes(
-                    plane_rows,
-                    columns / 256,
-                    gemma4_scratch_rows(true, ranks),
-                ));
+            match plane(&format!("blk.{index}.{source}")) {
+                Fp8Plane::Referenced => rows += plane_rows,
+                Fp8Plane::Split(step) => {
+                    split = split.max(q4_0_w4a8_split_bytes(
+                        plane_rows,
+                        columns / step,
+                        gemma4_scratch_rows(true, ranks),
+                    ));
+                }
             }
         }
     }
@@ -1282,6 +1302,7 @@ pub(crate) fn q4_0_w4a8_dispatch(
     tokens: usize,
 ) -> Option<Dispatch> {
     let tiles = tokens / GEMMA4_FP8_PROMPT_TOKENS;
+    let (program, step_columns) = fp8_prompt_program(dense.kind)?;
     if !dense.rows.is_multiple_of(Q4_0_W4A8_ROWS)
         || !dense.columns.is_multiple_of(256)
         || tiles == 0
@@ -1290,7 +1311,7 @@ pub(crate) fn q4_0_w4a8_dispatch(
     {
         return None;
     }
-    let steps = dense.columns / 256;
+    let steps = dense.columns / step_columns;
     let parts = q4_0_w4a8_parts(dense.rows, steps);
     let region = if parts > 1 {
         let region = split?;
@@ -1304,7 +1325,7 @@ pub(crate) fn q4_0_w4a8_dispatch(
     // a split's workgroup numbers its part in its two lowest bits, above them its row group and its token tile
     let workgroups = dense.rows / Q4_0_W4A8_ROWS * tiles * if parts > 1 { 4 } else { 1 };
     Some(Dispatch {
-        program: Program::Q40W4a8T256,
+        program,
         barrier: true,
         workgroups: u32::try_from(workgroups).ok()?,
         arguments: vec![
@@ -1323,6 +1344,24 @@ pub(crate) fn q4_0_w4a8_dispatch(
             (64, q4_0_w4a8_split_word(parts, steps)),
         ],
     })
+}
+
+/// **The eight-bit prompt product of a plane of `kind` and the columns of one of its steps**: `Q4_0`'s 256-value steps,
+/// and an MLX release's 4-bit, 64-group affine planes (`f32` pairs) their 128-column steps (an MLX release's FP8 prompt
+/// mode, 2026-12-11: the codes `0..15` exact E4M3 integers, a group's bias over its activation sum). `None` for every
+/// other plane, whose prompt stays exact.
+pub(crate) fn fp8_prompt_program(kind: Kind) -> Option<(Program, usize)> {
+    match kind {
+        Kind::Q40 => Some((Program::Q40W4a8T256, 256)),
+        Kind::Affine(layout)
+            if layout.bits() == 4
+                && layout.group() == 64
+                && layout.header() == tenta_execution_artifact::AffineScaleEncoding::F32 =>
+        {
+            Some((Program::MlxAffineQ4W4a8T256, 128))
+        }
+        _ => None,
+    }
 }
 
 /// **The FP8 prompt products' buffers** (the owner's word of 2026-12-07, "Yes, like Qwen"; ADR-0016 amendment of
@@ -1502,10 +1541,9 @@ impl Fp8Prompt {
         let rows: usize = mxfp4.iter().map(|plane| plane.rows).sum();
         let split_planes: Vec<(usize, usize)> = planes
             .iter()
-            .filter(|plane| plane.kind == Kind::Q40)
-            .map(|plane| {
+            .filter_map(|plane| {
                 let dense = plane.dense();
-                (dense.rows, dense.columns / 256)
+                fp8_prompt_program(dense.kind).map(|(_, step)| (dense.rows, dense.columns / step))
             })
             .collect();
         let split = Self::split_bytes(&split_planes, tokens);
@@ -1629,6 +1667,10 @@ pub(crate) const GROUP_STAGED_REFUSED: &str = "a Gemma 4 group step with staged 
 pub(crate) const RESIDENT_RANK_REFUSED: &str =
     "a Gemma 4 rank's cut of an MXFP4 or BF16 resident plane that is not whole groups of 32 rows";
 
+/// The refusal of a rank's share of an affine plane whose rows are not whole 128-row groups (the affine products' tile).
+pub(crate) const AFFINE_RANK_REFUSED: &str =
+    "a Gemma 4 rank's share of an affine plane that is not whole groups of 128 rows";
+
 /// The refusal of a rank's step outside its group: a rank's partial sums are its group's.
 pub(crate) const RANK_ALONE_REFUSED: &str = "a Gemma 4 rank's step outside its group";
 
@@ -1685,6 +1727,23 @@ impl Sources<'_> {
             if !matches!(plane.kind, Kind::Affine(layout) if matches!(layout.bits(), 4 | 8)) {
                 return Err(invalid(format!(
                     "`{name}` is an affine plane of a width this engine does not read (4 and 8 bits)"
+                )));
+            }
+            // (the products run whole 128-row groups; the gather computes a row's byte offset in 32 bits, so the word
+            // table is held to 4 GiB here, at the load, as `plan::mixed_plan` holds the mixed engine's)
+            if !rows.is_multiple_of(super::affine::GEMM_AFFINE_ROWS_PER_GROUP) {
+                return Err(invalid(format!(
+                    "`{name}` is an affine plane of {rows} rows, not whole groups of 128"
+                )));
+            }
+            // (the bound holds every token table an affine release stores, the word table and any per-layer one)
+            if name.ends_with("token_embd.weight")
+                && source.destination_length > super::affine::AFFINE_GATHER_MAX_TABLE_BYTES
+            {
+                return Err(invalid(format!(
+                    "`{name}` is an affine word table of {} bytes, past the gather's {} bytes",
+                    source.destination_length,
+                    super::affine::AFFINE_GATHER_MAX_TABLE_BYTES
                 )));
             }
             return Ok(Plane {
@@ -1943,10 +2002,15 @@ pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize, ranks: usize) -> u
 
 /// **What a Gemma 4 rank's group state holds on its card** (`NativePrefillEngine::tensor_prepare_gemma4`): its partial,
 /// two receive slots a peer, and past a pair the rank tree's `ranks - 2` intermediate sums, each a slot
-/// ([`gemma4_exchange_slot_bytes`]) in whole pages; its signal bank lies in host memory.
+/// ([`gemma4_exchange_slot_bytes`]) in whole allocation granules, what each takes of the card (the 31B's 11.0 MB slot
+/// 12.6 MB: priced in pages, a pair's `vram_parts` gap held 4.7 MB of them, 2026-12-11); its signal bank lies in host
+/// memory.
 #[must_use]
 pub(crate) const fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64 {
-    let one = gemma4_exchange_slot_bytes(hidden, ranks).next_multiple_of(4096);
+    let granule = super::chunk::DEVICE_ALLOCATION_GRANULE_BYTES;
+    let one = super::qwen::allocation_bytes(gemma4_exchange_slot_bytes(hidden, ranks))
+        .div_ceil(granule)
+        * granule;
     let slots = if ranks < 2 {
         0
     } else {
@@ -2106,6 +2170,15 @@ fn held(plane: Plane, share: Option<&Gemma4Share>) -> io::Result<Plane> {
     // (a resident plane's rows a rank holds are whole groups: `layer_planes` cuts them so, and a replicated one whole)
     if plane.resident && !plane.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS) {
         return Err(refused(RESIDENT_RANK_REFUSED));
+    }
+    // (the affine products run whole 128-row groups: a rank's share of fewer is refused here, at the load, never at
+    // its first dispatch, `affine_gemm_arguments`)
+    if matches!(plane.kind, Kind::Affine(_))
+        && !plane
+            .rows
+            .is_multiple_of(super::affine::GEMM_AFFINE_ROWS_PER_GROUP)
+    {
+        return Err(refused(AFFINE_RANK_REFUSED));
     }
     let bytes = plane.rows as u64 * plane.row_bytes();
     share
@@ -3946,7 +4019,7 @@ impl Gemma4Engine {
                 }
                 if matches!(
                     dispatch.program,
-                    Program::Mxfp4W4a8T256 | Program::Q40W4a8T256
+                    Program::Mxfp4W4a8T256 | Program::Q40W4a8T256 | Program::MlxAffineQ4W4a8T256
                 ) {
                     self.runner.name_next(|| {
                         format!("{:?}W4a8:{}x{}", plane.kind, plane.rows, plane.columns)
@@ -3983,7 +4056,26 @@ impl Gemma4Engine {
             })?;
         }
         let column = if rows == 1 {
-            q6_tile_column(dense, weights, out, self.tile_at)
+            q6_tile_column(dense, weights, out, self.tile_at).or_else(|| {
+                // (an affine plane's column form: the micro tile's token zero, its bits)
+                let Kind::Affine(layout) = dense.kind else {
+                    return None;
+                };
+                Some(Dispatch {
+                    program: super::affine::affine_tile_column(layout)?,
+                    workgroups: (dense.rows / super::qwen::RESIDENT_ROW_GROUP) as u32,
+                    barrier: true,
+                    arguments: super::affine::affine_gemm_arguments(
+                        out,
+                        weights,
+                        self.tile_at,
+                        dense.rows,
+                        dense.columns,
+                        1,
+                        layout,
+                    ),
+                })
+            })
         } else {
             None
         };
@@ -3999,9 +4091,9 @@ impl Gemma4Engine {
             self.state_next(&product, false);
             return self.dense(&dispatch);
         }
-        // (a one-row pass over a `Q4_0` plane takes the tile's column program; over an affine plane the sixteen-token
-        // tile, whose token zero is the row's bits in every wider pass, where the affine products' single-token form
-        // reduces in another order: `gemma4_affine_tiles_answer_one_bits`)
+        // (a one-row pass over a `Q4_0` plane takes the tile's column program, and over an affine plane its column form
+        // above: each the bits its sixteen-token tile answers, where the affine products' single-token form reduces in
+        // another order, `gemma4_affine_tiles_answer_one_bits`)
         let tokens = if rows == 1 && dense.kind == Kind::Q40 {
             1
         } else {
@@ -4077,10 +4169,12 @@ impl Gemma4Engine {
                         )
                     })?
             }
-            Kind::Q40 => match Fp8Prompt::q4_0(plane, weights, out, fp8, tokens) {
-                Some(dispatch) => dispatch,
-                None => return Ok(None),
-            },
+            Kind::Q40 | Kind::Affine(_) => {
+                match Fp8Prompt::q4_0(plane, weights, out, fp8, tokens) {
+                    Some(dispatch) => dispatch,
+                    None => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
         let mut dispatches = Vec::with_capacity(3);
@@ -4282,7 +4376,9 @@ impl Gemma4Engine {
         let Some(fp8) = &self.fp8_prompt else {
             return Ok((args, false));
         };
-        if self.fp8_tokens(rows).is_none() || !matches!(reader.kind, Kind::Mxfp4 | Kind::Q40) {
+        if self.fp8_tokens(rows).is_none()
+            || !(reader.kind == Kind::Mxfp4 || fp8_prompt_program(reader.kind).is_some())
+        {
             return Ok((args, false));
         }
         let args = args
@@ -5989,9 +6085,16 @@ pub(crate) mod rank_tests {
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
         let mut priced = 0;
         for (shape, block) in &closed {
-            let (all, none) = (&|_: &str| true, &|_: &str| false);
+            use super::Fp8Plane::{Referenced, Split};
+            let (all, none) = (&|_: &str| Referenced, &|_: &str| Split(256));
             // (a release that keeps its attention in `Q4_0` beside MXFP4 feed-forwards)
-            let feed_forwards = &|name: &str| name.contains(".ffn_");
+            let feed_forwards = &|name: &str| {
+                if name.contains(".ffn_") {
+                    Referenced
+                } else {
+                    Split(256)
+                }
+            };
             let Ok(whole) = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), all) else {
                 continue;
             };

@@ -246,7 +246,9 @@ mod mlx_affine_q3_gemm_f16_t32;
 mod mlx_affine_q4_gemm_f16;
 mod mlx_affine_q4_gemm_f16_t1;
 mod mlx_affine_q4_gemm_f16_t16;
+mod mlx_affine_q4_gemm_f16_t1c;
 mod mlx_affine_q4_gemm_f16_t32;
+mod mlx_affine_q4_w4a8_t256;
 mod mlx_affine_q5_gemm_f16;
 mod mlx_affine_q5_gemm_f16_t1;
 mod mlx_affine_q5_gemm_f16_t16;
@@ -258,6 +260,7 @@ mod mlx_affine_q6_gemm_f16_t32;
 mod mlx_affine_q8_gemm_f16;
 mod mlx_affine_q8_gemm_f16_t1;
 mod mlx_affine_q8_gemm_f16_t16;
+mod mlx_affine_q8_gemm_f16_t1c;
 mod mlx_affine_q8_gemm_f16_t32;
 mod moe_combine;
 mod moe_gather_half;
@@ -575,6 +578,7 @@ pub enum Instruction {
     MlxAffineQ4GemmF16T32Program,
     MlxAffineQ4GemmF16T16Program,
     MlxAffineQ4GemmF16T1Program,
+    MlxAffineQ4GemmF16T1cProgram,
     MlxAffineQ5GemmF16Program,
     MlxAffineQ5GemmF16T32Program,
     MlxAffineQ5GemmF16T16Program,
@@ -587,6 +591,7 @@ pub enum Instruction {
     MlxAffineQ8GemmF16T32Program,
     MlxAffineQ8GemmF16T16Program,
     MlxAffineQ8GemmF16T1Program,
+    MlxAffineQ8GemmF16T1cProgram,
     MlxAffineGatherProgram,
     Q8GemmF16T16Program,
     Q8GemmF16T32Program,
@@ -658,6 +663,7 @@ pub enum Instruction {
     HalfFp8Program,
     Mxfp4W4a8T256Program,
     Q40W4a8T256Program,
+    MlxAffineQ4W4a8T256Program,
     Mxfp4W4a8R32T16Program,
     Mxfp4W4a8R64T16Program,
     Mxfp4W4a8R64T64Program,
@@ -2402,6 +2408,13 @@ pub struct Mxfp4W4a8T256KernelIr {
 /// The `Q4_0` prompt product on the eight-bit matrix instruction: its workgroup and argument block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q40W4a8T256KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// The MLX affine 4-bit prompt product on the eight-bit matrix instruction: its workgroup and argument block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MlxAffineQ4W4a8T256KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -6154,6 +6167,21 @@ impl Nvfp4GemmF16T256KernelIr {
     }
 }
 
+impl MlxAffineQ4W4a8T256KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 72,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.mlxq4.w4a8.v1");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Q40W4a8T256KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
@@ -7281,6 +7309,10 @@ impl Emitter {
                 output.extend_from_slice(&mlx_affine_q4_gemm_f16_t1::program());
                 return Ok(());
             }
+            Instruction::MlxAffineQ4GemmF16T1cProgram => {
+                output.extend_from_slice(&mlx_affine_q4_gemm_f16_t1c::program());
+                return Ok(());
+            }
             Instruction::MlxAffineQ5GemmF16Program => {
                 output.extend_from_slice(&mlx_affine_q5_gemm_f16::program());
                 return Ok(());
@@ -7327,6 +7359,10 @@ impl Emitter {
             }
             Instruction::MlxAffineQ8GemmF16T1Program => {
                 output.extend_from_slice(&mlx_affine_q8_gemm_f16_t1::program());
+                return Ok(());
+            }
+            Instruction::MlxAffineQ8GemmF16T1cProgram => {
+                output.extend_from_slice(&mlx_affine_q8_gemm_f16_t1c::program());
                 return Ok(());
             }
             Instruction::MlxAffineGatherProgram => {
@@ -7575,6 +7611,10 @@ impl Emitter {
             }
             Instruction::Q40W4a8T256Program => {
                 output.extend_from_slice(&q4_0_w4a8_t256::program());
+                return Ok(());
+            }
+            Instruction::MlxAffineQ4W4a8T256Program => {
+                output.extend_from_slice(&mlx_affine_q4_w4a8_t256::program());
                 return Ok(());
             }
             Instruction::Mxfp4W4a8R32T16Program => {
@@ -8957,6 +8997,10 @@ impl Emitter {
         object::build_mlx_affine_q4_gemm_f16_t1(self)
     }
 
+    pub fn emit_mlx_affine_q4_gemm_f16_t1c(self) -> Result<NativeModule, EmitterError> {
+        object::build_mlx_affine_q4_gemm_f16_t1c(self)
+    }
+
     pub fn emit_mlx_affine_q5_gemm_f16(self) -> Result<NativeModule, EmitterError> {
         object::build_mlx_affine_q5_gemm_f16(self)
     }
@@ -9003,6 +9047,10 @@ impl Emitter {
 
     pub fn emit_mlx_affine_q8_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
         object::build_mlx_affine_q8_gemm_f16_t1(self)
+    }
+
+    pub fn emit_mlx_affine_q8_gemm_f16_t1c(self) -> Result<NativeModule, EmitterError> {
+        object::build_mlx_affine_q8_gemm_f16_t1c(self)
     }
 
     pub fn emit_mlx_affine_gather(self) -> Result<NativeModule, EmitterError> {
@@ -9248,6 +9296,11 @@ impl Emitter {
     /// The `Q4_0` prompt product on the eight-bit matrix instruction (Gemma 4 31B's FP8 prompt mode).
     pub fn emit_q40_w4a8_t256(self) -> Result<NativeModule, EmitterError> {
         object::build_q4_0_w4a8_t256(self)
+    }
+
+    /// The MLX affine 4-bit prompt product on the eight-bit matrix instruction (an MLX release's FP8 prompt mode).
+    pub fn emit_mlx_affine_q4_w4a8_t256(self) -> Result<NativeModule, EmitterError> {
+        object::build_mlx_affine_q4_w4a8_t256(self)
     }
 
     pub fn emit_mxfp4_w4a8_r32_t16(self) -> Result<NativeModule, EmitterError> {
@@ -10764,6 +10817,10 @@ fn mlx_affine_q4_gemm_f16_t1_program() -> [Instruction; 1] {
     [Instruction::MlxAffineQ4GemmF16T1Program]
 }
 
+fn mlx_affine_q4_gemm_f16_t1c_program() -> [Instruction; 1] {
+    [Instruction::MlxAffineQ4GemmF16T1cProgram]
+}
+
 fn mlx_affine_q5_gemm_f16_program() -> [Instruction; 1] {
     [Instruction::MlxAffineQ5GemmF16Program]
 }
@@ -10810,6 +10867,10 @@ fn mlx_affine_q8_gemm_f16_t16_program() -> [Instruction; 1] {
 
 fn mlx_affine_q8_gemm_f16_t1_program() -> [Instruction; 1] {
     [Instruction::MlxAffineQ8GemmF16T1Program]
+}
+
+fn mlx_affine_q8_gemm_f16_t1c_program() -> [Instruction; 1] {
+    [Instruction::MlxAffineQ8GemmF16T1cProgram]
 }
 
 fn mlx_affine_gather_program() -> [Instruction; 1] {
@@ -11028,6 +11089,10 @@ fn mxfp4_w4a8_t256_program() -> [Instruction; 1] {
 
 fn q4_0_w4a8_t256_program() -> [Instruction; 1] {
     [Instruction::Q40W4a8T256Program]
+}
+
+fn mlx_affine_q4_w4a8_t256_program() -> [Instruction; 1] {
+    [Instruction::MlxAffineQ4W4a8T256Program]
 }
 
 fn mxfp4_w4a8_r32_t16_program() -> [Instruction; 1] {

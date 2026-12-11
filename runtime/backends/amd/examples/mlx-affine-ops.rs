@@ -27,7 +27,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 use tenta_backend_amd::kernels::affine::{
-    GEMM_AFFINE_ROWS_PER_GROUP, affine_gather_arguments, affine_gemm_arguments,
+    GEMM_AFFINE_NARROW_ROWS_PER_GROUP, GEMM_AFFINE_ROWS_PER_GROUP, affine_gather_arguments,
+    affine_gemm_arguments,
 };
 use tenta_backend_amd::kernels::gemm::{HALF_LANE_ORDER, half_bits, half_value};
 use tenta_backend_amd::kernels::program::{Dispatch, Program};
@@ -84,13 +85,13 @@ const SHAPES: [Shape; 4] = [
     Shape {
         name: "t32",
         tokens_per_group: 32,
-        rows_per_group: GEMM_AFFINE_ROWS_PER_GROUP,
+        rows_per_group: GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
         flat: false,
     },
     Shape {
         name: "t16",
         tokens_per_group: 16,
-        rows_per_group: GEMM_AFFINE_ROWS_PER_GROUP,
+        rows_per_group: GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
         flat: false,
     },
     Shape {

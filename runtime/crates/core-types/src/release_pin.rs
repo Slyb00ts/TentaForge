@@ -358,7 +358,8 @@ const MXFP4_ACTIVATION_PRECISION: PrecisionLineage = PrecisionLineage {
 /// Qwen"; ADR-0016 amendment of 2026-12-07): **the FP8 prompt products alone** — each prompt row's activations rounded
 /// to E4M3 under one `f32` scale `max |x| / 448` a token, multiplied on the eight-bit matrix instruction by the file's
 /// own weights (`Q4_0` codes `q - 8` exact in E4M3, its `f16` block scale applied a 32-block in `f32`; MXFP4 codes with
-/// their E8M0 scales folded in, Qwen's W4A8 product) — **and the E4M3 key and value cache with it**, as Qwen's default
+/// their E8M0 scales folded in, Qwen's W4A8 product; an MLX release's 4-bit affine codes exact in E4M3, its group's
+/// scale and bias applied a group in `f32`, 2026-12-11) — **and the E4M3 key and value cache with it**, as Qwen's default
 /// carries its own (ADR-0050 amendment of 2026-12-07: a key stored as the code of `16 · k`, a value as its own code, a
 /// byte an element); a prompt wave's full layers' attention on the eight-bit matrix instruction too, as Qwen's mode
 /// runs its own (ADR-0016 amendment of 2026-12-10). The decode products and the head stay the exact road's. Declared by the
@@ -374,13 +375,15 @@ pub const GEMMA4_31B_PROMPT_PRECISION: PrecisionLineage = PrecisionLineage {
         evaluation: "GSM8K test problems 12, 16 and 30-89 (0-based, 62 problems), eight-shot in one user turn \
                      (every prompt 1,121 tokens or more, so every one is computed by the FP8 waves), thinking off, \
                      greedy, 2,048-token limit, eight requests at once, one AMD card, speculation off, the QAT Q4_0 \
-                     file and the Quark MXFP4 release",
+                     file, the Quark MXFP4 release and the MLX 4-bit release",
         rule: "the FP8 prompt products, and the FP8 cache beside them, join the default only if GSM8K stays within \
                one problem of the exact path on each file",
         measured: "Q4_0: exact 61/62, FP8 prompt 61/62 (both miss 12); MXFP4: exact 61/62, FP8 prompt 60/62 \
                    (12, and 87, whose wording the exact paths of both models argue); admitted by the owner \
                    2026-12-07. The FP8 cache beside the FP8 prompt (Q4_0, one card): 60/62 (12 and 85) against \
-                   61/62 (12) with the f16 cache on the same binary",
+                   61/62 (12) with the f16 cache on the same binary. MLX 4-bit (2026-12-11, \
+                   evidence/TF-P02-104/amd-gemma4-31b-mlx-fp8-prompt-20261211.md): FP8 prompt and cache 60/62 (12 \
+                   and 87) against exact 60/62 (12 and 85)",
         evidence: "evidence/TF-P02-104/gemma4-31b-amd-fp8-cache-20261207.md",
     },
 };

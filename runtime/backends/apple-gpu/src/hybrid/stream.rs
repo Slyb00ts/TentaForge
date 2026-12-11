@@ -1677,12 +1677,41 @@ impl HybridEngine {
                 .attn
                 .norm;
             let normed_slot = slot(NORMED);
+            // **The norms write the `[down | inject]` product's half copy** where that product reads one (a prompt
+            // pass on the matrix units): the bits `f32_to_f16` gives the same floats, one launch and one sweep of the
+            // normed stream fewer a read. A pass starts with no half copy given (a cut pass that goes on finds its
+            // segment's copy gone with the passes between).
+            let norm_half = this.prompt_reads_half(
+                parts
+                    .layers
+                    .first()
+                    .map(|layer| layer.attn.down_inject)
+                    .ok_or_else(|| malformed("a routed-stream plan of no layers".to_owned()))?,
+                rows as usize,
+            ) && !lone;
+            this.half_given.set(false);
+            let half_slot = slot(HALF);
             // (a cut pass that goes on starts from the stream and its next norm its segment before kept)
             if !goes_on {
-                batch.encode(move |set| {
-                    let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
-                    sk.stream_norm(read_shape, stream, gain(first_gain)?, normed)
-                })?;
+                if norm_half {
+                    batch.encode(move |set| {
+                        let ([stream], [normed, half]) =
+                            set.slots([stream_slot], [normed_slot, half_slot])?;
+                        sk.stream_norm(read_shape, stream, gain(first_gain)?, normed, Some(half))
+                    })?;
+                    this.half_given.set(true);
+                } else {
+                    batch.encode(move |set| {
+                        let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
+                        sk.stream_norm(
+                            read_shape,
+                            stream,
+                            gain(first_gain)?,
+                            normed,
+                            None::<MetalViewMut<'_>>,
+                        )
+                    })?;
+                }
             }
             // **A read**: the `[down | inject]` product of the normed stream, the mix's activations and scalars, the
             // `up` product and the block input `BLOCK_INPUT`.
@@ -1732,18 +1761,36 @@ impl HybridEngine {
                     let next: u64 = $next;
                     let (stream, output, scalars, normed) =
                         (slot(STREAM), slot(Y), slot(SCALARS), slot(NORMED));
-                    batch.encode(move |set| {
-                        let ([output, scalars], [stream, normed]) =
-                            set.slots([output, scalars], [stream, normed])?;
-                        sk.stream_write_norm(
-                            read_shape,
-                            stream,
-                            output,
-                            scalars,
-                            gain(next)?,
-                            normed,
-                        )
-                    })?;
+                    if norm_half {
+                        batch.encode(move |set| {
+                            let ([output, scalars], [stream, normed, half]) =
+                                set.slots([output, scalars], [stream, normed, half_slot])?;
+                            sk.stream_write_norm(
+                                read_shape,
+                                stream,
+                                output,
+                                scalars,
+                                gain(next)?,
+                                normed,
+                                Some(half),
+                            )
+                        })?;
+                        this.half_given.set(true);
+                    } else {
+                        batch.encode(move |set| {
+                            let ([output, scalars], [stream, normed]) =
+                                set.slots([output, scalars], [stream, normed])?;
+                            sk.stream_write_norm(
+                                read_shape,
+                                stream,
+                                output,
+                                scalars,
+                                gain(next)?,
+                                normed,
+                                None::<MetalViewMut<'_>>,
+                            )
+                        })?;
+                    }
                 }};
             }
             let mut attention_ordinal = 0_usize;
@@ -1786,6 +1833,9 @@ impl HybridEngine {
                         .places
                         .history
                         .ok_or_else(|| malformed("no n-gram history place".to_owned()))?;
+                    // its products read the embedded rows: the norm's half copy before them is not theirs (the norm
+                    // after them makes the read's again)
+                    this.half_given.set(false);
                     this.stream_product(
                         &mut batch,
                         lone,
@@ -1877,10 +1927,25 @@ impl HybridEngine {
                         })?;
                     }
                     let norm = stream_layer.attn.norm;
-                    batch.encode(move |set| {
-                        let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
-                        sk.stream_norm(read_shape, stream, gain(norm)?, normed)
-                    })?;
+                    if norm_half {
+                        batch.encode(move |set| {
+                            let ([stream], [normed, half]) =
+                                set.slots([stream_slot], [normed_slot, half_slot])?;
+                            sk.stream_norm(read_shape, stream, gain(norm)?, normed, Some(half))
+                        })?;
+                        this.half_given.set(true);
+                    } else {
+                        batch.encode(move |set| {
+                            let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
+                            sk.stream_norm(
+                                read_shape,
+                                stream,
+                                gain(norm)?,
+                                normed,
+                                None::<MetalViewMut<'_>>,
+                            )
+                        })?;
+                    }
                 }
                 read!(stream_layer.attn, read_shape, branches);
                 // **A DFlash tap** (TF-P02-140): the drafter's target layer `L` is read as layer `L + 1`'s mixed stream,
@@ -2888,6 +2953,9 @@ impl HybridEngine {
             }
         }
         self.rows_mode.set(false);
+        // a norm's half copy no product of this pass read (a cut segment's last norm, a pass that failed between a norm
+        // and its product) is never given to the next pass of the engine (the drafter's passes among them)
+        self.fresh_product_group();
         let answer = outcome?;
         // **a cut segment committed nothing** (ABI 80): the call goes on from the layer it reached, its time a layer
         // sizing the next segment; the seat stands where it stood

@@ -1190,11 +1190,45 @@ fn qwen4_call_of_no_one_packed_pass_runs_whole_under_a_cut_budget() {
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
 fn qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    packed_cut_bits(false);
+}
+
+/// **[`qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`] with the shared DFlash 2 drafter attached**
+/// (the default start's): the cut pass's taps go to the drafter's cut capture (`pass_tap`'s second lane) and are
+/// appended at the last segment, while the decoder's steps between the segments capture on the first lane. Besides
+/// every row, each seat's draft from its deciding row's pick after the call is the uncut call's, proposal for proposal.
+///
+/// **Mutation caught:** a cut segment's taps written to the first lane (the decoder's steps overwrite them, and the
+/// drafts differ).
+#[test]
+#[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
+fn qwen4_packed_prompt_pass_cut_feeds_the_shared_drafter_the_uncut_context() {
+    packed_cut_bits(true);
+}
+
+/// The packed cut's comparison, `drafted` with the shared drafter attached.
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+fn packed_cut_bits(drafted: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load(None, 2_048) else {
+    let dir = std::path::PathBuf::from(tenta_test_models::path(
+        "drafter-cache/radixark-qwen4-35b-a3b-dflash2",
+    ));
+    if drafted && !dir.join("model.safetensors").exists() {
+        eprintln!("SKIPPED: {} is absent", dir.display());
+        return;
+    }
+    let Some(mut loaded) = load(None, 4_096) else {
         return;
     };
+    if drafted {
+        let target = loaded.host.seat(&loaded.text, 0);
+        let (drafter, _) = executor::load_shared_dflash_for_a_test(&target, &dir, SEATS, 4_096)
+            .expect("the drafter");
+        executor::backend()
+            .attach_drafter(&target, &drafter)
+            .expect("the drafter attached");
+    }
     let prompt = |loaded: &Loaded, seat: usize, length: usize| -> Vec<u32> {
         loaded.prompts[seat]
             .iter()
@@ -1210,7 +1244,9 @@ fn qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         .take(CUT_DECODES)
         .copied()
         .collect();
-    let run = |loaded: &mut Loaded, how: CutRun| -> (Vec<Vec<f32>>, Vec<Vec<f32>>, usize) {
+    let run = |loaded: &mut Loaded,
+               how: CutRun|
+     -> (Vec<Vec<f32>>, Vec<Vec<f32>>, usize, Vec<Vec<u32>>) {
         let decoder = loaded.prompts[4].len();
         let mut call = Vec::new();
         for (seat, (prefix, chunk)) in PACKED_CUT_CHUNKS.iter().enumerate() {
@@ -1258,6 +1294,15 @@ fn qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         while next < CUT_DECODES {
             decode(loaded, &mut rows, &mut next);
         }
+        // each seat's draft from its pick: the context the cut pass appended
+        let drafts: Vec<Vec<u32>> = if drafted {
+            call.iter()
+                .zip(&answered)
+                .map(|((seat, ..), row)| loaded.draft(*seat, argmax(row)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // each seat's own steps after the call read the record its last segment copied back
         for step in 0..AFTER_CUT_STEPS {
             let steps: Vec<(usize, u32, u64)> = call
@@ -1268,11 +1313,22 @@ fn qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                 .collect();
             answered.extend(loaded.steps(&steps));
         }
-        (answered, rows, segments)
+        (answered, rows, segments, drafts)
     };
-    let (whole, whole_rows, none) = run(&mut loaded, CutRun::Whole);
-    let (cut, cut_rows, segments) = run(&mut loaded, CutRun::Cut);
-    let (abandoned, abandoned_rows, again) = run(&mut loaded, CutRun::Abandoned);
+    let (whole, whole_rows, none, whole_drafts) = run(&mut loaded, CutRun::Whole);
+    let (cut, cut_rows, segments, cut_drafts) = run(&mut loaded, CutRun::Cut);
+    let (abandoned, abandoned_rows, again, abandoned_drafts) = run(&mut loaded, CutRun::Abandoned);
+    if drafted {
+        println!(
+            "qwen4_packed_cut drafts whole={whole_drafts:?} cut={cut_drafts:?} abandoned={abandoned_drafts:?}"
+        );
+        assert!(
+            whole_drafts.iter().any(|draft| !draft.is_empty()),
+            "the drafter proposes"
+        );
+        assert_eq!(cut_drafts, whole_drafts);
+        assert_eq!(abandoned_drafts, whole_drafts);
+    }
     let rows_differing = |a: &[Vec<f32>], b: &[Vec<f32>]| -> usize {
         a.iter().zip(b).map(|(x, y)| differing(x, y)).sum()
     };

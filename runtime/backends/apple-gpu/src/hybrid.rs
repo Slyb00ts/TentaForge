@@ -2413,6 +2413,22 @@ impl HybridEngine {
             })
     }
 
+    /// Whether a product of `plane` over `tokens` rows is a prompt product on the matrix units reading a half copy of
+    /// its input (not W4A4 MXFP4): the kernel that writes the input may then write the copy itself. A product that
+    /// takes the int8 road instead drops the copy given (`encode_product`), so the answer moves no bit.
+    fn prompt_reads_half(&self, plane: Plane, tokens: usize) -> bool {
+        plane.kind != Kind::Mxfp4
+            && !self.rows_mode.get()
+            && u32::try_from(tokens).is_ok_and(|tokens| {
+                tokens >= crate::kernels::MPP_MIN_TOKENS
+                    && format_of(plane.kind).is_ok_and(|format| {
+                        u32::try_from(plane.columns).is_ok_and(|columns| {
+                            self.kernels.mpp_gemm_serves(format, tokens, columns)
+                        })
+                    })
+            })
+    }
+
     /// **Encodes `output = input · planeᵀ` over the plane's first `rows` rows** for `tokens` rows
     /// of input: the vector product for one token, the matrix product for more, each reading the
     /// plane interleaved by its own group shift.

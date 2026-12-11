@@ -269,8 +269,12 @@ const PREFILL_ROWS: usize = 8;
 const L2_NORM_ROWS_PER_THREADGROUP: usize = 4;
 /// `DELTA_SPLIT` in the source: threads per value column of the recurrence.
 const DELTA_SPLIT: usize = 4;
-/// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16`.
-const DELTA_COLUMN_BLOCKS: usize = 4;
+/// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16` (the same bytes at any cut). Two since
+/// the kernel stages its rows in blocks of tokens (a block's key and query rows are read once a threadgroup, so a wider
+/// threadgroup reads them fewer times): Qwen4-35B-A3B's 512-row pass on the M5 Max (diagnostic,
+/// `delta_rule_column_cut_speed`) 708 us at two against 896 at four; an 8,192-token prompt's 120 calls 257 against
+/// 301 ms (the unstaged kernel at four, 325 ms).
+const DELTA_COLUMN_BLOCKS: usize = 2;
 /// The most rows a pass of the width-128 half-state delta rule runs on `gated_delta_w128_h16_parts` (its parts on SIMD
 /// groups, two barriers a row; the same bytes as the shuffled kernel): a decode row and a verify. Measured on the M5 Max
 /// (Qwen4-35B-A3B's 16 key and 32 value heads, diagnostic): one row 9.3 against 23.2 us a layer, 64 rows 77.8 against
@@ -5958,7 +5962,8 @@ impl KernelSet {
                     shape.value_heads(),
                     shape.width(),
                     shape.query_scale().to_bits(),
-                    4,
+                    // the head's 32-column blocks, the grid's second dimension (the kernel cuts its columns by it)
+                    (128 / SIMD_WIDTH) as u32,
                     u32::from(shape.order() == ValueHeadOrder::Grouped),
                 ])),
             ],

@@ -3427,6 +3427,21 @@ kernel void gated_delta_w128_f32(device const float *mixed [[buffer(0)]],
 // gated_delta_w128_h16: the same recurrence with the STATE KEPT IN HALF between calls (read and written once a call,
 // so a decode step moves half the bytes; the sums inside a call stay float). The default for heads of 128;
 // gated_delta_w128_f32 serves the tests that compare with the float state.
+//
+// **Staged in blocks of DELTA_STAGE_TOKENS tokens** (oMLX's `gated_delta_pipelined` staging,
+// omlx/custom_kernels/attention/gated_delta.py, Apache-2.0): the threadgroup copies a block's query and key rows of its
+// key head, its columns' values and each token's decay and beta into threadgroup memory, so a token's step waits on no
+// device read (one wait a block); the decay and beta are each worked out once a token, by the expressions a thread used
+// to work them out with. Every thread's sums are the unstaged kernel's, term
+// for term in the same order (`the_delta_rule_column_cut_moves_no_bit` holds it to the parts kernel's bytes).
+constant uint DELTA_STAGE_TOKENS = 16;
+// A staged key or query row: 128 floats with one float of padding after every 32, so the four parts' rows (32 apart)
+// fall in four banks.
+constant uint DELTA_STAGE_ROW = 132;
+inline uint delta_staged(uint i) {
+    return i + i / 32;
+}
+
 kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
                             device const float *alpha [[buffer(1)]],
                             device const float *beta_raw [[buffer(2)]],
@@ -3436,18 +3451,27 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
                             device float *output [[buffer(6)]],
                             constant DeltaParams &params [[buffer(7)]],
                             uint2 group [[threadgroup_position_in_grid]],
-                            uint thread_index [[thread_index_in_threadgroup]]) {
+                            uint thread_index [[thread_index_in_threadgroup]],
+                            uint2 threadgroup_size [[threads_per_threadgroup]]) {
+    const uint threads = threadgroup_size.x;
     // Column j of a head's state belongs to the DELTA_SPLIT adjacent threads j * DELTA_SPLIT ..,
     // each holding a quarter of its rows in registers for the whole call: the state is read once
     // and written once, not swept twice per token. The quarter sums of the read and of the output
     // meet through lane shuffles within the four threads, which share a SIMD group because 32 is a
     // multiple of DELTA_SPLIT. Threads past the width still take part in the shuffles.
+    threadgroup float k_staged[DELTA_STAGE_TOKENS * DELTA_STAGE_ROW];
+    threadgroup float q_staged[DELTA_STAGE_TOKENS * DELTA_STAGE_ROW];
+    threadgroup float v_staged[DELTA_STAGE_TOKENS * 128];
+    threadgroup float decay_staged[DELTA_STAGE_TOKENS];
+    threadgroup float beta_staged[DELTA_STAGE_TOKENS];
     uint width = params.width;
     uint head = group.x;
     uint columns_here = width / params.column_blocks;
-    uint column = group.y * columns_here + thread_index / DELTA_SPLIT;
+    uint first_column = group.y * columns_here;
+    uint local = thread_index / DELTA_SPLIT;
+    uint column = first_column + local;
     uint part = thread_index % DELTA_SPLIT;
-    bool active = thread_index / DELTA_SPLIT < columns_here && column < width;
+    bool active = local < columns_here && column < width;
     constexpr uint rows_per_part = 32;
     uint first_row = part * rows_per_part;
     uint key_head = delta_key_head(head, params);
@@ -3460,46 +3484,77 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
         uint i = first_row + r;
         slots[r] = (active && r < rows_per_part && i < width) ? float(s[ulong(i) * width + column]) : 0.0f;
     }
-    for (uint token = 0; token < params.tokens; ++token) {
-        device const float *row = mixed + ulong(token) * channels;
-        device const float *q = row + ulong(key_head) * width;
-        device const float *k = row + key_span + ulong(key_head) * width;
-        ulong gate_index = ulong(token) * params.value_heads + head;
-        float gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
-        float beta = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
-        float decay = exp(gate);
-        float read = 0.0f;
-        #pragma unroll
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            uint i = first_row + r;
-            {
-                slots[r] *= decay;
-                read += slots[r] * k[i];
+    // a block's rows copied in, `threads` apart: its key and query rows (DELTA_STAGE_TOKENS x 128 each), its columns'
+    // values (DELTA_STAGE_TOKENS x columns_here) and, on the block's first threads, each token's decay and beta
+    for (uint block = 0; block < params.tokens; block += DELTA_STAGE_TOKENS) {
+        uint here = min(DELTA_STAGE_TOKENS, params.tokens - block);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint at = thread_index; at < here * 2 * width; at += threads) {
+            uint t = at / (2 * width);
+            uint within = at % (2 * width);
+            device const float *row = mixed + ulong(block + t) * channels;
+            if (within < width) {
+                // the query's term `q[i] * query_scale`, the product every column's thread took, taken once
+                q_staged[t * DELTA_STAGE_ROW + delta_staged(within)] =
+                    row[ulong(key_head) * width + within] * params.query_scale;
+            } else {
+                k_staged[t * DELTA_STAGE_ROW + delta_staged(within - width)] =
+                    row[key_span + ulong(key_head) * width + (within - width)];
             }
         }
-        read += simd_shuffle_xor(read, 1);
-        read += simd_shuffle_xor(read, 2);
-        float v = active ? row[2 * key_span + ulong(head) * width + column] : 0.0f;
-        float correction = beta * (v - read);
-        float out = 0.0f;
-        #pragma unroll
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            uint i = first_row + r;
-            {
-                slots[r] += k[i] * correction;
-                out += slots[r] * (q[i] * params.query_scale);
+        for (uint at = thread_index; at < here * columns_here; at += threads) {
+            uint t = at / columns_here;
+            v_staged[t * 128 + at % columns_here] =
+                mixed[ulong(block + t) * channels + 2 * key_span + ulong(head) * width + first_column + at % columns_here];
+        }
+        if (thread_index < here) {
+            ulong gate_index = ulong(block + thread_index) * params.value_heads + head;
+            float gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
+            beta_staged[thread_index] = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
+            decay_staged[thread_index] = exp(gate);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < here; ++t) {
+            uint token = block + t;
+            threadgroup const float *k = k_staged + t * DELTA_STAGE_ROW;
+            threadgroup const float *q = q_staged + t * DELTA_STAGE_ROW;
+            float beta = beta_staged[t];
+            float decay = decay_staged[t];
+            float read = 0.0f;
+            float keys[DELTA_MAX_ROWS];
+            #pragma unroll
+            for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+                uint i = first_row + r;
+                keys[r] = k[delta_staged(i)];
+                {
+                    slots[r] *= decay;
+                    read += slots[r] * keys[r];
+                }
             }
-        }
-        out += simd_shuffle_xor(out, 1);
-        out += simd_shuffle_xor(out, 2);
-        if (active && part == 0) {
-            output[(ulong(token) * params.value_heads + head) * width + column] = out;
-        }
-        // The state a single step leaves is the half the next step reads: round it here between the
-        // tokens of a call too, so a pass of several rows (a verify, a prefill chunk) is bit for bit
-        // the same number of single steps.
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            slots[r] = float(half(slots[r]));
+            read += simd_shuffle_xor(read, 1);
+            read += simd_shuffle_xor(read, 2);
+            float v = active ? v_staged[t * 128 + local] : 0.0f;
+            float correction = beta * (v - read);
+            float out = 0.0f;
+            #pragma unroll
+            for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+                uint i = first_row + r;
+                {
+                    slots[r] += keys[r] * correction;
+                    out += slots[r] * q[delta_staged(i)];
+                }
+            }
+            out += simd_shuffle_xor(out, 1);
+            out += simd_shuffle_xor(out, 2);
+            if (active && part == 0) {
+                output[(ulong(token) * params.value_heads + head) * width + column] = out;
+            }
+            // The state a single step leaves is the half the next step reads: round it here between the
+            // tokens of a call too, so a pass of several rows (a verify, a prefill chunk) is bit for bit
+            // the same number of single steps.
+            for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+                slots[r] = float(half(slots[r]));
+            }
         }
     }
     for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
@@ -3532,7 +3587,8 @@ kernel void gated_delta_w128_h16_parts(device const float *mixed [[buffer(0)]],
     threadgroup float sums[DELTA_SPLIT][32];
     uint width = params.width;
     uint head = group.x;
-    uint column = group.y * 32 + lane;
+    // the head's columns in `column_blocks` blocks of 32, a SIMD group's lanes (the grid's second dimension)
+    uint column = group.y * (width / params.column_blocks) + lane;
     constexpr uint rows_per_part = 32;
     uint first_row = part * rows_per_part;
     uint key_head = delta_key_head(head, params);

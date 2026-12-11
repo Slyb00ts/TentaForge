@@ -19,7 +19,7 @@
         s_mov_b32 s14, ttmp9
         s_and_b32 s15, s14, s13
         s_lshr_b32 s16, s14, s12
-        s_mul_i32 s17, s16, 128
+        s_mul_i32 s17, s16, 32
         s_lshl_b32 s19, s15, 4
         // The step: a header of 32 >> group-shift bytes of pairs, then the codes. A row
         // group's steps sit together, so a row is its group's base and its place inside.
@@ -59,10 +59,10 @@
         // the selectors that hand each lane its partner in the other half of the wave
         s_mov_b32 s40, 0x76543210
         s_mov_b32 s41, 0xfedcba98
-        v_and_b32 v134, 7, v2
+        v_and_b32 v134, 1, v2
         v_lshlrev_b32 v132, 4, v134
         v_add_u32 v132, s17, v132
-        v_lshrrev_b32 v133, 3, v2
+        v_lshrrev_b32 v133, 1, v2
         v_mul_u32_u24 v133, 16, v133
         v_add_u32 v133, s19, v133
         v_mov_b32 v126, 0x64006400

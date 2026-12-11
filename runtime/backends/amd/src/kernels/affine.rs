@@ -27,6 +27,10 @@ const _: () = assert!(
 /// are its padded rows over this. Bound to the generator's emitted operand by `kernel-forge
 /// --check`; the single-token product answers `RESIDENT_ROW_GROUP` rows, as every other's does.
 pub const GEMM_AFFINE_ROWS_PER_GROUP: usize = 128;
+/// **Rows a workgroup of the narrow and micro products answers** (lever 3 of the MLX series): one resident row group,
+/// two waves, as `Q4_0`'s sixteen-token tile, so a decode batch's plane spreads over four times the workgroups of the
+/// wide tile's. Held to the generator's `FLAT_WAVES` by `kernel-forge --check`.
+pub const GEMM_AFFINE_NARROW_ROWS_PER_GROUP: usize = 32;
 /// **Tokens one workgroup of the wide product carries**: eight tiles of sixteen. The narrow and
 /// micro products carry `GEMM_NARROW_TOKENS_PER_TILE` and `GEMM_MICRO_TOKENS_PER_TILE`.
 pub const GEMM_AFFINE_TOKENS_PER_TILE: usize = 128;
@@ -85,6 +89,19 @@ pub const fn affine_program(layout: AffineResident, tile: AffineTile) -> Program
         (_, Narrow) => P::MlxAffineQ8GemmF16T32,
         (_, Micro) => P::MlxAffineQ8GemmF16T16,
         (_, Single) => P::MlxAffineQ8GemmF16T1,
+    }
+}
+
+/// **A one-row pass's affine product** (lever 2 of the MLX series): the sixteen-token tile's program read as its column
+/// zero (`mlx-affine-q4-t1c`, `-q8-t1c`), so the row answers the bits the micro tile and every wider tile answer for it,
+/// in thirty-two-row workgroups ([`RESIDENT_ROW_GROUP`](super::qwen::RESIDENT_ROW_GROUP)) and without fifteen columns
+/// of activation loads. The widths the MLX releases of Gemma 4 carry have one; any other answers `None`.
+#[must_use]
+pub const fn affine_tile_column(layout: AffineResident) -> Option<Program> {
+    match layout.bits() {
+        4 => Some(Program::MlxAffineQ4GemmF16T1c),
+        8 => Some(Program::MlxAffineQ8GemmF16T1c),
+        _ => None,
     }
 }
 

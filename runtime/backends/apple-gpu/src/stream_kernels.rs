@@ -48,7 +48,9 @@ const SIMD_WIDTH: usize = 32;
 /// **The compiled kernels.**
 pub(crate) struct StreamKernels {
     norm: MetalPipeline,
+    norm_half: MetalPipeline,
     write_norm: MetalPipeline,
+    write_norm_half: MetalPipeline,
     mix_scalars: MetalPipeline,
     mix_read: MetalPipeline,
     route_logits: MetalPipeline,
@@ -318,7 +320,9 @@ impl StreamKernels {
         )?;
         Ok(Self {
             norm: pipeline("stream_norm_f32")?,
+            norm_half: pipeline("stream_norm_f16")?,
             write_norm: pipeline("stream_write_norm_f32")?,
+            write_norm_half: pipeline("stream_write_norm_f16")?,
             mix_scalars: pipeline("stream_mix_scalars_f32")?,
             mix_read: pipeline("stream_mix_read_f32")?,
             route_logits: pipeline("stream_route_logits_f32")?,
@@ -479,33 +483,43 @@ impl StreamKernels {
         ))
     }
 
-    /// **The stream's grouped norm**: `normed[row][b] = (R_b · inverse_b) · gain_b` for every branch of every row.
+    /// **The stream's grouped norm**: `normed[row][b] = (R_b · inverse_b) · gain_b` for every branch of every row; with
+    /// `half`, each value's rounding to half written there too (`stream_norm_f16`, the bits `f32_to_f16` gives it: the
+    /// copy the next matrix-unit product reads).
     pub(crate) fn stream_norm<'a>(
         &'a self,
         shape: StreamReadShape,
         stream: impl KernelInput<'a>,
         gain: impl KernelInput<'a>,
         normed: impl KernelOutput<'a>,
+        half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("stream", stream.byte_len(), shape.stream_bytes())?;
         at_least("gain", gain.byte_len(), shape.gain_bytes())?;
         at_least("normed", normed.byte_len(), shape.stream_bytes())?;
-        let threads = fixed_threads(&self.norm, STREAM_NORM_THREADS)?;
+        let pipeline = if half.is_some() {
+            &self.norm_half
+        } else {
+            &self.norm
+        };
+        let threads = fixed_threads(pipeline, STREAM_NORM_THREADS)?;
+        let mut bindings = vec![stream.bind(), gain.bind(), normed.bind()];
+        if let Some(half) = half {
+            at_least("half", half.byte_len(), shape.stream_bytes() / 2)?;
+            bindings.push(half.bind());
+        }
+        bindings.push(MetalBinding::Inline(shape.norm_words()));
         Ok(MetalDispatch::checked(
-            &self.norm,
-            vec![
-                stream.bind(),
-                gain.bind(),
-                normed.bind(),
-                MetalBinding::Inline(shape.norm_words()),
-            ],
+            pipeline,
+            bindings,
             shape.norm_groups(),
             [threads, 1, 1],
         ))
     }
 
     /// **The block's write, then the next read's norm**: `R_b += y · s_b` in place (`s` a layer read's `branches`
-    /// scalars a row), then [`Self::stream_norm`] of the written stream.
+    /// scalars a row), then [`Self::stream_norm`] of the written stream (with `half`, its half copy too).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stream_write_norm<'a>(
         &'a self,
         shape: StreamReadShape,
@@ -514,23 +528,34 @@ impl StreamKernels {
         scalars: impl KernelInput<'a>,
         gain: impl KernelInput<'a>,
         normed: impl KernelOutput<'a>,
+        half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("stream", stream.byte_len(), shape.stream_bytes())?;
         at_least("output", output.byte_len(), shape.hidden_bytes())?;
         at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
         at_least("gain", gain.byte_len(), shape.gain_bytes())?;
         at_least("normed", normed.byte_len(), shape.stream_bytes())?;
-        let threads = fixed_threads(&self.write_norm, STREAM_NORM_THREADS)?;
+        let pipeline = if half.is_some() {
+            &self.write_norm_half
+        } else {
+            &self.write_norm
+        };
+        let threads = fixed_threads(pipeline, STREAM_NORM_THREADS)?;
+        let mut bindings = vec![
+            stream.bind(),
+            output.bind(),
+            scalars.bind(),
+            gain.bind(),
+            normed.bind(),
+        ];
+        if let Some(half) = half {
+            at_least("half", half.byte_len(), shape.stream_bytes() / 2)?;
+            bindings.push(half.bind());
+        }
+        bindings.push(MetalBinding::Inline(shape.norm_words()));
         Ok(MetalDispatch::checked(
-            &self.write_norm,
-            vec![
-                stream.bind(),
-                output.bind(),
-                scalars.bind(),
-                gain.bind(),
-                normed.bind(),
-                MetalBinding::Inline(shape.norm_words()),
-            ],
+            pipeline,
+            bindings,
             shape.norm_groups(),
             [threads, 1, 1],
         ))

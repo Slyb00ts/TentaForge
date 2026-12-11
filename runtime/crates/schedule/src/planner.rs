@@ -429,15 +429,21 @@ pub fn pack_prompts(
 /// (the records its cut pass walks, one a run) and none shorter than `least` rows (a shorter chunk takes a pass of its
 /// own on the backend, so a call carrying it would run as several passes, none cut). The host packs a call beside
 /// decoders within these ([`pack_cut_prompts`]), so it never offers rows the backend runs whole.
+///
+/// **And at most `seats` seats** (the backend's measured row): a pass of a few seats' chunks costs a chunk what a pass
+/// of all of them does where the backend's packing gains nothing past a few, so the host's order carries its first seats
+/// to their first tokens in calls of `seats` chunks before the later ones start, where a call of every waiting seat
+/// would answer them all together at the last one's time; `seats` equal to `runs` packs every waiting seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedCut {
     pub runs: usize,
     pub least: usize,
+    pub seats: usize,
 }
 
 /// **The chunks one packed call the backend cuts carries** (ABI 82): [`pack_prompts`] within `cut` ([`PackedCut`]): a
 /// head chunk shorter than `cut.least` goes alone (a lone chunk, cut or whole as a lone chunk is); every later chunk
-/// rides only where it is at least `cut.least` rows; the call stops at `cut.runs` chunks.
+/// rides only where it is at least `cut.least` rows; the call stops at `cut.runs` chunks, and at `cut.seats`.
 pub fn pack_cut_prompts(
     ready: impl IntoIterator<Item = Option<ChunkReady>>,
     call_rows: usize,
@@ -446,7 +452,7 @@ pub fn pack_cut_prompts(
 ) -> Vec<usize> {
     let mut call = Vec::new();
     let (mut used, mut pass, mut limit) = (0usize, 0usize, 0usize);
-    let most = most.min(cut.runs.max(1));
+    let most = most.min(cut.runs.max(1)).min(cut.seats.max(1));
     for (at, chunk) in ready.into_iter().enumerate() {
         let Some(chunk) = chunk else {
             continue;
@@ -3052,7 +3058,7 @@ mod tests {
     /// token beside a 15 ms round).
     ///
     /// **Mutation caught.** Ignoring `packed_cut` caps the cut call at 80 rows; packing past the cut's runs, or a chunk
-    /// under its least rows beside others, offers a call the backend would run whole.
+    /// under its least rows beside others, offers a call the backend would run whole; ignoring its seats packs six.
     /// **A packed call the backend cuts is offered what the decode gap leaves** (ABI 82): 250 ms less the time since
     /// the decoders' offer, a round's cost and a first segment's start, never under the floor.
     ///
@@ -3077,7 +3083,11 @@ mod tests {
 
     #[test]
     fn a_packed_call_the_backend_cuts_carries_its_call_rows_beside_decoders() {
-        let cut = super::PackedCut { runs: 4, least: 32 };
+        let cut = super::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+        };
         let rules = BackendRules {
             prefill_call_rows: 2_048,
             prompt_cut: Some(super::CUT_PROMPT_PAST),
@@ -3121,6 +3131,13 @@ mod tests {
             pack_cut_prompts([chunk(20), chunk(512), chunk(512)], 2_048, 64, cut),
             vec![0]
         );
+        // a row of two seats: the order's first two seats' chunks, whatever room the call leaves
+        let two = super::PackedCut { seats: 2, ..cut };
+        assert_eq!(
+            pack_cut_prompts([chunk(512); 6], 2_048, 64, two),
+            vec![0, 1]
+        );
+        assert_eq!(pack_cut_prompts(tails, 2_048, 64, two), vec![0, 2]);
         // the planner's packed road packs so where the rules state the cut
         let ready: Vec<PromptReady<u32>> = tails
             .iter()

@@ -14,15 +14,16 @@
 //! row of it differed from the tile's column), so no Gemma 4 pass runs it.
 
 use super::affine::{
-    AffineTile, GEMM_AFFINE_ROWS_PER_GROUP, affine_gemm_arguments, affine_program,
+    AffineTile, GEMM_AFFINE_NARROW_ROWS_PER_GROUP, GEMM_AFFINE_ROWS_PER_GROUP,
+    affine_gemm_arguments, affine_program, affine_tile_column,
 };
 use super::gemm::half_bits;
 use super::product::{Product, matrix_product};
 use super::program::Dispatch;
 use super::program::Program;
 use super::qwen::{
-    DispatchRunner, GEMM_MICRO_TOKENS_PER_TILE, GEMM_NARROW_TOKENS_PER_TILE, half_arguments,
-    sliced_workgroups,
+    DispatchRunner, GEMM_MICRO_TOKENS_PER_TILE, GEMM_NARROW_TOKENS_PER_TILE, RESIDENT_ROW_GROUP,
+    half_arguments, sliced_workgroups,
 };
 use super::resident::{Kind, Plane, kernel_block_bytes};
 use crate::kernels::affine::GEMM_AFFINE_TOKENS_PER_TILE;
@@ -153,7 +154,8 @@ fn dispatch(
 /// tied head at 4 and 8 bits, group 64, `BF16` scales and biases (the MLX releases' setting), at 16, 32, 64 and 128
 /// tokens through the product table, each pass's rows the bits of a pass of the engine's wave (256 tokens); the micro,
 /// narrow and wide tiles, each forced over the 256 tokens, the table's pass; and each of the first eight tokens alone in
-/// a one-row pass's sixteen-row tile (other values past it), that token's row of the wave. A one-row decode pass and a
+/// a one-row pass's sixteen-row tile (other values past it), that token's row of the wave, through the table's tile and
+/// through the column form a one-row pass runs (`affine_tile_column`). A one-row decode pass and a
 /// prompt wave then read one definition, whatever the width.
 ///
 /// **Mutation caught.** A group's bias added without its activation sum, or a scale read from the next group, moves
@@ -232,10 +234,22 @@ fn gemma4_affine_tiles_answer_one_bits() {
             }
             // each tile forced over the wave, against the table's pass
             let mut tiles_differing = 0_usize;
-            for (tile_kind, tokens_per_tile) in [
-                (AffineTile::Micro, GEMM_MICRO_TOKENS_PER_TILE),
-                (AffineTile::Narrow, GEMM_NARROW_TOKENS_PER_TILE),
-                (AffineTile::Wide, GEMM_AFFINE_TOKENS_PER_TILE),
+            for (tile_kind, tokens_per_tile, rows_per_group) in [
+                (
+                    AffineTile::Micro,
+                    GEMM_MICRO_TOKENS_PER_TILE,
+                    GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
+                ),
+                (
+                    AffineTile::Narrow,
+                    GEMM_NARROW_TOKENS_PER_TILE,
+                    GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
+                ),
+                (
+                    AffineTile::Wide,
+                    GEMM_AFFINE_TOKENS_PER_TILE,
+                    GEMM_AFFINE_ROWS_PER_GROUP,
+                ),
             ] {
                 let output = runner
                     .allocate_device((WAVE * rows * 4) as u64)
@@ -244,7 +258,7 @@ fn gemma4_affine_tiles_answer_one_bits() {
                 let pass = Dispatch {
                     program: affine_program(layout, tile_kind),
                     barrier: true,
-                    workgroups: (rows / GEMM_AFFINE_ROWS_PER_GROUP * token_tiles) as u32,
+                    workgroups: (rows / rows_per_group * token_tiles) as u32,
                     arguments: affine_gemm_arguments(
                         output.va(),
                         weights.va(),
@@ -264,7 +278,7 @@ fn gemma4_affine_tiles_answer_one_bits() {
                     .count();
             }
             // each of the first eight tokens alone in a one-row pass, against that token's row of the wave
-            let mut single_differing = 0_usize;
+            let (mut single_differing, mut column_differing) = (0_usize, 0_usize);
             for token in 0..8 {
                 // (a one-row pass's tile, as the engine writes it: sixteen rows, the row at token zero and other
                 // values past it)
@@ -294,17 +308,49 @@ fn gemma4_affine_tiles_answer_one_bits() {
                     .zip(&widest[token * rows..(token + 1) * rows])
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
+                // and the column form a one-row pass runs (lever 2): the same tile's token zero
+                let program = affine_tile_column(layout).expect("a column form at 4 and 8 bits");
+                let column = runner
+                    .allocate_device((16 * rows * 4) as u64)
+                    .expect("a buffer");
+                runner
+                    .submit(&[Dispatch {
+                        program,
+                        barrier: true,
+                        workgroups: (rows / RESIDENT_ROW_GROUP) as u32,
+                        arguments: affine_gemm_arguments(
+                            column.va(),
+                            weights.va(),
+                            one_tile.va(),
+                            rows,
+                            columns,
+                            1,
+                            layout,
+                        ),
+                    }])
+                    .expect("the column form runs");
+                let got = column.read_f32(0, rows).expect("read");
+                column_differing += got
+                    .iter()
+                    .zip(&widest[token * rows..(token + 1) * rows])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
             }
             println!(
                 "affine_product bits={bits} shape=\"{name}\" rows={rows} columns={columns} finite={finite} \
                  worst_relative={worst:.3e} widths_against_the_wave={differing} \
-                 tiles_against_the_table={tiles_differing} row_alone_against_the_wave={single_differing}"
+                 tiles_against_the_table={tiles_differing} row_alone_against_the_wave={single_differing} \
+                 column_against_the_wave={column_differing}"
             );
             assert!(finite, "{name} at {bits} bits");
             assert!(worst <= BOUND, "{name} at {bits} bits: worst {worst:e}");
             assert_eq!(differing, 0, "{name} at {bits} bits");
             assert_eq!(tiles_differing, 0, "{name} at {bits} bits: a forced tile");
             assert_eq!(single_differing, 0, "{name} at {bits} bits: a token alone");
+            assert_eq!(
+                column_differing, 0,
+                "{name} at {bits} bits: the column form"
+            );
         }
     }
 }

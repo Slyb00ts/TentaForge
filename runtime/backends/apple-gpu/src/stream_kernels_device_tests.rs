@@ -203,7 +203,13 @@ fn read_on_device(
     let mut normed = zeroed(device, shape.stream_bytes());
     device
         .run(&[stream_kernels
-            .stream_norm(shape, &stream_buffer, &gain_buffer, &mut normed)
+            .stream_norm(
+                shape,
+                &stream_buffer,
+                &gain_buffer,
+                &mut normed,
+                None::<&mut MetalBuffer>,
+            )
             .expect("a norm")])
         .expect("ran");
     let normed_values = floats(&normed, rows * width);
@@ -335,7 +341,8 @@ fn the_gated_residual_read_answers_the_oracle_and_a_row_its_own_bits() {
 }
 
 /// **The write inside the next read's norm**: the written stream is `gated_residual_write`'s bit for bit, its norm the
-/// plain norm's of that stream bit for bit, and a row alone its bits in the batch.
+/// plain norm's of that stream bit for bit, and a row alone its bits in the batch; the norms that write a half copy too
+/// write the same floats and each copy their rounding to half.
 #[test]
 #[ignore = "runs on the Metal device"]
 fn the_write_is_the_oracles_and_its_norm_the_plain_norms() {
@@ -384,13 +391,20 @@ fn the_write_is_the_oracles_and_its_norm_the_plain_norms() {
                     &scalar_buffer,
                     &gain_buffer,
                     &mut normed,
+                    None::<&mut MetalBuffer>,
                 )
                 .expect("a write")])
             .expect("ran");
         let mut plain = zeroed(device, shape.stream_bytes());
         device
             .run(&[stream_kernels
-                .stream_norm(shape, &stream_buffer, &gain_buffer, &mut plain)
+                .stream_norm(
+                    shape,
+                    &stream_buffer,
+                    &gain_buffer,
+                    &mut plain,
+                    None::<&mut MetalBuffer>,
+                )
                 .expect("a norm")])
             .expect("ran");
         (
@@ -425,6 +439,85 @@ fn the_write_is_the_oracles_and_its_norm_the_plain_norms() {
             "row {row}'s norm alone"
         );
     }
+    // **The half copies**: the norms that write the next product's half copy write the same floats, and each copy is
+    // their rounding to half (`f32_to_f16`'s bits)
+    let shape = StreamReadShape::new(
+        FIXTURE_ROWS,
+        hidden,
+        branches,
+        rank,
+        branches,
+        config.epsilon,
+    )
+    .expect("a read");
+    let mut stream_buffer = upload(device, &bytes(&stream));
+    let output_buffer = upload(device, &bytes(&output));
+    let scalar_buffer = upload(device, &bytes(&scalars));
+    let gain_buffer = upload(device, &bytes(&gain));
+    let (mut normed, mut half) = (
+        zeroed(device, shape.stream_bytes()),
+        zeroed(device, shape.stream_bytes() / 2),
+    );
+    device
+        .run(&[stream_kernels
+            .stream_write_norm(
+                shape,
+                &mut stream_buffer,
+                &output_buffer,
+                &scalar_buffer,
+                &gain_buffer,
+                &mut normed,
+                Some(&mut half),
+            )
+            .expect("a write")])
+        .expect("ran");
+    let halves = |buffer: &MetalBuffer| -> Vec<u16> {
+        buffer.as_bytes()[..FIXTURE_ROWS * width * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect()
+    };
+    let rounded = |values: &[f32]| -> Vec<u16> {
+        values
+            .iter()
+            .map(|value| tenta_reference::q8::f32_to_f16(*value))
+            .collect()
+    };
+    let half_normed = floats(&normed, FIXTURE_ROWS * width);
+    assert_eq!(
+        bits(&half_normed),
+        bits(&batch_normed),
+        "the write's norm beside its half copy"
+    );
+    assert_eq!(
+        halves(&half),
+        rounded(&half_normed),
+        "the write's half copy"
+    );
+    let (mut normed, mut half) = (
+        zeroed(device, shape.stream_bytes()),
+        zeroed(device, shape.stream_bytes() / 2),
+    );
+    device
+        .run(&[stream_kernels
+            .stream_norm(
+                shape,
+                &stream_buffer,
+                &gain_buffer,
+                &mut normed,
+                Some(&mut half),
+            )
+            .expect("a norm")])
+        .expect("ran");
+    let half_normed = floats(&normed, FIXTURE_ROWS * width);
+    assert_eq!(
+        bits(&half_normed),
+        bits(&plain),
+        "the norm beside its half copy"
+    );
+    assert_eq!(halves(&half), rounded(&half_normed), "the norm's half copy");
 }
 
 // ---- the routed block ----

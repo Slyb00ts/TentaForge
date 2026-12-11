@@ -6509,7 +6509,9 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         Program::MlxAffineQ4GemmF16
         | Program::MlxAffineQ4GemmF16T32
         | Program::MlxAffineQ4GemmF16T16
-        | Program::MlxAffineQ4GemmF16T1 => affine_step(4),
+        | Program::MlxAffineQ4GemmF16T1
+        | Program::MlxAffineQ4GemmF16T1c
+        | Program::MlxAffineQ4W4a8T256 => affine_step(4),
         Program::MlxAffineQ5GemmF16
         | Program::MlxAffineQ5GemmF16T32
         | Program::MlxAffineQ5GemmF16T16
@@ -6521,7 +6523,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         Program::MlxAffineQ8GemmF16
         | Program::MlxAffineQ8GemmF16T32
         | Program::MlxAffineQ8GemmF16T16
-        | Program::MlxAffineQ8GemmF16T1 => affine_step(8),
+        | Program::MlxAffineQ8GemmF16T1
+        | Program::MlxAffineQ8GemmF16T1c => affine_step(8),
         // The dense engine's programs that stream no weights, listed so this match stays
         // exhaustive over the one program list. `TF-P02-055` step two.
         Program::AttentionDecode

@@ -485,7 +485,7 @@ pub fn write() -> String {
 /// **A split's fold**: the wave's sums stored at its part's place, the wave counted in at its row group's counter, and
 /// the last of its parts to arrive loads every part's sums back in part order and adds them, `(acc_0 + acc_1) + acc_2`,
 /// before the token's scale. One part skips it. Registers: `temp` 32 free from it, `t0`/`t1`/`zero` free.
-fn split_fold(out: &mut Source, (temp, t0, t1, zero): (usize, usize, usize, usize)) {
+pub(crate) fn split_fold(out: &mut Source, (temp, t0, t1, zero): (usize, usize, usize, usize)) {
     const ACC: usize = 8;
     out.line("s_cmp_gt_u32 s51, 1");
     out.line("s_cbranch_scc0 .Lwhole");

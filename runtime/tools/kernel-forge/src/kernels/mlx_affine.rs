@@ -48,9 +48,12 @@ use crate::asm::Source;
 /// The bit widths MLX's affine quantization has, each a program family of its own.
 pub const BITS: [u32; 6] = [2, 3, 4, 5, 6, 8];
 
-/// Waves a workgroup of the tiled products holds, each answering sixteen rows.
+/// Waves a workgroup of the wide product holds, each answering sixteen rows.
 pub const TILED_WAVES: usize = 8;
-/// Waves a workgroup of the single-token product holds: thirty-two rows, one resident row group.
+/// **Waves a workgroup of every narrower product holds**: thirty-two rows, one resident row group. The single-token and
+/// column forms, and the micro and narrow tiles a decode batch runs (lever 3 of the MLX series, as `Q4_0`'s sixteen-token
+/// tile: a 2,048-row plane is sixty-four workgroups over the card's units, not sixteen). A row's sums are its own
+/// wave's, so the workgroup's rows change no bit.
 pub const FLAT_WAVES: usize = 2;
 
 /// Columns one step covers: the resident layout's step, held to the transcoder's own constant by
@@ -78,6 +81,12 @@ pub enum Shape {
     Micro,
     /// One token, read once rather than as a materialised tile of sixteen copies.
     Flat,
+    /// **One token as column zero of the sixteen-token tile** (a one-row decode pass, lever 2 of the MLX series): the
+    /// micro tile's whole program, its operand, its matrix steps and its group epilogues in their order, with every
+    /// lane reading its half of a contraction step where token zero sits in the lane-major tile. A column of the
+    /// matrix instruction depends on its own operand column alone, so the row is the bits the micro tile answers for
+    /// token zero, in the flat form's thirty-two-row workgroups and without fifteen columns of activation loads.
+    Column,
 }
 
 impl Shape {
@@ -87,7 +96,7 @@ impl Shape {
         match self {
             Self::Wide => 8,
             Self::Narrow => 2,
-            Self::Micro | Self::Flat => 1,
+            Self::Micro | Self::Flat | Self::Column => 1,
         }
     }
 
@@ -96,10 +105,19 @@ impl Shape {
         matches!(self, Self::Flat)
     }
 
+    /// Whether the product answers one token, so only column zero of its tile is written.
+    #[must_use]
+    pub const fn one_token(self) -> bool {
+        matches!(self, Self::Flat | Self::Column)
+    }
+
     /// Waves a workgroup holds.
     #[must_use]
     pub const fn waves(self) -> usize {
-        if self.flat() { FLAT_WAVES } else { TILED_WAVES }
+        match self {
+            Self::Wide => TILED_WAVES,
+            Self::Narrow | Self::Micro | Self::Flat | Self::Column => FLAT_WAVES,
+        }
     }
 
     /// Rows one workgroup answers: sixteen a wave.
@@ -129,13 +147,15 @@ impl Shape {
             Self::Narrow => "_t32",
             Self::Micro => "_t16",
             Self::Flat => "_t1",
+            Self::Column => "_t1c",
         }
     }
 }
 
 /// **Every product this family writes**: the tool's kernel name, the width, the shape, the source
-/// file and the emitter module that carries it. One row per program the backend builds.
-pub const PRODUCTS: [(&str, u32, Shape, &str, &str); 24] = [
+/// file and the emitter module that carries it. One row per program the backend builds: every width at the four
+/// shapes, then the column form at the two widths the MLX releases of Gemma 4 carry.
+pub const PRODUCTS: [(&str, u32, Shape, &str, &str); 26] = [
     (
         "mlx-affine-q2",
         2,
@@ -303,6 +323,20 @@ pub const PRODUCTS: [(&str, u32, Shape, &str, &str); 24] = [
         Shape::Flat,
         "mlx_affine_q8_gemm_f16_t1_gfx1201_v1.s",
         "mlx_affine_q8_gemm_f16_t1",
+    ),
+    (
+        "mlx-affine-q4-t1c",
+        4,
+        Shape::Column,
+        "mlx_affine_q4_gemm_f16_t1c_gfx1201_v1.s",
+        "mlx_affine_q4_gemm_f16_t1c",
+    ),
+    (
+        "mlx-affine-q8-t1c",
+        8,
+        Shape::Column,
+        "mlx_affine_q8_gemm_f16_t1c_gfx1201_v1.s",
+        "mlx_affine_q8_gemm_f16_t1c",
     ),
 ];
 
@@ -491,7 +525,12 @@ pub fn write(bits: u32, shape: Shape) -> String {
     } else {
         out.comment("The activation tile is lane-major: the sixteen bytes a lane reads for one");
         out.comment("contraction step sit at sixteen times the lane in a 512-byte tile.");
-        out.line(&format!("v_lshlrev_b32 v{}, 4, v1", tmp + 2));
+        if shape == Shape::Column {
+            out.comment("Token zero's: every lane of a half reads lane 16 * half's bytes.");
+            out.line(&format!("v_lshlrev_b32 v{}, 8, v4", tmp + 2));
+        } else {
+            out.line(&format!("v_lshlrev_b32 v{}, 4, v1", tmp + 2));
+        }
         out.line(&format!("v_lshrrev_b32 v{}, 4, v{tbase}", tmp + 3));
         for tile in 0..tiles {
             out.line(&format!("v_add_u32 v{tmp}, {tile}, v{}", tmp + 3));
@@ -540,7 +579,7 @@ pub fn write(bits: u32, shape: Shape) -> String {
         out.line("s_cbranch_scc1 .Lstep");
     }
     out.comment("the result, token major");
-    if flat {
+    if shape.one_token() {
         out.comment(
             "Every column of the tile answered the same token, so only the first is written.",
         );
@@ -1424,8 +1463,20 @@ mod tests {
                     .count();
                 assert_eq!(listed, 1, "{bits} bits at {shape:?}");
             }
+            let columns = PRODUCTS
+                .iter()
+                .filter(|(_, width, form, ..)| *width == bits && *form == Shape::Column)
+                .count();
+            assert_eq!(
+                columns,
+                usize::from(matches!(bits, 4 | 8)),
+                "{bits} bits' column"
+            );
         }
+        assert_eq!(Shape::Column.rows_per_group(), 32);
         assert_eq!(Shape::Wide.rows_per_group(), 128);
+        assert_eq!(Shape::Micro.rows_per_group(), 32);
+        assert_eq!(Shape::Narrow.rows_per_group(), 32);
         assert_eq!(Shape::Flat.rows_per_group(), 32);
         assert_eq!(16 * Shape::Wide.token_tiles(), 128);
     }

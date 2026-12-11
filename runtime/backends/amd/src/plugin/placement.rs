@@ -972,7 +972,26 @@ fn gemma4_tensor_placement(
         })
         .map(|tensor| tensor.name.as_str())
         .collect();
-    let resident = |name: &str| mxfp4.contains(name);
+    // (and its affine planes, split in their own 128-column steps)
+    let affine: std::collections::HashSet<&str> = manifest
+        .tensors
+        .iter()
+        .filter(|tensor| {
+            tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS
+                && tensor.encoding == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT
+        })
+        .map(|tensor| tensor.name.as_str())
+        .collect();
+    let resident = |name: &str| {
+        use crate::kernels::gemma4::Fp8Plane;
+        if mxfp4.contains(name) {
+            Fp8Plane::Referenced
+        } else if affine.contains(name) {
+            Fp8Plane::Split(128)
+        } else {
+            Fp8Plane::Split(256)
+        }
+    };
     let mut answer = Vec::with_capacity(ranks);
     for rank in 0..ranks {
         let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
@@ -2885,9 +2904,10 @@ mod tests {
         // lone decode row's two `Q4_K` products, and 64 KiB more for Gemma 4's DFlash drafter attentions, and 256 KiB more
         // for the qwen4exp programs, ADR-0068, and 128 KiB more for its sigmoid output gate's three, and 64 KiB more for
         // the prompt's delta rule over split bfloat16 halves, ADR-0050 amendment of 2026-12-10, and 64 KiB more for the
-        // qwen4exp prompt attention's head-rows program, 2026-12-11)
-        assert_eq!((card.bytes, card.allocations), (1_884_004_352, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_896_669_184, 54));
+        // qwen4exp prompt attention's head-rows program, 2026-12-11, and 64 KiB more for an MLX release's FP8 prompt
+        // product and affine column forms, 2026-12-11)
+        assert_eq!((card.bytes, card.allocations), (1_884_069_888, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_896_734_720, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -4099,8 +4119,9 @@ mod tests {
         // forty-two since the lone decode row's two `Q4_K` products, a hundred and forty-three since Gemma 4's DFlash
         // drafter attentions, a hundred and forty-eight since the qwen4exp programs (ADR-0068), a hundred and fifty since its sigmoid
         // output gate's three, a hundred and fifty-five since the delta rule over split bfloat16 halves (2026-12-10), a
-        // hundred and fifty-six since the qwen4exp prompt attention's head-rows program (2026-12-11).
-        assert_eq!(qwen.bytes, 992_452_608);
+        // hundred and fifty-six since the qwen4exp prompt attention's head-rows program (2026-12-11), a hundred and
+        // fifty-seven since an MLX release's FP8 prompt product and affine column forms (2026-12-11).
+        assert_eq!(qwen.bytes, 992_518_144);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4115,8 +4136,9 @@ mod tests {
         .expect("the mixed engine is sized at one seat");
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products, and 64 KiB more for the qwen4exp prompt
-        // attention's head-rows program)
-        assert_eq!(one.bytes, 678_658_048);
+        // attention's head-rows program, and 64 KiB more for an MLX release's FP8 prompt product and affine column
+        // forms)
+        assert_eq!(one.bytes, 678_723_584);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4163,8 +4185,9 @@ mod tests {
         // (the sixteen FP8 programs of a tensor group's shares), and 256 KiB more for the four after them
         // (Gemma 4's `Q4_0` and `F16` products), and 64 KiB more for the lone decode row's two `Q4_K` products, and
         // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
-        // group 41), and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11).
-        assert_eq!(bielik.bytes, 155_430_912);
+        // group 41), and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11), and 64 KiB
+        // more for an MLX release's FP8 prompt product and affine column forms (2026-12-11).
+        assert_eq!(bielik.bytes, 155_496_448);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4300,7 +4323,8 @@ mod tests {
         // , and 256 KiB more for the qwen4exp programs (ADR-0068, 2026-12-09), and 128 KiB for its sigmoid output gate
         // , and 64 KiB more for the prompt's delta rule over split bfloat16 halves (2026-12-10)
         // , and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11)
-        assert_eq!(one_chunk, 85_708_800);
+        // , and 64 KiB more for an MLX release's FP8 prompt product and affine column forms (2026-12-11)
+        assert_eq!(one_chunk, 85_774_336);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4354,8 +4378,9 @@ mod tests {
             );
         }
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
-        // chunk (64 KiB more since the qwen4exp prompt attention's head-rows program).
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 590_499_840);
+        // chunk (64 KiB more since the qwen4exp prompt attention's head-rows program, and 64 KiB more since an MLX
+        // release's FP8 prompt product and affine column forms).
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 590_565_376);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

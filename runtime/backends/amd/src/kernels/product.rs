@@ -16,8 +16,8 @@
 //! difference between the two written down instead of implied.
 
 use crate::kernels::affine::{
-    AffineTile, GEMM_AFFINE_ROWS_PER_GROUP, GEMM_AFFINE_TOKENS_PER_TILE, affine_gemm_arguments,
-    affine_program,
+    AffineTile, GEMM_AFFINE_NARROW_ROWS_PER_GROUP, GEMM_AFFINE_ROWS_PER_GROUP,
+    GEMM_AFFINE_TOKENS_PER_TILE, affine_gemm_arguments, affine_program,
 };
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{
@@ -450,24 +450,24 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
             GEMM_Q5_TOKENS_PER_TILE,
             GEMM_Q5_ROWS_PER_GROUP,
         ),
-        // **MLX affine** (TF-P02-079, ADR-0016 amendment of 2026-10-07): a workgroup answers a
-        // hundred and twenty-eight rows at every tile; the wide tile carries a hundred and
-        // twenty-eight tokens, so a pass narrower than that takes tiles of thirty-two, as `Q8_0`
-        // does.
+        // **MLX affine** (TF-P02-079, ADR-0016 amendment of 2026-10-07): the wide tile's workgroup
+        // answers a hundred and twenty-eight rows over a hundred and twenty-eight tokens, so a pass
+        // narrower than that takes tiles of thirty-two, as `Q8_0` does; the narrow and micro tiles'
+        // workgroups answer thirty-two rows (lever 3 of the MLX series), as `Q4_0`'s micro tile's.
         (Kind::Affine(layout), true, _) => (
             affine_program(layout, AffineTile::Micro),
             GEMM_MICRO_TOKENS_PER_TILE,
-            GEMM_AFFINE_ROWS_PER_GROUP,
+            GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
         ),
         (Kind::Affine(layout), false, true) => (
             affine_program(layout, AffineTile::Narrow),
             GEMM_NARROW_TOKENS_PER_TILE,
-            GEMM_AFFINE_ROWS_PER_GROUP,
+            GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
         ),
         (Kind::Affine(layout), false, false) if tokens < GEMM_AFFINE_TOKENS_PER_TILE => (
             affine_program(layout, AffineTile::Narrow),
             GEMM_NARROW_TOKENS_PER_TILE,
-            GEMM_AFFINE_ROWS_PER_GROUP,
+            GEMM_AFFINE_NARROW_ROWS_PER_GROUP,
         ),
         (Kind::Affine(layout), false, false) => (
             affine_program(layout, AffineTile::Wide),
@@ -2045,13 +2045,14 @@ mod tests {
         let mut plane = plane(Kind::Affine(layout), 5, 3_072);
         plane.columns = 896;
         plane.groups = 3_000_usize.div_ceil(32);
-        for (tokens, expected, tile, tiles) in [
-            (1, Program::MlxAffineQ4GemmF16T1, 1, 1_usize),
-            (16, Program::MlxAffineQ4GemmF16T16, 16, 1),
-            (32, Program::MlxAffineQ4GemmF16T32, 32, 1),
-            (64, Program::MlxAffineQ4GemmF16T32, 32, 2),
-            (128, Program::MlxAffineQ4GemmF16, 128, 1),
-            (256, Program::MlxAffineQ4GemmF16, 128, 2),
+        // (the narrow and micro tiles' workgroups answer 32 rows, the wide tile's 128)
+        for (tokens, expected, tile, tiles, rows_a_group) in [
+            (1, Program::MlxAffineQ4GemmF16T1, 1, 1_usize, 32_usize),
+            (16, Program::MlxAffineQ4GemmF16T16, 16, 1, 32),
+            (32, Program::MlxAffineQ4GemmF16T32, 32, 1, 32),
+            (64, Program::MlxAffineQ4GemmF16T32, 32, 2, 32),
+            (128, Program::MlxAffineQ4GemmF16, 128, 1, 128),
+            (256, Program::MlxAffineQ4GemmF16, 128, 2, 128),
         ] {
             let (program, tokens_per_tile, workgroups) = matrix_program(plane, tokens, true);
             assert_eq!(
@@ -2062,7 +2063,11 @@ mod tests {
             if tokens == 1 {
                 assert_eq!(workgroups, plane.groups as u32);
             } else {
-                assert_eq!(workgroups, (3_072 / 128 * tiles) as u32, "{tokens} tokens");
+                assert_eq!(
+                    workgroups,
+                    (3_072 / rows_a_group * tiles) as u32,
+                    "{tokens} tokens"
+                );
             }
             let dispatch = super::matrix_product(super::Product {
                 plane,

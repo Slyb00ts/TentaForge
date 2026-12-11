@@ -59,25 +59,25 @@ use super::{
     KvAppendBatchedKernelIr, KvAppendFp8H128KernelIr, KvAppendFp8H128Keys1KernelIr,
     KvAppendFp8H128Keys2KernelIr, KvAppendFp8H128Keys3KernelIr, KvAppendFp8H128Keys4KernelIr,
     KvAppendFp8R256KernelIr, KvAppendFp8R512KernelIr, KvAppendFp8R1024KernelIr, KvAppendKernelIr,
-    KvPackInt4KernelIr, KvPackNvfp4KernelIr, L2RowKernelIr, MlxAffineKernelIr, MoeCombineKernelIr,
-    MoeGatherHalfKernelIr, MoeGroupE256KernelIr, MoeGroupKernelIr, MoeRouteE256SharedKernelIr,
-    MoeRouteKernelIr, MoeRoutePartialsE256KernelIr, MxActivationFp8KernelIr,
-    MxActivationFp8MaximumKernelIr, MxQuantizeHalfKernelIr, Mxfp4Fp8CostProbeKernelIr,
-    Mxfp4GemmF16KernelIr, Mxfp4GemmF16T1KernelIr, Mxfp4GemmF16T16GluKernelIr,
-    Mxfp4GemmF16T16KernelIr, Mxfp4GemmF16T32KernelIr, Mxfp4GemmF16T48KernelIr,
-    Mxfp4GemmF16T64GluKernelIr, Mxfp4GemmF16T64KernelIr, Mxfp4GemmF16T256GluKernelIr,
-    Mxfp4GemmF16T256KernelIr, Mxfp4W4a8R32T16KernelIr, Mxfp4W4a8R64T16KernelIr,
-    Mxfp4W4a8R64T64KernelIr, Mxfp4W4a8T256KernelIr, NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr,
-    Nvfp4GemmF16T1KernelIr, Nvfp4GemmF16T16KernelIr, Nvfp4GemmF16T32KernelIr,
-    Nvfp4GemmF16T256KernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr, PrefillQuantizeKernelIr,
-    ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr, Q4GemmF16ExpertsKernelIr,
-    Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr, Q4GemmF16T1cKernelIr,
-    Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr, Q4GemvC2KernelIr,
-    Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr, Q4LoneRowKernelIr,
-    Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr, Q5GemmF16T32KernelIr,
-    Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr, Q6GemmF16T1cKernelIr,
-    Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr, Q6GemvKernelIr,
-    Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
+    KvPackInt4KernelIr, KvPackNvfp4KernelIr, L2RowKernelIr, MlxAffineKernelIr,
+    MlxAffineQ4W4a8T256KernelIr, MoeCombineKernelIr, MoeGatherHalfKernelIr, MoeGroupE256KernelIr,
+    MoeGroupKernelIr, MoeRouteE256SharedKernelIr, MoeRouteKernelIr, MoeRoutePartialsE256KernelIr,
+    MxActivationFp8KernelIr, MxActivationFp8MaximumKernelIr, MxQuantizeHalfKernelIr,
+    Mxfp4Fp8CostProbeKernelIr, Mxfp4GemmF16KernelIr, Mxfp4GemmF16T1KernelIr,
+    Mxfp4GemmF16T16GluKernelIr, Mxfp4GemmF16T16KernelIr, Mxfp4GemmF16T32KernelIr,
+    Mxfp4GemmF16T48KernelIr, Mxfp4GemmF16T64GluKernelIr, Mxfp4GemmF16T64KernelIr,
+    Mxfp4GemmF16T256GluKernelIr, Mxfp4GemmF16T256KernelIr, Mxfp4W4a8R32T16KernelIr,
+    Mxfp4W4a8R64T16KernelIr, Mxfp4W4a8R64T64KernelIr, Mxfp4W4a8T256KernelIr,
+    NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr, Nvfp4GemmF16T1KernelIr, Nvfp4GemmF16T16KernelIr,
+    Nvfp4GemmF16T32KernelIr, Nvfp4GemmF16T256KernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr,
+    PrefillQuantizeKernelIr, ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr,
+    Q4GemmF16ExpertsKernelIr, Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr,
+    Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr,
+    Q4GemvC2KernelIr, Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr,
+    Q4LoneRowKernelIr, Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr,
+    Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr,
+    Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr,
+    Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
     Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
     Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40W4a8T256KernelIr,
     QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr,
@@ -154,34 +154,35 @@ use super::{
     mlx_affine_q3_gemm_f16_program, mlx_affine_q3_gemm_f16_t1_program,
     mlx_affine_q3_gemm_f16_t16_program, mlx_affine_q3_gemm_f16_t32_program,
     mlx_affine_q4_gemm_f16_program, mlx_affine_q4_gemm_f16_t1_program,
-    mlx_affine_q4_gemm_f16_t16_program, mlx_affine_q4_gemm_f16_t32_program,
+    mlx_affine_q4_gemm_f16_t1c_program, mlx_affine_q4_gemm_f16_t16_program,
+    mlx_affine_q4_gemm_f16_t32_program, mlx_affine_q4_w4a8_t256_program,
     mlx_affine_q5_gemm_f16_program, mlx_affine_q5_gemm_f16_t1_program,
     mlx_affine_q5_gemm_f16_t16_program, mlx_affine_q5_gemm_f16_t32_program,
     mlx_affine_q6_gemm_f16_program, mlx_affine_q6_gemm_f16_t1_program,
     mlx_affine_q6_gemm_f16_t16_program, mlx_affine_q6_gemm_f16_t32_program,
     mlx_affine_q8_gemm_f16_program, mlx_affine_q8_gemm_f16_t1_program,
-    mlx_affine_q8_gemm_f16_t16_program, mlx_affine_q8_gemm_f16_t32_program, moe_combine_program,
-    moe_gather_half_program, moe_group_e256_program, moe_group_program,
-    moe_route_e256_shared_program, moe_route_partials_e256_program, moe_route_program,
-    mx_activation_fp8_maximum_program, mx_activation_fp8_program, mx_quantize_half_program,
-    mxfp4_fp8_cost_probe_program, mxfp4_gemm_f16_program, mxfp4_gemm_f16_t1_program,
-    mxfp4_gemm_f16_t16_glu_program, mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program,
-    mxfp4_gemm_f16_t48_program, mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program,
-    mxfp4_gemm_f16_t256_glu_program, mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program,
-    mxfp4_w4a8_r64_t16_program, mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program,
-    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
-    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
-    prefill_half_mx_program, prefill_half_program, prefill_quantize_program, proof_program,
-    q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program,
-    q4_0_gemm_f16_t32_program, q4_0_w4a8_t256_program, q4_decode_program,
-    q4_gemm_f16_experts_glu_t1_program, q4_gemm_f16_experts_program,
-    q4_gemm_f16_experts_t1_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
-    q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
-    q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
-    q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
-    q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program, q5_gemm_f16_t16_program,
-    q5_gemm_f16_t32_program, q6_gemm_f16_experts_program, q6_gemm_f16_program,
-    q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
+    mlx_affine_q8_gemm_f16_t1c_program, mlx_affine_q8_gemm_f16_t16_program,
+    mlx_affine_q8_gemm_f16_t32_program, moe_combine_program, moe_gather_half_program,
+    moe_group_e256_program, moe_group_program, moe_route_e256_shared_program,
+    moe_route_partials_e256_program, moe_route_program, mx_activation_fp8_maximum_program,
+    mx_activation_fp8_program, mx_quantize_half_program, mxfp4_fp8_cost_probe_program,
+    mxfp4_gemm_f16_program, mxfp4_gemm_f16_t1_program, mxfp4_gemm_f16_t16_glu_program,
+    mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program, mxfp4_gemm_f16_t48_program,
+    mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
+    mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
+    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nucleus_sampling_program,
+    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
+    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, prefill_half_mx_program,
+    prefill_half_program, prefill_quantize_program, proof_program, q4_0_gemm_f16_program,
+    q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program,
+    q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_t1_program,
+    q4_gemm_f16_experts_program, q4_gemm_f16_experts_t1_program, q4_gemm_f16_program,
+    q4_gemm_f16_t1_program, q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program,
+    q4_gemm_f16_t32_program, q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program,
+    q4_gemv_f16_program, q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program,
+    q4_lone_row_c_program, q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program,
+    q5_gemm_f16_t16_program, q5_gemm_f16_t32_program, q6_gemm_f16_experts_program,
+    q6_gemm_f16_program, q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
     q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
     q8_gemm_f16_program, q8_gemm_f16_t1_program, q8_gemm_f16_t16_program, q8_gemm_f16_t32_program,
     q8_gemv_f16_program, q8_quantize_program, qsa_index_prep_program, qsa_index_scores_program,
@@ -749,6 +750,11 @@ pub(super) fn build_mlx_affine_q4_gemm_f16_t1(
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, mlx_affine_q4_gemm_f16_t1_spec())
 }
+pub(super) fn build_mlx_affine_q4_gemm_f16_t1c(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, mlx_affine_q4_gemm_f16_t1c_spec())
+}
 
 pub(super) fn build_mlx_affine_q5_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, mlx_affine_q5_gemm_f16_spec())
@@ -814,6 +820,11 @@ pub(super) fn build_mlx_affine_q8_gemm_f16_t1(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, mlx_affine_q8_gemm_f16_t1_spec())
+}
+pub(super) fn build_mlx_affine_q8_gemm_f16_t1c(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, mlx_affine_q8_gemm_f16_t1c_spec())
 }
 
 pub(super) fn build_mlx_affine_gather(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -2192,6 +2203,12 @@ pub(super) fn build_q4_0_w4a8_t256(emitter: Emitter) -> Result<NativeModule, Emi
     build(emitter, q4_0_w4a8_t256_spec())
 }
 
+pub(super) fn build_mlx_affine_q4_w4a8_t256(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, mlx_affine_q4_w4a8_t256_spec())
+}
+
 pub(super) fn build_mxfp4_w4a8_r32_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, mxfp4_w4a8_r32_t16_spec())
 }
@@ -3547,7 +3564,7 @@ fn mlx_affine_q2_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000d,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q2.t32\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3565,7 +3582,7 @@ fn mlx_affine_q2_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0011,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q2.t16\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3619,7 +3636,7 @@ fn mlx_affine_q3_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000e,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q3.t32\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3637,7 +3654,7 @@ fn mlx_affine_q3_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0011,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q3.t16\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3691,7 +3708,7 @@ fn mlx_affine_q4_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000e,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q4.t32\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3709,7 +3726,7 @@ fn mlx_affine_q4_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0012,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q4.t16\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3732,6 +3749,23 @@ fn mlx_affine_q4_gemm_f16_t1_spec() -> ModuleSpec {
         )
         .canonical_bytes(),
         program: mlx_affine_q4_gemm_f16_t1_program().to_vec(),
+    }
+}
+/// The MLX affine 4-bit matrix product at one token read as column zero of the sixteen-token tile (lever 2 of the MLX series). Highest `v144`, so the
+/// granule is eighteen.
+fn mlx_affine_q4_gemm_f16_t1c_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-mlx-affine-q4-gemm-f16-t1c-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MlxAffineKernelIr::GEMM_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00c_0012,
+        source_bytes: MlxAffineKernelIr::new(
+            b"tf.mlx.q4.t1c\0\0\0",
+            64,
+            MlxAffineKernelIr::GEMM_KERNARG_BYTES,
+        )
+        .canonical_bytes(),
+        program: mlx_affine_q4_gemm_f16_t1c_program().to_vec(),
     }
 }
 
@@ -3763,7 +3797,7 @@ fn mlx_affine_q5_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000e,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q5.t32\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3781,7 +3815,7 @@ fn mlx_affine_q5_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0012,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q5.t16\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3835,7 +3869,7 @@ fn mlx_affine_q6_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000e,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q6.t32\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3853,7 +3887,7 @@ fn mlx_affine_q6_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0013,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q6.t16\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3907,7 +3941,7 @@ fn mlx_affine_q8_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000f,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q8.t32\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3925,7 +3959,7 @@ fn mlx_affine_q8_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0014,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.mlx.q8.t16\0\0\0",
-            256,
+            64,
             MlxAffineKernelIr::GEMM_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -3948,6 +3982,23 @@ fn mlx_affine_q8_gemm_f16_t1_spec() -> ModuleSpec {
         )
         .canonical_bytes(),
         program: mlx_affine_q8_gemm_f16_t1_program().to_vec(),
+    }
+}
+/// The MLX affine 8-bit matrix product at one token read as column zero of the sixteen-token tile (lever 2 of the MLX series). Highest `v160`, so the
+/// granule is twenty.
+fn mlx_affine_q8_gemm_f16_t1c_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-mlx-affine-q8-gemm-f16-t1c-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MlxAffineKernelIr::GEMM_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00c_0014,
+        source_bytes: MlxAffineKernelIr::new(
+            b"tf.mlx.q8.t1c\0\0\0",
+            64,
+            MlxAffineKernelIr::GEMM_KERNARG_BYTES,
+        )
+        .canonical_bytes(),
+        program: mlx_affine_q8_gemm_f16_t1c_program().to_vec(),
     }
 }
 
@@ -5982,6 +6033,20 @@ fn q4_0_w4a8_t256_spec() -> ModuleSpec {
     }
 }
 
+/// The MLX affine 4-bit prompt product on the eight-bit matrix instruction (an MLX release's FP8 prompt mode): 249
+/// vector registers; single-precision subnormals kept (a group's sums times its scale and bias are IEEE fused
+/// multiply-adds).
+fn mlx_affine_q4_w4a8_t256_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-mlx-affine-q4-w4a8-t256-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MlxAffineQ4W4a8T256KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: MlxAffineQ4W4a8T256KernelIr::V1.canonical_bytes(),
+        program: mlx_affine_q4_w4a8_t256_program().to_vec(),
+    }
+}
+
 fn half_fp8_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-half-fp8-v1",
@@ -7205,6 +7270,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-half-fp8-v1" => Ok(half_fp8_spec()),
         "gfx1201-mxfp4-w4a8-t256-v1" => Ok(mxfp4_w4a8_t256_spec()),
         "gfx1201-q4-0-w4a8-t256-v1" => Ok(q4_0_w4a8_t256_spec()),
+        "gfx1201-mlx-affine-q4-w4a8-t256-v1" => Ok(mlx_affine_q4_w4a8_t256_spec()),
         "gfx1201-mxfp4-w4a8-r32-t16-v1" => Ok(mxfp4_w4a8_r32_t16_spec()),
         "gfx1201-mxfp4-w4a8-r64-t16-v1" => Ok(mxfp4_w4a8_r64_t16_spec()),
         "gfx1201-mxfp4-w4a8-r64-t64-v1" => Ok(mxfp4_w4a8_r64_t64_spec()),
@@ -7536,6 +7602,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-mlx-affine-q4-gemm-f16-t32-v1" => Ok(mlx_affine_q4_gemm_f16_t32_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t16-v1" => Ok(mlx_affine_q4_gemm_f16_t16_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1-v1" => Ok(mlx_affine_q4_gemm_f16_t1_spec()),
+        "gfx1201-mlx-affine-q4-gemm-f16-t1c-v1" => Ok(mlx_affine_q4_gemm_f16_t1c_spec()),
         "gfx1201-mlx-affine-q5-gemm-f16-v1" => Ok(mlx_affine_q5_gemm_f16_spec()),
         "gfx1201-mlx-affine-q5-gemm-f16-t32-v1" => Ok(mlx_affine_q5_gemm_f16_t32_spec()),
         "gfx1201-mlx-affine-q5-gemm-f16-t16-v1" => Ok(mlx_affine_q5_gemm_f16_t16_spec()),
@@ -7548,6 +7615,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-mlx-affine-q8-gemm-f16-t32-v1" => Ok(mlx_affine_q8_gemm_f16_t32_spec()),
         "gfx1201-mlx-affine-q8-gemm-f16-t16-v1" => Ok(mlx_affine_q8_gemm_f16_t16_spec()),
         "gfx1201-mlx-affine-q8-gemm-f16-t1-v1" => Ok(mlx_affine_q8_gemm_f16_t1_spec()),
+        "gfx1201-mlx-affine-q8-gemm-f16-t1c-v1" => Ok(mlx_affine_q8_gemm_f16_t1c_spec()),
         "gfx1201-mlx-affine-gather-v1" => Ok(mlx_affine_gather_spec()),
         "gfx1201-attention-flash-h128-v1" => Ok(attention_flash_h128_spec()),
         "gfx1201-attention-flash-h128x32-v1" => Ok(attention_flash_h128x32_spec()),

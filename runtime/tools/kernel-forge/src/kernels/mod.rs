@@ -5,6 +5,7 @@
 // =============================================================================
 
 pub mod activation;
+pub mod affine_w4a8;
 pub mod argmax;
 pub mod attention_decode;
 pub mod attention_decode_fused;

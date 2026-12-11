@@ -1325,8 +1325,10 @@ impl ShapeFacts {
 
 /// **An MLX release's affine plane at its own columns** (the release door's ADR-0016 amendment of 2026-12-07, its note of
 /// 2026-12-11): the manifest states an affine source's code words (`columns · bits / 32` a row), so its columns are
-/// `columns`, the width the model's other planes give it, held to the plane's bytes: some MLX setting of
-/// `32 · words / columns` bits lays `rows × columns` out in exactly its length. Any other plane is answered as it is.
+/// `columns`, the width the model's other planes give it (never the plane's bytes: one length is several settings', a
+/// 4-bit group-64 row of `C` columns a 2-bit group-128 row of `2C`), and the columns fix its bits, `32 · words /
+/// columns`, held to the plane's bytes: an MLX group of those bits lays `rows × columns` out in exactly its length.
+/// Any other plane is answered as it is.
 ///
 /// # Errors
 ///
@@ -1481,6 +1483,9 @@ impl ShardModel {
                         })
                 };
                 let hidden = ffn_down.rows;
+                // (the output's contraction is the layer's heads by its own head width, from the shape: a gated query
+                // projection's rows are twice it)
+                let attended = shape.query_heads * shape.of_layer(layer).head_dim;
                 let (ffn_gate, ffn_up, ffn_down) = (
                     affine_columns(ffn_gate, affine("ffn_gate"), hidden)?,
                     affine_columns(ffn_up, affine("ffn_up"), hidden)?,
@@ -1507,7 +1512,7 @@ impl ShardModel {
                         key: Some(affine_columns(key, affine("attn_k"), hidden)?),
                         value: Some(affine_columns(value, affine("attn_v"), hidden)?),
                         output: tensor(layer, "attn_output")?
-                            .map(|output| affine_columns(output, affine("attn_output"), query.rows))
+                            .map(|output| affine_columns(output, affine("attn_output"), attended))
                             .transpose()?,
                     }),
                     // **a shape of layer kinds**: a shared layer projects no keys or values, a layer whose values
@@ -1527,7 +1532,7 @@ impl ShardModel {
                                 .map(|value| affine_columns(value, affine("attn_v"), hidden))
                                 .transpose()?,
                             output: tensor(layer, "attn_output")?
-                                .map(|output| affine_columns(output, affine("attn_output"), query.rows))
+                                .map(|output| affine_columns(output, affine("attn_output"), attended))
                                 .transpose()?,
                         })
                     }
@@ -2402,6 +2407,19 @@ mod tests {
             1024
         );
         assert!(affine_columns(plane, true, 1536).is_err());
+        // a 4-bit group-64 plane of C columns is a 2-bit group-128 plane's bytes at 2C: read at the model's C, it is
+        // the 4-bit one, and the 2C reading is never taken
+        let two_bit = tenta_execution_artifact::AffineResident::new(2, 128).expect("a setting");
+        assert_eq!(
+            two_bit.tensor_bytes(256, 2048).expect("bytes"),
+            layout.tensor_bytes(256, 1024).expect("bytes")
+        );
+        assert_eq!(
+            affine_columns(plane, true, 1024)
+                .expect("its columns")
+                .columns,
+            1024
+        );
         assert_eq!(affine_columns(plane, false, 1024).expect("as it is"), plane);
     }
 

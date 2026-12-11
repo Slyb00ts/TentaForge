@@ -21545,7 +21545,13 @@ fn precision_of(
         // class here, and admission refuses it by name later
         let class = tenta_serving::ModelClass::read(&declared.path)
             .ok()
-            .map(|class| class.served_by(arguments.backend.computes_class_prompt_fp8()));
+            .map(|class| {
+                // (a tensor group serves an MLX release exact: its group's FP8 prompt is not measured)
+                class.served_by(
+                    arguments.backend.computes_class_prompt_fp8()
+                        && (!arguments.tensor_span || class.group_takes_class_precision()),
+                )
+            });
         all_encoders &= class.is_some_and(|class| {
             use tenta_serving::ModelFamily::{GemmaEmbedding2, LlamaBidirectional, Qwen3Dense};
             matches!(

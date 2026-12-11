@@ -1201,6 +1201,12 @@ pub struct ModelClass {
     pub kind: ResidentProfileKind,
     /// The encoding most of its matrix bytes are stored in.
     pub bulk: QuantizationType,
+    /// **The bits a code of an MLX release's affine matrices** (its bulk the `I32` code words: a first layer's gate
+    /// stores `hidden · bits / 32` words a row), zero for any other file.
+    pub affine_bits: u32,
+    /// **The columns a group of an MLX release's affine matrices shares one scale and bias over** (a first layer's
+    /// gate stores `hidden / group` of them a row), zero for any other file.
+    pub affine_group: u32,
     /// The format its products read activations in.
     pub activation: tenta_core_types::ActivationFormat,
     /// Its decoder layers.
@@ -1242,10 +1248,39 @@ impl ModelClass {
             .iter()
             .max_by_key(|(_, sum)| *sum)
             .map_or(QuantizationType::F32, |(encoding, _)| *encoding);
+        let affine_bits = tensors
+            .iter()
+            .find(|tensor| tensor.name == "blk.0.ffn_gate.weight")
+            .filter(|tensor| bulk == QuantizationType::I32 && tensor.quantization == bulk)
+            .and_then(|tensor| tensor.dimensions.first())
+            .and_then(|words| {
+                let hidden = u64::try_from(model.hidden)
+                    .ok()
+                    .filter(|hidden| *hidden > 0)?;
+                (words * 32)
+                    .is_multiple_of(hidden)
+                    .then(|| u32::try_from(words * 32 / hidden).ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let affine_group = tensors
+            .iter()
+            .find(|tensor| tensor.name == "blk.0.ffn_gate.scales")
+            .filter(|_| affine_bits > 0)
+            .and_then(|tensor| tensor.dimensions.first())
+            .and_then(|groups| {
+                let hidden = u64::try_from(model.hidden).ok()?;
+                (*groups > 0 && hidden.is_multiple_of(*groups))
+                    .then(|| u32::try_from(hidden / groups).ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
         Self {
             family: model.family,
             kind: resident_profile_kind(model.family, tensors),
             bulk,
+            affine_bits,
+            affine_group,
             activation: model.activation_format(),
             decoder_layers: model.decoder_layers,
             hidden: model.hidden,
@@ -1266,20 +1301,31 @@ impl ModelClass {
     }
 
     /// **The lossy precision the class itself declares** (ADR-0070: its architecture and shape, never a file's hash):
-    /// Gemma 4 31B (`gemma4`, sixty decoder layers of width 5,376) whose matrices are `Q4_0` (the QAT GGUF) or MXFP4
-    /// (AMD's Quark release) takes the FP8 prompt products ([`tenta_core_types::GEMMA4_31B_PROMPT_PRECISION`], the
+    /// Gemma 4 31B (`gemma4`, sixty decoder layers of width 5,376) whose matrices are `Q4_0` (the QAT GGUF), MXFP4
+    /// (AMD's Quark release) or an MLX release's 4-bit affine codes in groups of 64, the one setting AMD's W4A8 affine
+    /// product runs (2026-12-11; its 8-bit release and any other group keep the exact prompt) takes the FP8 prompt products ([`tenta_core_types::GEMMA4_31B_PROMPT_PRECISION`], the
     /// owner's word of 2026-12-07); every other class declares nothing of its own.
     #[must_use]
     pub const fn class_precision(&self) -> Option<&'static tenta_core_types::PrecisionLineage> {
         if matches!(self.family, tenta_core_types::ModelFamily::Gemma4Text)
             && self.decoder_layers == GEMMA4_31B_LAYERS
             && self.hidden == GEMMA4_31B_HIDDEN
-            && matches!(self.bulk, QuantizationType::Q4_0 | QuantizationType::Mxfp4)
+            && (matches!(self.bulk, QuantizationType::Q4_0 | QuantizationType::Mxfp4)
+                || (matches!(self.bulk, QuantizationType::I32)
+                    && self.affine_bits == 4
+                    && self.affine_group == 64))
         {
             Some(&tenta_core_types::GEMMA4_31B_PROMPT_PRECISION)
         } else {
             None
         }
+    }
+
+    /// **Whether a tensor group serves this class at its own declaration**: every class but an MLX release's (its
+    /// group's FP8 prompt is not measured, 2026-12-11), whose ranks keep the exact prompt and the half-precision cache.
+    #[must_use]
+    pub const fn group_takes_class_precision(&self) -> bool {
+        !matches!(self.bulk, QuantizationType::I32)
     }
 
     /// **Whether a written FP8 prompt narrows this class's products**: an MXFP4-activation file's (the W4A4 model's),
@@ -3473,6 +3519,8 @@ pub(crate) mod tests {
             family: tenta_core_types::ModelFamily::Gemma4Text,
             kind: ResidentProfileKind::Gemma4Text,
             bulk,
+            affine_bits: if bulk == QuantizationType::I32 { 4 } else { 0 },
+            affine_group: if bulk == QuantizationType::I32 { 64 } else { 0 },
             activation: tenta_core_types::ActivationFormat::Working,
             decoder_layers: layers,
             hidden,
@@ -3481,7 +3529,11 @@ pub(crate) mod tests {
             vocabulary: [0; 32],
             class_prompt_computed: false,
         };
-        for bulk in [QuantizationType::Q4_0, QuantizationType::Mxfp4] {
+        for bulk in [
+            QuantizationType::Q4_0,
+            QuantizationType::Mxfp4,
+            QuantizationType::I32,
+        ] {
             let served = class(60, 5376, bulk).served_by(true);
             assert_eq!(
                 served.class_precision(),
@@ -3495,6 +3547,19 @@ pub(crate) mod tests {
             class(60, 3840, QuantizationType::Q4_0),
             class(48, 5376, QuantizationType::Q4_0),
             class(60, 5376, QuantizationType::Q8_0),
+            ModelClass {
+                affine_bits: 8,
+                ..class(60, 5376, QuantizationType::I32)
+            },
+            // (the W4A8 affine product runs groups of 64 alone: a 4-bit release at another group keeps the exact prompt)
+            ModelClass {
+                affine_group: 32,
+                ..class(60, 5376, QuantizationType::I32)
+            },
+            ModelClass {
+                affine_group: 128,
+                ..class(60, 5376, QuantizationType::I32)
+            },
         ] {
             assert_eq!(other.class_precision(), None, "{other:?}");
             assert!(!other.served_by(true).takes_fp8_prompt(), "{other:?}");
