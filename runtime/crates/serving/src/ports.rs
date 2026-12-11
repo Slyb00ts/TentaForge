@@ -738,6 +738,14 @@ pub trait FlowRuntime {
     /// Told before [`Self::gate_round`]; the default ignores it.
     fn note_prompts_waiting(&self, _waiting: usize) {}
 
+    /// **Whether a prompt whose passes are cut for the decoders waits for the round about to be gathered** (ABI 80,
+    /// [`tenta_schedule::planner::prompt_is_cut`]): told before [`Self::gate_round`]. Such a prompt runs one cut segment
+    /// between two decode rounds, so its share of the card is the segment's over the segment and the round; a verify
+    /// round three times a chained plain step's cost cut a 10.6K prompt's share from about 73 to 46 % beside two
+    /// drafting clients (Qwen4-35B-A3B on one R9700, 2026-12-11). The runtime holds every drafting seat plain, on the
+    /// chain, until it is told no such prompt waits. The default ignores it.
+    fn note_cut_prompt_waits(&self, _waits: bool) {}
+
     /// **Whether the steps about to be gathered ride a prompt's call** (ADR-0062 amendment of 2026-12-05): `true` from a
     /// mixed round's gather until the next boundary's round (its riders' rows claimed), so no seat drafts there and no
     /// draft declines the call; `false` wherever a boundary's round makes no call (declined, held for room, refused, no

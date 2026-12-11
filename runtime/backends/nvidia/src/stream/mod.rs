@@ -34,6 +34,7 @@
 //! every pass and its recorded graphs. A verify pass whose runs are of one length replays a recorded graph too
 //! (`graph::verify_graph_key`).
 
+pub(crate) mod cut;
 pub(crate) mod dflash;
 mod graph;
 mod pool;
@@ -659,6 +660,10 @@ pub(crate) struct Buffers {
     pub(crate) index_q_rotated: DeviceBuffer,
     pub(crate) index_scores: DeviceBuffer,
     pub(crate) select: DeviceBuffer,
+    /// **A cut prompt pass's stream kept between its segments** (ABI 80, `stream::cut`): every branch of the floor's rows.
+    pub(crate) cut_stream: DeviceBuffer,
+    /// **A cut prompt pass's seat table kept between its segments**: the floor's rows at every block.
+    pub(crate) cut_table: DeviceBuffer,
 }
 
 /// **The bytes of every step buffer of an engine of `shape` over `limits` for passes of `rows` rows**, in [`Buffers`]'
@@ -810,6 +815,10 @@ pub(crate) fn step_sizes(
             floor * shape.index_blocks(limits.max_blocks) * 4,
         ),
         ("select", floor * shape.select_words(limits.max_blocks) * 4),
+        // a prompt pass cut at a layer's end keeps its stream and its table between segments (ABI 80, `stream::cut`): a
+        // cut pass is one call's chunk, never wider than the floor
+        ("cut_stream", floor * stream * 4),
+        ("cut_table", floor * limits.max_blocks as u64 * 4),
     ]
 }
 
@@ -824,7 +833,8 @@ pub(crate) fn page_allocations(
     format: recurrence::StateFormat,
 ) -> Vec<u64> {
     let e = &shape.engine;
-    // the seats' pages and the verify shadows past them (group 22, `verify.rs`)
+    // the seats' pages and the verify shadows past them (group 22, `verify.rs`); a cut prompt pass's walk is a record of
+    // `P` under the one budget alone (`cut.rs`)
     let pages = (limits.pages() + limits.verify_lanes) as u64;
     let mut sizes = Vec::new();
     for layer in 0..e.layers {
@@ -1206,6 +1216,13 @@ pub struct NvidiaStreamEngine {
     /// **The DFlash 2 drafter** (`dflash.rs`), a child of the program: its taps captured inside every pass, its appends
     /// behind it; `None` until one is attached.
     pub(crate) drafter: Option<Box<dflash::StreamDrafter>>,
+    /// **The prompt pass a cut left at a layer's end** (ABI 80, `stream::cut`), given up by any other pass naming its
+    /// seats and by every word that moves them.
+    pub(crate) pass_cut: Mutex<Option<cut::ChunkCut>>,
+    /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
+    pub(crate) cut_layer_time: Option<std::time::Duration>,
+    /// The segments the cut passes ran (tests and the served count).
+    pub(crate) cut_segments: usize,
     /// The rows a seat of the last step carried, and how many seats.
     pub(crate) last_per_seat: usize,
     pub(crate) last_seats: usize,
@@ -1318,7 +1335,7 @@ impl NvidiaStreamEngine {
             fill: &mut fill,
         };
         // the seats' pages and the verify shadows past them, one arena a part
-        let pages = limits.pages() + limits.verify_lanes;
+        let pages = limits.pages() + limits.verify_lanes + cut::cut_pages(one_budget);
         let channels = crate::engine::channels(&e);
         let inner = e.value_heads * e.width;
         let coefficients = crate::engine::coefficient_rows(&e);
@@ -1552,7 +1569,7 @@ impl NvidiaStreamEngine {
                 state_pages: Mutex::new(crate::engine::pages::RecurrentPagePool::with_shadows(
                     limits.seats,
                     limits.pages(),
-                    limits.verify_lanes,
+                    limits.verify_lanes + cut::cut_pages(one_budget),
                     page_bytes,
                 )),
                 page_maps: Mutex::new(pool::PageMaps {
@@ -1565,6 +1582,9 @@ impl NvidiaStreamEngine {
                 ledger: None,
                 verify: None,
                 drafter: None,
+                pass_cut: Mutex::new(None),
+                cut_layer_time: None,
+                cut_segments: 0,
                 last_per_seat: 0,
                 last_seats: 0,
                 decode_grid: std::cell::Cell::new(0),
@@ -1927,6 +1947,8 @@ impl NvidiaStreamEngine {
             index_q_rotated: take("index_q_rotated")?,
             index_scores: take("index_scores")?,
             select: take("select")?,
+            cut_stream: take("cut_stream")?,
+            cut_table: take("cut_table")?,
         };
         buffers.cos.write(&words(&cos)).map_err(fail)?;
         buffers.sin.write(&words(&sin)).map_err(fail)?;

@@ -1589,6 +1589,35 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn walks_a_cut(&self, seat: usize) -> bool {
+        match self {
+            Self::Stream(engine) => StepEngine::walks_a_cut(&**engine, seat),
+            _ => false,
+        }
+    }
+
+    fn cuts_prompt_passes(&self) -> bool {
+        match self {
+            Self::Stream(engine) => StepEngine::cuts_prompt_passes(&**engine),
+            _ => false,
+        }
+    }
+
+    fn step_prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        pass_rows: usize,
+        headless: bool,
+        budget: std::time::Duration,
+    ) -> Result<bool, EngineError> {
+        match self {
+            Self::Stream(engine) => {
+                StepEngine::step_prompt_cut(&mut **engine, rows, pass_rows, headless, budget)
+            }
+            _ => Err(EngineError("this engine cuts no prompt pass".into())),
+        }
+    }
+
     fn pass_scratch_rows(&self) -> Option<usize> {
         match self {
             Self::Dense(engine) => StepEngine::pass_scratch_rows(&**engine),

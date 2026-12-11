@@ -100,7 +100,6 @@ impl NvidiaStreamEngine {
 
     /// [`Self::pass`] and [`Self::wide_pass`]: `pieces` the wide pass's cut of one seat's rows, `None` for a pass of
     /// whole seats.
-    #[allow(clippy::too_many_lines)]
     fn pass_in(
         &mut self,
         rows: &[StepRow],
@@ -108,6 +107,45 @@ impl NvidiaStreamEngine {
         pieces: Option<&[usize]>,
         how: RoutedStreamPass,
     ) -> R<()> {
+        let shape = self.put_pass(rows, per_seat, pieces, how)?;
+        self.run_put(rows, &shape, how.head)
+    }
+
+    /// **The launches of a pass [`Self::put_pass`] wrote**, waited for: a decode pass with its head replays its recorded
+    /// graph (`stream::graph`), every other pass launches directly; the drafter appends the pass's rows behind it.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn run_put(&mut self, rows: &[StepRow], shape: &PassShape, head: bool) -> R<()> {
+        // a decode pass is the one shape with an indexer reach of its own (`PassShape::decode`)
+        if shape.index_reach.is_some() && head {
+            self.launch_decode(shape)?;
+        } else {
+            self.launches(shape, head)?;
+        }
+        self.stream.synchronize().map_err(fail)?;
+        self.last_per_seat = if head { shape.per as usize } else { 0 };
+        self.last_seats = if head { shape.seats as usize } else { 0 };
+        // the drafter appends the pass's rows behind it, on the same stream (a prompt pass's launches at its next use)
+        self.drafter_follow(rows)
+    }
+
+    /// **A pass admitted and its rows written** (the first half of [`Self::pass_in`]): everything admitted before any
+    /// effect (seats, positions, the dense attention's reach, the prompt rule's group origin, the table, the staged side
+    /// rows, the pages by count), then the seats' pages taken, the host's rows, the seat arrays and the table written, and
+    /// the drafter's waiting appends queued. A prompt pass cut at a layer's end that walks one of the pass's seats is
+    /// given up first (ABI 80, `stream::cut`).
+    ///
+    /// # Errors
+    /// A refused pass (by name, with no effect), or a driver refusal.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn put_pass(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        pieces: Option<&[usize]>,
+        how: RoutedStreamPass,
+    ) -> R<PassShape> {
         let m = rows.len();
         if m == 0 {
             return Err(EngineError("a pass of no row".into()));
@@ -238,6 +276,8 @@ impl NvidiaStreamEngine {
         if missing > self.free_pages() {
             return Err(EngineError(crate::engine::NO_STATE_PAGE.into()));
         }
+        // a prompt pass cut at a layer's end that walks one of these seats is given up (ABI 80): this pass moves the seat
+        self.drop_cut_naming(rows.iter().step_by(per_seat).map(|r| r.slot as usize));
         // the seats' pages, taken now (admitted above)
         let mut pages = Vec::with_capacity(seats);
         for row in rows.iter().step_by(per_seat) {
@@ -303,17 +343,7 @@ impl NvidiaStreamEngine {
         // the drafter's taps: where the pass captures (a prompt pass into a prompt slot), its waiting appends queued ahead
         // of a pass that is not a prompt's
         self.drafter_before_pass(rows, prompt)?;
-        // a decode pass with its head replays its recorded graph (`stream::graph`), every other pass launches directly
-        if decode && how.head {
-            self.launch_decode(&shape)?;
-        } else {
-            self.launches(&shape, how.head)?;
-        }
-        self.stream.synchronize().map_err(fail)?;
-        self.last_per_seat = if how.head { per_seat } else { 0 };
-        self.last_seats = if how.head { seats } else { 0 };
-        // the drafter appends the pass's rows behind it, on the same stream (a prompt pass's launches at its next use)
-        self.drafter_follow(rows)
+        Ok(shape)
     }
 
     /// **A pass's host rows written**: each row's embedding in every branch of the stream, the n-gram table's rows
@@ -373,10 +403,32 @@ impl NvidiaStreamEngine {
     /// stream), the mixer's output read as its product's slice planes: the same bits as the write and the norm launched
     /// in turn. Only the write before the n-gram layer (whose gate reads the stream) runs on its own.
     pub(super) fn launches(&self, s: &PassShape, head: bool) -> R<()> {
+        let written = self.launch_layers(s, 0..self.layers.len())?;
+        self.launch_end(s, head, written)
+    }
+
+    /// **The launches of `layers`** (each layer's n-gram layer, where it is the table's, its reads, its mixer and its
+    /// routed feed-forward), from a stream with no write pending: the last layer's output is answered, its write left to
+    /// the next layer's read, to [`Self::launch_end`] or to a cut ([`Self::write_pending`], `stream::cut`).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn launch_layers(
+        &self,
+        s: &PassShape,
+        layers: std::ops::Range<usize>,
+    ) -> R<Option<Planes<'_>>> {
         let mut written: Option<Planes<'_>> = None;
         // each mixer's ordinal among its kind: a verify pass's saved inputs are kept a GDN or a QSA layer
-        let (mut gdn_at, mut qsa_at) = (0, 0);
-        for (index, layer) in self.layers.iter().enumerate() {
+        let (mut gdn_at, mut qsa_at) =
+            self.layers[..layers.start]
+                .iter()
+                .fold((0, 0), |(gdn, qsa), layer| match layer.mixer {
+                    StreamMixer::Gdn(_) => (gdn + 1, qsa),
+                    StreamMixer::Qsa(_) => (gdn, qsa + 1),
+                });
+        for index in layers {
+            let layer = &self.layers[index];
             if index == self.shape.table_layer {
                 if let Some(y) = written.take() {
                     self.write(y, s.m)?;
@@ -399,9 +451,35 @@ impl NvidiaStreamEngine {
             self.read(&layer.ffn, s.m, true, Some(y))?;
             written = Some(self.routed(&layer.routed, s.m)?);
         }
+        Ok(written)
+    }
+
+    /// **A pass's end after its last layer**: the head where `head` (the final mixer reading the last write), the last
+    /// write alone otherwise.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn launch_end(
+        &self,
+        s: &PassShape,
+        head: bool,
+        written: Option<Planes<'_>>,
+    ) -> R<()> {
         if head {
             self.head(s, written)?;
-        } else if let Some(y) = written {
+        } else {
+            self.write_pending(s, written)?;
+        }
+        Ok(())
+    }
+
+    /// **The write a layer left pending, launched on its own** (the same bits as the next read's fused write and norm),
+    /// so the stream holds every layer launched so far.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn write_pending(&self, s: &PassShape, written: Option<Planes<'_>>) -> R<()> {
+        if let Some(y) = written {
             self.write(y, s.m)?;
         }
         Ok(())

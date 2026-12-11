@@ -2577,6 +2577,11 @@ extern "C" fn prefill_rows(
                 prompt_end: chunk.prompt_end,
             });
         }
+        // the call's cut budget (ABI 80): every prompt chunk of a call carries the same, a decode row none
+        let cut_ms = chunks
+            .iter()
+            .find(|chunk| !chunk.decode_row())
+            .map_or(0, tenta_device::plugin::repr::PrefillChunkRepr::cut_ms);
         if !ffi::can_write(out) {
             return Status::INVALID;
         }
@@ -2592,7 +2597,7 @@ extern "C" fn prefill_rows(
                             state.admit_binding(executable, &seat)?;
                             Ok((state.served(&dev, &seat, function)?, ()))
                         },
-                        |served, ()| served.prefill_rows(&planned, words),
+                        |served, ()| served.prefill_rows_cut(&planned, words, cut_ms),
                     )
                 })(),
             )

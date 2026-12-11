@@ -113,8 +113,6 @@ pub(crate) struct LoneGate {
     acceptance_probes: u32,
     /// The position last asked of [`Self::acceptance_probe`] and its answer (a position is asked more than once).
     asked_probe: Option<(u64, bool)>,
-    /// **The seat's acceptance holds it plain past its last probe** ([`Self::settled_plain`]).
-    acceptance_spent: bool,
 }
 
 impl LoneGate {
@@ -146,11 +144,9 @@ impl LoneGate {
         let due = if own_plain {
             let since = *self.last_proposed.get_or_insert(position);
             let waited = position >= since + u64::from(LONE_REPROBE_PLAIN);
-            self.acceptance_spent = waited && self.acceptance_probes >= LONE_REPROBES;
             waited && self.acceptance_probes < LONE_REPROBES
         } else {
             self.acceptance_probes = 0;
-            self.acceptance_spent = false;
             false
         };
         self.asked_probe = Some((position, due));
@@ -166,13 +162,16 @@ impl LoneGate {
         self.last_proposed = Some(position);
     }
 
-    /// **Whether the request steps plain to its end** (2026-12-11): judged plain by time past its last probe, or held by
-    /// its acceptance past its last acceptance probe. Such a request is the gate's to let go (`SpeculationTally`'s
-    /// `let_go_alone`), so on a model whose seats cannot rewind its plain steps ride the chained greedy step as a request
-    /// that never drafted does: held plain but unchained, Qwen4-35B-A3B's prose answer on one R9700 decoded at 106 t/s
-    /// against 113 with speculation off.
+    /// **Whether the request steps plain to its end** (2026-12-11): judged plain by time past its last probe. Such a
+    /// request is the gate's to let go (`SpeculationTally`'s `let_go_alone`), so on a model whose seats cannot rewind its
+    /// plain steps ride the chained greedy step as a request that never drafted does: held plain but unchained,
+    /// Qwen4-35B-A3B's prose answer on one R9700 decoded at 106 t/s against 113 with speculation off.
+    ///
+    /// **A seat its acceptance holds past its last acceptance probe is not settled** (the review of 84f72eccb, its M2):
+    /// its own price reads conditions that pass (the prompts waiting beside it, the live seats), so it rides the chain
+    /// (`lone_chain`) and drafts again where its price turns back ([`Self::acceptance_probe`] gives its probes back).
     pub(crate) const fn settled_plain(&self) -> bool {
-        (self.held_plain && self.reprobes >= LONE_REPROBES) || self.acceptance_spent
+        self.held_plain && self.reprobes >= LONE_REPROBES
     }
 
     /// **Whether the request steps plain past the step it is asked of**, so its executor may chain its plain steps as a
@@ -530,7 +529,7 @@ mod tests {
     ///
     /// **Mutation caught:** the wait counted from the first ask instead of the last proposal, a probe spent by an answer
     /// whose draft was never proposed, a probe spent twice by one position's two proposals, no bound, a bound never
-    /// given back, or a seat settled plain before its last probe's wait ran out (or still settled once it drafts).
+    /// given back, or a seat its acceptance holds settled plain (let go for good, so a price that turns back never drafts).
     #[test]
     fn a_request_its_acceptance_holds_probes_on_the_gates_schedule() {
         let mut gate = LoneGate::default();
@@ -561,14 +560,10 @@ mod tests {
         assert!(gate.acceptance_probe(second, true));
         gate.proposed(second);
         assert_eq!(gate.acceptance_probes, LONE_REPROBES);
-        // past its bound: plain to its end, settled (let go) once the wait after its last probe ran out
+        // past its bound: plain while its price holds it, never settled (a price that turns back drafts again, below)
         for position in second + 1..second + 4 * wait {
             assert!(!gate.acceptance_probe(position, true), "{position}");
-            assert_eq!(
-                gate.settled_plain(),
-                position >= second + wait,
-                "{position}"
-            );
+            assert!(!gate.settled_plain(), "{position}");
         }
         // its own price drafts again: the probes are given back
         let back = second + 4 * wait;

@@ -21,7 +21,7 @@
 //! both classes as one: the mixed pass takes each run's class, and the passes by length are cut by class too. A prompt
 //! chunk of a recurrent model starts on a group origin, refused by name before anything moves otherwise.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{ServedModel, StepEngine, engine_failed, index};
 use crate::engine::{MixedRun, StepRow};
@@ -100,6 +100,25 @@ impl<E: StepEngine> ServedModel<E> {
                 "group-origin: a prompt chunk of a recurrent model starts off a multiple of 16 positions",
             )
         })
+    }
+
+    /// **`prefill_rows` under the call's cut budget** (ABI 80, ADR-0013 amendment of 2026-12-10): `cut_ms` milliseconds
+    /// (zero: none, the pass runs whole). A lone prompt chunk of one pass on an engine that cuts may stop at a layer's
+    /// end: the word then answers the ordinary `BUSY` recorded `a step is in flight: a-prompt-pass-cut`, nothing
+    /// committed, and the same call goes on from the layer it left.
+    ///
+    /// # Errors
+    /// As [`Self::prefill_rows`], and [`NvidiaRefusal::StepInFlight`] for a pass that stopped.
+    pub(crate) fn prefill_rows_cut(
+        &mut self,
+        chunks: &[PrefillChunkIn],
+        rows: &mut [&mut [f32]],
+        cut_ms: u16,
+    ) -> NvidiaResult<u64> {
+        self.prompt_cut = (cut_ms > 0).then(|| Duration::from_millis(u64::from(cut_ms)));
+        let answered = self.prefill_rows(chunks, rows);
+        self.prompt_cut = None;
+        answered
     }
 
     /// **`prefill_rows`**: [`Self::prefill_greedy_rows`] with no chunk flagged, every deciding chunk's last-position
@@ -233,6 +252,20 @@ impl<E: StepEngine> ServedModel<E> {
         self.retake_staging_windows(&prompts, &reaches)?;
         if mixed {
             return self.prefill_mixed(chunks, &seats, &destination, rows, answers);
+        }
+        // **a lone prompt chunk under a cut budget** (ABI 80): one chunk of prompt rows in one pass, no image and no ring
+        // lane, on an engine that cuts; every other call runs its passes whole
+        let cut = self.prompt_cut.filter(|_| {
+            // a chunk from zero over a seat that holds positions resets it, an effect: such a chunk runs whole
+            matches!(chunks, [chunk] if !chunk.decode_row
+                && (chunk.first != 0 || self.seats.held(chunk.slot as usize) == 0))
+                && self.seats.lanes() == 1
+                && !images_involved
+                && self.engine.cuts_prompt_passes()
+        });
+        if let Some(budget) = cut {
+            self.prefill_cut(&chunks[0], destination[0], budget, rows, answers)?;
+            return Ok(deciding as u64);
         }
         let mut groups: Vec<Group> = Vec::new();
         for (at, chunk) in chunks.iter().enumerate() {
@@ -369,6 +402,79 @@ impl<E: StepEngine> ServedModel<E> {
             }
         }
         Ok(deciding as u64)
+    }
+
+    /// **A call's lone prompt chunk under its cut budget** (ABI 80): admitted with the call, its passes of the pass rows
+    /// run by the engine's cut ([`StepEngine::step_prompt_cut`]), each bit for bit the uncut road's
+    /// ([`Self::prefill`]'s passes). A chunk that stopped at a layer's end committed nothing (its seat stands where it
+    /// stood) and answers [`NvidiaRefusal::StepInFlight`] `a-prompt-pass-cut`; one that ran to its end stands past its
+    /// rows, its deciding row (where it decides) answered from its last pass.
+    ///
+    /// # Errors
+    /// The cut's `BUSY`, or a refusal met in its pass ([`Self::run`]'s).
+    fn prefill_cut(
+        &mut self,
+        chunk: &PrefillChunkIn,
+        destination: Option<Answer>,
+        budget: Duration,
+        rows: &mut [&mut [f32]],
+        answers: &mut [GreedyPickRepr],
+    ) -> NvidiaResult<()> {
+        let started = Instant::now();
+        let seat = index(chunk.slot)?;
+        let first = usize::try_from(chunk.first).map_err(|_| NvidiaRefusal::TooLarge)?;
+        let reach = first + chunk.tokens.len();
+        let pass_rows = self.prompt_pass_rows();
+        // a chunk whose cut goes on is not prepared again: its seat stands where its last committed chunk left it
+        let goes_on = self.engine.walks_a_cut(seat);
+        let answered = self.run(&[seat], |served| {
+            if !goes_on {
+                served.prepare(seat, reach, first == 0)?;
+            }
+            let marks = served.seats.take_marks(std::iter::once((
+                seat,
+                tenta_pool_runtime::next_pass_first(first, chunk.tokens.len(), false),
+            )));
+            let step = chunk
+                .tokens
+                .iter()
+                .zip(first..)
+                .map(|(&token, position)| {
+                    Ok(StepRow {
+                        slot: chunk.slot,
+                        token,
+                        position: u32::try_from(position).map_err(|_| NvidiaRefusal::TooLarge)?,
+                    })
+                })
+                .collect::<NvidiaResult<Vec<_>>>()?;
+            let headless = destination.is_none();
+            let stopped = served.stepped(&step, false, |engine| {
+                engine.step_prompt_cut(&step, pass_rows, headless, budget)
+            })?;
+            // a chunk stopped at a layer's end commits nothing: the seat stands where it stood
+            if stopped {
+                return Ok(None);
+            }
+            served.seats.set_held(seat, reach);
+            let last = (chunk.tokens.len() - 1) % pass_rows;
+            let row = if headless {
+                None
+            } else {
+                Some(served.read_row(last)?)
+            };
+            Ok(Some((row, marks)))
+        })?;
+        let Some((row, marks)) = answered else {
+            return Err(NvidiaRefusal::StepInFlight(
+                tenta_device::plugin::repr::PROMPT_PASS_CUT,
+            ));
+        };
+        self.commit_ring_marks(marks);
+        if let Some(row) = row {
+            answer_with(destination, &row, rows, answers);
+        }
+        self.seats.set_occupancy(seat, started.elapsed().as_nanos());
+        Ok(())
     }
 
     /// **The chunks of one call as one engine pass** ([`crate::engine::Engine::step_runs`]): `seats[i]` is chunk `i`'s

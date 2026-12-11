@@ -86,14 +86,18 @@ impl StepEngine for NvidiaStreamEngine {
         self.write_table_row(slot, row)
     }
 
-    /// The seat's page zeroed: a step from position zero starts a new sequence.
+    /// The seat's page zeroed: a step from position zero starts a new sequence. A prompt pass cut past position zero
+    /// that walks the seat is given up (ABI 80); a cut from zero walked a zeroed record and goes on.
     fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
+        // a reset gives up a cut that walks the seat (a truncation to zero, a restart): its call starts again
+        self.drop_cut_naming([slot]);
         self.stream.synchronize().map_err(fail)?;
         self.reset(slot)
     }
 
-    /// The seat's page given back (zeroed when it is next taken).
+    /// The seat's page given back (zeroed when it is next taken), a cut walking it given up.
     fn release_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.drop_cut_naming([slot]);
         self.stream.synchronize().map_err(fail)?;
         // a run still pending is dropped, its shadow back
         NvidiaStreamEngine::cancel_verify(self, slot as u32);
@@ -283,6 +287,25 @@ impl StepEngine for NvidiaStreamEngine {
         )
     }
 
+    fn walks_a_cut(&self, seat: usize) -> bool {
+        NvidiaStreamEngine::walks_a_cut(self, seat)
+    }
+
+    fn cuts_prompt_passes(&self) -> bool {
+        NvidiaStreamEngine::cuts_prompt_passes(self)
+    }
+
+    fn step_prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        pass_rows: usize,
+        headless: bool,
+        budget: std::time::Duration,
+    ) -> Result<bool, EngineError> {
+        self.prompt_pass_cut(rows, pass_rows, !headless, budget)
+            .map(|step| step == super::cut::CutStep::Cut)
+    }
+
     fn step_headless(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
         self.pass(
             rows,
@@ -349,6 +372,8 @@ impl StepEngine for NvidiaStreamEngine {
     }
 
     fn restore_slot(&self, slot: usize, page: &[u8]) -> Result<(), EngineError> {
+        // a record written over the seat gives up a cut walking it (ABI 80)
+        self.drop_cut_naming([slot]);
         self.restore(slot, page)
     }
 

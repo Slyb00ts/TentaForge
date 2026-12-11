@@ -2344,6 +2344,23 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .count()
     }
 
+    /// **Whether a prompt whose passes are cut for the decoders waits** ([`FlowRuntime::note_cut_prompt_waits`]): the
+    /// backend cuts prompt passes and keeps a decode gap, the runtime writes prompt calls (the cut road's), and a seated
+    /// prompt still being written is past the cut line ([`tenta_schedule::planner::prompt_is_cut`]). Beside such a prompt
+    /// no round verifies: a verify round costs the prompt the time it adds over a plain step between every two of its
+    /// segments, so the prompt keeps the share of the card it has beside plain decoders.
+    fn cut_prompt_waits(&self, runtime: &R) -> bool {
+        self.rules.decode_gap.is_some()
+            && self.rules.prompt_cut.is_some()
+            && runtime.prefills_rows()
+            && self.seated.iter().any(|seat| {
+                seat.flight.is_generating()
+                    && seat.flight.prefill_remaining() > 0
+                    && seat.swapped_at.is_none()
+                    && tenta_schedule::planner::prompt_is_cut(&self.rules, seat.prompt.len())
+            })
+    }
+
     /// **Whether a prompt waits beside the decoding seats on a driver that mixes**: rounds mix, the backend writes
     /// batched prefills and a seat is still writing its prompt ([`Self::mixed_round`]'s own condition).
     fn mixes_beside_a_prompt(&self, runtime: &R) -> bool {
@@ -2407,6 +2424,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // The requests still writing their prompts wait for this round: a verify round's extra time
         // is theirs too.
         runtime.note_prompts_waiting(self.prompts_waiting());
+        runtime.note_cut_prompt_waits(self.cut_prompt_waits(runtime));
         runtime.note_next_call(self.next_call(runtime, &round));
         runtime.gate_round(Some(&slots));
         for (seat, pending) in round {
@@ -3296,6 +3314,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let mut ready = Vec::with_capacity(self.seated.len());
         // The drafts below are priced against the prompts waiting now.
         runtime.note_prompts_waiting(self.prompts_waiting());
+        runtime.note_cut_prompt_waits(self.cut_prompt_waits(runtime));
         // the steps gathered here ride the round's call undrafted: a draft would decline it
         runtime.note_round_rides(true);
         for seat in self.seated.iter().filter(|seat| seat.ready()) {

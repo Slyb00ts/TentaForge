@@ -2631,12 +2631,25 @@ const AMD_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
         points: &[(8, 0.49), (12, 0.57)],
     };
 
+/// **Qwen4-35B-A3B's DFlash 2 drafter on one R9700**: a measured row ([`tenta_serving::concurrent::DraftBreakEven`];
+/// HTTP, T = 0, measured 2026-12-11 on the served gate's own prices, alternated drafter-on and off servers). The gate's
+/// prices: at two seats a plain step 13.5 ms and a verify round of 13 drafted rows 27.9 ms, 2.07 plain steps, so a
+/// draft of six tokens a seat ties at a per-token acceptance of 0.52; at eight seats a plain step 18.0 ms and a warm
+/// verify round of three drafts a seat 43.3 ms, 2.41 plain steps, a tie at 0.67. Without the row 4, 6 and 8 clients of
+/// summaries (a pooled acceptance of 0.34) drafted their seats' opening rounds, fed the drafter until let go and served
+/// 0.96 to 0.98 times off, the gate choosing a plain step in every priced round.
+const AMD_ONE_CARD_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(2, 0.52), (8, 0.67)],
+    };
+
 /// **Where `backend`'s attached drafter stops paying, by card, drafter, target and cards**
 /// ([`tenta_serving::concurrent::BackendRules::draft_break_even`], the shared gate's break-even rule of 2026-12-10, as
 /// vLLM 0.34's batch-size schedule of speculative tokens): a measured row where one is measured, `None` elsewhere, where
 /// the gate decides as before. NVIDIA's row is Gemma 4 31B's DFlash drafter (a plain DFlash drafter over a target of
 /// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]); AMD's is the same drafter on one R9700
-/// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]).
+/// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]), and Qwen4-35B-A3B's DFlash 2
+/// drafter on one R9700 ([`AMD_ONE_CARD_QWEN4_DFLASH`]).
 fn draft_break_even(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -2649,6 +2662,11 @@ fn draft_break_even(
         (Backend::Nvidia, Some((8, 6)), 2) if gemma4_dflash => Some(NVIDIA_SM86_PAIR_GEMMA4_DFLASH),
         (Backend::Amd, _, 1) if gemma4_dflash => Some(AMD_ONE_CARD_GEMMA4_DFLASH),
         (Backend::Amd, _, 2) if gemma4_dflash => Some(AMD_PAIR_GEMMA4_DFLASH),
+        (Backend::Amd, _, 1)
+            if facts.drafter_attached && facts.shape.stream.stream_present != 0 =>
+        {
+            Some(AMD_ONE_CARD_QWEN4_DFLASH)
+        }
         _ => None,
     }
 }
@@ -2661,10 +2679,14 @@ fn draft_break_even(
 /// `evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`; Qwen4-35B-A3B:
 /// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`); and the Apple GPU, whose Stream program (Qwen4-35B-A3B)
 /// cuts a lone prompt pass the same way and whose every other engine runs the pass whole
-/// (`evidence/TF-P02-140/apple-prompt-pass-cut-20261210.md`). Elsewhere every pass runs whole, as before.
+/// (`evidence/TF-P02-140/apple-prompt-pass-cut-20261210.md`); and NVIDIA, whose `Stream` engine (Qwen4-35B-A3B) cuts a
+/// lone prompt pass with no drafter attached and whose every other engine runs the pass whole
+/// (`evidence/TF-P02-140/gb10-qwen4-prompt-pass-cut-20261211.md`). Elsewhere every pass runs whole, as before.
 pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
     match backend {
         Backend::Amd => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
         _ => None,
@@ -8082,7 +8104,8 @@ mod pass_rules_tests {
     /// **NVIDIA's row is today's**: its hybrid engine's mixed rounds declared in its proof's scope (an sm_86 card, one
     /// card, the exact plan, no drafter or tower) over the plugin's pass rows, its mixed pass feeding a drafter, its
     /// packed-call rows and rule as the plugin read them; the dense engine refused; a GB10 hybrid unproven; a pass that
-    /// cannot hold a chunk beside the riders off by name; no drafter table.
+    /// cannot hold a chunk beside the riders off by name; no drafter table; a prompt cut past 8,192 tokens (the Stream
+    /// engine's, ABI 80).
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn nvidia_declares_its_hybrid_in_its_scope() {
@@ -8115,7 +8138,7 @@ mod pass_rules_tests {
                 pass_cost: None,
                 chunk_run: false,
                 decode_gap: decode_gap(Backend::Nvidia),
-                prompt_cut: None,
+                prompt_cut: Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
                 draft_break_even: None,
             }
         );
@@ -8309,6 +8332,41 @@ mod pass_rules_tests {
             (&kinds, DrafterTable::DFlashBlock, 4),
             (&kinds, DrafterTable::None, 1),
             (&shape, DrafterTable::DFlashBlock, 1),
+        ] {
+            assert_eq!(row(shape, table, cards), None);
+        }
+    }
+
+    /// **AMD states Qwen4-35B-A3B's DFlash 2 break-even on one card alone** ([`draft_break_even`]): beside a routed-stream
+    /// target with its drafter whole on one card; none with no drafter, over two cards or beside a target without the
+    /// stream block.
+    ///
+    /// **Mutation caught:** the row stated beside a model with no drafter, over two cards, or beside the hybrid.
+    #[test]
+    fn amd_states_qwen4s_break_even_on_one_card() {
+        let shape = qwen38_27b();
+        let mut stream = shape;
+        stream.stream.stream_present = 1;
+        let row = |shape, table, cards| {
+            compose_pass_rules(
+                Backend::Amd,
+                PassFacts {
+                    cards,
+                    ..hybrid(shape, table)
+                },
+                fixed(),
+            )
+            .0
+            .draft_break_even
+        };
+        assert_eq!(
+            row(&stream, DrafterTable::DFlash { devices: 1 }, 1),
+            Some(AMD_ONE_CARD_QWEN4_DFLASH)
+        );
+        for (shape, table, cards) in [
+            (&stream, DrafterTable::None, 1),
+            (&stream, DrafterTable::DFlash { devices: 1 }, 2),
+            (&shape, DrafterTable::DFlash { devices: 1 }, 1),
         ] {
             assert_eq!(row(shape, table, cards), None);
         }

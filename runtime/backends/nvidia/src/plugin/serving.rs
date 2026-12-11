@@ -278,6 +278,35 @@ pub(crate) trait StepEngine {
     fn step_headless(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
         self.step(rows, per_seat)
     }
+    /// **Whether the engine may stop a lone prompt pass at a layer's end** (ABI 80, [`Self::step_prompt_cut`]): none
+    /// but the `Stream` engine with no drafter.
+    /// **Whether a prompt cut this engine holds walks `seat`** (ABI 80): its call goes on, the seat not prepared again.
+    fn walks_a_cut(&self, _seat: usize) -> bool {
+        false
+    }
+
+    fn cuts_prompt_passes(&self) -> bool {
+        false
+    }
+    /// **One seat's prompt chunk under a cut budget** (ABI 80), in passes of `pass_rows` as the uncut road runs it:
+    /// `true` where it stopped at a layer's end with nothing committed (the same call goes on from there), `false` where
+    /// it ran to its end, its last pass's head read where not `headless`. By default the passes run whole.
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    fn step_prompt_cut(
+        &mut self,
+        rows: &[StepRow],
+        pass_rows: usize,
+        headless: bool,
+        _budget: std::time::Duration,
+    ) -> Result<bool, EngineError> {
+        let passes = rows.len().div_ceil(pass_rows.max(1));
+        for (at, pass) in rows.chunks(pass_rows.max(1)).enumerate() {
+            self.step_prompt(pass, pass.len(), headless || at + 1 < passes)?;
+        }
+        Ok(false)
+    }
     /// Whether the engine can run runs of different lengths in one pass ([`Self::step_runs`]): a hybrid engine with
     /// no drafter attached (a drafter follows `step`'s rows only).
     fn mixed_pass(&self) -> bool {
@@ -2331,6 +2360,9 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// new promise past the card and cleared by its first step of one row; the staging windows go back once none is left
     /// ([`Self::settle_staging_windows`]).
     staging_prompts: std::collections::BTreeSet<usize>,
+    /// **The cut budget of the `prefill_rows` word being run** (ABI 80, ADR-0013 amendment of 2026-12-10): set around
+    /// the word's call, `None` for a word that carries none.
+    prompt_cut: Option<std::time::Duration>,
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -2415,6 +2447,7 @@ impl<E: StepEngine> ServedModel<E> {
             card_key: next_card_key(),
             scratch: None,
             staging_prompts: std::collections::BTreeSet::new(),
+            prompt_cut: None,
         })
     }
 

@@ -96,6 +96,8 @@ mod speech_tests;
 #[cfg(test)]
 mod stream_chunk_run_card_tests;
 #[cfg(test)]
+mod stream_cut_card_tests;
+#[cfg(test)]
 mod stream_dflash_card_tests;
 #[cfg(test)]
 mod tests;

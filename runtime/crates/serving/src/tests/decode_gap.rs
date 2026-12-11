@@ -714,3 +714,151 @@ fn prompts_seated_while_a_packed_slice_runs_alone_join_its_next_call() {
         );
     }
 }
+
+/// What [`drafting_beside_a_cut_prompt`] left: the answers by slot, the verify passes that carried a draft while the long
+/// prompt was being written and after it, and what the executor was told of the seats' drafting.
+struct CutBesideDrafts {
+    answers: Vec<(u32, Vec<u32>)>,
+    drafted_during: usize,
+    drafted_after: usize,
+    told: Vec<(u32, bool)>,
+    cuts: usize,
+}
+
+/// Two drafting requests (every draft accepted, rounds priced so drafts pay) decode on a scripted executor that verifies,
+/// then a prompt past the cut line (`prompt_cut` 100 tokens, so the fixture's 512-position window holds it) is seated
+/// beside them; its passes are cut into four segments while they wait. Run to the end with speculation `speculating`.
+fn drafting_beside_a_cut_prompt(speculating: bool) -> CutBesideDrafts {
+    use super::speculation_policy::{script, speculating_world};
+    let scripts = vec![script(0, 60), script(1, 60), script(2, 60)];
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![99; 3])
+        .pricing_rows(0.015)
+        .pricing_rounds(0.2)
+        .cutting_rounds(1)
+        .pausing_prefill(Duration::from_millis(20))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(4);
+    let mut world = speculating_world(steps, 3, 32, speculating);
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(50)),
+        prompt_cut: Some(100),
+        ..BackendRules::UNBATCHED
+    });
+    for _ in 0..2 {
+        world
+            .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+            .expect("a decoding request");
+    }
+    for _ in 0..4 {
+        world.advance().expect("the decoders step");
+    }
+    let long = ServingRequest::generation(
+        credential(),
+        MODEL,
+        vec![PromptTurn::of("user", &"Witaj ".repeat(60))],
+    );
+    world.seat(&long).expect("the long prompt, seat 2");
+    let drafted = |world: &ConcurrentWorld| {
+        world
+            .steps
+            .borrow()
+            .verify_passes
+            .iter()
+            .filter(|pass| pass.iter().any(|(_, _, tokens)| tokens.len() > 1))
+            .count()
+    };
+    let long_calls = |world: &ConcurrentWorld| {
+        world
+            .steps
+            .borrow()
+            .prefill_calls
+            .iter()
+            .flatten()
+            .filter(|call| call.0 == 2)
+            .count()
+    };
+    // (inside a turn the prompt's call comes before the round, so a pass of the turn that wrote the first call is beside
+    // the prompt and one of the turn that wrote the last is after it)
+    let (mut at_first, mut at_last, mut last_calls) = (None, 0, 0);
+    for _ in 0..100_000 {
+        let before = drafted(&world);
+        let turn = world.advance().expect("a turn");
+        let calls = long_calls(&world);
+        if calls > 0 && at_first.is_none() {
+            at_first = Some(before);
+        }
+        if calls > last_calls {
+            last_calls = calls;
+            at_last = before;
+        }
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<(u32, Vec<u32>)> = world
+        .serving
+        .take_answers()
+        .iter()
+        .map(|answer| (answer.slot().get(), answer.committed_tokens().to_vec()))
+        .collect();
+    answers.sort();
+    let steps = world.steps.borrow();
+    let total = steps
+        .verify_passes
+        .iter()
+        .filter(|pass| pass.iter().any(|(_, _, tokens)| tokens.len() > 1))
+        .count();
+    CutBesideDrafts {
+        answers,
+        drafted_during: at_last - at_first.unwrap_or(at_last),
+        drafted_after: total - at_last,
+        told: steps.drafting_told.clone(),
+        cuts: steps.cuts_answered,
+    }
+}
+
+/// **Beside a prompt whose passes are cut for the decoders no round verifies, and the decoders draft again once it is
+/// written** (ABI 80, 2026-12-11): a 10.6K prompt beside two drafting clients (Qwen4-35B-A3B with its DFlash 2 drafter on
+/// one R9700) ran its cut segments between verify rounds three times a chained plain step's cost, and its first token
+/// came 0.75 s after speculation off's. Here the long prompt's passes are cut, no verify pass carries a draft between its
+/// first and its last call, the executor is told each decoder drafts nothing and then drafts again, drafts carry on after
+/// the prompt, and every answer is speculation off's.
+///
+/// **Mutation caught.** Holding no seat beside the cut prompt (`hold_beside_a_cut_prompt` answering nothing, or the
+/// driver never telling the runtime one waits): the decoders draft between the segments and this fails.
+#[test]
+fn drafting_seats_step_plain_beside_a_cut_prompt_and_draft_again_after_it() {
+    let off = drafting_beside_a_cut_prompt(false);
+    let on = drafting_beside_a_cut_prompt(true);
+    assert!(on.cuts > 0, "the long prompt's passes were cut");
+    assert_eq!(on.answers.len(), 3);
+    assert_eq!(on.answers, off.answers, "speculation changed an answer");
+    assert_eq!(
+        on.drafted_during, 0,
+        "a decoder drafted beside the cut prompt"
+    );
+    assert!(
+        on.drafted_after > 0,
+        "the decoders drafted again after the prompt"
+    );
+    for slot in 0..2 {
+        let told: Vec<bool> = on
+            .told
+            .iter()
+            .filter(|(at, _)| *at == slot)
+            .map(|(_, drafts)| *drafts)
+            .collect();
+        assert!(
+            told.windows(2).any(|pair| pair == [false, true]),
+            "seat {slot} was held and released: {:?}",
+            on.told
+        );
+    }
+}

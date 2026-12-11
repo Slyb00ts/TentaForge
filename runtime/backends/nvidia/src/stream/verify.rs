@@ -382,6 +382,8 @@ impl NvidiaStreamEngine {
         if self.pages_missing(&seats) > self.free_pages() || new_shadows > self.free_shadows() {
             return Err(EngineError(NO_STATE_PAGE.into()));
         }
+        // a cut prompt pass walking a run's seat is given up (ABI 80), its shadow back before a run takes one
+        self.drop_cut_naming(seats.iter().copied());
         // the pages and shadows, taken now (admitted above)
         let mut entries = Vec::with_capacity(runs.len());
         let mut pending = Vec::with_capacity(long.len());

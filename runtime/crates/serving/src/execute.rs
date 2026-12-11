@@ -14505,6 +14505,9 @@ pub struct SpeculationCounts {
     /// **Seats the gate held undrafted past the drafter's break-even** ([`SpeculationTally::hold_past_break_even`]):
     /// each time a seat that had not drafted was held in a round past it.
     pub gate_undrafted: u64,
+    /// **Seats held plain beside a prompt whose passes are cut for the decoders**
+    /// ([`SpeculationTally::hold_beside_a_cut_prompt`]): each time a drafting seat was held.
+    pub gate_cut_held: u64,
     /// Asks the drafter answered with no proposal (its context unknown for the seat, or the AMD ring pool dry:
     /// the seat has no ring). Those requests draft by prompt lookup.
     pub drafter_empty: u64,
@@ -14553,6 +14556,7 @@ impl SpeculationCounts {
             gate_let_go: self.gate_let_go.saturating_sub(earlier.gate_let_go),
             gate_reprobes: self.gate_reprobes.saturating_sub(earlier.gate_reprobes),
             gate_undrafted: self.gate_undrafted.saturating_sub(earlier.gate_undrafted),
+            gate_cut_held: self.gate_cut_held.saturating_sub(earlier.gate_cut_held),
             drafter_empty: self.drafter_empty.saturating_sub(earlier.drafter_empty),
             lanes: self.lanes,
             lane_limited_rounds: self
@@ -14701,6 +14705,14 @@ pub(crate) struct SpeculationTally {
     seats_undrafted: RefCell<std::collections::HashSet<RequestSlotId>>,
     /// Seats held undrafted since the start ([`SpeculationCounts::gate_undrafted`]).
     gate_undrafted: std::cell::Cell<u64>,
+    /// **Whether a prompt whose passes are cut for the decoders waits for the round being gathered**
+    /// ([`FlowRuntime::note_cut_prompt_waits`]).
+    cut_prompt_waits: std::cell::Cell<bool>,
+    /// **The drafting seats held plain beside a cut prompt** ([`Self::hold_beside_a_cut_prompt`]): they draft nothing,
+    /// are priced as drafting nothing and ride the chain until no cut prompt waits.
+    seats_cut_held: RefCell<std::collections::HashSet<RequestSlotId>>,
+    /// Seats held beside a cut prompt since the start ([`SpeculationCounts::gate_cut_held`]).
+    gate_cut_held: std::cell::Cell<u64>,
     /// **The seats the table road holds to a plain step in the round being gathered** ([`Self::table_cut`]),
     /// cleared with every new round.
     table_plain_now: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -14833,6 +14845,9 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.seats_undrafted.try_borrow_mut() {
             seats.remove(&slot);
         }
+        if let Ok(mut seats) = tally.seats_cut_held.try_borrow_mut() {
+            seats.remove(&slot);
+        }
         if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
             if speculates {
                 drafting.insert(slot);
@@ -14872,6 +14887,9 @@ impl Drop for LiveSeat {
         if let Ok(mut seats) = self.0.seats_undrafted.try_borrow_mut() {
             seats.remove(&self.1);
         }
+        if let Ok(mut seats) = self.0.seats_cut_held.try_borrow_mut() {
+            seats.remove(&self.1);
+        }
         if let Ok(mut drafting) = self.0.drafting_seats.try_borrow_mut() {
             drafting.remove(&self.1);
         }
@@ -14903,6 +14921,7 @@ impl SpeculationTally {
             gate_let_go: self.gate_let_go.get(),
             gate_reprobes: self.gate_reprobes.get(),
             gate_undrafted: self.gate_undrafted.get(),
+            gate_cut_held: self.gate_cut_held.get(),
             lanes: self.lanes.get(),
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
@@ -15222,7 +15241,8 @@ impl SpeculationTally {
         kindly: bool,
         budget: impl FnOnce() -> Vec<usize>,
     ) -> Vec<RequestSlotId> {
-        if kindly && self.prompts_waiting.get() > 0 {
+        // (a round beside a cut prompt holds its seats plain whatever their drafts pay: it says nothing of them)
+        if (kindly && self.prompts_waiting.get() > 0) || self.cut_prompt_waits.get() {
             return Vec::new();
         }
         self.note_budgets(seats, &budget())
@@ -15333,6 +15353,71 @@ impl SpeculationTally {
     /// **Whether `slot` is held undrafted past the break-even** ([`Self::hold_past_break_even`]).
     fn undrafted(&self, slot: RequestSlotId) -> bool {
         self.seats_undrafted
+            .try_borrow()
+            .is_ok_and(|held| held.contains(&slot))
+    }
+
+    /// **The rule beside a prompt whose passes are cut for the decoders** (ABI 80, 2026-12-11): while one waits
+    /// ([`Self::cut_prompt_waits`]) every drafting seat of the round is held plain, so the round is a plain step on the
+    /// chain and the prompt's segments alternate with rounds of a plain step's cost, as beside decoders that do not
+    /// draft; once none waits every held seat drafts again. A 10.6K prompt beside two drafting clients on one R9700
+    /// (Qwen4-35B-A3B with its DFlash 2 drafter) ran its 24 ms segments between 27 ms verify rounds where speculation
+    /// off ran them between 9 ms chained steps: its first token 5.26 s against 4.51. Returns the seats held this round
+    /// and the seats released. T = 0 texts cannot move (a draft never changes a greedy text).
+    fn hold_beside_a_cut_prompt(
+        &self,
+        seats: &[RequestSlotId],
+    ) -> (Vec<RequestSlotId>, Vec<RequestSlotId>) {
+        let (mut held, mut released) = (Vec::new(), Vec::new());
+        let (Ok(mut cut_held), Ok(mut drafting)) = (
+            self.seats_cut_held.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+        ) else {
+            return (held, released);
+        };
+        if self.cut_prompt_waits.get() {
+            for &slot in seats {
+                if drafting.remove(&slot) {
+                    cut_held.insert(slot);
+                    held.push(slot);
+                }
+            }
+        } else {
+            for slot in cut_held.drain() {
+                drafting.insert(slot);
+                released.push(slot);
+            }
+            released.sort_unstable();
+        }
+        self.gate_cut_held
+            .set(self.gate_cut_held.get().saturating_add(held.len() as u64));
+        (held, released)
+    }
+
+    /// **Puts back a hold or a release the executor was not told of** ([`Self::hold_beside_a_cut_prompt`]'s answer, the
+    /// executor borrowed elsewhere): the next round decides again and tells it.
+    fn undo_cut_hold(&self, held: &[RequestSlotId], released: &[RequestSlotId]) {
+        let (Ok(mut cut_held), Ok(mut drafting)) = (
+            self.seats_cut_held.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+        ) else {
+            return;
+        };
+        for slot in held {
+            cut_held.remove(slot);
+            drafting.insert(*slot);
+        }
+        for slot in released {
+            drafting.remove(slot);
+            cut_held.insert(*slot);
+        }
+        self.gate_cut_held
+            .set(self.gate_cut_held.get().saturating_sub(held.len() as u64));
+    }
+
+    /// **Whether `slot` is held plain beside a cut prompt** ([`Self::hold_beside_a_cut_prompt`]).
+    fn cut_held(&self, slot: RequestSlotId) -> bool {
+        self.seats_cut_held
             .try_borrow()
             .is_ok_and(|held| held.contains(&slot))
     }
@@ -17856,11 +17941,18 @@ impl ExecutorBackend {
             if speculation.tally.let_go(self.slot) {
                 break 'draft Vec::new();
             }
+            // **nor a seat held plain beside a cut prompt** ([`SpeculationTally::hold_beside_a_cut_prompt`]): asked before
+            // the lone gate's unchain, which would take the seat off the chain the hold put it on
+            if speculation.tally.cut_held(self.slot) {
+                break 'draft Vec::new();
+            }
             let alone = speculation.tally.live.get() == 1;
             // **a seat whose plain steps rode the chain alone drafts again beside others** ([`Self::lone_chain`])
             if !alone {
                 speculation.tally.lone_acceptance_held.set(false);
-                self.lone_unchain(&speculation.tally);
+                if !self.lone_unchain(&speculation.tally) {
+                    break 'draft Vec::new();
+                }
             }
             // **nor does a lone seat its own gate holds plain to its end** ([`SpeculationTally::let_go_alone`]): the
             // executor is told first, so its plain steps chain (an executor borrowed elsewhere is told at a later position)
@@ -17911,8 +18003,8 @@ impl ExecutorBackend {
                         .lone
                         .try_borrow()
                         .is_ok_and(|lone| !lone.acceptance_probe_ahead(position));
-                if !held {
-                    self.lone_unchain(&speculation.tally);
+                if !held && !self.lone_unchain(&speculation.tally) {
+                    break 'draft Vec::new();
                 }
             }
             // **a seat steps plain where its round rides a prompt's call** (the ADR-0062 amendment of 2026-12-05): a draft
@@ -17964,6 +18056,11 @@ impl ExecutorBackend {
                 if speculation.asked.get() == Some((position, false)) {
                     speculation.asked.set(None);
                 }
+                break 'draft Vec::new();
+            }
+            // **a chained seat whose own price drafts again leaves the chain first** (the review of 84f72eccb, its M2: a
+            // seat held plain by a passing condition, prompts waiting beside it, drafts again once its price pays)
+            if !self.lone_unchain(&speculation.tally) {
                 break 'draft Vec::new();
             }
             if !matches!(speculation.asked.get(), Some((at, _)) if at == position) {
@@ -18233,15 +18330,20 @@ impl ExecutorBackend {
     }
 
     /// **The seat [`Self::lone_chain`] chained drafts again** (its gate drafts, a probe is due, or it is alone no more):
-    /// its executor is told ([`ModelStepExecutor::resume_drafting`], which settles its chained step first).
-    fn lone_unchain(&self, tally: &SpeculationTally) {
+    /// its executor is told ([`ModelStepExecutor::resume_drafting`], which settles its chained step first). Answers
+    /// whether the seat is off the chain now: an executor borrowed elsewhere is told at the next round, and until then
+    /// the seat proposes nothing (the review of 84f72eccb, its M3: a draft beside an executor that still reads the seat
+    /// as one that does not draft).
+    fn lone_unchain(&self, tally: &SpeculationTally) -> bool {
         if tally.lone_chained.get() != Some(self.slot) {
-            return;
+            return true;
         }
-        if let Ok(mut executor) = self.executor.try_borrow_mut() {
-            executor.resume_drafting(self.slot);
-            tally.lone_chained.set(None);
-        }
+        let Ok(mut executor) = self.executor.try_borrow_mut() else {
+            return false;
+        };
+        executor.resume_drafting(self.slot);
+        tally.lone_chained.set(None);
+        true
     }
 
     /// **Whether this request, alone and `length` positions long, steps plain** (`crate::lone_gate`): the executor's last
@@ -31434,6 +31536,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
         }
     }
 
+    fn note_cut_prompt_waits(&self, waits: bool) {
+        if let Some(tally) = &self.speculation {
+            tally.cut_prompt_waits.set(waits);
+        }
+    }
+
     fn note_next_call(&self, next: tenta_schedule::planner::NextCall) {
         if let Ok(mut executor) = self.executor.try_borrow_mut() {
             executor.note_next_call(next);
@@ -31476,6 +31584,23 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 }
                 for slot in released {
                     executor.resume_drafting(slot);
+                }
+            }
+            // **Beside a prompt whose passes are cut no seat drafts** ([`SpeculationTally::hold_beside_a_cut_prompt`]),
+            // decided as the break-even is: the executor is told, so the round rides the chain
+            let (held, released) = tally.hold_beside_a_cut_prompt(seats);
+            if !held.is_empty() || !released.is_empty() {
+                match self.executor.try_borrow_mut() {
+                    Ok(mut executor) => {
+                        for slot in held {
+                            executor.stop_drafting(slot);
+                        }
+                        for slot in released {
+                            executor.resume_drafting(slot);
+                        }
+                    }
+                    // an executor borrowed elsewhere is told at the next round: the seats are put back as they were
+                    Err(_) => tally.undo_cut_hold(&held, &released),
                 }
             }
         }
@@ -31701,9 +31826,11 @@ impl ExecutorFlowRuntime {
         // reference down to the held load, so a later fall to the break-even, 12 to 8, is no fall of its own, and the
         // seats it releases would be priced at the probe the heavier load left); a round of no seat holds none, and a
         // backend with no break-even row holds none
-        let held_round = tally.break_even.get().is_some()
-            && !seats.is_empty()
-            && seats.iter().all(|slot| tally.undrafted(*slot));
+        let held_round = !seats.is_empty()
+            && seats.iter().all(|slot| {
+                tally.cut_held(*slot)
+                    || (tally.break_even.get().is_some() && tally.undrafted(*slot))
+            });
         if tally.reprobe_due.get()
             && !held_round
             && let Ok(mut executor) = self.executor.try_borrow_mut()
