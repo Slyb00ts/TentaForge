@@ -28,9 +28,11 @@ ONNX Runtime:
 | Qwen 3.8 27B (MXFP4, NVFP4, Q4_K_M) | chat | ✅ | ✅ | ✅ | 🟡 |
 | Qwen 3.5 0.8B / 4B | chat | ✅ | ✅ | ✅ | 🟡 |
 | Bielik 7B / 11B | chat | ✅ | ✅ | ✅ | ✅ |
+| Gemma 4 31B, 12B, E4B, E2B (details below) | chat | ✅ | ✅ | ✅ | 🟡 |
+| Qwen4-35B-A3B (mixture of experts, sparse attention) | chat | ✅ | ✅ (DGX Spark) | ✅ | — |
 | OLMoE-1B-7B (mixture of experts) | chat | ✅ | — | — | — |
 | Qwen3-VL vision tower | image input | ✅ | ✅ | 🟡 | 🟡 |
-| DSpine, DFlash 2, MTP drafters | speculative decoding | ✅ | ✅ | ✅ | — |
+| DSpine, DFlash, DFlash 2, MTP drafters | speculative decoding | ✅ | ✅ | ✅ | — |
 | Nemotron Embed, EmbeddingGemma 2, Jina v5 | embeddings | ✅ | ✅ | ✅ | ✅ |
 | Nemotron Rerank, Qwen3-Reranker, jina-reranker-v3 | reranking | ✅ | 🟡 | ✅ | ✅ |
 | Polish reranker (`sdadas/polish-reranker-roberta-v3`, F32) | reranking | ✅ | ✅ | ✅ | ✅ |
@@ -42,6 +44,51 @@ ONNX Runtime:
 | MediaPipe palm detector and hand landmarks (ONNX, the OpenCV zoo exports) | palms with seven keypoints; a hand's 21 keypoints | 🟡 | — | — | ✅ |
 
 ✅ supported · 🟡 runs, not fully qualified yet · — not supported
+
+### Gemma 4 and Qwen4 by device
+
+| Model | AMD R9700 | RTX 3090 (`sm_86`) | RTX 4090 (`sm_89`) | DGX Spark (`sm_121a`) | Apple GPU | CPU |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Gemma 4 31B, QAT `Q4_0` GGUF | ✅ D | ✅ (one card), ✅ D (two cards) | — | ✅ D | ✅ D | 🟡 |
+| Gemma 4 31B, MXFP4 (`amd/gemma-4-31B-it-MXFP4`) | ✅ D | — (no FP4 unit) | — (no FP4 unit) | ✅ | — | — |
+| Gemma 4 31B, MLX 4-bit and 8-bit | — | — | — | ✅ | ✅ D | — |
+| Gemma 4 12B, QAT `Q4_0` GGUF | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
+| Gemma 4 E4B, QAT `Q4_0` GGUF | ✅ | 🟡 | ✅ | 🟡 | ✅ | 🟡 |
+| Gemma 4 E2B, QAT `Q4_0` GGUF | ✅ | ✅ | ✅ | 🟡 | ✅ | 🟡 |
+| Qwen4-35B-A3B, `Q4_K_M` GGUF (MLX 4-bit on the Apple GPU) | ✅ D | — | — | ✅ D | ✅ D | — |
+
+✅ D served with its speculative drafter, on by default (DFlash for Gemma 4 31B, DFlash 2 for Qwen4) · ✅ served ·
+🟡 runs, held to the reference output, not compared with another engine yet · — not yet. On the CPU, Gemma 4 is the
+reference the GPUs are checked against, not a tuned road.
+
+How each compares, measured over HTTP on the identical files with speculation off. A ratio above 1 means TentaForge
+is faster. Prompt ratios are times to the first token; decode ratios are tokens a second, the total over all clients
+where several decode at once.
+
+- **Gemma 4 31B `Q4_0`.** One R9700 against llama.cpp (Vulkan): prompt 2.1× at 2K, 1.8× at 32K and 1.9× at 128K; decode
+  1.03× at 2K, 1.09× at 32K and 1.24× at 128K; eight clients about 2×. DGX Spark against llama.cpp (CUDA): prompt 1.2×
+  at 2K to 1.6× at 120K; decode level to 1.05×. Apple GPU (M5 Max) against llama.cpp (Metal): prompt 1.14× to 1.26×
+  (2K to 32K); one client's decode 4.5 % behind, eight clients ahead.
+- **Gemma 4 31B MXFP4.** No other engine measured. On the DGX Spark it runs on the FP4 tensor cores: its prompt is
+  1.8× to 1.9× the `Q4_0` file's on the same machine, its decode level with it.
+- **Gemma 4 31B MLX.** DGX Spark against `mlx_lm` on MLX CUDA: prompt 1.26× to 1.47×, one client's decode 1.04× to
+  1.09×, eight clients 6× to 8×. Apple GPU against `mlx_lm`: prompt 12 % to 21 % behind; one client's decode level
+  (−2 % at 4-bit, +4 % at 8-bit); eight clients 4× to 5×.
+- **Gemma 4 12B.** One R9700 against llama.cpp: prompt 1.56× at 2K to 1.98× at 120K; one client's decode 4 % behind,
+  eight clients 1.8×. RTX 4090: prompt 1.07× to 1.63× up to 8K; one client's decode 3 % behind, 8 and 32 clients 1.4× to
+  2.2×. DGX Spark: prompt 1.19× to 1.30×; one client's decode 7 % behind, 8 and 32 clients level. Apple GPU: prompt
+  1.05× to 1.17×.
+- **Gemma 4 E4B.** One R9700 against llama.cpp: prompt 1.3× to 2.3× (2K to 128K); one client's decode level at 8K and
+  up to 1.1× at 128K; eight clients 1.5× to 1.7×. RTX 4090: prompt 1.06× to 1.79×; decode 1.09× for one client, 1.9× to
+  2.9× for 8 and 32. Apple GPU: prompt 1.12× to 1.20×; decode 1.03× for one client, 1.1× to 2.5× for 8 and 32.
+- **Gemma 4 E2B.** One R9700 against llama.cpp: prompt 1.28× to 2.4× (2K to 128K); one client's decode level to 1.2×
+  from 2K to 128K; eight clients 2.2× to 2.6×. RTX 3090: prompt 1.14× to 2.38× (2K to the whole 131K window). RTX
+  4090: prompt 1.03× to 2.21×; decode 1.23× for one client, 2.4× to 6× for 8 and 32. Apple GPU: prompt 1.24× to 1.35×.
+- **Qwen4-35B-A3B.** One R9700 against llama.cpp (Vulkan): prompt behind at 2K and 8K, level at 32K, 1.1× at 64K and
+  1.3× at 128K; one client's decode level or ahead; eight clients 1.8×. Its drafter decodes code 1.6× and arithmetic 2.6×
+  faster than without it. DGX Spark against llama.cpp (CUDA): prompt 1.09× to 1.19× (2K, 8K) and 1.03× at 120K; one
+  client's decode 1.04×, 8 and 32 clients 1.24× to 1.39×. Apple GPU: the drafter decodes code 1.9× and arithmetic 3.1×
+  faster than without it; a 128K prompt is behind oMLX's (45.5 s against 26.3 s).
 
 **Formats.** GGUF (every block, K-quant, IQ, MXFP4 and NVFP4 type), safetensors (sharded too), MLX
 (affine 2–8 bit) and ONNX (IR 1–14). A published release keeps its own encoding: MXFP4, NVFP4, FP8 and
@@ -181,8 +228,13 @@ tenta --model big=qwen38-27b-mxfp4.gguf@20GiB --model small=qwen35-0.8b.gguf@2Gi
 # Memory ceilings and an NVMe tier (idle sessions, and a request larger than GPU + RAM)
 tenta --model qwen38-27b-mxfp4.gguf serve --vram 80% --ram 32GiB --nvme 64GiB --nvme-dir /mnt/nvme/tenta
 
-# One request from the command line
-tenta --model qwen38-27b-mxfp4.gguf run --prompt "Explain RDNA4 in two sentences."
+# Speculation is on by default; serve the model alone, without its drafter
+tenta --model gemma-4-31B_q4_0-it.gguf serve --drafter off --speculation off
+
+# One request from the command line, framed by the model's own chat template, 128 tokens out
+# (`--text` replaces the synthetic prompt that `--prompt <n>` names)
+tenta --model gemma-4-E4B_q4_0-it.gguf run --prompt 1 --text "Explain RDNA4 in two sentences." \
+  --chat-template as-model-declares --framing none-added --predict 128
 ```
 
 `serve` prints an access token at startup (`tenta serve credential=<token>`) and listens on
