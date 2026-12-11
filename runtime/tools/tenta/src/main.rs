@@ -41,9 +41,9 @@ use tenta_serving::plugin::{PlacementLedgerRepr, PlacementReportRepr, WorkspaceP
 
 const USAGE: &str = "\
 tenta --version                 (the release this binary was built as)
-tenta --model <path> run        --prompt <tokens|ids> [--predict <n>]
+tenta --model <path> run        --prompt <tokens|ids> | --text <s> [--predict <n>]
                      [--max-output-tokens <n>]
-                     [--text <s> --framing <f> --chat-template <c>]
+                     [--framing <f> --chat-template <c>]
                      [--temperature <t>] [--top-p <p>] [--seed <n>]
                      [--response-format <s>]
                      [--devices <cards> --span tensor
@@ -113,10 +113,13 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
   --cpu-load <s>     the CPU pool's load signal: `system` (default, adapts to the machine's load)
                      or `ignore`
   --prompt <n>       a synthetic prompt of n tokens, or a comma-separated list of token ids
-  --text <s>         a text prompt, tokenized by the admitted model's own tokenizer; needs --framing
-  --framing <f>      which framing tokens step 5 adds: as-model-declares or none-added. `run` has no
-                     default: a model that declares no end-of-sequence framing refuses
-                     `as-model-declares`, and choosing for it is the guess chapter 40 forbids.
+  --text <s>         a text prompt, one user turn tokenized by the admitted model's own tokenizer, in
+                     place of --prompt. Given none of --framing, --chat-template and --reasoning, it
+                     is framed as `serve`'s requests are: none-added, the file's own chat template
+                     when it declares one; writing any one of them asks for --framing and
+                     --chat-template both
+  --framing <f>      which framing tokens step 5 adds: as-model-declares or none-added. A model
+                     that declares no end-of-sequence framing refuses `as-model-declares`.
                      `serve` given none of --framing, --chat-template and --reasoning detects the
                      usable set for a text model instead (none-added; the file's own chat template
                      when it declares one; <think>,</think> when that template spells both) and
@@ -133,8 +136,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      a declaration cannot cut a prompt that never opened one
   --chat-template <c>  where step 4 takes the shape of the prompt from: as-model-declares reads
                      `tokenizer.chat_template` out of the model file and renders it in the template
-                     sandbox; none sends the turns' content exactly as written. No default, for the
-                     same reason `--framing` has none. A different step from `--framing`: this one
+                     sandbox; none sends the turns' content exactly as written. Its default is the
+                     detection --text and `serve` share above. A different step from `--framing`: this one
                      decides the text, that one decides which tokens are added around it. The two
                      `as-model-declares` values together are refused — a rendered template already
                      carries the model's framing, so adding it again would write it twice
@@ -1878,7 +1881,7 @@ impl CachePositions {
 
     /// [`Self::one_shot`] where the backend's prompt pass is `pass` rows.
     fn one_shot_at(arguments: &Arguments, pass: usize) -> Self {
-        let prompt = arguments.prompt.tokens().len();
+        let prompt = one_shot_prompt_positions(arguments);
         let asked = serve::one_shot_output_tokens(arguments.predict);
         let reach = if one_shot_snapshot_points(arguments) > 0 && arguments.clients == 1 {
             tenta_serving::promise_for(prompt, asked, pass, 0).saturating_mul(2)
@@ -3253,6 +3256,20 @@ fn narrowing_note(declared: usize, served: ServedWindow) -> Option<String> {
 /// hold the window it admits them against.
 fn one_shot_cache_positions(arguments: &Arguments) -> CachePositions {
     CachePositions::one_shot(arguments)
+}
+
+/// **Positions a `--text` request's rendered prompt may take beyond its own bytes**: the chat template's turn around it
+/// (its markers, a default system turn) and the framing. A capacity bound of the one-shot window, cut before the model's
+/// tokenizer is open: a token of the text is at least one of its bytes, and the template's own words stay within this.
+const TEXT_TURN_POSITIONS: usize = 4096;
+
+/// **The prompt positions a one-shot command cuts its window for**: a `--text` request's bytes and its turn's
+/// [`TEXT_TURN_POSITIONS`] (its prompt is tokenized only once the model is open), else the `--prompt` tokens.
+fn one_shot_prompt_positions(arguments: &Arguments) -> usize {
+    match &arguments.text {
+        Some(text) => text.len().saturating_add(TEXT_TURN_POSITIONS),
+        None => arguments.prompt.tokens().len(),
+    }
 }
 
 /// **How many positions a `gate` cell cuts its cache for.**
@@ -4908,6 +4925,8 @@ where
         (None, Command::GateServing) if tensor_gate || image_gate || cycle_gate => {
             Some(Prompt::Ids(Vec::new()))
         }
+        // A text request's prompt is its `--text`, tokenized by the model's own tokenizer: it needs no count
+        (None, Command::Run) if parser.text.is_some() => Some(Prompt::Ids(Vec::new())),
         (Some(_), _) => None,
         (None, _) => return Err("--prompt is required".to_string()),
     };
@@ -8863,8 +8882,7 @@ fn run_through_the_entry(
     let framing = framing_of(arguments)?;
     let wrong_answers = session.wrong_answer_declaration()?;
     // The window the one request needs: its prompt, its continuation and the token the prompt decides.
-    let window = tokens
-        .len()
+    let window = one_shot_prompt_positions(arguments)
         .saturating_add(arguments.predict)
         .saturating_add(1);
     let served = resident_composition(session, arguments, window, "default")?.serve_asking(
@@ -9080,14 +9098,29 @@ fn score_a_sequence(
     Ok(())
 }
 
+/// **Whether a one-shot `--text` request takes the prompt shape `serve` detects**: none of `--framing`,
+/// `--chat-template` and `--reasoning` was written beside it, so it is framed as a server's request is (no added
+/// framing, the file's own chat template where it declares one: [`serve::DeclaredChatTemplate::Detected`]). Any one of
+/// the three written keeps the rules below exactly.
+fn text_detects_prompt_shape(arguments: &Arguments) -> bool {
+    arguments.text.is_some()
+        && arguments.framing.is_none()
+        && arguments.chat_template.is_none()
+        && arguments.reasoning.is_none()
+}
+
 /// Which framing step 5 adds for this run, refusing where nobody declared one.
 fn framing_of(arguments: &Arguments) -> io::Result<serve::DeclaredFraming> {
+    if text_detects_prompt_shape(arguments) {
+        return serve::DeclaredFraming::named("none-added")
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
     match (&arguments.text, &arguments.framing) {
         // A text prompt is tokenized by the model's own tokenizer, and the framing that tokenizer
-        // adds is a value chapter 40 requires somebody to have written. There is no default here
-        // and there is not going to be one: `qwen38-27b-Q4_K_M.gguf` declares no end-of-sequence
-        // framing, so `as-model-declares` refuses on it, and a binary that picked the other form
-        // for the operator would be answering a prompt nobody asked for.
+        // adds is a value chapter 40 requires somebody to have written. A text request that wrote
+        // none of the three flags takes `serve`'s detected shape above; one that wrote a chat
+        // template or a reasoning span but no framing is asked for it: `qwen38-27b-Q4_K_M.gguf`
+        // declares no end-of-sequence framing, so `as-model-declares` refuses on it.
         (Some(_), None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--text needs --framing: which framing tokens step 5 adds is a configuration value \
@@ -9110,9 +9143,10 @@ fn framing_of(arguments: &Arguments) -> io::Result<serve::DeclaredFraming> {
 /// **The same rule `framing_of` keeps, over the step above it.** A text prompt is one `user` turn
 /// of a conversation, and what a conversation looks like as text is the model's declaration —
 /// `tokenizer.chat_template`, 209 bytes in `bielik-7b-Q4_K_M.gguf` and 8 952 in
-/// `qwen38-27b-Q4_K_M.gguf`. Rendering it or not rendering it produces two different prompts, so
-/// this build picks neither for the operator: `--text` needs `--chat-template` exactly as it needs
-/// `--framing`.
+/// `qwen38-27b-Q4_K_M.gguf`. Rendering it or not rendering it produces two different prompts. A
+/// `--text` request that wrote none of the three flags is framed as `serve`'s requests are, the
+/// file's own template where it declares one ([`text_detects_prompt_shape`]); one that wrote any of
+/// them needs `--chat-template` exactly as it needs `--framing`.
 ///
 /// A `--prompt` of token identifiers is the other case and it is written as one: there is no
 /// conversation, nothing is tokenized, and `--chat-template` on it is refused rather than accepted
@@ -9138,6 +9172,9 @@ fn reasoning_of(arguments: &Arguments) -> io::Result<tenta_serving::ReasoningSpa
 
 fn chat_template_of(arguments: &Arguments) -> io::Result<serve::DeclaredChatTemplate> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if text_detects_prompt_shape(arguments) {
+        return Ok(serve::DeclaredChatTemplate::Detected);
+    }
     match (&arguments.text, &arguments.chat_template) {
         (Some(_), None) => Err(invalid(
             "--text needs --chat-template: whether the turn is rendered through the model's own \
@@ -20257,8 +20294,11 @@ fn execute(
     }
     let tokens = arguments.prompt.tokens();
     // A server has no prompt of its own; every other command answers exactly one and an empty one
-    // is a refusal rather than a run that decides nothing.
-    if tokens.is_empty() && !matches!(arguments.command, Command::Serve | Command::Agreement) {
+    // is a refusal rather than a run that decides nothing (a `--text` request's prompt is its text).
+    if tokens.is_empty()
+        && arguments.text.is_none()
+        && !matches!(arguments.command, Command::Serve | Command::Agreement)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a prompt holds at least one token",
@@ -37020,6 +37060,58 @@ fn one_budget_applies(",
     /// pairing.** The last assertion fails, and a deployment writing both would silently get two
     /// begin-of-sequence tokens.
     ///
+    /// **A `run --text` request needs no token count and no prompt-shape flags**: with none of `--framing`,
+    /// `--chat-template` and `--reasoning` written it is framed as `serve`'s requests are (no added framing, the file's
+    /// own chat template where it declares one), and its window is cut for its text's bytes and a turn around them, not
+    /// for a `--prompt` it no longer needs. Writing a reasoning span alone keeps the old rule: it asks for both flags.
+    #[test]
+    fn a_text_request_needs_no_prompt_and_takes_the_detected_shape() {
+        let text = parsed_arguments(words(&[
+            "--model",
+            "/dev/null",
+            "run",
+            "--text",
+            "Explain RDNA4 in two sentences.",
+        ]))
+        .expect("a text request parses without --prompt");
+        assert!(text.prompt.tokens().is_empty());
+        assert!(text_detects_prompt_shape(&text));
+        assert_eq!(
+            framing_of(&text).expect("the detected framing").framing(),
+            serve::DeclaredFraming::named("none-added")
+                .expect("a framing")
+                .framing()
+        );
+        assert_eq!(
+            chat_template_of(&text).expect("the detected template"),
+            serve::DeclaredChatTemplate::Detected
+        );
+        assert_eq!(
+            one_shot_prompt_positions(&text),
+            "Explain RDNA4 in two sentences.".len() + TEXT_TURN_POSITIONS
+        );
+
+        // A reasoning span written alone is a declaration: the text then needs both flags, as before.
+        let declared = parsed_arguments(words(&[
+            "--model",
+            "/dev/null",
+            "run",
+            "--text",
+            "witaj",
+            "--reasoning",
+            "none",
+        ]))
+        .expect("the words parse");
+        assert!(!text_detects_prompt_shape(&declared));
+        assert!(framing_of(&declared).is_err());
+
+        // Without a text, `run` still needs its prompt.
+        let bare = parsed_arguments(words(&["--model", "/dev/null", "run"]))
+            .err()
+            .expect("a run with neither --prompt nor --text");
+        assert!(bare.contains("--prompt is required"), "{bare}");
+    }
+
     /// **Mutation, `main.rs`: give `chat_template_of`'s `(Some(_), None)` arm a value instead of a
     /// refusal.** The first assertion fails.
     #[test]

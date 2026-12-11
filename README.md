@@ -232,9 +232,7 @@ tenta --model qwen38-27b-mxfp4.gguf serve --vram 80% --ram 32GiB --nvme 64GiB --
 tenta --model gemma-4-31B_q4_0-it.gguf serve --drafter off --speculation off
 
 # One request from the command line, framed by the model's own chat template, 128 tokens out
-# (`--text` replaces the synthetic prompt that `--prompt <n>` names)
-tenta --model gemma-4-E4B_q4_0-it.gguf run --prompt 1 --text "Explain RDNA4 in two sentences." \
-  --chat-template as-model-declares --framing none-added --predict 128
+tenta --model gemma-4-E4B_q4_0-it.gguf run --text "Explain RDNA4 in two sentences." --predict 128
 ```
 
 `serve` prints an access token at startup (`tenta serve credential=<token>`) and listens on
