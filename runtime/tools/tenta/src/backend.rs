@@ -3541,6 +3541,22 @@ pub(crate) fn drafter_device_bytes(
 /// **What each card of a tensor group of `ranks` holds of a drafter split over the group's cards**
 /// (TF-P02-104 S4, `--drafter-split group`), in rank order: the AMD DSpine drafter's rank shares, the last
 /// rank also the whole drafter it is lent. `None` for a backend or drafter that is never split.
+/// **Where a served model's drafter would attach** ([`serving_drafters`]): the model whole on one card, an in-process
+/// tensor group of cards, or neither (a span by layers, a member).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrafterPlace {
+    OneCard,
+    TensorGroup,
+    Elsewhere,
+}
+
+impl DrafterPlace {
+    /// Whether the model is whole on one card or a tensor group of cards (no span by layers, no member).
+    pub(crate) const fn hosted(self) -> bool {
+        !matches!(self, Self::Elsewhere)
+    }
+}
+
 /// **The drafters a serving command prefers on `backend`, best first** (TF-P02-104 S4, the owner's strategy
 /// of choosing the best matching drafter): DSpine ([`tenta_serving::dflash::SERVING_DSPINE`]) where the backend
 /// runs it ([`runs_drafter_kind`]: the Apple GPU since its port's slice A4; AMD runs it but prefers DFlash 2 since
@@ -3551,13 +3567,15 @@ pub(crate) fn drafter_device_bytes(
 /// it (none: a command of several models or a file whose header does not read): where the backend's DSpine drafter
 /// cannot draft for it
 /// ([`drafts_for_target`], AMD and the frozen Q4_K_M's `Q6_K` head) the list is DFlash 2 alone, so the plan, the slot count
-/// and the start line count the drafter that attaches. `hosted` says the model is whole on one card or a tensor group of
-/// cards (no span by layers, no member): NVIDIA lists Gemma 4's drafter only there ([`nvidia_hosts_gemma4_drafter`]).
+/// and the start line count the drafter that attaches. `host` says where the drafter would attach ([`DrafterPlace`]): NVIDIA
+/// lists Gemma 4's drafter only on one card or a tensor group ([`nvidia_hosts_gemma4_drafter`]), AMD Qwen4's on one card
+/// alone.
 pub(crate) fn serving_drafters(
     backend: Backend,
     targets: &[tenta_serving::dflash::DraftTarget],
-    hosted: bool,
+    host: DrafterPlace,
 ) -> &'static [&'static str] {
+    let hosted = host.hosted();
     use tenta_serving::dflash::{DrafterKind, SERVING_DEFAULT, SERVING_DSPINE};
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     use tenta_serving::dflash::{SERVING_BIELIK_DFLASH, SERVING_DSPINE_STOCK};
@@ -3579,10 +3597,11 @@ pub(crate) fn serving_drafters(
     // landed): on one R9700 it is level with DSpine at 32 clients and 25 % and 23 % faster at 8 and 1
     // (`evidence/TF-P02-104/adaptive-verification-amd-20261209.md`); DSpine stays the operator's `--drafter-id`.
     // **Qwen4 35B-A3B drafts with its DFlash 2 drafter beside the mixed engine's routed stream** (TF-P02-140), which
-    // hosts it whole on one card (`hosted`: a span by layers or a member attaches none, and a tensor group's attach is
-    // refused by name); the catalogue matches each drafter to its own classes alone
+    // hosts it whole on one card alone (`DrafterPlace::OneCard`: a span by layers or a member attaches none, and a tensor
+    // group's attach is refused by name, so a group neither loads nor plans it); the catalogue matches each drafter to its
+    // own classes alone
     if backend == Backend::Amd {
-        return if hosted {
+        return if host == DrafterPlace::OneCard {
             &[
                 tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
                 tenta_serving::dflash::SERVING_QWEN4_DFLASH,
@@ -6377,32 +6396,41 @@ pub(crate) mod drafter_sizing_tests {
     }
 
     /// **AMD offers Qwen4 35B-A3B's DFlash 2 drafter where the mixed engine hosts it, and prices it as the engine
-    /// holds it** (TF-P02-140): listed for a model hosted on one card and for no span or member; a drafting seat asks
-    /// its ring's extents (ten arenas over the three extents a ring of 136 blocks reaches, each extent charged a 2 MiB
-    /// granule), not the hybrid engine's ring; a snapshot page carries none of its context; and its fixed part is the
+    /// holds it** (TF-P02-140): listed for a model hosted on one card and for no tensor group, span or member; a drafting seat asks
+    /// its ring at its real size (ten arenas of 136 blocks of 16 rows of 256 halves, 11,141,120 bytes: the rings' pool is
+    /// backed in extents of a whole granule each, so a ring is charged what it holds), not the hybrid engine's ring; a snapshot page carries none of its context; and its fixed part is the
     /// backend's answer through the shared tables (`capability::dflash_drafter_one_budget_bytes`).
     ///
-    /// **Mutation caught:** the drafter left out of AMD's list or listed for a span; the seat's record taken from the
+    /// **Mutation caught:** the drafter left out of AMD's list or listed for a span or a tensor group; the seat's record taken from the
     /// hybrid drafter's ring; a snapshot section planned for it.
     #[test]
     fn amd_offers_and_prices_the_qwen4_drafter() {
         let shape = qwen4_dflash2();
         assert!(
-            serving_drafters(Backend::Amd, &[], true)
+            serving_drafters(Backend::Amd, &[], DrafterPlace::OneCard)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
         assert!(
-            !serving_drafters(Backend::Amd, &[], false)
+            !serving_drafters(Backend::Amd, &[], DrafterPlace::Elsewhere)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
-        for hosted in [false, true] {
+        // nor for an in-process tensor group, whose attach the mixed engine refuses: it is neither loaded nor planned
+        assert!(
+            !serving_drafters(Backend::Amd, &[], DrafterPlace::TensorGroup)
+                .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
+        );
+        for hosted in [
+            DrafterPlace::Elsewhere,
+            DrafterPlace::TensorGroup,
+            DrafterPlace::OneCard,
+        ] {
             assert!(
                 serving_drafters(Backend::Amd, &[], hosted)
                     .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
             );
         }
         let record = drafter_seat_record_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape), None);
-        assert_eq!(record, Some(vec![10 * 3 * (2 << 20)]));
+        assert_eq!(record, Some(vec![10 * 136 * 16 * 256 * 2]));
         assert_eq!(
             drafter_snapshot_section_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape)),
             0
@@ -8310,26 +8338,30 @@ mod pass_rules_tests {
             Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
         );
         assert!(
-            serving_drafters(Backend::Nvidia, &[], true)
+            serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)
                 .first()
                 .is_some_and(|id| *id == tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
         );
         // a span by layers or a member attaches none (one card and a tensor group are `true` above)
         assert!(
-            !serving_drafters(Backend::Nvidia, &[], false)
+            !serving_drafters(Backend::Nvidia, &[], DrafterPlace::Elsewhere)
                 .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
         );
         // the `Stream` engine's Qwen4 drafter is listed on one card alone too (TF-P02-140)
         assert!(
-            serving_drafters(Backend::Nvidia, &[], true)
+            serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
         assert!(
-            !serving_drafters(Backend::Nvidia, &[], false)
+            !serving_drafters(Backend::Nvidia, &[], DrafterPlace::Elsewhere)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
         // AMD lists Gemma 4's drafter whatever the composition (its own test pins Qwen4's, TF-P02-140)
-        for hosted in [false, true] {
+        for hosted in [
+            DrafterPlace::Elsewhere,
+            DrafterPlace::TensorGroup,
+            DrafterPlace::OneCard,
+        ] {
             assert!(
                 serving_drafters(Backend::Amd, &[], hosted)
                     .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)

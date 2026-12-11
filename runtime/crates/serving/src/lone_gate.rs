@@ -46,6 +46,12 @@ pub(crate) struct LoneRoundSample {
 pub(crate) const LONE_FIRST_VERIFY_ROUNDS: u32 = 3;
 /// Plain steps a measure of the plain price takes.
 pub(crate) const LONE_PLAIN_ROUNDS: u32 = 2;
+/// **Plain steps a measure takes before it reads one** (2026-12-11): the first plain step after a verify round carries
+/// that round's commit (a recurrent seat's commit replays its kept rows on the device), and the first steps of a chain
+/// (a measure's steps ride it where the seat's executor chains, [`LoneGate::plain_run`]) start it. Qwen4-35B-A3B on one
+/// R9700 read 11.1 ms for that step and 9.5 for the next, so a measure of two read 10.3 ms where a plain step of the
+/// request chained costs 8.6, and its prose answer drafted at 109 t/s against 116 with speculation off.
+pub(crate) const LONE_PLAIN_SKIP: u32 = 1;
 /// **A plain price holds while the request is within an eighth of the length it was measured at** (a plain step's
 /// cost grows with the length its attention reads).
 pub(crate) const LONE_PLAIN_REACH: u64 = 8;
@@ -67,7 +73,7 @@ pub(crate) const LONE_REPROBE_PLAIN: u32 = 8;
 /// request stays plain to its end.
 pub(crate) const LONE_REPROBES: u32 = 2;
 const _: () = assert!(
-    ((1 + LONE_PLAIN_ROUNDS + LONE_REPROBE_PLAIN + 1) as usize)
+    ((1 + LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS + LONE_REPROBE_PLAIN + 1) as usize)
         < tenta_pool_runtime::draft_contexts::DRAFT_BLOCK
 );
 
@@ -88,9 +94,10 @@ pub(crate) struct LoneGate {
     verify: (f64, f64),
     /// Warm verify rounds read in this run.
     verify_rounds: u32,
-    /// Plain samples read since the last measure was asked, and those it still waits for.
+    /// Plain samples read since the last measure was asked, those it still waits for, and those it passes over first.
     plain_fresh: u32,
     measuring: u32,
+    skipping: u32,
     /// Plain steps still to take for a measure.
     plain_wanted: u32,
     /// The length the last decision was made at, and what it was (a round is asked of more than once).
@@ -106,6 +113,8 @@ pub(crate) struct LoneGate {
     acceptance_probes: u32,
     /// The position last asked of [`Self::acceptance_probe`] and its answer (a position is asked more than once).
     asked_probe: Option<(u64, bool)>,
+    /// **The seat's acceptance holds it plain past its last probe** ([`Self::settled_plain`]).
+    acceptance_spent: bool,
 }
 
 impl LoneGate {
@@ -136,10 +145,12 @@ impl LoneGate {
         }
         let due = if own_plain {
             let since = *self.last_proposed.get_or_insert(position);
-            position >= since + u64::from(LONE_REPROBE_PLAIN)
-                && self.acceptance_probes < LONE_REPROBES
+            let waited = position >= since + u64::from(LONE_REPROBE_PLAIN);
+            self.acceptance_spent = waited && self.acceptance_probes >= LONE_REPROBES;
+            waited && self.acceptance_probes < LONE_REPROBES
         } else {
             self.acceptance_probes = 0;
+            self.acceptance_spent = false;
             false
         };
         self.asked_probe = Some((position, due));
@@ -153,6 +164,32 @@ impl LoneGate {
             self.acceptance_probes = self.acceptance_probes.saturating_add(1);
         }
         self.last_proposed = Some(position);
+    }
+
+    /// **Whether the request steps plain to its end** (2026-12-11): judged plain by time past its last probe, or held by
+    /// its acceptance past its last acceptance probe. Such a request is the gate's to let go (`SpeculationTally`'s
+    /// `let_go_alone`), so on a model whose seats cannot rewind its plain steps ride the chained greedy step as a request
+    /// that never drafted does: held plain but unchained, Qwen4-35B-A3B's prose answer on one R9700 decoded at 106 t/s
+    /// against 113 with speculation off.
+    pub(crate) const fn settled_plain(&self) -> bool {
+        (self.held_plain && self.reprobes >= LONE_REPROBES) || self.acceptance_spent
+    }
+
+    /// **Whether the request steps plain past the step it is asked of**, so its executor may chain its plain steps as a
+    /// request that does not draft (2026-12-11, `SpeculationTally`'s `lone_chained`): a measure of the plain price under way
+    /// (it then measures the plain step the request would take if let go, chained where the seat chains), or a request
+    /// judged plain until its next probe.
+    pub(crate) const fn plain_run(&self) -> bool {
+        self.plain_wanted > 0 || self.held_plain
+    }
+
+    /// **Whether a seat its acceptance holds plain would probe at `position`**, asking nothing (a seat whose plain steps
+    /// chain is told it drafts again before the probe's position is gathered, [`Self::acceptance_probe`]).
+    pub(crate) fn acceptance_probe_ahead(&self, position: u64) -> bool {
+        self.last_proposed.is_some_and(|since| {
+            position >= since + u64::from(LONE_REPROBE_PLAIN)
+                && self.acceptance_probes < LONE_REPROBES
+        })
     }
 
     /// Whether the run was judged plain.
@@ -201,6 +238,9 @@ impl LoneGate {
                 );
                 self.verify_rounds = self.verify_rounds.saturating_add(1);
             }
+        } else if self.skipping > 0 {
+            // (the measure's first steps, passed over: [`LONE_PLAIN_SKIP`])
+            self.skipping -= 1;
         } else if self.measuring > 0 {
             // (only the plain steps a measure asked for, at the length it was asked at)
             self.measuring -= 1;
@@ -263,7 +303,8 @@ impl LoneGate {
         {
             return false;
         }
-        self.plain_wanted = LONE_PLAIN_ROUNDS - 1;
+        self.plain_wanted = LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS - 1;
+        self.skipping = LONE_PLAIN_SKIP;
         self.measuring = LONE_PLAIN_ROUNDS;
         self.plain_fresh = 0;
         self.plain = (0.0, 0.0);
@@ -345,7 +386,7 @@ mod tests {
         assert!(!gate.held_plain());
         let plain = run(&mut gate, 2_000, (0.022, 0.030, 2), 256);
         assert!(!gate.held_plain());
-        assert_eq!(plain, u64::from(LONE_PLAIN_ROUNDS));
+        assert_eq!(plain, u64::from(LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS));
         // the next request at that length or longer drafts without a measure: a plain step costs no less there
         gate.reset();
         assert_eq!(run(&mut gate, 3_000, (0.022, 0.030, 2), 256), 0);
@@ -353,7 +394,7 @@ mod tests {
         gate.reset();
         assert_eq!(
             run(&mut gate, 1_000, (0.020, 0.030, 2), 256),
-            u64::from(LONE_PLAIN_ROUNDS)
+            u64::from(LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS)
         );
         // a long one whose verify a token costs more than the floor measures, and loses
         gate.reset();
@@ -429,11 +470,11 @@ mod tests {
         assert!(!gate.held_plain());
         assert_eq!(gate.reprobes, 0, "never judged plain");
         assert!(
-            most <= LONE_PLAIN_ROUNDS,
+            most <= LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS,
             "only measures: {most} plain in a row"
         );
         assert!(
-            plain <= 4 * u64::from(LONE_PLAIN_ROUNDS),
+            plain <= 4 * u64::from(LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS),
             "{plain} plain steps"
         );
         // the 3090's opening of the same answer: 1 of 15, then 0, 0, 2, 0 drafted tokens accepted, climbing from its
@@ -465,8 +506,10 @@ mod tests {
         let (plain, most) = run_trace(&mut losing, 112_274, 0.0408, 0.088, &[2; 64]);
         assert!(losing.held_plain());
         assert_eq!(losing.reprobes, LONE_REPROBES);
+        // past its last probe the request is the gate's to let go (its plain steps chain)
+        assert!(losing.settled_plain());
         assert!(
-            most <= LONE_REPROBE_PLAIN + 1 + LONE_PLAIN_ROUNDS,
+            most <= LONE_REPROBE_PLAIN + 1 + LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS,
             "{most} plain in a row"
         );
         // judged, probed twice (each judged on its own rounds), then plain: the drafts it ran are its rounds and probes'
@@ -477,6 +520,7 @@ mod tests {
         run_trace(&mut turned, 2_000, 0.088, 0.134, &tokens);
         assert!(!turned.held_plain());
         assert_eq!(turned.reprobes, 1, "one probe, then drafting");
+        assert!(!turned.settled_plain());
     }
 
     /// **A seat its acceptance holds plain probes on the gate's schedule**: [`LONE_REPROBE_PLAIN`] positions after the
@@ -485,8 +529,8 @@ mod tests {
     /// price drafting again gives its probes back.
     ///
     /// **Mutation caught:** the wait counted from the first ask instead of the last proposal, a probe spent by an answer
-    /// whose draft was never proposed, a probe spent twice by one position's two proposals, no bound, or a bound never
-    /// given back.
+    /// whose draft was never proposed, a probe spent twice by one position's two proposals, no bound, a bound never
+    /// given back, or a seat settled plain before its last probe's wait ran out (or still settled once it drafts).
     #[test]
     fn a_request_its_acceptance_holds_probes_on_the_gates_schedule() {
         let mut gate = LoneGate::default();
@@ -517,13 +561,19 @@ mod tests {
         assert!(gate.acceptance_probe(second, true));
         gate.proposed(second);
         assert_eq!(gate.acceptance_probes, LONE_REPROBES);
-        // past its bound: plain to its end
+        // past its bound: plain to its end, settled (let go) once the wait after its last probe ran out
         for position in second + 1..second + 4 * wait {
             assert!(!gate.acceptance_probe(position, true), "{position}");
+            assert_eq!(
+                gate.settled_plain(),
+                position >= second + wait,
+                "{position}"
+            );
         }
         // its own price drafts again: the probes are given back
         let back = second + 4 * wait;
         assert!(!gate.acceptance_probe(back, false));
+        assert!(!gate.settled_plain());
         gate.proposed(back);
         assert_eq!(gate.acceptance_probes, 0);
         assert!(!gate.acceptance_probe(back + wait - 1, true));

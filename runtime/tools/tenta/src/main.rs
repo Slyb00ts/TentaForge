@@ -11797,7 +11797,13 @@ fn serving_preference(arguments: &Arguments) -> Option<&'static [&'static str]> 
         backend::serving_drafters(
             arguments.backend,
             &served_file_targets(arguments),
-            !spans_cards(arguments) || in_process_tensor_group(arguments),
+            if !spans_cards(arguments) {
+                backend::DrafterPlace::OneCard
+            } else if in_process_tensor_group(arguments) {
+                backend::DrafterPlace::TensorGroup
+            } else {
+                backend::DrafterPlace::Elsewhere
+            },
         )
     })
 }

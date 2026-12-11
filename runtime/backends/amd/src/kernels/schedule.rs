@@ -17707,10 +17707,12 @@ impl ScheduleEngine {
         drop(records);
         // the shared drafter's context extents no block or ring holds (records of `P`, as Gemma 4's are on the dense
         // engine)
-        self.give_back_shared_drafter_extents()?;
+        // (both are given back, the first error answered)
+        let drafter = self.give_back_shared_drafter_extents();
         // the records given back settle once the card has retired them (a give-back of no slot)
         let context = self.runner.context().clone();
-        self.working.state_records.give_back(&context, &[])
+        let records = self.working.state_records.give_back(&context, &[]);
+        drafter.map(|_| ()).and(records)
     }
 
     /// **[`Self::give_back_spare_records`] of the state records alone**, the drafter's spare rings
@@ -20498,6 +20500,9 @@ impl ScheduleEngine {
         pass_width_admitted(count)?;
         self.weights.begin_pass()?;
         let mut reached_card = false;
+        // **The shared drafter is fed only while a seat of the pass feeds it** (`schedule::shared_drafter`, the shared
+        // idle rule): a pass whose every seat stopped copies no tap and appends nothing
+        let shared_feeding = self.shared_drafter_feeds_pass(pass, real);
         // **The drafter's context follows every pass that writes target keys** (TF-P02-021): the
         // rows each captured layer leaves are projected as the pass goes, and appended after it.
         //
@@ -20825,12 +20830,14 @@ impl ScheduleEngine {
                     Ok(read) => {
                         plan.extend(read);
                         // the shared drafter's tap of the layer before (`schedule::shared_drafter`)
-                        plan.extend(self.shared_drafter_tap(
-                            index,
-                            count,
-                            work.core.normed.va(),
-                            segment.is_some(),
-                        ));
+                        if shared_feeding {
+                            plan.extend(self.shared_drafter_tap(
+                                index,
+                                count,
+                                work.core.normed.va(),
+                                segment.is_some(),
+                            ));
+                        }
                     }
                     Err(error) => {
                         if reached_card {
@@ -23252,7 +23259,7 @@ impl ScheduleEngine {
         plan.extend(drafter_tail);
         // the shared drafter's append of the pass's rows, a cut pass's at its last segment (`schedule::shared_drafter`)
         if encode.is_none() && !cutting {
-            plan.extend(self.shared_drafter_append(pass, real, segment.is_some()));
+            plan.extend(self.shared_drafter_append(pass, real, segment.is_some(), shared_feeding));
         }
         if let Some(w4a8) = self.w4a8.as_ref() {
             w4a8_rewrite(&mut plan, &w4a8.targets());
@@ -23490,6 +23497,10 @@ impl ScheduleEngine {
         }
         if segment.is_some() && submitted.is_err() {
             self.pass_cut = None;
+        }
+        // (the shared drafter's seats count their idle passes as the hybrid drafter's do, a cut pass at its last segment)
+        if self.shared_drafter.is_some() && submitted.is_ok() && !cutting && encode.is_none() {
+            self.shared_drafter_note_pass(pass, real);
         }
         if let Some(drafter) = self.drafter.as_deref_mut() {
             if submitted.is_ok() {

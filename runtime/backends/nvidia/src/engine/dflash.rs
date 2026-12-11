@@ -3417,11 +3417,7 @@ pub fn shared_dflash_device_bytes(
 /// seat, `ring_count`), in whole map granules of `granule`; `None` for a shape with a full layer.
 #[must_use]
 pub fn shared_dflash_seat_record_bytes(shape: &DFlashShape, granule: u64) -> Option<u64> {
-    use tenta_pool_runtime::draft_contexts::ring_bytes;
-    if !shape.every_layer_slides() {
-        return None;
-    }
-    let bytes = (shape.layers * 2 * ring_bytes(shape.kv_width())) as u64;
+    let bytes = tenta_pool_runtime::draft_contexts::shared_drafter_seat_record_bytes(shape)?;
     let granule = granule.max(1);
     Some(bytes.div_ceil(granule) * granule)
 }

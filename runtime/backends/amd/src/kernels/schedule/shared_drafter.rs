@@ -103,6 +103,7 @@ impl ScheduleEngine {
     /// it drops).
     pub(crate) fn detach_shared_drafter(&mut self) -> Option<Box<Gemma4Drafter>> {
         let drafter = self.shared_drafter.take()?;
+        self.group_drafts = false;
         if let Err(error) = self
             .runner
             .finish_pending()
@@ -150,14 +151,25 @@ impl ScheduleEngine {
         pass: Pass<'_>,
         real: usize,
         cut: bool,
+        feeding: bool,
     ) -> Vec<Dispatch> {
+        // **a seat that stopped feeding lets its context go** (the shared idle rule, [`Self::shared_drafter_feeds`]): it
+        // appends nothing more and drafts nothing until a run from position zero starts it again
+        let (runs, unfed): (Vec<(usize, usize, usize, usize)>, Vec<_>) = drafter_runs(pass, real)
+            .into_iter()
+            .map(|run| (run.seat, run.first, run.length, run.row))
+            .partition(|&(seat, first, ..)| feeding && self.shared_drafter_feeds(seat, first));
         let Some(drafter) = self.shared_drafter.as_deref_mut() else {
             return Vec::new();
         };
-        let runs: Vec<(usize, usize, usize, usize)> = drafter_runs(pass, real)
-            .into_iter()
-            .map(|run| (run.seat, run.first, run.length, run.row))
-            .collect();
+        for (seat, ..) in unfed {
+            if drafter.held(seat).is_some() {
+                drafter.release(seat);
+            }
+        }
+        if runs.is_empty() {
+            return Vec::new();
+        }
         // (no tap was copied for a pass past the capture: its seats' contexts cannot continue)
         if !drafter.captures_pass(real) {
             for (seat, ..) in runs {
@@ -177,6 +189,42 @@ impl ScheduleEngine {
         }
     }
 
+    /// **Whether `seat`'s run from `first` feeds the shared drafter** (the shared idle rule,
+    /// `draft_contexts::feeds_drafter`, as the hybrid drafter's and Gemma 4's): a run from position zero starts a context,
+    /// and any other continues one only while the seat holds it and has not gone `DRAFTER_IDLE_PASSES` decode passes
+    /// without asking a draft (a seat the host's gate holds plain or let go). `false` with no drafter.
+    pub(super) fn shared_drafter_feeds(&self, seat: usize, first: usize) -> bool {
+        self.shared_drafter.as_deref().is_some_and(|drafter| {
+            first == 0
+                || tenta_pool_runtime::draft_contexts::feeds_drafter(
+                    &self.asked,
+                    seat,
+                    drafter.held(seat),
+                )
+        })
+    }
+
+    /// **Whether a pass of `real` rows feeds the shared drafter**: one of its seats does ([`Self::shared_drafter_feeds`]).
+    /// A pass none of whose seats feeds copies no tap and appends nothing, so it runs as a pass with no drafter.
+    pub(super) fn shared_drafter_feeds_pass(&self, pass: Pass<'_>, real: usize) -> bool {
+        self.shared_drafter.is_some()
+            && (0..real).any(|row| self.shared_drafter_feeds(pass.seat(row), pass.position(row)))
+    }
+
+    /// **A pass of `real` rows ran on the card**: each of its seats' idle passes counted (`draft_contexts::after_pass`,
+    /// a decode step one more for a seat that asked nothing since its last pass, an ask counting again from zero).
+    pub(super) fn shared_drafter_note_pass(&mut self, pass: Pass<'_>, real: usize) {
+        for run in drafter_runs(pass, real) {
+            if let Some(state) = self.asked.get_mut(run.seat) {
+                *state = tenta_pool_runtime::draft_contexts::after_pass(
+                    *state,
+                    run.length,
+                    pass.is_prompt(),
+                );
+            }
+        }
+    }
+
     /// **`seat` lets its drafter context go** (a cut to nothing, a release, an image imported into it): its ring and
     /// blocks go back to the drafter's free lists, and the extents that leaves spare are the room roads' to give back
     /// ([`Self::give_back_shared_drafter_extents`]), as Gemma 4's are on the dense engine. The seat drafts nothing until a
@@ -184,6 +232,53 @@ impl ScheduleEngine {
     pub(crate) fn shared_drafter_release(&mut self, seat: usize) {
         if let Some(drafter) = self.shared_drafter.as_deref_mut() {
             drafter.release(seat);
+        }
+    }
+
+    /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`, ADR-0054's handles): the shared drafter
+    /// keeps its bookkeeping of them under `handle` and copies the window behind the end from the seat's ring into the
+    /// handle's (`Gemma4Drafter::publish`, as Gemma 4's on the dense engine), once this card's queue has run every pass
+    /// that wrote the ring (the appends ride the passes). A wait that fails keeps no window: the seats that attach the
+    /// handle then draft once they have written a radius.
+    pub(crate) fn shared_drafter_publish(&mut self, seat: usize, handle: u64, positions: usize) {
+        if self.shared_drafter.is_none() {
+            return;
+        }
+        if let Err(error) = self.runner.wait_left_work() {
+            eprintln!("tenta-backend-amd shared_drafter_publish_wait_failed {error}");
+            return;
+        }
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.publish(seat, handle, positions);
+        }
+    }
+
+    /// **A prefix attached to the empty `seat`** (`attach_prefix`, an in-device hit): the shared drafter adopts the handle's
+    /// context, and where the handle keeps its window (attached at its end) the seat takes a ring and the handle's ring is
+    /// copied into it, so the seat drafts from its first decode round (`Gemma4Drafter::attach`); anywhere else the seat's
+    /// context is let go and it drafts once it starts again. Every pass queued before is run first: a ring block the
+    /// seat takes may have been read by one.
+    pub(crate) fn shared_drafter_attach(&mut self, seat: usize, handle: u64, positions: usize) {
+        if self.shared_drafter.is_none() {
+            return;
+        }
+        let waited = self.runner.wait_left_work();
+        let Some(drafter) = self.shared_drafter.as_deref_mut() else {
+            return;
+        };
+        match waited {
+            Ok(()) => drafter.attach(seat, handle, positions),
+            Err(error) => {
+                eprintln!("tenta-backend-amd shared_drafter_attach_wait_failed {error}");
+                drafter.release(seat);
+            }
+        }
+    }
+
+    /// **A prefix handle dropped** (`drop_prefix`): the shared drafter's bookkeeping of it and its window's ring given back.
+    pub(crate) fn shared_drafter_drop_prefix(&mut self, handle: u64) {
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.drop_prefix(handle);
         }
     }
 

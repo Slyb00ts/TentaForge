@@ -4216,6 +4216,10 @@ impl LoadedModel {
         if let Some(drafter) = self.gemma4_drafter_mut() {
             drafter.publish(seat.index(), share.handle, positions);
         }
+        // and so does the mixed engine's shared DFlash 2 drafter (Qwen4-35B-A3B's), the window behind the end with it
+        if let ResidentEngine::Mixed(engine) = self.last_stage() {
+            engine.shared_drafter_publish(seat.index(), share.handle, positions);
+        }
         Ok(true)
     }
 
@@ -4303,6 +4307,10 @@ impl LoadedModel {
         // Gemma 4's drafter adopts its blocks of the prefix, so the seat drafts from its first new row
         if let Some(drafter) = self.gemma4_drafter_mut() {
             drafter.attach(seat.index(), share.handle, positions);
+        }
+        // as does the mixed engine's shared drafter, or it lets the seat's context go (a handle that keeps no window)
+        if let ResidentEngine::Mixed(engine) = self.last_stage() {
+            engine.shared_drafter_attach(seat.index(), share.handle, positions);
         }
         Ok((share.positions, None))
     }
@@ -4395,6 +4403,9 @@ impl LoadedModel {
         self.shares.remove(&share.handle);
         if let Some(drafter) = self.gemma4_drafter_mut() {
             drafter.drop_prefix(share.handle);
+        }
+        if let ResidentEngine::Mixed(engine) = self.last_stage() {
+            engine.shared_drafter_drop_prefix(share.handle);
         }
         if self
             .transfer
@@ -6954,6 +6965,8 @@ impl LoadedModel {
                             engine.verify_shadow_room_short(seat, 1).detail,
                         ));
                     }
+                    // (an ask keeps the seat feeding the drafter: the shared idle rule)
+                    engine.note_draft_asked(seat);
                     let span = tenta_device::hot_trace::Span::start();
                     let proposed = engine
                         .shared_draft(seat, position, last_token, out.len())

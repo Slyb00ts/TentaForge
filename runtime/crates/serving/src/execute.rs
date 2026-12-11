@@ -14773,6 +14773,12 @@ pub(crate) struct SpeculationTally {
     reprobe_due: std::cell::Cell<bool>,
     /// **The time gate of a request alone** (`crate::lone_gate`), reset whenever a request joins or leaves.
     lone: RefCell<crate::lone_gate::LoneGate>,
+    /// **The lone seat whose plain steps ride the chain while its gate holds it plain** (2026-12-11,
+    /// [`ExecutorBackend::lone_chain`]): told to its executor as a request that drafts no more until it drafts again.
+    lone_chained: std::cell::Cell<Option<RequestSlotId>>,
+    /// **The lone seat's own price held it plain at the last position it was asked** (its acceptance, between probes:
+    /// `crate::lone_gate::LoneGate::acceptance_probe`).
+    lone_acceptance_held: std::cell::Cell<bool>,
 }
 
 /// **Whether a load of `live` requests has fallen from the `reference`, the most live since the last re-probe**
@@ -14841,6 +14847,10 @@ impl LiveSeat {
 impl Drop for LiveSeat {
     fn drop(&mut self) {
         self.0.live.set(self.0.live.get().saturating_sub(1));
+        if self.0.lone_chained.get() == Some(self.1) {
+            self.0.lone_chained.set(None);
+        }
+        self.0.lone_acceptance_held.set(false);
         if let Ok(mut lone) = self.0.lone.try_borrow_mut() {
             lone.reset();
         }
@@ -15216,6 +15226,27 @@ impl SpeculationTally {
             return Vec::new();
         }
         self.note_budgets(seats, &budget())
+    }
+
+    /// **A lone seat its own gate holds plain to its end is let go** (2026-12-11, [`crate::lone_gate::LoneGate::settled_plain`]):
+    /// as a seat [`Self::note_budgets`] let go, it drafts nothing more in its request and stops feeding the drafter, so the
+    /// executor's word that it drafts no more ([`ModelStepExecutor::stop_drafting`]) lets its plain steps ride the
+    /// chained greedy step on a model whose seats cannot rewind. `true` where it was let go now.
+    fn let_go_alone(&self, slot: RequestSlotId) -> bool {
+        let (Ok(mut gone), Ok(mut drafting)) = (
+            self.seats_let_go.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+        ) else {
+            return false;
+        };
+        if gone.contains(&slot) {
+            return false;
+        }
+        drafting.remove(&slot);
+        gone.insert(slot);
+        self.gate_let_go
+            .set(self.gate_let_go.get().saturating_add(1));
+        true
     }
 
     /// **Whether `slot` was let go** ([`Self::note_budgets`]): it drafts nothing more in its request.
@@ -17747,11 +17778,16 @@ impl ExecutorBackend {
                             seats,
                             false,
                         ) == 0;
-                        speculation
+                        let due = speculation
                             .tally
                             .lone
                             .try_borrow_mut()
-                            .is_ok_and(|mut lone| lone.acceptance_probe(position, own_plain))
+                            .is_ok_and(|mut lone| lone.acceptance_probe(position, own_plain));
+                        speculation
+                            .tally
+                            .lone_acceptance_held
+                            .set(own_plain && !due);
+                        due
                     } else if row_cost.is_some() {
                         probe.due(position, live)
                     } else {
@@ -17820,18 +17856,64 @@ impl ExecutorBackend {
             if speculation.tally.let_go(self.slot) {
                 break 'draft Vec::new();
             }
+            let alone = speculation.tally.live.get() == 1;
+            // **a seat whose plain steps rode the chain alone drafts again beside others** ([`Self::lone_chain`])
+            if !alone {
+                speculation.tally.lone_acceptance_held.set(false);
+                self.lone_unchain(&speculation.tally);
+            }
+            // **nor does a lone seat its own gate holds plain to its end** ([`SpeculationTally::let_go_alone`]): the
+            // executor is told first, so its plain steps chain (an executor borrowed elsewhere is told at a later position)
+            if alone
+                && speculation
+                    .tally
+                    .lone
+                    .try_borrow()
+                    .is_ok_and(|lone| lone.settled_plain())
+                && let Ok(mut executor) = self.executor.try_borrow_mut()
+            {
+                if speculation.tally.let_go_alone(self.slot) {
+                    executor.stop_drafting(self.slot);
+                    speculation.tally.lone_chained.set(None);
+                    if gate_trace() {
+                        eprintln!("tenta lone_gate let_go slot={:?}", self.slot);
+                    }
+                }
+                break 'draft Vec::new();
+            }
             // **nor does a seat the break-even holds undrafted** ([`SpeculationTally::hold_past_break_even`])
             if speculation.tally.undrafted(self.slot) {
                 break 'draft Vec::new();
             }
-            // **a request alone drafts only while its verify rounds pay by time** (`crate::lone_gate`)
-            if speculation.tally.live.get() == 1
+            // **a request alone drafts only while its verify rounds pay by time** (`crate::lone_gate`); while the gate holds
+            // it plain past this step its plain steps ride the chain ([`Self::lone_chain`])
+            if alone
                 && self.lone_plain(
                     &speculation.tally,
                     self.prompt_tokens.saturating_add(position),
                 )
             {
+                if speculation
+                    .tally
+                    .lone
+                    .try_borrow()
+                    .is_ok_and(|lone| lone.plain_run())
+                {
+                    self.lone_chain(&speculation.tally);
+                }
                 break 'draft Vec::new();
+            }
+            // a lone seat drafts again here unless its own price still holds it with no probe due
+            if alone {
+                let held = speculation.tally.lone_acceptance_held.get()
+                    && speculation
+                        .tally
+                        .lone
+                        .try_borrow()
+                        .is_ok_and(|lone| !lone.acceptance_probe_ahead(position));
+                if !held {
+                    self.lone_unchain(&speculation.tally);
+                }
             }
             // **a seat steps plain where its round rides a prompt's call** (the ADR-0062 amendment of 2026-12-05): a draft
             // would decline the call
@@ -17850,6 +17932,8 @@ impl ExecutorBackend {
             {
                 break 'draft Vec::new();
             }
+            // (answered afresh by this position's price)
+            speculation.tally.lone_acceptance_held.set(false);
             let limit = Self::draft_limit(
                 speculation,
                 (self.prompt_tokens, position),
@@ -17872,6 +17956,10 @@ impl ExecutorBackend {
                 );
             }
             if limit == 0 {
+                // a lone seat its own price holds plain rides the chain until its probe ([`Self::lone_chain`])
+                if alone && speculation.tally.lone_acceptance_held.get() {
+                    self.lone_chain(&speculation.tally);
+                }
                 // an ask this position made while the executor was busy is not answered by this one
                 if speculation.asked.get() == Some((position, false)) {
                     speculation.asked.set(None);
@@ -18126,6 +18214,34 @@ impl ExecutorBackend {
         self.executor
             .try_borrow()
             .map_or(0.0, |executor| executor.verify_fixed_cost(seats))
+    }
+
+    /// **A lone seat its gate holds plain past this step rides the chain** (2026-12-11): its executor is told it drafts no
+    /// more ([`ModelStepExecutor::stop_drafting`]), so on a model whose seats cannot rewind its plain steps chain as those
+    /// of a request that never drafted do, and the gate's measure of a plain step reads the step the request would take
+    /// if let go. Held plain but unchained, Qwen4-35B-A3B's lone plain step cost 9.5 ms on one R9700 against 8.6 chained,
+    /// and its prose answer drafted on against a plain price no plain step of it pays. Told again where it drafts
+    /// ([`Self::lone_unchain`]); an executor borrowed elsewhere is told at a later position.
+    fn lone_chain(&self, tally: &SpeculationTally) {
+        if tally.lone_chained.get().is_some() {
+            return;
+        }
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            executor.stop_drafting(self.slot);
+            tally.lone_chained.set(Some(self.slot));
+        }
+    }
+
+    /// **The seat [`Self::lone_chain`] chained drafts again** (its gate drafts, a probe is due, or it is alone no more):
+    /// its executor is told ([`ModelStepExecutor::resume_drafting`], which settles its chained step first).
+    fn lone_unchain(&self, tally: &SpeculationTally) {
+        if tally.lone_chained.get() != Some(self.slot) {
+            return;
+        }
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            executor.resume_drafting(self.slot);
+            tally.lone_chained.set(None);
+        }
     }
 
     /// **Whether this request, alone and `length` positions long, steps plain** (`crate::lone_gate`): the executor's last

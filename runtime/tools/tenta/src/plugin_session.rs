@@ -13279,7 +13279,7 @@ mod drafter_candidate_tests {
                 Some(serving_drafters(
                     backend,
                     std::slice::from_ref(target),
-                    true,
+                    crate::backend::DrafterPlace::OneCard,
                 )),
             )
             .first()
@@ -13317,7 +13317,7 @@ mod drafter_candidate_tests {
                 Some(serving_drafters(
                     Backend::AppleGpu,
                     std::slice::from_ref(&stock),
-                    true
+                    crate::backend::DrafterPlace::OneCard
                 ))
             )),
             ["tencent-qwen3.8-27b-dspine-b16-stock", "mtp-qwen38-27b"]
@@ -13345,7 +13345,7 @@ mod drafter_candidate_tests {
                     Some(serving_drafters(
                         Backend::AppleGpu,
                         std::slice::from_ref(&target),
-                        true
+                        crate::backend::DrafterPlace::OneCard
                     ))
                 ))
                 .first()
@@ -13365,7 +13365,7 @@ mod drafter_candidate_tests {
                     Some(serving_drafters(
                         Backend::Amd,
                         std::slice::from_ref(&target),
-                        true
+                        crate::backend::DrafterPlace::OneCard
                     ))
                 ))
                 .contains(&id),
@@ -13379,7 +13379,7 @@ mod drafter_candidate_tests {
                 Some(serving_drafters(
                     Backend::Amd,
                     std::slice::from_ref(&stock),
-                    true
+                    crate::backend::DrafterPlace::OneCard
                 ))
             )),
             ["incoai-qwen3.8-27b-dflash2-fp8-stock", "mtp-qwen38-27b"]
@@ -13392,7 +13392,11 @@ mod drafter_candidate_tests {
             super::drafter_choice_reason(
                 dspine,
                 None,
-                Some(serving_drafters(Backend::AppleGpu, &[mxfp4_target()], true))
+                Some(serving_drafters(
+                    Backend::AppleGpu,
+                    &[mxfp4_target()],
+                    crate::backend::DrafterPlace::OneCard
+                ))
             ),
             "best-for-backend"
         );
@@ -13407,7 +13411,11 @@ mod drafter_candidate_tests {
             super::drafter_choice_reason(
                 dflash,
                 None,
-                Some(serving_drafters(Backend::Cpu, &[mixed_target()], true))
+                Some(serving_drafters(
+                    Backend::Cpu,
+                    &[mixed_target()],
+                    crate::backend::DrafterPlace::OneCard
+                ))
             ),
             "serving-default"
         );
@@ -13440,12 +13448,16 @@ mod drafter_candidate_tests {
             let ids = ids(drafter_candidates(
                 Some(&target),
                 None,
-                Some(serving_drafters(Backend::Amd, targets, true)),
+                Some(serving_drafters(
+                    Backend::Amd,
+                    targets,
+                    crate::backend::DrafterPlace::OneCard,
+                )),
             ));
             // DFlash 2 is AMD's default (2026-12-09); DSpine drafts where the operator names it
             assert_eq!(ids.first().copied(), Some(SERVING_DEFAULT), "{target:?}");
             assert_eq!(
-                serving_drafters(Backend::Amd, targets, true),
+                serving_drafters(Backend::Amd, targets, crate::backend::DrafterPlace::OneCard),
                 &[SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, SERVING_DEFAULT],
                 "{target:?}: {ids:?}"
             );
@@ -13459,12 +13471,12 @@ mod drafter_candidate_tests {
             assert!(dspine_passed_over(Backend::Amd, targets).is_none());
         }
         assert_eq!(
-            serving_drafters(Backend::Amd, &[], true),
+            serving_drafters(Backend::Amd, &[], crate::backend::DrafterPlace::OneCard),
             &[SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, SERVING_DEFAULT]
         );
         // a span by layers or a member hosts no Qwen4 drafter (TF-P02-140)
         assert_eq!(
-            serving_drafters(Backend::Amd, &[], false),
+            serving_drafters(Backend::Amd, &[], crate::backend::DrafterPlace::Elsewhere),
             &[SERVING_GEMMA4_DFLASH, SERVING_DEFAULT]
         );
         // a file DSpine does not name is not "passed over": it never was DSpine's
@@ -13533,7 +13545,7 @@ mod drafter_candidate_tests {
             },
             ..draft_target(GEMMA4_31B_Q40, &[])
         };
-        let catalogued = |backend: Backend, hosted: bool| {
+        let catalogued = |backend: Backend, hosted: crate::backend::DrafterPlace| {
             super::catalogued_drafter(
                 &gemma,
                 None,
@@ -13545,11 +13557,17 @@ mod drafter_candidate_tests {
             )
         };
         assert_eq!(
-            catalogued(Backend::Nvidia, true),
+            catalogued(Backend::Nvidia, crate::backend::DrafterPlace::OneCard),
             Some(SERVING_GEMMA4_DFLASH)
         );
-        assert_eq!(catalogued(Backend::Nvidia, false), None);
-        assert_eq!(catalogued(Backend::Amd, false), Some(SERVING_GEMMA4_DFLASH));
+        assert_eq!(
+            catalogued(Backend::Nvidia, crate::backend::DrafterPlace::Elsewhere),
+            None
+        );
+        assert_eq!(
+            catalogued(Backend::Amd, crate::backend::DrafterPlace::Elsewhere),
+            Some(SERVING_GEMMA4_DFLASH)
+        );
         // a file no entry drafts for is catalogued none under any list
         let bielik = bielik_7b_target();
         assert_eq!(
@@ -13559,7 +13577,7 @@ mod drafter_candidate_tests {
                 Some(serving_drafters(
                     Backend::Nvidia,
                     std::slice::from_ref(&bielik),
-                    true
+                    crate::backend::DrafterPlace::OneCard
                 )),
             ),
             None

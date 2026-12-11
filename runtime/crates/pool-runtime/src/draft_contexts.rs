@@ -62,6 +62,35 @@ pub const DRAFT_REQUESTS: usize = 8;
 /// of 1,024 halves, so an extent over Gemma 4 31B's five layers' keys and values is 20 MiB, 1,024 positions.
 pub const CONTEXT_EXTENT_BLOCKS: usize = 64;
 
+/// **The blocks one extent of a pool holds at a key row of `kv_width` halves where a device maps `granule` bytes at a
+/// time** (2026-12-11): as many as fill one granule of a layer's keys, so an extent is charged what it holds. Gemma 4's
+/// key row of 1,024 fills a 2 MiB granule with [`CONTEXT_EXTENT_BLOCKS`] blocks; Qwen4-35B-A3B's DFlash 2 drafter's row
+/// of 256 fills it with 256, where 64 blocks left three quarters of every granule unused (a drafting seat's ring charged
+/// 62,914,560 bytes of `P` against 11,141,120 it holds). At least one block.
+#[must_use]
+pub const fn extent_blocks_of(kv_width: usize, granule: usize) -> usize {
+    let block = DRAFT_BLOCK * kv_width * 2;
+    if block == 0 || granule <= block {
+        1
+    } else {
+        granule / block
+    }
+}
+
+/// **The bytes of `P` one drafting seat's ring takes beside a drafter whose every layer slides** (the shared DFlash 2
+/// drafter, Qwen4-35B-A3B's, which keeps a ring a seat, [`ring_count`]): every layer's keys and values over one whole ring
+/// ([`ring_bytes`]), its real size. The rings take their blocks from one pool backed in extents a granule each
+/// ([`extent_blocks_of`], [`DraftContexts::ring_extent_blocks`]), so a ring is charged what it holds and the pool's last
+/// extent is shared by the rings in it. `None` for a drafter with a full layer (its contexts are promised with their
+/// seat's blocks).
+#[must_use]
+pub fn shared_drafter_seat_record_bytes(shape: &DFlashShape) -> Option<u64> {
+    if !shape.every_layer_slides() {
+        return None;
+    }
+    Some((shape.layers * 2 * ring_bytes(shape.kv_width())) as u64)
+}
+
 /// **The radius of the drafter's sliding layers** ([`gemma4_drafter_shape`] admits this one): a query at `q` attends the
 /// positions from `q - 2047` on.
 pub const DRAFT_RADIUS: usize = 2047;
@@ -543,7 +572,7 @@ enum RingHolder {
 /// keeps its window ([`DraftContexts::publish`]). **A ring takes a slot's block when its context first reaches the slot**
 /// (2026-12-10), the lowest free block of the backed pool, writes the row's entries its reach adds, and gives every block
 /// back with the ring: so a context costs the blocks it reaches, never past [`RING_BLOCKS`], and a block a ring holds never
-/// moves while it holds it (its entries stay valid). The pool is backed an extent of [`CONTEXT_EXTENT_BLOCKS`] blocks at a
+/// moves while it holds it (its entries stay valid). The pool is backed an extent of [`DraftContexts::ring_extent_blocks`] blocks at a
 /// time from its first, as records of the device's `P`.
 struct Rings {
     /// Where ring zero's row begins in the table's bytes, and the bytes of a row.
@@ -569,6 +598,8 @@ struct Rings {
     floor: usize,
     /// **The rings** ([`ring_count`]).
     count: usize,
+    /// **The blocks one extent of the rings' pool holds** ([`DraftContexts::ring_extent_blocks`]).
+    extent_blocks: usize,
 }
 
 impl Rings {
@@ -579,7 +610,7 @@ impl Rings {
 
     /// The pool's blocks the backed extents hold.
     fn backed_blocks(&self) -> usize {
-        (self.backed * CONTEXT_EXTENT_BLOCKS).min(self.pool_blocks())
+        (self.backed * self.extent_blocks).min(self.pool_blocks())
     }
 
     /// The backed blocks no ring holds.
@@ -696,7 +727,7 @@ impl Rings {
         blocks
             .max(self.top())
             .min(self.pool_blocks())
-            .div_ceil(CONTEXT_EXTENT_BLOCKS)
+            .div_ceil(self.extent_blocks)
     }
 }
 
@@ -844,7 +875,18 @@ impl DraftContexts {
             high: vec![0; seats],
             backed: 0,
             floor: 0,
+            extent_blocks: CONTEXT_EXTENT_BLOCKS,
         });
+    }
+
+    /// **One extent of the rings' pool holds `blocks` blocks** (a device's granule at its key row, [`extent_blocks_of`];
+    /// [`CONTEXT_EXTENT_BLOCKS`] until it says), stated before any extent is backed. Nothing without rings, or once one is.
+    pub fn ring_extent_blocks(&mut self, blocks: usize) {
+        if let Some(rings) = self.rings.as_mut()
+            && rings.backed == 0
+        {
+            rings.extent_blocks = blocks.max(1);
+        }
     }
 
     /// **A promise backs at least `rings` whole rings once any seat is promised** (a backend's measured row; zero, the
@@ -1115,7 +1157,7 @@ impl DraftContexts {
             return 0;
         }
         (blocks - free)
-            .div_ceil(CONTEXT_EXTENT_BLOCKS)
+            .div_ceil(rings.extent_blocks)
             .min(self.ring_pool_extents().saturating_sub(rings.backed))
     }
 
@@ -1140,7 +1182,7 @@ impl DraftContexts {
     #[must_use]
     pub fn ring_pool_extents(&self) -> usize {
         self.rings.as_ref().map_or(0, |rings| {
-            (rings.count * RING_BLOCKS).div_ceil(CONTEXT_EXTENT_BLOCKS)
+            (rings.count * RING_BLOCKS).div_ceil(rings.extent_blocks)
         })
     }
 
@@ -2836,6 +2878,54 @@ mod tests {
         for seat in 0..seats {
             assert!(contexts.can_draft(seat, 8000, &mut write), "{seat}");
         }
+    }
+
+    /// **A ring is charged what it holds** (2026-12-11): an extent fills one 2 MiB granule of a layer's keys at the
+    /// drafter's own key row (64 blocks at Gemma 4's 1,024, 256 at Qwen4's 256), so a drafting Qwen4 seat's record is its
+    /// ring's 11,141,120 bytes, and the rings of eight seats (the floor a promise backs) take five extents of 256 blocks,
+    /// where extents of 64 took seventeen.
+    ///
+    /// **Mutation caught:** an extent fixed at [`CONTEXT_EXTENT_BLOCKS`] whatever the row, a seat's record rounded to
+    /// whole granules a ring, or a ring pool's extents counted in the table's extent.
+    #[test]
+    fn a_rings_extent_fills_one_granule_at_its_key_row() {
+        let granule = 2 << 20;
+        assert_eq!(extent_blocks_of(1024, granule), CONTEXT_EXTENT_BLOCKS);
+        assert_eq!(extent_blocks_of(256, granule), 256);
+        assert_eq!(extent_blocks_of(1 << 20, granule), 1);
+        assert_eq!(
+            shared_drafter_seat_record_bytes(&qwen4_shape()),
+            Some(5 * 2 * RING_BLOCKS as u64 * 16 * 256 * 2)
+        );
+        assert_eq!(
+            shared_drafter_seat_record_bytes(&qwen4_shape()),
+            Some(11_141_120)
+        );
+        assert_eq!(shared_drafter_seat_record_bytes(&gemma4_shape()), None);
+        let seats = 32;
+        let mut contexts = DraftContexts::new(seats, 262_144, 256).unwrap();
+        contexts.ring_windows(ring_count(&qwen4_shape(), seats));
+        contexts.ring_extent_blocks(extent_blocks_of(256, granule));
+        contexts.ring_promise_floor(DRAFT_REQUESTS);
+        assert_eq!(
+            contexts.ring_pool_extents(),
+            (seats * RING_BLOCKS).div_ceil(256)
+        );
+        assert_eq!(
+            contexts.ring_promised_extents([16]),
+            (DRAFT_REQUESTS * RING_BLOCKS).div_ceil(256)
+        );
+        assert_eq!(contexts.ring_promised_extents([16]), 5);
+        contexts.ring_grow_to(5);
+        // the floor's eight rings take five extents, whose 1,280 blocks hold a ninth, and the tenth asks one more
+        assert_eq!(contexts.ring_extents_for(9 * RING_BLOCKS), 0);
+        assert_eq!(contexts.ring_extents_for(10 * RING_BLOCKS), 1);
+        // stated once a ring extent is backed, it is kept
+        contexts.ring_extent_blocks(CONTEXT_EXTENT_BLOCKS);
+        assert_eq!(
+            contexts.ring_pool_extents(),
+            (seats * RING_BLOCKS).div_ceil(256)
+        );
     }
 
     fn no_write() -> impl FnMut(usize, &[u8]) -> io::Result<()> {

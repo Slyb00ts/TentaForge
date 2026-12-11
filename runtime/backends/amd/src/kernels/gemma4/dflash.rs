@@ -50,8 +50,8 @@ use std::io;
 
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
-    self, CONTEXT_EXTENT_BLOCKS, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContextImage,
-    DraftContexts, DrafterBuffers, RING_BLOCKS, RINGS, RingCopy, drafter_image_bytes, ring_bytes,
+    self, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContextImage, DraftContexts, DrafterBuffers,
+    RING_BLOCKS, RINGS, RingCopy, drafter_image_bytes, ring_bytes,
 };
 
 use super::Gemma4Engine;
@@ -105,9 +105,19 @@ const SPLIT_ARGUMENT: usize = 40;
 const SEAT_RECORD_BYTES: usize = 64;
 /// Bytes of one pick's record (the selection page's).
 const SELECTION_RECORD_BYTES: usize = 16;
+/// **The blocks one extent of an arena holds at a key row of `kv` halves**: one allocation granule of it (the shared
+/// `draft_contexts::extent_blocks_of`; Gemma 4's row of 1,024 takes `CONTEXT_EXTENT_BLOCKS`, Qwen4's DFlash 2 row of 256
+/// four times as many), so an extent is charged what it holds.
+const fn extent_blocks(kv: usize) -> usize {
+    draft_contexts::extent_blocks_of(
+        kv,
+        crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES as usize,
+    )
+}
+
 /// Bytes of one extent of one arena (a layer's keys or values) at a key row of `kv` halves.
 const fn extent_bytes(kv: usize) -> u64 {
-    (CONTEXT_EXTENT_BLOCKS * BLOCK * kv * 2) as u64
+    (extent_blocks(kv) * BLOCK * kv * 2) as u64
 }
 
 /// **How the drafter is fed**: by Gemma 4's waves, or inside the mixed engine's passes.
@@ -304,7 +314,7 @@ pub(crate) struct Gemma4Drafter {
     context_norm: u64,
     output_norm: u64,
     /// Each layer's key and value blocks, `[blocks + 1][16][kv]` half precision: a fixed range backed an extent at a time
-    /// ([`CONTEXT_EXTENT_BLOCKS`]), each extent a record of the target card's `P` where the target draws on one budget
+    /// ([`extent_blocks`]), each extent a record of the target card's `P` where the target draws on one budget
     /// ([`Self::draw_contexts_on`]); the extent of the last block (the one past the pool) backed at the attach.
     keys: Vec<SlotArena>,
     values: Vec<SlotArena>,
@@ -432,13 +442,7 @@ impl Gemma4Drafter {
         if !stream_geometry(shape) {
             return None;
         }
-        let arenas = 2 * shape
-            .windows
-            .iter()
-            .filter(|window| window.is_some())
-            .count();
-        let extents = RING_BLOCKS.div_ceil(CONTEXT_EXTENT_BLOCKS);
-        Some(arenas as u64 * extents as u64 * granule_bytes(extent_bytes(shape.kv_width())))
+        draft_contexts::shared_drafter_seat_record_bytes(shape)
     }
 
     /// **The bytes its context pool takes backed whole**: every extent of every layer's keys and values (beside a target
@@ -538,10 +542,12 @@ impl Gemma4Drafter {
         let output_norm = vector_va(base, &layout, DFlashVector::OutputNorm, 0)?;
         let mut contexts = DraftContexts::new(seats, window, kv)?;
         contexts.size_by_need()?;
-        contexts.back_in_extents(CONTEXT_EXTENT_BLOCKS)?;
-        // (the rings the shared plan sizes: `RINGS` beside a full layer, a seat's each where every layer slides)
+        contexts.back_in_extents(extent_blocks(kv))?;
+        // (the rings the shared plan sizes: `RINGS` beside a full layer, a seat's each where every layer slides; their
+        // pool's extents a granule of a layer's keys each, as the table's)
         let rings = draft_contexts::ring_count(&shape, seats);
         contexts.ring_windows(rings);
+        contexts.ring_extent_blocks(extent_blocks(kv));
         contexts.ring_promise_floor(RING_PROMISE_FLOOR);
         let table_bytes = contexts.table_bytes();
         let mut table_buffer = device(context, table_bytes.len())?;
@@ -648,7 +654,7 @@ impl Gemma4Drafter {
         // (the pool and the block past it, never the arena's reach past them)
         let pool_end = self
             .contexts
-            .arena_extents(CONTEXT_EXTENT_BLOCKS)
+            .arena_extents(extent_blocks(self.kv))
             .min(self.group_slots(false));
         let whole = Self::arena_slots(&self.shape, false, 0).min(pool_end);
         for ring in [false, true] {
@@ -980,6 +986,12 @@ impl Gemma4Drafter {
     /// **A verify's commit**: `seat` keeps `positions` of its context (the shared bookkeeping's).
     pub(crate) fn keep(&mut self, seat: usize, positions: usize) {
         self.contexts.keep(seat, positions);
+    }
+
+    /// **The positions `seat`'s context holds**, `None` a seat that drafts nothing until it starts again (the shared
+    /// bookkeeping's).
+    pub(crate) fn held(&self, seat: usize) -> Option<usize> {
+        self.contexts.held(seat)
     }
 
     /// **A seat let go** (its release, or an image imported into it): the shared bookkeeping's.
