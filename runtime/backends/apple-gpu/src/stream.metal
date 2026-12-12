@@ -294,7 +294,9 @@ inline uint route_rank_key(float value) {
 
 // **The router's logits** (threadgroup (eight experts, a row), 256 threads): SIMD group g of threadgroup x scores expert
 // `8x + g` of row y, the expert past the last the shared expert's gate row; lane l sums x[j] * w[j] over j = l, l + 32, ...
-// in ascending order from +0, then `simd_sum`. `logits` holds `experts + 1` a row.
+// in ascending order from +0, then `simd_sum`. `logits` holds `experts + 1` a row. A lane loads eight of its terms
+// before it adds them (the same products and sums in the same order): the router is read cold once a step, and a lane
+// that waits on each load before the next is latency-bound.
 kernel void stream_route_logits_f32(device const float *input [[buffer(0)]],
                                     device const float *router [[buffer(1)]],
                                     device const float *shared_gate [[buffer(2)]],
@@ -312,7 +314,19 @@ kernel void stream_route_logits_f32(device const float *input [[buffer(0)]],
     device const float *x = input + ulong(group.y) * params.hidden;
     device const float *w = e < experts ? router + ulong(e) * params.hidden : shared_gate;
     float partial = 0.0f;
-    for (uint j = lane; j < params.hidden; j += 32) {
+    uint j = lane;
+    for (; j + 7 * 32 < params.hidden; j += 8 * 32) {
+        float xs[8];
+        float ws[8];
+        for (uint k = 0; k < 8; ++k) {
+            xs[k] = x[j + 32 * k];
+            ws[k] = w[j + 32 * k];
+        }
+        for (uint k = 0; k < 8; ++k) {
+            partial += xs[k] * ws[k];
+        }
+    }
+    for (; j < params.hidden; j += 32) {
         partial += x[j] * w[j];
     }
     float total = simd_sum(partial);
