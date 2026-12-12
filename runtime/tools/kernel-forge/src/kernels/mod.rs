@@ -32,6 +32,7 @@ pub mod embed_q5;
 pub mod embed_q6;
 pub mod embed_q8;
 pub mod exchange_bf16;
+pub mod exchange_flags;
 pub mod fp8_channel;
 pub mod gemm_bf16;
 pub mod gemm_mxfp4;

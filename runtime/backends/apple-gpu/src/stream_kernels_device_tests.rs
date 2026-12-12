@@ -81,6 +81,18 @@ pub(super) fn bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// Each finite value rounded to bf16, to nearest even (the device's `bfloat` of it).
+pub(super) fn bf16_copy(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| {
+            assert!(value.is_finite(), "a host copy rounds finite values only");
+            let bits = value.to_bits();
+            (((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16).to_le_bytes()
+        })
+        .collect()
+}
+
 pub(super) fn floats(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
     buffer.as_bytes()[..count * 4]
         .as_chunks::<4>()
@@ -235,7 +247,13 @@ fn read_on_device(
     let mut mixed = zeroed(device, shape.hidden_bytes());
     device
         .run(&[stream_kernels
-            .stream_mix_read(shape, &up_buffer, &normed, &mut mixed)
+            .stream_mix_read(
+                shape,
+                &up_buffer,
+                &normed,
+                &mut mixed,
+                None::<&mut MetalBuffer>,
+            )
             .expect("the mixed read")])
         .expect("ran");
     ReadAnswer {
@@ -773,6 +791,12 @@ fn routed_on_device(
     let mut outputs = zeroed(device, shape.output_bytes());
     // a prompt chunk's MLX affine products run the prompt tiles, their activated rows in the road's operands
     if let Some(operands) = prompt {
+        // the bf16 road's tiles read the block input's bf16 copy (`stream_mix_read_bf16`'s rounding to nearest even of
+        // finite values), the exact road's the `f32` rows
+        let copy = match operands {
+            ExpertOperands::Bf16 => upload(device, &bf16_copy(input)),
+            ExpertOperands::Exact => upload(device, &bytes(input)),
+        };
         device
             .run(&[opened
                 .kernels
@@ -780,7 +804,7 @@ fn routed_on_device(
                     shape,
                     (stacks[0], stacks[1]),
                     (&gate_planes, &up_planes),
-                    &x,
+                    &copy,
                     (&order, &offsets),
                     &mut activated,
                     operands,
@@ -1822,7 +1846,13 @@ fn a_lone_rows_read_split_by_branch_is_its_definition_bit_for_bit() {
                     let mut want_mixed = zeroed(device, shape.hidden_bytes());
                     device
                         .run(&[stream
-                            .stream_mix_read(shape, &u, &normed, &mut want_mixed)
+                            .stream_mix_read(
+                                shape,
+                                &u,
+                                &normed,
+                                &mut want_mixed,
+                                None::<&mut MetalBuffer>,
+                            )
                             .expect("the mixed read")])
                         .expect("ran");
                     // the two launches
@@ -2426,7 +2456,9 @@ fn a_one_rows_routed_block_in_three_launches_is_its_launches_words() {
 /// small one (hidden 512, experts of 128, a shared expert of 256, two ranks of eight), every pair of `LONE_ROUTED_PAIRS`
 /// (the release's 4-bit at group 64 with `BF16` pairs beside the 8-bit shared expert at group 128 with `f32` pairs first,
 /// then each width and group with the headers its group keeps), activations from 1e-2 to 8 with a negative zero. Each
-/// product output lies within 2^-16 of the sum of its terms' sizes of the exact product.
+/// product output lies within 2^-16 of the sum of its terms' sizes of the exact product. The route's words are also the
+/// one-row route's over logits of ties, of NaN and infinities (the shared gate's logit among them) and of infinities alone,
+/// eight distinct experts each.
 ///
 /// **Mutation.** Let a lane take its chunks in another order, meet the lanes by another tree, or fold the router's columns
 /// eight a lane: a word moves and this fails.
@@ -2810,6 +2842,133 @@ fn a_lone_rows_routed_block_in_mlx_qmv_order_is_its_definition_bit_for_bit() {
                     "{what}: a row of numbers"
                 );
             }
+            // **the route over logits of ties, NaN and infinities** (the shared gate's logit among them): the launch's
+            // route words are the one-row route's over the same logits, word for word
+            if at == 0 {
+                let x = upload(device, &bytes(&numbers.values(hidden, 1.0)));
+                let tied = vec![0.5_f32; experts + 1];
+                let mut specials: Vec<f32> = (0..=experts)
+                    .map(|expert| [0.25, -1.0, 0.25, 3.0][expert % 4])
+                    .collect();
+                specials[1] = f32::NAN;
+                specials[2] = f32::INFINITY;
+                specials[3] = f32::NEG_INFINITY;
+                specials[experts - 1] = f32::INFINITY;
+                specials[experts] = f32::NAN;
+                let mut infinite: Vec<f32> = vec![f32::NEG_INFINITY; experts + 1];
+                infinite[experts / 2] = f32::INFINITY;
+                infinite[experts] = f32::INFINITY;
+                for (case, case_logits) in [
+                    ("ties", tied),
+                    ("NaN and infinities", specials),
+                    ("infinities", infinite),
+                ] {
+                    let what = format!("{what}, logits of {case}");
+                    let logits = upload(device, &bytes(&case_logits));
+                    let outputs = || {
+                        [
+                            shape.slot_bytes(),
+                            shape.slot_bytes(),
+                            shape.gate_bytes(),
+                            shape.slot_bytes(),
+                            shape.slot_bytes(),
+                            shape.offset_bytes(),
+                            shape.work_bytes(),
+                            4,
+                        ]
+                        .map(|bytes| upload(device, &vec![0xee_u8; bytes]))
+                    };
+                    let [
+                        mut ids,
+                        mut weights,
+                        mut gates,
+                        mut order,
+                        mut slot_of,
+                        mut offsets,
+                        mut work,
+                        mut items,
+                    ] = outputs();
+                    let mut activated = upload(device, &vec![0xee_u8; shape.activated_bytes()]);
+                    let mut shared_activated = upload(device, &vec![0xee_u8; shared_width * 4]);
+                    device
+                        .run(&[stream
+                            .lone_route_gate_up(
+                                shape,
+                                (gate, up, down),
+                                shared,
+                                (
+                                    &gate_planes,
+                                    &up_planes,
+                                    &shared_planes[0],
+                                    &shared_planes[1],
+                                ),
+                                (&logits, &x),
+                                (&mut ids, &mut weights, &mut gates),
+                                (
+                                    &mut order,
+                                    &mut slot_of,
+                                    &mut offsets,
+                                    &mut work,
+                                    &mut items,
+                                ),
+                                (&mut activated, &mut shared_activated),
+                            )
+                            .expect("the route with the gate and up")])
+                        .expect("ran");
+                    let [
+                        mut route_ids,
+                        mut route_weights,
+                        mut route_gates,
+                        mut route_order,
+                        mut route_slot_of,
+                        mut route_offsets,
+                        mut route_work,
+                        mut route_items,
+                    ] = outputs();
+                    device
+                        .run(&[stream
+                            .route_order_one_row(
+                                shape,
+                                &logits,
+                                (&mut route_ids, &mut route_weights, &mut route_gates),
+                                &mut route_order,
+                                &mut route_slot_of,
+                                &mut route_offsets,
+                                &mut route_work,
+                                &mut route_items,
+                            )
+                            .expect("the route and order")])
+                        .expect("ran");
+                    let used = [top_k, top_k, 1, top_k, top_k, experts + 1, 3 * top_k, 1];
+                    for (index, (one, other)) in [
+                        (&route_ids, &ids),
+                        (&route_weights, &weights),
+                        (&route_gates, &gates),
+                        (&route_order, &order),
+                        (&route_slot_of, &slot_of),
+                        (&route_offsets, &offsets),
+                        (&route_work, &work),
+                        (&route_items, &items),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        assert_eq!(
+                            words(one, used[index]),
+                            words(other, used[index]),
+                            "{what}: word set {index} of the route"
+                        );
+                    }
+                    let chosen = words(&ids, top_k);
+                    let mut distinct = chosen.clone();
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    assert!(
+                        distinct.len() == top_k && chosen.iter().all(|id| (*id as usize) < experts),
+                        "{what}: {top_k} distinct experts ({chosen:?})"
+                    );
+                }
+            }
         }
     }
 }
@@ -3165,4 +3324,246 @@ fn a_one_row_gate_and_up_on_their_own_groups_are_the_grouped_kernels_words() {
             );
         }
     }
+}
+
+/// **A prompt pass's expert tiles over the block input's bf16 copy are the tiles over the `f32` rows, word for word**, at
+/// Qwen4-35B-A3B's routed block (hidden 2,048, 256 experts, eight a row, a width of 512, MLX affine 4/64), over a pass of
+/// 523 rows (tiles cut short at every expert's end) routed with a skew (one expert holds several tiles): the read with
+/// its copy (`stream_mix_read_bf16`) writes the block input's `f32` words as the plain read does, and the gate and up
+/// tiles over its copy write every activated word the tiles over the `f32` rows wrote (the definition kept for this test
+/// alone, `NAXE_F32_INPUT_DEFINITION`), the down tiles then every output word. The block input holds values whose bf16
+/// rounding ties (to even, both ways) in every row, and in one row in seven values near `f32`'s largest, infinities and
+/// NaN (the read flushes the subnormals it is given to zero).
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_prompt_expert_tiles_over_the_block_inputs_bf16_copy_are_the_f32_rows_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let sk = compile(&opened);
+    let (hidden, experts, top_k, width, branches, rows) = (2048, 256, 8, 512, 4, 523);
+    let setting = AffineResident::new(4, 64).expect("affine 4/64");
+    let format = BlockFormat::Affine(setting);
+    let mut numbers = Numbers(0x5eed_b16c);
+    // random codes, each step's scales and biases finite
+    let mut stack = |out: usize, columns: usize| -> Vec<u8> {
+        let step_bytes = setting.step_bytes();
+        let mut resident: Vec<u8> = (0..experts * out * (columns / 128) * step_bytes / 8)
+            .flat_map(|_| numbers.next().to_le_bytes())
+            .collect();
+        for block in resident.chunks_mut(step_bytes) {
+            for g in 0..2 {
+                let pair = (0.004 + numbers.value(0.002).abs(), numbers.value(0.03));
+                crate::test_support::write_affine_pair(setting, block, g, pair);
+            }
+        }
+        resident
+    };
+    let (gate, up, down) = (
+        upload(device, &stack(width, hidden)),
+        upload(device, &stack(width, hidden)),
+        upload(device, &stack(hidden, width)),
+    );
+    let gate_stack = ExpertStack::of(&expert_plane(format, width, hidden), format).expect("gate");
+    let down_stack = ExpertStack::of(&expert_plane(format, hidden, width), format).expect("down");
+    // the read: every branch's sigmoid 1 (`u` large), every branch's normed value `v`, so the block input is
+    // `(4 v) / 4`, `v` itself where `4 v` is finite
+    let read = StreamReadShape::new(rows, hidden, branches, 32, branches, 1e-6).expect("a read");
+    let tie = f32::from_bits(0x3F80_8000); // 1 + 2^-8: halfway between two bf16 values, to the even below
+    let tie_up = f32::from_bits(0x3F81_8000); // 1 + 3 · 2^-8: halfway, to the even above
+    let special = [
+        tie,
+        -tie,
+        tie_up,
+        -tie_up,
+        1.0e-40,
+        -3.0e-39,
+        8.0e37,
+        -8.0e37,
+        3.0e38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.0,
+        -0.0,
+    ];
+    // every row holds ties; one row in seven the rest of the values (its products not numbers)
+    let values: Vec<f32> = (0..rows * hidden)
+        .map(|at| {
+            if at % 97 == 0 && (at / hidden) % 7 == 3 {
+                special[(at / 97) % special.len()]
+            } else if at % 89 == 0 {
+                special[(at / 89) % 4]
+            } else {
+                numbers.value(3.0)
+            }
+        })
+        .collect();
+    let normed: Vec<f32> = values
+        .chunks(hidden)
+        .flat_map(|row| (0..branches).flat_map(move |_| row.iter().copied()))
+        .collect();
+    let normed = upload(device, &bytes(&normed));
+    let u = upload(device, &bytes(&vec![40.0_f32; rows * branches * hidden]));
+    let mut plain = zeroed(device, read.hidden_bytes());
+    let mut mixed = zeroed(device, read.hidden_bytes());
+    let mut copy = zeroed(device, read.hidden_bytes() / 2);
+    device
+        .run(&[sk
+            .stream_mix_read(read, &u, &normed, &mut plain, None::<&mut MetalBuffer>)
+            .expect("the plain read")])
+        .expect("ran");
+    device
+        .run(&[sk
+            .stream_mix_read(read, &u, &normed, &mut mixed, Some(&mut copy))
+            .expect("the read with its copy")])
+        .expect("ran");
+    let block_input = words(&mixed, rows * hidden);
+    assert_eq!(
+        block_input,
+        words(&plain, rows * hidden),
+        "the read with its copy writes the plain read's block input"
+    );
+    let held = |kind: f32| {
+        block_input
+            .iter()
+            .filter(|word| f32::from_bits(**word).to_bits() == kind.to_bits())
+            .count()
+    };
+    // (the read's arithmetic flushes a subnormal to zero: the block input holds none)
+    assert!(
+        [tie, tie_up, 8.0e37, f32::INFINITY]
+            .iter()
+            .all(|v| held(*v) > 0)
+            && block_input
+                .iter()
+                .any(|word| f32::from_bits(*word).is_nan()),
+        "the block input holds the ties, a large value, an infinity and NaN"
+    );
+    // a skewed route: expert e drawn about 1 / (1 + e / 2), eight distinct a row
+    let shape = RoutedShape::new(rows, hidden, experts, top_k, width).expect("a routed block");
+    let mut ids = Vec::with_capacity(rows * top_k);
+    for _ in 0..rows {
+        let mut chosen: Vec<u32> = Vec::new();
+        while chosen.len() < top_k {
+            let draw = (numbers.next() >> 11) as f64 / (1_u64 << 53) as f64;
+            let span = (1.0 + experts as f64 / 2.0).ln();
+            let expert = (((draw * span).exp() - 1.0) * 2.0) as u32 % experts as u32;
+            if !chosen.contains(&expert) {
+                chosen.push(expert);
+            }
+        }
+        ids.extend(chosen);
+    }
+    let ids = upload(
+        device,
+        &ids.iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    let mut order = zeroed(device, shape.slot_bytes());
+    let mut slot_of = zeroed(device, shape.slot_bytes());
+    let mut offsets = zeroed(device, shape.offset_bytes());
+    let mut work = zeroed(device, shape.work_bytes());
+    let mut items = zeroed(device, 4);
+    device
+        .run(&[sk
+            .order(
+                shape,
+                &ids,
+                &mut order,
+                &mut slot_of,
+                &mut offsets,
+                &mut work,
+                &mut items,
+            )
+            .expect("an order")])
+        .expect("ran");
+    let most = words(&offsets, experts + 1)
+        .windows(2)
+        .map(|run| run[1] - run[0])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        most as usize > 2 * crate::stream_shape::PROMPT_EXPERT_TILE,
+        "an expert holds several tiles ({most} positions)"
+    );
+    let definition =
+        crate::kernels::KernelSet::expert_gate_up_prompt_f32_definition(device, setting)
+            .expect("the definition compiles");
+    let mut answers = Vec::new();
+    for over_copy in [false, true] {
+        let mut activated = zeroed(device, shape.slots() * width * 2);
+        let mut outputs = zeroed(device, shape.output_bytes());
+        let launch = if over_copy {
+            opened.kernels.expert_gate_up_prompt(
+                shape,
+                (gate_stack, gate_stack),
+                (&gate, &up),
+                &copy,
+                (&order, &offsets),
+                &mut activated,
+                ExpertOperands::Bf16,
+            )
+        } else {
+            crate::kernels::expert_gate_up_prompt_on(
+                &definition,
+                shape,
+                (gate_stack, gate_stack),
+                (&gate, &up),
+                (&mixed, 4),
+                (&order, &offsets),
+                &mut activated,
+                ExpertOperands::Bf16,
+            )
+        };
+        device
+            .run(&[launch.expect("the gate and up tiles")])
+            .expect("ran");
+        device
+            .run(&[opened
+                .kernels
+                .expert_down_prompt(
+                    shape,
+                    down_stack,
+                    &down,
+                    &activated,
+                    &offsets,
+                    &mut outputs,
+                    ExpertOperands::Bf16,
+                )
+                .expect("the down tiles")])
+            .expect("ran");
+        let activated: Vec<u16> = activated.as_bytes()[..shape.slots() * width * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        answers.push((activated, words(&outputs, shape.slots() * hidden)));
+    }
+    let not_numbers = answers[0]
+        .0
+        .iter()
+        .filter(|word| (**word & 0x7fff) > 0x7f80)
+        .count();
+    eprintln!(
+        "BF16COPY: {} activated words ({not_numbers} not numbers), {} output words, an expert's most positions {most}",
+        answers[0].0.len(),
+        answers[0].1.len()
+    );
+    assert!(
+        not_numbers > 0 && not_numbers < answers[0].0.len() / 2,
+        "a NaN of the block input reaches some activated rows, the others are numbers"
+    );
+    assert_eq!(
+        answers[0].0, answers[1].0,
+        "the gate and up tiles over the copy write the f32 rows' activated words"
+    );
+    assert_eq!(
+        answers[0].1, answers[1].1,
+        "the down tiles write the same output words"
+    );
 }

@@ -327,7 +327,8 @@ impl NativePrefillEngine {
         let failure = match (pass.failed, waited) {
             (Some((kind, message)), _) => Some(io::Error::new(kind, message)),
             (None, Err(error)) => Some(error),
-            (None, Ok(_)) => None,
+            // a handoff whose wait failed left its record: the picks it read are no answer
+            (None, Ok(_)) => self.tensor_flag_refusal(),
         };
         if let Some(error) = failure {
             for behind in &mut self.program.bielik_mut()?.chained {

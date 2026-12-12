@@ -47,16 +47,16 @@ use super::{
     DeltaRuleF16KernelIr, DeltaRuleKernelIr, DeltaRuleSigmoidKernelIr, DeltaSplitKernelIr,
     DeltaWmmaKernelIr, DflashConvKernelIr, DspineBridgeKernelIr, ElementwiseKernelIr,
     EmbedGatherBf16KernelIr, EmbedGatherKernelIr, EmbedGatherQ4KernelIr, EmbedGatherQ5KernelIr,
-    EmbedGatherQ6KernelIr, EmbedGatherQ8KernelIr, Emitter, EmitterError, F16GemmF16KernelIr,
-    F16GemmF16T16KernelIr, F16GemmF16T32KernelIr, F32AddKernelIr, F32ArgmaxKernelIr,
-    F32DotKernelIr, F32Top16KernelIr, Fp4ProbeKernelIr, Fp8ChannelActivationKernelIr,
-    Fp8ChannelMaximumKernelIr, Fp8ChannelR32T16KernelIr, Fp8ChannelR64T16KernelIr,
-    Fp8ChannelR64T64KernelIr, Fp8ChannelT256KernelIr, Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr,
-    Fp8QuantizeHalfKernelIr, GatedSiluKernelIr, HalfFlatKernelIr, HalfFlatMxKernelIr,
-    HalfFp8KernelIr, HeadNormRotaryFp8KernelIr, HeadNormRotaryKernelIr, Instruction,
-    Int4DotProbeKernelIr, KvAppendBatched128KernelIr, KvAppendBatched256IndexedKernelIr,
-    KvAppendBatched256KernelIr, KvAppendBatched384KernelIr, KvAppendBatched512IndexedKernelIr,
-    KvAppendBatched512KernelIr, KvAppendBatched2048KernelIr,
+    EmbedGatherQ6KernelIr, EmbedGatherQ8KernelIr, Emitter, EmitterError, ExchangeFlagsKernelIr,
+    F16GemmF16KernelIr, F16GemmF16T16KernelIr, F16GemmF16T32KernelIr, F32AddKernelIr,
+    F32ArgmaxKernelIr, F32DotKernelIr, F32Top16KernelIr, Fp4ProbeKernelIr,
+    Fp8ChannelActivationKernelIr, Fp8ChannelMaximumKernelIr, Fp8ChannelR32T16KernelIr,
+    Fp8ChannelR64T16KernelIr, Fp8ChannelR64T64KernelIr, Fp8ChannelT256KernelIr,
+    Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr, Fp8QuantizeHalfKernelIr, GatedSiluKernelIr,
+    HalfFlatKernelIr, HalfFlatMxKernelIr, HalfFp8KernelIr, HeadNormRotaryFp8KernelIr,
+    HeadNormRotaryKernelIr, Instruction, Int4DotProbeKernelIr, KvAppendBatched128KernelIr,
+    KvAppendBatched256IndexedKernelIr, KvAppendBatched256KernelIr, KvAppendBatched384KernelIr,
+    KvAppendBatched512IndexedKernelIr, KvAppendBatched512KernelIr, KvAppendBatched2048KernelIr,
     KvAppendBatchedInt4KeysFp8ValuesKernelIr, KvAppendBatchedInt4KeysKernelIr,
     KvAppendBatchedKernelIr, KvAppendFp8H128KernelIr, KvAppendFp8H128Keys1KernelIr,
     KvAppendFp8H128Keys2KernelIr, KvAppendFp8H128Keys3KernelIr, KvAppendFp8H128Keys4KernelIr,
@@ -143,14 +143,15 @@ use super::{
     dspine_resolve_program, dspine_row_scale_program, elementwise_program,
     embed_gather_bf16_program, embed_gather_program, embed_gather_q4_program,
     embed_gather_q5_program, embed_gather_q6_program, embed_gather_q8_program,
-    f16_gemm_f16_program, f16_gemm_f16_t16_program, f16_gemm_f16_t32_program, f32_add_program,
-    f32_argmax_program, f32_dot_program, f32_top16_program, fp4_probe_program,
-    fp8_channel_activation_program, fp8_channel_maximum_program, fp8_channel_r32_t16_program,
-    fp8_channel_r64_t16_program, fp8_channel_r64_t64_program, fp8_channel_t256_program,
-    fp8_decode_probe_program, fp8_probe_program, fp8_quantize_half_program, gated_silu_program,
-    gated_silu_q8_program, half_flat_mx_program, half_flat_program, half_fp8_program,
-    head_norm_rotary_fp8_program, head_norm_rotary_program, head_norm_rotary_rows_program,
-    int4_dot_probe_program, kv_append_batched_128_program, kv_append_batched_256_indexed_program,
+    exchange_flags_program, f16_gemm_f16_program, f16_gemm_f16_t16_program,
+    f16_gemm_f16_t32_program, f32_add_program, f32_argmax_program, f32_dot_program,
+    f32_top16_program, fp4_probe_program, fp8_channel_activation_program,
+    fp8_channel_maximum_program, fp8_channel_r32_t16_program, fp8_channel_r64_t16_program,
+    fp8_channel_r64_t64_program, fp8_channel_t256_program, fp8_decode_probe_program,
+    fp8_probe_program, fp8_quantize_half_program, gated_silu_program, gated_silu_q8_program,
+    half_flat_mx_program, half_flat_program, half_fp8_program, head_norm_rotary_fp8_program,
+    head_norm_rotary_program, head_norm_rotary_rows_program, int4_dot_probe_program,
+    kv_append_batched_128_program, kv_append_batched_256_indexed_program,
     kv_append_batched_256_program, kv_append_batched_384_program,
     kv_append_batched_512_indexed_program, kv_append_batched_512_program,
     kv_append_batched_2048_program, kv_append_batched_int4_keys_fp8_values_program,
@@ -917,6 +918,10 @@ pub(super) fn build_attention_decode_rows_mha128_h8(
 
 pub(super) fn build_copy_columns(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, copy_columns_spec())
+}
+
+pub(super) fn build_exchange_flags(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, exchange_flags_spec())
 }
 
 pub(super) fn build_moe_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -4429,6 +4434,18 @@ fn copy_columns_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0000,
         source_bytes: CopyColumnsKernelIr::V1.canonical_bytes(),
         program: copy_columns_program().to_vec(),
+    }
+}
+
+/// The tensor group's in-kernel handoff (`tenta_tensor_parallel::flags`). Highest `v5`, so the granule is zero.
+fn exchange_flags_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-exchange-flags-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: ExchangeFlagsKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0000,
+        source_bytes: ExchangeFlagsKernelIr::V1.canonical_bytes(),
+        program: exchange_flags_program().to_vec(),
     }
 }
 
@@ -8070,6 +8087,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-attention-decode-rows-mha128-h4-v1" => Ok(attention_decode_rows_mha128_h4_spec()),
         "gfx1201-attention-decode-rows-mha128-h8-v1" => Ok(attention_decode_rows_mha128_h8_spec()),
         "gfx1201-copy-columns-v1" => Ok(copy_columns_spec()),
+        "gfx1201-exchange-flags-v1" => Ok(exchange_flags_spec()),
         "gfx1201-moe-route-v1" => Ok(moe_route_spec()),
         "gfx1201-moe-route-e256-shared-v1" => Ok(moe_route_e256_shared_spec()),
         "gfx1201-moe-route-partials-e256-v1" => Ok(moe_route_partials_e256_spec()),

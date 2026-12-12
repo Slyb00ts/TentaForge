@@ -1349,6 +1349,7 @@ impl RemoteSide {
                 received,
                 roads: vec![SlotRoad::Remote; ranks],
                 logits,
+                flags: 0,
             });
         }
         Ok(Self {

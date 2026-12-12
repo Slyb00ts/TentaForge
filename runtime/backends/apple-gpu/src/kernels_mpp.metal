@@ -4772,7 +4772,9 @@ NAXA_ONE_INSTANCE(8, 128)
 // (`stream_route_order`'s offsets): tile `y` of the grid is the y-th run of up to NAXE_BM consecutive sorted positions of
 // one expert (experts ascending, each expert's positions cut from its first), and the tile reads that expert's plane(s)
 // through the affine prompt product's staging (`NaxaLoader`, 64 k a stage in two buffers, the weight `affine_weight` in
-// half). The activations are rounded to half as they are read; the sums are kept in `f32`.
+// half). The gate and up tiles read the block input's bf16 copy (`stream_mix_read_bf16`, each value's one rounding, the
+// bits the tiles once gave the `f32` input as they read it: half the bytes a tile reads); the down tiles read the activated
+// rows in bf16; the sums are kept in `f32`.
 //
 // **One order for a row**: an output element is one accumulator from +0.0 over every 16 x 32 x 16 operation in
 // increasing k (the product's K walked from its first column to its last), as `nax_affine_gemm_one_*`'s; it reads its
@@ -4873,11 +4875,11 @@ inline bool naxe_run(device const uint *offsets, uint experts, uint tile, uint l
     return false;
 }
 
-// The `f32` row of the block's input a gate and up tile's position reads (its slot's row), or the `T` activated row a
-// down tile's position reads (the position's own).
-template <bool GATE_UP, typename T>
+// The `I` row of the block's input a gate and up tile's position reads (its slot's row of the bf16 copy), or the `T`
+// activated row a down tile's position reads (the position's own).
+template <bool GATE_UP, typename T, typename I>
 struct NaxeRows {
-    device const float *input;
+    device const I *input;
     device const T *activated;
     device const uint *order;
     uint first;
@@ -4889,7 +4891,7 @@ struct NaxeRows {
     }
     inline vec<T, 4> four(ulong at) const thread {
         if (GATE_UP) {
-            return vec<T, 4>(*(device const float4 *)(input + at));
+            return vec<T, 4>(*(device const vec<I, 4> *)(input + at));
         }
         return *(device const vec<T, 4> *)(activated + at);
     }
@@ -4903,9 +4905,9 @@ inline float naxe_swiglu(float g, float u) {
     return (g * (1.0f / (1.0f + exp(-g)))) * u;
 }
 
-template <typename T, uint BITS, uint GROUP, bool GATE_UP>
+template <typename T, typename I, uint BITS, uint GROUP, bool GATE_UP>
 inline void naxe_product(threadgroup T *staged, device const uchar *first_planes, device const uchar *second_planes,
-                         thread const NaxeRows<GATE_UP, T> &rows, uint expert, uint first, uint count,
+                         thread const NaxeRows<GATE_UP, T, I> &rows, uint expert, uint first, uint count,
                          device T *activated, device float *outputs, constant ExpertPromptParams &params,
                          uint2 tile, uint thread_index, uint simd_gid, uint lane) {
     const int columns = int(params.columns);
@@ -5085,10 +5087,10 @@ inline void naxe_product(threadgroup T *staged, device const uchar *first_planes
 #endif
 }
 
-template <typename T, uint BITS, uint GROUP>
+template <typename T, typename I, uint BITS, uint GROUP>
 kernel void nax_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [[buffer(0)]],
                                                device const uchar *up_planes [[buffer(1)]],
-                                               device const float *input [[buffer(2)]],
+                                               device const I *input [[buffer(2)]],
                                                device const uint *order [[buffer(3)]],
                                                device const uint *offsets [[buffer(4)]],
                                                device T *activated [[buffer(5)]],
@@ -5104,8 +5106,8 @@ kernel void nax_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [
     if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
         return;
     }
-    const NaxeRows<true, T> rows{input, nullptr, order, first, params.top_k, params.columns};
-    naxe_product<T, BITS, GROUP, true>(staged, gate_planes, up_planes, rows, expert, first, count, activated, nullptr,
+    const NaxeRows<true, T, I> rows{input, nullptr, order, first, params.top_k, params.columns};
+    naxe_product<T, I, BITS, GROUP, true>(staged, gate_planes, up_planes, rows, expert, first, count, activated, nullptr,
                                     params, tile, thread_index, simd_gid, lane);
 }
 
@@ -5126,16 +5128,16 @@ kernel void nax_expert_down_affine_prompt_t(device const uchar *planes [[buffer(
     if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
         return;
     }
-    const NaxeRows<false, T> rows{nullptr, activated, nullptr, first, params.top_k, params.columns};
-    naxe_product<T, BITS, GROUP, false>(staged, planes, planes, rows, expert, first, count, nullptr, outputs, params,
+    const NaxeRows<false, T, T> rows{nullptr, activated, nullptr, first, params.top_k, params.columns};
+    naxe_product<T, T, BITS, GROUP, false>(staged, planes, planes, rows, expert, first, count, nullptr, outputs, params,
                                      tile, thread_index, simd_gid, lane);
 }
 
 #define NAXE_INSTANCE(type, suffix, bits, group)                                                                                    \
     template [[host_name("nax_expert_gate_up_affine_prompt_" #suffix "_b" #bits "_g" #group)]] kernel void                        \
-    nax_expert_gate_up_affine_prompt_t<type, bits, group>(                                                                    \
+    nax_expert_gate_up_affine_prompt_t<type, type, bits, group>(                                                              \
         device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],                  \
-        device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],                             \
+        device const type *input [[buffer(2)]], device const uint *order [[buffer(3)]],                              \
         device const uint *offsets [[buffer(4)]], device type *activated [[buffer(5)]],                              \
         constant ExpertPromptParams &params [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],              \
         uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
@@ -5157,6 +5159,19 @@ NAXE_WIDTH(4)
 NAXE_WIDTH(5)
 NAXE_WIDTH(6)
 NAXE_WIDTH(8)
+#ifdef NAXE_F32_INPUT_DEFINITION
+// (a test's definition, never compiled into an engine's library) **the gate and up tiles over the `f32` block input**,
+// each value rounded to bf16 as a lane reads it: the road before the block input's bf16 copy (`stream_mix_read_bf16`),
+// which the copy's tiles answer word for word
+template [[host_name("nax_expert_gate_up_affine_prompt_f32_input_b4_g64")]] kernel void
+nax_expert_gate_up_affine_prompt_t<bfloat, float, 4, 64>(
+    device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],
+    device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],
+    device const uint *offsets [[buffer(4)]], device bfloat *activated [[buffer(5)]],
+    constant ExpertPromptParams &params [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]);
+#endif
 
 // **The exact road of the expert prompt tiles** (`--prompt-precision exact`): the same tiles in the same schedule
 // (`naxe_run`), every operand `f32`: the slot's `f32` row, the weight `fma(code, scale, bias)` in `f32`, products on the

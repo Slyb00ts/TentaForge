@@ -41,9 +41,12 @@
 //! there ([`map_into_card`]). `--diagnostics tp-host-links` forces chosen pairs through host slots, so the
 //! fallback for a refused peer mapping runs on a device.
 
+#[cfg(test)]
+mod flag_device_tests;
 pub(crate) mod frame;
 
-use crate::kernels::program::Dispatch;
+use crate::aql::FenceScope;
+use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::stage::{copy_exact, copy_list};
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -742,6 +745,10 @@ pub struct TensorPeer {
     /// Where the other card of a pair writes its half of the head's logits (a hybrid model's);
     /// zero for a model that does not split its head.
     pub logits: u64,
+    /// **This card's flag block** (`tenta_tensor_parallel::flags`) in every card's address space, zero where the
+    /// group hands off through its signals: every peer of a group whose blocks are all answered and whose pairs all
+    /// run on the peer road raises into it, and the group's exchanges wait in the kernel instead of at a gate.
+    pub flags: u64,
 }
 
 /// **Every pair of a group as `a-b:road`**, from the answers of every card in rank order: a pair
@@ -1228,6 +1235,225 @@ pub(crate) struct ExchangeMap {
     /// Exchange-major, the peers' handoff signals in rank order: exchange `e`'s gate is
     /// `in_signals[e·(N − 1)..(e + 1)·(N − 1)]`.
     in_signals: Vec<u64>,
+    /// **The in-kernel handoff** (`tenta_tensor_parallel::flags`): this card's flag block and every peer's, by peer
+    /// in rank order, where every card answered one and every pair runs on the peer road; `None` where the group
+    /// hands off through its signals.
+    flags: Option<FlagRoad>,
+}
+
+/// **The flag blocks one card's handoff dispatch names** (`tenta_tensor_parallel::flags`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlagRoad {
+    /// This card's block.
+    own: u64,
+    /// By peer in rank order, `(rank, its block)`.
+    peers: Vec<(usize, u64)>,
+}
+
+/// **The mode word's raise** of [`Program::ExchangeFlags`](crate::kernels::program::Program::ExchangeFlags).
+pub(crate) const FLAGS_RAISE: u64 = 1;
+/// **The mode word's wait**.
+pub(crate) const FLAGS_WAIT: u64 = 2;
+
+impl FlagRoad {
+    /// **The handoff dispatch** of exchange `count`: `mode` ([`FLAGS_RAISE`], [`FLAGS_WAIT`] or both) over this
+    /// card's block, whose table names its peers' blocks (`tenta_tensor_parallel::flags`).
+    pub(crate) fn dispatch(&self, count: u32, mode: u64) -> Dispatch {
+        self.bounded(count, mode, tenta_tensor_parallel::flags::WAIT_BUDGET)
+    }
+
+    /// [`Self::dispatch`] whose wait is bounded by `budget` (a test's).
+    pub(crate) fn bounded(&self, count: u32, mode: u64, budget: std::time::Duration) -> Dispatch {
+        let ticks = u64::try_from(budget.as_micros() * 100)
+            .unwrap_or(u64::MAX)
+            .min(u64::from(u32::MAX));
+        let words = tenta_tensor_parallel::flags::HandoffWords {
+            block: self.own,
+            count,
+        };
+        let mut arguments = words.arguments(0).to_vec();
+        arguments.push((16, mode | (ticks << 32)));
+        Dispatch {
+            program: Program::ExchangeFlags,
+            barrier: true,
+            workgroups: 1,
+            arguments,
+        }
+    }
+
+    /// By peer in rank order, `(rank, its block)`.
+    pub(crate) fn peers(&self) -> &[(usize, u64)] {
+        &self.peers
+    }
+}
+
+/// **The fences around an in-kernel handoff** (`tenta_tensor_parallel::flags`), over a packet's `(acquire, release,
+/// keeps its barrier)` as its runner chose them: the packet before the handoff releases at system scope, so the
+/// partial its copies wrote into a peer's memory has left this card before the raise announces it (what the handoff
+/// barrier's system release did); the handoff keeps its barrier; and the packet after it acquires at system scope and
+/// keeps its barrier, so it starts behind the wait and reads the peers' partials past any line this card's caches held
+/// of its slots (what the gate's system acquire did). `around` is whether the packet before, the packet itself and the
+/// packet after are the handoff.
+pub(crate) const fn handoff_fences(
+    (before, own, after): (bool, bool, bool),
+    (acquire, release, keeps): (FenceScope, FenceScope, bool),
+) -> (FenceScope, FenceScope, bool) {
+    let acquire = if before { FenceScope::System } else { acquire };
+    let release = if after { FenceScope::System } else { release };
+    (acquire, release, keeps || before || own)
+}
+
+/// **This card's flag block** (`tenta_tensor_parallel::flags`): uncached memory of the card, zeroed and mapped into
+/// every other card of the group this process runs, which the raises of its peers write and its waits read. Its
+/// host reads the failure record after a step and writes one where the card failed.
+pub(crate) struct FlagBlock {
+    buffer: ManuallyDrop<MemoryBuffer>,
+    /// The block's first word in this process's mapping.
+    host: std::ptr::NonNull<u64>,
+    /// **The exchanges this card's published steps have made** (`tenta_tensor_parallel::flags::HandoffWords`): the
+    /// host's count, never the card's, so many waiting workgroups need no shared word. A chained pass's lane is
+    /// published on the same queue as the plain passes, so one count runs over both.
+    issued: std::sync::atomic::AtomicU32,
+}
+
+// SAFETY: the host touches the block only through volatile reads and writes of whole aligned words of a mapping that
+// lives as long as the block, the device's view of which is uncached; nothing hands out a reference into it.
+unsafe impl Send for FlagBlock {}
+// SAFETY: as above.
+unsafe impl Sync for FlagBlock {}
+
+impl FlagBlock {
+    /// **Cuts this card's block** and maps it into every other card of `group` this process runs.
+    ///
+    /// # Errors
+    ///
+    /// An allocation or a mapping that fails.
+    pub(crate) fn open(
+        context: &NativeContext,
+        group: TensorRank,
+        cards: &GroupCards<'_>,
+    ) -> io::Result<Self> {
+        let mut buffer = ManuallyDrop::new(MemoryBuffer::allocate(
+            context,
+            tenta_tensor_parallel::flags::BLOCK_BYTES as u64,
+            MemoryKind::DeviceSignals,
+        )?);
+        buffer.zero()?;
+        for card in other_cards(context, group, cards) {
+            if let Err(error) = buffer.map_into_peer(card) {
+                // SAFETY: the buffer is taken once, here, and never used again.
+                keep_mapped(unsafe { ManuallyDrop::take(&mut buffer) });
+                return Err(error);
+            }
+        }
+        let host = buffer.host_word(0)?;
+        let block = Self {
+            buffer,
+            host,
+            issued: std::sync::atomic::AtomicU32::new(0),
+        };
+        block.set_word(
+            tenta_tensor_parallel::flags::RANKS,
+            u32::try_from(group.ranks()).unwrap_or(u32::MAX),
+        );
+        block.set_word(
+            tenta_tensor_parallel::flags::OWN_RANK,
+            u32::try_from(group.rank()).unwrap_or(u32::MAX),
+        );
+        Ok(block)
+    }
+
+    /// **Writes the peers' blocks into the table** (`tenta_tensor_parallel::flags::PEER_TABLE`), once every card
+    /// answered.
+    pub(crate) fn set_peers(&self, road: &FlagRoad) {
+        for (rank, address) in road.peers() {
+            let at = tenta_tensor_parallel::flags::PEER_TABLE + 8 * rank;
+            let distance = address.wrapping_sub(road.own);
+            self.set_word(at, distance as u32);
+            self.set_word(at + 4, (distance >> 32) as u32);
+        }
+    }
+
+    /// **The exchanges this card's published steps have made**: a step's `n`th exchange waits for count
+    /// `issued() + n`.
+    pub(crate) fn issued(&self) -> u32 {
+        self.issued.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// **Commits a published step's `exchanges`**: a step that was cut but discarded commits none, so no count runs
+    /// ahead of the peers'.
+    pub(crate) fn commit(&self, exchanges: u32) {
+        self.issued
+            .fetch_add(exchanges, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The block's address on its card.
+    pub(crate) fn va(&self) -> u64 {
+        self.buffer.va()
+    }
+
+    /// The 32-bit word at byte `offset`, read through the host's mapping.
+    pub(crate) fn word(&self, offset: usize) -> u32 {
+        // SAFETY: `offset` is one of the protocol's words, inside the block and four-byte aligned
+        unsafe {
+            std::ptr::read_volatile(self.host.as_ptr().cast::<u8>().add(offset).cast::<u32>())
+        }
+    }
+
+    /// Writes the 32-bit word at byte `offset` through the host's mapping.
+    fn set_word(&self, offset: usize, value: u32) {
+        // SAFETY: as [`Self::word`]
+        unsafe {
+            std::ptr::write_volatile(
+                self.host.as_ptr().cast::<u8>().add(offset).cast::<u32>(),
+                value,
+            );
+        }
+    }
+
+    /// **The failure record the block holds**.
+    pub(crate) fn record(&self) -> tenta_tensor_parallel::flags::FailureRecord {
+        use tenta_tensor_parallel::flags::{
+            FAILURE_CODE, FAILURE_COUNT, FAILURE_RANK, FailureRecord,
+        };
+        FailureRecord::of_words(
+            self.word(FAILURE_CODE),
+            self.word(FAILURE_COUNT),
+            self.word(FAILURE_RANK),
+        )
+    }
+
+    /// **The group's fence by name**, where a wait of card `rank` left a failure record; `None` while none stands.
+    pub(crate) fn refusal(&self, rank: usize) -> Option<String> {
+        self.record().refusal(rank)
+    }
+
+    /// **The record of a card that failed its step** (rank `rank`): every peer's wait that reads it ends, so no queue
+    /// spins on a raise this card will not make. A record already standing is kept.
+    pub(crate) fn break_up(&self, rank: usize) {
+        use tenta_tensor_parallel::flags::{
+            FAILURE_BROKEN, FAILURE_CODE, FAILURE_COUNT, FAILURE_RANK,
+        };
+        if self.word(FAILURE_CODE) != 0 {
+            return;
+        }
+        self.set_word(
+            FAILURE_COUNT,
+            self.issued
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1),
+        );
+        self.set_word(FAILURE_RANK, u32::try_from(rank).unwrap_or(u32::MAX));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.set_word(FAILURE_CODE, FAILURE_BROKEN);
+    }
+}
+
+impl Drop for FlagBlock {
+    fn drop(&mut self) {
+        // SAFETY: the buffer is taken once, here, and never used again; peers mapped it, so it is kept (ADR-0032)
+        keep_mapped(unsafe { ManuallyDrop::take(&mut self.buffer) });
+    }
 }
 
 impl ExchangeMap {
@@ -1258,6 +1484,22 @@ impl ExchangeMap {
                 in_signals.push(signal(peers[peer].signals, exchange));
             }
         }
+        // the in-kernel handoff where every card answered a block and every pair runs on the peer road
+        let flags = (peers.iter().all(|peer| {
+            peer.flags != 0
+                && peer
+                    .roads
+                    .iter()
+                    .enumerate()
+                    .all(|(sender, road)| sender == peer.rank || *road == SlotRoad::Peer)
+        }) && group.ranks() <= tenta_tensor_parallel::flags::MAX_RANKS.min(8))
+        .then(|| FlagRoad {
+            own: own.flags,
+            peers: group
+                .peers()
+                .map(|peer| (peer, peers[peer].flags))
+                .collect(),
+        });
         Ok(Self {
             group,
             slot_from: own.received.clone(),
@@ -1265,7 +1507,13 @@ impl ExchangeMap {
             out_signals: (0..count).map(|slot| signal(own.signals, slot)).collect(),
             banks: peers.iter().map(|peer| peer.signals).collect(),
             in_signals,
+            flags,
         })
+    }
+
+    /// **The in-kernel handoff of this card**, `None` where the group hands off through its signals.
+    pub(crate) const fn flags(&self) -> Option<&FlagRoad> {
+        self.flags.as_ref()
     }
 
     /// This card's rank and the group's size.
@@ -2074,6 +2322,7 @@ mod tests {
                     .collect(),
                 roads: vec![SlotRoad::Peer; ranks],
                 logits: 0,
+                flags: 0,
             })
             .collect()
     }

@@ -700,6 +700,87 @@ impl ExpertOperands {
     }
 }
 
+/// **The matrix-unit source for `device`** with `defines` put in front: the device's cooperative tensors' layout, wide
+/// steps and narrow tile baked in (`MATRIX_*`, answered beside it), then [`KERNEL_SOURCE`] and [`MPP_SOURCE`].
+fn mpp_source(device: &MetalDevice, defines: &str) -> Result<(String, [bool; 3]), MetalError> {
+    let hand_layout = hand_layout_of(device)?;
+    let wide_steps = hand_layout && wide_steps_of(device)?;
+    let narrow_tile = narrow_tile_of(device, hand_layout)?;
+    Ok((
+        format!(
+            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}",
+            u32::from(hand_layout),
+            u32::from(wide_steps),
+            u32::from(narrow_tile)
+        ),
+        [hand_layout, wide_steps, narrow_tile],
+    ))
+}
+
+/// [`KernelSet::expert_gate_up_prompt`]'s launch on `pipeline`, its `input` of `input_bytes` bytes a value.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expert_gate_up_prompt_on<'a>(
+    pipeline: &'a MetalPipeline,
+    shape: crate::stream_shape::RoutedShape,
+    (gate, up): (
+        crate::stream_shape::ExpertStack,
+        crate::stream_shape::ExpertStack,
+    ),
+    (gate_planes, up_planes): (impl KernelInput<'a>, impl KernelInput<'a>),
+    (input, input_bytes): (impl KernelInput<'a>, usize),
+    (order, offsets): (impl KernelInput<'a>, impl KernelInput<'a>),
+    activated: impl KernelOutput<'a>,
+    operands: ExpertOperands,
+) -> Result<MetalDispatch<'a>, MetalError> {
+    let block = gate.prompt_words(
+        shape.width(),
+        shape.hidden(),
+        up,
+        shape.top_k(),
+        shape.experts(),
+    )?;
+    at_least(
+        "gate_planes",
+        gate_planes.byte_len(),
+        gate.stack_bytes(shape.experts()),
+    )?;
+    at_least(
+        "up_planes",
+        up_planes.byte_len(),
+        up.stack_bytes(shape.experts()),
+    )?;
+    at_least(
+        "input",
+        input.byte_len(),
+        shape.rows() * shape.hidden() * input_bytes,
+    )?;
+    at_least("order", order.byte_len(), shape.slot_bytes())?;
+    at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+    at_least(
+        "activated",
+        activated.byte_len(),
+        shape.slots() * shape.width() * operands.activated_bytes(),
+    )?;
+    Ok(MetalDispatch::checked(
+        pipeline,
+        vec![
+            gate_planes.bind(),
+            up_planes.bind(),
+            input.bind(),
+            order.bind(),
+            offsets.bind(),
+            activated.bind(),
+            MetalBinding::Inline(block),
+        ],
+        [
+            shape.width() / (crate::stream_shape::PROMPT_EXPERT_TILE / 2),
+            shape.prompt_expert_tiles(),
+            1,
+        ],
+        [crate::stream_shape::PROMPT_EXPERT_THREADS, 1, 1],
+    ))
+}
+
 /// **The pipeline of a prompt chunk's expert product over `stack`**: an MLX affine width and group's, refused for any
 /// other encoding.
 fn expert_prompt_pipeline<'a>(
@@ -1174,16 +1255,8 @@ impl KernelSet {
         // The device is asked first how its cooperative tensors are laid out; the answer is baked
         // into the source as `MATRIX_HAND_LAYOUT`, so the library (and any cache keyed by its
         // source) is the one for that layout.
-        let hand_layout = hand_layout_of(device)?;
-        let wide_steps = hand_layout && wide_steps_of(device)?;
-        let narrow_tile = narrow_tile_of(device, hand_layout)?;
-        let combined = format!(
-            "{}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}",
-            probe.unwrap_or(""),
-            u32::from(hand_layout),
-            u32::from(wide_steps),
-            u32::from(narrow_tile)
-        );
+        let (combined, [hand_layout, wide_steps, narrow_tile]) =
+            mpp_source(device, probe.unwrap_or(""))?;
         let library = device.compile(&combined)?;
         let pipeline = |name: &str| device.pipeline(&library, name);
         // a family `<stem>_b<bits>_g<group>` over `widths` by `AFFINE_GROUPS`, the groups of a width side by side
@@ -4507,8 +4580,10 @@ impl KernelSet {
     }
 
     /// **A prompt chunk's grouped MLX affine gate and up products with their activation** (the Stream program's routed
-    /// block, the delta rule): each sorted position's `width` activated values `(g · sigmoid(g)) · u`, in the road's operands, from its
-    /// slot's row of the `f32` `input` (`order`) and its expert's planes, the positions of an expert cut in runs of
+    /// block, the delta rule): each sorted position's `width` activated values `(g · sigmoid(g)) · u`, in the road's
+    /// operands, from its slot's row of `input` (`order`: on the bf16 road the block input's bf16 copy,
+    /// `stream_mix_read_bf16`'s, the bits the tiles gave the `f32` rows as they read them; on the exact road the `f32`
+    /// rows) and its expert's planes, the positions of an expert cut in runs of
     /// [`crate::stream_shape::PROMPT_EXPERT_TILE`] by `offsets` (`stream_route_order`'s). One accumulator a value over K
     /// in increasing order on either road ([`ExpertOperands`]): a slot's values are a function of its row and its expert
     /// alone.
@@ -4548,49 +4623,34 @@ impl KernelSet {
             ExpertOperands::Exact => &mpp.simd_expert_gate_up_prompt,
         };
         let pipeline = expert_prompt_pipeline(pipelines, gate, kernel)?;
-        let block = gate.prompt_words(
-            shape.width(),
-            shape.hidden(),
-            up,
-            shape.top_k(),
-            shape.experts(),
-        )?;
-        at_least(
-            "gate_planes",
-            gate_planes.byte_len(),
-            gate.stack_bytes(shape.experts()),
-        )?;
-        at_least(
-            "up_planes",
-            up_planes.byte_len(),
-            up.stack_bytes(shape.experts()),
-        )?;
-        at_least("input", input.byte_len(), shape.hidden_bytes())?;
-        at_least("order", order.byte_len(), shape.slot_bytes())?;
-        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
-        at_least(
-            "activated",
-            activated.byte_len(),
-            shape.slots() * shape.width() * operands.activated_bytes(),
-        )?;
-        Ok(MetalDispatch::checked(
+        // the bf16 road reads the block input's bf16 copy, the exact road the `f32` rows
+        expert_gate_up_prompt_on(
             pipeline,
-            vec![
-                gate_planes.bind(),
-                up_planes.bind(),
-                input.bind(),
-                order.bind(),
-                offsets.bind(),
-                activated.bind(),
-                MetalBinding::Inline(block),
-            ],
-            [
-                shape.width() / (crate::stream_shape::PROMPT_EXPERT_TILE / 2),
-                shape.prompt_expert_tiles(),
-                1,
-            ],
-            [crate::stream_shape::PROMPT_EXPERT_THREADS, 1, 1],
-        ))
+            shape,
+            (gate, up),
+            (gate_planes, up_planes),
+            (input, operands.activated_bytes()),
+            (order, offsets),
+            activated,
+            operands,
+        )
+    }
+
+    /// (a test's definition) **[`Self::expert_gate_up_prompt`]'s bf16 tiles over the `f32` rows**, each value rounded
+    /// to bf16 as a lane reads it: the road before the block input's bf16 copy, compiled for MLX affine 4/64 only
+    /// (`NAXE_F32_INPUT_DEFINITION` of `kernels_mpp.metal`, never in an engine's library).
+    #[cfg(test)]
+    pub(crate) fn expert_gate_up_prompt_f32_definition(
+        device: &MetalDevice,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> Result<MetalPipeline, MetalError> {
+        let (source, _) = mpp_source(device, "#define NAXE_F32_INPUT_DEFINITION 1\n")?;
+        let library = device.compile(&source)?;
+        device.pipeline_with(
+            &library,
+            "nax_expert_gate_up_affine_prompt_f32_input_b4_g64",
+            &[affine_header(setting)],
+        )
     }
 
     /// **A prompt chunk's grouped MLX affine down product** ([`Self::expert_gate_up_prompt`]'s order): each sorted

@@ -1243,7 +1243,13 @@ impl NativePrefillEngine {
     pub(crate) fn gemma4_complete_chained(
         &mut self,
     ) -> io::Result<(Vec<crate::kernels::gemma4::Picked>, Duration)> {
-        let completed = self.gemma4_engine()?.complete_chained();
+        let mut completed = self.gemma4_engine()?.complete_chained();
+        // a handoff whose wait failed left its record: the picks it read are no answer
+        if completed.is_ok()
+            && let Some(refusal) = self.tensor_flag_refusal()
+        {
+            completed = Err(refusal);
+        }
         // (a pass that did not complete commits nothing: its marks go with it, and with the chain's where none is left);
         // **the chain drained: the passes it ran commit their marks** (decision 3: no pass on the card reads a row a
         // drop moves now)

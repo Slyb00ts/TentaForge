@@ -744,6 +744,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "chain-ids" => (kernels::chain_ids::write(), "chain_ids_gfx1201_v1.s"),
         "copy-flat" => (kernels::copy_flat::write(), "copy_flat_gfx1201_v1.s"),
         "copy-list" => (kernels::copy_flat::write_list(), "copy_list_gfx1201_v1.s"),
+        "exchange-flags" => (
+            kernels::exchange_flags::write(),
+            "exchange_flags_gfx1201_v1.s",
+        ),
         "copy-columns" => (
             kernels::copy_flat::write_columns(),
             "copy_columns_gfx1201_v1.s",
@@ -1395,6 +1399,7 @@ const EVERY: &[(&str, &str)] = &[
     ("copy-flat", "copy_flat"),
     ("copy-list", "copy_list"),
     ("copy-columns", "copy_columns"),
+    ("exchange-flags", "exchange_flags"),
     ("rotary-half", "rotary_half"),
     ("rotary-int4", "rotary_int4"),
     ("rotary-partial", "rotary_partial"),

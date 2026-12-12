@@ -1750,10 +1750,14 @@ impl HybridEngine {
             // **A read**: the `[down | inject]` product of the normed stream, the mix's activations and scalars, the
             // `up` product and the block input `BLOCK_INPUT`.
             macro_rules! read {
-                ($read:expr, $shape:expr, $injects:expr) => {{
+                ($read:expr, $shape:expr, $injects:expr) => {{ read!($read, $shape, $injects, None) }};
+                ($read:expr, $shape:expr, $injects:expr, $copy:expr) => {{
                     let read: StreamRead = $read;
+                    let copy: Option<usize> = $copy;
                     let shape: StreamReadShape = $shape;
                     if two_launch_reads {
+                        // a lone row's pass: no prompt expert tiles read a copy
+                        let _ = copy;
                         let (down, up) = read_planes(read, $injects).ok_or_else(|| {
                             malformed("a read of two launches lost its lone planes".to_owned())
                         })?;
@@ -1841,10 +1845,18 @@ impl HybridEngine {
                         true,
                     )?;
                     let (up, normed, mixed) = (slot(UP), slot(NORMED), slot(BLOCK_INPUT));
-                    batch.encode(move |set| {
-                        let ([up, normed], [mixed]) = set.slots([up, normed], [mixed])?;
-                        sk.stream_mix_read(shape, up, normed, mixed)
-                    })?;
+                    if let Some(copy) = copy {
+                        batch.encode(move |set| {
+                            let ([up, normed], [mixed, copy]) =
+                                set.slots([up, normed], [mixed, copy])?;
+                            sk.stream_mix_read(shape, up, normed, mixed, Some(copy))
+                        })?;
+                    } else {
+                        batch.encode(move |set| {
+                            let ([up, normed], [mixed]) = set.slots([up, normed], [mixed])?;
+                            sk.stream_mix_read(shape, up, normed, mixed, None::<&mut MetalBuffer>)
+                        })?;
+                    }
                     }
                 }};
             }
@@ -2685,7 +2697,16 @@ impl HybridEngine {
                     }
                 }
                 write_stream!(stream_layer.ffn.norm);
-                read!(stream_layer.ffn, read_shape, branches);
+                let (gate_stack, gate_view) = this.expert_stack(arena, layer.ffn_gate, experts)?;
+                let (up_stack, up_view) = this.expert_stack(arena, layer.ffn_up, experts)?;
+                let (down_stack, down_view) = this.expert_stack(arena, layer.ffn_down, experts)?;
+                // **A prompt chunk's MLX affine expert tiles** (the delta rule) on bf16 operands read the block input's
+                // bf16 copy, written beside it by the read (`stream_mix_read_bf16`)
+                let prompt_tiles = prompt_pass && gate_stack.is_affine() && down_stack.is_affine();
+                let tiles_copy = (prompt_tiles
+                    && matches!(expert_operands, crate::kernels::ExpertOperands::Bf16))
+                .then(|| slot(BLOCK_INPUT_BF16));
+                read!(stream_layer.ffn, read_shape, branches, tiles_copy);
                 // **The routed block**: the route, the slot order, the grouped expert products, the shared expert and
                 // the combine.
                 let routed = layer
@@ -2703,9 +2724,6 @@ impl HybridEngine {
                 let (activated, outputs) = (slot(ACTIVATED), slot(OUTPUTS));
                 let (router, shared_gate) = (routed.router, stream_layer.shared_gate);
                 let route_logits = slot(ROUTE_LOGITS);
-                let (gate_stack, gate_view) = this.expert_stack(arena, layer.ffn_gate, experts)?;
-                let (up_stack, up_view) = this.expert_stack(arena, layer.ffn_up, experts)?;
-                let (down_stack, down_view) = this.expert_stack(arena, layer.ffn_down, experts)?;
                 let [shared_gate_plane, shared_up_plane, shared_down_plane] = stream_layer.shared;
                 let (sgate, sup, sact, shared) = (
                     slot(SHARED_GATE),
@@ -2989,10 +3007,12 @@ impl HybridEngine {
                 // **A prompt chunk's MLX affine expert products** (the delta rule) run over the pass's slots sorted by
                 // expert, as MLX's `gather_qmm`: bf16 operands on the matrix units by default, `f32` ones under
                 // `--prompt-precision exact`; every other pass's in a decode row's own order
-                if prompt_pass && gate_stack.is_affine() && down_stack.is_affine() {
+                if prompt_tiles {
+                    // the bf16 road's tiles read the block input's bf16 copy, the exact road's the `f32` rows
+                    let input = tiles_copy.unwrap_or(x);
                     batch.encode(move |set| {
                         let ([input, order, offsets], [activated]) =
-                            set.slots([x, order_slot, offsets], [activated])?;
+                            set.slots([input, order_slot, offsets], [activated])?;
                         kernels.expert_gate_up_prompt(
                             routed_shape,
                             (gate_stack, up_stack),

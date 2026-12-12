@@ -128,6 +128,7 @@ mod embed_gather_q4;
 mod embed_gather_q5;
 mod embed_gather_q6;
 mod embed_gather_q8;
+mod exchange_flags;
 mod f16_gemm_f16;
 mod f16_gemm_f16_t16;
 mod f16_gemm_f16_t32;
@@ -639,6 +640,7 @@ pub enum Instruction {
     AttentionDecodeRowsMha128H4Program,
     AttentionDecodeRowsMha128H8Program,
     CopyColumnsProgram,
+    ExchangeFlagsProgram,
     MoeRouteProgram,
     MoeRouteE256SharedProgram,
     MoeRoutePartialsE256Program,
@@ -1077,6 +1079,28 @@ pub struct CopyListKernelIr {
 pub struct CopyColumnsKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
+}
+
+/// **The tensor group's in-kernel handoff** (`tenta_tensor_parallel::flags`): one wave, one lane at work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeFlagsKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl ExchangeFlagsKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 32,
+        kernarg_bytes: 24,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.exchange.flag");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
 }
 
 impl CopyColumnsKernelIr {
@@ -7579,6 +7603,10 @@ impl Emitter {
                 output.extend_from_slice(&copy_columns::program());
                 return Ok(());
             }
+            Instruction::ExchangeFlagsProgram => {
+                output.extend_from_slice(&exchange_flags::program());
+                return Ok(());
+            }
             Instruction::MoeRouteProgram => {
                 output.extend_from_slice(&moe_route::program());
                 return Ok(());
@@ -9361,6 +9389,10 @@ impl Emitter {
 
     pub fn emit_copy_columns(self) -> Result<NativeModule, EmitterError> {
         object::build_copy_columns(self)
+    }
+
+    pub fn emit_exchange_flags(self) -> Result<NativeModule, EmitterError> {
+        object::build_exchange_flags(self)
     }
 
     pub fn emit_moe_route(self) -> Result<NativeModule, EmitterError> {
@@ -11316,6 +11348,10 @@ fn attention_decode_rows_mha128_h8_program() -> [Instruction; 1] {
 
 fn copy_columns_program() -> [Instruction; 1] {
     [Instruction::CopyColumnsProgram]
+}
+
+fn exchange_flags_program() -> [Instruction; 1] {
+    [Instruction::ExchangeFlagsProgram]
 }
 
 fn moe_route_program() -> [Instruction; 1] {

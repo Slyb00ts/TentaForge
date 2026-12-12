@@ -19,7 +19,10 @@
 //! each as it is cut, Gemma 4's queues it in its wave and marks its gate and handoff at their
 //! positions, and publishes the wave whole at the step's end.
 
-use super::{ExchangeMap, Gate, TensorMeeting, TwoShot, slot_parity, tree_addresses};
+use super::{
+    ExchangeMap, FLAGS_RAISE, FLAGS_WAIT, FlagBlock, FlagRoad, Gate, TensorMeeting, TwoShot,
+    slot_parity, tree_addresses,
+};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{ElementwiseOp, elementwise_flat};
 use crate::kernels::stage::{copy_exact, copy_list};
@@ -241,6 +244,11 @@ pub(crate) struct GroupFrame {
     /// slot (past a pair, once into the tree's first sum as staging and copied from there), every sum reading this
     /// card's own partial rounded and a peer's stored values, in `f32`.
     bf16: bool,
+    /// **This card's flag block** where the map hands off in the kernel (`tenta_tensor_parallel::flags`): its failure
+    /// record is read once the step's last segment ran, and a record fences the group by name.
+    flag_block: Option<Arc<FlagBlock>>,
+    /// The exchanges this step has handed off in the kernel, committed to the block once the step is published.
+    flags_cut: u32,
     /// **Whether the next all-reduce's partial is already in the peer's slot**, written there by the product that ended
     /// the split as it wrote its own ([`Self::mirror_slot`], the pair scaling series of 2026-12-12): the reduce then
     /// copies nothing.
@@ -262,6 +270,7 @@ pub(crate) struct FrameParts {
     pub(crate) width: usize,
     pub(crate) remote: Option<crate::kernels::remote::RemoteCuts>,
     pub(crate) bf16: bool,
+    pub(crate) flag_block: Option<Arc<FlagBlock>>,
 }
 
 impl GroupFrame {
@@ -286,8 +295,15 @@ impl GroupFrame {
             width: parts.width,
             remote: parts.remote,
             bf16: parts.bf16,
+            flag_block: parts.flag_block,
+            flags_cut: 0,
             mirrored: false,
         }
+    }
+
+    /// **The in-kernel handoff of this step**: the map's flag road where this card holds its block.
+    fn flag_road(&self) -> Option<&FlagRoad> {
+        self.flag_block.as_ref().and(self.map.flags())
     }
 
     /// **Ends a segment**: publishes what `plan` holds behind the gate the last cut left, with the
@@ -387,7 +403,12 @@ impl GroupFrame {
         plan: &[Dispatch],
     ) -> io::Result<()> {
         let finished = if self.slot_cuts.is_multiple_of(2) {
-            self.publish_last(road, plan).map(|_| ())
+            self.publish_last(road, plan).map(|_| {
+                // a lane is published on the card's one queue: its exchanges count on with the plain passes'
+                if let Some(block) = self.flag_block.as_ref() {
+                    block.commit(std::mem::take(&mut self.flags_cut));
+                }
+            })
         } else {
             Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
@@ -513,9 +534,23 @@ impl GroupFrame {
         plan: &mut Vec<Dispatch>,
         exchange: usize,
     ) -> io::Result<()> {
+        // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): the segment ends with the dispatch that raises
+        // this card's count on every peer once its copies landed and waits until every peer's has landed in this
+        // card's flags, so the next segment needs no gate and this one no handoff
+        let count = self.flag_block.as_ref().map_or(0, |block| {
+            block.issued().wrapping_add(self.flags_cut).wrapping_add(1)
+        });
+        let flagged = self
+            .flag_road()
+            .map(|road| road.dispatch(count, FLAGS_RAISE | FLAGS_WAIT));
+        self.flags_cut += u32::from(flagged.is_some());
+        let in_kernel = flagged.is_some();
+        if let Some(handoff) = flagged {
+            plan.push(handoff);
+        }
         let (gate, handoff) = (
             self.pending_gate.take(),
-            Some(self.map.out_signals[exchange]),
+            (!in_kernel).then(|| self.map.out_signals[exchange]),
         );
         let gate = match gate.as_ref() {
             Some(gate) => self.map.gate(gate)?,
@@ -537,7 +572,7 @@ impl GroupFrame {
         self.segments += 1;
         self.slot_cuts += 1;
         plan.clear();
-        self.pending_gate = Some(Gate::Exchange(exchange));
+        self.pending_gate = (self.flag_road().is_none()).then_some(Gate::Exchange(exchange));
         Ok(())
     }
 
@@ -710,13 +745,35 @@ impl GroupFrame {
     /// [`Self::finish`]'s body, which leaves the discard to its caller.
     fn finish_step(&mut self, road: &mut impl SegmentRoad, plan: &[Dispatch]) -> io::Result<()> {
         let submitted = self.publish_last(road, plan)?;
+        if let Some(block) = self.flag_block.as_ref() {
+            block.commit(std::mem::take(&mut self.flags_cut));
+        }
         let published = self.begun.elapsed();
         road.wait(submitted)?;
+        // a wait that outlasted its budget or read a failed peer's record left this card's: the group is fenced
+        if let Some(refusal) = self
+            .flag_block
+            .as_ref()
+            .and_then(|block| block.refusal(self.rank))
+        {
+            return Err(io::Error::other(refusal));
+        }
         // (on a road that publishes its wave whole at the step's end, Gemma 4's, `publish_us` holds the wave's run
         // as well: its publish waits for the wave)
         if crate::diagnostics::on(crate::diagnostics::Instrument::TpTrace) {
+            let flags = self.flag_block.as_ref().map_or_else(String::new, |block| {
+                format!(
+                    " flags_issued={} flags_in={:?}",
+                    block.issued(),
+                    self.map
+                        .group()
+                        .peers()
+                        .map(|peer| block.word(tenta_tensor_parallel::flags::flag_offset(peer)))
+                        .collect::<Vec<u32>>()
+                )
+            });
             eprintln!(
-                "tp-trace rank={} segments={} dispatches={} publish_us={} total_us={}",
+                "tp-trace rank={} segments={} dispatches={} publish_us={} total_us={}{flags}",
                 self.rank,
                 self.segments + 1,
                 self.next_block,
@@ -840,6 +897,7 @@ mod tests {
                     .collect(),
                 roads: vec![SlotRoad::Peer; ranks],
                 logits: 0,
+                flags: 0,
             })
             .collect();
         let group = TensorRank::new(rank, ranks).expect("a group");
@@ -859,6 +917,7 @@ mod tests {
             width: 4,
             remote: None,
             bf16: false,
+            flag_block: None,
         })
     }
 

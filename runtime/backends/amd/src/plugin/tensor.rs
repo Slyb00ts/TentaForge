@@ -812,6 +812,7 @@ impl LoadedModel {
                 received: vec![[0, 0]; ranks],
                 roads: vec![crate::kernels::group::SlotRoad::Remote; ranks],
                 logits: 0,
+                flags: 0,
             })
             .collect();
         for (at, engine) in std::iter::once(&mut self.engine)
@@ -4239,6 +4240,7 @@ mod emulated_exchange {
                 received: slots.addresses(),
                 roads: slots.roads(),
                 logits: 0,
+                flags: 0,
             });
             built.push(Rank {
                 runner: DispatchRunner::open_unprobed_on((*card).clone())?,

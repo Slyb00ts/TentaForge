@@ -148,6 +148,9 @@ pub(crate) struct TensorState {
     /// **Whether the partials travel as BF16** (TF-P02-104): a Gemma 4 rank's share says so; the Bielik plan's groups
     /// exchange `f32` rows.
     bf16: bool,
+    /// **This card's flag block** (`tenta_tensor_parallel::flags`) where every rank runs in this process: what its
+    /// peers raise into and its exchanges wait on in the kernel, where the map finds every pair on the peer road.
+    flag_block: Option<Arc<crate::kernels::group::FlagBlock>>,
 }
 
 /// **The handoff signals a dense card's bank holds**: one an exchange, two exchanges a layer (the
@@ -800,6 +803,7 @@ impl NativePrefillEngine {
             received: state._received.addresses(),
             roads: state._received.roads(),
             logits: 0,
+            flags: state.flag_block.as_ref().map_or(0, |block| block.va()),
         }
     }
 
@@ -846,6 +850,14 @@ impl NativePrefillEngine {
             )?),
             _ => None,
         };
+        // **the in-kernel handoff's block** (`tenta_tensor_parallel::flags`): a group whose ranks all run here
+        let flag_block = if cards.any_remote() {
+            None
+        } else {
+            Some(Arc::new(crate::kernels::group::FlagBlock::open(
+                &context, group, cards,
+            )?))
+        };
         Ok(TensorState {
             group,
             layers: cut,
@@ -864,6 +876,7 @@ impl NativePrefillEngine {
             exchange: ExchangeChoice::unmeasured(group.ranks()),
             remote,
             bf16: false,
+            flag_block,
         })
     }
 
@@ -899,6 +912,13 @@ impl NativePrefillEngine {
         };
         let count = bank_signals(state.exchange_layers, state.group.pair_peer().is_none());
         state.map = Some(Arc::new(ExchangeMap::of(state.group, peers, count)?));
+        // the peers' blocks into this card's table, which the handoff raises into and reads their records from
+        if let (Some(block), Some(road)) = (
+            state.flag_block.as_ref(),
+            state.map.as_ref().and_then(|map| map.flags()),
+        ) {
+            block.set_peers(road);
+        }
         // **a chained pass's addresses on the bank's second page** (ABI 44 group 41): every card's answer with its
         // bank one page on, the same slots; a group with a remote rank chains nothing
         state.chain_map = match state.remote {
@@ -909,6 +929,8 @@ impl NativePrefillEngine {
                     .iter()
                     .map(|peer| TensorPeer {
                         signals: peer.signals + page,
+                        // the same flag block: a lane is published on the card's one queue, in the order the plain
+                        // passes are, so one count runs over both (`tenta_tensor_parallel::flags`)
                         ..peer.clone()
                     })
                     .collect();
@@ -1049,6 +1071,18 @@ impl NativePrefillEngine {
         Ok(())
     }
 
+    /// **The group's fence by name where this card's in-kernel handoff left a failure record**
+    /// (`tenta_tensor_parallel::flags`), read once a pass that was not waited by its frame (a chained one) completed;
+    /// `None` without a record or a block.
+    pub(crate) fn tensor_flag_refusal(&self) -> Option<io::Error> {
+        let state = self.tensor.as_ref()?;
+        state
+            .flag_block
+            .as_ref()?
+            .refusal(state.group.rank())
+            .map(io::Error::other)
+    }
+
     /// **Breaks this card's meeting with the others and releases the signals they wait on**, so
     /// that a card that failed a step does not leave another's queue stopped at a gate for good.
     pub fn tensor_break_up(&mut self) {
@@ -1060,6 +1094,10 @@ impl NativePrefillEngine {
                     * bank_signals(state.exchange_layers, state.group.pair_peer().is_none()),
                 state.meeting.as_deref(),
             );
+            // every peer's in-kernel wait on this card ends on its record (`tenta_tensor_parallel::flags`)
+            if let Some(block) = state.flag_block.as_ref() {
+                block.break_up(state.group.rank());
+            }
             // a member releases every remote peer too (ABI 25)
             if let Some(remote) = state.remote.as_ref() {
                 remote.link.release(&format!(
@@ -1283,6 +1321,14 @@ impl TensorState {
         if let Some(remote) = state.remote.as_ref() {
             remote.link.arm(&(0..count).collect::<Vec<usize>>())?;
         }
+        // a failure record standing from an earlier step: the group is fenced (`tenta_tensor_parallel::flags`)
+        if let Some(refusal) = state
+            .flag_block
+            .as_ref()
+            .and_then(|block| block.refusal(state.group.rank()))
+        {
+            return Err(io::Error::other(refusal));
+        }
         meeting.wait_word(pass_word(width))?;
         crate::kernels::group::count_frame(state.group.rank(), &mut state.frames)?;
         Ok(GroupFrame::of(FrameParts {
@@ -1302,6 +1348,7 @@ impl TensorState {
                 .as_ref()
                 .map(|remote| remote.cuts(state.group.rank())),
             bf16: state.bf16,
+            flag_block: state.flag_block.clone(),
         }))
     }
 }
@@ -1665,6 +1712,7 @@ mod bank_tests {
                         .collect(),
                     roads: vec![SlotRoad::Peer; ranks],
                     logits: 0,
+                    flags: 0,
                 })
                 .collect();
             let adds = rank_tree_adds(ranks).unwrap();

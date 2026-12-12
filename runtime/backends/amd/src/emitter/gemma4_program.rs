@@ -183,6 +183,9 @@ pub(crate) enum Gemma4Kernel {
     CopyList,
     /// **The merge of a sliced group's records** (ADR-0049 amendment of 2026-12-12): the dense engine's grid merge.
     GridMerge,
+    /// **A tensor group's in-kernel handoff** (`tenta_tensor_parallel::flags`): the dense engine's raise and wait over
+    /// the group's uncached flags, which ends a segment in place of a handoff and a gate.
+    ExchangeFlags,
     /// **AMD's Quark MXFP4 release** (ADR-0012 amendment of 2026-12-07): the dense engine's MXFP4 products at its four
     /// tiles over the resident MXFP4 planes, the in-place MX FP4 quantization of their activation tile (the release's
     /// dynamic activations), the `BF16` products of the tied head and the `BF16` word table's gather.
@@ -317,7 +320,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 94] = [
+    pub(crate) const ALL: [Self; 95] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -357,6 +360,7 @@ impl Gemma4Kernel {
         Self::Elementwise,
         Self::CopyList,
         Self::GridMerge,
+        Self::ExchangeFlags,
         Self::Mxfp4,
         Self::Mxfp4T64,
         Self::Mxfp4T16,
@@ -440,6 +444,7 @@ impl Gemma4Kernel {
             Self::Elementwise => Program::Elementwise,
             Self::CopyList => Program::CopyList,
             Self::GridMerge => Program::AttentionGridMerge,
+            Self::ExchangeFlags => Program::ExchangeFlags,
             Self::Mxfp4 => Program::Mxfp4GemmF16,
             Self::Mxfp4T64 => Program::Mxfp4GemmF16T64,
             Self::Mxfp4T16 => Program::Mxfp4GemmF16T16,
@@ -554,6 +559,7 @@ impl Gemma4Kernel {
             Self::Elementwise => super::ElementwiseKernelIr::V1.kernarg_bytes,
             Self::CopyList => super::CopyListKernelIr::V1.kernarg_bytes,
             Self::GridMerge => super::AttentionGridMergeKernelIr::V1.kernarg_bytes,
+            Self::ExchangeFlags => super::ExchangeFlagsKernelIr::V1.kernarg_bytes,
             Self::Mxfp4 => super::Mxfp4GemmF16KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T64 => super::Mxfp4GemmF16T64KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T16 => super::Mxfp4GemmF16T16KernelIr::V1.kernarg_bytes,

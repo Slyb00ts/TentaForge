@@ -592,7 +592,9 @@ pub(crate) mod pass_role {
     pub(crate) const LOGITS: usize = 49;
     pub(crate) const ROUTE_LOGITS: usize = 50;
     pub(crate) const PARTIALS: usize = 51;
-    pub(crate) const ROLES: usize = 52;
+    /// The block input's bf16 copy, the operand a prompt pass's expert tiles read.
+    pub(crate) const BLOCK_INPUT_BF16: usize = 52;
+    pub(crate) const ROLES: usize = 53;
 }
 
 /// **The wide prompt words the Stream program runs** (`prompt-pass` `parameters[2]`, the widest word a seat is offered,
@@ -658,7 +660,8 @@ impl StreamPassNeed {
 /// working set prices at [`StreamPassNeed::widest`]: the stream's rows, the reads' and writes' rows, the Gated DeltaNet's
 /// and the sparse attention's rows, the indexer's rows, scores and mask, the runs' row words, turns and rotary table, the
 /// routed block's ids, weights, order and expert work, the shared expert's rows, the n-gram layer's side rows and its
-/// products, the tokens, the head's input and logits of the rows answered, and the sparse attention's split parts.
+/// products, the tokens, the head's input and logits of the rows answered, the sparse attention's split parts, and the
+/// block input's bf16 copy (a prompt pass's expert tiles' operand).
 pub(crate) fn stream_pass_scratch(
     f: &StreamFigures,
     rotary_dim: usize,
@@ -753,6 +756,7 @@ pub(crate) fn stream_pass_scratch(
         (LOGITS, need.answer_rows * vocabulary * 4),
         (ROUTE_LOGITS, routed.logits_bytes()),
         (PARTIALS, attention.partial_bytes(count)),
+        (BLOCK_INPUT_BF16, count * hidden * 2),
     ] {
         sizes[role] = bytes.max(4);
     }

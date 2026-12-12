@@ -5739,14 +5739,14 @@ impl SegmentRoad for Gemma4Engine {
         // (a chained pass's wave is its lane's, published whole: past its half of the arena it is an ordinary `BUSY`,
         // and the host runs the round unchained)
         if self.runner.queued() + dispatches > self.runner.wave_room() {
-            return Err(io::Error::new(
+            return Err(self.past_a_cut(io::Error::new(
                 if self.runner.in_lane() {
                     io::ErrorKind::ResourceBusy
                 } else {
                     io::ErrorKind::InvalidInput
                 },
                 "a Gemma 4 group segment past the dispatches one wave's argument arena holds",
-            ));
+            )));
         }
         Ok(())
     }
@@ -5759,7 +5759,9 @@ impl SegmentRoad for Gemma4Engine {
         handoff: &[u64],
         completion: bool,
     ) -> io::Result<u64> {
-        let published = self.publish_segment(plan, gate, handoff, completion);
+        let published = self
+            .publish_segment(plan, gate, handoff, completion)
+            .map_err(|error| self.past_a_cut(error));
         if published.is_err() {
             self.runner.discard();
         }
@@ -5778,7 +5780,9 @@ impl SegmentRoad for Gemma4Engine {
     }
 
     fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
-        let queued = self.queue_plan(plan);
+        let queued = self
+            .queue_plan(plan)
+            .map_err(|error| self.past_a_cut(error));
         plan.clear();
         if queued.is_err() {
             self.runner.discard();
@@ -5824,10 +5828,21 @@ impl Gemma4Engine {
         }
         if self.runner.queued() >= GEMMA4_GROUP_WAVE_CUT {
             // the next segment's gate stands at the next wave's first dispatch
-            self.runner.flush_group()?;
-            self.runner.open_group()?;
+            self.runner.cut_group()?;
         }
         Ok(())
+    }
+
+    /// **A group step's error once part of its wave has run** (the review of `8cadc9756`, M2): the cut's handoffs
+    /// raised on the peers and the host's count moved past them, so no refusal is one that moved nothing any more and
+    /// the group fences (`Other`), whatever kind it had; before the cut it keeps its kind.
+    fn past_a_cut(&self, error: io::Error) -> io::Error {
+        if self.runner.cut_in_step() && tenta_device::plugin::refusal::refused_before_moving(&error)
+        {
+            io::Error::other(format!("after part of the group step ran: {error}"))
+        } else {
+            error
+        }
     }
 }
 

@@ -6590,6 +6590,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::CopyFlat
         | Program::CopyList
         | Program::CopyColumns
+        | Program::ExchangeFlags
         | Program::F32Add
         | Program::GatedSiluQ8
         | Program::Q8Quantize

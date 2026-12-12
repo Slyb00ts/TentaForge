@@ -2041,6 +2041,8 @@ impl ScheduleEngine {
         let answer = TensorPeer {
             rank: group.rank(),
             signals: signals.va(),
+            // the hybrid hands off through its signals (the flags measured no faster here)
+            flags: 0,
             received: received.addresses(),
             roads: received.roads(),
             logits: head.as_ref().map_or(0, |(half, _)| half.logits),
@@ -4494,6 +4496,7 @@ mod head_tests {
         let answer = |rank: usize, received: Vec<[u64; 2]>| TensorPeer {
             rank,
             signals: 0x10_0000 * (rank as u64 + 1),
+            flags: 0,
             received,
             roads: vec![SlotRoad::Peer; 2],
             logits: 0,
@@ -5857,6 +5860,7 @@ mod tree_tests {
             .map(|receiver| TensorPeer {
                 rank: receiver,
                 signals: 0x100_0000 * (receiver as u64 + 1),
+                flags: 0,
                 received: (0..ranks)
                     .map(|sender| {
                         if sender == receiver {

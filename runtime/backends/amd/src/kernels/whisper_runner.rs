@@ -150,6 +150,10 @@ pub(crate) trait RunnerProgram: Copy + Ord + std::fmt::Debug + 'static {
     /// # Errors
     /// The emitter's own refusal.
     fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError>;
+    /// **Whether this program is a tensor group's in-kernel handoff** (`crate::kernels::group::handoff_fences`).
+    fn handoff(self) -> bool {
+        false
+    }
 }
 
 impl RunnerProgram for WhisperKernel {
@@ -246,6 +250,9 @@ impl RunnerProgram for Gemma4Kernel {
     fn group_segment(self) -> u32 {
         Self::group_segment(self)
     }
+    fn handoff(self) -> bool {
+        self == Self::ExchangeFlags
+    }
     fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError> {
         Self::build(self, emitter)
     }
@@ -278,6 +285,9 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     /// and handoffs are marked by queue position, so only [`Self::flush_group`] publishes it; an ordinary flush, a
     /// staged one, the test profile's and a full arena's are refused rather than run it ungated.
     wave: GroupWave,
+    /// **Whether the open group step has published part of its wave** ([`Self::cut_group`]): its handoffs have raised
+    /// on the peers, so the host's count already runs ahead of anything the step may still refuse.
+    cut_in_step: bool,
     /// Dispatches submitted since the runner opened, for the timing lines.
     dispatched: u64,
     /// Diagnostic (`--diagnostics gpu-stamps`): the device's stamps of every chain and the host's split of each
@@ -393,6 +403,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             skipped_acquires: 0,
             staging: false,
             wave: GroupWave::default(),
+            cut_in_step: false,
             dispatched: 0,
             stamps: if super::stamp::requested() {
                 Some(RunnerStamps::open(context)?)
@@ -454,7 +465,27 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// None today; kept fallible for the road's callers.
     pub(crate) fn open_group(&mut self) -> io::Result<()> {
         self.wave.open = true;
+        self.cut_in_step = false;
         Ok(())
+    }
+
+    /// **Publishes the open wave part way through a group step and opens the next** (a wave past its cut): the step's
+    /// handoffs so far have raised on the peers once this returns, which [`Self::cut_in_step`] answers until the step
+    /// opens again.
+    ///
+    /// # Errors
+    /// As [`Self::flush_group`].
+    pub(crate) fn cut_group(&mut self) -> io::Result<()> {
+        self.cut_in_step = true;
+        self.flush_group()?;
+        self.wave.open = true;
+        Ok(())
+    }
+
+    /// **Whether the open group step has published part of its wave** ([`Self::cut_group`]): a refusal past it is no
+    /// longer one that moved nothing.
+    pub(crate) const fn cut_in_step(&self) -> bool {
+        self.cut_in_step
     }
 
     /// **The dispatches the open wave may queue in all**: a chained lane's half of the argument arena inside a lane,
@@ -759,13 +790,24 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             )
             .map_err(|error| io::Error::other(format!("a Whisper packet: {error:?}")))?;
             // (what the tier read behind a gate is fresh to the dispatch after it)
-            let waits = barrier || gated || ends;
-            let acquire = fences.decide(position == 0 || gated, waits, access.as_ref());
+            let handoff = |at: Option<usize>| {
+                at.and_then(|at| pending.get(at))
+                    .is_some_and(|entry| entry.0.handoff())
+            };
+            let around = (
+                handoff(position.checked_sub(1)),
+                handoff(Some(position)),
+                handoff(Some(position + 1)),
+            );
+            let waits = barrier || gated || ends || around.0 || around.1;
+            let acquire = fences.decide(position == 0 || gated || around.0, waits, access.as_ref());
             let release = if ends {
                 FenceScope::System
             } else {
                 FenceScope::Agent
             };
+            let (acquire, release, _) =
+                crate::kernels::group::handoff_fences(around, (acquire, release, waits));
             let mut packet = packet.with_fence_scopes(acquire, release);
             // the last packet signals the chain's end, so it always waits for every one before it;
             // a dispatch behind a gate waits for the gate
@@ -911,17 +953,29 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 if ends { signal } else { 0 },
             )
             .map_err(|error| io::Error::other(format!("a chained packet: {error:?}")))?;
-            // (what a peer wrote behind a gate is fresh to the dispatch after it)
-            let waits = barrier || position == 0 || ends || gated;
-            let acquire = fences.decide(position == 0 || gated, waits, access.as_ref());
+            // (what a peer wrote behind a gate or an in-kernel handoff is fresh to the dispatch after it)
+            let handoff = |at: Option<usize>| {
+                at.and_then(|at| pending.get(at))
+                    .is_some_and(|entry| entry.0.handoff())
+            };
+            let around = (
+                handoff(position.checked_sub(1)),
+                handoff(Some(position)),
+                handoff(Some(position + 1)),
+            );
+            let waits = barrier || position == 0 || ends || gated || around.0 || around.1;
+            let acquire = fences.decide(position == 0 || gated || around.0, waits, access.as_ref());
             let release = if ends {
                 FenceScope::System
             } else {
                 FenceScope::Agent
             };
+            let (acquire, release, _) =
+                crate::kernels::group::handoff_fences(around, (acquire, release, waits));
             let mut packet = packet.with_fence_scopes(acquire, release);
-            // the first packet waits for the pass before it, the last for every one before it, a gated one for its gate
-            if !barrier && position != 0 && !ends && !gated {
+            // the first packet waits for the pass before it, the last for every one before it, a gated one for its
+            // gate, a handoff and the dispatch after it for what is before them
+            if !waits {
                 packet = packet.without_barrier();
             }
             packet.group_segment_size = kernel.group_segment();

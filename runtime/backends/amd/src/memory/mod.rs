@@ -123,6 +123,12 @@ pub enum MemoryKind {
     /// The kernel's reclaim never takes them, where the registered user pages of a host region it swapped out had KFD
     /// evict every queue of the process.
     HostRegion,
+    /// **A tensor group's flag block** (`tenta_tensor_parallel::flags`): the card's own memory, mapped into every peer
+    /// of its group, and never cached on the card (`COHERENT | UNCACHED`, as vLLM allocates its signals on ROCm with
+    /// `hipDeviceMallocUncached`). A peer's store lands in the card's memory without touching the card's cache, so a
+    /// wait that polls a cached line would read the line it first fetched for as long as the line lives (the flag
+    /// prototype of 2026-11-06 read its twelfth flag stale for 100 ms).
+    DeviceSignals,
 }
 
 impl MemoryKind {
@@ -143,7 +149,7 @@ impl MemoryKind {
     /// is no free way to catch it in a language without variant reflection. Recorded as a gap
     /// rather than claimed a third time.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::HostData,
         Self::QueueRing,
         Self::QueueControl,
@@ -155,6 +161,7 @@ impl MemoryKind {
         Self::UserPagesCoherent,
         Self::HostStore,
         Self::HostRegion,
+        Self::DeviceSignals,
     ];
 
     /// **Whether this kind lives in the card's own memory**, which is the split the placement plan
@@ -189,6 +196,14 @@ impl MemoryKind {
                 FLAG_VRAM | FLAG_WRITABLE | FLAG_EXECUTABLE | FLAG_PUBLIC | FLAG_NO_SUBSTITUTE
             }
             Self::DeviceData => FLAG_VRAM | FLAG_WRITABLE | FLAG_PUBLIC | FLAG_NO_SUBSTITUTE,
+            Self::DeviceSignals => {
+                FLAG_VRAM
+                    | FLAG_WRITABLE
+                    | FLAG_PUBLIC
+                    | FLAG_NO_SUBSTITUTE
+                    | FLAG_COHERENT
+                    | FLAG_UNCACHED
+            }
             Self::QueueEop => FLAG_VRAM | FLAG_WRITABLE | FLAG_EXECUTABLE | FLAG_NO_SUBSTITUTE,
             Self::ContextSave => FLAG_VRAM | FLAG_WRITABLE | FLAG_NO_SUBSTITUTE,
             Self::UserPages => FLAG_USERPTR | FLAG_WRITABLE,
@@ -231,6 +246,7 @@ impl MemoryKind {
                 | Self::QueueControl
                 | Self::DeviceCode
                 | Self::DeviceData
+                | Self::DeviceSignals
                 | Self::UserPages
                 | Self::UserPagesCoherent
                 | Self::HostStore
@@ -3989,6 +4005,7 @@ mod tests {
                 | MemoryKind::QueueControl
                 | MemoryKind::DeviceCode
                 | MemoryKind::DeviceData
+                | MemoryKind::DeviceSignals
                 | MemoryKind::QueueEop
                 | MemoryKind::ContextSave
                 | MemoryKind::HostStore
@@ -4387,6 +4404,7 @@ mod tests {
                 | MemoryKind::HostRegion => false,
                 MemoryKind::DeviceCode
                 | MemoryKind::DeviceData
+                | MemoryKind::DeviceSignals
                 | MemoryKind::QueueEop
                 | MemoryKind::ContextSave => true,
             };

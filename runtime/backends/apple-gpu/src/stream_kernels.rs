@@ -53,6 +53,7 @@ pub(crate) struct StreamKernels {
     write_norm_half: MetalPipeline,
     mix_scalars: MetalPipeline,
     mix_read: MetalPipeline,
+    mix_read_bf16: MetalPipeline,
     route_logits: MetalPipeline,
     /// A prompt chunk's router logits on the matrix units (the delta rule).
     route_logits_prompt: MetalPipeline,
@@ -454,6 +455,7 @@ impl StreamKernels {
             write_norm_half: pipeline("stream_write_norm_f16")?,
             mix_scalars: pipeline("stream_mix_scalars_f32")?,
             mix_read: pipeline("stream_mix_read_f32")?,
+            mix_read_bf16: pipeline("stream_mix_read_bf16")?,
             route_logits: pipeline("stream_route_logits_f32")?,
             route_logits_prompt: pipeline("stream_route_logits_prompt_f32")?,
             route: pipeline("stream_route_f32")?,
@@ -1075,26 +1077,35 @@ impl StreamKernels {
         ))
     }
 
-    /// **The block input** from the `up` product's rows and the normed stream.
+    /// **The block input** from the `up` product's rows and the normed stream; with `copy`, each value's rounding to
+    /// bf16 written there too (`stream_mix_read_bf16`: the operand a prompt pass's expert tiles read,
+    /// [`crate::kernels::KernelSet::expert_gate_up_prompt`]).
     pub(crate) fn stream_mix_read<'a>(
         &'a self,
         shape: StreamReadShape,
         up: impl KernelInput<'a>,
         normed: impl KernelInput<'a>,
         mixed: impl KernelOutput<'a>,
+        copy: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("up", up.byte_len(), shape.up_bytes())?;
         at_least("normed", normed.byte_len(), shape.stream_bytes())?;
         at_least("mixed", mixed.byte_len(), shape.hidden_bytes())?;
-        let threads = STREAM_ELEMENT_THREADS.min(self.mix_read.max_threads_per_threadgroup());
+        let pipeline = if copy.is_some() {
+            &self.mix_read_bf16
+        } else {
+            &self.mix_read
+        };
+        let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
+        let mut bindings = vec![up.bind(), normed.bind(), mixed.bind()];
+        if let Some(copy) = copy {
+            at_least("copy", copy.byte_len(), shape.hidden_bytes() / 2)?;
+            bindings.push(copy.bind());
+        }
+        bindings.push(MetalBinding::Inline(shape.mix_read_words()));
         Ok(MetalDispatch::checked(
-            &self.mix_read,
-            vec![
-                up.bind(),
-                normed.bind(),
-                mixed.bind(),
-                MetalBinding::Inline(shape.mix_read_words()),
-            ],
+            pipeline,
+            bindings,
             [(shape.rows() * shape.hidden()).div_ceil(threads), 1, 1],
             [threads, 1, 1],
         ))
@@ -1587,7 +1598,7 @@ impl StreamKernels {
     /// **The pair of [`LONE_ROUTED_PAIRS`] (its index and the routed setting) a lone decode row's routed block runs in MLX's `qmv` order** over these stacks
     /// and the shared expert's planes (`[gate, up, down]`) on this device, else the refusal that names what it does not
     /// hold: one row of a hidden size of whole 128-wide steps; the routed gate, up and down of one MLX affine setting in
-    /// 32-row groups, `width` rows a whole number of [`LONE_ROUTED_TILE`]; the shared gate and up one plane of
+    /// 32-row groups, `width` rows a whole number of [`LONE_ROUTED_TILE`], of 64-row blocks and of 128-column steps; the shared gate and up one plane of
     /// `LONE_ROUTED_ROWS`-row multiples over the hidden size, its down the hidden size over its rows in the same setting;
     /// a pair listed, and pipelines that run its threads.
     fn lone_routed_pair(
@@ -1603,10 +1614,16 @@ impl StreamKernels {
         let BlockFormat::Affine(setting) = gate.format else {
             return Err(refused(format!("a routed stack of {:?}", gate.format)));
         };
+        // the launches' words are `ExpertStack::words`': the gate and up of whole 64-row blocks (`width` rows), the down
+        // over whole 128-column steps (`width` columns), so such a shape falls back here and is never refused at encode
         if shape.rows() != 1
             || !shape.hidden().is_multiple_of(128)
             || !shape.hidden().is_multiple_of(LONE_DOWN_ROWS)
             || !shape.width().is_multiple_of(LONE_ROUTED_TILE)
+            || !shape
+                .width()
+                .is_multiple_of(crate::stream_shape::PROMPT_EXPERT_TILE)
+            || !shape.width().is_multiple_of(128)
             || !gate.pairs_with(up)
             || !gate.pairs_with(down)
             || gate.shift != 5
@@ -1729,7 +1746,9 @@ impl StreamKernels {
     /// (`stream_lone_route_gate_up_affine`): what [`Self::route_order_one_row`] writes, word for word, the ranks'
     /// activated rows as [`Self::route_gate_up_one_row`] activates them, and the shared expert's activated row as
     /// [`Self::lone_gated`] activates it, each product's sums in the `qmv` order (its bits
-    /// [`crate::test_support::lone_qmv_oracle`]'s).
+    /// [`crate::test_support::lone_qmv_oracle`]'s). The slot order and its work list (`order`, `slot_of`, `offsets`,
+    /// `work`, `items`) are written for parity with [`Self::route_order_one_row`] alone: no lone launch reads them
+    /// ([`Self::lone_down_combine`] reads the route's ids and weights), and the device test holds them word for word.
     ///
     /// # Errors
     ///

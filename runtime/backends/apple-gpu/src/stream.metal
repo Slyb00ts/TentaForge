@@ -231,15 +231,9 @@ struct MixReadParams {
 };
 
 // **The block input** (a thread an output): `x[c] = (sum_b sigmoid(u_b[c]) * n_b[c]) / branches`, branch 0 first.
-kernel void stream_mix_read_f32(device const float *up [[buffer(0)]],
-                                device const float *normed [[buffer(1)]],
-                                device float *mixed [[buffer(2)]],
-                                constant MixReadParams &params [[buffer(3)]],
-                                uint index [[thread_position_in_grid]]) {
+inline float stream_mix_read_value(device const float *up, device const float *normed,
+                                   constant MixReadParams &params, uint index) {
     #pragma clang fp contract(off)
-    if (index >= params.rows * params.hidden) {
-        return;
-    }
     uint row = index / params.hidden;
     uint c = index % params.hidden;
     device const float *u = up + ulong(row) * params.up_stride;
@@ -249,7 +243,34 @@ kernel void stream_mix_read_f32(device const float *up [[buffer(0)]],
         float term = stream_sigmoid(u[b * params.hidden + c]) * n[b * params.hidden + c];
         sum = b == 0 ? term : sum + term;
     }
-    mixed[index] = sum / float(params.branches);
+    return sum / float(params.branches);
+}
+
+kernel void stream_mix_read_f32(device const float *up [[buffer(0)]],
+                                device const float *normed [[buffer(1)]],
+                                device float *mixed [[buffer(2)]],
+                                constant MixReadParams &params [[buffer(3)]],
+                                uint index [[thread_position_in_grid]]) {
+    if (index >= params.rows * params.hidden) {
+        return;
+    }
+    mixed[index] = stream_mix_read_value(up, normed, params, index);
+}
+
+// **The block input and its bf16 copy** (a prompt pass's routed block): the same `f32` value, and its one rounding to
+// bf16, the operand the prompt expert tiles (`nax_expert_gate_up_affine_prompt_*`) read in place of the `f32` row.
+kernel void stream_mix_read_bf16(device const float *up [[buffer(0)]],
+                                 device const float *normed [[buffer(1)]],
+                                 device float *mixed [[buffer(2)]],
+                                 device bfloat *copy [[buffer(3)]],
+                                 constant MixReadParams &params [[buffer(4)]],
+                                 uint index [[thread_position_in_grid]]) {
+    if (index >= params.rows * params.hidden) {
+        return;
+    }
+    const float value = stream_mix_read_value(up, normed, params, index);
+    mixed[index] = value;
+    copy[index] = bfloat(value);
 }
 
 // ---------------------------------------------------------------------------------------------
