@@ -83,8 +83,8 @@ pub use recognise::{
     RecognitionError, TensorPart, family_of_metadata, layout_digest, recognise, vocabulary_digest,
 };
 pub use release::{
-    GEMMA_GLOBAL_NAMES, GEMMA_LAYER_NAMES, ReleaseError, ReleaseFiles, is_release_directory,
-    read_release, read_release_header, read_release_tokenizer,
+    GEMMA_GLOBAL_NAMES, GEMMA_LAYER_NAMES, ReleaseError, ReleaseFiles, ggml_nvfp4_blocks,
+    is_release_directory, read_release, read_release_header, read_release_tokenizer,
 };
 pub use safetensors::read_safetensors_directory;
 pub use safetensors::{

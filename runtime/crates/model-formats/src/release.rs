@@ -210,9 +210,10 @@ enum Backing {
     Shard { shard: usize, offset: u64 },
     /// Bytes the configuration derives.
     Bytes(Box<[u8]>),
-    /// **A Quark MXFP4 matrix read as ggml `MXFP4` blocks** (see the module documentation): the shard and first byte of
-    /// its codes (sixteen a block) and of its scales (one a block).
-    Mxfp4 {
+    /// **A four-bit matrix read as ggml blocks of its kind** (see the module documentation): a Quark MXFP4 matrix as
+    /// ggml `MXFP4`, a ModelOpt NVFP4 one as ggml `NVFP4`; the shard and first byte of its codes and of its scales.
+    FourBit {
+        kind: FourBit,
         codes: (usize, u64),
         scales: (usize, u64),
     },
@@ -221,12 +222,67 @@ enum Backing {
     Joined(Vec<(usize, u64, u64)>),
 }
 
+/// **A release's four-bit block kind**: Quark's MXFP4 (a block of 32 under one E8M0 scale) or ModelOpt's NVFP4 (a
+/// block of 64 as ggml lays it, four groups of 16 under an E4M3 scale each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FourBit {
+    Mxfp4,
+    Nvfp4,
+}
+
+impl FourBit {
+    /// Elements one ggml block covers.
+    const fn block_elements(self) -> u64 {
+        match self {
+            Self::Mxfp4 => 32,
+            Self::Nvfp4 => 64,
+        }
+    }
+
+    /// Elements one scale covers.
+    const fn group_elements(self) -> u64 {
+        match self {
+            Self::Mxfp4 => 32,
+            Self::Nvfp4 => 16,
+        }
+    }
+
+    /// Bytes of one ggml block: its scales, then its codes, two a byte.
+    const fn block_bytes(self) -> u64 {
+        self.block_elements() / self.group_elements() + self.block_elements() / 2
+    }
+
+    /// The ggml type of the matrix.
+    const fn quantization(self) -> QuantizationType {
+        match self {
+            Self::Mxfp4 => QuantizationType::Mxfp4,
+            Self::Nvfp4 => QuantizationType::Nvfp4,
+        }
+    }
+
+    /// The release's scale type.
+    const fn scale_dtype(self) -> SafetensorsDtype {
+        match self {
+            Self::Mxfp4 => SafetensorsDtype::U8,
+            Self::Nvfp4 => SafetensorsDtype::F8E4M3,
+        }
+    }
+
+    /// The scheme's name in a refusal.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Mxfp4 => "Quark MXFP4",
+            Self::Nvfp4 => "ModelOpt NVFP4",
+        }
+    }
+}
+
 /// Bytes of one ggml `MXFP4` block: an E8M0 scale and sixteen bytes of codes.
 const MXFP4_BLOCK_BYTES: u64 = 17;
 /// Elements one `MXFP4` block covers.
 const MXFP4_BLOCK_ELEMENTS: u64 = 32;
-/// The blocks a read of an MXFP4 segment re-lays at a time.
-const MXFP4_BLOCKS_A_READ: u64 = 1 << 16;
+/// The blocks a read of a four-bit segment re-lays at a time.
+const FOUR_BIT_BLOCKS_A_READ: u64 = 1 << 16;
 
 /// **Blocks of a Quark MXFP4 matrix re-laid as ggml `MXFP4` blocks**: `codes` sixteen bytes a block (element `2j` low,
 /// `2j + 1` high), `scales` one a block, `out` seventeen bytes a block (the scale, then element `j` low and `j + 16`
@@ -248,6 +304,47 @@ pub(crate) fn quark_mxfp4_blocks(codes: &[u8], scales: &[u8], out: &mut [u8]) {
             *slot = elements[j] | (elements[j + 16] << 4);
         }
     }
+}
+
+/// **Whole 64-element blocks of an NVFP4 matrix re-laid into ggml `NVFP4` blocks** (a compressed-tensors or a ModelOpt
+/// release's, which pack alike): `codes` are the blocks' `elements / 2` bytes (element `2j` low, `2j + 1` high), `scales` their `elements / 16`
+/// E4M3 bytes. A ggml block is the four scale bytes of its four groups of 16, then for each group
+/// `s` eight bytes, byte `8s + j` holding element `j` low and element `j + 8` high. A scale byte
+/// with its sign bit set or `0x7f` (a NaN) is refused: ggml's scale is unsigned.
+pub fn ggml_nvfp4_blocks(codes: &[u8], scales: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    let (groups, rest) = codes.as_chunks::<8>();
+    if !rest.is_empty() || groups.len() != scales.len() || !scales.len().is_multiple_of(4) {
+        return Err(format!(
+            "{} code bytes and {} scales do not make whole 64-element blocks",
+            codes.len(),
+            scales.len()
+        ));
+    }
+    if let Some(scale) = scales
+        .iter()
+        .find(|scale| **scale & 0x80 != 0 || **scale == 0x7f)
+    {
+        return Err(format!(
+            "block scale byte {scale:#04x} is not an unsigned E4M3 number"
+        ));
+    }
+    for (block, block_scales) in groups
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(scales.as_chunks::<4>().0)
+    {
+        out.extend_from_slice(block_scales);
+        for group in block {
+            let mut elements = [0_u8; 16];
+            for (pair, byte) in elements.as_chunks_mut::<2>().0.iter_mut().zip(group) {
+                *pair = [byte & 15, byte >> 4];
+            }
+            let (low, high) = elements.split_at(8);
+            out.extend(low.iter().zip(high).map(|(low, high)| low | (high << 4)));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -318,8 +415,12 @@ impl ReleaseFiles {
                         Backing::Shard { shard, offset } => {
                             self.shard_read(*shard, target, offset + within)?;
                         }
-                        Backing::Mxfp4 { codes, scales } => {
-                            self.mxfp4_read(*codes, *scales, target, within)?;
+                        Backing::FourBit {
+                            kind,
+                            codes,
+                            scales,
+                        } => {
+                            self.four_bit_read(*kind, *codes, *scales, target, within)?;
                         }
                         Backing::Joined(pieces) => self.joined_read(pieces, target, within)?,
                         Backing::Bytes(bytes) => {
@@ -438,7 +539,12 @@ impl ReleaseFiles {
                             offset: *offset,
                         },
                         Backing::Bytes(bytes) => Backing::Bytes(bytes.clone()),
-                        Backing::Mxfp4 { codes, scales } => Backing::Mxfp4 {
+                        Backing::FourBit {
+                            kind,
+                            codes,
+                            scales,
+                        } => Backing::FourBit {
+                            kind: *kind,
                             codes: *codes,
                             scales: *scales,
                         },
@@ -450,40 +556,53 @@ impl ReleaseFiles {
         })
     }
 
-    /// **Bytes `within ..` of a Quark MXFP4 matrix's ggml blocks** ([`Backing::Mxfp4`]): the blocks they fall in read
-    /// from the codes and the scales, [`MXFP4_BLOCKS_A_READ`] at a time, re-laid, and the asked bytes copied out.
-    fn mxfp4_read(
+    /// **Bytes `within ..` of a four-bit matrix's ggml blocks** ([`Backing::FourBit`]): the blocks they fall in read
+    /// from the codes and the scales, [`FOUR_BIT_BLOCKS_A_READ`] at a time, re-laid, and the asked bytes copied out.
+    fn four_bit_read(
         &self,
+        kind: FourBit,
         (codes_shard, codes_at): (usize, u64),
         (scales_shard, scales_at): (usize, u64),
         destination: &mut [u8],
         within: u64,
     ) -> io::Result<()> {
+        let block_bytes = kind.block_bytes();
+        let code_bytes = kind.block_elements() / 2;
+        let scale_bytes = kind.block_elements() / kind.group_elements();
         let end = within + destination.len() as u64;
-        let mut block = within / MXFP4_BLOCK_BYTES;
+        let mut block = within / block_bytes;
         let (mut codes, mut scales, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
-        while block * MXFP4_BLOCK_BYTES < end {
-            let count = (end.div_ceil(MXFP4_BLOCK_BYTES) - block).min(MXFP4_BLOCKS_A_READ);
+        while block * block_bytes < end {
+            let count = (end.div_ceil(block_bytes) - block).min(FOUR_BIT_BLOCKS_A_READ);
             let count_usize = usize::try_from(count)
-                .map_err(|_| io::Error::other("an MXFP4 read past the address space"))?;
-            codes.resize(count_usize * 16, 0);
-            scales.resize(count_usize, 0);
-            blocks.resize(count_usize * MXFP4_BLOCK_BYTES as usize, 0);
-            self.shard_read(codes_shard, &mut codes, codes_at + block * 16)?;
-            self.shard_read(scales_shard, &mut scales, scales_at + block)?;
-            quark_mxfp4_blocks(&codes, &scales, &mut blocks);
+                .map_err(|_| io::Error::other("a four-bit read past the address space"))?;
+            let at = |bytes: u64| usize::try_from(bytes).map_err(io::Error::other);
+            codes.resize(at(count * code_bytes)?, 0);
+            scales.resize(at(count * scale_bytes)?, 0);
+            self.shard_read(codes_shard, &mut codes, codes_at + block * code_bytes)?;
+            self.shard_read(scales_shard, &mut scales, scales_at + block * scale_bytes)?;
+            match kind {
+                FourBit::Mxfp4 => {
+                    blocks.resize(count_usize * MXFP4_BLOCK_BYTES as usize, 0);
+                    quark_mxfp4_blocks(&codes, &scales, &mut blocks);
+                }
+                FourBit::Nvfp4 => {
+                    blocks.clear();
+                    ggml_nvfp4_blocks(&codes, &scales, &mut blocks).map_err(io::Error::other)?;
+                }
+            }
             // the part of these blocks the read asks for, and where it lands
-            let first = block * MXFP4_BLOCK_BYTES;
+            let first = block * block_bytes;
             let from = within.max(first);
-            let to = end.min(first + count * MXFP4_BLOCK_BYTES);
+            let to = end.min(first + count * block_bytes);
             let source = blocks
-                .get(usize::try_from(from - first).map_err(io::Error::other)?..)
+                .get(at(from - first)?..)
                 .and_then(|rest| rest.get(..usize::try_from(to - from).ok()?))
-                .ok_or_else(|| io::Error::other("an MXFP4 read past its blocks"))?;
+                .ok_or_else(|| io::Error::other("a four-bit read past its blocks"))?;
             destination
-                .get_mut(usize::try_from(from - within).map_err(io::Error::other)?..)
+                .get_mut(at(from - within)?..)
                 .and_then(|rest| rest.get_mut(..source.len()))
-                .ok_or_else(|| io::Error::other("an MXFP4 read past its buffer"))?
+                .ok_or_else(|| io::Error::other("a four-bit read past its buffer"))?
                 .copy_from_slice(source);
             block += count;
         }
@@ -1271,7 +1390,7 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
             "config.json quantizes in MLX's `{mode}` mode; only `affine` is read"
         )));
     }
-    let quark = quark_mxfp4(config)?;
+    let four_bit = release_quantization(config)?;
     let mut metadata = Metadata::default();
     let rope_factors = gemma4_metadata(text, &mut metadata)?;
     for (index, base) in card_base_models(directory).iter().enumerate() {
@@ -1309,9 +1428,9 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
     let mut shards = Vec::new();
     let mut placed = Vec::new();
     let mut towers = 0_usize;
-    // a Quark release's code and scale tensors, by the GGUF name of their matrix: shard, first byte, type, shape
-    let mut quark_codes: Vec<(String, QuarkPart)> = Vec::new();
-    let mut quark_scales: Vec<(String, QuarkPart)> = Vec::new();
+    // a four-bit release's code and scale tensors, by the GGUF name of their matrix: shard, first byte, type, shape
+    let mut four_bit_codes: Vec<(String, FourBitPart)> = Vec::new();
+    let mut four_bit_scales: Vec<(String, FourBitPart)> = Vec::new();
     for (index, (name, listed)) in shard_names(directory)?.into_iter().enumerate() {
         let path = directory.join(&name);
         let (length, data_offset, tensors) =
@@ -1346,24 +1465,68 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
                         tensor.name
                     ))
                 })?;
-            if quark && tensor.dtype == SafetensorsDtype::U8 {
-                let (stem, list) = match published.strip_suffix("_scale") {
-                    Some(stem) => (stem, &mut quark_scales),
-                    None => (published, &mut quark_codes),
-                };
+            if four_bit == Some(FourBit::Nvfp4)
+                && let Some((stem, companion)) = [
+                    (".weight_scale_2", "scale"),
+                    (".input_scale", "input_scale"),
+                ]
+                .into_iter()
+                .find_map(|(suffix, companion)| {
+                    published.strip_suffix(suffix).map(|stem| (stem, companion))
+                })
+            {
+                // a ModelOpt matrix's global scale and its activations' static one, each one `f32` multiplier, read
+                // where it lies as its matrix's companion of shape `[1]`
+                let matrix = gemma4_gguf_name(&format!("{stem}.weight"))
+                    .and_then(|name| name.strip_suffix(".weight").map(str::to_owned))
+                    .filter(|_| {
+                        tensor.dtype == SafetensorsDtype::F32
+                            && tensor.byte_len == 4
+                            && tensor.shape.iter().product::<u64>() == 1
+                    })
+                    .ok_or_else(|| {
+                        refused(format!(
+                            "{} is no single f32 scale of a Gemma 4 text matrix",
+                            tensor.name
+                        ))
+                    })?;
+                placed.push(Placed {
+                    name: format!("{matrix}.{companion}"),
+                    dimensions: vec![1],
+                    quantization: QuantizationType::F32,
+                    length: 4,
+                    backing: Backing::Shard {
+                        shard: index,
+                        offset: data_offset + tensor.relative_offset,
+                    },
+                });
+                continue;
+            }
+            let four_bit_part = match four_bit {
+                Some(kind) if tensor.dtype == SafetensorsDtype::U8 => {
+                    Some((published, &mut four_bit_codes, kind))
+                }
+                Some(kind) if tensor.dtype == kind.scale_dtype() => published
+                    .strip_suffix("_scale")
+                    .map(|stem| (stem, &mut four_bit_scales, kind)),
+                _ => None,
+            };
+            if let Some((stem, list, kind)) = four_bit_part {
                 let gguf = gemma4_gguf_name(stem)
                     .filter(|_| stem.ends_with(".weight"))
                     .ok_or_else(|| {
                         refused(format!(
-                            "{} is no MXFP4 code or scale tensor of Gemma 4's text model",
-                            tensor.name
+                            "{} is no {} code or scale tensor of Gemma 4's text model",
+                            tensor.name,
+                            kind.name()
                         ))
                     })?;
                 list.push((
                     gguf,
-                    QuarkPart {
+                    FourBitPart {
                         at: (index, data_offset + tensor.relative_offset),
                         shape: tensor.shape.clone(),
+                        dtype: tensor.dtype,
                         length: tensor.byte_len,
                         source: tensor.name.clone(),
                     },
@@ -1400,7 +1563,9 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         let file = File::open(&path).map_err(|error| ReleaseError::Io(path.clone(), error))?;
         shards.push(Shard { path, file, length });
     }
-    placed.extend(quark_matrices(quark_codes, quark_scales)?);
+    if let Some(kind) = four_bit {
+        placed.extend(four_bit_matrices(kind, four_bit_codes, four_bit_scales)?);
+    }
     if placed.is_empty() {
         return Err(refused(format!(
             "the release holds no text tensor ({towers} tower tensors)"
@@ -1465,20 +1630,23 @@ fn lay_out(mut placed: Vec<Placed>, shards: Vec<Shard>) -> (Vec<TensorDescriptor
     )
 }
 
-/// One tensor of a Quark matrix's pair: where it lies, its shape and length, and its published name.
-struct QuarkPart {
+/// One tensor of a four-bit matrix's pair: where it lies, its shape, type and length, and its published name.
+struct FourBitPart {
     at: (usize, u64),
     shape: Vec<u64>,
+    dtype: SafetensorsDtype,
     length: u64,
     source: String,
 }
 
-/// **The matrices of a Quark release's code and scale pairs**, each one ggml `MXFP4` tensor ([`Backing::Mxfp4`]): a
-/// code tensor `U8 [rows, columns / 2]` beside its scale tensor `U8 [rows, columns / 32]`, `columns` whole blocks. A
-/// tensor without its pair, or a pair of other shapes, is refused by name.
-fn quark_matrices(
-    mut codes: Vec<(String, QuarkPart)>,
-    mut scales: Vec<(String, QuarkPart)>,
+/// **The matrices of a four-bit release's code and scale pairs**, each one ggml tensor of `kind`
+/// ([`Backing::FourBit`]): a code tensor `U8 [rows, columns / 2]` beside its scale tensor `[rows, columns / group]` of
+/// the kind's scale type, `columns` whole ggml blocks. A tensor without its pair, or a pair of other shapes or types, is
+/// refused by name.
+fn four_bit_matrices(
+    kind: FourBit,
+    mut codes: Vec<(String, FourBitPart)>,
+    mut scales: Vec<(String, FourBitPart)>,
 ) -> Result<Vec<Placed>, ReleaseError> {
     codes.sort_by(|left, right| left.0.cmp(&right.0));
     scales.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1498,7 +1666,8 @@ fn quark_matrices(
             })
             .map_or_else(String::new, |part| part.1.source.clone());
         return Err(refused(format!(
-            "the Quark MXFP4 tensor {unpaired} has no code or scale tensor beside it"
+            "the {} tensor {unpaired} has no code or scale tensor beside it",
+            kind.name()
         )));
     }
     let mut placed = Vec::with_capacity(codes.len());
@@ -1507,24 +1676,31 @@ fn quark_matrices(
             return Err(refused(format!("{} is not a matrix", code.source)));
         };
         let columns = half * 2;
-        let blocks = rows * (columns / MXFP4_BLOCK_ELEMENTS);
+        let groups = columns / kind.group_elements();
         if columns == 0
-            || !columns.is_multiple_of(MXFP4_BLOCK_ELEMENTS)
-            || scale.shape != [rows, columns / MXFP4_BLOCK_ELEMENTS]
+            || !columns.is_multiple_of(kind.block_elements())
+            || scale.shape != [rows, groups]
+            || scale.dtype != kind.scale_dtype()
             || code.length != rows * half
-            || scale.length != blocks
+            || scale.length != rows * groups
         {
             return Err(refused(format!(
-                "{} ({:?}) and {} ({:?}) are not the codes and E8M0 scales of one MXFP4 matrix of whole 32-blocks",
-                code.source, code.shape, scale.source, scale.shape
+                "{} ({:?}) and {} ({:?}, {:?}) are not the codes and scales of one {} matrix of whole blocks",
+                code.source,
+                code.shape,
+                scale.source,
+                scale.shape,
+                scale.dtype,
+                kind.name()
             )));
         }
         placed.push(Placed {
             name,
             dimensions: vec![columns, rows],
-            quantization: QuantizationType::Mxfp4,
-            length: blocks * MXFP4_BLOCK_BYTES,
-            backing: Backing::Mxfp4 {
+            quantization: kind.quantization(),
+            length: rows * (columns / kind.block_elements()) * kind.block_bytes(),
+            backing: Backing::FourBit {
+                kind,
                 codes: code.at,
                 scales: scale.at,
             },
@@ -1538,24 +1714,111 @@ fn text_at<'a>(object: &'a [(String, JsonValue)], key: &str) -> Option<&'a str> 
     member(object, key).and_then(JsonValue::as_text)
 }
 
-/// **Whether `config.json` declares AMD's Quark MXFP4 scheme** (see the module documentation): `false` where it declares
-/// no `quantization_config` or one that names no method (MLX's); `true` for exactly the scheme the door reads (FP4 weights and dynamic FP4 activations a
-/// group of 32 under an E8M0 scale, the even scale and ties to even, codes packed `reorder` as real quantized weights, no
-/// per-layer exception, no quantized cache, and no text matrix left out); any other quantization refused by name.
-fn quark_mxfp4(config: &[(String, JsonValue)]) -> Result<bool, ReleaseError> {
+/// **The four-bit scheme `config.json` declares**: `None` where it declares no `quantization_config` or one that names
+/// no method (MLX's); AMD's Quark MXFP4 ([`quark_mxfp4`]) or NVIDIA's ModelOpt NVFP4 ([`modelopt_nvfp4`]) where it
+/// declares exactly the scheme the door reads; any other quantization refused by name.
+fn release_quantization(config: &[(String, JsonValue)]) -> Result<Option<FourBit>, ReleaseError> {
     let Some(quantization) = member(config, "quantization_config") else {
-        return Ok(false);
+        return Ok(None);
     };
     let quantization = object(quantization, "config.json's `quantization_config`")?;
     // MLX writes its own `quantization` beside a `quantization_config` that names no method (read above)
-    let Some(method) = text_at(quantization, "quant_method") else {
-        return Ok(false);
-    };
-    if method != "quark" {
-        return Err(refused(format!(
-            "config.json quantizes by `{method}`; a release directory is read as released, by MLX or by Quark's MXFP4"
-        )));
+    match text_at(quantization, "quant_method") {
+        None => Ok(None),
+        Some("quark") => quark_mxfp4(quantization).map(|()| Some(FourBit::Mxfp4)),
+        Some("modelopt") => modelopt_nvfp4(quantization).map(|()| Some(FourBit::Nvfp4)),
+        Some(method) => Err(refused(format!(
+            "config.json quantizes by `{method}`; a release directory is read as released, by MLX, by Quark's MXFP4 \
+             or by ModelOpt's NVFP4"
+        ))),
     }
+}
+
+/// **NVIDIA's ModelOpt NVFP4 scheme, held** (see the module documentation): `quant_algo` `NVFP4`, one group of `Linear`
+/// targets whose weights and activations are static four-bit floats a group of 16, and what it leaves out only the
+/// head (tied to the word table), the towers and their projector, and whole attention blocks, which stay as released
+/// (16 bits). The release's `kv_cache_scheme` names the cache it was calibrated for and is not read: the served cache
+/// is the operator's (`--kv-cache`). Anything else refused by name.
+fn modelopt_nvfp4(quantization: &[(String, JsonValue)]) -> Result<(), ReleaseError> {
+    let not_nvfp4 = |what: &str| {
+        refused(format!(
+            "config.json's ModelOpt quantization {what}; the door reads the `NVFP4` scheme (static FP4 weights and \
+             activations a group of 16, E4M3 group scales, one global scale a matrix)"
+        ))
+    };
+    if text_at(quantization, "quant_algo") != Some("NVFP4") {
+        return Err(not_nvfp4("is not `NVFP4`"));
+    }
+    let groups = member(quantization, "config_groups")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| not_nvfp4("declares no `config_groups`"))?;
+    let [(_, group)] = groups else {
+        return Err(not_nvfp4("declares other than one group"));
+    };
+    let group = group
+        .as_object()
+        .ok_or_else(|| not_nvfp4("declares a group that is no object"))?;
+    let spec = |key: &str| -> Result<(), ReleaseError> {
+        let spec = member(group, key)
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| not_nvfp4(&format!("declares no `{key}`")))?;
+        let unsigned = |name: &str| {
+            member(spec, name)
+                .map(|value| value.as_unsigned().ok().flatten())
+                .unwrap_or_default()
+        };
+        if unsigned("num_bits") == Some(4)
+            && text_at(spec, "type") == Some("float")
+            && unsigned("group_size") == Some(16)
+            && member(spec, "dynamic") == Some(&JsonValue::Bool(false))
+        {
+            Ok(())
+        } else {
+            Err(not_nvfp4(&format!("quantizes its {key} otherwise")))
+        }
+    };
+    spec("weights")?;
+    spec("input_activations")?;
+    let targets = member(group, "targets")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default();
+    if !matches!(targets, [target] if target.as_text() == Some("Linear")) {
+        return Err(not_nvfp4("targets other than `Linear`"));
+    }
+    let ignored = member(quantization, "ignore")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default();
+    for entry in ignored {
+        let name = entry.as_text().unwrap_or_default();
+        let attention = GEMMA4_TEXT_PREFIXES.iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix("layers."))
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(layer, rest)| layer.parse::<u32>().is_ok() && rest == "self_attn*")
+        });
+        let kept = attention
+            || name == "lm_head"
+            || GEMMA4_TOWER_PREFIXES
+                .iter()
+                .chain(&["model.multi_modal_projector.", "multi_modal_projector."])
+                .any(|prefix| {
+                    name.trim_end_matches('*')
+                        .starts_with(prefix.trim_end_matches('.'))
+                });
+        if !kept {
+            return Err(refused(format!(
+                "config.json's ModelOpt quantization leaves `{name}` out; the door reads a text model whose feed-forward \
+                 matrices are NVFP4 and whose attention blocks are whole as released"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// **AMD's Quark MXFP4 scheme, held** (see the module documentation): FP4 weights and dynamic FP4 activations a group
+/// of 32 under an E8M0 scale, the even scale and ties to even, codes packed `reorder` as real quantized weights, no
+/// per-layer exception, no quantized cache, and no text matrix left out; anything else refused by name.
+fn quark_mxfp4(quantization: &[(String, JsonValue)]) -> Result<(), ReleaseError> {
     let not_mxfp4 = |what: &str| {
         refused(format!(
             "config.json's Quark quantization {what}; the door reads the `mxfp4` scheme (FP4 weights and dynamic FP4 \
@@ -1644,7 +1907,7 @@ fn quark_mxfp4(config: &[(String, JsonValue)]) -> Result<bool, ReleaseError> {
             )));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The document's order: globals, then blocks by layer, each group by name.
@@ -1782,16 +2045,23 @@ mod quark_tests {
         let weight = format!(r#"{SPEC}, "is_dynamic": false"#);
         let input = format!(r#"{SPEC}, "is_dynamic": true"#);
         let towers = r#""model.vision_tower.encoder.layers.0.mlp.up_proj.linear", "lm_head""#;
-        assert!(quark_mxfp4(&config(&quark(&weight, &input, towers))).expect("mxfp4"));
-        assert!(!quark_mxfp4(&config("{}")).expect("no quantization"));
-        assert!(
-            !quark_mxfp4(&config(
+        assert_eq!(
+            release_quantization(&config(&quark(&weight, &input, towers))).expect("mxfp4"),
+            Some(FourBit::Mxfp4)
+        );
+        assert_eq!(
+            release_quantization(&config("{}")).expect("no quantization"),
+            None
+        );
+        assert_eq!(
+            release_quantization(&config(
                 r#"{"quantization_config": {"group_size": 64, "bits": 4}}"#
             ))
-            .expect("MLX")
+            .expect("MLX"),
+            None
         );
         let refused = |text: String| {
-            quark_mxfp4(&config(&text))
+            release_quantization(&config(&text))
                 .expect_err("refused")
                 .to_string()
         };
@@ -1809,6 +2079,105 @@ mod quark_tests {
             refused(r#"{"quantization_config": {"quant_method": "gptq"}}"#.to_owned())
                 .contains("`gptq`")
         );
+    }
+
+    /// A ModelOpt `quantization_config` of NVIDIA's Gemma 4 NVFP4 releases, its group's two specs and its ignore list
+    /// given.
+    fn modelopt(weights: &str, inputs: &str, ignored: &str) -> String {
+        format!(
+            r#"{{"quantization_config": {{"quant_method": "modelopt", "quant_algo": "NVFP4",
+            "kv_cache_scheme": {{"dynamic": false, "num_bits": 8, "type": "float"}},
+            "config_groups": {{"group_0": {{"weights": {{{weights}}}, "input_activations": {{{inputs}}},
+            "targets": ["Linear"]}}}}, "ignore": [{ignored}]}}}}"#
+        )
+    }
+
+    /// **The door reads exactly NVIDIA's ModelOpt NVFP4 scheme**: static FP4 weights and activations a group of 16, one
+    /// `Linear` group, and left out only the head, the towers and whole attention blocks; a dynamic activation, a group
+    /// of 32, another algorithm or a feed-forward matrix left out are refused by name.
+    ///
+    /// **Mutation caught.** The activations' `dynamic` not read; the group size not read; the ignore list not read, or a
+    /// layer's attention block not let through.
+    #[test]
+    fn the_door_reads_exactly_the_modelopt_nvfp4_scheme() {
+        let spec = r#""dynamic": false, "num_bits": 4, "type": "float", "group_size": 16"#;
+        let kept = r#""lm_head", "model.embed_vision*", "model.vision_tower*",
+            "model.language_model.layers.0.self_attn*", "model.language_model.layers.59.self_attn*""#;
+        assert_eq!(
+            release_quantization(&config(&modelopt(spec, spec, kept))).expect("nvfp4"),
+            Some(FourBit::Nvfp4)
+        );
+        let refused = |text: String| {
+            release_quantization(&config(&text))
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(
+            refused(modelopt(spec, &spec.replace("false", "true"), kept))
+                .contains("input_activations")
+        );
+        assert!(refused(modelopt(&spec.replace("16", "32"), spec, kept)).contains("weights"));
+        assert!(
+            refused(modelopt(spec, spec, kept).replace("\"NVFP4\"", "\"FP8\""))
+                .contains("is not `NVFP4`")
+        );
+        assert!(
+            refused(modelopt(
+                spec,
+                spec,
+                r#""model.language_model.layers.3.mlp.up_proj""#
+            ))
+            .contains("leaves `model.language_model.layers.3.mlp.up_proj` out")
+        );
+    }
+
+    /// **A ModelOpt NVFP4 matrix read through the door is its pair re-laid as ggml `NVFP4` blocks**: the virtual
+    /// stream's blocks of two synthetic rows equal [`ggml_nvfp4_blocks`] over the codes and scales, at every split of
+    /// the read.
+    ///
+    /// **Mutation caught.** A block's scales read from another block; a read that starts inside a block re-laying from
+    /// its start.
+    #[test]
+    fn a_modelopt_nvfp4_matrix_reads_as_its_ggml_blocks() {
+        let (rows, columns) = (2_usize, 128_usize);
+        let codes: Vec<u8> = (0..rows * columns / 2)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..rows * columns / 16)
+            .map(|i| (i * 13 % 0x7e) as u8)
+            .collect();
+        let mut want = Vec::new();
+        ggml_nvfp4_blocks(&codes, &scales, &mut want).expect("whole blocks");
+        let directory =
+            std::env::temp_dir().join(format!("tenta-door-nvfp4-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let path = directory.join("pair.bin");
+        std::fs::write(&path, [codes.as_slice(), scales.as_slice()].concat()).expect("written");
+        let file = File::open(&path).expect("opened");
+        let length = file.metadata().expect("metadata").len();
+        let files = ReleaseFiles {
+            shards: vec![Shard {
+                path: path.clone(),
+                file,
+                length,
+            }],
+            segments: vec![Segment {
+                start: 0,
+                length: want.len() as u64,
+                backing: Backing::FourBit {
+                    kind: FourBit::Nvfp4,
+                    codes: (0, 0),
+                    scales: (0, codes.len() as u64),
+                },
+            }],
+            total: want.len() as u64,
+        };
+        for split in [0, 1, 35, 36, 37, 71, want.len() - 1] {
+            let mut got = vec![0_u8; want.len() - split];
+            files.read_exact_at(&mut got, split as u64).expect("read");
+            assert_eq!(got, want[split..], "a read from byte {split}");
+        }
+        std::fs::remove_dir_all(&directory).expect("removed");
     }
 
     /// **AMD's Gemma 4 31B MXFP4 release through the door** (a model file, not run by the gate): every text matrix one
@@ -1876,6 +2245,73 @@ mod quark_tests {
         quark_mxfp4_blocks(&codes, &scales, &mut laid);
         let skip = (offset - query.relative_offset - first_block * 17) as usize;
         assert_eq!(read, laid[skip..skip + length]);
+    }
+
+    /// **NVIDIA's Gemma 4 31B NVFP4 release through the door** (a model file, not run by the gate): the feed-forward
+    /// matrices one `NVFP4` tensor each with its `.scale` and `.input_scale` companions, every attention matrix `BF16`
+    /// as released, the word table `BF16`; and the release's own scalar global and activation scales read as the
+    /// companions' bytes.
+    #[test]
+    #[ignore = "reads the 31 GB release"]
+    fn the_gemma4_31b_modelopt_release_is_read_as_nvfp4_matrices() {
+        let directory = PathBuf::from(tenta_test_models::path("hf/gemma-4-31B-it-NVFP4"));
+        let header = read_release_header(&directory).expect("header");
+        let of = |kind: QuantizationType| {
+            header
+                .tensors
+                .iter()
+                .filter(|tensor| tensor.quantization == kind && tensor.dimensions.len() == 2)
+                .count()
+        };
+        assert_eq!(of(QuantizationType::Nvfp4), 60 * 3);
+        // q, k, o on every layer, v on the 50 sliding layers, and the word table
+        assert_eq!(of(QuantizationType::Bf16), 60 * 3 + 50 + 1);
+        let tensor = |name: &str| {
+            header
+                .tensors
+                .iter()
+                .find(|tensor| tensor.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        let down = tensor("blk.0.ffn_down.weight");
+        assert_eq!(down.dimensions, [21_504, 5376]);
+        assert_eq!(down.byte_len, 5376 * 21_504 / 64 * 36);
+        let parts = release_parts(&directory).expect("parts");
+        for (companion, published) in [
+            (
+                "blk.0.ffn_down.scale",
+                "model.language_model.layers.0.mlp.down_proj.weight_scale_2",
+            ),
+            (
+                "blk.0.ffn_down.input_scale",
+                "model.language_model.layers.0.mlp.down_proj.input_scale",
+            ),
+        ] {
+            let placed = tensor(companion);
+            assert_eq!(
+                (placed.quantization, placed.dimensions.as_slice()),
+                (QuantizationType::F32, &[1_u64][..])
+            );
+            let mut read = [0_u8; 4];
+            parts
+                .files
+                .read_exact_at(&mut read, placed.relative_offset)
+                .expect("companion");
+            let mut want = [0_u8; 4];
+            for (name, _) in shard_names(&directory).expect("shards") {
+                let path = directory.join(&name);
+                let (_, data, tensors) =
+                    read_safetensors_directory(&path, SafetensorsLimits::default()).expect("shard");
+                if let Some(found) = tensors.iter().find(|tensor| tensor.name == published) {
+                    File::open(&path)
+                        .expect("open")
+                        .read_exact_at(&mut want, data + found.relative_offset)
+                        .expect("scalar");
+                }
+            }
+            assert_eq!(read, want, "{companion}");
+            assert!(f32::from_le_bytes(read) > 0.0, "{companion}");
+        }
     }
 }
 

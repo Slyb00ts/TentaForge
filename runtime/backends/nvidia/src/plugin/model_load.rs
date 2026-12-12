@@ -126,8 +126,8 @@ pub(crate) const HYBRID_PROFILE_NAME: &str = "qwen35-hybrid";
 /// The resident profile of the dense llama engine (Bielik): row-major Q4_K and Q6_K planes, no recurrence.
 pub(crate) const NVIDIA_DENSE_PROFILE_NAME: &str = "amd-dense-native";
 
-/// Resident NVFP4 (fixed code 5) and Q8_0 (fixed code 6).
-pub(crate) const NVFP4_RESIDENT: u32 = 5;
+/// Resident NVFP4 (fixed code 5, named by the shared table) and Q8_0 (fixed code 6).
+pub(crate) use tenta_core_types::encoding_code::NVFP4_RESIDENT;
 pub(crate) const Q8_RESIDENT: u32 = 6;
 
 /// **The destination encodings a kernel of this backend reads**, each with the kernels that make
@@ -227,7 +227,8 @@ pub(crate) fn computes(code: u32) -> bool {
 /// a whole-input encoder profile also Q5_K resident (121), which the encoder unpacks at load (`crate::encoder_kquant`), and
 /// for Gemma 4's text profile `Q4_0` as stored (108), split at load for `q4_0_gemm`, a release's `BF16` vectors (1),
 /// widened at the upload, and its MLX affine matrices (Gemma 4's program alone reads these three); a Quark release's
-/// MXFP4 matrices (95) and `BF16` table (71) are the decoders' own resident layouts.
+/// MXFP4 matrices (95) and `BF16` table (71), and a ModelOpt release's NVFP4 matrices (5) and `BF16` attention (71), are
+/// the decoders' own resident layouts.
 #[must_use]
 pub(crate) fn computes_in(name: &str, code: u32) -> bool {
     computes(code)

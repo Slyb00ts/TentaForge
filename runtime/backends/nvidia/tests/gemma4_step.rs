@@ -47,13 +47,19 @@ const MODEL_12B: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
 /// values read from their keys, no per-layer input.
 const MODEL_31B: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 
+/// **NVIDIA's ModelOpt NVFP4 release of the 31B** (a safetensors directory read through the release door, ADR-0012
+/// amendment of 2026-12-11): its feed-forward NVFP4 W4A4, its attention `BF16`; sm_121a's alone.
+const MODEL_31B_NVFP4: &str = "hf/gemma-4-31B-it-NVFP4";
+
 /// **The models the seat-bit tests and the goldens run**, each where its file is present (E2B always: its tests fail on its
 /// absence).
-const MODELS: [&str; 4] = [MODEL, MODEL_E4B, MODEL_12B, MODEL_31B];
+const MODELS: [&str; 5] = [MODEL, MODEL_E4B, MODEL_12B, MODEL_31B, MODEL_31B_NVFP4];
 
-/// **The models held to the CPU oracle's bound**: every Gemma 4 file present, the 12B and the 31B since the oracle's exact
-/// definition and NVIDIA's declared attention in half (ADR-0016 amendment of 2026-12-05, its note of 2026-12-06).
-const ORACLE_MODELS: [&str; 4] = MODELS;
+/// **The models held to the CPU oracle's bound**: every Gemma 4 GGUF present, the 12B and the 31B since the oracle's exact
+/// definition and NVIDIA's declared attention in half (ADR-0016 amendment of 2026-12-05, its note of 2026-12-06). The
+/// NVFP4 release is not: the oracle runs no NVFP4 or `BF16` model (its products are held to `tenta_numerics::nvfp4` by
+/// `tests/nvfp4_gemm_identity.rs`).
+const ORACLE_MODELS: [&str; 4] = [MODEL, MODEL_E4B, MODEL_12B, MODEL_31B];
 
 /// The seats and their blocks: each seat's lane its own run of `MAX_BLOCKS` blocks.
 const SEATS: usize = 3;
@@ -133,20 +139,29 @@ struct Image {
 }
 
 impl Image {
+    /// The image of `model`: a GGUF file's records as stored, or a release directory's (read through the release door)
+    /// written into their resident layouts as the producer writes them.
     fn read(model: &str) -> Self {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
         let path = tenta_test_models::path(model);
-        let mut read = GgufReadConstruction::<std::io::Empty>::holding(
-            GgufReadInput::Path {
-                path: path.to_owned().into(),
-            },
-            GgufLimits::default(),
-        );
-        GgufDocument::read(&mut read, None).expect("read");
-        let GgufReadOutcome::Ready(ready) = read.into_ready() else {
-            panic!("not read");
+        let (document, release) = if std::path::Path::new(path).is_dir() {
+            let (document, files) =
+                tenta_model_formats::read_release(std::path::Path::new(path)).expect("the release");
+            (document, Some(files))
+        } else {
+            let mut read = GgufReadConstruction::<std::io::Empty>::holding(
+                GgufReadInput::Path {
+                    path: path.to_owned().into(),
+                },
+                GgufLimits::default(),
+            );
+            GgufDocument::read(&mut read, None).expect("read");
+            let GgufReadOutcome::Ready(ready) = read.into_ready() else {
+                panic!("not read");
+            };
+            (ready.document().clone(), None)
         };
         let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
         let binding = BindingSchemaExpectation {
@@ -154,7 +169,7 @@ impl Image {
             version: schema.version().get(),
             hash: schema.canonical_hash().clone(),
         };
-        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(ready.document(), &binding)
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(&document, &binding)
             .expect("the resident metadata")
             .metadata;
         let end = |span: u32| {
@@ -167,23 +182,35 @@ impl Image {
                 .unwrap_or(0)
         };
         let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
-        let mut file = std::fs::File::open(path).expect("the file");
+        let mut file = release
+            .is_none()
+            .then(|| std::fs::File::open(path).expect("the file"));
         for source in &metadata.sources {
-            assert_eq!(
-                source.source_byte_length, source.destination_length,
-                "{}",
-                source.name
-            );
+            let mut bytes = vec![0_u8; source.source_byte_length as usize];
+            match (&release, &mut file) {
+                (Some(files), _) => files
+                    .read_exact_at(&mut bytes, source.source_byte_offset)
+                    .expect("the release's bytes"),
+                (None, Some(file)) => {
+                    file.seek(SeekFrom::Start(source.source_byte_offset))
+                        .expect("seek");
+                    file.read_exact(&mut bytes).expect("the source's bytes");
+                }
+                (None, None) => unreachable!("a file or a release"),
+            }
             let into = if source.destination_span == 0 {
                 &mut weights
             } else {
                 &mut constants
             };
             let at = source.destination_offset as usize;
-            file.seek(SeekFrom::Start(source.source_byte_offset))
-                .expect("seek");
-            file.read_exact(&mut into[at..at + source.destination_length as usize])
-                .expect("the source's bytes");
+            let written = tenta_execution_artifact::write_resident_tensor(
+                source,
+                &bytes,
+                &mut into[at..at + source.destination_length as usize],
+            )
+            .expect("the resident record");
+            assert_eq!(written as u64, source.destination_length, "{}", source.name);
         }
         Self {
             metadata,
@@ -295,7 +322,7 @@ fn present(models: &[&'static str]) -> Vec<&'static str> {
         .copied()
         .filter(|&model| {
             let here =
-                model == MODEL || std::path::Path::new(tenta_test_models::path(model)).is_file();
+                model == MODEL || std::path::Path::new(tenta_test_models::path(model)).exists();
             if !here {
                 println!("skipped: {model} is not under the test models");
             }
@@ -1359,6 +1386,7 @@ fn tag(model: &str) -> &'static str {
         MODEL_E4B => "e4b",
         MODEL_12B => "12b",
         MODEL_31B => "31b",
+        MODEL_31B_NVFP4 => "31b-nvfp4",
         _ => panic!("{model} has no golden name"),
     }
 }

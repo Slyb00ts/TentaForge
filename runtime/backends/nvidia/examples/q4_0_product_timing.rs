@@ -9,7 +9,7 @@
 //              bit and every tiling of one shape must print the same digest. Diagnostic: one launch at a time, the weights
 //              rotated over copies past the card's L2; a kernel's time is the median of `--rounds` rounds of `--launches`.
 //              Arguments: `--shapes NxK,..` (E2B's prompt products by default), `--tokens M,..` (1024), `--tilings RxG,..`
-//              or `all` (the seven of the tile family's useful ones by default), `--rounds` (5), `--launches` (20), `--ptx <file>` (the tile read from a PTX file of the same
+//              or `all` (the seven of the tile family's useful ones by default), `--rounds` (5), `--launches` (20), `--dump <dir>` (each tile's PTX written there), `--ptx <file>` (the tile read from a PTX file of the same
 //              name and parameters, a diagnostic variant; its digest says whether it kept the bits).
 // Example: cargo run --release -p tenta-backend-nvidia --features nvidia --example q4_0_product_timing -- \
 //              --shapes 6144x1536,1536x6144 --tokens 1024,512 --tilings 4x8,8x8
@@ -60,7 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let value = words.next().ok_or(format!("--{name} needs a value"))?;
         named.push((name.to_string(), value));
     }
-    const NAMES: [&str; 6] = ["shapes", "tokens", "tilings", "rounds", "launches", "ptx"];
+    const NAMES: [&str; 7] = [
+        "shapes", "tokens", "tilings", "rounds", "launches", "ptx", "dump",
+    ];
     if let Some((name, _)) = named.iter().find(|(n, _)| !NAMES.contains(&n.as_str())) {
         return Err(format!("unknown argument --{name}").into());
     }
@@ -148,10 +150,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let function = module.function(&ptx.descriptor.name)?;
             Ok((module, function))
         };
+    // each tile's dynamic shared bytes (a ring past 48 KiB), which its launch passes
+    let mut dynamic = Vec::new();
     let tiles = tilings
         .iter()
         .map(|&(row_tiles, groups)| {
             let kernel = q40_gemm(target, row_tiles, groups).map_err(e)?;
+            dynamic.push(kernel.descriptor.bounds.max_dynamic_shared_bytes);
+            // the tile's PTX written where `--dump` names (a directory), the start of a diagnostic variant
+            if let Some(dir) = text("dump") {
+                std::fs::write(
+                    std::path::Path::new(dir).join(format!("{}.ptx", kernel.descriptor.name)),
+                    kernel.image.text(),
+                )?;
+            }
             // a diagnostic variant of the tile, of the same name and parameters, read from a PTX file
             match text("ptx") {
                 Some(path) => {
@@ -310,9 +322,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ));
                 }
             }
-            for (&(row_tiles, groups), (_, function)) in tilings.iter().zip(&tiles) {
-                let config = product_launch_config(k, n, m, row_tiles, groups)
+            for ((&(row_tiles, groups), (_, function)), &bytes) in
+                tilings.iter().zip(&tiles).zip(&dynamic)
+            {
+                let mut config = product_launch_config(k, n, m, row_tiles, groups)
                     .map_err(|refusal| format!("{refusal:?}"))?;
+                config.dynamic_shared_bytes = bytes;
                 let mark = if chosen == Some((row_tiles, groups)) {
                     "*"
                 } else {

@@ -107,6 +107,10 @@ pub const MXFP4_RESIDENT: u32 = 95;
 /// **`bf16` in the ADR-0016 resident layout** (ordinal 3, layout 1): 256 BF16 values a step, rows
 /// interleaved in 32s, the bits unchanged (the `amd-qwen38-mxfp4` embedding and head).
 pub const BF16_RESIDENT: u32 = 71;
+/// **Fixed code 5, `nvfp4` resident** (ordinal 14): the 144-byte step of the `amd-qwen36-nvfp4` profile, sixteen E4M3
+/// group scales then 128 bytes of codes, rows interleaved in 32s; a ggml `NVFP4` source is named by the same code, kept
+/// as NVFP4 (`gemma4-text` version 4, ADR-0012 amendment of 2026-12-11).
+pub const NVFP4_RESIDENT: u32 = 5;
 
 /// **`fp8-e4m3-channel` as stored** (ordinal 67 of `STANDARD_FORMAT_ALIASES`): one OCP E4M3 code a
 /// weight, row-major `[rows, columns]`, under one BF16 scale an output row held beside it — the

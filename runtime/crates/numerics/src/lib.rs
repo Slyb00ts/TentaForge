@@ -33,6 +33,7 @@
 //! is `no_std` and reaches any caller, an assembly emitter included.
 
 mod functions;
+pub mod nvfp4;
 pub use functions::*;
 
 /// The contract version of [`tenta_exp`]. A processor that calls it carries this version in its own

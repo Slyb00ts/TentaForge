@@ -156,7 +156,7 @@ fn queries(
     if heads.len() < HEADS {
         runner
             .submit(&[copy_columns_dispatch(
-                compact.va(),
+                (compact.va(), 0, rows.len()),
                 whole.va() + (heads.start * HEAD * 4) as u64,
                 rows.len(),
                 (own_row, ROW * 4),
@@ -175,10 +175,14 @@ fn queries(
     whole
 }
 
-/// **The column copy moves every row's window, compact, and nothing past it.**
+/// **The column copy moves every row's window, compact, and nothing past it**, the rows past its
+/// split into the second destination from that destination's row zero (the pass's query rows,
+/// then its key rows).
 ///
 /// **Mutation caught:** a source or destination row stride swapped, a quad bound off by one (the
-/// last quad of a window, or one past it), or a row taken from the workgroup's neighbour.
+/// last quad of a window, or one past it), a row taken from the workgroup's neighbour, or a row
+/// past the split written at its own row of the second destination (not that row less the split)
+/// or into the first.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_column_copy_moves_a_window_of_every_row() {
@@ -190,30 +194,42 @@ fn the_column_copy_moves_a_window_of_every_row() {
     let input = upload(&runner, &floats(&source));
     for (key_heads, first) in [(4_usize, 0_usize), (4, 12), (8, 0), (8, 8), (8, 4)] {
         let own = key_heads * HEAD;
-        let output = upload(&runner, &vec![0xff; (rows + 1) * own * 4]);
-        runner
-            .submit(&[copy_columns_dispatch(
-                output.va(),
-                input.va() + (first * HEAD * 4) as u64,
-                rows,
-                (own * 4, ROW * 4),
-            )])
-            .expect("the copy runs");
-        let got = output.read_f32(0, (rows + 1) * own).expect("read");
         let expected: Vec<f32> = (0..rows)
             .flat_map(|row| source[row * ROW + first * HEAD..][..own].to_vec())
             .collect();
-        assert_eq!(
-            differing(&got[..rows * own], &expected),
-            0,
-            "{key_heads} from {first}"
-        );
-        assert!(
-            got[rows * own..]
-                .iter()
-                .all(|value| value.to_bits() == u32::MAX),
-            "a row past the copy was written"
-        );
+        // every row into one destination, then the first 15 into one and the other 22 into another
+        for split in [rows, 15] {
+            let output = upload(&runner, &vec![0xff; (rows + 1) * own * 4]);
+            let rest = upload(&runner, &vec![0xff; (rows + 1) * own * 4]);
+            runner
+                .submit(&[copy_columns_dispatch(
+                    (output.va(), rest.va(), split),
+                    input.va() + (first * HEAD * 4) as u64,
+                    rows,
+                    (own * 4, ROW * 4),
+                )])
+                .expect("the copy runs");
+            let got = output.read_f32(0, (rows + 1) * own).expect("read");
+            let other = rest.read_f32(0, (rows + 1) * own).expect("read");
+            let tail = rows - split;
+            assert_eq!(
+                differing(&got[..split * own], &expected[..split * own]),
+                0,
+                "{key_heads} from {first}, split {split}"
+            );
+            assert_eq!(
+                differing(&other[..tail * own], &expected[split * own..]),
+                0,
+                "{key_heads} from {first}, split {split}: the rows past it"
+            );
+            assert!(
+                got[split * own..]
+                    .iter()
+                    .chain(&other[tail * own..])
+                    .all(|value| value.to_bits() == u32::MAX),
+                "a row past the copy was written"
+            );
+        }
     }
 }
 

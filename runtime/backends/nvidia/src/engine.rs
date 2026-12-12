@@ -981,7 +981,7 @@ pub(crate) fn block_scaled_launch(
 
 /// The software-pipelined NVFP4 prompt product the engine loads, `(tokens, stages, row_tiles)`
 /// ([`mxfp4_gemm::nvfp4_w4a4_gemm_pipelined`]): the 128-token tile with three stages and two row tiles a warp.
-const NVFP4_PIPELINED: (u32, u32, u32) = (128, 3, 2);
+pub(crate) const NVFP4_PIPELINED: (u32, u32, u32) = (128, 3, 2);
 
 /// **Whether the FP8 product takes its 128-token tile for a pass of `m` tokens over `k` into `n` columns**: a function
 /// of the pass's row count and the product's shape alone. Both tiles give a row the same bits
@@ -1033,7 +1033,7 @@ const fn fp8_wide_for(k: u32, n: u32, m: u32) -> bool {
 /// rows). At 256 and 384 rows the pipelined tile is 3 to 4 % ahead of the wide one alone (310 against 318, 366
 /// against 382) and nothing in a served 384-token prompt (128.7 against 130.0 ms of products over three prompts),
 /// so those passes keep the wide tile; for the down product there the deep tile is as fast as any (302 and 341).
-const fn nvfp4_pipelined_for(k: u32, m: u32) -> bool {
+pub(crate) const fn nvfp4_pipelined_for(k: u32, m: u32) -> bool {
     let tail = m % 128;
     k.is_multiple_of(128)
         && m >= 256

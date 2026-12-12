@@ -868,15 +868,14 @@ mod tests {
         assert_eq!(fit(PoolBlocks::new(16, Some((&lanes, 0)))).slots, 5, "no W");
     }
 
-    /// **A group's seats are counted in its rank's lanes** (the review of 57839e55d, its High): the 12B's model lays its
-    /// pool out by twenty-one lanes of two rows (twenty rings and a full lane), a rank of a pair by eleven of four (its
-    /// full layers' one key head is on both ranks, its sliding heads halve), and the probe answers a rank's pool. A pair
-    /// whose ranks each hold 4,000 blocks of a position's every row less one a slot, at a 34,816-position window, counted
-    /// in the model's lanes derives 29 seats, two more than the rank's pool holds reference requests of; in the rank's it
-    /// derives the 27 the rank holds. The 31B's rank lanes are its model's (eleven both), and a shape of one width is its own.
+    /// **A group's seats are counted in its rank's lanes** (the review of 57839e55d, its High): the 31B's rank lanes are
+    /// its model's (eleven both), a shape of one width is its own, and the 12B's pair, whose ranks would each cache its
+    /// full layers' one key head whole, is refused by name (the owner's rule: a tensor group's cache is never whole on a
+    /// rank), so no seat is counted for it. The 12B's seat count in its rank's lanes (27 where the model's lanes derive
+    /// 29) comes back with the shared sequence split that serves that pair split.
     ///
-    /// **Mutation caught:** the model's lanes read for a group (the 12B's seats over-admitted), or the rule cut for one
-    /// card (the 31B or a shape of one width changed).
+    /// **Mutation caught:** the rule cut for one card (the 31B or a shape of one width changed), or the 12B's pair
+    /// counted in lanes of a cut that caches a key head whole on both ranks.
     #[test]
     fn a_groups_seats_are_counted_in_its_ranks_lanes() {
         let shapes: Vec<_> = tenta_execution_artifact::gemma4_text_shapes()
@@ -890,18 +889,11 @@ mod tests {
                 .expect("a rank's cut")
                 .expect("its rows")
         };
-        let full_rows = |lanes: &crate::execute::KvLanes| {
-            lanes
-                .lanes()
-                .iter()
-                .filter(|lane| lane.window.is_none())
-                .map(|lane| lane.rows.len())
-                .collect::<Vec<_>>()
-        };
-        let model = lanes(twelve, 1);
-        let rank = lanes(twelve, 2);
-        assert_eq!((model.lanes().len(), full_rows(&model)), (21, vec![2]));
-        assert_eq!((rank.lanes().len(), full_rows(&rank)), (11, vec![4]));
+        assert_eq!(lanes(twelve, 1).lanes().len(), 21);
+        assert_eq!(
+            rank_lanes(&twelve, 2),
+            Err(tenta_tensor_parallel::residency::RankCutRefusal::ReplicatedKeyHeads)
+        );
         assert_eq!(lanes(thirty_one, 2), lanes(thirty_one, 1));
         assert_eq!(lanes(thirty_one, 2).lanes().len(), 11);
         let one_width = tenta_core_types::ModelShape {
@@ -909,42 +901,6 @@ mod tests {
             ..thirty_one
         };
         assert_eq!(rank_lanes(&one_width, 2), rank_lanes(&one_width, 1));
-        let window = 34_816;
-        let fit = |blocks: PoolBlocks<'_>| {
-            let reference = blocks.request(
-                reference_blocks(window, 4_096, 1_024, 1_024, 16, REFERENCE_CHUNK) as usize * 16,
-            );
-            let whole = blocks.request(window);
-            let fit = fit_slots(
-                SLOT_CEILING,
-                SlotStop::Ceiling,
-                reference,
-                whole,
-                blocks.request(reserve_positions(window)),
-                |slots| {
-                    Ok(Some(
-                        blocks
-                            .of_whole_positions(4_000 - slots as u64)
-                            .min(whole * slots as u64),
-                    ))
-                },
-            )
-            .expect("a fit");
-            (fit, reference)
-        };
-        let by_rank = PoolBlocks::new(16, Some((&rank, 1_024)));
-        let (counted, reference) = fit(by_rank);
-        let (by_model, _) = fit(PoolBlocks::new(16, Some((&model, 1_024))));
-        // a rank's reference request is 1,579 lane blocks (ten rings of 129 and its full lane's 289), the model's 2,869
-        assert_eq!(reference, 1_579);
-        assert_eq!(
-            (counted.slots, counted.stop, by_model.slots),
-            (27, SlotStop::Memory, 29)
-        );
-        // every seat the rank's count derives holds a reference request in the rank's pool; the model's count does not
-        let held = |slots: usize| by_rank.of_whole_positions(4_000 - slots as u64);
-        assert!(counted.slots as u64 * reference <= held(counted.slots));
-        assert!(by_model.slots as u64 * reference > held(by_model.slots));
     }
 
     /// **The smallest pool of a ring model is counted as the device promises and backs it** (NVIDIA's Gemma 4 31B on one

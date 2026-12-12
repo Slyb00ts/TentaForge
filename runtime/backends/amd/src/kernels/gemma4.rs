@@ -2076,6 +2076,15 @@ pub(crate) fn rank_heads_of(
     if facts.layer_kinds.is_none() {
         return Err(invalid("a Gemma 4 shape that states no layer kinds"));
     }
+    // **a group whose rank would cache a layer's key heads whole is refused by name** (the owner's rule, the
+    // placement's own `whole_cache_refusal`): E2B's one key head a kind on a pair
+    if let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(
+        facts,
+        ranks,
+        AttentionInputs::default(),
+    ) {
+        return Err(refused(why));
+    }
     let heads = (0..facts.layers)
         .map(|layer| {
             if ranks < 2 {
@@ -5518,11 +5527,12 @@ pub(crate) mod rank_tests {
                     // (a share that splits a key head's group over several key heads waits for item 7's programs)
                     let heads = match gemma4_rank_heads(shape, rank, ranks) {
                         Ok(heads) => heads,
+                        // (a pair or group whose ranks would cache a key head whole is refused by name: E2B, the 12B)
                         Err(error) => {
-                            assert_eq!(
-                                error.to_string(),
-                                RANK_UNALIGNED_REFUSED,
-                                "{}",
+                            let words = error.to_string();
+                            assert!(
+                                words == RANK_UNALIGNED_REFUSED || words.contains("never whole"),
+                                "{}: {words}",
                                 shape.layers
                             );
                             counts.push(None);
@@ -5600,17 +5610,9 @@ pub(crate) mod rank_tests {
                 }
             }
         }
-        // three ranks: E2B's one key head is read whole by every share; E4B's middle share, the 12B's first two and
-        // every 31B share split a key head's group over several key heads (the 31B's full layers 10/11/11 of 32 over 4)
-        assert_eq!(
-            three,
-            [
-                vec![Some(2), Some(3), Some(3)],
-                vec![Some(2), None, Some(3)],
-                vec![None, None, Some(6)],
-                vec![None, None, None]
-            ]
-        );
+        // three ranks: no closed size's key heads divide over three cards in every layer, so each would cache a key head
+        // whole on several ranks and is refused by name (the owner's rule)
+        assert_eq!(three, vec![vec![None; 3]; 4]);
         // one card is the model whole, every size
         for (shape, _) in &closed {
             let whole = gemma4_rank_shape(shape, 0, 1).expect("one card");
@@ -5750,9 +5752,16 @@ pub(crate) mod rank_tests {
             for ranks in [2, 3] {
                 for rank in 0..ranks {
                     // (a share that splits a key head's group over several key heads waits for item 7's programs)
-                    let Ok(heads) = gemma4_rank_heads(shape, rank, ranks) else {
-                        assert!(ranks == 3 && (index > 0), "{index} rank {rank} of {ranks}");
-                        continue;
+                    // (E2B's and the 12B's ranks would cache a key head whole and are refused by name, at two and three)
+                    let heads = match gemma4_rank_heads(shape, rank, ranks) {
+                        Ok(heads) => heads,
+                        Err(error) => {
+                            assert!(
+                                ranks == 3 || error.to_string().contains("never whole"),
+                                "{index} rank {rank} of {ranks}: {error}"
+                            );
+                            continue;
+                        }
                     };
                     checked.push((index, rank, ranks));
                     let window = gemma4_rank_window(&model, rank, ranks).expect("the window");
@@ -5916,17 +5925,11 @@ pub(crate) mod rank_tests {
                 }
             }
         }
-        // every pair, and the aligned three-rank shares: E2B's three, E4B's first and last, the 12B's last
-        let three: Vec<(usize, usize)> = checked
-            .iter()
-            .filter(|(.., ranks)| *ranks == 3)
-            .map(|(index, rank, _)| (*index, *rank))
-            .collect();
-        assert_eq!(three, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 2), (2, 2)]);
-        assert_eq!(
-            checked.iter().filter(|(.., ranks)| *ranks == 2).count(),
-            2 * closed.len()
-        );
+        // the pairs whose key heads divide in every layer (E4B's, the 31B's), and no three-rank group: the others would
+        // cache a key head whole on a rank and are refused by name
+        assert!(checked.iter().all(|(.., ranks)| *ranks == 2));
+        let pairs: Vec<usize> = checked.iter().map(|(index, ..)| *index).collect();
+        assert_eq!(pairs, [1, 1, 3, 3]);
     }
 
     /// **A rank's plane is read where its window packs it**: rows as one run, a share of columns as one plane of

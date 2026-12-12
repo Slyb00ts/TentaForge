@@ -4626,11 +4626,9 @@ mod tests {
 
     /// **A Gemma 4 group's placement is what its ranks hold, and the host admits it** (AMD's
     /// `a_gemma4_groups_placement_is_what_its_ranks_hold`): every closed size's pair answer passes the host's own
-    /// `admit_tensor_placement`, laid out `whole` (`shape-has-no-split-program`) where every rank caches the widest kind's
-    /// key heads (E2B's one a kind) and in key-head shares elsewhere (E4B, the 31B); each rank's weights are its cut's on
-    /// the card, its exchange the dense group's areas, its block its own rows' over the model's rows (the 12B's rank
-    /// caches 44 rows of 1,024 where the model's are 42 of 2,048). The composition of a replicated group answers the same
-    /// layout.
+    /// `admit_tensor_placement` in key-head shares (E4B, the 31B), and a pair whose ranks would each cache a key head
+    /// whole (E2B's one a kind, the 12B's full layers' one) is refused by name; each rank's weights are its cut's on the
+    /// card, its exchange the dense group's areas, its block its own rows' over the model's rows.
     ///
     /// **Mutation caught:** the replicated pair answered as key-head shares (the host refuses its cached heads' sum), or
     /// the rank's block priced as the whole model's.
@@ -4686,6 +4684,23 @@ mod tests {
                 (None, &[]),
                 (None, Some((8, 6)), false),
             );
+            // E2B's one key head a kind and the 12B's full layers' one would be cached whole on both ranks: the pair is
+            // refused by name (the owner's rule: a tensor group's cache is never whole on a rank)
+            if matches!(honest.layers, 35 | 48) {
+                let Err(error) = answered else {
+                    panic!(
+                        "{} layers: a pair caching its key heads whole",
+                        honest.layers
+                    );
+                };
+                assert!(
+                    format!("{error:?}")
+                        .contains(tenta_tensor_parallel::residency::REPLICATED_KEY_HEADS_REFUSED),
+                    "{} layers: {error:?}",
+                    honest.layers
+                );
+                continue;
+            }
             let answer = answered.expect("the pair's placement");
             tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
                 .expect("the host admits the pair's placement");

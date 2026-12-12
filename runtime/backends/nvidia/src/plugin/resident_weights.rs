@@ -155,8 +155,7 @@ impl<'a, A: NvidiaArena> ResidentWeights<'a, A> {
             .ok_or_else(|| EngineError(format!("resident tensor {} past u64", source.name)))
     }
 
-    /// **The row-major bytes of an interleaved record**: `steps` steps of `source_step` bytes a
-    /// real row, each un-relayed from its `block`-byte resident step by `unrelay`.
+    /// **The row-major bytes of an interleaved record**: [`interleaved_rows`] read from the arena.
     fn rows(
         &self,
         source: &ResidentMetadataSource,
@@ -164,27 +163,42 @@ impl<'a, A: NvidiaArena> ResidentWeights<'a, A> {
         source_step: usize,
         unrelay: fn(&[u8], &mut [u8]),
     ) -> R<Vec<u8>> {
-        let geometry = Geometry::of(source, block)?;
         let at = self.placed(source)?;
-        let group_bytes = INTERLEAVE_ROWS * geometry.steps * block;
-        let row_bytes = geometry.steps * source_step;
-        let mut out = vec![0_u8; geometry.real_rows * row_bytes];
-        let mut group = vec![0_u8; group_bytes];
-        for (index, start) in (0..geometry.real_rows).step_by(INTERLEAVE_ROWS).enumerate() {
+        interleaved_rows(source, block, source_step, unrelay, &mut |offset, group| {
             self.arena
-                .read_at(at + (index * group_bytes) as u64, &mut group)
-                .map_err(|refusal| EngineError(refusal.to_string()))?;
-            let rows = (geometry.real_rows - start).min(INTERLEAVE_ROWS);
-            for row in 0..rows {
-                let destination = &mut out[(start + row) * row_bytes..][..row_bytes];
-                for (step, chunk) in destination.chunks_exact_mut(source_step).enumerate() {
-                    let resident = &group[(step * INTERLEAVE_ROWS + row) * block..][..block];
-                    unrelay(resident, chunk);
-                }
+                .read_at(at + offset, group)
+                .map_err(|refusal| EngineError(refusal.to_string()))
+        })
+    }
+}
+
+/// **The row-major bytes of an interleaved record**: `steps` steps of `source_step` bytes a real row, each un-relayed
+/// from its `block`-byte resident step by `unrelay`, the record's groups of 32 rows read by `read` (an offset in the
+/// record, the group's bytes): a load's arena, or a test's image of the record.
+pub(crate) fn interleaved_rows(
+    source: &ResidentMetadataSource,
+    block: usize,
+    source_step: usize,
+    unrelay: fn(&[u8], &mut [u8]),
+    read: &mut dyn FnMut(u64, &mut [u8]) -> R<()>,
+) -> R<Vec<u8>> {
+    let geometry = Geometry::of(source, block)?;
+    let group_bytes = INTERLEAVE_ROWS * geometry.steps * block;
+    let row_bytes = geometry.steps * source_step;
+    let mut out = vec![0_u8; geometry.real_rows * row_bytes];
+    let mut group = vec![0_u8; group_bytes];
+    for (index, start) in (0..geometry.real_rows).step_by(INTERLEAVE_ROWS).enumerate() {
+        read((index * group_bytes) as u64, &mut group)?;
+        let rows = (geometry.real_rows - start).min(INTERLEAVE_ROWS);
+        for row in 0..rows {
+            let destination = &mut out[(start + row) * row_bytes..][..row_bytes];
+            for (step, chunk) in destination.chunks_exact_mut(source_step).enumerate() {
+                let resident = &group[(step * INTERLEAVE_ROWS + row) * block..][..block];
+                unrelay(resident, chunk);
             }
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
 /// **How a record's bytes arrive in a load's weights writes**, as this source reads them back: an interleaved record

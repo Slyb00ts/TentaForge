@@ -11702,6 +11702,20 @@ impl PendingLoad {
             tenta_tensor_parallel::residency::ShardEngine::Dense,
         )
         .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))?;
+        // **a group that would hold its attention or cache whole on a rank is refused by name** (the owner's rule, the
+        // placement's own `whole_cache_refusal` over the cache this process names)
+        if group
+            && let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(
+                &facts,
+                ranks,
+                tenta_tensor_parallel::residency::AttentionInputs::of_cache(
+                    self.precision.cache.keeps_attention_whole(),
+                    false,
+                ),
+            )
+        {
+            return Err(AmdPluginRefusal::SpanRefused(why));
+        }
         // **Whether the group splits the attention by key heads** (ADR-0049 slice S24-7b), the
         // engine's own rule over this process's cache: the window, the ledger's check and every
         // rank's pool reserve read it, and each engine holds its cache to the residency rule
@@ -12786,28 +12800,8 @@ impl PendingLoad {
             stages.len()
         };
         let first_rank = self.first_rank();
-        // a rank of the hybrid engine holds its shards (ADR-0049 slice S24-4), at most its share
-        // with the attention whole
-        self.admit_emulated_host_arenas(&cards, |rank| {
-            tenta_tensor_parallel::residency::ShardModel::of_manifest(
-                &self.manifest,
-                &shard_facts(&plan),
-            )
-            .and_then(|model| model.rank_weight_bytes(first_rank + rank, ranks, false))
-            .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))
-        })?;
-        let extent = super::tensor::reserve_for_shards(
-            self.extent()?,
-            &cards,
-            ranks,
-            plan.arena_bytes,
-            group,
-            group,
-        )
-        .map_err(|error| load_refusal(&error))?;
-        let asked = self.weights_on_card()?;
-        // the cut's own decision of whether a rank caches its key heads alone, for an emulated
-        // rank's pool reserve
+        // the cut's own decision of whether a rank caches its key heads alone: an emulated rank's host arena holds the
+        // shards that cut keeps (its value rows, and its query and key rows where they are cut), and its pool reserve
         let split = self.emulated.is_some()
             && crate::kernels::schedule::tensor_cache_split(
                 &plan.shape,
@@ -12820,6 +12814,26 @@ impl PendingLoad {
                 ranks,
             )
             .map_err(|error| load_refusal(&error))?;
+        // a rank of the hybrid engine holds its shards (ADR-0049 slice S24-4): its share of the attention where the
+        // cut splits it, the attention whole otherwise
+        self.admit_emulated_host_arenas(&cards, |rank| {
+            tenta_tensor_parallel::residency::ShardModel::of_manifest(
+                &self.manifest,
+                &shard_facts(&plan),
+            )
+            .and_then(|model| model.rank_weight_bytes(first_rank + rank, ranks, split))
+            .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))
+        })?;
+        let extent = super::tensor::reserve_for_shards(
+            self.extent()?,
+            &cards,
+            ranks,
+            plan.arena_bytes,
+            group,
+            group,
+        )
+        .map_err(|error| load_refusal(&error))?;
+        let asked = self.weights_on_card()?;
         // **a span's stages take no host store yet** (the plan role `kv-host-store` for spans is a
         // later item): each stage would spill to its own store and the stages share one block table
         if !group && stages.len() > 1 && self.kv_host_store_bytes() > 0 {

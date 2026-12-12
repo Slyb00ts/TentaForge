@@ -506,15 +506,30 @@ impl ShapeFacts {
     }
 
     /// **Whether this is the routed engine's attention** (OLMoE, ADR-0066): the hybrid engine's attention-only shape of
-    /// one query head a key head, whose query and key are normed over the whole projection. A split card projects them
-    /// whole (their planes stay whole on every card) and caches, attends and projects its own heads' values.
+    /// sixteen query heads over sixteen key heads of [`ROUTED_SHARE_HEAD_DIM`], whose query and key are normed over the
+    /// whole projection: the AMD engine's `Mha128x16`, which also asks for the routed feed-forward these facts do not
+    /// carry (the hybrid engine runs no attention-only shape of these heads without one, and its cut refuses a split
+    /// it has no reader for by name). A split card projects the query and key whole (their planes stay whole on every
+    /// card) and caches, attends and projects its own heads' values.
     #[must_use]
     pub const fn routed(&self) -> bool {
         matches!(self.engine, ShardEngine::Hybrid)
             && self.recurrence.is_none()
             && self.layer_kinds.is_none()
-            && self.kv_heads > 0
-            && self.query_heads == self.kv_heads
+            && self.head_dim == ROUTED_SHARE_HEAD_DIM
+            && self.query_heads == 16
+            && self.kv_heads == 16
+    }
+
+    /// **Whether this is the hybrid engine's small gated attention** (Qwen3.5 0.8B and 4B): recurrent, heads of 256,
+    /// four query heads a key head, which no share program reads yet.
+    #[must_use]
+    pub const fn small_gated(&self) -> bool {
+        matches!(self.engine, ShardEngine::Hybrid)
+            && self.recurrence.is_some()
+            && self.layer_kinds.is_none()
+            && self.head_dim == ATTENTION_SHARE_HEAD_DIM
+            && self.query_heads == self.kv_heads * 4
     }
 
     /// **Whether layer `layer` caches keys and values of its own**: every layer of a shape with no layer kinds; an
@@ -991,29 +1006,66 @@ pub fn attention_splits(shape: &ShapeFacts, ranks: usize, inputs: AttentionInput
     )
 }
 
-/// **Why a group of `ranks` is refused rather than served with every card holding the whole cache** (the owner's
-/// rule: a tensor group's key/value cache is always split over its cards): the routed engine's (OLMoE's) group of a
-/// size no share program is emitted for — three cards, or five to eight — is refused by name at placement and at the
-/// cut. `None` where the group is served: its cache split, or kept whole by an operator's word (the narrow cache, a
-/// diagnostic road) or on one card.
+/// **The refusal of a group whose cards would each cache a layer's key heads whole** under a share of the query heads
+/// (Gemma 4 E2B's one key head a kind, the 12B's full layers' one): the shared sequence split is the road that will
+/// serve such a group split.
+pub const REPLICATED_KEY_HEADS_REFUSED: &str = "a layer's key heads do not divide over the group's cards, so every \
+     card would cache them whole under its share of the query heads: a tensor group's cache is never whole on a rank; \
+     the shared sequence split will serve this group split";
+
+/// **Why a group of `ranks` is refused rather than served with a rank holding its attention or cache whole** (the
+/// owner's rule: a tensor group's key/value cache is always split over its cards). `None` where every layer is cut by
+/// key heads or as a grid, and on one card. Every other layout is refused by name, at placement and at the cut:
+///
+/// - a shape no split program is emitted for, a share count, a grid of the dense or routed engine, a grid over the FP8
+///   cache, a grid the slices cannot form or merge, and the narrow cache (its readers have no split form);
+/// - a diagnostic road that keeps the attention whole (no served start reaches one);
+/// - a shape of layer kinds a layer of which the cards cannot cut by key heads, whose query heads would be shared over
+///   key heads every card caches whole (Gemma 4 E2B's one key head a kind): the shared sequence split is the road that
+///   will serve such a group split.
+///
+/// The hybrid engine's small gated shapes (Qwen3.5 0.8B and 4B: four query heads a key head of 256) keep their
+/// whole attention until their share programs land, so their served pairs are never left without a road.
 #[must_use]
 pub fn whole_cache_refusal(
     shape: &ShapeFacts,
     ranks: usize,
     inputs: AttentionInputs,
 ) -> Option<String> {
-    match attention_split(shape, ranks, inputs) {
-        AttentionSplit::Whole(why @ (WholeAttention::Share | WholeAttention::GridEngine))
-            if shape.routed() =>
-        {
-            Some(format!(
-                "a routed attention of {} key heads splits its cache over two or four cards (four or eight key heads a \
-                 card), and a group of {ranks} would hold it whole on every card ({}): a tensor group's cache is never \
-                 whole",
-                shape.kv_heads,
-                why.reason()
-            ))
+    if ranks < 2 {
+        return None;
+    }
+    let never = "a tensor group's cache is never whole on a rank";
+    if shape.layer_kinds.is_some() {
+        for layer in 0..shape.layers {
+            match layer_attention_split(shape, layer, ranks, inputs) {
+                AttentionSplit::KeyHeads(_) | AttentionSplit::Grid(_) => {}
+                AttentionSplit::QueryHeads(_) => {
+                    return Some(format!(
+                        "layer {layer} of a group of {ranks}: {REPLICATED_KEY_HEADS_REFUSED}"
+                    ));
+                }
+                AttentionSplit::Whole(why) => {
+                    return Some(format!(
+                        "layer {layer}'s attention would stay whole on every card of {ranks} ({}): {never}",
+                        why.reason()
+                    ));
+                }
+            }
         }
+        return None;
+    }
+    match attention_split(shape, ranks, inputs) {
+        AttentionSplit::Whole(WholeAttention::OneCard) => None,
+        AttentionSplit::Whole(WholeAttention::Shape) if shape.small_gated() => None,
+        AttentionSplit::Whole(why) => Some(format!(
+            "a group of {ranks} would hold the attention of {} query heads over {} key heads of {} whole on every \
+             card ({}): {never}",
+            shape.query_heads,
+            shape.kv_heads,
+            shape.head_dim,
+            why.reason()
+        )),
         _ => None,
     }
 }
@@ -1147,6 +1199,9 @@ pub enum RankCutRefusal {
     PastGroup,
     /// A layer the rule keeps whole in a group.
     WholeLayer,
+    /// A layer whose key heads the cards do not divide, so every card would cache them whole under its share of the
+    /// query heads (the owner's rule: a tensor group's cache is never whole on a rank).
+    ReplicatedKeyHeads,
     /// A share whose query heads are not whole groups of the several key heads they read.
     Unaligned,
     /// A rank whose query heads differ between its layers (its block states one count).
@@ -1165,6 +1220,7 @@ impl RankCutRefusal {
             Self::NoLayerKinds => "a Gemma 4 shape that states no layer kinds",
             Self::PastGroup => "a Gemma 4 rank past its group",
             Self::WholeLayer => "a Gemma 4 group a layer of which the residency rule keeps whole",
+            Self::ReplicatedKeyHeads => REPLICATED_KEY_HEADS_REFUSED,
             Self::Unaligned => {
                 "a Gemma 4 rank whose query heads are not whole groups of the key heads they read"
             }
@@ -1212,10 +1268,12 @@ pub fn layered_rank_heads(
                 });
             }
             match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
-                AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => shares
+                AttentionSplit::KeyHeads(shares) => shares
                     .into_iter()
                     .nth(rank)
                     .ok_or(RankCutRefusal::PastGroup),
+                // a key head every card would cache whole is refused by name (the owner's rule), never served
+                AttentionSplit::QueryHeads(_) => Err(RankCutRefusal::ReplicatedKeyHeads),
                 AttentionSplit::Whole(_) | AttentionSplit::Grid(_) => {
                     Err(RankCutRefusal::WholeLayer)
                 }
@@ -3055,6 +3113,59 @@ mod tests {
             }
             .routed()
         );
+    }
+
+    /// **No group holds its attention or cache whole on a rank** (the owner's rule): a group whose layout keeps the
+    /// cache whole is refused by name, whatever the reason (a shape without a split program, the narrow cache, a
+    /// diagnostic, a routed group past its shares), and one card and a split are not; the Qwen3.5 small gated shapes
+    /// keep their whole road until their share programs land.
+    ///
+    /// **Mutation caught:** a reason left out of the refusal (the narrow cache or a diagnostic served whole), one card
+    /// refused, or a small gated pair left without a road.
+    #[test]
+    fn no_group_holds_its_cache_whole_on_a_rank() {
+        let recurrence = Some(RecurrenceFacts {
+            value_heads: 16,
+            key_heads: 16,
+            state: 128,
+        });
+        let routed = ShapeFacts {
+            layer_kinds: None,
+            engine: ShardEngine::Hybrid,
+            layers: 16,
+            query_heads: 16,
+            kv_heads: 16,
+            head_dim: 128,
+            recurrence: None,
+        };
+        let none = AttentionInputs::default();
+        assert_eq!(whole_cache_refusal(&routed, 1, none), None);
+        assert_eq!(whole_cache_refusal(&routed, 2, none), None);
+        for ranks in [3, 5, 8] {
+            let why = whole_cache_refusal(&routed, ranks, none).expect("refused");
+            assert!(why.contains("never whole"), "{why}");
+        }
+        let narrow = whole_cache_refusal(&routed, 2, AttentionInputs::of_cache(true, false))
+            .expect("the narrow cache refused");
+        assert!(narrow.contains("narrow-cache"), "{narrow}");
+        // an attention-only shape of the hybrid engine no split program reads (Qwen3-4B's heads)
+        let plain = ShapeFacts {
+            query_heads: 32,
+            kv_heads: 8,
+            ..routed
+        };
+        let why = whole_cache_refusal(&plain, 2, none).expect("refused");
+        assert!(why.contains("shape-has-no-split-program"), "{why}");
+        // the small gated shapes (Qwen3.5 0.8B: 8 query heads over 2 of 256) keep their whole road for now
+        let small = ShapeFacts {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: ATTENTION_SHARE_HEAD_DIM,
+            recurrence,
+            ..routed
+        };
+        assert!(small.small_gated());
+        assert_eq!(whole_cache_refusal(&small, 2, none), None);
     }
 
     /// **A group whose feed-forward cannot give every card a unit is refused by name, and a

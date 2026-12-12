@@ -638,12 +638,15 @@ const LLAMA_BIDIRECTIONAL_NVIDIA: KindProducts = KindProducts {
 /// Gemma 4's text decoder on NVIDIA's program: `Q4_0` layer matrices, `F16` in its per-layer projection alone, a
 /// safetensors release's MLX affine matrices (code words `I32` with their sidecars, read as packed by the program's
 /// affine products) and `BF16` vectors, widened at upload, and a Quark release's MXFP4 matrices (the block-scaled W4A4
-/// products over MXFP4 activations, sm_121a's) and its `BF16` word table (the gather and the head's `BF16` product).
+/// products over MXFP4 activations, sm_121a's) and its `BF16` word table (the gather and the head's `BF16` product), and
+/// a ModelOpt release's NVFP4 feed-forward matrices (the block-scaled W4A4 products over activations quantised under
+/// the release's static scales, sm_121a's) and the `BF16` attention matrices it keeps (`bf16_gemm` over `f32` rows;
+/// ADR-0012 amendment of 2026-12-11).
 const GEMMA4_TEXT_NVIDIA: KindProducts = KindProducts {
     kind: ResidentProfileKind::Gemma4Text,
     roles: &[
         (TensorRole::Embedding, &[Q6K, I32, Bf16]),
-        (TensorRole::Matrix, &[Q4_0, I32, Mxfp4]),
+        (TensorRole::Matrix, &[Q4_0, I32, Mxfp4, Nvfp4, Bf16]),
         AFFINE_BF16_SIDECARS,
         (TensorRole::Vector, &[F32, Bf16]),
     ],
@@ -1049,7 +1052,7 @@ mod tests {
     ///
     /// **Mutation caught.** NVIDIA's Gemma 4 matrix row keeping `F16`; the projection row dropped; the affine codes, the
     /// `BF16` vectors or the `BF16` scale planes of an MLX release dropped, or its `F16` planes admitted; a Quark release's
-    /// MXFP4 matrices or `BF16` table dropped.
+    /// MXFP4 matrices or `BF16` table dropped; a ModelOpt release's NVFP4 or `BF16` matrices dropped.
     #[test]
     fn nvidia_gemma4_reads_f16_in_its_projection_alone() {
         let nvidia = crate::graph::NVIDIA_REALIZATION_ID;
@@ -1069,7 +1072,7 @@ mod tests {
         assert!(
             refusal(nvidia, kind, &[query(QuantizationType::F16)]).ends_with(
                 "tensor blk.0.attn_q.weight is stored as f16; the nvidia-cuda backend computes a matrix of a \
-                 Gemma4Text model in q4-0, i32, mxfp4"
+                 Gemma4Text model in q4-0, i32, mxfp4, nvfp4, bf16"
             )
         );
         // an MLX release's affine code words and its `BF16` vectors
@@ -1106,6 +1109,21 @@ mod tests {
                 ],
             )
             .expect("a Quark release's mix");
+        // a ModelOpt release's NVFP4 feed-forward, its `BF16` attention and the `F32` scalars beside each NVFP4 matrix
+        table(nvidia)
+            .check(
+                kind,
+                &[
+                    tensor(
+                        "blk.0.ffn_gate.weight",
+                        &[1536, 6144],
+                        QuantizationType::Nvfp4,
+                    ),
+                    query(QuantizationType::Bf16),
+                    tensor("blk.0.ffn_gate.input_scale", &[1], QuantizationType::F32),
+                ],
+            )
+            .expect("a ModelOpt release's mix");
         assert!(
             refusal(nvidia, kind, &[projection(QuantizationType::Q4_0)]).ends_with(
                 "tensor per_layer_model_proj.weight is stored as q4-0; the nvidia-cuda backend computes a per-layer \

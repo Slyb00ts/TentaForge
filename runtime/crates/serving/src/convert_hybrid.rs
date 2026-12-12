@@ -81,7 +81,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use tenta_core_types::{PublishedRebuild, WeightLineage};
 use tenta_model_formats::{
-    PlannedTensor, QuantizationType, SafetensorsDtype, WrittenValue, write_gguf,
+    PlannedTensor, QuantizationType, SafetensorsDtype, WrittenValue, ggml_nvfp4_blocks, write_gguf,
 };
 
 use crate::ReleasePin;
@@ -120,47 +120,6 @@ pub fn ggml_mxfp4_row(codes: &[u8], scales: &[u8], out: &mut Vec<u8>) -> Result<
         }
         let (low, high) = elements.split_at(16);
         out.extend(low.iter().zip(high).map(|(low, high)| low | (high << 4)));
-    }
-    Ok(())
-}
-
-/// **One row of a compressed-tensors NVFP4 matrix re-laid into ggml `NVFP4` blocks**: `codes` is
-/// the row's `columns / 2` bytes (element `2j` low, `2j + 1` high), `scales` its `columns / 16`
-/// E4M3 bytes. A ggml block is the four scale bytes of its four groups of 16, then for each group
-/// `s` eight bytes, byte `8s + j` holding element `j` low and element `j + 8` high. A scale byte
-/// with its sign bit set or `0x7f` (a NaN) is refused: ggml's scale is unsigned.
-pub fn ggml_nvfp4_row(codes: &[u8], scales: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
-    let (groups, rest) = codes.as_chunks::<8>();
-    if !rest.is_empty() || groups.len() != scales.len() || !scales.len().is_multiple_of(4) {
-        return Err(format!(
-            "{} code bytes and {} scales do not make whole 64-element blocks",
-            codes.len(),
-            scales.len()
-        ));
-    }
-    if let Some(scale) = scales
-        .iter()
-        .find(|scale| **scale & 0x80 != 0 || **scale == 0x7f)
-    {
-        return Err(format!(
-            "block scale byte {scale:#04x} is not an unsigned E4M3 number"
-        ));
-    }
-    for (block, block_scales) in groups
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(scales.as_chunks::<4>().0)
-    {
-        out.extend_from_slice(block_scales);
-        for group in block {
-            let mut elements = [0_u8; 16];
-            for (pair, byte) in elements.as_chunks_mut::<2>().0.iter_mut().zip(group) {
-                *pair = [byte & 15, byte >> 4];
-            }
-            let (low, high) = elements.split_at(8);
-            out.extend(low.iter().zip(high).map(|(low, high)| low | (high << 4)));
-        }
     }
     Ok(())
 }
@@ -729,7 +688,7 @@ fn produce(
                         if *stored == Stored::QuarkMxfp4 {
                             ggml_mxfp4_row(&ordered_codes, &ordered_scales, buffer)?;
                         } else {
-                            ggml_nvfp4_row(&ordered_codes, &ordered_scales, buffer)?;
+                            ggml_nvfp4_blocks(&ordered_codes, &ordered_scales, buffer)?;
                         }
                     }
                 }
@@ -1638,7 +1597,7 @@ mod tests {
             .collect();
         let scales: Vec<u8> = (0..8).map(|group| 0x30 + group).collect();
         let mut out = Vec::new();
-        ggml_nvfp4_row(&codes, &scales, &mut out).expect("a whole row");
+        ggml_nvfp4_blocks(&codes, &scales, &mut out).expect("a whole row");
         assert_eq!(out.len(), 2 * GGML_NVFP4_BLOCK_BYTES);
         for (index, expected) in elements.iter().enumerate() {
             let block = &out[index / 64 * 36..index / 64 * 36 + 36];
@@ -1652,12 +1611,12 @@ mod tests {
             assert_eq!(block[group], scales[index / 16], "scale of element {index}");
         }
         // a row that is not whole 64-element blocks, and the scale bytes ggml would read otherwise
-        assert!(ggml_nvfp4_row(&codes[..24], &scales[..3], &mut out).is_err());
+        assert!(ggml_nvfp4_blocks(&codes[..24], &scales[..3], &mut out).is_err());
         for bad in [0x80_u8, 0x7f, 0xff] {
             let mut scales = scales.clone();
             scales[5] = bad;
             assert!(
-                ggml_nvfp4_row(&codes, &scales, &mut out).is_err(),
+                ggml_nvfp4_blocks(&codes, &scales, &mut out).is_err(),
                 "{bad:#04x}"
             );
         }

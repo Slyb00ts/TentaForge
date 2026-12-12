@@ -80,8 +80,8 @@ impl Gemma4Source for Zeros {
     }
 }
 
-/// **Every closed size over a pair is cut by its kinds**: the 31B, E4B and the 12B by key-head shares of their widest
-/// kind, E2B by its query heads over its one key head a kind (every rank caches it). A rank's block holds half the query
+/// **Every closed size over a pair is cut by its kinds**: the 31B and E4B by key-head shares of every kind; E2B (one key
+/// head a kind) and the 12B (its full layers' one) are refused by name, since every rank would cache that key head whole. A rank's block holds half the query
 /// heads, each layer's key heads its share (or all of a replicated kind), half of every layer's feed-forward rows; every
 /// split record states the piece it holds, its length the `Q4_0` bytes of its rows and columns. Both ranks lay their
 /// pools out by the same lanes, their own rows' (`KvRows::lanes` of the rank's shape): the 12B's ten sliding lanes and
@@ -105,6 +105,25 @@ fn every_closed_pair_is_cut_by_its_kinds() {
     for (shape, block) in gemma4_text_shapes().expect("the closed shapes") {
         let metadata = metadata_of(&block);
         let model = model_of(&metadata);
+        // E2B's one key head a kind and the 12B's full layers' one would be cached whole on both ranks: refused by name
+        // (the owner's rule: a tensor group's cache is never whole on a rank)
+        if matches!(shape.layers, 35 | 48) {
+            for rank in 0..2 {
+                let Err(error) = Gemma4RankCut::of(&model, &metadata, rank, 2) else {
+                    panic!(
+                        "{} layers: a pair's rank caching its key heads whole",
+                        shape.layers
+                    );
+                };
+                assert!(
+                    format!("{error:?}")
+                        .contains(tenta_tensor_parallel::residency::REPLICATED_KEY_HEADS_REFUSED),
+                    "{} layers: {error:?}",
+                    shape.layers
+                );
+            }
+            continue;
+        }
         let cuts: Vec<Gemma4RankCut<'_>> = (0..2)
             .map(|rank| Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a pair's rank"))
             .collect();
@@ -124,20 +143,6 @@ fn every_closed_pair_is_cut_by_its_kinds() {
             "{} layers: the shared rule's rank lanes",
             shape.layers
         );
-        if shape.layers == 48 {
-            let whole = lanes_of(&shape);
-            assert_eq!(
-                (own[0].0, own[0].2.width(), own[0].1),
-                (11, 4, 4096),
-                "the 12B's rank lanes"
-            );
-            assert_eq!(
-                (whole.0, whole.2.width(), whole.1),
-                (21, 2, 4096),
-                "the 12B's lanes"
-            );
-        }
-        let replicated = block.layers.iter().all(|layer| layer.kv_heads == 1);
         for (rank, cut) in cuts.iter().enumerate() {
             let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
             assert_eq!(
@@ -146,12 +151,7 @@ fn every_closed_pair_is_cut_by_its_kinds() {
                 "{} layers",
                 shape.layers
             );
-            assert_eq!(
-                cut.replicates_key_heads(&block),
-                replicated,
-                "{} layers",
-                shape.layers
-            );
+            assert!(!cut.replicates_key_heads(&block), "{} layers", shape.layers);
             for (whole, mine) in block.layers.iter().zip(&own.layers) {
                 assert_eq!(
                     mine.kv_heads,
@@ -204,7 +204,8 @@ fn every_closed_pair_is_cut_by_its_kinds() {
 #[test]
 fn a_ranks_reads_are_the_rules_ranges() {
     for (shape, block) in gemma4_text_shapes().expect("the closed shapes") {
-        if shape.layers == 48 {
+        // (E2B's and the 12B's pairs are refused by name: their key heads would be cached whole on both ranks)
+        if matches!(shape.layers, 35 | 48) {
             continue;
         }
         let metadata = metadata_of(&block);

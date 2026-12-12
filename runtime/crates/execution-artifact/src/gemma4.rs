@@ -37,7 +37,7 @@ use super::{
 use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
 use tenta_core_types::encoding_code::{
     BF16_RESIDENT, MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE, MXFP4_RESIDENT, MXFP4_SOURCE,
-    Q4_0_SOURCE,
+    NVFP4_RESIDENT, Q4_0_SOURCE,
 };
 use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape};
 
@@ -868,6 +868,14 @@ pub fn gemma4_source_tensor(
                 "attn_q_norm.weight" => (vec![head], GEMMA4_F32),
                 "attn_k_norm.weight" if owns => (vec![head], GEMMA4_F32),
                 "layer_output_scale.weight" => (vec![1], GEMMA4_F32),
+                // an NVFP4 feed-forward matrix's global scale and its activations' static one (profile version 4,
+                // ModelOpt's release): one `f32` multiplier each, beside the matrix
+                "ffn_gate.scale"
+                | "ffn_up.scale"
+                | "ffn_down.scale"
+                | "ffn_gate.input_scale"
+                | "ffn_up.input_scale"
+                | "ffn_down.input_scale" => (vec![1], GEMMA4_F32),
                 "attn_norm.weight"
                 | "post_attention_norm.weight"
                 | "ffn_norm.weight"
@@ -974,12 +982,18 @@ pub(crate) fn gemma4_stored(
         // version 3 (ADR-0012 amendment of 2026-12-07, AMD's Quark MXFP4 release): a matrix stored as ggml `MXFP4`
         // blocks (code 180, the release's E2M1 codes and E8M0 scales as the door lays them) in the MXFP4 resident layout
         // (code 95), and a word table stored `BF16` in the BF16 resident layout (code 71): 256-column steps, rows
-        // interleaved in 32s, no padding row (its rows whole multiples of 128), every code and scale kept
-        (expected, stored @ (MXFP4_SOURCE | GEMMA4_BF16), [columns, rows], None)
-            if expected != GEMMA4_F32
-                && stored_dimensions == dimensions.as_slice()
-                && name != GEMMA4_TABLE_SOURCE
-                && (stored == MXFP4_SOURCE || name == "token_embd.weight") =>
+        // interleaved in 32s, no padding row (its rows whole multiples of 128), every code and scale kept; version 4
+        // (ADR-0012 amendment of 2026-12-11, NVIDIA's ModelOpt NVFP4 release): a matrix stored as ggml `NVFP4` blocks
+        // (code 5, the release's E2M1 codes and E4M3 group scales as the door lays them) in the NVFP4 resident layout
+        // (code 5), and a layer matrix the release keeps in 16 bits (its attention) `BF16` resident like the table
+        (
+            expected,
+            stored @ (MXFP4_SOURCE | NVFP4_RESIDENT | GEMMA4_BF16),
+            [columns, rows],
+            None,
+        ) if expected != GEMMA4_F32
+            && stored_dimensions == dimensions.as_slice()
+            && name != GEMMA4_TABLE_SOURCE =>
         {
             if !rows.is_multiple_of(crate::AFFINE_ROW_PADDING as u64)
                 || !columns.is_multiple_of(crate::BLOCK_ELEMENTS as u64)
@@ -988,10 +1002,10 @@ pub(crate) fn gemma4_stored(
                     "a Gemma 4 resident matrix's rows are not whole multiples of 128, or its columns of 256",
                 ));
             }
-            let (encoding, step) = if stored == MXFP4_SOURCE {
-                (MXFP4_RESIDENT, crate::MXFP4_STEP_BYTES as u64)
-            } else {
-                (BF16_RESIDENT, crate::BF16_STEP_BYTES as u64)
+            let (encoding, step) = match stored {
+                MXFP4_SOURCE => (MXFP4_RESIDENT, crate::MXFP4_STEP_BYTES as u64),
+                NVFP4_RESIDENT => (NVFP4_RESIDENT, crate::transcode::NVFP4_STEP_BYTES as u64),
+                _ => (BF16_RESIDENT, crate::BF16_STEP_BYTES as u64),
             };
             let length = (columns / crate::BLOCK_ELEMENTS as u64)
                 .checked_mul(step)
@@ -1065,6 +1079,31 @@ fn sidecar_names(sources: &[ResidentMetadataSource]) -> ExecutionArtifactResult<
         names.push(biases);
     }
     Ok(names)
+}
+
+/// **The names of an NVFP4 matrix's companions** (profile version 4, ADR-0012 amendment of 2026-12-11): its global scale
+/// `<m>.scale`, always, and its activations' static scale `<m>.input_scale` where `present` names it.
+fn nvfp4_companion_names(matrix: &str, present: impl Fn(&str) -> bool) -> Vec<String> {
+    let stem = matrix.strip_suffix(".weight").unwrap_or(matrix);
+    let input = format!("{stem}.input_scale");
+    let mut names = vec![format!("{stem}.scale")];
+    if present(&input) {
+        names.push(input);
+    }
+    names
+}
+
+/// **The companions of a source list's NVFP4 matrices** ([`nvfp4_companion_names`]).
+fn companion_names(sources: &[ResidentMetadataSource]) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|source| source.source_encoding == NVFP4_RESIDENT)
+        .flat_map(|source| {
+            nvfp4_companion_names(&source.name, |name| {
+                sources.iter().any(|other| other.name == name)
+            })
+        })
+        .collect()
 }
 
 /// **The scales' dimensions of the affine codes record `codes`** in `sources`.
@@ -1370,7 +1409,7 @@ pub(super) fn validate_structure(
         || metadata.schedule_class != GEMMA4_SCHEDULE_CLASS
         || metadata.shape != block.model_shape()?
         || formats.len()
-            != 5 + crate::affine_format_recipes().len() + crate::mxfp4_format_recipes().len()
+            != 6 + crate::affine_format_recipes().len() + crate::mxfp4_format_recipes().len()
         || ![
             GEMMA4_F32,
             GEMMA4_BF16,
@@ -1383,6 +1422,7 @@ pub(super) fn validate_structure(
         || !crate::affine_format_recipes()
             .iter()
             .chain(&crate::mxfp4_format_recipes())
+            .chain(&[crate::nvfp4_resident_recipe()])
             .all(|row| formats.contains(row))
         || !metadata.layers.is_empty()
         || metadata.regions != regions(block)
@@ -1400,6 +1440,7 @@ pub(super) fn validate_structure(
     let sidecars = sidecar_names(&metadata.sources)?;
     let mut names = gemma4_source_names(block);
     names.extend(sidecars.iter().cloned());
+    names.extend(companion_names(&metadata.sources));
     names.sort_unstable();
     if metadata.sources.len() != names.len() || metadata.sources.len() > MAX_SOURCES {
         return Err(refusal("the Gemma 4 source count does not match its block"));
@@ -1573,6 +1614,16 @@ pub fn gemma4_resident_metadata(
         } else {
             let placement = gemma4_stored(&block, name, &span.dimensions, span.encoding, None)?;
             sources.push(record(span, placement)?);
+            if span.encoding == NVFP4_RESIDENT {
+                for companion in
+                    nvfp4_companion_names(name, |name| spans.iter().any(|span| span.name == name))
+                {
+                    let span = find(&companion)?;
+                    let placement =
+                        gemma4_stored(&block, &companion, &span.dimensions, span.encoding, None)?;
+                    sources.push(record(span, placement)?);
+                }
+            }
         }
     }
     if sources.len() != spans.len() {

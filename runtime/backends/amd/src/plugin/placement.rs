@@ -778,6 +778,18 @@ pub(crate) fn tensor_placement(
     let engine = ShardEngine::of_schedule_class(manifest.schedule_class)
         .map_err(|error| refused(error.to_string()))?;
     let facts = ShapeFacts::of_abi(repr, engine).map_err(|error| refused(error.to_string()))?;
+    // **a group that would hold its attention or cache whole on a rank is refused by name** (the owner's rule: a
+    // tensor group's cache is always split), before any figure is priced for it: what keeps it whole is the cache the
+    // pair names, read as each rank's cut reads it
+    let inputs = AttentionInputs::of_cache(
+        query.key_encoding == Kv::ENCODING_INT4,
+        query.key_encoding == Kv::ENCODING_FP8_E4M3
+            && query.value_encoding == Kv::ENCODING_FP8_E4M3,
+    );
+    if let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(&facts, ranks, inputs)
+    {
+        return Err(refused(why));
+    }
     // **a Gemma 4 share its engine refuses is refused here first, by the engine's rule** (the review of `463f0f7d7`), so
     // the host never plans a group a rank's cut would refuse
     if facts.layer_kinds.is_some() {
@@ -795,19 +807,6 @@ pub(crate) fn tensor_placement(
     // engine's whatever its schedule class names (ADR-0049 amendment of 2026-12-06)
     let engine = facts.engine;
     let block = kv_block_bytes(repr, query.key_encoding, query.value_encoding)?;
-    // what keeps the attention whole, read as each rank's cut reads it: the cache the pair names
-    // and nothing else
-    let inputs = AttentionInputs::of_cache(
-        query.key_encoding == Kv::ENCODING_INT4,
-        query.key_encoding == Kv::ENCODING_FP8_E4M3
-            && query.value_encoding == Kv::ENCODING_FP8_E4M3,
-    );
-    // **a group that would hold its cache whole on every card is refused by name** (the owner's rule: a tensor
-    // group's cache is always split), before any figure is priced for it
-    if let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(&facts, ranks, inputs)
-    {
-        return Err(refused(why));
-    }
     let split = tenta_tensor_parallel::residency::attention_split(&facts, ranks, inputs);
     let keys = tenta_tensor_parallel::residency::cache_key_heads(&facts, ranks, inputs);
     let slices = tenta_tensor_parallel::residency::cache_slices(&facts, ranks, inputs);
@@ -3275,7 +3274,7 @@ mod tests {
     fn the_group_placement_refuses_the_gemma4_shares_a_rank_refuses() {
         use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine};
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
-        let three: Vec<bool> = closed
+        let three: Vec<[char; 2]> = closed
             .iter()
             .map(|(shape, _)| {
                 // the facts the placement reads off the wire are the engine's own (the review of `18e2da1fa`, L2)
@@ -3286,20 +3285,23 @@ mod tests {
                 )
                 .expect("the facts");
                 assert_eq!(facts, crate::kernels::gemma4::gemma4_facts(shape));
-                admit_gemma4_shares(&facts, 2).expect("a pair");
-                match admit_gemma4_shares(&facts, 3) {
-                    Ok(()) => true,
+                [2, 3].map(|ranks| match admit_gemma4_shares(&facts, ranks) {
+                    Ok(()) => 'S',
+                    // a layer whose key heads would be cached whole on every rank (the owner's rule)
+                    Err(error) if error.to_string().contains("never whole") => 'W',
                     Err(error) => {
                         assert_eq!(
                             error.to_string(),
                             crate::kernels::gemma4::RANK_UNALIGNED_REFUSED
                         );
-                        false
+                        'U'
                     }
-                }
+                })
             })
             .collect();
-        assert_eq!(three, [true, false, false, false]);
+        // E2B's one key head a kind and the 12B's full layers' one are never cached whole on a rank: refused at two and
+        // three; E4B and the 31B split on a pair, and on three cards their key heads do not divide
+        assert_eq!(three, [['W', 'W'], ['S', 'W'], ['W', 'W'], ['S', 'W']]);
     }
 
     /// **A Gemma 4 group's placement is what its ranks' cut holds** (the review of `18e2da1fa`, L2): over every closed
@@ -3352,8 +3354,20 @@ mod tests {
                 (&[], &crate::kernels::precision::ModelPrecision::EXACT),
                 0,
                 None,
-            )
-            .expect("the pair's placement");
+            );
+            // a pair that would cache a layer's key heads whole on both ranks is refused by name (E2B, the 12B)
+            let refused = tenta_tensor_parallel::residency::whole_cache_refusal(
+                &facts,
+                2,
+                tenta_tensor_parallel::residency::AttentionInputs::default(),
+            );
+            let answer = match (answer, refused) {
+                (Err(error), Some(why)) => {
+                    assert!(format!("{error:?}").contains(&why), "{error:?}");
+                    continue;
+                }
+                (answer, _) => answer.expect("the pair's placement"),
+            };
             // **an FP8 cache asked of a group is priced as its ranks cut it**: the 31B's pair reads the FP8 cache, a
             // byte an element, half the half-precision block (ADR-0049 amendment of 2026-12-07)
             let fp8 = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(

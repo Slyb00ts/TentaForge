@@ -76,7 +76,7 @@ fn profile() -> &'static ResidentProfile {
     resident_profiles()
         .expect("registry")
         .iter()
-        .find(|profile| profile.name == crate::GEMMA4_TEXT_PROFILE_NAME && profile.version == 3)
+        .find(|profile| profile.name == crate::GEMMA4_TEXT_PROFILE_NAME && profile.version == 4)
         .expect("the gemma4-text profile")
 }
 
@@ -510,7 +510,7 @@ fn a_small_decoder_round_trips_through_the_codec_and_its_manifest() {
 }
 
 #[test]
-fn the_profile_is_five_rows_kept_as_stored_the_mlx_affine_rows_and_the_mxfp4_rows() {
+fn the_profile_is_five_rows_kept_as_stored_the_mlx_affine_rows_and_the_four_bit_rows() {
     let body = profile().decode_body().expect("body");
     assert_eq!(body.profile_kind, crate::ResidentProfileKind::Gemma4Text);
     let formats = &body.recipes[0].formats;
@@ -544,9 +544,12 @@ fn the_profile_is_five_rows_kept_as_stored_the_mlx_affine_rows_and_the_mxfp4_row
     let affine = crate::affine_format_recipes();
     assert_eq!(formats[5..5 + affine.len()], affine[..]);
     // version 3: the Quark MXFP4 release's BF16 word table and MXFP4 matrices, resident as `amd-qwen38-mxfp4` keeps them
+    let mxfp4 = crate::mxfp4_format_recipes();
+    assert_eq!(formats[5 + affine.len()..][..mxfp4.len()], mxfp4[..]);
+    // version 4: the ModelOpt NVFP4 release's feed-forward matrices, resident as `amd-qwen36-nvfp4` keeps them
     assert_eq!(
-        formats[5 + affine.len()..],
-        crate::mxfp4_format_recipes()[..]
+        formats[5 + affine.len() + mxfp4.len()..],
+        [crate::nvfp4_resident_recipe()]
     );
     assert_eq!(body.profile_kind.schedule_class(), GEMMA4_SCHEDULE_CLASS);
     assert!(!body.profile_kind.is_mixed() && !body.profile_kind.interleaves());
@@ -815,4 +818,155 @@ fn the_large_blocks_name_their_files_tensors() {
                 .all(|layer| layer.values == GEMMA4_VALUES_OWN)
         );
     }
+}
+
+/// **A ModelOpt release's NVFP4 feed-forward and `BF16` attention round-trip with each NVFP4 matrix's companions**
+/// (profile version 4, ADR-0012 amendment of 2026-12-11): a small decoder whose feed-forward matrices are NVFP4 (code 5,
+/// 36 bytes a 64-value block) and whose query matrices are `BF16`, every NVFP4 matrix with its global scale `.scale`
+/// and the first layer's gate with its static `.input_scale` too, is placed, encoded, finalized and decoded back: each
+/// NVFP4 matrix resident as NVFP4, each `BF16` one as `BF16` resident, each companion an `F32` constant. An NVFP4 matrix
+/// without its `.scale` is refused.
+///
+/// **Mutation caught.** The companions left out of the stored check's name set (the decode refuses the count); the
+/// `.scale` taken as optional.
+#[test]
+fn an_nvfp4_feed_forward_round_trips_with_its_companions() {
+    // the small decoder with a feed-forward of 256, whole steps of the resident layout
+    let block = Gemma4Metadata {
+        layers: gemma4_layer_table(
+            &[true, false, true, false],
+            2,
+            (&[256; 4], &[1; 4], &[false; 4]),
+            (32, 64),
+        )
+        .expect("the table"),
+        ..small_decoder()
+    };
+    let (plain, _) = spans(&block);
+    let nvfp4 = |name: &str| {
+        name.starts_with("blk.")
+            && ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]
+                .iter()
+                .any(|matrix| name.ends_with(matrix))
+    };
+    let mut named: Vec<(String, Vec<u64>, u32, u64)> = Vec::new();
+    for span in &plain {
+        let values: u64 = span.dimensions.iter().product();
+        if nvfp4(&span.name) {
+            named.push((
+                span.name.clone(),
+                span.dimensions.clone(),
+                NVFP4_RESIDENT,
+                values / 64 * 36,
+            ));
+            let stem = span.name.strip_suffix(".weight").expect("a matrix");
+            named.push((format!("{stem}.scale"), vec![1], GEMMA4_F32, 4));
+            if span.name == "blk.0.ffn_gate.weight" {
+                named.push((format!("{stem}.input_scale"), vec![1], GEMMA4_F32, 4));
+            }
+        } else if span.name.ends_with("attn_q.weight") && span.dimensions[1] % 128 == 0 {
+            named.push((
+                span.name.clone(),
+                span.dimensions.clone(),
+                GEMMA4_BF16,
+                values * 2,
+            ));
+        } else {
+            named.push((
+                span.name.clone(),
+                span.dimensions.clone(),
+                span.encoding,
+                span.length,
+            ));
+        }
+    }
+    let mut at = 64_u64;
+    let spans: Vec<Gemma4SourceSpan> = named
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, dimensions, encoding, length))| {
+            let span = Gemma4SourceSpan {
+                name,
+                offset: at,
+                length,
+                dimensions,
+                encoding,
+                content_hash: hash("tentaforge-model-source", (index % 250) as u8 + 1),
+            };
+            at += length;
+            span
+        })
+        .collect();
+    let admitted = AdmittedSourceDescriptor {
+        identity: hash("gguf-artifact", 5),
+        length: at,
+    };
+    let snapshot = hash("model-snapshot", 6);
+    let metadata =
+        gemma4_resident_metadata(block.clone(), snapshot.clone(), &admitted.identity, &spans)
+            .expect("the metadata");
+    let fixture = Fixture {
+        metadata,
+        admitted,
+        snapshot,
+        binding: BindingSchemaExpectation {
+            id: "decode-v1".to_owned(),
+            version: 1,
+            hash: hash("binding-schema", 7),
+        },
+    };
+    let decoded = fixture.round_trip(&fixture.metadata).expect("round trip");
+    assert_eq!(decoded, fixture.metadata);
+    let source = |name: &str| {
+        decoded
+            .sources
+            .iter()
+            .find(|source| source.name == name)
+            .unwrap_or_else(|| panic!("`{name}` is placed"))
+    };
+    assert_eq!(
+        source("blk.1.ffn_down.weight").destination_encoding,
+        NVFP4_RESIDENT
+    );
+    assert_eq!(
+        source("blk.1.attn_q.weight").destination_encoding,
+        BF16_RESIDENT
+    );
+    for companion in [
+        "blk.0.ffn_gate.scale",
+        "blk.0.ffn_gate.input_scale",
+        "blk.3.ffn_up.scale",
+    ] {
+        let companion = source(companion);
+        assert_eq!(
+            (
+                companion.destination_encoding,
+                companion.destination_span,
+                companion.destination_length
+            ),
+            (GEMMA4_F32, CONSTANTS_SPAN_KIND, 4)
+        );
+    }
+    assert!(
+        decoded
+            .sources
+            .iter()
+            .all(|source| source.name != "blk.0.ffn_up.input_scale")
+    );
+    // an NVFP4 matrix without its global scale
+    let without: Vec<Gemma4SourceSpan> = spans
+        .iter()
+        .filter(|span| span.name != "blk.2.ffn_down.scale")
+        .cloned()
+        .collect();
+    assert!(
+        gemma4_resident_metadata(
+            block,
+            fixture.snapshot.clone(),
+            &fixture.admitted.identity,
+            &without
+        )
+        .is_err(),
+        "an NVFP4 matrix without its `.scale`"
+    );
 }

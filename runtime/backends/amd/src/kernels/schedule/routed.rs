@@ -802,11 +802,38 @@ pub(super) fn routed_decode_attention(
             }
         };
     }
+    // **a fused row's stage words name the routed row** (the card's key heads of 128), not the dense share's whose
+    // programs the plan named: the routed readers append nothing and read neither stage, and the words say where a
+    // row of them stands all the same
+    let row_bytes = (at.key_heads * ROUTED_HEAD_DIM * 4) as u64;
+    for dispatch in &mut plan {
+        if !matches!(
+            dispatch.program,
+            Program::AttentionDecodeMha128
+                | Program::AttentionDecodeMha128H8
+                | Program::AttentionDecodeMha128H4
+        ) {
+            continue;
+        }
+        let first = dispatch
+            .arguments
+            .iter()
+            .find(|(at_word, _)| *at_word == 8)
+            .map_or(0, |(_, query)| (query - at.query) / row_bytes);
+        for (word, value) in &mut dispatch.arguments {
+            if matches!(*word, 80 | 88) {
+                *value = first * row_bytes;
+            }
+        }
+    }
     if let Some(first) = plan.first_mut() {
         first.barrier = true;
     }
     Ok(plan)
 }
+
+/// The routed engine's head width (OLMoE's heads of 128).
+const ROUTED_HEAD_DIM: usize = 128;
 
 #[cfg(test)]
 mod tests {

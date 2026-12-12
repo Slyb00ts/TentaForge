@@ -3,8 +3,9 @@
 // Description: The host's side rows of a step (ABI 78, group 50): each seat's n-gram token history as the host's own
 //              record (where a seat stands, the ids before it), carried by its prefix and park handles, and the gather
 //              that turns a step word's rows into the payload `stage_side_rows` hands the device, the rows read from the
-//              model's file through the system's file cache, a prompt's next word's rows read ahead on a thread while
-//              the device runs the word before. Backend-neutral: every backend that serves schedule class 5 reads the
+//              model's file through the system's file cache, a prompt's next word's rows read ahead on the model's
+//              one reader thread while the device runs the word before, and a run nobody read ahead cut at a head whose
+//              pass hides the reads of the rest. Backend-neutral: every backend that serves schedule class 5 reads the
 //              same payload (`tenta_device::plugin::repr::StepSideRows`).
 // Example: let staged = side.stage(&keys)?; side.read_ahead(&next, &staged.histories); execution.stage_side_rows(&workspace, &staged.rows)?; side.commit(staged.histories);
 // =============================================================================
@@ -27,11 +28,19 @@
 //! The next [`NgramSideRows::read`] takes a row read ahead only where its key and its table rows are the ones it plans
 //! now, and reads every other row itself: the payload is byte for byte the one a read before the word gives. The cost
 //! it hides is the positional reads alone (Qwen4-35B-A3B's 32,768-token prompt: the hash 1 ms, the reads 1.4 to 1.5 s,
-//! slower on more threads; `evidence/TF-P02-140/apple-stream-side-rows-overlap-20261210.md`).
+//! slower on more threads; `evidence/TF-P02-140/apple-stream-side-rows-overlap-20261210.md`). Every read ahead of a model
+//! runs on its one reader thread ([`Reader`]), started at the first and kept until the model goes: no thread a request.
+//!
+//! **A prompt's first run is cut at its head** ([`run_head`]) where the host reads slowly beside its passes: nothing read
+//! its rows ahead, so the serial road read the whole run's rows before its word (342 to 346 ms of an 8,192-token prompt's
+//! 2.31 s on the Apple GPU). The run's first word carries only a head of its chunks, whose rows are read before it, and
+//! the rest of the run and the chunks after it are read ahead while the head runs; the next word takes them. Each chunk's payload is byte for byte the serial road's (the same keys, planned
+//! over the same records), and a run's chunks are bit for bit their own calls (ABI 72), so the cut moves no bit.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tenta_device::plugin::repr::{SideRowKey, StepSideRows};
@@ -163,6 +172,54 @@ impl StagedRun {
 /// whole of it.
 const AHEAD_PIECE_ROWS: usize = 16_384;
 
+/// **The fewest keys a serving loop's read is timed over** ([`NgramSideRows::read_seconds_per_key`]): a shorter read is
+/// mostly its call's fixed cost.
+const MEASURED_READ_KEYS: usize = 256;
+
+/// **The least read share a run is cut for** ([`run_head`]'s `read_per_pass`, a key's read over a token's pass): a cut
+/// costs a narrower first pass and a word, about 20 ms on one R9700 (Qwen4-35B-A3B's 2K, 8K and 32K prompts 4 to 5 %
+/// slower where every run was cut, `evidence/TF-P02-140/amd-qwen4-side-rows-head-cut-20261212.md`), whose reads are a
+/// share of 0.01 to 0.02 there; the Apple GPU's are 0.17 (342 to 346 ms of an 8,192-token prompt beside a pass of about
+/// 1.97 s). Below this share the run is read whole before its word, as it always was.
+pub const LEAST_CUT_READ_PER_PASS: f64 = 0.05;
+
+/// **The least share of a cut run's tokens its head carries** (one part in this many, [`run_head`]): a head shorter than
+/// that would trade a narrow pass for a read the backend reads faster than it passes.
+const HEAD_LEAST_PART: usize = 8;
+
+/// **The chunks a prompt run's first word carries** (`tokens`, each chunk's token count, in order; `covered`, how many
+/// leading chunks the read ahead in flight read; `read_per_pass`, a key's read time over a token's pass time, `None`
+/// before both are measured): the whole run where any of it was read ahead (a later run of the prompt, whose read ahead
+/// covers the chunks after it), it is shorter than three chunks, its share is unmeasured or under
+/// [`LEAST_CUT_READ_PER_PASS`], or no head covers the rest; otherwise the fewest chunks, at least two (a run is two
+/// chunks or more) and an eighth of the run's tokens, whose pass covers the reads of the chunks after them, read ahead
+/// while it runs. The rest of the run is the next word's.
+#[must_use]
+pub fn run_head(tokens: &[usize], covered: usize, read_per_pass: Option<f64>) -> usize {
+    let whole = tokens.len();
+    let Some(share) = read_per_pass.filter(|share| *share >= LEAST_CUT_READ_PER_PASS) else {
+        return whole;
+    };
+    if covered > 0 || whole < 3 {
+        return whole;
+    }
+    let all: usize = tokens.iter().sum();
+    let least = all.div_ceil(HEAD_LEAST_PART);
+    let mut head_tokens = 0_usize;
+    for (count, chunk) in tokens.iter().enumerate() {
+        head_tokens += chunk;
+        let head = count + 1;
+        if head < 2 || head_tokens < least {
+            continue;
+        }
+        let rest = all - head_tokens;
+        if head_tokens as f64 >= share * rest as f64 {
+            return head;
+        }
+    }
+    whole
+}
+
 /// **The stages [`NgramSideRows::stage`] keeps the rows of**: a cut prompt pass's and the decode round's between two of
 /// its segments.
 const RECENT_STAGES: usize = 2;
@@ -174,13 +231,68 @@ fn hold(table: &Mutex<Box<dyn TableRows>>) -> MutexGuard<'_, Box<dyn TableRows>>
     table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// **A read ahead in flight**: the rows planned (keys and table rows), the thread reading them, and the word that stops
-/// it between two pieces.
+/// **A read ahead in flight**: the rows planned (keys and table rows), the reader's answer to come, and the word that
+/// stops it between two pieces.
 struct ReadAhead {
     keys: Vec<SideRowKey>,
     indices: Vec<u64>,
     stop: Arc<AtomicBool>,
-    reading: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+    reading: mpsc::Receiver<io::Result<Vec<u8>>>,
+}
+
+/// **One read the reader runs**: the table rows, the rows a hold of the table reads, the word that stops it, and where
+/// its bytes go.
+struct ReadJob {
+    indices: Vec<u64>,
+    piece: usize,
+    stop: Arc<AtomicBool>,
+    answer: mpsc::SyncSender<io::Result<Vec<u8>>>,
+}
+
+/// **A model's one reader thread** (`side-rows-ahead`): it runs the read aheads in the order they come, one at a time,
+/// each in pieces of [`AHEAD_PIECE_ROWS`] rows with the table let go between two, and ends when the model's side rows go
+/// (its queue closed). One read ahead is in flight at a time, so its queue holds that one and at most a stopped one that
+/// ends after the piece it is reading.
+struct Reader {
+    jobs: mpsc::Sender<ReadJob>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Reader {
+    /// The reader of `table`, `None` where the system starts no thread.
+    fn start(table: Arc<Mutex<Box<dyn TableRows>>>, row_bytes: usize) -> Option<Self> {
+        let (jobs, queue) = mpsc::channel::<ReadJob>();
+        let thread = std::thread::Builder::new()
+            .name("side-rows-ahead".to_owned())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let read = Self::read(&table, row_bytes, &job);
+                    // the read ahead went (stopped, or its model's stage went): nobody takes the bytes
+                    let _ = job.answer.send(read);
+                }
+            })
+            .ok()?;
+        Some(Self { jobs, thread })
+    }
+
+    fn read(
+        table: &Mutex<Box<dyn TableRows>>,
+        row_bytes: usize,
+        job: &ReadJob,
+    ) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0_u8; job.indices.len() * row_bytes];
+        for (rows, into) in job
+            .indices
+            .chunks(job.piece)
+            .zip(bytes.chunks_mut(job.piece * row_bytes))
+        {
+            if job.stop.load(Ordering::Relaxed) {
+                return Err(io::Error::other("a read ahead nobody takes"));
+            }
+            hold(table).read_rows(rows, row_bytes, into)?;
+        }
+        Ok(bytes)
+    }
 }
 
 /// **A read ahead landed**: its rows by key, for [`NgramSideRows::read`] to take where they are the ones it plans.
@@ -191,8 +303,7 @@ struct Landed {
 }
 
 impl ReadAhead {
-    /// **Stops the read and lets its thread go, unwaited**: it ends after the piece it is reading, and its rows are
-    /// never taken.
+    /// **Stops the read, unwaited**: the reader ends it after the piece it is reading, and its rows are never taken.
     fn stop(self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -210,6 +321,11 @@ pub struct NgramSideRows {
     gather: NgramGather,
     table: Arc<Mutex<Box<dyn TableRows>>>,
     ahead: Option<ReadAhead>,
+    /// The reader thread, started at the first read ahead ([`Reader`]).
+    reader: Option<Reader>,
+    /// **Seconds a key's rows took the serving loop's last whole read** of at least [`MEASURED_READ_KEYS`] keys: what
+    /// [`run_head`] weighs a run's reads by.
+    read_seconds_per_key: Option<f64>,
     /// The rows a read ahead reads under one hold of the table ([`AHEAD_PIECE_ROWS`]).
     piece_rows: usize,
     /// Whether a read ahead's thread was found panicked, named on stderr once.
@@ -251,6 +367,8 @@ impl NgramSideRows {
             gather,
             table: Arc::new(Mutex::new(table)),
             ahead: None,
+            reader: None,
+            read_seconds_per_key: None,
             piece_rows: AHEAD_PIECE_ROWS,
             panic_named: false,
             recent: std::collections::VecDeque::with_capacity(RECENT_STAGES),
@@ -391,7 +509,12 @@ impl NgramSideRows {
             Some(landed) => self.read_beside(&planned, landed)?,
             None => {
                 let mut bytes = vec![0_u8; planned.indices.len() * self.gather.row_bytes()];
+                let started = std::time::Instant::now();
                 self.read_table(&planned.indices, &mut bytes)?;
+                if planned.keys.len() >= MEASURED_READ_KEYS {
+                    self.read_seconds_per_key =
+                        Some(started.elapsed().as_secs_f64() / planned.keys.len() as f64);
+                }
                 bytes
             }
         };
@@ -404,23 +527,13 @@ impl NgramSideRows {
     }
 
     /// **Waits for a read ahead's rows**; `None` where it failed (every row is then read again, and that read names its
-    /// error) or its thread panicked, which is named on stderr the first time.
+    /// error) or the reader panicked, which is named on stderr the first time (the next read ahead starts another).
     fn landed(&mut self, ahead: ReadAhead) -> Option<Landed> {
-        let bytes = match ahead.reading.join() {
+        let bytes = match ahead.reading.recv() {
             Ok(read) => read.ok()?,
-            Err(panic) => {
-                if !self.panic_named {
-                    self.panic_named = true;
-                    let why = panic
-                        .downcast_ref::<&str>()
-                        .map(|why| (*why).to_owned())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "no message".to_owned());
-                    eprintln!(
-                        "tenta side-rows: a read ahead of the n-gram table panicked ({why}); its rows are read again \
-                         on the serving loop and the table's later reads go on"
-                    );
-                }
+            Err(mpsc::RecvError) => {
+                // the reader dropped the job unanswered: only its unwinding does
+                self.reader_ended();
                 return None;
             }
         };
@@ -429,6 +542,29 @@ impl NgramSideRows {
             indices: ahead.indices,
             bytes,
         })
+    }
+
+    /// **The reader thread ended** (it panicked: its queue never closes while the model's side rows stand): it is let go,
+    /// and its panic is named on stderr the first time; the next read ahead starts another.
+    fn reader_ended(&mut self) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+        let why = match reader.thread.join() {
+            Err(panic) => panic
+                .downcast_ref::<&str>()
+                .map(|why| (*why).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "no message".to_owned()),
+            Ok(()) => "it ended".to_owned(),
+        };
+        if !self.panic_named {
+            self.panic_named = true;
+            eprintln!(
+                "tenta side-rows: a read ahead of the n-gram table panicked ({why}); its rows are read again on the \
+                 serving loop and the table's later reads go on"
+            );
+        }
     }
 
     /// Rows `indices` from the table, back to back into `into`.
@@ -494,9 +630,9 @@ impl NgramSideRows {
     /// **Reads the rows of `keys` ahead, on a thread** (a prompt's next word, its tokens known before the word before it
     /// runs): planned over the records as `after` (the stage of the word before, not yet committed) leaves them, read
     /// while the caller runs that word, and taken by the next [`Self::read`] where they are the rows it plans. A read
-    /// ahead in flight is stopped first, unwaited. Keys the records refuse, or a thread the system will not start, read
-    /// nothing ahead: the next stage reads (and refuses) as it would have. The thread reads in pieces of
-    /// [`AHEAD_PIECE_ROWS`] rows and lets the table go between two, so a stopped one ends after its piece.
+    /// ahead in flight is stopped first, unwaited. Keys the records refuse, or a reader the system will not start, read
+    /// nothing ahead: the next stage reads (and refuses) as it would have. The model's one reader ([`Reader`]) reads in
+    /// pieces of [`AHEAD_PIECE_ROWS`] rows and lets the table go between two, so a stopped read ends after its piece.
     pub fn read_ahead(&mut self, keys: &[SideRowKey], after: &PendingHistories) {
         if let Some(earlier) = self.ahead.take() {
             earlier.stop();
@@ -507,28 +643,29 @@ impl NgramSideRows {
         let Ok((planned, _, _)) = self.plan_cut(keys, &[], after) else {
             return;
         };
-        let table = Arc::clone(&self.table);
-        let indices = planned.indices.clone();
-        let row_bytes = self.gather.row_bytes();
-        let piece = self.piece_rows.max(1);
+        // a reader that ended (it panicked) is named and started again
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| reader.thread.is_finished())
+        {
+            self.reader_ended();
+        }
+        if self.reader.is_none() {
+            self.reader = Reader::start(Arc::clone(&self.table), self.gather.row_bytes());
+        }
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let reading = std::thread::Builder::new()
-            .name("side-rows-ahead".to_owned())
-            .spawn(move || -> io::Result<Vec<u8>> {
-                let mut bytes = vec![0_u8; indices.len() * row_bytes];
-                for (rows, into) in indices
-                    .chunks(piece)
-                    .zip(bytes.chunks_mut(piece * row_bytes))
-                {
-                    if stopped.load(Ordering::Relaxed) {
-                        return Err(io::Error::other("a read ahead nobody takes"));
-                    }
-                    hold(&table).read_rows(rows, row_bytes, into)?;
-                }
-                Ok(bytes)
-            });
-        if let Ok(reading) = reading {
+        let (answer, reading) = mpsc::sync_channel(1);
+        let job = ReadJob {
+            indices: planned.indices.clone(),
+            piece: self.piece_rows.max(1),
+            stop: Arc::clone(&stop),
+            answer,
+        };
+        if reader.jobs.send(job).is_ok() {
             self.ahead = Some(ReadAhead {
                 keys: planned.keys,
                 indices: planned.indices,
@@ -536,6 +673,23 @@ impl NgramSideRows {
                 reading,
             });
         }
+    }
+
+    /// **Whether the read ahead in flight read every one of `keys`**: the chunks of a run whose rows were read ahead
+    /// ([`run_head`]'s `covered`). Keys alone: the stage that takes them still holds each key's table rows to its plan.
+    #[must_use]
+    pub fn reads_ahead(&self, keys: &[SideRowKey]) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| {
+            let read: std::collections::HashSet<&SideRowKey> = ahead.keys.iter().collect();
+            keys.iter().all(|key| read.contains(key))
+        })
+    }
+
+    /// Seconds a key's rows took the serving loop's last whole read of at least [`MEASURED_READ_KEYS`] keys, `None`
+    /// before one.
+    #[must_use]
+    pub fn read_seconds_per_key(&self) -> Option<f64> {
+        self.read_seconds_per_key
     }
 
     /// **[`Self::plan`] then [`Self::read`]**: the payload of a step word's rows, before the word.

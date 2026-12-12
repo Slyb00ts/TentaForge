@@ -3321,6 +3321,13 @@ pub struct AdapterModelStepExecutor {
     security: SecurityEnvelope,
     attestation_provider: Option<AttestationProvider>,
     last_occupancy: Option<Duration>,
+    /// **Seconds a token took the last prompt chunk run written whole** (ABI 72), from its word's call to its answer:
+    /// what a side-reading run's head weighs the rows' reads against
+    /// ([`tenta_pool_runtime::side_rows::run_head`]). `None` before one.
+    run_seconds_per_token: Option<f64>,
+    /// A test's read share in place of the measured one ([`Self::side_run_head`]).
+    #[cfg(test)]
+    read_per_pass_for_test: Option<f64>,
     /// **The seat the last step ran on**, whose backend occupancy word
     /// [`ModelStepExecutor::last_device_occupancy`] reads (ADR-0037). A decode answered from a
     /// batched step's prepared row names its seat too: the backend reports the batch's device time
@@ -4123,6 +4130,9 @@ impl AdapterModelStepExecutor {
             security: options.security,
             attestation_provider: options.attestation_provider,
             last_occupancy: None,
+            run_seconds_per_token: None,
+            #[cfg(test)]
+            read_per_pass_for_test: None,
             last_slot: None,
             rewinds: options
                 .model
@@ -7048,6 +7058,12 @@ impl AdapterModelStepExecutor {
         self.verify_offered = side_reading_model_verifies(self.verify_offered, self.verify_lanes);
     }
 
+    /// A side-reading run's read share in place of the measured one ([`Self::side_run_head`]), for a test.
+    #[cfg(test)]
+    pub(crate) fn set_read_per_pass_for_test(&mut self, share: f64) {
+        self.read_per_pass_for_test = Some(share);
+    }
+
     /// Whether a side-reading model's round after is enqueued before its tokens are known (ABI 79), for a test.
     #[cfg(test)]
     pub(crate) fn set_side_rows_behind_for_test(&mut self, behind: bool) {
@@ -8502,6 +8518,45 @@ impl AdapterModelStepExecutor {
             .stage_side_rows(&workspace, &staged.rows)
             .map_err(|refusal| plugin_refused(SUBJECT, &refusal))?;
         Ok(Some(staged))
+    }
+
+    /// **The chunks of `run` its word carries** (ABI 72 beside ABI 78): the whole run where the model reads no side rows,
+    /// a read ahead covers any of it, or the host reads fast beside its passes; otherwise the head whose pass covers the
+    /// reads of the rest, read ahead while it runs ([`tenta_pool_runtime::side_rows::run_head`]), weighed by the last
+    /// whole read and the last run's pass, a token at a time (no cut before both are measured). Each chunk's payload and
+    /// bits are the whole run's: only the word the chunks cross in moves.
+    fn side_run_head(&mut self, run: &[PrefillChunk]) -> usize {
+        let Some(Ok(side)) = self.side_rows.get_mut().as_ref() else {
+            return run.len();
+        };
+        let read_per_pass = match (side.read_seconds_per_key(), self.run_seconds_per_token) {
+            (Some(read), Some(pass)) if pass > 0.0 => Some(read / pass),
+            _ => None,
+        };
+        #[cfg(test)]
+        let read_per_pass = self.read_per_pass_for_test.or(read_per_pass);
+        // a host that reads fast beside its passes never cuts: nothing more is asked of the run
+        if read_per_pass
+            .is_none_or(|share| share < tenta_pool_runtime::side_rows::LEAST_CUT_READ_PER_PASS)
+        {
+            return run.len();
+        }
+        // a run whose first chunk was read ahead is a later run of its prompt, never cut
+        let covered = run.first().map_or(0, |chunk| {
+            let keys: Vec<tenta_device::plugin::repr::SideRowKey> = chunk
+                .tokens
+                .iter()
+                .zip(chunk.first_position..)
+                .map(|(token, position)| tenta_device::plugin::repr::SideRowKey {
+                    slot: chunk.slot.get(),
+                    token: *token,
+                    position,
+                })
+                .collect();
+            usize::from(side.reads_ahead(&keys))
+        });
+        let tokens: Vec<usize> = run.iter().map(|chunk| chunk.tokens.len()).collect();
+        tenta_pool_runtime::side_rows::run_head(&tokens, covered, read_per_pass)
     }
 
     /// **The side rows of a seat's next prompt chunks, read ahead while the word before them runs** (`ahead`, read over
@@ -12498,17 +12553,16 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             }
             _ => chunks.len(),
         };
-        // **the chunks after the run, read ahead while it runs** (as many tokens as the run's at most): those the
-        // bounds left out of it, then the driver's
+        let offered = chunks.get(..take).unwrap_or_default();
+        let head = self.side_run_head(offered);
+        let run_tokens: usize = offered.iter().map(|chunk| chunk.tokens.len()).sum();
+        // **the chunks after the word, read ahead while it runs** (as many tokens as the offered run's at most): a cut
+        // run's rest first ([`tenta_pool_runtime::side_rows::run_head`]), then those the bounds left out of it, then the
+        // driver's, so the next run is read ahead whole and is never cut again
         let mut ahead_tokens = 0_usize;
-        let run_tokens: usize = chunks
-            .iter()
-            .take(take)
-            .map(|chunk| chunk.tokens.len())
-            .sum();
         let ahead: Vec<PrefillChunk> = chunks
             .iter()
-            .skip(take)
+            .skip(head.min(take))
             .chain(after)
             .take_while(|chunk| {
                 ahead_tokens += chunk.tokens.len();
@@ -12516,8 +12570,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             })
             .cloned()
             .collect();
-        match chunks.get(..take) {
-            Some(run) if take >= 2 => self.chunk_run_call(run, &ahead),
+        match chunks.get(..head) {
+            Some(run) if head >= 2 => self.chunk_run_call(run, &ahead),
             _ => Ok(0),
         }
     }
@@ -13161,7 +13215,12 @@ impl AdapterModelStepExecutor {
             let row = if chunk.decides { rows.next() } else { None };
             self.prepared_prefill.push((chunk.clone(), row));
         }
-        self.last_occupancy = Some(started.elapsed());
+        let ran = started.elapsed();
+        let tokens: usize = chunks.iter().map(|chunk| chunk.tokens.len()).sum();
+        if tokens > 0 {
+            self.run_seconds_per_token = Some(ran.as_secs_f64() / tokens as f64);
+        }
+        self.last_occupancy = Some(ran);
         self.last_slot = Some(slot);
         Ok(chunks.len())
     }

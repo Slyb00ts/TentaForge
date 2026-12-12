@@ -970,11 +970,12 @@ impl<'a> Reader<'a> {
 }
 
 pub const MAX_RESIDENT_PROFILE_BODY_BYTES: usize = 64 * 1024;
-/// **The most format rows one recipe may carry**: `gemma4-text` version 3's twenty-five — its five
+/// **The most format rows one recipe may carry**: `gemma4-text` version 4's twenty-six — its five
 /// kept rows, one per MLX affine (bits, group) setting (ADR-0016 amendment of 2026-10-07, MLX
-/// serving) and the Quark MXFP4 profile's two resident rows (ADR-0012 amendment of 2026-12-07). A
-/// decoder reads no more before it has compared them.
-const MAX_RESIDENT_FORMAT_ROWS: u32 = 25;
+/// serving), the Quark MXFP4 profile's two resident rows (ADR-0012 amendment of 2026-12-07) and the
+/// NVFP4 resident row (ADR-0012 amendment of 2026-12-11). A decoder reads no more before it has
+/// compared them.
+const MAX_RESIDENT_FORMAT_ROWS: u32 = 26;
 pub const MAX_RESIDENT_PROFILE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 pub const RESIDENT_PROFILE_SCHEMA: &str = "tentaforge-amd-resident-profile";
 pub const RESIDENT_PROFILE_SCHEMA_VERSION: u32 = 1;
@@ -1630,12 +1631,14 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                 // ADR-0016 amendment of 2026-12-02: Gemma 4's text decoder, four rows kept as stored. Version 2
                 // (2026-12-07, MLX releases): the `BF16` vectors kept and the MLX affine rows. Version 3 (2026-12-07,
                 // AMD's Quark MXFP4 release, ADR-0012 amendment of 2026-12-07): the BF16 and MXFP4 resident rows.
+                // Version 4 (2026-12-11, NVIDIA's ModelOpt NVFP4 release, ADR-0012 amendment of 2026-12-11): the NVFP4
+                // resident row.
                 ResidentProfile {
                     name: GEMMA4_TEXT_PROFILE_NAME,
-                    version: 3,
+                    version: 4,
                     body: gemma4_body,
                     body_hash: profile_hash(
-                        "6c0ccf58ff9e04d0875a807745eee1e34be76467bf5d554e6fca94927e2a1d9c",
+                        "e64c6b118890f25012499a3a81ef9f0068a7ce11681a5853c34a8af2902d1668",
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
@@ -2091,6 +2094,9 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
     // version 3 (the owner's order of 2026-12-07, AMD's Quark MXFP4 release served in its own encoding): the embedding
     // (and tied head) BF16 resident, and every layer matrix MXFP4 resident, the two rows `amd-qwen38-mxfp4` carries
     rows.extend(mxfp4_format_recipes());
+    // version 4 (the owner's order of 2026-12-11, NVIDIA's ModelOpt NVFP4 release served in its own encoding): every
+    // feed-forward matrix NVFP4 resident, the row `amd-qwen36-nvfp4` carries
+    rows.push(nvfp4_resident_recipe());
     rows
 }
 
@@ -2193,6 +2199,22 @@ pub(crate) fn mxfp4_format_recipes() -> Vec<ResidentFormatRecipe> {
     ]
 }
 
+/// **`5 → 5`, NVFP4 kept as NVFP4** (the row of [`nvfp4_format_recipes`]; `gemma4-text` version 4 carries it too).
+pub(crate) const fn nvfp4_resident_recipe() -> ResidentFormatRecipe {
+    ResidentFormatRecipe {
+        source_encoding: 5,
+        destination_encoding: 5,
+        block_elements: 256,
+        block_bytes: 144,
+        interleave_rows: 32,
+        row_padding_multiple: 128,
+        scale_prefix_bytes: 16,
+        value_bytes: 128,
+        padding_byte: 0,
+        group_shift: 5,
+    }
+}
+
 /// The NVFP4 mixed profile's two rows, by increasing destination code.
 ///
 /// **`5 → 5` is NVFP4 kept as NVFP4.** A 256-element step of one row is the source's four 36-byte
@@ -2202,18 +2224,7 @@ pub(crate) fn mxfp4_format_recipes() -> Vec<ResidentFormatRecipe> {
 /// **`9 → 6` is the mixed profile's `Q8_0` row, unchanged.**
 fn nvfp4_format_recipes() -> Vec<ResidentFormatRecipe> {
     vec![
-        ResidentFormatRecipe {
-            source_encoding: 5,
-            destination_encoding: 5,
-            block_elements: 256,
-            block_bytes: 144,
-            interleave_rows: 32,
-            row_padding_multiple: 128,
-            scale_prefix_bytes: 16,
-            value_bytes: 128,
-            padding_byte: 0,
-            group_shift: 5,
-        },
+        nvfp4_resident_recipe(),
         ResidentFormatRecipe {
             source_encoding: 9,
             destination_encoding: 6,
@@ -2738,13 +2749,13 @@ mod tests {
             ),
             (
                 "gemma4-text",
-                include_bytes!("../goldens/gemma4-text-v3.bin").as_slice(),
-                "6c0ccf58ff9e04d0875a807745eee1e34be76467bf5d554e6fca94927e2a1d9c",
+                include_bytes!("../goldens/gemma4-text-v4.bin").as_slice(),
+                "e64c6b118890f25012499a3a81ef9f0068a7ce11681a5853c34a8af2902d1668",
             ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2,
         // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09); the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 3];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

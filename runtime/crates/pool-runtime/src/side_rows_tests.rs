@@ -690,3 +690,152 @@ fn a_cut_chunk_staged_again_reads_no_row() {
     assert_eq!(values, reference[reference.len() - values.len()..].to_vec());
     std::fs::remove_dir_all(directory).expect("clean");
 }
+
+/// **A table that records which thread read how many rows**, reading the file beneath.
+struct ThreadCounted {
+    table: TableFile,
+    reads: std::sync::Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, bool, usize)>>>,
+}
+
+impl TableRows for ThreadCounted {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        let current = std::thread::current();
+        self.reads.lock().expect("the record").push((
+            current.id(),
+            current.name() == Some("side-rows-ahead"),
+            indices.len(),
+        ));
+        self.table.read_rows(indices, row_bytes, into)
+    }
+}
+
+/// **A run cut at its head stages the serial road's rows** ([`run_head`]): a seven-chunk prompt staged as one run, and
+/// the same prompt as its head's run, the rest read ahead over the head's end and staged as the next run, give the same
+/// payload byte for byte and leave the seat's record at the same place; the rest's rows are read on the reader thread
+/// alone, while the head's word would run, and the next run reads none of them again. Two runs' read aheads are read by
+/// one reader thread (no thread a run).
+///
+/// **Mutation.** Plan the rest over the committed records instead of the head's end (its read ahead is refused and the
+/// rest is read on the loop), or start a thread a read ahead (two thread ids): the counts or the ids differ.
+#[test]
+fn a_run_cut_at_its_head_stages_the_serial_roads_rows() {
+    let tokens = [1_u32, 7, 2, 9, 3, 3, 6, 5, 1, 1, 4, 8, 2, 7];
+    let lengths = [2_usize; 7];
+    let keyed: Vec<Vec<SideRowKey>> = lengths
+        .iter()
+        .scan(0_usize, |at, length| {
+            let keys = tokens[*at..*at + length]
+                .iter()
+                .zip(*at as u64..)
+                .map(|(token, position)| key(6, *token, position))
+                .collect();
+            *at += length;
+            Some(keys)
+        })
+        .collect();
+    let views: Vec<&[SideRowKey]> = keyed.iter().map(Vec::as_slice).collect();
+    // the serial road: the whole run read before its word
+    let (serial_directory, serial_table) = table_file("head-serial");
+    let mut serial = NgramSideRows::new(gather(), Box::new(serial_table));
+    let whole = serial.stage_run(&views).expect("the whole run");
+    let whole_bytes = whole.rows.bytes().to_vec();
+    serial.commit(whole.through(views.len()));
+    // the cut road: nothing read ahead, a read far slower than a pass would make the head the whole run, a measured
+    // share cuts it
+    assert_eq!(run_head(&lengths, 0, Some(100.0)), lengths.len());
+    let head = run_head(&lengths, 0, Some(0.25));
+    assert!(head >= 2 && head < lengths.len(), "head {head}");
+    let (directory, table) = table_file("head-cut");
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut side = NgramSideRows::new(
+        gather(),
+        Box::new(ThreadCounted {
+            table,
+            reads: std::sync::Arc::clone(&reads),
+        }),
+    );
+    let first = side.stage_run(&views[..head]).expect("the head");
+    let rest: Vec<SideRowKey> = views[head..]
+        .iter()
+        .flat_map(|keys| keys.iter().copied())
+        .collect();
+    side.read_ahead(&rest, first.at_end());
+    assert!(side.reads_ahead(&rest), "the rest is read ahead");
+    let mut bytes = first.rows.bytes().to_vec();
+    side.commit(first.through(head));
+    let second = side.stage_run(&views[head..]).expect("the rest");
+    bytes.extend_from_slice(second.rows.bytes());
+    side.commit(second.through(views.len() - head));
+    assert_eq!(
+        bytes, whole_bytes,
+        "byte for byte the serial road's payload"
+    );
+    assert_eq!(
+        side.history(6),
+        serial.history(6),
+        "the record stands where the serial road's does"
+    );
+    let heads = hash().heads();
+    let head_keys: usize = lengths[..head].iter().sum();
+    let recorded: Vec<(bool, usize)> = reads
+        .lock()
+        .expect("the record")
+        .iter()
+        .map(|(_, ahead, rows)| (*ahead, *rows))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(false, head_keys * heads), (true, rest.len() * heads)],
+        "the head's rows on the loop, the rest's on the reader alone"
+    );
+    // a second prompt's read ahead runs on the same reader thread
+    let again: Vec<SideRowKey> = [3_u32, 1, 4]
+        .iter()
+        .zip(0_u64..)
+        .map(|(token, position)| key(7, *token, position))
+        .collect();
+    let opening = side.stage(&again[..1]).expect("another seat's first chunk");
+    side.read_ahead(&again[1..], &opening.histories);
+    side.commit(opening.histories);
+    side.stage(&again[1..]).expect("its next chunk");
+    let readers: std::collections::HashSet<std::thread::ThreadId> = reads
+        .lock()
+        .expect("the record")
+        .iter()
+        .filter(|(_, ahead, _)| *ahead)
+        .map(|(id, _, _)| *id)
+        .collect();
+    assert_eq!(readers.len(), 1, "one reader thread for every read ahead");
+    for made in [serial_directory, directory] {
+        std::fs::remove_dir_all(made).expect("clean");
+    }
+}
+
+/// **A run's head** ([`run_head`]): the whole run where any of it was read ahead, it is shorter than three chunks, its
+/// read share is unmeasured or under [`LEAST_CUT_READ_PER_PASS`], or no head covers the rest's reads; otherwise the
+/// fewest chunks, at least two and an eighth of the tokens, whose tokens cover the rest's reads at the measured share.
+///
+/// **Mutation.** Drop the eighth's floor, the share's floor or the read-ahead rule, or cut an unmeasured run: a head
+/// differs.
+#[test]
+fn a_runs_head_covers_the_reads_of_its_rest() {
+    // sixteen chunks of 512: a quarter's share cuts at four (2,048 tokens cover 12 x 512 x 0.25 = 1,536)
+    let even = [512_usize; 16];
+    assert_eq!(run_head(&even, 0, Some(0.25)), 4);
+    // a share just past the floor still carries an eighth of the run (two chunks of sixteen)
+    assert_eq!(run_head(&even, 0, Some(LEAST_CUT_READ_PER_PASS)), 2);
+    assert_eq!(run_head(&[512; 4], 0, Some(0.1)), 2);
+    // a share under the floor (one R9700's reads), an unmeasured one or one no head covers is the whole run
+    assert_eq!(run_head(&even, 0, Some(0.02)), 16);
+    assert_eq!(run_head(&even, 0, None), 16);
+    assert_eq!(run_head(&even, 0, Some(50.0)), 16);
+    // a run any of whose chunks were read ahead (a later run of the prompt), or one of two chunks, is not cut
+    assert_eq!(run_head(&even, 16, Some(0.25)), 16);
+    assert_eq!(run_head(&even, 3, Some(0.25)), 16);
+    assert_eq!(run_head(&[512, 512], 0, Some(0.25)), 2);
+}

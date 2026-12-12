@@ -43,7 +43,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tenta_core_types::encoding_code::{BF16_RESIDENT, MLX_AFFINE_RESIDENT, MXFP4_RESIDENT};
+use tenta_core_types::encoding_code::{
+    BF16_RESIDENT, MLX_AFFINE_RESIDENT, MXFP4_RESIDENT, NVFP4_RESIDENT,
+};
 use tenta_core_types::encoding_code::{Q4_0_BLOCK_BYTES, Q4_0_SOURCE};
 use tenta_execution_artifact::{
     GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
@@ -60,7 +62,8 @@ use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, Function, LoadedModule,
 use crate::emitter::kernels::gemma4_kernels::{self, ActivationBlocks, SandwichThen};
 use crate::emitter::kernels::{
     bf16_gemm, elementwise, embedding_gather, gemma4_head, gemma4_projection, greedy_pick,
-    kquant_gemm, mxfp4_gemm, mxfp4_quantize, paged_flash_decode, paged_flash_split, q4_0_gemm,
+    k_slices, kquant_gemm, mxfp4_gemm, mxfp4_quantize, paged_flash_decode, paged_flash_split,
+    q4_0_gemm,
 };
 use crate::engine::pass_attention::{PassAttention, QuantisedRows, WindowedPlace};
 use crate::engine::{
@@ -113,14 +116,29 @@ enum MatrixWeights {
         data: DeviceBuffer,
         scale: DeviceBuffer,
     },
+    /// A ModelOpt release's NVFP4 matrix (W4A4, ADR-0012 amendment of 2026-12-11): its E2M1 codes tile-major and its E4M3
+    /// group scales as rows, as the mixed engine's NVFP4 matrices lie; its product's tensor scale the matrix's global
+    /// scale times its activations' (`weight_scale_2 * input_scale`, one `f32` rounding), and its activations quantised
+    /// under `input_scale` (`mxfp4_quantize::nvfp4_quantize_global_f32`).
+    Nvfp4 {
+        data: DeviceBuffer,
+        scale: DeviceBuffer,
+        product_scale: f32,
+        input_scale: f32,
+    },
+    /// A layer matrix a release keeps in 16 bits (ModelOpt's attention): `BF16` rows of `k` values, which `bf16_gemm`
+    /// reads against the `f32` rows.
+    Bf16(DeviceBuffer),
 }
 
 impl MatrixWeights {
-    /// The activation blocks the matrix's products read.
+    /// The activation blocks the matrix's products read: an NVFP4 or a `BF16` program's row kernels write `f32` rows,
+    /// which a `BF16` product reads as they are and an NVFP4 product quantises under its own scale.
     const fn activations(&self) -> ActivationBlocks {
         match self {
             Self::Q4_0 { .. } | Self::Affine { .. } => ActivationBlocks::Q8,
             Self::Mxfp4 { .. } => ActivationBlocks::Mxfp4,
+            Self::Nvfp4 { .. } | Self::Bf16(_) => ActivationBlocks::F32,
         }
     }
 }
@@ -175,6 +193,10 @@ struct Gemma4Kernels {
     quantize: Function,
     /// The block-scaled W4A4 products of an MXFP4 program, one for each [`BlockScaledKernel`].
     mxfp4: Option<Mxfp4Kernels>,
+    /// The NVFP4 products and their quantiser of an NVFP4 program.
+    nvfp4: Option<Nvfp4Kernels>,
+    /// The `BF16` products of a program with `BF16` layer matrices.
+    bf16: Option<Bf16Kernels>,
     /// The matrix-vector products of up to eight tokens by `(bits, tokens, width, rows)`, and the tile products by
     /// `(bits, row_tiles, groups)`: each of [`super::Q40_TILINGS`] for every code width the matrices take, `bits` zero
     /// for `Q4_0` ([`q4_0_gemm::q4_0_gemv`], [`kquant_gemm::q40_gemm`]) and 4 or 8 for an affine matrix
@@ -232,6 +254,31 @@ impl Mxfp4Kernels {
             BlockScaledKernel::Decode(deep) => &self.decode[deep],
         }
     }
+}
+
+/// **The NVFP4 products** the mixed engine's NVFP4 matrices run (`engine::block_scaled_kernel` without the MXFP4-only
+/// kernels, and the 128-token pipelined tile where `engine::nvfp4_pipelined_for` names it), each the same bits for a row
+/// (`tests/nvfp4_gemm_identity.rs`), and the quantiser of their activations under a release's global scale.
+struct Nvfp4Kernels {
+    decode: [Function; 2],
+    tiled: Function,
+    deep: Function,
+    wide: Function,
+    pipelined: Function,
+    quantize: Function,
+}
+
+/// **The `BF16` products** of a program's `BF16` layer matrices, the Stream engine's road (`stream::step`'s `bf16`): up
+/// to [`crate::stream::SLICED_DECODE_ROWS`] rows `bf16_gemm_sliced` over the `f32` rows, its slices
+/// ([`k_slices::k_slices`], the matrix's) summed by `sum_slices`; more rows rounded to `BF16` by `round_rows_bf16` and
+/// `bf16_gemm_tiled` of the block the matrix's rows choose, which sums the slices in the block: a row's same bits at
+/// every row count (`k_slices`' card tests).
+struct Bf16Kernels {
+    sliced: Function,
+    sum: Function,
+    round: Function,
+    /// One a [`bf16_gemm::TiledBlock::ALL`] block, in its order.
+    tiled: Vec<Function>,
 }
 
 /// The kernels of the per-layer inputs.
@@ -527,6 +574,138 @@ impl Gemma4Part {
         )
     }
 
+    /// **An NVFP4 matrix's product of `m` rows of `f32` values `x`** into `out`: the rows quantised under the matrix's
+    /// input scale into `(codes, scales)` (`k / 2` and `k / 16` bytes a row, from byte 0 of `scratch`), then the NVFP4
+    /// product the pass's row count names (`nvfp4_pipelined_for`'s tile, else `block_scaled_kernel`'s), times the
+    /// matrix's product scale. `quantised` names the input scale `scratch` already holds `x` quantised under (the up
+    /// product after the gate's over the same rows), so it is not quantised again.
+    fn nvfp4_product(
+        &self,
+        matrix: &Gemma4Matrix,
+        (x, scratch, quantised): (&DeviceBuffer, &DeviceBuffer, Option<f32>),
+        out: &DeviceBuffer,
+        m: u32,
+        stream: &Stream,
+    ) -> R<()> {
+        let MatrixWeights::Nvfp4 {
+            data,
+            scale,
+            product_scale,
+            input_scale,
+        } = &matrix.weights
+        else {
+            return Err("an NVFP4 product of a matrix of another encoding".into());
+        };
+        let kernels = self
+            .kernels
+            .nvfp4
+            .as_ref()
+            .ok_or("an NVFP4 matrix of a program without its products")?;
+        let (k, n) = (matrix.k, matrix.n);
+        let (codes_len, scales_len) = (m as usize * k as usize / 2, m as usize * k as usize / 16);
+        if codes_len + scales_len > scratch.len() || m as usize * k as usize * 4 > x.len() {
+            return Err("an NVFP4 product's activations pass their buffers".into());
+        }
+        let (codes, scales) = (
+            view(scratch, 0, codes_len)?,
+            view(scratch, codes_len, scales_len)?,
+        );
+        if quantised.map(f32::to_bits) != Some(input_scale.to_bits()) {
+            launch(
+                &kernels.quantize,
+                mxfp4_quantize::launch_config(k, m)
+                    .map_err(|refusal| EngineError(format!("the NVFP4 quantiser: {refusal:?}")))?,
+                &[
+                    Arg::View(&view(x, 0, m as usize * k as usize * 4)?),
+                    Arg::View(&codes),
+                    Arg::View(&scales),
+                    Arg::U32(k),
+                    Arg::U32(m),
+                    f(*input_scale),
+                ],
+                stream,
+            )?;
+        }
+        let shown = |refusal| EngineError(format!("an NVFP4 product: {refusal}"));
+        let (function, config) = if crate::engine::nvfp4_pipelined_for(k, m) {
+            let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
+            (
+                &kernels.pipelined,
+                mxfp4_gemm::launch_config_nvfp4_pipelined(k, n, m, tokens, stages)
+                    .map_err(|refusal| shown(format!("{refusal:?}")))?,
+            )
+        } else {
+            let kernel = block_scaled_kernel(k, m, false);
+            let function = match kernel {
+                BlockScaledKernel::Wide => &kernels.wide,
+                BlockScaledKernel::Deep => &kernels.deep,
+                BlockScaledKernel::Tiled => &kernels.tiled,
+                BlockScaledKernel::Decode(deep) => &kernels.decode[deep],
+                BlockScaledKernel::Pipelined(_) | BlockScaledKernel::K256 => {
+                    return Err("an MXFP4-only product for an NVFP4 matrix".into());
+                }
+            };
+            (
+                function,
+                block_scaled_launch(kernel, [k, n, m], true).map_err(shown)?,
+            )
+        };
+        launch(
+            function,
+            config,
+            &[
+                Arg::Ptr(data),
+                Arg::Ptr(scale),
+                Arg::View(&codes),
+                Arg::View(&scales),
+                Arg::Ptr(out),
+                Arg::U32(k),
+                Arg::U32(n),
+                Arg::U32(m),
+                f(*product_scale),
+            ],
+            stream,
+        )
+    }
+
+    /// **The feed-forward of a layer whose `gate`, `up` and `down` are NVFP4** (a ModelOpt release's), over the whole
+    /// pass of `m` rows whose `f32` rows the feed-forward norm wrote into the step's codes: `gate` and `up` from those
+    /// rows quantised into the records, the GeGLU's `f32` rows written over the gate's (each element read and written by
+    /// one thread), then `down` from those quantised into the codes, into the update's rows.
+    fn nvfp4_feed_forward(&self, layer: &Gemma4Layer, m: u32, stream: &Stream) -> R<()> {
+        let b = &self.buffers;
+        let (gate, up, down) = (&layer.gate, &layer.up, &layer.down);
+        let MatrixWeights::Nvfp4 { input_scale, .. } = &gate.weights else {
+            return Err("an NVFP4 feed-forward of a gate of another encoding".into());
+        };
+        self.nvfp4_product(gate, (&b.codes, &b.records, None), &b.gate, m, stream)?;
+        self.nvfp4_product(
+            up,
+            (&b.codes, &b.records, Some(*input_scale)),
+            &b.up,
+            m,
+            stream,
+        )?;
+        let ffn = layer.feed_forward;
+        let gated = rows_view(&b.gate, ffn * 4, 0, m)?;
+        launch(
+            &self.kernels.geglu,
+            gemma4_kernels::geglu_launch_config(ffn, m, ffn, ffn).ok_or("a GeGLU's launch")?,
+            &[
+                Arg::View(&gated),
+                Arg::View(&rows_view(&b.up, ffn * 4, 0, m)?),
+                Arg::View(&gated),
+                Arg::View(&gated),
+                Arg::U32(ffn),
+                Arg::U32(ffn),
+                Arg::U32(ffn),
+                Arg::U32(m),
+            ],
+            stream,
+        )?;
+        self.nvfp4_product(down, (&b.gate, &b.codes, None), &b.update, m, stream)
+    }
+
     /// The feed-forward of a layer whose `gate`, `up` and `down` are MXFP4, over a pass the fused product takes
     /// (`engine::pipelined_fused_for`): `gate` and `up` with the GeGLU and the down's quantiser in one kernel, its codes
     /// and scales written over the `gate` buffer (its `f32` rows are not formed on this road), then the down product
@@ -785,6 +964,123 @@ impl Gemma4Part {
         span: Span,
         stream: &Stream,
     ) -> R<()> {
+        self.product_from(matrix, &self.buffers.codes, out, span, stream)
+    }
+
+    /// **A `BF16` matrix's product** of the `f32` rows `span` of `x` into the same rows of `out`, by [`Bf16Kernels`]. A
+    /// pass past eight rows rounds its rows into the step's `f16` queries (`query_half`, free while the projections
+    /// before the head preparation and the output product after the attention run); a pass of up to eight rows with a
+    /// split contraction writes its slices' planes into the step's records (an `f32` program's quantised blocks, free
+    /// outside its feed-forward).
+    fn bf16_product(
+        &self,
+        weights: &DeviceBuffer,
+        matrix: &Gemma4Matrix,
+        x: &DeviceBuffer,
+        out: &DeviceBuffer,
+        span: Span,
+        stream: &Stream,
+    ) -> R<()> {
+        let kernels = self
+            .kernels
+            .bf16
+            .as_ref()
+            .ok_or("a BF16 matrix of a program without its products")?;
+        let b = &self.buffers;
+        let (k, n, m) = (matrix.k, matrix.n, span.m);
+        let refused = |refusal| EngineError(format!("a BF16 product: {refusal:?}"));
+        let slices = k_slices::k_slices(self.kernels.target, k, n);
+        let rows = rows_view(x, k * 4, span.from, m)?;
+        let into = rows_view(out, n * 4, span.from, m)?;
+        if m > crate::stream::SLICED_DECODE_ROWS {
+            let pairs = k * m / 2;
+            if u64::from(k) * u64::from(m) * 2 > b.query_half.len() as u64 {
+                return Err("a BF16 product's rounded rows past the step's queries".into());
+            }
+            let c = bf16_gemm::round_rows_launch_config(pairs).ok_or("a BF16 rounding launch")?;
+            launch(
+                &kernels.round,
+                c,
+                &[Arg::View(&rows), Arg::Ptr(&b.query_half), Arg::U32(pairs)],
+                stream,
+            )?;
+            let block = bf16_gemm::TiledBlock::of_rows(n);
+            let at = bf16_gemm::TiledBlock::ALL
+                .iter()
+                .position(|each| *each == block)
+                .ok_or("a tiled block the program did not load")?;
+            let c = bf16_gemm::launch_config_tiled(k, n, m, block).map_err(refused)?;
+            return launch(
+                &kernels.tiled[at],
+                c,
+                &[
+                    Arg::Ptr(weights),
+                    Arg::Ptr(&b.query_half),
+                    Arg::View(&into),
+                    Arg::U32(k),
+                    Arg::U32(n),
+                    Arg::U32(m),
+                    Arg::U32(k / 64 / slices),
+                ],
+                stream,
+            );
+        }
+        let c = bf16_gemm::launch_config_sliced(k, n, m, slices).map_err(refused)?;
+        if slices == 1 {
+            return launch(
+                &kernels.sliced,
+                c,
+                &[
+                    Arg::Ptr(weights),
+                    Arg::View(&rows),
+                    Arg::View(&into),
+                    Arg::U32(k),
+                    Arg::U32(n),
+                    Arg::U32(m),
+                ],
+                stream,
+            );
+        }
+        if u64::from(slices) * u64::from(n) * u64::from(m) * 4 > b.records.len() as u64 {
+            return Err("a BF16 product's slices past the step's records".into());
+        }
+        launch(
+            &kernels.sliced,
+            c,
+            &[
+                Arg::Ptr(weights),
+                Arg::View(&rows),
+                Arg::Ptr(&b.records),
+                Arg::U32(k),
+                Arg::U32(n),
+                Arg::U32(m),
+            ],
+            stream,
+        )?;
+        let c = k_slices::sum_launch_config(n * m).ok_or("a slices' sum launch")?;
+        launch(
+            &kernels.sum,
+            c,
+            &[
+                Arg::Ptr(&b.records),
+                Arg::View(&into),
+                Arg::U32(n * m),
+                Arg::U32(slices),
+            ],
+            stream,
+        )
+    }
+
+    /// [`Self::product`] of the rows `x`: a `BF16` matrix's product reads the `f32` rows `span` of `x` (the step's codes,
+    /// or the attention's rows for the output product); every other encoding reads the step's codes whatever `x`.
+    fn product_from(
+        &self,
+        matrix: &Gemma4Matrix,
+        x: &DeviceBuffer,
+        out: &DeviceBuffer,
+        span: Span,
+        stream: &Stream,
+    ) -> R<()> {
         let b = &self.buffers;
         let m = span.m;
         // a `Q4_0` matrix's nibbles and scales, or an affine one's codes and group words, and the builds' code width
@@ -802,6 +1098,12 @@ impl Gemma4Part {
             }
             MatrixWeights::Mxfp4 { .. } => {
                 return Err("an MXFP4 product of a span of a pass's rows".into());
+            }
+            MatrixWeights::Bf16(weights) => {
+                return self.bf16_product(weights, matrix, x, out, span, stream);
+            }
+            MatrixWeights::Nvfp4 { .. } => {
+                return Err("an NVFP4 product outside the feed-forward".into());
             }
         };
         let target = self.kernels.target;
@@ -963,7 +1265,10 @@ impl Gemma4Part {
         let b = &self.buffers;
         let config = match self.kernels.blocks {
             ActivationBlocks::Mxfp4 => mxfp4_quantize::launch_config(k, m).ok(),
-            _ => q4_0_gemm::quantize_launch_config(k, m),
+            ActivationBlocks::F32 => {
+                return Err("an `f32` program's rows are read as they are, never quantised".into());
+            }
+            ActivationBlocks::Q8 => q4_0_gemm::quantize_launch_config(k, m),
         };
         launch(
             &self.kernels.quantize,
@@ -1415,6 +1720,31 @@ impl Image<'_> {
                 n: u32::try_from(rows).map_err(fail)?,
             });
         }
+        if self.source(name)?.destination_encoding == NVFP4_RESIDENT {
+            return self.nvfp4_matrix(card, fill, name, rows, columns);
+        }
+        if self.source(name)?.destination_encoding == BF16_RESIDENT {
+            self.planned_resident(name, BF16_RESIDENT, rows, columns)?;
+            if !rows.is_multiple_of(16) || !columns.is_multiple_of(64) {
+                return Err(EngineError(format!(
+                    "`{name}`: a BF16 matrix of {rows} rows by {columns} columns"
+                )));
+            }
+            let bytes = rows * columns * 2;
+            let weights = held::weight_of(card, bytes)?;
+            let k = u32::try_from(columns).map_err(fail)?;
+            fill.name(
+                name,
+                &weights,
+                (0, bytes),
+                (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+            )?;
+            return Ok(Gemma4Matrix {
+                weights: MatrixWeights::Bf16(weights),
+                k,
+                n: u32::try_from(rows).map_err(fail)?,
+            });
+        }
         self.planned(name, Q4_0_SOURCE, rows, columns)?;
         let (nibbles_bytes, scales_bytes) = (rows * columns / 2, rows * columns / 16);
         let (nibbles, scales) = (
@@ -1435,6 +1765,76 @@ impl Image<'_> {
         Ok(Gemma4Matrix {
             weights: MatrixWeights::Q4_0 { nibbles, scales },
             k: u32::try_from(columns).map_err(fail)?,
+            n: u32::try_from(rows).map_err(fail)?,
+        })
+    }
+
+    /// **The NVFP4 matrix `name`** (a ModelOpt release's, ADR-0012 amendment of 2026-12-11): its codes tile-major and its
+    /// E4M3 scales as rows, as the mixed engine's NVFP4 matrices lie, and its two companions read on the host, the
+    /// matrix's global scale (`<m>.scale`, refused where absent) and its activations' static scale (`<m>.input_scale`,
+    /// 1.0 where the file carries none).
+    fn nvfp4_matrix(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> R<Gemma4Matrix> {
+        self.planned_resident(name, NVFP4_RESIDENT, rows, columns)?;
+        if !rows.is_multiple_of(16) || !columns.is_multiple_of(128) {
+            return Err(EngineError(format!(
+                "`{name}`: an NVFP4 matrix of {rows} rows by {columns} columns"
+            )));
+        }
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        let scalar = |companion: &str| -> R<Option<f32>> {
+            let companion = format!("{stem}.{companion}");
+            if !self
+                .metadata
+                .sources
+                .iter()
+                .any(|source| source.name == companion)
+            {
+                return Ok(None);
+            }
+            Ok(self.vector(&companion, 1)?.first().copied())
+        };
+        let weight_scale = scalar("scale")?.ok_or_else(|| {
+            EngineError(format!(
+                "`{name}`: an NVFP4 matrix without its global scale `{stem}.scale`"
+            ))
+        })?;
+        let input_scale = scalar("input_scale")?.unwrap_or(1.0);
+        if !(weight_scale.is_finite()
+            && weight_scale > 0.0
+            && input_scale.is_normal()
+            && input_scale > 0.0)
+        {
+            return Err(EngineError(format!(
+                "`{name}`: an NVFP4 matrix's scales {weight_scale} and {input_scale} are not finite and positive"
+            )));
+        }
+        let (data_bytes, scale_bytes) = (rows * columns / 2, rows * columns / 16);
+        let (data, scale) = (
+            held::weight_of(card, data_bytes)?,
+            held::weight_of(card, scale_bytes)?,
+        );
+        let k = u32::try_from(columns).map_err(fail)?;
+        fill.name_split(
+            name,
+            (&data, &scale),
+            (data_bytes, scale_bytes),
+            (WeightForm::Nvfp4Tiles { k }, Pull::Nvfp4),
+        )?;
+        Ok(Gemma4Matrix {
+            weights: MatrixWeights::Nvfp4 {
+                data,
+                scale,
+                product_scale: weight_scale * input_scale,
+                input_scale,
+            },
+            k,
             n: u32::try_from(rows).map_err(fail)?,
         })
     }
@@ -1538,6 +1938,47 @@ impl DenseEngine {
         )?
         .filled_with(&mut |name, pull| match pull {
             Pull::F32s => image.vector_bytes(name).map(Pulled::Bytes),
+            // a release's NVFP4 matrix and `BF16` records as a load's source answers them: their resident steps
+            // un-relayed to rows, an NVFP4 matrix's split into codes and scales
+            Pull::Nvfp4 | Pull::Bf16 => {
+                let source = image.source(name)?;
+                let bytes = image.record_bytes(name)?;
+                let mut read = |offset: u64, group: &mut [u8]| -> R<()> {
+                    let at = usize::try_from(offset).map_err(fail)?;
+                    group.copy_from_slice(
+                        bytes
+                            .get(at..at + group.len())
+                            .ok_or("a record's group past its bytes")?,
+                    );
+                    Ok(())
+                };
+                use crate::plugin::resident_weights as resident;
+                if matches!(pull, Pull::Bf16) {
+                    return resident::interleaved_rows(
+                        source,
+                        tenta_execution_artifact::BF16_STEP_BYTES,
+                        tenta_execution_artifact::BF16_STEP_BYTES,
+                        resident::unrelay_bf16_step,
+                        &mut read,
+                    )
+                    .map(Pulled::Bytes);
+                }
+                let blocks = resident::interleaved_rows(
+                    source,
+                    tenta_execution_artifact::NVFP4_STEP_BYTES,
+                    tenta_execution_artifact::NVFP4_STEP_BYTES,
+                    resident::unrelay_nvfp4_step,
+                    &mut read,
+                )?;
+                let (data, scale) = crate::loader::split_nvfp4(&blocks);
+                let [k, n] = [0, 1].map(|axis| source.source_dimensions[axis]);
+                Ok(Pulled::Split {
+                    data,
+                    scale,
+                    k: u32::try_from(k).map_err(fail)?,
+                    n: u32::try_from(n).map_err(fail)?,
+                })
+            }
             Pull::Affine => Err(EngineError(format!(
                 "`{name}`: an affine matrix is read from a load's records, not from a test's image"
             ))),
@@ -2522,7 +2963,9 @@ impl DenseEngine {
             select: None,
         }
         .pass(k_pool, v_pool, None, staged.as_ref())?;
-        if !quantised {
+        // an `f32` program's output product reads the attention's rows as they are
+        let f32_rows = gemma.kernels.blocks == ActivationBlocks::F32;
+        if !quantised && !f32_rows {
             gemma.quantize(&b.attention, q_heads * head, m, stream)?;
         }
         // a sandwich's arguments over the rows `span` handed to `run`
@@ -2606,6 +3049,12 @@ impl DenseEngine {
         // the feed-forward of the rows `span` into the update's: an MXFP4 layer's fused product over a whole pass, else
         // the gate and up products, the GeGLU and the down product
         let feed_forward = |span: Span| -> R<()> {
+            if matches!(layer.gate.weights, MatrixWeights::Nvfp4 { .. }) {
+                if span.from != 0 || span.m != m {
+                    return Err("an NVFP4 feed-forward of a span of a pass's rows".into());
+                }
+                return gemma.nvfp4_feed_forward(layer, m, stream);
+            }
             if span.from == 0 && span.m == m && gemma.fused_feed_forward(layer, m, stream)? {
                 return Ok(());
             }
@@ -2635,7 +3084,13 @@ impl DenseEngine {
             .filter(|_| m >= crate::tp::OVERLAP_FROM_ROWS);
         let (Some(overlap), Some(rank)) = (overlap, self.group.as_ref()) else {
             let whole = Span::whole(m);
-            gemma.product(&layer.output, &b.update, whole, stream)?;
+            gemma.product_from(
+                &layer.output,
+                if f32_rows { &b.attention } else { &b.codes },
+                &b.update,
+                whole,
+                stream,
+            )?;
             summed_sandwich(
                 whole,
                 0,
@@ -2676,6 +3131,9 @@ impl DenseEngine {
         // a later span's writes of another width may cover an earlier span's rows: every span reads its codes before
         // the next span writes, and the codes of the next layer's attention norm are written last, every span's after
         // every span's per-layer products
+        if f32_rows {
+            return Err("an `f32` program's layer in spans of a tensor group".into());
+        }
         let spans = Span::cut(m);
         let mut exchange = rank.exchange.borrow_mut();
         // a refusal past a span's sum queued joins the exchange's stream before it answers, so no all-reduce of the step
@@ -3149,7 +3607,10 @@ impl Gemma4Kernels {
                 all.push(matrix);
                 match matrix.weights {
                     MatrixWeights::Affine { bits, .. } => Some(bits),
-                    MatrixWeights::Q4_0 { .. } | MatrixWeights::Mxfp4 { .. } => None,
+                    MatrixWeights::Q4_0 { .. }
+                    | MatrixWeights::Mxfp4 { .. }
+                    | MatrixWeights::Nvfp4 { .. }
+                    | MatrixWeights::Bf16(_) => None,
                 }
             }
             WordTable::Q6K(_) | WordTable::Bf16(_) => None,
@@ -3173,12 +3634,48 @@ impl Gemma4Kernels {
                 "Gemma 4's MXFP4 products run on the block-scaled FP4 unit (sm_121a); {t:?} has none"
             )));
         }
+        let nvfp4_program = all
+            .iter()
+            .any(|matrix| matches!(matrix.weights, MatrixWeights::Nvfp4 { .. }));
+        if nvfp4_program && t != Target::Sm121a {
+            return Err(EngineError(format!(
+                "Gemma 4's NVFP4 products run on the block-scaled FP4 unit (sm_121a); {t:?} has none"
+            )));
+        }
+        // an `f32` program's feed-forward is NVFP4 (its GeGLU's rows are the gate's own, quantised for the down
+        // product), every other matrix `BF16`; a per-layer input reads blocks it does not write
+        if blocks == ActivationBlocks::F32
+            && layers.iter().any(|layer| {
+                layer.per_layer_input.is_some()
+                    || ![&layer.gate, &layer.up, &layer.down]
+                        .iter()
+                        .all(|matrix| matches!(matrix.weights, MatrixWeights::Nvfp4 { .. }))
+                    || [&layer.query, &layer.output]
+                        .iter()
+                        .any(|matrix| matches!(matrix.weights, MatrixWeights::Nvfp4 { .. }))
+                    || layer.key_value.as_ref().is_some_and(|(key, value, _)| {
+                        std::iter::once(key)
+                            .chain(value)
+                            .any(|matrix| matches!(matrix.weights, MatrixWeights::Nvfp4 { .. }))
+                    })
+            })
+        {
+            return Err(
+                "Gemma 4's `f32` program runs NVFP4 feed-forward matrices and `BF16` attention matrices, and no \
+                 per-layer inputs: another layout of NVFP4 and `BF16` matrices is not run"
+                    .into(),
+            );
+        }
         let mut widths = std::collections::BTreeSet::new();
         for matrix in all {
             let bits = match matrix.weights {
                 MatrixWeights::Q4_0 { .. } => 0,
                 MatrixWeights::Affine { bits, .. } => bits,
-                MatrixWeights::Mxfp4 { .. } => continue,
+                MatrixWeights::Mxfp4 { .. }
+                | MatrixWeights::Nvfp4 { .. }
+                | MatrixWeights::Bf16(_) => {
+                    continue;
+                }
             };
             widths.insert(bits);
             for tokens in 1..=q4_0_gemm::GEMV_MOST_TOKENS {
@@ -3341,9 +3838,44 @@ impl Gemma4Kernels {
         } else {
             None
         };
+        let nvfp4 = if nvfp4_program {
+            let (tokens, stages, row_tiles) = crate::engine::NVFP4_PIPELINED;
+            Some(Nvfp4Kernels {
+                decode: [
+                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, 1))?,
+                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, 4))?,
+                ],
+                tiled: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled(t))?,
+                deep: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_deep(t))?,
+                wide: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_wide(t))?,
+                pipelined: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined(
+                    t, tokens, stages, row_tiles,
+                ))?,
+                quantize: load(mxfp4_quantize::nvfp4_quantize_global_f32(t))?,
+            })
+        } else {
+            None
+        };
+        let bf16 = if blocks == ActivationBlocks::F32 {
+            Some(Bf16Kernels {
+                sliced: load(bf16_gemm::bf16_gemm_sliced(t))?,
+                sum: load(k_slices::sum_slices(t))?,
+                round: load(bf16_gemm::round_rows_bf16(t))?,
+                tiled: bf16_gemm::TiledBlock::ALL
+                    .iter()
+                    .map(|block| load(bf16_gemm::bf16_gemm_tiled(t, *block)))
+                    .collect::<R<_>>()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             blocks,
             mxfp4,
+            nvfp4,
+            bf16,
+            // an `f32` program quantises nothing here (its NVFP4 products quantise their own rows): the `Q8` build stands
+            // in, never launched
             quantize: load(if blocks == ActivationBlocks::Mxfp4 {
                 mxfp4_quantize::mxfp4_quantize_f32(t)
             } else {
@@ -3566,8 +4098,14 @@ fn buffer_sizes(
         floats(feed_forward),
         floats(feed_forward),
         floats(widths.per_layer),
-        widest_k * rows,
-        widest_k / 32 * 8 * rows,
+        // the codes hold an `f32` program's hidden-wide rows too (no Gemma 4 has a feed-forward under four times its
+        // hidden width, so none is priced more for it)
+        widest_k.max(4 * hidden) * rows,
+        // the records hold a `BF16` decode product's slices too (an `f32` program's: `k_slices`' partial sums of up to
+        // eight rows), so a start of few rows never refuses one
+        (widest_k / 32 * 8 * rows).max(u64::from(
+            k_slices::SLICE_PARTS_WIDTH * crate::stream::SLICED_DECODE_ROWS * 4,
+        )),
         hidden * rows,
         hidden / 256 * 4 * rows,
         hidden / 16 * 4 * rows,
@@ -3706,14 +4244,23 @@ pub(crate) fn gemma4_weight_sizes(
                 let values = n?.checked_mul(k?)?;
                 sizes.extend([values / 2, values / 32]);
             }
-            // a Quark release's word table, its `BF16` rows as the build allocates them
-            BF16_RESIDENT if source.name == "token_embd.weight" => {
+            // a ModelOpt release's NVFP4 matrix: its codes, half a byte a value, and an E4M3 scale byte a group of 16
+            NVFP4_RESIDENT => {
+                let [k, n] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
+                let values = n?.checked_mul(k?)?;
+                sizes.extend([values / 2, values / 16]);
+            }
+            // a release's word table or a layer matrix it keeps in 16 bits, its `BF16` rows as the build allocates them
+            BF16_RESIDENT => {
                 let [k, n] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
                 sizes.push(n?.checked_mul(k?)?.checked_mul(2)?);
             }
             GEMMA4_F32 | GEMMA4_BF16
                 if source.name == "rope_freqs.weight"
                     || source.name.ends_with(".layer_output_scale.weight") => {}
+            // an NVFP4 matrix's two scalars, read on the host
+            GEMMA4_F32
+                if source.name.ends_with(".scale") || source.name.ends_with(".input_scale") => {}
             GEMMA4_F32 => sizes.push(source.length),
             // a release's vector, widened to `f32` on the card
             GEMMA4_BF16 => sizes.push(source.length * 2),

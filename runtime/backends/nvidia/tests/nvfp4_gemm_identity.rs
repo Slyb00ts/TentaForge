@@ -49,8 +49,8 @@ const ROW_COUNTS: [usize; 21] = [
 ];
 
 /// **Every NVFP4 product kernel answers a row the same bytes, at every row count and alone** (the owner's rule
-/// for a kernel chosen by a pass's row count). For the feed-forward's two real shapes (`K` 5,120 into 17,408
-/// columns, 17,408 into 5,120) and a small shape whose columns are not whole 128-row tiles, over weights and
+/// for a kernel chosen by a pass's row count). For the feed-forward's real shapes (Qwen 3.8's `K` 5,120 into 17,408
+/// columns and 17,408 into 5,120, Gemma 4 31B's 5,376 into 21,504 and 21,504 into 5,376) and a small shape whose columns are not whole 128-row tiles, over weights and
 /// activations with random codes, saturated codes, zero scale bytes and the E4M3 `NaN` scale byte, and a tensor
 /// scale that is not a power of two: the tiled kernel's answer over 1,024 rows is the reference; at each row count
 /// of [`ROW_COUNTS`] every kernel that takes the shape answers the reference's first rows byte for byte; and rows
@@ -121,7 +121,13 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
     let most = *ROW_COUNTS.last().expect("a row count");
     let scale2 = 0.012_3_f32;
     let mut compared = 0_usize;
-    for (k, n) in [(5120_usize, 17_408_usize), (17_408, 5120), (1024, 208)] {
+    for (k, n) in [
+        (5120_usize, 17_408_usize),
+        (17_408, 5120),
+        (5376, 21_504),
+        (21_504, 5376),
+        (1024, 208),
+    ] {
         // codes: random nibbles, with runs of the saturated code (7 and its negative, 0xf)
         let mut codes = |len: usize| -> Vec<u8> {
             (0..len)
@@ -558,4 +564,184 @@ fn the_fused_feed_forward_equals_the_two_products_and_the_quantiser() {
         eprintln!("K {k} N {n}: the fused kernel equals the products and the quantiser");
     }
     eprintln!("{compared} passes compared");
+}
+
+/// **The NVFP4 quantiser and product answer the definition** (`tenta_numerics::nvfp4`, ADR-0012 amendment of
+/// 2026-12-11) at Gemma 4 31B's feed-forward contractions: `nvfp4_quantize_global_f32` writes the codes and scales
+/// `quantise` writes, byte for byte, under a release's global scales (one not a power of two) and under 1.0, where its
+/// bytes are `nvfp4_quantize_f32`'s too; and the tiled product (every product kernel answers its bytes,
+/// [`every_nvfp4_product_kernel_answers_a_row_the_same_bytes`]) under the tensor scale `weight_scale_2 * input_scale`
+/// is within `1e-5` of the terms' magnitudes of `product_reference`, the bound of the block-scaled MXFP4 product. The
+/// activations span sixteen binades a block and hold zero blocks and a `NaN`.
+///
+/// **Mutation.** Multiply by the global scale instead of dividing: the codes differ under every scale but 1.0.
+#[test]
+#[ignore = "opens card 0"]
+fn the_nvfp4_quantiser_and_product_answer_the_definition() {
+    use tenta_backend_nvidia::emitter::kernels::mxfp4_quantize as q;
+    use tenta_numerics::nvfp4;
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let (_a, global) = load(&card, q::nvfp4_quantize_global_f32(t));
+    let (_b, plain) = load(&card, q::nvfp4_quantize_f32(t));
+    let (_c, product) = load(&card, g::nvfp4_w4a4_gemm_tiled(t));
+    let mut state = 0xbb67_ae85_84ca_a73b_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let m = 48_usize;
+    let weight_global = 1.733_4e-4_f32;
+    for (k, n) in [(5376_usize, 21_504_usize), (21_504, 5376)] {
+        // activations: a binade a block from 2^-8 to 2^7, every eleventh block zero, one NaN
+        let mut x: Vec<f32> = (0..m * k)
+            .map(|i| {
+                let block = i / 16;
+                if block % 11 == 5 {
+                    return 0.0;
+                }
+                let unit = (next() >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                unit * f32::from_bits(((block % 16) as u32 + 119) << 23)
+            })
+            .collect();
+        x[3 * k + 77] = f32::NAN;
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xd = upload(&card, &x_bytes);
+        let (codes, scales) = (
+            card.alloc(m * k / 2).expect("codes"),
+            card.alloc(m * k / 16).expect("scales"),
+        );
+        let quantise_on = |function: &Function, input_global: Option<f32>| -> (Vec<u8>, Vec<u8>) {
+            let config = q::launch_config(k as u32, m as u32).expect("the quantiser's launch");
+            let mut args = vec![
+                Arg::Ptr(&xd),
+                Arg::Ptr(&codes),
+                Arg::Ptr(&scales),
+                Arg::U32(k as u32),
+                Arg::U32(m as u32),
+            ];
+            if let Some(value) = input_global {
+                args.push(Arg::U32(value.to_bits()));
+            }
+            function
+                .launch(
+                    config.grid,
+                    config.block,
+                    config.dynamic_shared_bytes,
+                    &args,
+                    None,
+                )
+                .expect("the launch");
+            card.synchronize().expect("the wait");
+            let (mut c, mut s) = (vec![0_u8; m * k / 2], vec![0_u8; m * k / 16]);
+            codes.read(&mut c).expect("read");
+            scales.read(&mut s).expect("read");
+            (c, s)
+        };
+        for input_global in [1.0_f32, 0.047_8, 0.351_190_48] {
+            let got = quantise_on(&global, Some(input_global));
+            let mut want = (vec![0_u8; m * k / 2], vec![0_u8; m * k / 16]);
+            nvfp4::quantise(&x, input_global, &mut want.0, &mut want.1);
+            assert!(
+                got == want,
+                "K {k}: the quantiser under {input_global} is not the definition's bytes"
+            );
+            if input_global == 1.0 {
+                assert!(
+                    quantise_on(&plain, None) == got,
+                    "K {k}: the quantiser under 1.0 is not nvfp4_quantize_f32's bytes"
+                );
+            }
+        }
+        // the product over the activations quantised under a release's scale
+        let input_global = 0.047_8_f32;
+        let (x_codes, x_scales) = quantise_on(&global, Some(input_global));
+        let w_codes: Vec<u8> = (0..n * k / 2).map(|_| (next() >> 33) as u8).collect();
+        let w_scales: Vec<u8> = (0..n * k / 16).map(|_| 20 + (next() % 60) as u8).collect();
+        let (wd, ws) = (
+            upload(&card, &g::tile_major_repack(&w_codes, n, k)),
+            upload(&card, &w_scales),
+        );
+        let (xc, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
+        let out = card.alloc(m * n * 4).expect("the output");
+        let config =
+            g::launch_config_tiled(k as u32, n as u32, m as u32).expect("the tiled launch");
+        product
+            .launch(
+                config.grid,
+                config.block,
+                config.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&wd),
+                    Arg::Ptr(&ws),
+                    Arg::Ptr(&xc),
+                    Arg::Ptr(&xs),
+                    Arg::Ptr(&out),
+                    Arg::U32(k as u32),
+                    Arg::U32(n as u32),
+                    Arg::U32(m as u32),
+                    Arg::U32((weight_global * input_global).to_bits()),
+                ],
+                None,
+            )
+            .expect("the launch");
+        card.synchronize().expect("the wait");
+        let mut host = vec![0_u8; m * n * 4];
+        out.read(&mut host).expect("read");
+        // a weight row as ggml blocks: four scale bytes, then the 32 code bytes of their four groups
+        let ggml_row = |column: usize| -> Vec<u8> {
+            let (codes, scales) = (
+                &w_codes[column * k / 2..(column + 1) * k / 2],
+                &w_scales[column * k / 16..(column + 1) * k / 16],
+            );
+            scales
+                .chunks_exact(4)
+                .zip(codes.chunks_exact(32))
+                .flat_map(|(s, c)| s.iter().chain(c).copied())
+                .collect()
+        };
+        let mut checked = 0_usize;
+        for row in 0..m {
+            let (row_codes, row_scales) = (
+                &x_codes[row * k / 2..(row + 1) * k / 2],
+                &x_scales[row * k / 16..(row + 1) * k / 16],
+            );
+            for column in (row % 7..n).step_by(97) {
+                let weights = ggml_row(column);
+                let exact = nvfp4::product_reference(
+                    &weights,
+                    weight_global,
+                    row_codes,
+                    row_scales,
+                    input_global,
+                );
+                let magnitude = nvfp4::product_magnitude(
+                    &weights,
+                    weight_global,
+                    row_codes,
+                    row_scales,
+                    input_global,
+                );
+                let at = (row * n + column) * 4;
+                let value = f64::from(f32::from_le_bytes(host[at..at + 4].try_into().unwrap()));
+                if exact.is_nan() {
+                    assert!(
+                        value.is_nan(),
+                        "K {k}: row {row} column {column} is {value}, not NaN"
+                    );
+                } else {
+                    assert!(
+                        (value - exact).abs() <= 1e-5 * magnitude + 1e-30,
+                        "K {k}: row {row} column {column} is {value}, exact {exact}, magnitude {magnitude}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        eprintln!(
+            "K {k} N {n}: the quantiser's bytes are the definition's; {checked} products within the bound"
+        );
+    }
 }

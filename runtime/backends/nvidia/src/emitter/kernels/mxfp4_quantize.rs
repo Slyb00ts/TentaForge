@@ -303,7 +303,18 @@ pub(crate) fn emit_e2m1_code(k: &mut KernelBuilder, v: Reg, block: &BlockScale) 
 /// # Errors
 /// Only a builder error.
 pub fn nvfp4_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    nvfp4_quantize(target, false)
+    nvfp4_quantize(target, false, false)
+}
+
+/// Builds `nvfp4_quantize_global_f32(x, x_data, x_scale, k, m, global)`: [`nvfp4_quantize_f32`] of `x / global`, each value
+/// divided by a release's static global scale (ModelOpt's `input_scale`) before its block is formed, one `div.rn.f32`, as
+/// `tenta_numerics::nvfp4::quantise` defines it (ADR-0012 amendment of 2026-12-11). At `global` 1.0 the division is exact
+/// and the bytes are [`nvfp4_quantize_f32`]'s. Launch: [`launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn nvfp4_quantize_global_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    nvfp4_quantize(target, false, true)
 }
 
 /// Builds `nvfp4_silu_quantize_f32`: [`nvfp4_quantize_f32`] of `silu(gate) * up`, as [`mxfp4_silu_quantize_f32`].
@@ -311,16 +322,16 @@ pub fn nvfp4_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn nvfp4_silu_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    nvfp4_quantize(target, true)
+    nvfp4_quantize(target, true, false)
 }
 
-fn nvfp4_quantize(target: Target, silu: bool) -> Result<PtxKernel, EmitError> {
+fn nvfp4_quantize(target: Target, silu: bool, global: bool) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(
         target,
-        if silu {
-            "nvfp4_silu_quantize_f32"
-        } else {
-            "nvfp4_quantize_f32"
+        match (silu, global) {
+            (true, _) => "nvfp4_silu_quantize_f32",
+            (false, true) => "nvfp4_quantize_global_f32",
+            (false, false) => "nvfp4_quantize_f32",
         },
     )?;
     k.exact_block([128, 1, 1])?;
@@ -331,8 +342,16 @@ fn nvfp4_quantize(target: Target, silu: bool) -> Result<PtxKernel, EmitError> {
     for name in ["k", "m"] {
         k.param(name, ArgKind::U32)?;
     }
+    if global {
+        k.param("global", ArgKind::F32)?;
+    }
     let x = k.ld_param(inputs[0])?;
     let up = if silu { Some(k.ld_param("up")?) } else { None };
+    let divisor = if global {
+        Some(k.ld_param("global")?)
+    } else {
+        None
+    };
     let (x_data, x_scale) = (k.ld_param("x_data")?, k.ld_param("x_scale")?);
     let (kk, m) = (k.ld_param("k")?, k.ld_param("m")?);
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
@@ -377,6 +396,9 @@ fn nvfp4_quantize(target: Target, silu: bool) -> Result<PtxKernel, EmitError> {
         k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {up};"));
         k.line(format!("ld.global.f32 {up_value}, [{addr}];"));
         v = super::elementwise::emit_silu_gate(&mut k, gate_value, up_value);
+    }
+    if let Some(divisor) = divisor {
+        k.line(format!("div.rn.f32 {v}, {v}, {divisor};"));
     }
 
     emit_block_quantize_nv(&mut k, v, lane, w, x_data, x_scale);

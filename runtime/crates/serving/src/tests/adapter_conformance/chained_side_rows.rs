@@ -289,6 +289,127 @@ fn a_chunk_run_reads_the_side_rows_of_the_chunks_after_it_ahead() {
     );
 }
 
+/// **A table whose row `r` is its index's bytes over and over**, recording the thread each read ran on: a payload equal
+/// to another names the same table rows in the same order.
+struct IndexedReads(std::sync::Arc<std::sync::Mutex<Vec<ThreadedRead>>>);
+
+impl tenta_ngram::TableRows for IndexedReads {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.0.lock().expect("the record").push((
+            std::thread::current().name().map(str::to_owned),
+            indices.len(),
+        ));
+        for (index, row) in indices.iter().zip(into.chunks_exact_mut(row_bytes)) {
+            for (at, byte) in row.iter_mut().enumerate() {
+                *byte = index.to_le_bytes()[at % 8];
+            }
+        }
+        Ok(())
+    }
+}
+
+/// **A prompt run nobody read ahead is cut at its head, and the two words stage the serial road's rows** (ABI 72
+/// beside ABI 78, `tenta_pool_runtime::side_rows::run_head`): an eight-chunk run offered with nothing read ahead runs
+/// its head's chunks alone, their rows read before the word, while the rest's rows are read on the reader thread; the
+/// rest's run then reads none of its own again. The two payloads, joined, are byte for byte the one payload the whole
+/// run stages on the serial road, and the seat's n-gram record stands at the prompt's end.
+///
+/// **Mutation caught.** No cut (`side_run_head` answering the whole run): the first word carries every chunk and its
+/// rows are all read on the loop; the rest not read ahead: the second run reads its rows on the loop; the rest read ahead
+/// over the committed record: refused, and read on the loop.
+#[test]
+fn a_run_nobody_read_ahead_is_cut_at_its_head_and_stages_the_serial_rows() {
+    let slot = RequestSlotId::new(0);
+    let (_fixture, mut executor) = side_reading(1, false, false);
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let side = side_rows_over(Box::new(IndexedReads(std::sync::Arc::clone(&reads))));
+    let heads = side.heads() as usize;
+    executor.set_side_rows_for_test(side);
+    executor.open_request(slot, false);
+    assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    let chunks: Vec<crate::execute::PrefillChunk> = (0_u64..8)
+        .map(|at| crate::execute::PrefillChunk {
+            slot,
+            first_position: 2 * at,
+            tokens: (2 * at..2 * at + 2).map(|p| (p % 7) as u32 + 1).collect(),
+            decides: at == 7,
+            prompt_end: 16,
+        })
+        .collect();
+    // a host that reads slowly beside its passes (the Apple GPU's share, 0.17): a fast one is never cut
+    executor.set_read_per_pass_for_test(0.25);
+    let head = tenta_pool_runtime::side_rows::run_head(&[2; 8], 0, Some(0.25));
+    assert!((2..8).contains(&head), "the run is cut: head {head}");
+    assert_eq!(
+        executor.prepare_chunk_run(&chunks, &[]).expect("the head"),
+        head,
+        "the head's chunks alone"
+    );
+    let first =
+        fixture::staged_side_rows(executor.workspace_model_for_test()).expect("the head's rows");
+    assert_eq!(executor.side_record_next(slot), Some(2 * head as u64));
+    for held in &chunks[..head] {
+        executor
+            .prefill(slot, &held.tokens, held.first_position, false)
+            .expect("the head's chunk taken");
+    }
+    assert_eq!(
+        executor
+            .prepare_chunk_run(&chunks[head..], &[])
+            .expect("the rest"),
+        8 - head,
+        "the rest, read ahead whole, is one word"
+    );
+    let second =
+        fixture::staged_side_rows(executor.workspace_model_for_test()).expect("the rest's rows");
+    assert_eq!(executor.side_record_next(slot), Some(16));
+    // the serial road: the whole run staged before one word
+    let mut serial = side_rows_over(Box::new(IndexedReads(std::sync::Arc::default())));
+    let keyed: Vec<Vec<SideRowKey>> = chunks
+        .iter()
+        .map(|chunk| {
+            chunk
+                .tokens
+                .iter()
+                .zip(chunk.first_position..)
+                .map(|(token, position)| SideRowKey {
+                    slot: slot.get(),
+                    token: *token,
+                    position,
+                })
+                .collect()
+        })
+        .collect();
+    let views: Vec<&[SideRowKey]> = keyed.iter().map(Vec::as_slice).collect();
+    let whole = serial.stage_run(&views).expect("the serial run");
+    let mut joined = first.bytes().to_vec();
+    joined.extend_from_slice(second.bytes());
+    assert_eq!(
+        joined,
+        whole.rows.bytes(),
+        "byte for byte the serial road's rows"
+    );
+    let mut keys = first.keys().to_vec();
+    keys.extend_from_slice(second.keys());
+    assert_eq!(keys, whole.rows.keys());
+    let threads: Vec<(bool, usize)> = reads
+        .lock()
+        .expect("the record")
+        .iter()
+        .map(|(name, rows)| (name.as_deref() == Some("side-rows-ahead"), *rows))
+        .collect();
+    assert_eq!(
+        threads,
+        vec![(false, 2 * head * heads), (true, 2 * (8 - head) * heads)],
+        "the head's rows before its word, the rest's on the reader, and nothing again"
+    );
+}
+
 /// **A model whose steps read side rows is verified only where its plan answered verify lanes** (group 22 beside ABI 78):
 /// the conforming fixture declares group 22 for its whole device and answers no `verify-lanes` row, so a side-reading
 /// model it serves does not speculate, while a plain model on it still verifies; a plan that answers lanes (NVIDIA's

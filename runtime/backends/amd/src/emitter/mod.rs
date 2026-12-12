@@ -1050,7 +1050,7 @@ pub struct CopyColumnsKernelIr {
 impl CopyColumnsKernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 32,
+        kernarg_bytes: 40,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {

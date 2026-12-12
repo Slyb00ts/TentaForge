@@ -7817,10 +7817,11 @@ fn admit_attention_residency(
 }
 
 /// **A window of columns of every row, compact** (`Program::CopyColumns`, OLMoE's split cache): `rows` rows of
-/// `own_row` bytes from rows `whole_row` bytes apart at `source` to rows `own_row` bytes apart at `destination`. It
-/// waits for whatever came before it.
+/// `own_row` bytes from rows `whole_row` bytes apart at `source` to rows `own_row` bytes apart, the first `split` of
+/// them at `destination` and the rest at `rest` from its row zero (a split of `rows` sends every row to
+/// `destination`). It waits for whatever came before it.
 fn copy_columns_dispatch(
-    destination: u64,
+    (destination, rest, split): (u64, u64, usize),
     source: u64,
     rows: usize,
     (own_row, whole_row): (usize, usize),
@@ -7829,12 +7830,14 @@ fn copy_columns_dispatch(
         program: Program::CopyColumns,
         barrier: true,
         workgroups: rows as u32,
-        // s8 the quads a row and s9 the source's row bytes, then s10 the destination's
+        // s8 the quads a row and s9 the source's row bytes, then s10 the destination's and s11 the split, then the
+        // second destination
         arguments: vec![
             (0, destination),
             (8, source),
             (16, (own_row / 16) as u64 | ((whole_row as u64) << 32)),
-            (24, own_row as u64),
+            (24, own_row as u64 | ((split as u64) << 32)),
+            (32, rest),
         ],
     }
 }
@@ -21221,22 +21224,19 @@ impl ScheduleEngine {
                 // **With no per-head norm the query projection writes the query staging itself**: a
                 // plain query's heads stand one after another in both, and the norm was the copy.
                 // **A routed card of a split attention projects its query and its key whole** (OLMoE's split
-                // cache): each is normed over the whole projection, so the whole query lands in the attended
-                // rows' buffer (written only by the attention, after its heads are taken) and the whole key in
-                // the query's, and the card takes its own heads' columns of both, compact, once they are normed.
+                // cache): each is normed over the whole projection, so the whole query and then the whole key land
+                // one after the other in the head scratch (`mixed`, two query rows a pass row, which no routed road
+                // else writes here), and one column copy takes the card's own heads of both, compact, once they are
+                // normed.
                 let routed_split = self.attention.routed() && split_attention.is_some();
-                let query_target = if routed_split {
-                    work.core.attended.va()
-                } else if self.form.head_norms {
+                let whole_keys =
+                    work.mixed.va() + (count * shape.query_heads * shape.head_dim * 4) as u64;
+                let query_target = if routed_split || self.form.head_norms {
                     work.mixed.va()
                 } else {
                     work.core.query.va()
                 };
-                let key_target = if routed_split {
-                    work.core.query.va()
-                } else {
-                    key_stage
-                };
+                let key_target = if routed_split { whole_keys } else { key_stage };
                 if let Some(query) = layer.query.as_ref() {
                     quantize_rows(
                         &mut plan,
@@ -21402,23 +21402,18 @@ impl ScheduleEngine {
                         shape.kv_heads * shape.head_dim,
                         false,
                     ));
-                    // a split card's own heads, compact: the key first, out of the query's buffer the query then
-                    // takes back
+                    // a split card's own heads of both, compact, in one copy: the query's rows, then the key's
+                    // (the whole key stands right after the whole query, at the same row width)
                     if let (true, Some((_, heads))) = (routed_split, split_attention) {
                         let whole_row = shape.kv_heads * shape.head_dim * 4;
                         let own_row = heads_kv * shape.head_dim * 4;
                         let first = heads.first_query * shape.head_dim * 4;
-                        for (destination, source) in [
-                            (key_stage, work.core.query.va()),
-                            (work.core.query.va(), work.core.attended.va()),
-                        ] {
-                            plan.push(copy_columns_dispatch(
-                                destination,
-                                source + first as u64,
-                                count,
-                                (own_row, whole_row),
-                            ));
-                        }
+                        plan.push(copy_columns_dispatch(
+                            (work.core.query.va(), key_stage, count),
+                            query_target + first as u64,
+                            2 * count,
+                            (own_row, whole_row),
+                        ));
                     }
                 }
                 // **A grid card's slice** (ADR-0049 S24-8): its key-head group's heads are attended
@@ -34237,6 +34232,13 @@ mod attention_residency_tests {
                                 held,
                             )
                         };
+                        // a cut that would keep the cache whole on a rank is refused by name (the owner's rule)
+                        if !split {
+                            let refusal = admit(cut, (held, slices))
+                                .expect_err("a group's cache whole on a rank");
+                            assert!(refusal.to_string().contains("never whole"), "{refusal}");
+                            continue;
+                        }
                         assert!(admit(cut, (held, slices)).is_ok());
                         let refusal = admit((!split).into(), (held, slices))
                             .expect_err("a split the host did not charge");
@@ -34262,16 +34264,16 @@ mod attention_residency_tests {
         }
     }
 
-    /// **An attention-only model of this engine keeps its attention whole on both sides** (ADR-0049
-    /// S24-7b review M1): Qwen3-4B's and Qwen3-Reranker 4B's shape — thirty-two query heads of 128
-    /// over eight key heads, a width of 2,560, no recurrence — is the dense engine's head geometry,
-    /// but this engine runs it, and its cut has no split program for it. The residency rule reads
-    /// the engine off the facts, so the host charges the whole attention its cut keeps, the
-    /// placement words keep the whole block and the cut's own admission passes for every group.
+    /// **An attention-only model of this engine is refused as a group on both sides** (ADR-0049
+    /// S24-7b review M1; the owner's rule that a group's cache is never whole on a rank): Qwen3-4B's
+    /// and Qwen3-Reranker 4B's shape — thirty-two query heads of 128 over eight key heads, a width of
+    /// 2,560, no recurrence — is the dense engine's head geometry, but this engine runs it, and its
+    /// cut has no split program for it. The residency rule reads the engine off the facts, so the
+    /// host finds the attention whole and the cut's own admission refuses every group by name.
     ///
     /// **Mutation caught:** the residency rule choosing the dense engine's shares by the absence of
-    /// a recurrence (every tensor-parallel span of such a model refused at the cut, its ledger
-    /// undercounting the whole cache past a pair).
+    /// a recurrence (the dense engine's split charged where this cut keeps the attention whole), or
+    /// the cut serving the whole cache on every rank.
     #[test]
     fn an_attention_only_model_keeps_its_attention_whole_on_both_sides() {
         let shape = ModelShape {
@@ -34310,19 +34312,20 @@ mod attention_residency_tests {
             assert!(!split, "{ranks}");
             for rank in 0..ranks {
                 let group = crate::kernels::group::TensorRank::new(rank, ranks).unwrap();
+                let refusal = admit_attention_residency(
+                    &shape,
+                    &NO_RECURRENCE,
+                    group,
+                    RecurrentCache::Half,
+                    false,
+                    false,
+                    split.into(),
+                    (cached_key_heads(&shape, Some(group), split).unwrap(), 1),
+                )
+                .expect_err("a group with its cache whole on every card");
                 assert!(
-                    admit_attention_residency(
-                        &shape,
-                        &NO_RECURRENCE,
-                        group,
-                        RecurrentCache::Half,
-                        false,
-                        false,
-                        split.into(),
-                        (cached_key_heads(&shape, Some(group), split).unwrap(), 1),
-                    )
-                    .is_ok(),
-                    "rank {rank} of {ranks}"
+                    refusal.to_string().contains("never whole"),
+                    "rank {rank} of {ranks}: {refusal}"
                 );
             }
         }

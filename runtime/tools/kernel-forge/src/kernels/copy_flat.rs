@@ -124,24 +124,34 @@ pub fn write_list() -> String {
 
 /// **A window of columns of every row** (OLMoE's split cache on a tensor group): workgroup `r` copies `s8` quads of
 /// sixteen bytes from row `r` of the source (`s[6:7] + r · s9`) to row `r` of the destination (`s[4:5] + r · s10`),
-/// a thread a quad, at most [`THREADS`] a row. It reduces nothing: a card takes its key heads' columns of a whole
-/// normalized query and key row, compact, as the heads it attends.
+/// a thread a quad, at most [`THREADS`] a row. The rows from `s11` on go to a second destination, `s[12:13]`, from its
+/// row zero, so one dispatch takes a query's and a key's columns out of two whole rows standing one after the other.
+/// It reduces nothing: a card takes its key heads' columns of a whole normalized query and key row, compact, as the
+/// heads it attends.
 pub fn write_columns() -> String {
     let mut out = Source::new(
         "copy_columns_gfx1201_v1.s",
-        "Project-owned gfx1201 column copy: a workgroup a row, a thread a dwordx4 quad of the row's window, the source and destination rows at strides of their own, so a tensor group's card takes its heads' columns of a whole row compact.",
+        "Project-owned gfx1201 column copy: a workgroup a row, a thread a dwordx4 quad of the row's window, the source and destination rows at strides of their own, the rows past a split to a second destination, so a tensor group's card takes its heads' columns of a whole query and key row compact in one dispatch.",
     );
-    out.comment("s[4:5] destination, s[6:7] source, s8 quads a row, s9 source row bytes, s10 destination row bytes");
+    out.comment("s[4:5] destination, s[6:7] source, s8 quads a row, s9 source row bytes, s10 destination row bytes,");
+    out.comment("s11 the first row of the second destination, s[12:13] the second destination");
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_load_dwordx2 s[12:13], s[0:1], 0x20");
     out.line("s_waitcnt lgkmcnt(0)");
     out.comment("the workgroup identifier this dispatch put in ttmp9: the row");
-    out.line("s_mov_b32 s12, ttmp9");
+    out.line("s_mov_b32 s16, ttmp9");
+    out.line("s_mul_i32 s14, s16, s9");
+    out.comment("a row past the split lands in the second destination, at its own row there");
+    out.line("s_cmp_ge_u32 s16, s11");
+    out.line("s_cbranch_scc0 .Lfirst");
+    out.line("s_sub_u32 s16, s16, s11");
+    out.line("s_mov_b64 s[4:5], s[12:13]");
+    out.label(".Lfirst");
+    out.line("s_mul_i32 s15, s16, s10");
     out.line("v_cmp_gt_u32 vcc_lo, s8, v0");
-    out.line("s_and_saveexec_b32 s13, vcc_lo");
+    out.line("s_and_saveexec_b32 s17, vcc_lo");
     out.line("s_cbranch_execz .Ldone");
-    out.line("s_mul_i32 s14, s12, s9");
-    out.line("s_mul_i32 s15, s12, s10");
     out.line(&format!(
         "v_lshlrev_b32 v1, {}, v0",
         BYTES_PER_QUAD.trailing_zeros()
