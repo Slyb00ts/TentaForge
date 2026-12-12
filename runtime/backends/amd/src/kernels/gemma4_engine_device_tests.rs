@@ -239,6 +239,8 @@ impl Image {
                 table: table
                     .as_ref()
                     .map(|pages| (pages.va(), pages.size() as u64)),
+                on_card: u64::MAX,
+                stage: None,
             },
             &self.constants,
             size.positions,
@@ -1302,6 +1304,8 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
             card: card_arena.va(),
             card_bytes: card_arena.size() as u64,
             table: Some((short.va(), short.size() as u64)),
+            on_card: u64::MAX,
+            stage: None,
         },
         &image.constants,
         POOL.positions,
@@ -1401,10 +1405,13 @@ fn the_dense_engines_pool_cut_holds_gemma4s_rows_with_the_test_pools_bits() {
 /// cuts the engine's one pool over the model's rows, places the weights arena (whole on the card, and with the
 /// per-layer token table alone in host memory under a card ask that ends where the table begins), and its step over
 /// the engine's own seats and block table answers the bits of the program over the test pool, prompts and decodes of
-/// two seats in one pass; a card ask that leaves more than the table off the card is refused by name.
+/// two seats in one pass; and so does a card ask that leaves layers past the card (slice 5's host tier): 2 MiB short of
+/// the table, and half the head before it, whose later layers the prompt pass (103 rows) copies to the staging slot and
+/// the decode passes (2 rows) read in place.
 ///
 /// Fails on: a row the engine's road maps differently from the test pool's (a seat's table row, the arenas' rows),
-/// the table's host part read from the wrong address, or a split past the table taken.
+/// the table's host part read from the wrong address, a staged layer read at the wrong place in its slot or the slot
+/// read for a layer it does not hold.
 #[test]
 #[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file"]
 fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
@@ -1469,14 +1476,31 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
             crate::kernels::catalogue::CacheStreams::HALF,
         )
     };
+    // (the arena whole on the card; its table alone in host memory; and its tail past the card's 2 MiB short of the
+    // table, the last layers' planes and the table read over the bus: slice 5's host tier)
+    // and the card holding half the head before the table, its later layers copied to the staging slot once a pass
+    let tail = part.offset - 2 * 1024 * 1024;
+    let half = (part.offset / 2) & !(2 * 1024 * 1024 - 1);
     for (on_card, table_in_host) in [
         (WeightsOnCard::Whole, false),
         (WeightsOnCard::AtMost(part.offset), true),
+        (WeightsOnCard::AtMost(tail), true),
+        (WeightsOnCard::AtMost(half), true),
     ] {
         let mut engine = dense(on_card).expect("the dense engine");
         let placed = engine.placement().expect("the placement").0;
-        // the split placement puts the table in host memory and nothing else: the card part ends at its offset
-        if table_in_host {
+        // the split placement puts the table in host memory and nothing else: the card part ends at its offset; the
+        // tail's, the table and the planes before it past the card's part
+        if on_card == WeightsOnCard::AtMost(tail) || on_card == WeightsOnCard::AtMost(half) {
+            let WeightsOnCard::AtMost(at_most) = on_card else {
+                unreachable!()
+            };
+            assert!(placed.weights_on_card() <= at_most, "{placed:?}");
+            assert!(
+                placed.weights_in_host() > image.weights.len() as u64 - part.offset,
+                "{placed:?}"
+            );
+        } else if table_in_host {
             assert!(placed.weights_in_host() > 0, "{placed:?}");
             assert_eq!(placed.weights_on_card(), part.offset, "{placed:?}");
         } else {
@@ -1605,16 +1629,6 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
             .expect("the seat's first position")[0]
             .is_some()
     );
-    drop(engine);
-    match dense(WeightsOnCard::AtMost(part.offset - 2 * 1024 * 1024)) {
-        Ok(_) => panic!("weights split past the table were taken"),
-        Err(refusal) => assert!(
-            refusal
-                .to_string()
-                .contains(crate::kernels::chunk::gemma4_program::GEMMA4_SPLIT_WEIGHTS_REFUSED),
-            "{refusal}"
-        ),
-    }
 }
 
 /// **The device's and the host's time of each phase of the cells** (`--diagnostics gpu-stamps`; diagnostic, never a

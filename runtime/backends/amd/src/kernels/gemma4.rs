@@ -255,9 +255,9 @@ impl Plane {
 /// place on the card**, once,
 /// as the engine is made over the weights the file wrote row-major: each run of whole groups copied into `scratch` in
 /// the interleaved layout and back as it lies, by loads and stores alone (`gemma4-interleave`), as many groups a run as
-/// `scratch` holds. The planes lie on the card (the engine refuses any other placement, and the program's arena is the
-/// card's whole: `GEMMA4_SPLIT_WEIGHTS_REFUSED` refuses a streamed or split one, so no road writes these planes after
-/// this). Answers the planes and bytes laid out.
+/// `scratch` holds. The planes lie in the arena's one address range, on the card or in its host piece, where the card
+/// lays them out over the bus (`GEMMA4_STREAMED_WEIGHTS_REFUSED` refuses a streamed arena, whose slots a road would write
+/// after this, so no road writes these planes after this). Answers the planes and bytes laid out.
 fn interleave_planes(
     runner: &mut WhisperRunner<Gemma4Kernel>,
     card: u64,
@@ -386,11 +386,91 @@ struct PerLayerInput {
 /// (registered user pages, or the host piece of the dense engine's split arena: the gather reads a token's row over
 /// the bus), or `None` where the arena is whole on the card. The caller owns the memory (the dense engine's
 /// `WeightArena`) and keeps it while the engine lives.
+///
+/// `on_card` is the bytes of the arena from `card` that lie in the card's own memory (the arena's bytes where it is
+/// whole there): past them the split arena's host piece holds the rest in the same address range. `stage` is the card
+/// slot a layer whose planes reach past `on_card` is copied into once a pass ([`gemma4_layer_spans`]), its address and
+/// bytes, or `None` where every layer is on the card or the layers past it are read over the bus in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gemma4Weights {
     pub(crate) card: u64,
     pub(crate) card_bytes: u64,
     pub(crate) table: Option<(u64, u64)>,
+    pub(crate) on_card: u64,
+    pub(crate) stage: Option<(u64, u64)>,
+}
+
+/// **Every layer's span of the weights arena** (slice 5's staging, 2026-12-12): the first byte and the end of the sources
+/// named `blk.<layer>.` in the weights span, a layer's planes lying together in the image (`tenta_execution_artifact`'s
+/// constructor order), each widened to whole copy quads; `None` for a layer with no source there.
+pub(crate) fn gemma4_layer_spans(
+    metadata: &ResidentMetadata,
+    layers: usize,
+) -> Vec<Option<(u64, u64)>> {
+    let quad = COPY_QUAD_BYTES as u64;
+    (0..layers)
+        .map(|layer| {
+            let prefix = format!("blk.{layer}.");
+            metadata
+                .sources
+                .iter()
+                .filter(|source| {
+                    source.destination_span == 0
+                        && source.destination_length > 0
+                        && source.name.starts_with(&prefix)
+                })
+                .fold(None, |span: Option<(u64, u64)>, source| {
+                    let (first, end) = (
+                        source.destination_offset,
+                        source.destination_offset + source.destination_length,
+                    );
+                    Some(span.map_or((first, end), |(lo, hi)| (lo.min(first), hi.max(end))))
+                })
+                .map(|(lo, hi)| (lo / quad * quad, hi.div_ceil(quad) * quad))
+        })
+        .collect()
+}
+
+/// **The card slot one staged layer is copied into**: the widest layer span ([`gemma4_layer_spans`]) in whole pages, so
+/// any layer the fit leaves past the card fits it.
+pub(crate) fn gemma4_stage_bytes(metadata: &ResidentMetadata) -> u64 {
+    // (the layers the image names: one past the highest `blk.<layer>.`)
+    let layers = metadata
+        .sources
+        .iter()
+        .filter_map(|source| {
+            source
+                .name
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|layer| layer.parse::<usize>().ok())
+        })
+        .max()
+        .map_or(0, |last| last + 1);
+    gemma4_layer_spans(metadata, layers)
+        .into_iter()
+        .flatten()
+        .map(|(lo, hi)| hi - lo)
+        .max()
+        .unwrap_or(0)
+        .next_multiple_of(crate::memory::PAGE_BYTES)
+}
+
+/// **The rows past which a pass copies its staged layers to the slot** (slice 5's staging, measured on the 8-bit 31B
+/// on one R9700 at `--weights-on-card 22GiB`, 2026-12-12): a pass of up to one product tile's sixteen rows reads each
+/// plane once in place, so a copy only adds a read (one client's decode 1.71 against 1.95 tokens a second staged), while
+/// a prompt pass's tiles read a host plane once each (2K's prompt 343 against 258 t/s staged). Only the address a
+/// product reads changes, never a bit.
+const GEMMA4_STAGE_ROWS: usize = 16;
+
+/// **A layer's planes copied to the card once a pass** (slice 5's staging): the slot, the span of every layer whose
+/// planes reach past what the card holds, and the span the slot holds while that layer's products run.
+#[derive(Debug)]
+struct Staging {
+    slot: u64,
+    bytes: u64,
+    spans: Vec<Option<(u64, u64)>>,
+    current: Option<(u64, u64)>,
 }
 
 /// **The caller's key/value pool, as the programs read it**: one key arena and one value arena a lane's slot
@@ -1012,6 +1092,8 @@ pub(crate) fn dense_entry(dispatch: &Dispatch) -> io::Result<(Gemma4Kernel, Vec<
 pub(crate) struct Gemma4Engine {
     runner: WhisperRunner<Gemma4Kernel>,
     weights: Gemma4Weights,
+    /// The staged layers' slot and spans, `None` where no layer is staged.
+    staging: Option<Staging>,
     /// The per-layer input, `None` for a model that has none.
     per_layer_input: Option<PerLayerInput>,
     constants: MemoryBuffer,
@@ -2973,9 +3055,36 @@ impl Gemma4Engine {
             })
             .transpose()?;
         let tile_at = scratch.tile.va();
+        // **the layers past the card copied to its slot once a pass** (slice 5's staging): a layer whose planes reach past
+        // the card's part, its span, held to the slot (the FP8 prompt keys its references by a plane's arena address, so
+        // it reads such a layer in place, and is never given a slot)
+        let staging = match weights.stage {
+            Some((slot, bytes)) => {
+                let spans: Vec<Option<(u64, u64)>> = gemma4_layer_spans(metadata, layers.len())
+                    .into_iter()
+                    .map(|span| span.filter(|(_, hi)| *hi > weights.on_card))
+                    .collect();
+                if spans.iter().flatten().any(|(lo, hi)| hi - lo > bytes) {
+                    return Err(invalid("a Gemma 4 layer wider than its staging slot"));
+                }
+                eprintln!(
+                    "tenta-backend-amd gemma4_staged layers={} slot_bytes={bytes} bytes_a_pass={}",
+                    spans.iter().flatten().count(),
+                    spans.iter().flatten().map(|(lo, hi)| hi - lo).sum::<u64>()
+                );
+                Some(Staging {
+                    slot,
+                    bytes,
+                    spans,
+                    current: None,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             runner,
             weights,
+            staging,
             per_layer_input,
             constants: on_card,
             figures,
@@ -4239,7 +4348,7 @@ impl Gemma4Engine {
         let folded = std::mem::take(&mut self.tile_quantized);
         let written = std::mem::take(&mut self.fp8_codes_written);
         let dense = plane.dense();
-        let weights = self.weights.card + plane.offset;
+        let weights = self.plane_address(plane.offset);
         if let Some(tokens) = self.fp8_tokens(rows)
             && let Some(dispatches) = self.fp8_product(plane, weights, out, written, tokens)?
         {
@@ -5210,6 +5319,63 @@ impl Gemma4Engine {
         Ok(answered)
     }
 
+    /// **Where a plane at arena offset `offset` is read**: in the staging slot while the layer that holds it is staged
+    /// ([`Self::stage_layer`]), else at its arena address (on the card, or in the arena's host piece over the bus).
+    fn plane_address(&self, offset: u64) -> u64 {
+        match self.staging.as_ref().and_then(|staging| {
+            staging
+                .current
+                .filter(|(lo, hi)| (*lo..*hi).contains(&offset))
+                .map(|(lo, _)| staging.slot + (offset - lo))
+        }) {
+            Some(staged) => staged,
+            None => self.weights.card + offset,
+        }
+    }
+
+    /// **Copies layer `ordinal`'s span into the staging slot** where it reaches past the card (one flat copy behind the
+    /// dispatch before it, as every Gemma 4 dispatch is, so the layer before has read the slot), and names it the slot's;
+    /// a layer on the card names none. The bytes are the arena's as written, so every product reads the bits it read in
+    /// place.
+    fn stage_layer(&mut self, ordinal: usize, rows: usize) -> io::Result<()> {
+        let Some(staging) = self.staging.as_mut() else {
+            return Ok(());
+        };
+        // (a pass of one tile's rows reads its layers in place: [`GEMMA4_STAGE_ROWS`])
+        if rows <= GEMMA4_STAGE_ROWS {
+            staging.current = None;
+            return Ok(());
+        }
+        // (a layer on the card names no span; a layer the slot already holds, the only staged one of a pass, is not
+        // copied again)
+        let (lo, hi) = match staging.spans.get(ordinal).copied().flatten() {
+            None => {
+                staging.current = None;
+                return Ok(());
+            }
+            Some(span) if staging.current == Some(span) => return Ok(()),
+            Some(span) => span,
+        };
+        let (slot, bytes) = (staging.slot, staging.bytes);
+        if hi - lo > bytes {
+            return Err(invalid("a Gemma 4 layer wider than its staging slot"));
+        }
+        staging.current = None;
+        let quads = (hi - lo) / COPY_QUAD_BYTES as u64;
+        let source = self.weights.card + lo;
+        self.state_plain(&[source], &[slot]);
+        self.dense(&Dispatch {
+            program: Program::CopyFlat,
+            barrier: true,
+            workgroups: quads.div_ceil(COPY_QUADS_PER_WORKGROUP as u64) as u32,
+            arguments: vec![(0, slot), (8, source), (16, quads)],
+        })?;
+        if let Some(staging) = self.staging.as_mut() {
+            staging.current = Some((lo, hi));
+        }
+        Ok(())
+    }
+
     /// **One layer** over `rows` rows of `state` and their per-layer inputs, the row table of the `half`'th
     /// rows (the wave's, or the rows read past the skip). Where `normed_in`, the layer before already wrote this
     /// layer's attention norm and its tile; where `chain` names the next layer's attention norm weight, this layer's
@@ -5226,6 +5392,7 @@ impl Gemma4Engine {
         normed_in: bool,
         chain: Option<(u64, Plane)>,
     ) -> io::Result<()> {
+        self.stage_layer(ordinal, rows)?;
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
         let width = self.layers.len() * per_layer;

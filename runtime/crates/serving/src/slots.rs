@@ -303,6 +303,38 @@ impl<'lanes> PoolBlocks<'lanes> {
             .saturating_sub(whole)
     }
 
+    /// **The bytes the smallest pool of a pool laid out by lanes keeps past the smallest cache's whole blocks** (the
+    /// coordinator's ruling of 2026-12-12, Gemma 4 31B's 8-bit release on one R9700: the floor's lone request reached two
+    /// prompt chunks, so the split kept 28.5 GB of weights on the card, left a pool of 517 lane blocks and refused every
+    /// request, a 2K prompt among them): one lone request reaching `reach` positions where the plan names one, else
+    /// [`RING_FLOOR_PROMPT_POSITIONS`] and the chunk's padding and the top-up quantum
+    /// ([`ring_floor_reach`]), counted as the device promises it (every sliding lane's ring at its bound for the word, every
+    /// full lane its reach) in whole extents of `extent` blocks, less the whole blocks of `counted` positions the
+    /// smallest cache already holds, at a lane block's bytes; never past the pool's own reach, `most_pool_bytes` (ABI 74;
+    /// zero no bound), less those whole blocks' bytes. Zero for a pool of one lane, whose split is what it was.
+    #[must_use]
+    pub fn ring_floor_past_whole(
+        &self,
+        reach: Option<usize>,
+        (chunk, counted): (usize, usize),
+        extent: u64,
+        whole_block_bytes: u64,
+        most_pool_bytes: u64,
+    ) -> u64 {
+        if self.lanes.is_none() {
+            return 0;
+        }
+        let past = self
+            .floor_past_whole(reach.unwrap_or(ring_floor_reach(chunk)), counted, extent)
+            .saturating_mul(self.block_bytes(whole_block_bytes));
+        if most_pool_bytes == 0 {
+            return past;
+        }
+        let whole = (counted.div_ceil(self.block_positions.max(1)) as u64)
+            .saturating_mul(whole_block_bytes);
+        past.min(most_pool_bytes.saturating_sub(whole))
+    }
+
     /// **The bytes one of this count's blocks costs**, of a whole-position block's `whole_block_bytes`: a lane's share,
     /// `1 / L` of it (a model's lanes are cut to one width of rows, `KvRows::lanes`).
     #[must_use]
@@ -312,6 +344,20 @@ impl<'lanes> PoolBlocks<'lanes> {
                 .lanes
                 .map_or(1, |(lanes, _)| lanes.lanes().len().max(1) as u64)
     }
+}
+
+/// **The prompt a pool laid out by lanes keeps room for at its smallest** (the coordinator's ruling of 2026-12-12): a
+/// lone request of a 2K prompt, so a start whose weights leave the card still answers one (its rings stay on the card,
+/// so the smallest cache's two chunks of whole blocks hold no ring a prompt of more than one word needs).
+pub const RING_FLOOR_PROMPT_POSITIONS: usize = 2_048;
+
+/// **The positions the ring floor's lone request reaches** ([`PoolBlocks::ring_floor_past_whole`]): its prompt
+/// ([`RING_FLOOR_PROMPT_POSITIONS`]), the prompt chunk's padding and the top-up quantum, as admission promises them.
+#[must_use]
+pub const fn ring_floor_reach(chunk: usize) -> usize {
+    RING_FLOOR_PROMPT_POSITIONS
+        .saturating_add(chunk)
+        .saturating_add(crate::execute::TOP_UP_QUANTUM)
 }
 
 /// **The prompt words a pool of ring lanes may be cut for** (`tenta_pool_runtime::RING_PROMPT_WORDS`), widest first.
@@ -517,8 +563,8 @@ pub fn fit_slots(
 mod tests {
     use super::{
         PoolBlocks, REFERENCE_CHUNK, RING_PROMPT_WORDS, RingWord, SLOT_CEILING, SlotStop,
-        fit_slots, rank_lanes, reference_blocks, reserve_positions, ring_prompt_word,
-        table_block_positions,
+        fit_slots, rank_lanes, reference_blocks, reserve_positions, ring_floor_reach,
+        ring_prompt_word, table_block_positions,
     };
 
     /// A card of `room` blocks where each slot costs `per_slot` blocks of working set.
@@ -1006,6 +1052,57 @@ mod tests {
         // (a counted exception's seat, one cut of the engine's 256 grid and its padding: `placement::smallest_promise_blocks`'
         // 32 whole blocks)
         assert_eq!(laned.request_of_whole_blocks(32), 352);
+    }
+
+    /// **The smallest pool of a ring model holds one lone 2K prompt** (the coordinator's ruling of 2026-12-12, Gemma 4 31B's
+    /// 8-bit release on one R9700, whose split left 517 lane blocks and refused every request): at AMD's prompt word and
+    /// chunk of 256 the floor's request reaches 2,048 positions, a chunk's padding and the 256-position quantum (2,560):
+    /// 160 full-lane blocks and ten rings at their bound for the word (81 each), 970 lane blocks, of which the smallest
+    /// cache's two chunks of whole blocks (32, 352 lane blocks) are already counted, so 618 lane blocks past them, at a
+    /// lane block's bytes; a reach the plan names is that reach's; the pool's own reach caps it; and a pool of one lane
+    /// (every model that is not Gemma 4) keeps nothing past its whole blocks, so its split does not move.
+    ///
+    /// **Mutation caught:** the floor's request at two chunks again (a 2K prompt's rings and full lane uncounted), the cap
+    /// of `most_pool_bytes` dropped or taken over the whole blocks too, or a pool of one lane given a floor.
+    #[test]
+    fn a_ring_models_smallest_pool_holds_one_lone_2k_prompt() {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .nth(3)
+            .expect("31B");
+        let lanes = tenta_pool_runtime::KvRows::of(&shape)
+            .expect("its rows")
+            .lanes();
+        let laned = PoolBlocks::new(16, Some((&lanes, 256)));
+        assert_eq!(ring_floor_reach(256), 2_560);
+        assert_eq!(laned.request(2_560), 160 + 10 * 81);
+        let lane_bytes = 1_310_720_u64;
+        let whole = 11 * lane_bytes;
+        assert_eq!(
+            laned.ring_floor_past_whole(None, (256, 512), 1, whole, 0),
+            (970 - 352) * lane_bytes
+        );
+        // (where the plan names a reach, that reach's request: a whole window of 34,816 positions)
+        assert_eq!(
+            laned.ring_floor_past_whole(Some(34_816), (256, 512), 1, whole, 0),
+            (2_176 + 810 - 352) * lane_bytes
+        );
+        // (never past the pool's own reach, less the whole blocks the smallest cache holds)
+        assert_eq!(
+            laned.ring_floor_past_whole(None, (256, 512), 1, whole, 32 * whole + 100 * lane_bytes),
+            100 * lane_bytes
+        );
+        // (a pool of one lane: nothing past its whole blocks, whatever the reach)
+        let plain = PoolBlocks::new(16, None);
+        assert_eq!(
+            plain.ring_floor_past_whole(None, (256, 512), 1, whole, 0),
+            0
+        );
+        assert_eq!(
+            plain.ring_floor_past_whole(Some(34_816), (256, 512), 256, whole, 0),
+            0
+        );
     }
 
     /// **A ring pool's prompt word is the widest whose plan holds the whole window, else the narrowest** (the 31B on one

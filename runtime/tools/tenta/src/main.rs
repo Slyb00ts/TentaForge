@@ -6357,10 +6357,11 @@ fn smallest_pool_bytes(
 
 /// **The bytes the smallest pool of a model laid out by `lanes` keeps past the smallest cache's whole blocks**: the floor's
 /// one request (`reach` positions where given, the whole served window while a prompt word is weighed,
-/// [`PlanNeed::lane_reach`]; else one prompt chunk and its padding, the reach `smallest_cache_of_reports` counts, `2 x`
-/// the chunk) in lane blocks as the device promises it (each ring at its bound for the prompt word, the chunk) and
-/// rounded up to the device's `extent`, less the smallest cache's own whole blocks of that chunk and its padding
-/// ([`tenta_serving::slots::PoolBlocks::floor_past_whole`]), at a lane block's bytes. Zero for a pool of one lane.
+/// [`PlanNeed::lane_reach`]; else a lone 2K prompt with its padding and quantum,
+/// [`tenta_serving::slots::ring_floor_reach`]) in lane blocks as the device promises it (each ring at its bound for the
+/// prompt word, the chunk) and rounded up to the device's `extent`, less the smallest cache's own whole blocks of one
+/// chunk and its padding, at a lane block's bytes, never past the pool's reach
+/// ([`tenta_serving::slots::PoolBlocks::ring_floor_past_whole`]). Zero for a pool of one lane.
 fn lane_floor_beside(
     blocks: &tenta_serving::plugin::KvBlockBytesRepr,
     window: crate::backend::ReportedWindow,
@@ -6380,9 +6381,13 @@ fn lane_floor_beside(
         .saturating_add(blocks.value_bytes_per_block)
         .saturating_mul(blocks.cache_layers);
     let counted = window.prefill_chunk().saturating_mul(2);
-    count
-        .floor_past_whole(reach.unwrap_or(counted), counted, extent)
-        .saturating_mul(count.block_bytes(whole_block))
+    count.ring_floor_past_whole(
+        reach,
+        (window.prefill_chunk(), counted),
+        extent,
+        whole_block,
+        blocks.most_pool_bytes,
+    )
 }
 
 /// **The widest window below `declared` positions, in whole prompt chunks of `chunk`, whose plan holds** (`plans`): a

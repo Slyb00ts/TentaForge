@@ -21,6 +21,11 @@ pub(crate) struct Gemma4Part {
     pub(super) metadata: ResidentMetadata,
     /// Where the per-layer token table's part begins and whether it lies in host memory.
     pub(super) table_part: (u64, bool),
+    /// **The arena's bytes the card holds** (from its first byte): past them its host piece holds the rest.
+    pub(super) on_card: u64,
+    /// **The card slot a layer past the card is copied into once a pass** (slice 5's staging), held as weights; `None`
+    /// where every layer is on the card or the layers past it are read in place.
+    pub(super) stage: Option<crate::memory::MemoryBuffer>,
     pub(super) engine: Option<Gemma4Engine>,
     /// **The rows a batched decode answered**, in its streams' order, until the batched head's readers take them
     /// ([`NativePrefillEngine::gemma4_take_rows`]): the Bielik plan's batched step leaves its rows on the card for the
@@ -99,9 +104,9 @@ impl Gemma4Part {
 /// rank, `Gemma4Engine::new`).
 pub(crate) const GEMMA4_RANK_OFF_CARD_REFUSED: &str = "a Gemma 4 rank of a tensor group holds its window whole on its card, the per-layer token table included";
 
-pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights split past the per-layer token \
-     table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
-     whole, or all of it but the table";
+pub(crate) const GEMMA4_STREAMED_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights streamed from a disk tier are \
+     not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena, and host memory whatever \
+     part of it the card cannot";
 
 /// **A Gemma 4 FP8 cache over key norms past its fixed scale** (ADR-0050 amendment of 2026-12-07).
 pub(crate) const GEMMA4_FP8_KEY_BOUND_REFUSED: &str = "a Gemma 4 FP8 cache whose keys, head-normed by the file's \
@@ -114,12 +119,15 @@ impl NativePrefillEngine {
     /// ([`GEMMA4_RANK_OFF_CARD_REFUSED`]), its pool backed whole at the cut as every rank's is) (a key and a value arena a row, half precision,
     /// [`cut_dense_pool`]), under the one byte budget where `budget` names it; the weights arena placed whole on the
     /// card, or with its per-layer token table's part alone in host memory where the card cannot hold it
-    /// (`place_gather_part`); anything else refused by name ([`GEMMA4_SPLIT_WEIGHTS_REFUSED`]).
+    /// (`place_gather_part`), or, where the card cannot hold even the arena before the table, with the fit's tail in
+    /// host memory (the split arena's host piece, the same address range as its card piece, so every plane is read at
+    /// the address it has on a whole card, over the bus where it lies in host memory); a layer streamed from a disk
+    /// tier is refused by name ([`GEMMA4_STREAMED_WEIGHTS_REFUSED`]).
     ///
     /// # Errors
     ///
-    /// Metadata that is not a Gemma 4 image, a card that cannot be opened, a weights placement that splits or streams
-    /// past the table, or the pool's refusal.
+    /// Metadata that is not a Gemma 4 image, a card that cannot be opened, a weights placement that streams from
+    /// disk, a rank whose window is not whole on its card, or the pool's refusal.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_gemma4(
         metadata: ResidentMetadata,
@@ -249,7 +257,10 @@ impl NativePrefillEngine {
             })
         };
         // **the table is the first to leave the card, and whole** (decision 5): the fit's own answer, and where it
-        // could not hold the arena, the arena placed again with the card holding at most its head before the table
+        // could not hold the arena, the arena placed again with the card holding at most its head before the table;
+        // **and where the card cannot hold even that, the fit's tail is in host memory** (slice 5's host tier): the
+        // split arena's card and host pieces are one address range, so the program reads every plane where a whole
+        // card's reads it, a plane past the card over the bus, and the bits are a whole card's
         let mut weights = place(weights_on_card)?;
         let on_card = weights.tiers().card_bytes();
         let mut table_in_host = false;
@@ -267,21 +278,50 @@ impl NativePrefillEngine {
                     row_bytes: part.row_bytes,
                 },
                 crate::kernels::working::CHUNK_TOKENS as u64,
-            )
-            .ok_or_else(|| io::Error::other(GEMMA4_SPLIT_WEIGHTS_REFUSED))?;
-            drop(weights);
-            weights = place(WeightsOnCard::AtMost(gather.card))?;
-            table_in_host = true;
+            );
+            if let Some(gather) = gather {
+                drop(weights);
+                weights = place(WeightsOnCard::AtMost(gather.card))?;
+                table_in_host = true;
+            }
         }
         let held = weights.tiers().card_bytes();
-        if weights.tiers().first_streamed_layer().is_some()
-            || (held < arena_bytes && held != part.offset)
-        {
+        if weights.tiers().first_streamed_layer().is_some() {
             return Err(io::Error::other(format!(
-                "{GEMMA4_SPLIT_WEIGHTS_REFUSED} (the card holds {held} of {arena_bytes} bytes, the table begins at \
-                 {})",
-                part.offset
+                "{GEMMA4_STREAMED_WEIGHTS_REFUSED} (the card holds {held} of {arena_bytes} bytes, {} stream)",
+                weights.tiers().spill_bytes()
             )));
+        }
+        // (any card part is a placement the program reads: past it, the layers before the table lie in the host piece
+        // of the same range, the table where the gather part put it)
+        // **a layer past the card is copied to a card slot once a pass** (slice 5's staging, the coordinator's order of
+        // 2026-12-12): the slot is the widest layer's span, taken from the card's part of the weights, so the card holds
+        // what the plan gave the weights and the pool beside them is what it was; the FP8 prompt reads such a layer in
+        // place (its references are keyed by a plane's arena address)
+        let mut stage = None;
+        let mut held = held;
+        if held < part.offset.min(arena_bytes) && !fp8_prompt {
+            let bytes = crate::kernels::gemma4::gemma4_stage_bytes(&metadata);
+            if bytes > 0 && bytes < held {
+                drop(weights);
+                weights = place(WeightsOnCard::AtMost(held - bytes))?;
+                held = weights.tiers().card_bytes();
+                stage = Some(
+                    crate::memory::MemoryBuffer::allocate(
+                        context,
+                        bytes,
+                        crate::memory::MemoryKind::DeviceData,
+                    )?
+                    .held_as(crate::memory::ChargedAs::Weights),
+                );
+            }
+        }
+        if held < part.offset.min(arena_bytes) {
+            eprintln!(
+                "tenta-backend-amd gemma4_weights_in_host bytes={} card={held} arena={arena_bytes} read_over={}",
+                arena_bytes - held,
+                if stage.is_some() { "staged" } else { "bus" }
+            );
         }
         // (a staged pass reads a row its layers share apart once a reading, each into the set the row's window names:
         // `KvRows::stage_sets`; asked only where a disk tier is)
@@ -362,6 +402,8 @@ impl NativePrefillEngine {
                 weights,
                 metadata,
                 table_part: (part.offset, table_in_host),
+                on_card: held,
+                stage,
                 engine: None,
                 pending: Vec::new(),
                 rings: tenta_pool_runtime::RingMarks::new(sequences),
@@ -450,6 +492,10 @@ impl NativePrefillEngine {
             })
             .ok_or_else(|| io::Error::other("a Gemma 4 rank's window that holds nothing"))?;
         let card = part.weights.region(first)?;
+        let stage = part
+            .stage
+            .as_ref()
+            .map(|slot| (slot.va(), slot.size() as u64));
         let weights = if table_in_host {
             Gemma4Weights {
                 card,
@@ -458,12 +504,16 @@ impl NativePrefillEngine {
                     part.weights.region(table_offset)?,
                     arena_bytes - table_offset,
                 )),
+                on_card: part.on_card,
+                stage,
             }
         } else {
             Gemma4Weights {
                 card,
                 card_bytes: arena_bytes,
                 table: None,
+                on_card: part.on_card,
+                stage,
             }
         };
         let engine = Gemma4Engine::new(

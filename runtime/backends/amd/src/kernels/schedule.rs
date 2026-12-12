@@ -3643,6 +3643,10 @@ fn w4a8_rewrite(plan: &mut Vec<Dispatch>, targets: &[W4a8Target]) {
 /// the recurrent layers never write and so carry whatever an earlier pass left in their buffers; a
 /// real row in the workgroup that also covered them answered according to that. Given the real
 /// rows, every padding position is past the chunk and none is read.
+///
+/// **Its share forms are six and twelve heads alone** (one and two key heads of a six-headed group, ADR-0049 S24-7): the
+/// FP8 cache admits that group only ([`fp8_cache_admits`]), so the four- and eight-head shares of Qwen3.5's small
+/// hybrids never reach it and a plan of theirs moves no dispatch here.
 fn flash_fp8_cache_prompts(plan: &mut Vec<Dispatch>, real: usize) {
     let word = |dispatch: &Dispatch, offset: usize| {
         dispatch
@@ -7602,11 +7606,18 @@ fn grid_prompt(query_heads: usize) -> io::Result<Program> {
 /// **The prompt attention program over one card's share of the query heads** (TF-P02-095 S13 for
 /// the pair, ADR-0049 slice S24-7): the twenty-four-head program's body emitted at the share's
 /// geometry — twelve heads over two key heads, or six over one, and Qwen4-35B-A3B's eight over one. A share no
-/// program is emitted for
-/// is refused by name (the residency rule admits none, so a defect).
+/// program is emitted for is refused by name (the residency rule admits none, so a defect).
 ///
-/// The routed engine's (OLMoE's split cache) are its own heads of 128 at four or eight key heads; the reranker's
-/// (`Plain128x32`) its own heads of 128 at two or four key heads, four query heads each.
+/// Qwen3.5's small hybrids (`Gated256Q8`, `Gated256Q16`: four gated query heads a key head of 256) read eight heads
+/// over two key heads through the 0.8B's whole program (`AttentionFlashWideQ8`) and four over one through its share
+/// (`AttentionFlashWideQ4`); `small_share_device_tests` holds both to the sixteen- and eight-head programs' bits, so any
+/// served model of either shape (the 4B, a 9B of 16 over 4) runs held programs. The routed engine's (OLMoE's split
+/// cache) are its own heads of 128 at four or eight key heads; the reranker's (`Plain128x32`) its own heads of 128 at
+/// two or four key heads, four query heads each.
+///
+/// These are the half cache's programs. The FP8 cache's share programs (`AttentionFlashFp8CacheH12`, `..H6`, chosen by
+/// [`flash_fp8_cache_prompts`]) exist only at six query heads a key head, the one shape it admits ([`fp8_cache_admits`]):
+/// the small hybrids, OLMoE, Qwen4 and the reranker hold no FP8 cache, so they have no FP8 share.
 fn share_prompt(attention: AttentionGeometry, query_heads: usize) -> io::Result<Program> {
     // the reranker's grouped plain heads of 128 (its split cache): four key heads on a pair's card, two on a group of
     // four's

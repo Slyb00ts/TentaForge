@@ -1,6 +1,6 @@
 // =============================================================================
 // File: attention_flash_wide_q8.rs
-// Description: One card's half of a tensor-parallel pair's prompt attention: twelve heads of two hundred and fifty-six over two key heads. Source of record is attention_flash_wide_q8_gfx1201_v1.s, written by kernel-forge.
+// Description: Qwen3.5 0.8B's prompt attention, and a card's share of two key heads of the 4B's on a tensor group: eight heads of two hundred and fifty-six over two key heads. Source of record is attention_flash_wide_q8_gfx1201_v1.s, written by kernel-forge.
 // Example: Emitter::gfx1201().emit_attention_flash_wide_q8()
 // =============================================================================
 
