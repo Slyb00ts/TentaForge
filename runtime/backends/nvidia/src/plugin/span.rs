@@ -1725,6 +1725,14 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn staging_windows_reach(&self, promised: usize, through: usize) -> usize {
+        match self {
+            Self::Dense(engine) => StepEngine::staging_windows_reach(&**engine, promised, through),
+            Self::Stream(engine) => StepEngine::staging_windows_reach(&**engine, promised, through),
+            _ => promised,
+        }
+    }
+
     fn staging_windows_hold(
         &self,
         reach: usize,

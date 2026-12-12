@@ -1865,7 +1865,7 @@ impl NvidiaStreamEngine {
         });
         // the scores' stride: the piece's most blocks in whole chunks of the scores kernel, at most the engine's (a row
         // writes and reads only its own blocks' scores, so the stride is no part of its bits)
-        let chunk = stream_qsa::SCORE_CHUNK_BLOCKS;
+        let chunk = stream_qsa::SCORE_BLOCK_SPAN;
         let score_stride = most_blocks
             .max(1)
             .div_ceil(chunk)
@@ -2071,9 +2071,11 @@ impl NvidiaStreamEngine {
                 &self.kernels.route_logits_rows,
             )
         } else {
+            let wide = stream_routed::logit_wide(m);
             (
-                stream_routed::route_logits_launch_config(m, hidden, experts).map_err(refusal)?,
-                &self.kernels.route_logits,
+                stream_routed::route_logits_launch_config(m, hidden, experts, wide)
+                    .map_err(refusal)?,
+                &self.kernels.route_logits[usize::from(wide)],
             )
         };
         logits.launch(

@@ -19,11 +19,11 @@ use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{
 };
 use tenta_backend_nvidia::emitter::kernels::stream_routed::{
     LOGIT_ROW_ROWS, QuantisedRow, combine_launch_config, combine_reference, group_launch_config,
-    grouped_launch_config, grouped_tiling, q4k_row_product, quantise_row, route_logits_bytes,
-    route_logits_launch_config, route_logits_rows_launch_config, route_reference,
-    route_rule_launch_config, shared_act_launch_config, stream_combine, stream_down,
-    stream_gate_up, stream_group, stream_route_logits, stream_route_logits_rows, stream_route_rule,
-    stream_shared_act_q8, work_list_bytes, work_words,
+    grouped_launch_config, grouped_tiling, logit_wide, q4k_row_product, quantise_row,
+    route_logits_bytes, route_logits_launch_config, route_logits_rows_launch_config,
+    route_reference, route_rule_launch_config, shared_act_launch_config, stream_combine,
+    stream_down, stream_gate_up, stream_group, stream_route_logits, stream_route_logits_rows,
+    stream_route_rule, stream_shared_act_q8, work_list_bytes, work_words,
 };
 use tenta_backend_nvidia::emitter::kernels::{elementwise, k_slices, q8_gemm};
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
@@ -257,8 +257,13 @@ fn route_on_card(
         )
     } else {
         (
-            load(map, card, &stream_route_logits(target(), experts).unwrap()),
-            route_logits_launch_config(m as u32, HIDDEN as u32, experts).unwrap(),
+            load(
+                map,
+                card,
+                &stream_route_logits(target(), experts, logit_wide(m as u32)).unwrap(),
+            ),
+            route_logits_launch_config(m as u32, HIDDEN as u32, experts, logit_wide(m as u32))
+                .unwrap(),
         )
     };
     let rule_kernel = load(map, card, &stream_route_rule(target(), experts).unwrap());
@@ -568,7 +573,7 @@ fn combine_on_card(
 /// `stream_route_logits` (`stream_route_logits_rows` up to its eight rows, as the engine chooses) then `stream_route_rule`
 /// is `tenta_schedule::routed::route_row` of the ascending logits, and the gate logit the ascending
 /// product, bit for bit: ordinary rows, a zero row (every logit equal, the lowest experts chosen), a row with a
-/// NaN (every weight NaN), at 1 to 9, 128, 129 and 2,048 rows; `stream_group` of the card's ids is `routed_order`'s order,
+/// NaN (every weight NaN), at 1 to 9, 128, 129, 511, 512 and 2,048 rows (each tile of `logit_wide`); `stream_group` of the card's ids is `routed_order`'s order,
 /// positions, offsets and work list at every token tile, and of host ids over 1,024 experts.
 #[test]
 #[ignore = "opens card 0"]
@@ -576,7 +581,7 @@ fn the_route_and_the_group_are_the_schedules_bits() {
     let (card, map) = open_card();
     for experts in [64usize, 256] {
         let layer = Layer::new(&card, experts, 0x7e57 ^ experts as u64);
-        for m in [1usize, 3, 7, 8, 9, 128, 129, 2048] {
+        for m in [1usize, 3, 7, 8, 9, 128, 129, 511, 512, 2048] {
             let mut rng = Rng(0xa11ce ^ (m * 131 + experts) as u64);
             let mut x = random_rows(m, HIDDEN, 1.0, &mut rng);
             if m > 2 {
@@ -1139,9 +1144,9 @@ fn the_decode_router_times() {
             load(
                 &map,
                 &card,
-                &stream_route_logits(target(), experts).unwrap(),
+                &stream_route_logits(target(), experts, logit_wide(1)).unwrap(),
             ),
-            route_logits_launch_config(1, HIDDEN as u32, experts).unwrap(),
+            route_logits_launch_config(1, HIDDEN as u32, experts, logit_wide(1)).unwrap(),
         ),
     ] {
         let run = |i: usize| {

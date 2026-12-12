@@ -80,17 +80,23 @@ const ROUTE_SORTED: u32 = 768;
 const ROUTE_FIXED: u32 = 896;
 
 /// [`stream_group`]'s dynamic shared memory: the packed exclusive prefix an expert, the warps' totals, then the bitmap
-/// of `ceil(rows / 32)` words an expert ([`group_shared_bytes`]).
+/// of `ceil(rows / 32)` words an expert, then each expert's rows below every fourth of its words
+/// ([`group_shared_bytes`]).
 const GROUP_PACKED: u32 = 0;
 const GROUP_TOTALS: u32 = GROUP_PACKED + GROUP_MAX_EXPERTS * 4;
 const GROUP_BITMAP: u32 = GROUP_TOTALS + 32;
-const GROUP_MAX_SHARED: u32 = GROUP_BITMAP + GROUP_MAX_BITMAP_WORDS * 4;
+/// The words of the bitmap one entry of the rows below counts ahead of.
+const GROUP_PREFIX_WORDS: u32 = 4;
+const GROUP_MAX_SHARED: u32 = GROUP_BITMAP
+    + GROUP_MAX_BITMAP_WORDS * 4
+    + (GROUP_MAX_BITMAP_WORDS / GROUP_PREFIX_WORDS + GROUP_MAX_EXPERTS) * 4;
 /// The most dynamic shared memory a block takes on every target this backend runs (sm_86's opt-in bound).
 const DYNAMIC_SHARED_LIMIT: u32 = 99 * 1024;
 const _: () = assert!(
     GROUP_MAX_SHARED <= DYNAMIC_SHARED_LIMIT
         && GROUP_BITMAP.is_multiple_of(16)
-        && LOGIT_SHARED <= SHARED_LIMIT
+        && LOGIT_TILES[0].shared_bytes() <= SHARED_LIMIT
+        && LOGIT_TILES[1].shared_bytes() <= SHARED_LIMIT
         && ROUTE_FIXED + 4 * ROUTE_MAX_EXPERTS <= SHARED_LIMIT
 );
 
@@ -104,7 +110,7 @@ pub enum RoutedShapeRefusal {
     BadExperts(u32),
     /// `top_k` zero, above [`MAX_TOP_K`] or above the experts.
     BadTopK(u32),
-    /// `hidden` zero or not a multiple of [`LOGIT_CHUNK`].
+    /// `hidden` zero or not a multiple of the router tile's `chunk` ([`LogitTile`]).
     BadHidden(u32),
     /// A token tile of zero.
     BadTokens,
@@ -372,24 +378,73 @@ fn emit_route_rule(k: &mut KernelBuilder, regs: &RuleRegs) -> Result<(), EmitErr
     Ok(())
 }
 
-/// Rows of a [`stream_route_logits`] block's tile one warp computes.
-const LOGIT_ROWS_PER_WARP: u32 = 4;
-/// Threads of a [`stream_route_logits`] block: two warps, a lane a column. Measured on the GB10 (256 experts of
-/// 2,048, passes of 128 rows): two warps of four rows ahead of four of four (9.5 against 9.9 ms a layer of 28,888
-/// rows), of two of eight (9.2 ms, but a one-row pass 35 against 19 us) and of rows of two (12.7 to 15.4 ms).
-const LOGIT_THREADS: u32 = 64;
-/// Rows of a [`stream_route_logits`] block's tile.
-pub const LOGIT_TILE_ROWS: u32 = LOGIT_ROWS_PER_WARP * LOGIT_THREADS / 32;
+/// **A tile of [`stream_route_logits`]**: each thread `thread_rows` rows by `thread_columns` columns of the block's 32
+/// columns, `threads` threads a block (a block's tile [`LogitTile::rows`] rows by 32 columns). Every tile computes each
+/// logit by the same chain, so every tile answers the same bits; a pass takes its tile by its row count
+/// ([`logit_wide`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogitTile {
+    pub(crate) thread_rows: u32,
+    pub(crate) thread_columns: u32,
+    pub(crate) threads: u32,
+    /// The `k` of one shared-memory chunk; `hidden` a multiple of it.
+    pub(crate) chunk: u32,
+}
+
+impl LogitTile {
+    /// Rows of a block's tile.
+    #[must_use]
+    pub(crate) const fn rows(self) -> u32 {
+        self.threads / (LOGIT_TILE_EXPERTS / self.thread_columns) * self.thread_rows
+    }
+
+    /// The block's static shared memory: a chunk of the tile's router rows transposed `[32 j][32 columns]`, then the
+    /// rows' `x` transposed `[32 j][rows]`, so a thread reads its columns and its rows of one `j` as two vectors.
+    #[must_use]
+    pub(crate) const fn shared_bytes(self) -> u32 {
+        self.chunk * (LOGIT_TILE_EXPERTS + self.rows()) * 4
+    }
+}
+
+/// **[`stream_route_logits`]' tiles**: 16 rows by 32 columns (two warps, a thread four rows by two columns, chunks of
+/// 64 `k`) and 64 rows by 32 columns (four warps, a thread four rows by four columns: sixteen chains from two shared
+/// loads a `j`, chunks of 32 `k`). Measured on a 3090 (256 experts of 2,048 and the gate, logits and rule, diagnostic
+/// `the_routers_time_over_a_long_prompt`): 28,888 rows in one launch 4.25 ms by the wide tile, 6.08 by the narrow one,
+/// where the tile of eight rows a thread four rows of one column took 7.49; passes of 512 rows 5.44 ms by the wide
+/// tile against 7.35, of 256 rows 10.00 against 8.39, of 128 rows 20.50 against 11.66 (the tile of eight rows 11.25).
+/// Every candidate of four rows by one, two or four columns, 32 to 128 threads and chunks of 32 to 128 was slower at
+/// its row counts.
+pub(crate) const LOGIT_TILES: [LogitTile; 2] = [
+    LogitTile {
+        thread_rows: 4,
+        thread_columns: 2,
+        threads: 64,
+        chunk: 64,
+    },
+    LogitTile {
+        thread_rows: 4,
+        thread_columns: 4,
+        threads: 128,
+        chunk: 32,
+    },
+];
+/// The fewest rows of a pass [`LOGIT_TILES`]' wide tile computes.
+pub const LOGIT_WIDE_ROWS: u32 = 512;
+
+/// **Whether a pass of `rows` rows takes [`stream_route_logits`]' wide tile** (from [`LOGIT_WIDE_ROWS`]; the narrow one
+/// below it).
+#[must_use]
+pub const fn logit_wide(rows: u32) -> bool {
+    rows >= LOGIT_WIDE_ROWS
+}
+
+/// The tile of [`LOGIT_TILES`] `wide` names.
+const fn logit_tile(wide: bool) -> LogitTile {
+    LOGIT_TILES[wide as usize]
+}
+
 /// Columns (experts, the shared gate last) of a [`stream_route_logits`] block's tile.
 pub const LOGIT_TILE_EXPERTS: u32 = 32;
-/// The `k` of one shared-memory chunk of [`stream_route_logits`]; `hidden` a multiple of it.
-pub const LOGIT_CHUNK: u32 = 64;
-/// A router row's pitch in the shared chunk, in `f32` (odd: lane `e` reading column `j` of row `e` meets no other
-/// lane's bank).
-const LOGIT_W_PITCH: u32 = LOGIT_CHUNK + 1;
-/// The shared chunk: the tile's router rows `[32][65]`, then the rows' `x` transposed `[64][tile rows]`.
-const LOGIT_X_AREA: u32 = LOGIT_TILE_EXPERTS * LOGIT_W_PITCH * 4;
-const LOGIT_SHARED: u32 = LOGIT_X_AREA + LOGIT_CHUNK * LOGIT_TILE_ROWS * 4;
 
 /// Bytes of [`stream_route_logits`]' output for a pass of `rows` rows: `[rows][experts]` `f32`.
 #[must_use]
@@ -397,8 +452,9 @@ pub const fn route_logits_bytes(rows: u32, experts: u32) -> u64 {
     rows as u64 * experts as u64 * 4
 }
 
-/// The launch of [`stream_route_logits`] for `rows` rows: grid `(experts / 32 + 1, ceil(rows / 8), 1)` (the last
-/// column of tiles the shared gate's), block `(64, 1, 1)`, no dynamic shared memory.
+/// The launch of [`stream_route_logits`] of the wide tile or the narrow one (`wide`) for `rows` rows: grid
+/// `(experts / 32 + 1, ceil(rows / tile rows), 1)` (the last column of tiles the shared gate's), block `(tile threads,
+/// 1, 1)`, no dynamic shared memory.
 ///
 /// # Errors
 /// [`RoutedShapeRefusal`] naming the violated part of the kernel's contract.
@@ -406,26 +462,28 @@ pub fn route_logits_launch_config(
     rows: u32,
     hidden: u32,
     experts: u32,
+    wide: bool,
 ) -> Result<LaunchConfig, RoutedShapeRefusal> {
+    let tile = logit_tile(wide);
     if rows == 0 {
         return Err(RoutedShapeRefusal::NoRows);
     }
-    if rows.div_ceil(LOGIT_TILE_ROWS) > 65_535 {
+    if rows.div_ceil(tile.rows()) > 65_535 {
         return Err(RoutedShapeRefusal::TooManyRows(rows));
     }
     if experts == 0 || !experts.is_multiple_of(32) || experts > ROUTE_MAX_EXPERTS {
         return Err(RoutedShapeRefusal::BadExperts(experts));
     }
-    if hidden == 0 || !hidden.is_multiple_of(LOGIT_CHUNK) {
+    if hidden == 0 || !hidden.is_multiple_of(tile.chunk) {
         return Err(RoutedShapeRefusal::BadHidden(hidden));
     }
     Ok(LaunchConfig {
         grid: [
             experts / LOGIT_TILE_EXPERTS + 1,
-            rows.div_ceil(LOGIT_TILE_ROWS),
+            rows.div_ceil(tile.rows()),
             1,
         ],
-        block: [LOGIT_THREADS, 1, 1],
+        block: [tile.threads, 1, 1],
         dynamic_shared_bytes: 0,
     })
 }
@@ -456,16 +514,16 @@ pub fn route_rule_launch_config(
     })
 }
 
-/// Builds `stream_route_logits_e{experts}` for `target`: **the router's logits of a pass of any number of rows**, a
-/// block of two warps a tile of 8 rows (four a warp) by 32 columns (a lane a column) (expert `e`, and column `experts` the shared gate, none where `shared_gate`
-/// is null). The tile's router rows and `x` rows go through shared memory 64 `k` at a time, loaded coalesced (the next
-/// chunk's loads issued before the current chunk's products); each logit is one thread's own chain
-/// `acc = add.rn(acc, mul.rn(w[e][j], x[j]))` from `+0` in ascending `j`, so every logit is
-/// `tenta_schedule::routed::router_logits`' bits whatever the tile, the pass or its row
-/// count. Parameters `x` (`[rows][hidden]` f32), `router` (`[experts][hidden]` f32), `shared_gate` (`[hidden]` f32 or
-/// null), `logits` (`[rows][experts]` f32, [`route_logits_bytes`]), `gate_logits` (`[rows]` f32, written only where
+/// Builds `stream_route_logits_e{experts}_r{rows}` for `target`: **the router's logits of a pass of any number of
+/// rows**, a block the wide tile or the narrow one (`wide`, [`LOGIT_TILES`]) of its rows by 32 columns (expert `e`, and column `experts` the
+/// shared gate, none where `shared_gate` is null). The tile's router rows and `x` rows go through shared memory 32 `k`
+/// at a time, loaded as vectors of four `k` and stored transposed (the next chunk's loads issued before the current
+/// chunk's products); each logit is one thread's own chain `acc = add.rn(acc, mul.rn(w[e][j], x[j]))` from `+0` in
+/// ascending `j`, so every logit is `tenta_schedule::routed::router_logits`' bits whatever the tile, the pass or its
+/// row count. Parameters `x` (`[rows][hidden]` f32), `router` (`[experts][hidden]` f32), `shared_gate` (`[hidden]` f32
+/// or null), `logits` (`[rows][experts]` f32, [`route_logits_bytes`]), `gate_logits` (`[rows]` f32, written only where
 /// `shared_gate` is not null), words `hidden`, `rows`; every pointer 16-byte aligned. Launch
-/// [`route_logits_launch_config`]; then [`stream_route_rule`] over `logits`.
+/// [`route_logits_launch_config`] of the same tile; then [`stream_route_rule`] over `logits`.
 ///
 /// # Panics
 /// For `experts` zero, not a multiple of 32 or above [`ROUTE_MAX_EXPERTS`].
@@ -473,15 +531,34 @@ pub fn route_rule_launch_config(
 /// # Errors
 /// A builder error.
 #[allow(clippy::too_many_lines)]
-pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, EmitError> {
+pub fn stream_route_logits(
+    target: Target,
+    experts: u32,
+    wide: bool,
+) -> Result<PtxKernel, EmitError> {
+    let tile = logit_tile(wide);
     assert!(
         experts > 0 && experts.is_multiple_of(32) && experts <= ROUTE_MAX_EXPERTS,
         "experts a multiple of 32 up to {ROUTE_MAX_EXPERTS}"
     );
-    let (threads, rows_per_warp, tile_rows) = (LOGIT_THREADS, LOGIT_ROWS_PER_WARP, LOGIT_TILE_ROWS);
-    let mut k = KernelBuilder::new(target, &format!("stream_route_logits_e{experts}"))?;
+    let (threads, tile_rows, tile_cols) = (tile.threads, tile.rows(), LOGIT_TILE_EXPERTS);
+    let (t_rows, t_cols, chunk) = (tile.thread_rows, tile.thread_columns, tile.chunk);
+    let x_area = chunk * tile_cols * 4;
+    assert!(
+        tile_rows.is_power_of_two()
+            && [1, 2, 4].contains(&t_cols)
+            && t_rows == 4
+            && chunk.is_power_of_two()
+            && (tile_cols * chunk / 4).is_multiple_of(threads)
+            && (tile_rows * chunk / 4).is_multiple_of(threads),
+        "a tile whose loads divide among its threads"
+    );
+    let mut k = KernelBuilder::new(
+        target,
+        &format!("stream_route_logits_e{experts}_r{tile_rows}"),
+    )?;
     k.exact_block([threads, 1, 1])?;
-    k.shared(LOGIT_SHARED, 0);
+    k.shared(tile.shared_bytes(), 0);
     for name in ["x", "router", "shared_gate", "logits", "gate_logits"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -495,7 +572,7 @@ pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, Em
     );
     let (logits, gate_logits) = (k.ld_param("logits")?, k.ld_param("gate_logits")?);
     let (hidden, rows) = (k.ld_param("hidden")?, k.ld_param("rows")?);
-    let (tid, lane, wid, e0, r0, sbase, col, tmp, chunks) = (
+    let (tid, tc, tr, e0, r0, sbase, tmp, chunks, idx) = (
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
@@ -509,29 +586,34 @@ pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, Em
     let (has_gate, ok, more) = (pred(&mut k), pred(&mut k), pred(&mut k));
     let a = r64(&mut k);
     k.line(format!("mov.u32 {tid}, %tid.x;"));
-    k.line(format!("and.b32 {lane}, {tid}, 31;"));
-    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("and.b32 {tc}, {tid}, {};", tile_cols / t_cols - 1));
+    k.line(format!(
+        "shr.u32 {tr}, {tid}, {};",
+        (tile_cols / t_cols).trailing_zeros()
+    ));
     k.line(format!("mov.u32 {e0}, %ctaid.x;"));
-    k.line(format!("shl.b32 {e0}, {e0}, 5;"));
+    k.line(format!("mul.lo.u32 {e0}, {e0}, {tile_cols};"));
     k.line(format!("mov.u32 {r0}, %ctaid.y;"));
     k.line(format!("mul.lo.u32 {r0}, {r0}, {tile_rows};"));
     k.line(format!("mov.u32 {sbase}, smem;"));
     k.line(format!("setp.ne.u64 {has_gate}, {shared_gate}, 0;"));
-    // The router rows a thread loads: slot s is tile row (tid >> 4) + threads / 16 * s, its 16 bytes (tid & 15) of a
-    // chunk: a warp reads two rows' whole 256-byte runs. A row past the experts is the shared gate's (column `experts`) or none.
-    let c4 = r32(&mut k);
-    k.line(format!("and.b32 {c4}, {tid}, 15;"));
-    k.line(format!("shl.b32 {tmp}, {c4}, 2;"));
+    let row_off = r64(&mut k);
+    // The router rows a thread loads: slot s is the vector `idx = tid + threads s` of the chunk's `32 x 32`, column
+    // `idx % 32` and its four `j` from `4 (idx / 32)`: a warp reads one `j` group of 32 consecutive router rows. A column
+    // past the experts is the shared gate's (column `experts`) or none. Stored transposed, `[j][column]`.
+    let (col, jq, ex, is_gate) = (r32(&mut k), r32(&mut k), r32(&mut k), pred(&mut k));
     let mut w_ptr = Vec::new();
     let mut w_ok = Vec::new();
     let mut w_smem = Vec::new();
-    let (er, ex, is_gate) = (r32(&mut k), r32(&mut k), pred(&mut k));
-    let row_off = r64(&mut k);
-    for s in 0..512 / threads {
+    for s in 0..tile_cols * chunk / 4 / threads {
         let (ptr, valid, at) = (r64(&mut k), pred(&mut k), r32(&mut k));
-        k.line(format!("shr.u32 {er}, {tid}, 4;"));
-        k.line(format!("add.u32 {er}, {er}, {};", threads / 16 * s));
-        k.line(format!("add.u32 {ex}, {e0}, {er};"));
+        k.line(format!("add.u32 {idx}, {tid}, {};", threads * s));
+        k.line(format!("and.b32 {col}, {idx}, {};", tile_cols - 1));
+        k.line(format!(
+            "shr.u32 {jq}, {idx}, {};",
+            tile_cols.trailing_zeros()
+        ));
+        k.line(format!("add.u32 {ex}, {e0}, {col};"));
         k.line(format!("setp.lt.u32 {valid}, {ex}, {experts};"));
         k.line(format!(
             "setp.eq.and.u32 {is_gate}, {ex}, {experts}, {has_gate};"
@@ -540,45 +622,47 @@ pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, Em
         k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
         k.line(format!("add.u64 {ptr}, {router}, {row_off};"));
         k.line(format!("selp.b64 {ptr}, {shared_gate}, {ptr}, {is_gate};"));
-        k.line(format!("mad.wide.u32 {ptr}, {c4}, 16, {ptr};"));
+        k.line(format!("mad.wide.u32 {ptr}, {jq}, 16, {ptr};"));
         k.line(format!("or.pred {valid}, {valid}, {is_gate};"));
-        // its shared place: row er at pitch 65, columns 4 c4 ..
-        k.line(format!("mad.lo.u32 {at}, {er}, {LOGIT_W_PITCH}, {tmp};"));
-        k.line(format!("mad.lo.u32 {at}, {at}, 4, {sbase};"));
+        // element (4 jq + q, col) at ((4 jq + q) * 32 + col) * 4
+        k.line(format!("mul.lo.u32 {at}, {jq}, {};", 16 * tile_cols));
+        k.line(format!("mad.lo.u32 {at}, {col}, 4, {at};"));
+        k.line(format!("add.u32 {at}, {at}, {sbase};"));
         w_ptr.push(ptr);
         w_ok.push(valid);
         w_smem.push(at);
     }
-    // The x rows a thread loads: slot s is tile row (tid % tile_rows), its 16 bytes tid / tile_rows + threads /
-    // tile_rows * s of a chunk; stored transposed (`[64][tile_rows]`), so a warp reads its rows of one `j` as one
-    // broadcast vector.
+    // The x rows a thread loads: slot s is the vector `idx = tid + threads s` of the chunk's `64 x 32`, row `idx % 64`
+    // and its four `j` from `4 (idx / 64)`; stored transposed, `[j][row]`.
+    let (xr, xrow) = (r32(&mut k), r32(&mut k));
     let mut x_ptr = Vec::new();
     let mut x_ok = Vec::new();
     let mut x_smem = Vec::new();
-    let (xr, xc, xl) = (r32(&mut k), r32(&mut k), r32(&mut k));
-    k.line(format!("rem.u32 {xl}, {tid}, {tile_rows};"));
-    k.line(format!("add.u32 {xr}, {r0}, {xl};"));
-    for s in 0..rows_per_warp / 2 {
+    for s in 0..tile_rows * chunk / 4 / threads {
         let (ptr, valid, at) = (r64(&mut k), pred(&mut k), r32(&mut k));
-        k.line(format!("div.u32 {xc}, {tid}, {tile_rows};"));
-        k.line(format!("add.u32 {xc}, {xc}, {};", threads / tile_rows * s));
+        k.line(format!("add.u32 {idx}, {tid}, {};", threads * s));
+        k.line(format!("and.b32 {xrow}, {idx}, {};", tile_rows - 1));
+        k.line(format!(
+            "shr.u32 {jq}, {idx}, {};",
+            tile_rows.trailing_zeros()
+        ));
+        k.line(format!("add.u32 {xr}, {r0}, {xrow};"));
         k.line(format!("setp.lt.u32 {valid}, {xr}, {rows};"));
         k.line(format!("mul.wide.u32 {row_off}, {xr}, {hidden};"));
         k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
         k.line(format!("add.u64 {ptr}, {x}, {row_off};"));
-        k.line(format!("mad.wide.u32 {ptr}, {xc}, 16, {ptr};"));
-        // element (4 xc + q, row xl) at ((4 xc + q) * tile_rows + xl) * 4
-        k.line(format!("mul.lo.u32 {at}, {xc}, {};", 16 * tile_rows));
-        k.line(format!("mad.lo.u32 {at}, {xl}, 4, {at};"));
+        k.line(format!("mad.wide.u32 {ptr}, {jq}, 16, {ptr};"));
+        k.line(format!("mul.lo.u32 {at}, {jq}, {};", 16 * tile_rows));
+        k.line(format!("mad.lo.u32 {at}, {xrow}, 4, {at};"));
         k.line(format!("add.u32 {at}, {at}, {sbase};"));
         x_ptr.push(ptr);
         x_ok.push(valid);
         x_smem.push(at);
     }
-    let w_vals: Vec<[Reg; 4]> = (0..512 / threads)
+    let w_vals: Vec<[Reg; 4]> = (0..w_ptr.len())
         .map(|_| [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)])
         .collect();
-    let x_vals: Vec<[Reg; 4]> = (0..rows_per_warp / 2)
+    let x_vals: Vec<[Reg; 4]> = (0..x_ptr.len())
         .map(|_| [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)])
         .collect();
     for reg in w_vals.iter().chain(&x_vals).flatten() {
@@ -598,38 +682,48 @@ pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, Em
             ));
         }
         for ptr in w_ptr.iter().chain(&x_ptr) {
-            k.line(format!("add.u64 {ptr}, {ptr}, {};", 4 * LOGIT_CHUNK));
+            k.line(format!("add.u64 {ptr}, {ptr}, {};", 4 * chunk));
         }
     };
-    let accs: Vec<Reg> = (0..rows_per_warp).map(|_| f32r(&mut k)).collect();
-    for acc in &accs {
+    // accs[i][c]: row 4 tr + i, column 4 tc + c
+    let accs: Vec<Vec<Reg>> = (0..t_rows)
+        .map(|_| (0..t_cols).map(|_| f32r(&mut k)).collect())
+        .collect();
+    for acc in accs.iter().flatten() {
         k.line(format!("mov.b32 {acc}, 0f00000000;"));
     }
-    let (wv, t) = (f32r(&mut k), f32r(&mut k));
-    let xv: Vec<Reg> = (0..rows_per_warp).map(|_| f32r(&mut k)).collect();
+    let t = f32r(&mut k);
+    let wv: Vec<Reg> = (0..t_cols).map(|_| f32r(&mut k)).collect();
+    let xv: Vec<Reg> = (0..t_rows).map(|_| f32r(&mut k)).collect();
     let (wbase, xbase) = (r32(&mut k), r32(&mut k));
     k.line(format!(
-        "mad.lo.u32 {wbase}, {lane}, {}, {sbase};",
-        4 * LOGIT_W_PITCH
+        "mad.lo.u32 {wbase}, {tc}, {}, {sbase};",
+        4 * t_cols
     ));
     k.line(format!(
-        "mad.lo.u32 {xbase}, {wid}, {}, {sbase};",
-        4 * rows_per_warp
+        "mad.lo.u32 {xbase}, {tr}, {}, {sbase};",
+        4 * t_rows
     ));
-    k.line(format!("shr.u32 {chunks}, {hidden}, 6;"));
+    k.line(format!(
+        "shr.u32 {chunks}, {hidden}, {};",
+        chunk.trailing_zeros()
+    ));
     issue(&mut k);
     k.label("CHUNK")?;
-    // the chunk in registers into shared memory
+    // the chunk in registers into shared memory, transposed
     for (at, vals) in w_smem.iter().zip(&w_vals) {
         for (q, val) in vals.iter().enumerate() {
-            k.line(format!("st.shared.f32 [{at}+{}], {val};", 4 * q));
+            k.line(format!(
+                "st.shared.f32 [{at}+{}], {val};",
+                4 * tile_cols * q as u32
+            ));
         }
     }
     for (at, vals) in x_smem.iter().zip(&x_vals) {
         for (q, val) in vals.iter().enumerate() {
             k.line(format!(
                 "st.shared.f32 [{at}+{}], {val};",
-                LOGIT_X_AREA + 4 * tile_rows * q as u32
+                x_area + 4 * tile_rows * q as u32
             ));
         }
     }
@@ -639,42 +733,67 @@ pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, Em
     k.line(format!("@!{more} bra LAST;"));
     issue(&mut k);
     k.label("LAST")?;
-    // each logit's chain over the chunk's 64 j in ascending order, nothing fused
-    for j in 0..LOGIT_CHUNK {
-        k.line(format!("ld.shared.f32 {wv}, [{wbase}+{}];", 4 * j));
-        for (part, regs) in xv.chunks(4).enumerate() {
-            let names: Vec<String> = regs.iter().map(ToString::to_string).collect();
-            k.line(format!(
-                "ld.shared.v{}.f32 {{{}}}, [{xbase}+{}];",
-                regs.len(),
-                names.join(", "),
-                LOGIT_X_AREA + 4 * tile_rows * j + 16 * part as u32
-            ));
+    // each logit's chain over the chunk's 32 j in ascending order, nothing fused
+    let vector = |n: u32| match n {
+        1 => "",
+        2 => ".v2",
+        _ => ".v4",
+    };
+    let names = |regs: &[Reg]| -> String {
+        let list = regs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if regs.len() == 1 {
+            list
+        } else {
+            format!("{{{list}}}")
         }
-        for (acc, x) in accs.iter().zip(&xv) {
-            k.line(format!("mul.rn.f32 {t}, {wv}, {x};"));
-            k.line(format!("add.rn.f32 {acc}, {acc}, {t};"));
+    };
+    for j in 0..chunk {
+        k.line(format!(
+            "ld.shared{}.f32 {}, [{wbase}+{}];",
+            vector(t_cols),
+            names(&wv),
+            4 * tile_cols * j
+        ));
+        k.line(format!(
+            "ld.shared.v4.f32 {}, [{xbase}+{}];",
+            names(&xv),
+            x_area + 4 * tile_rows * j
+        ));
+        for (row_accs, xval) in accs.iter().zip(&xv) {
+            for (acc, w) in row_accs.iter().zip(&wv) {
+                k.line(format!("mul.rn.f32 {t}, {w}, {xval};"));
+                k.line(format!("add.rn.f32 {acc}, {acc}, {t};"));
+            }
         }
     }
     k.line("bar.sync 0;");
     k.line(format!("@{more} bra CHUNK;"));
-    // the tile's logits: column `col` of rows r0 + rows_per_warp wid + i
-    let (row, is_expert, gate_col) = (r32(&mut k), pred(&mut k), pred(&mut k));
-    k.line(format!("add.u32 {col}, {e0}, {lane};"));
-    k.line(format!("setp.lt.u32 {is_expert}, {col}, {experts};"));
+    // the tile's logits: columns e0 + 4 tc .. of rows r0 + 4 tr + i (the four columns all experts', or the first the
+    // shared gate's: the experts are a multiple of 32)
+    let (row, first, is_expert, gate_col) = (r32(&mut k), r32(&mut k), pred(&mut k), pred(&mut k));
+    k.line(format!("mad.lo.u32 {first}, {tc}, {t_cols}, {e0};"));
+    k.line(format!("setp.lt.u32 {is_expert}, {first}, {experts};"));
     k.line(format!(
-        "setp.eq.and.u32 {gate_col}, {col}, {experts}, {has_gate};"
+        "setp.eq.and.u32 {gate_col}, {first}, {experts}, {has_gate};"
     ));
-    for (i, acc) in accs.iter().enumerate() {
-        k.line(format!("mad.lo.u32 {row}, {wid}, {rows_per_warp}, {r0};"));
+    for (i, row_accs) in accs.iter().enumerate() {
+        k.line(format!("mad.lo.u32 {row}, {tr}, {t_rows}, {r0};"));
         k.line(format!("add.u32 {row}, {row}, {i};"));
         k.line(format!("setp.lt.u32 {ok}, {row}, {rows};"));
         k.line(format!("@!{ok} bra STORED;"));
-        k.line(format!("mad.lo.u32 {tmp}, {row}, {experts}, {col};"));
+        k.line(format!("mad.lo.u32 {tmp}, {row}, {experts}, {first};"));
         k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {logits};"));
-        k.line(format!("@{is_expert} st.global.f32 [{a}], {acc};"));
+        k.line(format!(
+            "@{is_expert} st.global{}.f32 [{a}], {};",
+            vector(t_cols),
+            names(row_accs)
+        ));
         k.line(format!("mad.wide.u32 {a}, {row}, 4, {gate_logits};"));
-        k.line(format!("@{gate_col} st.global.f32 [{a}], {acc};"));
+        k.line(format!("@{gate_col} st.global.f32 [{a}], {};", row_accs[0]));
     }
     k.label("STORED")?;
     k.line("ret;");
@@ -1068,10 +1187,12 @@ pub fn stream_route_rule(target: Target, experts: u32) -> Result<PtxKernel, Emit
 }
 
 /// **The dynamic shared memory [`stream_group`] takes for `rows` rows over `experts` experts**: the packed prefixes and
-/// the warps' totals ([`GROUP_BITMAP`] bytes), then a bitmap of `ceil(rows / 32)` words an expert.
+/// the warps' totals ([`GROUP_BITMAP`] bytes), then a bitmap of `ceil(rows / 32)` words an expert, then an expert's rows
+/// below each fourth word of its bitmap.
 #[must_use]
 pub const fn group_shared_bytes(rows: u32, experts: u32) -> u32 {
-    GROUP_BITMAP + experts * rows.div_ceil(32) * 4
+    let words = rows.div_ceil(32);
+    GROUP_BITMAP + experts * words * 4 + experts * words.div_ceil(GROUP_PREFIX_WORDS) * 4
 }
 
 /// The launch of [`stream_group`] for a pass of `rows` rows: one block of 256 threads, [`group_shared_bytes`] of dynamic
@@ -1159,8 +1280,9 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
         r32(&mut k),
         r32(&mut k),
     );
-    // the bitmap's words an expert, and its base (past the packed prefixes and the totals)
-    let (words, bitmap) = (r32(&mut k), r32(&mut k));
+    // the bitmap's words an expert, and its base (past the packed prefixes and the totals); the rows below every fourth
+    // word of an expert's bitmap past it (`groups` entries an expert)
+    let (words, bitmap, below, groups) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
     let a = r64(&mut k);
     let (done, inside, ok) = (pred(&mut k), pred(&mut k), pred(&mut k));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
@@ -1171,6 +1293,16 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mul.lo.u32 {slots}, {rows}, {top_k};"));
     k.line(format!("add.u32 {words}, {rows}, 31;"));
     k.line(format!("shr.u32 {words}, {words}, 5;"));
+    k.line(format!(
+        "add.u32 {groups}, {words}, {};",
+        GROUP_PREFIX_WORDS - 1
+    ));
+    k.line(format!(
+        "shr.u32 {groups}, {groups}, {};",
+        GROUP_PREFIX_WORDS.trailing_zeros()
+    ));
+    k.line(format!("mul.lo.u32 {below}, {experts}, {words};"));
+    k.line(format!("mad.lo.u32 {below}, {below}, 4, {bitmap};"));
     // the bitmap cleared: `words` words an expert
     k.line(format!("mov.u32 {s}, {tid};"));
     k.line(format!("mul.lo.u32 {tmp}, {experts}, {words};"));
@@ -1206,7 +1338,8 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line("bar.sync 0;");
     // thread t's experts 4t .. 4t + 3: each one's count and items, packed `count | items << 16`
     let packed: Vec<Reg> = (0..4).map(|_| r32(&mut k)).collect();
-    let (total, count, items, w, word) = (
+    let (total, count, items, w, word, prefix_at) = (
+        r32(&mut k),
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
@@ -1222,9 +1355,16 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mul.lo.u32 {tmp}, {e}, {words};"));
         k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {bitmap};"));
         k.line(format!("mov.u32 {w}, 0;"));
+        k.line(format!("mad.lo.u32 {prefix_at}, {e}, {groups}, 0;"));
+        k.line(format!("mad.lo.u32 {prefix_at}, {prefix_at}, 4, {below};"));
         k.label(&format!("COUNT{q}"))?;
         k.line(format!("setp.ge.u32 {done}, {w}, {words};"));
         k.line(format!("@{done} bra COUNTED{q};"));
+        // every fourth word: the expert's rows below it
+        k.line(format!("and.b32 {tmp}, {w}, {};", GROUP_PREFIX_WORDS - 1));
+        k.line(format!("setp.eq.u32 {ok}, {tmp}, 0;"));
+        k.line(format!("@{ok} st.shared.u32 [{prefix_at}], {count};"));
+        k.line(format!("@{ok} add.u32 {prefix_at}, {prefix_at}, 4;"));
         k.line(format!("ld.shared.u32 {word}, [{sa}];"));
         k.line(format!("popc.b32 {tmp}, {word};"));
         k.line(format!("add.u32 {count}, {count}, {tmp};"));
@@ -1336,9 +1476,21 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {sa}, {e}, 4, {sbase};"));
     k.line(format!("ld.shared.u32 {position}, [{sa}+{GROUP_PACKED}];"));
     k.line(format!("and.b32 {position}, {position}, 0xffff;"));
-    k.line(format!("mul.lo.u32 {tmp}, {e}, {words};"));
+    // the rows below the row's word's group of four, then the group's words below the row's word
+    k.line(format!(
+        "shr.u32 {w}, {row_word}, {};",
+        GROUP_PREFIX_WORDS.trailing_zeros()
+    ));
+    k.line(format!("mad.lo.u32 {tmp}, {e}, {groups}, {w};"));
+    k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {below};"));
+    k.line(format!("ld.shared.u32 {tmp}, [{sa}];"));
+    k.line(format!("add.u32 {position}, {position}, {tmp};"));
+    k.line(format!(
+        "shl.b32 {w}, {w}, {};",
+        GROUP_PREFIX_WORDS.trailing_zeros()
+    ));
+    k.line(format!("mad.lo.u32 {tmp}, {e}, {words}, {w};"));
     k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {bitmap};"));
-    k.line(format!("mov.u32 {w}, 0;"));
     k.label("BELOW")?;
     k.line(format!("setp.ge.u32 {done}, {w}, {row_word};"));
     k.line(format!("@{done} bra OWN;"));
@@ -1828,9 +1980,15 @@ mod tests {
     fn the_route_and_group_kernels_build_within_their_shared_memory() {
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
             for experts in [32, 64, 256, ROUTE_MAX_EXPERTS] {
-                let logits = stream_route_logits(target, experts).unwrap();
-                assert_eq!(logits.descriptor.bounds.static_shared_bytes, LOGIT_SHARED);
-                assert_eq!(logits.descriptor.bounds.max_local_bytes, 0);
+                for wide in [false, true] {
+                    let tile = logit_tile(wide);
+                    let logits = stream_route_logits(target, experts, wide).unwrap();
+                    assert_eq!(
+                        logits.descriptor.bounds.static_shared_bytes,
+                        tile.shared_bytes()
+                    );
+                    assert_eq!(logits.descriptor.bounds.max_local_bytes, 0);
+                }
                 let rule = stream_route_rule(target, experts).unwrap();
                 // the router rule's correctly rounded division
                 assert!(rule.image.text().contains("div.rn.f32"));
@@ -1857,16 +2015,20 @@ mod tests {
     /// rounded division, and Sm89 takes the exponential in binary64.
     #[test]
     fn the_router_writes_the_definitions_operations() {
-        let text = stream_route_logits(Target::Sm89, 256)
-            .unwrap()
-            .image
-            .text()
-            .to_string();
-        let dot = &text[text.find("LAST:").unwrap()..];
-        let dot = &dot[..dot.find("bar.sync").unwrap()];
-        assert_eq!(dot.matches("mul.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
-        assert_eq!(dot.matches("add.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
-        assert!(!text.contains("fma"));
+        for wide in [false, true] {
+            let tile = logit_tile(wide);
+            let text = stream_route_logits(Target::Sm89, 256, wide)
+                .unwrap()
+                .image
+                .text()
+                .to_string();
+            let dot = &text[text.find("LAST:").unwrap()..];
+            let dot = &dot[..dot.find("bar.sync").unwrap()];
+            let chains = (tile.thread_rows * tile.thread_columns * tile.chunk) as usize;
+            assert_eq!(dot.matches("mul.rn.f32").count(), chains);
+            assert_eq!(dot.matches("add.rn.f32").count(), chains);
+            assert!(!text.contains("fma"));
+        }
         let rule = stream_route_rule(Target::Sm89, 256).unwrap();
         assert!(rule.image.text().contains("mul.rn.f64"));
         let combine = stream_combine(Target::Sm89)
@@ -1893,30 +2055,36 @@ mod tests {
         };
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
             for experts in [32, 64, 256, ROUTE_MAX_EXPERTS] {
-                let logits = stream_route_logits(target, experts).unwrap();
-                assert_eq!(
-                    logits.descriptor.name,
-                    format!("stream_route_logits_e{experts}")
-                );
-                assert_eq!(
-                    names(&logits),
-                    [
-                        "x",
-                        "router",
-                        "shared_gate",
-                        "logits",
-                        "gate_logits",
-                        "hidden",
-                        "rows"
-                    ]
-                );
-                assert_eq!(logits.descriptor.bounds.exact_block, Some([64, 1, 1]));
-                assert_eq!(logits.descriptor.bounds.static_shared_bytes, LOGIT_SHARED);
-                assert_eq!(logits.descriptor.bounds.max_local_bytes, 0);
-                let text = logits.image.text();
-                assert!(!text.contains("fma"));
-                assert_eq!(text.matches("mul.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
-                assert_eq!(text.matches("add.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
+                for wide in [false, true] {
+                    let tile = logit_tile(wide);
+                    let logits = stream_route_logits(target, experts, wide).unwrap();
+                    assert_eq!(
+                        logits.descriptor.name,
+                        format!("stream_route_logits_e{experts}_r{}", tile.rows())
+                    );
+                    assert_eq!(
+                        names(&logits),
+                        [
+                            "x",
+                            "router",
+                            "shared_gate",
+                            "logits",
+                            "gate_logits",
+                            "hidden",
+                            "rows"
+                        ]
+                    );
+                    assert_eq!(
+                        logits.descriptor.bounds.exact_block,
+                        Some([tile.threads, 1, 1])
+                    );
+                    assert_eq!(logits.descriptor.bounds.max_local_bytes, 0);
+                    let text = logits.image.text();
+                    assert!(!text.contains("fma"));
+                    let chains = (tile.thread_rows * tile.thread_columns * tile.chunk) as usize;
+                    assert_eq!(text.matches("mul.rn.f32").count(), chains);
+                    assert_eq!(text.matches("add.rn.f32").count(), chains);
+                }
                 let rule = stream_route_rule(target, experts).unwrap();
                 assert_eq!(
                     rule.descriptor.name,
@@ -1934,39 +2102,56 @@ mod tests {
 
     #[test]
     fn the_tiled_routers_launch_shapes_follow_the_pass() {
-        let logits = route_logits_launch_config(128, 2048, 256).unwrap();
-        assert_eq!(logits.grid, [9, 16, 1]);
+        assert_eq!(
+            (logit_tile(false).rows(), logit_tile(true).rows()),
+            (16, 64)
+        );
+        assert!(!logit_wide(LOGIT_WIDE_ROWS - 1));
+        assert!(logit_wide(LOGIT_WIDE_ROWS));
+        let (narrow, wide) = (false, true);
+        let logits = route_logits_launch_config(128, 2048, 256, narrow).unwrap();
+        assert_eq!(logits.grid, [9, 8, 1]);
         assert_eq!(logits.block, [64, 1, 1]);
         assert_eq!(logits.dynamic_shared_bytes, 0);
+        let logits = route_logits_launch_config(128, 2048, 256, wide).unwrap();
+        assert_eq!(logits.grid, [9, 2, 1]);
+        assert_eq!(logits.block, [128, 1, 1]);
         assert_eq!(
-            route_logits_launch_config(1, 2048, 256).unwrap().grid,
+            route_logits_launch_config(1, 2048, 256, narrow)
+                .unwrap()
+                .grid,
             [9, 1, 1]
         );
         assert_eq!(
-            route_logits_launch_config(129, 2048, 256).unwrap().grid,
-            [9, 17, 1]
+            route_logits_launch_config(129, 2048, 256, narrow)
+                .unwrap()
+                .grid,
+            [9, 9, 1]
         );
         assert_eq!(
-            route_logits_launch_config(28_888, 2048, 256).unwrap().grid,
-            [9, 3611, 1]
+            route_logits_launch_config(28_888, 2048, 256, wide)
+                .unwrap()
+                .grid,
+            [9, 452, 1]
         );
         assert_eq!(route_logits_bytes(128, 256), 131_072);
         assert_eq!(
-            route_logits_launch_config(0, 2048, 256),
+            route_logits_launch_config(0, 2048, 256, wide),
             Err(RoutedShapeRefusal::NoRows)
         );
         assert_eq!(
-            route_logits_launch_config(1, 2048 + 32, 256),
-            Err(RoutedShapeRefusal::BadHidden(2080))
+            route_logits_launch_config(1, 2048 + 16, 256, narrow),
+            Err(RoutedShapeRefusal::BadHidden(2064))
         );
         assert_eq!(
-            route_logits_launch_config(1, 2048, 250),
+            route_logits_launch_config(1, 2048, 250, narrow),
             Err(RoutedShapeRefusal::BadExperts(250))
         );
         assert_eq!(
-            route_logits_launch_config(8 * 65_535 + 1, 2048, 256),
-            Err(RoutedShapeRefusal::TooManyRows(8 * 65_535 + 1))
+            route_logits_launch_config(16 * 65_535 + 1, 2048, 256, narrow),
+            Err(RoutedShapeRefusal::TooManyRows(16 * 65_535 + 1))
         );
+        assert!(route_logits_launch_config(16 * 65_535 + 1, 2048, 256, wide).is_ok());
         let rule = route_rule_launch_config(1000, 256, 8).unwrap();
         assert_eq!(rule.grid, [1000, 1, 1]);
         assert_eq!(rule.block, [256, 1, 1]);
@@ -2027,14 +2212,14 @@ mod tests {
 
     #[test]
     fn the_launch_shapes_follow_the_pass() {
-        let logits = route_logits_launch_config(5, 2048, 256).unwrap();
+        let logits = route_logits_launch_config(5, 2048, 256, logit_wide(5)).unwrap();
         assert_eq!(logits.grid, [9, 1, 1]);
         assert_eq!(logits.block, [64, 1, 1]);
         let rule = route_rule_launch_config(5, 256, 8).unwrap();
         assert_eq!(rule.grid, [5, 1, 1]);
         assert_eq!(rule.block, [256, 1, 1]);
         assert_eq!(
-            route_logits_launch_config(1, 2048, 250),
+            route_logits_launch_config(1, 2048, 250, false),
             Err(RoutedShapeRefusal::BadExperts(250))
         );
         assert_eq!(
@@ -2046,8 +2231,8 @@ mod tests {
             Err(RoutedShapeRefusal::BadTopK(33))
         );
         assert_eq!(
-            route_logits_launch_config(1, 20_000, 256),
-            Err(RoutedShapeRefusal::BadHidden(20_000))
+            route_logits_launch_config(1, 20_008, 256, false),
+            Err(RoutedShapeRefusal::BadHidden(20_008))
         );
         assert_eq!(group_launch_config(128, 256, 8, 8).unwrap().grid, [1, 1, 1]);
         // the bitmap a pass's own: a decode row's one word an expert, a wide prompt pass's 64
@@ -2055,13 +2240,13 @@ mod tests {
             group_launch_config(1, 256, 8, 8)
                 .unwrap()
                 .dynamic_shared_bytes,
-            GROUP_BITMAP + 256 * 4
+            GROUP_BITMAP + 256 * 4 + 256 * 4
         );
         assert_eq!(
             group_launch_config(2048, 256, 8, 32)
                 .unwrap()
                 .dynamic_shared_bytes,
-            GROUP_BITMAP + 256 * 64 * 4
+            GROUP_BITMAP + 256 * 64 * 4 + 256 * 16 * 4
         );
         assert_eq!(
             group_launch_config(2049, 256, 8, 8),
@@ -2235,7 +2420,8 @@ mod card {
         shared_gate: Vec<f32>,
         router_card: DeviceBuffer,
         gate_card: DeviceBuffer,
-        logits: Function,
+        tiles: Vec<bool>,
+        logits: Vec<Function>,
         rule: Function,
     }
 
@@ -2245,6 +2431,7 @@ mod card {
             card: &Arc<Card>,
             keep: &mut Vec<Arc<crate::driver::LoadedModule>>,
             experts: u32,
+            tiles: &[bool],
         ) -> Self {
             let t = crate::engine::target_of(card).expect("a served card");
             let mut rng = Rng(0x7e57 ^ u64::from(experts));
@@ -2263,27 +2450,35 @@ mod card {
                 gate_card: upload(card, &shared_gate),
                 router,
                 shared_gate,
-                logits: load_kernel(card, stream_route_logits(t, experts).unwrap(), keep).unwrap(),
+                tiles: tiles.to_vec(),
+                logits: tiles
+                    .iter()
+                    .map(|&wide| {
+                        load_kernel(card, stream_route_logits(t, experts, wide).unwrap(), keep)
+                            .unwrap()
+                    })
+                    .collect(),
                 rule: load_kernel(card, stream_route_rule(t, experts).unwrap(), keep).unwrap(),
             }
         }
 
-        /// The tiled road: `out` ids, weights, gate logits; `logits` the `[m][experts]` buffer.
+        /// The tiled road of the router's tile `tile`: `out` ids, weights, gate logits; `logits` the `[m][experts]` buffer.
         fn tiled(
             &self,
+            tile: usize,
             x: &DeviceBuffer,
             m: u32,
             gate: bool,
             logits: &DeviceBuffer,
             out: [&DeviceBuffer; 3],
         ) {
-            let c = route_logits_launch_config(m, HIDDEN, self.experts).unwrap();
+            let c = route_logits_launch_config(m, HIDDEN, self.experts, self.tiles[tile]).unwrap();
             let gate_arg = if gate {
                 Arg::Ptr(&self.gate_card)
             } else {
                 Arg::U64(0)
             };
-            self.logits
+            self.logits[tile]
                 .launch(
                     c.grid,
                     c.block,
@@ -2336,7 +2531,8 @@ mod card {
     }
 
     /// The tiled road answers the host's logits, route (ids and weights) and gate logits bit for bit, at 1, 7, 128,
-    /// 129 and 1,000 rows, over 64 and 256 experts; without a shared gate it writes no gate logit and routes the same.
+    /// 129, 1,000 and 1,024 rows by each of `LOGIT_TILES`, over 64 and 256 experts; without a shared gate it writes no
+    /// gate logit and routes the same.
     #[test]
     #[ignore = "opens card 0"]
     fn the_tiled_router_is_the_hosts_bits() {
@@ -2345,14 +2541,24 @@ mod card {
         let h = HIDDEN as usize;
         let k = TOP_K as usize;
         for experts in [64u32, 256] {
-            let r = Router::new(&card, &mut keep, experts);
+            let r = Router::new(&card, &mut keep, experts, &[false, true]);
             let e = experts as usize;
-            for m in [1usize, 7, 128, 129, 1000] {
+            for (m, tile) in [1usize, 7, 128, 129, 1000, 1024]
+                .into_iter()
+                .flat_map(|m| (0..LOGIT_TILES.len()).map(move |tile| (m, tile)))
+            {
                 let x = rows(m, 0xa11ce ^ (m * 131 + e) as u64);
                 let xb = upload(&card, &x);
                 let new = [filled(&card, m * k), filled(&card, m * k), filled(&card, m)];
                 let logits = filled(&card, m * e);
-                r.tiled(&xb, m as u32, true, &logits, [&new[0], &new[1], &new[2]]);
+                r.tiled(
+                    tile,
+                    &xb,
+                    m as u32,
+                    true,
+                    &logits,
+                    [&new[0], &new[1], &new[2]],
+                );
                 card.synchronize().unwrap();
                 let (ids, weights, gates, got_logits) = (
                     words(&new[0], m * k),
@@ -2386,6 +2592,7 @@ mod card {
                 if m == 7 {
                     let alone = [filled(&card, m * k), filled(&card, m * k), filled(&card, m)];
                     r.tiled(
+                        tile,
                         &xb,
                         m as u32,
                         false,
@@ -2397,19 +2604,21 @@ mod card {
                     assert_eq!(words(&alone[1], m * k), weights);
                     assert!(words(&alone[2], m).iter().all(|&w| w == u32::MAX));
                 }
-                eprintln!("experts {experts} m={m}: the tiled router is the host's bits");
+                eprintln!(
+                    "experts {experts} m={m} tile {tile}: the tiled router is the host's bits"
+                );
             }
         }
     }
 
-    /// **Diagnostic**: the tiled road over a 28,888-row prompt, as one launch and as passes of 128 rows (the engine's),
-    /// and as many one-row passes; 256 experts of 2,048.
+    /// **Diagnostic**: the tiled road over a 28,888-row prompt by each of `LOGIT_TILES`, as one launch and as passes
+    /// of 128 to 2,048 rows (the engine's), and the rule alone over the passes of 128; 256 experts of 2,048.
     #[test]
     #[ignore = "opens card 0"]
     fn the_routers_time_over_a_long_prompt() {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let mut keep = Vec::new();
-        let r = Router::new(&card, &mut keep, 256);
+        let r = Router::new(&card, &mut keep, 256, &[false, true]);
         let total = 28_888usize;
         let x = rows(total, 0x51de);
         let xb = upload(&card, &x);
@@ -2431,22 +2640,29 @@ mod card {
             card.synchronize().unwrap();
             start.elapsed().as_secs_f64() * 1e3 / 3.0
         };
-        let one_new = time(&|| r.tiled(&xb, total as u32, true, &logits, outs));
-        // passes of 128 rows from the prompt's start: each a view would be the engine's; here the pass's rows are the
-        // first 128 (the cost is the same at every offset)
+        for (tile, shape) in r.tiles.iter().enumerate() {
+            let one = time(&|| r.tiled(tile, &xb, total as u32, true, &logits, outs));
+            eprintln!(
+                "diagnostic, tile of {} rows, one layer of 28,888 rows: one launch {one:.2} ms",
+                logit_tile(*shape).rows()
+            );
+            // passes from the prompt's start: each a view would be the engine's; here the pass's rows are the first
+            // (the cost is the same at every offset)
+            for width in [128usize, 256, 512, 1024, 2048] {
+                let passes = total.div_ceil(width);
+                let per = time(&|| {
+                    for p in 0..passes {
+                        let m = (total - width * p).min(width) as u32;
+                        r.tiled(tile, &xb, m, true, &logits, outs);
+                    }
+                });
+                eprintln!(
+                    "diagnostic, tile of {} rows: {passes} passes of {width} {per:.2} ms",
+                    logit_tile(*shape).rows()
+                );
+            }
+        }
         let passes = total.div_ceil(128);
-        let per_new = time(&|| {
-            for p in 0..passes {
-                let m = (total - 128 * p).min(128) as u32;
-                r.tiled(&xb, m, true, &logits, outs);
-            }
-        });
-        let row_tiled = time(&|| {
-            for _ in 0..passes {
-                r.tiled(&xb, 1, true, &logits, outs);
-            }
-        });
-        eprintln!("diagnostic: {passes} one-row routes {row_tiled:.2} ms");
         let per_rule = time(&|| {
             for p in 0..passes {
                 let m = (total - 128 * p).min(128) as u32;
@@ -2467,15 +2683,11 @@ mod card {
                     .unwrap();
             }
         });
-        eprintln!("diagnostic: of the tiled passes, the rule {per_rule:.2} ms");
+        eprintln!("diagnostic: of the passes of 128, the rule {per_rule:.2} ms");
         let attrs = |f: &Function| f.attributes().unwrap();
-        eprintln!(
-            "diagnostic, one layer of 28,888 rows: one launch {one_new:.2} ms; {passes} passes of 128 {per_new:.2} ms"
-        );
-        eprintln!(
-            "registers: logits {:?}, rule {:?}",
-            attrs(&r.logits),
-            attrs(&r.rule)
-        );
+        for (tile, f) in r.logits.iter().enumerate() {
+            eprintln!("registers: logits of tile {tile} {:?}", attrs(f));
+        }
+        eprintln!("registers: rule {:?}", attrs(&r.rule));
     }
 }

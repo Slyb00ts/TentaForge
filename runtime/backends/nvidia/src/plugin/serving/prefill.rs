@@ -249,7 +249,8 @@ impl<E: StepEngine> ServedModel<E> {
             .collect();
         let reaches: Vec<(usize, usize)> =
             runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
-        self.retake_staging_windows(&prompts, &reaches)?;
+        let through = reaches.iter().map(|&(_, reach)| reach).max().unwrap_or(0);
+        self.retake_staging_windows(&prompts, &reaches, through)?;
         if mixed {
             return self.prefill_mixed(chunks, &seats, &destination, rows, answers);
         }

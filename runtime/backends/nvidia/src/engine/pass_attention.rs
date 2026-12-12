@@ -12,8 +12,7 @@
 use super::{EngineError, FlashDecode, R, f, kv_stream, rows_of, write_target};
 use crate::driver::{Arg, DeviceBuffer, Function, Stream};
 use crate::emitter::kernels::{
-    attention, gemma4_kernels::ActivationBlocks, kv_e4m3, paged_flash, paged_flash_decode,
-    paged_flash_split,
+    attention, gemma4_kernels::ActivationBlocks, kv_e4m3, paged_flash_decode, paged_flash_split,
 };
 use crate::kernel::Target;
 use std::cell::Cell;
@@ -72,9 +71,10 @@ pub(crate) struct PassAttention<'a> {
 }
 
 /// **The one-row tensor-core attention's kernels that read a selection** of each row's key blocks over an f16 pool of
-/// heads of `head_dim` under `plan` ([`PassAttention::select`]): the selected decode split and prompt tile kernels, and the
-/// plain and gated combines (the combines read the records as they read any). The set a Stream engine loads where its
-/// attention layers select their blocks; launched with `select: None` its kernels would read no selection words.
+/// heads of `head_dim` under `plan` ([`PassAttention::select`]): the selected decode split and prompt tile kernels (the
+/// tile the architecture's row names, `FlashSplitRule::selected_prompt`), and the plain and gated combines (the
+/// combines read the records as they read any). The set a Stream engine loads where its attention layers select their
+/// blocks; launched with `select: None` its kernels would read no selection words.
 ///
 /// # Errors
 /// A kernel the emitter refuses for the width, or one the card does not load.
@@ -96,7 +96,12 @@ pub(crate) fn selected_flash_decode(
         ))?),
         combine_quantized: None,
         prompt_tiles: Some(load(
-            paged_flash_split::paged_flash_prompt_split_selected_f16(t, head_dim, a),
+            paged_flash_split::paged_flash_prompt_split_selected_f16(
+                t,
+                head_dim,
+                a,
+                paged_flash_decode::flash_split_rule(t).selected_prompt.tile,
+            ),
         )?),
         multiprocessors: card.info().multiprocessors,
         plan,
@@ -696,17 +701,27 @@ impl PassAttention<'_> {
             Some([keys, values]) => (Arg::View(keys), Arg::View(values)),
             None => (Arg::Ptr(k_pool), Arg::Ptr(v_pool)),
         };
+        // a selecting pass's tiles and cut are the architecture's row; every other pass's tile is 64 rows of a head
+        let selected = self
+            .select
+            .map(|_| paged_flash_decode::flash_split_rule(target).selected_prompt);
+        let prompt_tile = selected.map_or(paged_flash_split::PromptTile::Rows, |rule| rule.tile);
+        if prompt_tile == paged_flash_split::PromptTile::Folded
+            && q_heads != kv_heads * paged_flash_split::FOLDED_HEADS
+        {
+            return Err(format!(
+                "the folded prompt tile holds {} query heads a key head, not {q_heads} over {kv_heads}",
+                paged_flash_split::FOLDED_HEADS
+            )
+            .into());
+        }
         for run in paged_flash_split::prompt_runs(
             target,
             tokens_per,
             pass_firsts,
             kv_heads,
             (head_dim, fd.plan.accumulate),
-            (
-                self.place.map_or(0, |place| place.window),
-                self.select
-                    .map_or(u32::MAX, |_| paged_flash_split::SELECTED_ROWS_FROM),
-            ),
+            (self.place.map_or(0, |place| place.window), selected),
             flash_work.len() / 4,
         ) {
             match run {
@@ -730,11 +745,10 @@ impl PassAttention<'_> {
                     if from >= to {
                         continue;
                     }
-                    let tps = tokens_per.div_ceil(paged_flash::PAGED_FLASH_ROWS);
-                    let tile_row = |tile: u32| {
-                        tile / tps * tokens_per + tile % tps * paged_flash::PAGED_FLASH_ROWS
-                    };
-                    // the launch of the run's splits from `first` to `first + count`: grid, block and walk
+                    let tps = tokens_per.div_ceil(prompt_tile.rows());
+                    let tile_row = |at: u32| at / tps * tokens_per + at % tps * prompt_tile.rows();
+                    // the launch of the run's splits from `first` to `first + count`: block and walk (its grid is the
+                    // spread's, over the tile's key heads or heads and the run's tiles)
                     let launch_of = |first: u32, count: u32, most: u32| {
                         paged_flash_split::paged_flash_split_launch_config(
                             m,
@@ -910,7 +924,8 @@ impl PassAttention<'_> {
                     let held = splits - first_split;
                     // **a staged pass's run** (`staged_reads`, a lone prompt's run over the split its parts were cut for):
                     // every head attends the history part by part out of the windows, its records in the windows' own, so
-                    // the store is read once a layer; a run of more rows than one head's records there fit reads in place
+                    // the store is read once a layer; a run of more rows than one tile's heads' records there fit reads
+                    // in place
                     let staged_run = staged.filter(|layer| {
                         ring.is_none()
                             && first_split == 0
@@ -919,7 +934,7 @@ impl PassAttention<'_> {
                                 records.len() / 4
                                     >= paged_flash_split::split_workspace_floats(
                                         rows as usize,
-                                        1,
+                                        prompt_tile.heads(),
                                         head_dim,
                                         held,
                                         fd.plan.accumulate,
@@ -928,7 +943,7 @@ impl PassAttention<'_> {
                     });
                     let staged_work = staged_run.and_then(|layer| layer.records());
                     let work: &DeviceBuffer = staged_work.as_ref().unwrap_or(flash_work);
-                    let group = paged_flash_split::prompt_head_group(
+                    let group = prompt_tile.head_group(paged_flash_split::prompt_head_group(
                         target,
                         rows,
                         held,
@@ -936,7 +951,7 @@ impl PassAttention<'_> {
                         head_dim,
                         fd.plan.accumulate,
                         work.len() / 4,
-                    );
+                    ));
                     // the run's tiles, or (a streamed step) runs of tiles whose seats' ring spans start
                     // at the same split and whose resident tails start at the same split: (first tile,
                     // tiles, the first split of the ring span, the first of the tail)
@@ -957,9 +972,7 @@ impl PassAttention<'_> {
                                 // the tile's rows: at most a tile's, within its seat's
                                 let seat_end = tile / tps * tokens_per + tokens_per;
                                 let tail = (first
-                                    ..(first + paged_flash::PAGED_FLASH_ROWS)
-                                        .min(seat_end)
-                                        .min(to))
+                                    ..(first + prompt_tile.rows()).min(seat_end).min(to))
                                     .map(|row| ring.tail_first_split(row as usize, split, splits))
                                     .collect::<R<Vec<u32>>>()?
                                     .into_iter()
@@ -994,7 +1007,7 @@ impl PassAttention<'_> {
                                 paged_flash_split::prompt_walk(target, head_dim),
                             )?
                             .spread(
-                                heads,
+                                heads / prompt_tile.heads(),
                                 tiles_count,
                                 fd.multiprocessors,
                             );

@@ -42,6 +42,12 @@ use crate::kernel::Target;
 /// parts ahead of the attention, so a full layer's first parts are copied while the sliding layers before it run.
 pub(crate) const STAGED_WINDOWS: usize = 16;
 
+/// **The positions a whole history's window grows by** (the `Stream` engine's wide pass, [`StagedParts::Whole`]): a word
+/// maps the window for the history it reads rounded up to this step, so a lone prompt's runs map it again once a step
+/// (eight times in a 128K prompt) instead of every run, and never for its whole promise up front. Qwen4-35B-A3B's window
+/// on a 3090 is 34,006 bytes a block, 35 MB a step.
+pub(crate) const WHOLE_WINDOW_STEP: usize = 16_384;
+
 /// **The parts one launch of the tile kernel attends** (whole parts of consecutive splits, waited for together and
 /// released together): a launch over one split of a 256-row pass is 128 blocks, under two waves of the card's SMs; four
 /// keep the grid wide while the copy stream stays up to twelve parts ahead. No bit moves: every split's record is the one
@@ -154,6 +160,18 @@ fn staging_sizes(
         count * slots as usize * slot,
         rows * heads * splits as usize * record_bytes,
     )
+}
+
+/// **[`StagedWindows::reach_for`] before its windows**: the reach windows parted by `parts` are mapped at for a prompt
+/// promised `promised` positions whose word reads through `through`.
+fn windows_reach(parts: &StagedParts, promised: usize, through: usize) -> usize {
+    match parts {
+        StagedParts::Whole => through
+            .max(1)
+            .next_multiple_of(WHOLE_WINDOW_STEP)
+            .min(promised),
+        StagedParts::Splits(_) => promised,
+    }
 }
 
 /// `len` rounded up to whole granules of `granule`.
@@ -270,6 +288,15 @@ impl StagedWindows {
             whole_granules(windows, self.windows.granule()).min(self.windows.reserved()),
             records,
         )
+    }
+
+    /// **The reach the windows of a prompt promised `promised` positions are mapped at for a word whose passes read
+    /// through `through`**: a whole history's window holds only the history the word reads, rounded up to
+    /// [`WHOLE_WINDOW_STEP`] (the window of a 128K promise up front took the room of the 2,048-row word's pass scratch
+    /// from the prompt's first run: 279 MB beside 725 MB in a `P` of 983 MB, every pass of the prompt at 1,024 rows);
+    /// windows of splits are sized by the promise, whose longest row sets the split.
+    pub(crate) fn reach_for(&self, promised: usize, through: usize) -> usize {
+        windows_reach(&self.parts, promised, through)
     }
 
     /// **The bytes a prompt reaching `reach` positions maps**, cut by `cut` (a record of `P`).
@@ -619,6 +646,7 @@ impl Drop for StagedWindows {
 mod tests {
     use super::{
         STAGED_WINDOWS, StagedParts, StagingCut, StagingShape, staging_sizes, whole_granules,
+        windows_reach,
     };
     use crate::kernel::Target;
 
@@ -725,6 +753,29 @@ mod tests {
         assert_eq!(
             staging_sizes(&StagedParts::Whole, slots, 17, StagingCut::WHOLE).0,
             2
+        );
+    }
+
+    /// **A whole history's window is mapped for the history its word reads, a step at a time, never past the promise; a
+    /// window of splits for the promise** (Qwen4-35B-A3B's 128K prompt on a 3090: its first run maps 16,384 positions, 35
+    /// MB, where the promise's 279 MB took the 2,048-row word's room).
+    /// **Mutation.** Size a whole history by the promise, round down, or pass the promise: an answer moves.
+    #[test]
+    fn a_whole_history_window_grows_with_the_history_its_word_reads() {
+        let promised = 130_361;
+        for (through, reach) in [
+            (0, 16_384),
+            (2_048, 16_384),
+            (16_384, 16_384),
+            (16_385, 32_768),
+            (83_968, 98_304),
+            (129_024, 130_361),
+        ] {
+            assert_eq!(windows_reach(&StagedParts::Whole, promised, through), reach);
+        }
+        assert_eq!(
+            windows_reach(&StagedParts::Splits(SHAPE), promised, 2_048),
+            promised
         );
     }
 }

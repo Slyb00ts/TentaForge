@@ -437,7 +437,8 @@ impl<E: StepEngine> ServedModel<E> {
     /// cached prefix give way first. Nothing taken where it still lacks it or work on the card holds the blocks: the seat's
     /// passes read the store in place until a later pass of its prompt takes them ([`Self::retake_staging_windows`]), and
     /// the line says so once (`name`). **The windows are as large as the staging prompts' reach asks** (a window one split
-    /// of its longest row, the records its most splits), and where `P` still lacks them after the road, its heads are
+    /// of its longest row, the records its most splits; a whole history's window the history the word reads through
+    /// `through`, a later word past it mapping it again larger: `StagedWindows::reach_for`), and where `P` still lacks them after the road, its heads are
     /// attended in head groups, each staging the history again, through fewer windows ([`STAGING_CUTS`]) (smaller records: a lone 32K prompt
     /// beside the 31B's drafter on one 3090 staged where it read in place). `writes` are the seats of the word asking and the positions they write from, kept
     /// on the card as the step records' road keeps them; `growth` the card blocks the word's admission promised them past
@@ -449,14 +450,9 @@ impl<E: StepEngine> ServedModel<E> {
         &mut self,
         name: bool,
         writes: &[(usize, usize)],
-        growth: usize,
+        (growth, through): (usize, usize),
     ) -> NvidiaResult<()> {
-        let reach = self
-            .staging_prompts
-            .iter()
-            .filter_map(|&seat| self.seats.promised_positions().get(seat).copied())
-            .max()
-            .unwrap_or(0);
+        let reach = self.staging_reach(through);
         let finest = STAGING_CUTS[STAGING_CUTS.len() - 1];
         let bytes = self.engine.staging_windows_bytes(reach, StagingCut::WHOLE);
         if bytes == 0 || self.engine.staging_windows_hold(reach, finest) {
@@ -547,13 +543,19 @@ impl<E: StepEngine> ServedModel<E> {
         &mut self,
         writes: &[(usize, usize)],
         reaches: &[(usize, usize)],
+        through: usize,
     ) -> NvidiaResult<()> {
         for &(seat, _) in writes {
             if self.stages_its_prompt(seat) {
                 self.staging_prompts.insert(seat);
             }
         }
-        if self.engine.staging_windows_mapped() > 0
+        let finest = STAGING_CUTS[STAGING_CUTS.len() - 1];
+        let held = self.engine.staging_windows_mapped() > 0
+            && self
+                .engine
+                .staging_windows_hold(self.staging_reach(through), finest);
+        if held
             || !writes
                 .iter()
                 .any(|(seat, _)| self.staging_prompts.contains(seat))
@@ -561,7 +563,19 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(());
         }
         let growth = self.seats.batch_growth(reaches)?;
-        self.take_staging_windows(false, writes, growth)
+        self.take_staging_windows(false, writes, (growth, through))
+    }
+
+    /// **The reach the staging windows are mapped at for a word whose passes read through `through`**: the staging
+    /// prompts' longest promise, as the engine's windows take it (`StepEngine::staging_windows_reach`).
+    fn staging_reach(&self, through: usize) -> usize {
+        let promised = self
+            .staging_prompts
+            .iter()
+            .filter_map(|&seat| self.seats.promised_positions().get(seat).copied())
+            .max()
+            .unwrap_or(0);
+        self.engine.staging_windows_reach(promised, through)
     }
 
     /// **The staging windows go back to `P` where no seat promised past the card still writes its prompt** (asked at a
@@ -621,7 +635,7 @@ impl<E: StepEngine> ServedModel<E> {
     #[cfg(test)]
     pub(crate) fn stage_prompt_of(&mut self, seat: usize, from: usize) -> NvidiaResult<u64> {
         self.staging_prompts.insert(seat);
-        self.take_staging_windows(false, &[(seat, from)], 0)?;
+        self.take_staging_windows(false, &[(seat, from)], (0, usize::MAX))?;
         Ok(self.engine.staging_windows_mapped())
     }
 

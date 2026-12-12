@@ -109,7 +109,8 @@ impl<E: StepEngine> ServedModel<E> {
                 .iter()
                 .map(|&(seat, first)| (seat, first + self.room_reach(chunks, total)))
                 .collect();
-            if let Err(refusal) = self.retake_staging_windows(&writes, &reaches) {
+            let through = writes.first().map_or(0, |&(_, first)| first + total);
+            if let Err(refusal) = self.retake_staging_windows(&writes, &reaches, through) {
                 return (0, Some(refusal));
             }
             let growth = match self.seats.batch_growth(&reaches) {
@@ -233,6 +234,36 @@ impl<E: StepEngine> ServedModel<E> {
         self.prepare(seat, reach, from_zero)
     }
 
+    /// **The card's room for a lone prompt's next run, made at the end of a run beside a host store**: the room road
+    /// (`card_room`) asked for the blocks of `[from, reach)`, the seat's own oldest blocks spilled below its keep tail where
+    /// `P` cannot back them, and the spills landed, so the card's free blocks hold the next run. The host cuts a run to the
+    /// blocks the card holds free (`chunk_run_room`): each pass made only its own room, so at a promise past the card
+    /// every run after the free blocks ran out was cut there and its next chunks crossed alone (Qwen4-35B-A3B's 64K prompt
+    /// on one 3090: 28 chunks of 256 rows alone at 110 ms where a wide pass runs one in 56). The spills are those the next
+    /// run's first pass would make; nothing is mapped. An ordinary `BUSY` (the room short) leaves the run as it is.
+    ///
+    /// # Errors
+    /// A room road that failed after the table moved, or a landing lost.
+    fn room_for_the_next_run(
+        &mut self,
+        seat: usize,
+        from: usize,
+        reach: usize,
+    ) -> NvidiaResult<()> {
+        if reach <= from {
+            return Ok(());
+        }
+        match self.card_room(seat, from, reach, &[]) {
+            Err(refusal) if crate::engine::pool_device::ordinary_busy(&refusal) => {}
+            made => made?,
+        }
+        if self.seats.shared().landing_blocks() > 0 {
+            tenta_pool_runtime::SeatPool::land_spill_jobs(self, Instant::now() + LANDING_WAIT)?;
+            self.rename_spilled_blocks();
+        }
+        Ok(())
+    }
+
     /// **The joined run's passes** (admitted, the pass scratch mapped to `widest` rows): the pieces of the floor's grid
     /// joined into wide passes, the seat standing at each pass's end; the deciding row read from the last pass's last row.
     fn joined_run(
@@ -316,6 +347,21 @@ impl<E: StepEngine> ServedModel<E> {
             Ok((row, marks)) => {
                 self.commit_ring_marks(marks);
                 self.seats.set_occupancy(seat, started.elapsed().as_nanos());
+                // the prompt goes on: the card's room for its next run is made now, so the host's room check
+                // (`chunk_run_room`) finds a whole run where the card held only this one's blocks; the run committed
+                // whole, so a refusal here is no part of its answer (the next call meets its cause itself)
+                let prompt_end = chunks.last().map_or(reach, |chunk| {
+                    usize::try_from(chunk.prompt_end).unwrap_or(reach)
+                });
+                if per_pass
+                    && !deciding
+                    && let Err(refusal) =
+                        self.room_for_the_next_run(seat, reach, (reach + widest).min(prompt_end))
+                {
+                    eprintln!(
+                        "tenta-backend-nvidia next_run_room_refused seat={seat} at={reach} cause=\"{refusal}\""
+                    );
+                }
                 if let Some(destination) = rows.first_mut() {
                     destination.copy_from_slice(&row);
                 }

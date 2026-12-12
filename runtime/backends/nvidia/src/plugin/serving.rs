@@ -227,6 +227,11 @@ pub(crate) trait StepEngine {
     ) -> u64 {
         0
     }
+    /// **The reach the staging windows of a prompt promised `promised` positions are mapped at for a word whose passes
+    /// read through `through`** (`StagedWindows::reach_for`): the promise, but for a whole history's window.
+    fn staging_windows_reach(&self, promised: usize, _through: usize) -> usize {
+        promised
+    }
     /// Whether the staging windows mapped now stage a prompt reaching `reach` positions, at most as finely cut as
     /// `cut`.
     fn staging_windows_hold(
@@ -3541,7 +3546,7 @@ impl<E: StepEngine> ServedModel<E> {
         {
             self.staging_prompts.insert(seat);
             let writes = [(seat, self.seats.held(seat))];
-            self.take_staging_windows(true, &writes, 0)?;
+            self.take_staging_windows(true, &writes, (0, self.seats.held(seat)))?;
             // **a staged prompt's windows come before its drafting** (prefill first): where `P` lacks them beside the
             // seat's drafter context, the request drafts nothing (`DraftContexts::leave_out`), the context's room goes
             // back and the windows are asked again (the 3090's 8K beside the 31B's drafter: 14.3 s in place where the
@@ -3560,7 +3565,7 @@ impl<E: StepEngine> ServedModel<E> {
             {
                 let _ = self.give_back_spare_drafter_records();
                 let _ = self.hold_promises();
-                self.take_staging_windows(false, &writes, 0)?;
+                self.take_staging_windows(false, &writes, (0, self.seats.held(seat)))?;
                 if self.engine.staging_windows_mapped() > 0 {
                     eprintln!(
                         "tenta-backend-nvidia drafter_left_out seat={seat} positions={positions} reason=its-windows-lack-room"
@@ -11245,7 +11250,7 @@ mod tests {
             served.engine.staging_bytes = 8 * block;
             let base = served.seats().store_base().expect("a store");
             served
-                .take_staging_windows(false, &[(0, from)], 0)
+                .take_staging_windows(false, &[(0, from)], (0, usize::MAX))
                 .expect("the windows' road");
             let stored: Vec<usize> = served
                 .seats()

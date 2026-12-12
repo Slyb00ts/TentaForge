@@ -528,9 +528,9 @@ pub(crate) struct Kernels {
     pub(crate) index_scores: Function,
     pub(crate) index_scores_row: Function,
     pub(crate) index_select: Function,
-    /// The router: its logits over a tile of rows (a decode pass's with a warp a column, `route_logits_rows`: the
-    /// same bits), then each row's rule (`stream_routed`).
-    pub(crate) route_logits: Function,
+    /// The router: its logits over a tile of rows (the narrow tile's kernel, then the wide one's, a decode
+    /// pass's with a warp a column, `route_logits_rows`: the same bits), then each row's rule (`stream_routed`).
+    pub(crate) route_logits: Vec<Function>,
     pub(crate) route_logits_rows: Function,
     pub(crate) route_rule: Function,
     pub(crate) group: Function,
@@ -1901,11 +1901,16 @@ impl NvidiaStreamEngine {
                 &mut keep,
             )?,
             index_select: load_kernel(card, e_(stream_qsa::qsa_index_select(t))?, &mut keep)?,
-            route_logits: load_kernel(
-                card,
-                e_(stream_routed::stream_route_logits(t, shape.experts))?,
-                &mut keep,
-            )?,
+            route_logits: [false, true]
+                .into_iter()
+                .map(|wide| {
+                    load_kernel(
+                        card,
+                        e_(stream_routed::stream_route_logits(t, shape.experts, wide))?,
+                        &mut keep,
+                    )
+                })
+                .collect::<Result<_, _>>()?,
             route_logits_rows: load_kernel(
                 card,
                 e_(stream_routed::stream_route_logits_rows(t, shape.experts))?,

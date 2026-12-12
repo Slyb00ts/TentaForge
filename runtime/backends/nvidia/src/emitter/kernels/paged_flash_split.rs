@@ -278,9 +278,9 @@ pub fn paged_flash_combine_launch_config(
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptAttentionRun {
-    /// `paged_flash_split_f16` over tiles `first_tile..first_tile + tiles` of the pass (rows `first_row..first_row +
-    /// rows`) cut into `splits` splits of the decode attention's base split, then `paged_flash_combine_f32` over the
-    /// same rows.
+    /// `paged_flash_split_f16` over tiles `first_tile..first_tile + tiles` of the pass (tiles of the pass's
+    /// [`PromptTile`], [`prompt_runs`]; rows `first_row..first_row + rows`) cut into `splits` splits of the decode
+    /// attention's base split, then `paged_flash_combine_f32` over the same rows.
     Tiles {
         first_tile: u32,
         tiles: u32,
@@ -414,14 +414,74 @@ const fn window_low(len: u32, window: u32) -> u32 {
     }
 }
 
-/// **The first position from which a selecting pass's prompt rows run the one-row attention** (Qwen4-35B-A3B's QSA,
-/// [`paged_flash_prompt_split_selected_f16`]): the tile kernel walks the union of its 64 rows' selections, nearly every
-/// key tile at depth, where the one-row kernel skips each tile its own row does not attend. Both answer a row the one-row
-/// attention's bits of its own length, so the cut moves no bit. Measured over HTTP on the GB10: rows from 8,192 made a 32K
-/// prompt 3 to 5 % slower; from 32,768 a 122K prompt took 54.4 to 54.6 s where it took 57.9 to 58.2
-/// (`evidence/TF-P02-140/gb10-qwen4-deep-rows-20261211.md`).
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+/// **The first position from which a selecting pass's prompt rows run the one-row attention under the 64-row tile**
+/// (Qwen4-35B-A3B's QSA, [`paged_flash_prompt_split_selected_f16`] over [`PromptTile::Rows`]): that tile walks the union
+/// of its 64 rows' selections, nearly every key tile at depth, where the one-row kernel skips each tile its own row does
+/// not attend. Both answer a row the one-row attention's bits of its own length, so the cut moves no bit. Measured over
+/// HTTP on the GB10: rows from 8,192 made a 32K prompt 3 to 5 % slower; from 32,768 a 122K prompt took 54.4 to 54.6 s
+/// where it took 57.9 to 58.2 (`evidence/TF-P02-140/gb10-qwen4-deep-rows-20261211.md`).
 pub(crate) const SELECTED_ROWS_FROM: u32 = 32_768;
+
+/// Consecutive rows (tokens) of a seat a block of the folded tile holds ([`PromptTile::Folded`]).
+pub const FOLDED_TOKENS: u32 = 8;
+
+/// Query heads of one key head a block of the folded tile holds ([`PromptTile::Folded`]): the tile serves a model whose
+/// key heads each answer exactly this many query heads.
+pub const FOLDED_HEADS: u32 = PAGED_FLASH_ROWS / FOLDED_TOKENS;
+
+/// **The rows a block of the selected prompt tile kernel holds** ([`paged_flash_prompt_split_selected_f16`]), as the 64
+/// rows of the matrix unit. A row's instructions are the same in both, so a row answers the one-row attention's bits of
+/// its own length in either; they differ in what the block shares: its key and value tiles, and the union of its rows'
+/// selections it walks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptTile {
+    /// [`PAGED_FLASH_ROWS`] consecutive rows of a seat, one query head: the plain kernels' tile.
+    Rows,
+    /// [`FOLDED_TOKENS`] consecutive rows of a seat, each with the [`FOLDED_HEADS`] query heads of one key head (warp `w`
+    /// holds heads `2 w` and `2 w + 1` of the key head, a lane's two matrix rows one row of the seat): a selection is a
+    /// row's, shared by its heads, so the block walks the union of eight rows' selections where the 64-row tile walks
+    /// sixty-four, and each key and value tile it copies serves eight heads.
+    Folded,
+}
+
+impl PromptTile {
+    /// The rows of the pass a block holds.
+    #[must_use]
+    pub const fn rows(self) -> u32 {
+        match self {
+            Self::Rows => PAGED_FLASH_ROWS,
+            Self::Folded => FOLDED_TOKENS,
+        }
+    }
+
+    /// The query heads a block holds: a launch's heads are a whole number of them, and its grid's first extent is
+    /// its heads over this.
+    #[must_use]
+    pub const fn heads(self) -> u32 {
+        match self {
+            Self::Rows => 1,
+            Self::Folded => FOLDED_HEADS,
+        }
+    }
+
+    /// `group` heads (a launch's, [`prompt_head_group`]) cut down to a whole number of the tile's heads, at least one
+    /// tile's: [`prompt_runs`] sizes a run so that one tile's heads of its records fit a launch.
+    #[must_use]
+    pub const fn head_group(self, group: u32) -> u32 {
+        let whole = group / self.heads();
+        (if whole == 0 { 1 } else { whole }) * self.heads()
+    }
+}
+
+/// **How a selecting pass's prompt rows run on an architecture** (Qwen4-35B-A3B's sparse attention): the selected tile
+/// kernel's [`PromptTile`], and the first position from which a row runs the one-row attention instead (`u32::MAX`:
+/// none). A row of either answers the one-row attention's bits of its own length, so the choice moves no bit. The
+/// architecture's row is [`super::paged_flash_decode::FlashSplitRule::selected_prompt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedPrompt {
+    pub(crate) tile: PromptTile,
+    pub(crate) rows_from: u32,
+}
 
 /// A tile run [`prompt_runs`] is still growing.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -447,8 +507,10 @@ struct OpenRun {
 /// split runs the decode attention row by row.
 /// Under a sliding window of `window` positions (0: none) a tile run starts at the split holding the least first visible
 /// position of its rows (`first_split`) and its records are those of its splits from there, so a row far past the window
-/// launches and keeps the splits of its window alone, whatever its length. A tile whose shortest row stands at or past
-/// position `rows_from` (its length past it; `u32::MAX`: none) runs row by row too: a selecting pass's [`SELECTED_ROWS_FROM`].
+/// launches and keeps the splits of its window alone, whatever its length. A selecting pass (`selected`, the
+/// architecture's [`SelectedPrompt`]) runs its tiles of [`SelectedPrompt::tile`] (a run's tiles and records counted in
+/// them, its records sized for one tile's heads) and a tile whose shortest row stands at or past position
+/// [`SelectedPrompt::rows_from`] (its length past it) row by row; every other pass runs tiles of [`PromptTile::Rows`].
 #[must_use]
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn prompt_runs(
@@ -457,10 +519,15 @@ pub(crate) fn prompt_runs(
     firsts: &[u32],
     kv_heads: u32,
     (head_dim, accumulate): (u32, AttentionAccumulate),
-    (window, rows_from): (u32, u32),
+    (window, selected): (u32, Option<SelectedPrompt>),
     workspace_floats: usize,
 ) -> Vec<PromptAttentionRun> {
-    let tps = per_seat.div_ceil(PAGED_FLASH_ROWS);
+    let SelectedPrompt { tile, rows_from } = selected.unwrap_or(SelectedPrompt {
+        tile: PromptTile::Rows,
+        rows_from: u32::MAX,
+    });
+    let tile_rows = tile.rows();
+    let tps = per_seat.div_ceil(tile_rows);
     let mut runs: Vec<PromptAttentionRun> = Vec::new();
     let mut open: Option<OpenRun> = None;
     let close = |runs: &mut Vec<PromptAttentionRun>, run: OpenRun| {
@@ -483,8 +550,8 @@ pub(crate) fn prompt_runs(
     };
     let fits = |tiles: u32, split: u32, longest: u32, first_split: u32| {
         split_workspace_floats(
-            (tiles * PAGED_FLASH_ROWS) as usize,
-            1,
+            (tiles * tile_rows) as usize,
+            tile.heads(),
             head_dim,
             longest.div_ceil(split) - first_split,
             accumulate,
@@ -493,12 +560,12 @@ pub(crate) fn prompt_runs(
     for (seat, &first) in firsts.iter().enumerate() {
         for t in 0..tps {
             let seat = seat as u32;
-            let row = seat * per_seat + t * PAGED_FLASH_ROWS;
-            let valid = (per_seat - t * PAGED_FLASH_ROWS).min(PAGED_FLASH_ROWS);
-            let longest = first + t * PAGED_FLASH_ROWS + valid;
+            let row = seat * per_seat + t * tile_rows;
+            let valid = (per_seat - t * tile_rows).min(tile_rows);
+            let longest = first + t * tile_rows + valid;
             // a tile is a tile run where every row of it has the decode attention's one effective split and the
             // tile's splits fit; a tile across a doubling of the split runs the decode attention row by row
-            let shortest = first + t * PAGED_FLASH_ROWS + 1;
+            let shortest = first + t * tile_rows + 1;
             let split = paged_flash_decode_effective_split(target, kv_heads, longest);
             let split = if split == paged_flash_decode_effective_split(target, kv_heads, shortest)
                 && shortest <= rows_from
@@ -794,11 +861,12 @@ struct TileSelection {
     off: Reg,
 }
 
-/// The registers [`emit_selection_union`] reads: the block's threads and thread, the lane's two rows
+/// The registers [`emit_selection_union`] reads: the block's threads, its rows of the pass and thread, the lane's two rows
 /// (`gr0`, `gr1`) and their lengths, the block's first row and valid rows, `lens`, the split's positions and where the union
 /// lies (the shared base and the bytes past it).
 struct UnionInputs {
     threads: u32,
+    block_rows: u32,
     tid: Reg,
     rows: (Reg, Reg, Reg, Reg),
     tile_rows: (Reg, Reg),
@@ -816,6 +884,7 @@ fn emit_selection_union(
 ) -> Result<TileSelection, EmitError> {
     let UnionInputs {
         threads,
+        block_rows,
         tid,
         rows: (gr0, gr1, len0, len1),
         tile_rows: (base_row, valid),
@@ -863,10 +932,10 @@ fn emit_selection_union(
         }
     }
     k.line("bar.sync 0;");
-    // a thread's row (`tid % 64`, the last valid one past them) and its words from `first_word + tid / 64`, a step of
-    // `threads / 64`, to the split's last (at most the union's)
-    let rows_a_step = threads / PAGED_FLASH_ROWS;
-    k.line(format!("and.b32 {row}, {tid}, {};", PAGED_FLASH_ROWS - 1));
+    // a thread's row (`tid % block_rows`, the last valid one past them) and its words from `first_word + tid /
+    // block_rows`, a step of `threads / block_rows`, to the split's last (at most the union's)
+    let rows_a_step = threads / block_rows;
+    k.line(format!("and.b32 {row}, {tid}, {};", block_rows - 1));
     k.line(format!("sub.u32 {word}, {valid}, 1;"));
     k.line(format!("min.u32 {row}, {row}, {word};"));
     k.line(format!("add.u32 {row}, {row}, {base_row};"));
@@ -882,7 +951,7 @@ fn emit_selection_union(
     k.line(format!("min.u32 {last}, {last}, {word};"));
     k.line(format!(
         "shr.u32 {word}, {tid}, {};",
-        PAGED_FLASH_ROWS.trailing_zeros()
+        block_rows.trailing_zeros()
     ));
     k.line(format!("add.u32 {word}, {word}, {first_word};"));
     let (value, address) = (r(k), rd(k));
@@ -961,7 +1030,7 @@ pub fn paged_flash_prompt_split_f16(
         accumulate,
         false,
         RecordColumns::of(accumulate),
-        false,
+        None,
     )
 }
 
@@ -1017,7 +1086,7 @@ pub fn paged_flash_prompt_split_windowed_f16(
         accumulate,
         true,
         RecordColumns::of(accumulate),
-        false,
+        None,
     )
 }
 
@@ -1038,35 +1107,42 @@ pub fn paged_flash_prompt_split_e4m3(
         accumulate,
         false,
         RecordColumns::of(accumulate),
-        false,
+        None,
     )
 }
 
-/// Builds `paged_flash_split_f16_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_prompt_split_f16`] reading a selection
-/// of each row's key blocks (Qwen4-35B-A3B's sparse attention). Its parameters are that kernel's, then `select` (one
-/// `u32` a bit of 32 blocks of [`SELECTION_BLOCK_POSITIONS`] positions, `select_words` words a row, indexed by the pass's
-/// row as `lens` is) and `select_words`, then `tier_k`, `tier_v` and `tier_from`: an entry at or past `tier_from` names
-/// slot `entry - tier_from` of a host store read in place, laid out as the pools (a slot a block, its key heads
-/// head-major), over those bases (`u32::MAX` for none); only the base moves, so a block's bits do not depend on where it
-/// lies. A row of length `len` attends key position `q < len` iff `q >= 4 * (len / 4)`
-/// (the tail) or bit `(q / 4) % 32` of `select[row * select_words + (q / 4) / 32]` is set (a word past `select_words`
-/// sets none): a position it leaves out scores `-inf`, so its probability is an exact zero and the row's maximum does
-/// not move, as [`super::paged_flash_decode::paged_flash_decode_split_selected_f16`] masks it. A block first ORs its rows'
-/// words over its split into shared memory (the union, [`SELECTION_UNION_WORDS`] words from the split's start, a tile past
-/// them taken as attended): a key tile no row of the block attends a position of is skipped, and a position no row
-/// attends is zero-filled in the copies. A row the tile walks but does not attend keeps its state (an all `-inf` tile
-/// multiplies its sums by one, or leaves the empty state empty), so a row's bits do not depend on the rows beside it
-/// (while the sequence's values are finite: a value of a position another row attends meets the row's zero weight, as
-/// past a row's length in the kernel without a selection). Every other instruction is the kernel's own, in its order, so
-/// a row whose selection sets every block below `len / 4` has that kernel's bits. Built over an f16 pool without a window,
-/// below heads of 512.
+/// Builds `paged_flash_split_f16_d{head_dim}{_acc16}{_hrec}_sel` (`_sel_fold` for [`PromptTile::Folded`]):
+/// [`paged_flash_prompt_split_f16`] reading a selection of each row's key blocks (Qwen4-35B-A3B's sparse attention).
+/// Its parameters are that kernel's, then `select` (one `u32` a bit of 32 blocks of [`SELECTION_BLOCK_POSITIONS`]
+/// positions, `select_words` words a row, indexed by the pass's row as `lens` is) and `select_words`, then `tier_k`,
+/// `tier_v` and `tier_from`: an entry at or past `tier_from` names slot `entry - tier_from` of a host store read in
+/// place, laid out as the pools (a slot a block, its key heads head-major), over those bases (`u32::MAX` for none);
+/// only the base moves, so a block's bits do not depend on where it lies. A row of length `len` attends key position `q
+/// < len` iff `q >= 4 * (len / 4)` (the tail) or bit `(q / 4) % 32` of `select[row * select_words + (q / 4) / 32]` is
+/// set (a word past `select_words` sets none): a position it leaves out scores `-inf`, so its probability is an exact
+/// zero and the row's maximum does not move, as [`super::paged_flash_decode::paged_flash_decode_split_selected_f16`]
+/// masks it. A block first ORs its rows' words over its split into shared memory (the union, [`SELECTION_UNION_WORDS`]
+/// words from the split's start, a tile past them taken as attended): a key tile no row of the block attends a position
+/// of is skipped, and a position no row attends is zero-filled in the copies. A row the tile walks but does not attend
+/// keeps its state (an all `-inf` tile multiplies its sums by one, or leaves the empty state empty), so a row's bits do
+/// not depend on the rows beside it (while the sequence's values are finite: a value of a position another row attends
+/// meets the row's zero weight, as past a row's length in the kernel without a selection). Every other instruction is
+/// the kernel's own, in its order, so a row whose selection sets every block below `len / 4` has that kernel's bits.
+/// Built over an f16 pool without a window, below heads of 512.
+///
+/// **The tile** (`tile`): a block holds 64 rows of one query head ([`PromptTile::Rows`], grid `(heads, tiles of 64 rows,
+/// splits)`), or 8 rows each with the 8 query heads of one key head ([`PromptTile::Folded`], grid `(heads / 8, tiles of 8
+/// rows, splits)`, block `x` the key head of the launch's heads `head_first + 8 x ..`; the launch's heads are a whole
+/// number of key heads, and a model's key head answers exactly [`FOLDED_HEADS`] query heads). A folded block's union is
+/// its 8 rows' selections; a row's record is the same `(row, head, split)` slot in both, so the combine is one.
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
-pub fn paged_flash_prompt_split_selected_f16(
+pub(crate) fn paged_flash_prompt_split_selected_f16(
     target: Target,
     head_dim: u32,
     accumulate: AttentionAccumulate,
+    tile: PromptTile,
 ) -> Result<PtxKernel, EmitError> {
     paged_flash_split(
         target,
@@ -1075,14 +1151,14 @@ pub fn paged_flash_prompt_split_selected_f16(
         accumulate,
         false,
         RecordColumns::of(accumulate),
-        true,
+        Some(tile),
     )
 }
 
 /// The split kernel whose records keep their output's columns as `columns` says: the builders pass the accumulation's
 /// own ([`RecordColumns::of`]); `f32` columns under half accumulators (the widened values, as the combine of half columns
 /// widens them) are built for the test that holds the two to the same bits alone. `selected` reads each row's selection
-/// ([`paged_flash_prompt_split_selected_f16`]).
+/// over its tile ([`paged_flash_prompt_split_selected_f16`]); `None` builds the 64-row tile without one.
 #[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 fn paged_flash_split(
     target: Target,
@@ -1091,8 +1167,11 @@ fn paged_flash_split(
     accumulate: AttentionAccumulate,
     windowed: bool,
     record: RecordColumns,
-    selected: bool,
+    selected: Option<PromptTile>,
 ) -> Result<PtxKernel, EmitError> {
+    let folded = selected == Some(PromptTile::Folded);
+    let tile_rows = selected.map_or(PAGED_FLASH_ROWS, PromptTile::rows);
+    let selected = selected.is_some();
     if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
         return Err(EmitError::BadOperand(
             "records of half columns hold half accumulators only",
@@ -1148,7 +1227,13 @@ fn paged_flash_split(
             accumulate.suffix(),
             record.suffix(),
             if windowed { "_win" } else { "" },
-            if selected { "_sel" } else { "" }
+            if folded {
+                "_sel_fold"
+            } else if selected {
+                "_sel"
+            } else {
+                ""
+            }
         ),
     )?;
     k.exact_block([threads, 1, 1])?;
@@ -1271,25 +1356,48 @@ fn paged_flash_split(
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {g}, {lane}, 2;"));
     k.line(format!("and.b32 {t}, {lane}, 3;"));
-    k.line(format!("mov.u32 {head}, %ctaid.x;"));
-    k.line(format!("add.u32 {head}, {head}, {head_first};"));
+    // the head of the lane's first row and of its second: the block's one head, or (folded) the key head's heads `2 wid`
+    // and `2 wid + 1` of block `x`'s key head
+    let head1 = if folded { r(&mut k) } else { head };
+    if folded {
+        k.line(format!(
+            "shr.u32 {tmp}, {head_first}, {};",
+            FOLDED_HEADS.trailing_zeros()
+        ));
+        k.line(format!("mov.u32 {kvh}, %ctaid.x;"));
+        k.line(format!("add.u32 {kvh}, {kvh}, {tmp};"));
+        k.line(format!(
+            "shl.b32 {head}, {kvh}, {};",
+            FOLDED_HEADS.trailing_zeros()
+        ));
+        k.line(format!("mad.lo.u32 {head}, {wid}, 2, {head};"));
+        k.line(format!("add.u32 {head1}, {head}, 1;"));
+    } else {
+        k.line(format!("mov.u32 {head}, %ctaid.x;"));
+        k.line(format!("add.u32 {head}, {head}, {head_first};"));
+    }
     k.line(format!("mov.u32 {tile}, %ctaid.y;"));
     k.line(format!("add.u32 {tile}, {tile}, {tile_first};"));
+    k.line(format!("add.u32 {tps}, {per_seat}, {};", tile_rows - 1));
     k.line(format!(
-        "add.u32 {tps}, {per_seat}, {};",
-        PAGED_FLASH_ROWS - 1
+        "shr.u32 {tps}, {tps}, {};",
+        tile_rows.trailing_zeros()
     ));
-    k.line(format!("shr.u32 {tps}, {tps}, 6;"));
     k.line(format!("div.u32 {seat}, {tile}, {tps};"));
     k.line(format!("mul.lo.u32 {tmp}, {seat}, {tps};"));
     k.line(format!("sub.u32 {first}, {tile}, {tmp};"));
-    k.line(format!("shl.b32 {first}, {first}, 6;"));
+    k.line(format!(
+        "shl.b32 {first}, {first}, {};",
+        tile_rows.trailing_zeros()
+    ));
     k.line(format!("sub.u32 {valid}, {per_seat}, {first};"));
-    k.line(format!("min.u32 {valid}, {valid}, {PAGED_FLASH_ROWS};"));
+    k.line(format!("min.u32 {valid}, {valid}, {tile_rows};"));
     k.line(format!("mul.lo.u32 {seat_row}, {seat}, {per_seat};"));
     k.line(format!("add.u32 {base_row}, {seat_row}, {first};"));
-    k.line(format!("div.u32 {group}, {q_heads}, {kv_heads};"));
-    k.line(format!("div.u32 {kvh}, {head}, {group};"));
+    if !folded {
+        k.line(format!("div.u32 {group}, {q_heads}, {kv_heads};"));
+        k.line(format!("div.u32 {kvh}, {head}, {group};"));
+    }
 
     // this lane's two rows (clamped into the tile), their lengths and validity
     let (lr0, lr1, gr0, gr1, len0, len1, kmax) = (
@@ -1310,11 +1418,19 @@ fn paged_flash_split(
         k.line(format!("shr.u32 {rows}, {wid}, 1;"));
         k.line(format!("mad.lo.u32 {lr0}, {rows}, 16, {g};"));
         Some(h)
+    } else if folded {
+        // a lane's two matrix rows are one row of the block, of two heads
+        k.line(format!("mov.u32 {lr0}, {g};"));
+        None
     } else {
         k.line(format!("mad.lo.u32 {lr0}, {wid}, 16, {g};"));
         None
     };
-    k.line(format!("add.u32 {lr1}, {lr0}, 8;"));
+    if folded {
+        k.line(format!("mov.u32 {lr1}, {lr0};"));
+    } else {
+        k.line(format!("add.u32 {lr1}, {lr0}, 8;"));
+    }
     k.line(format!("setp.lt.u32 {ok0}, {lr0}, {valid};"));
     k.line(format!("setp.lt.u32 {ok1}, {lr1}, {valid};"));
     k.line(format!("sub.u32 {tmp}, {valid}, 1;"));
@@ -1424,7 +1540,7 @@ fn paged_flash_split(
     {
         let (a0, a1) = (rd(&mut k), rd(&mut k));
         let (lo, hi) = (fr(&mut k), fr(&mut k));
-        for (gr, a) in [(gr0, a0), (gr1, a1)] {
+        for (gr, a, head) in [(gr0, a0, head), (gr1, a1, head1)] {
             k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
@@ -1675,6 +1791,7 @@ fn paged_flash_split(
             &mut k,
             UnionInputs {
                 threads,
+                block_rows: tile_rows,
                 tid,
                 rows: (gr0, gr1, len0, len1),
                 tile_rows: (base_row, valid),
@@ -2281,10 +2398,24 @@ fn paged_flash_split(
         }
         // a position a row's selection leaves out scores -inf: each of the lane's two rows by its own bits
         if let Some(sel) = &selection {
-            for (row, bits) in [sel.row0, sel.row1].into_iter().zip(sel.lane_bits) {
-                emit_row_tile_bits(&mut k, row, sel.scratch, ts, bits, tile_blocks);
-            }
-            emit_selection_mask(&mut k, &s, (sel.lane_bits, t), (sel.x, sel.off));
+            // a folded lane's two matrix rows are one row of the pass: its one selection masks both
+            let lane_bits = if folded {
+                emit_row_tile_bits(
+                    &mut k,
+                    sel.row0,
+                    sel.scratch,
+                    ts,
+                    sel.lane_bits[0],
+                    tile_blocks,
+                );
+                [sel.lane_bits[0]; 2]
+            } else {
+                for (row, bits) in [sel.row0, sel.row1].into_iter().zip(sel.lane_bits) {
+                    emit_row_tile_bits(&mut k, row, sel.scratch, ts, bits, tile_blocks);
+                }
+                sel.lane_bits
+            };
+            emit_selection_mask(&mut k, &s, (lane_bits, t), (sel.x, sel.off));
         }
     }
     // ---- online softmax ----
@@ -2538,7 +2669,7 @@ fn paged_flash_split(
             (splits, z)
         };
         k.line(format!("mad.lo.u32 {tmp2}, {t}, {}, 16;", 2 * column));
-        for (gr, a, oa) in [(gr0, a0, o0), (gr1, a1, o1)] {
+        for (gr, a, oa, head) in [(gr0, a0, o0, head), (gr1, a1, o1, head1)] {
             k.line(format!("add.u32 {tmp}, {gr}, {row_base};"));
             k.line(format!("mad.lo.u32 {tmp}, {tmp}, {heads}, {head};"));
             k.line(format!("sub.u32 {tmp}, {tmp}, {head_first};"));
@@ -3080,39 +3211,92 @@ fn combine_kernel(
 mod tests {
     use super::*;
 
+    /// **A selecting pass runs the architecture's tile and cut**: the GB10 (and sm_89) runs 64-row tiles below
+    /// [`SELECTED_ROWS_FROM`] and the rows past it row by row; sm_86 runs folded tiles of 8 rows at every length, a tile
+    /// across a doubling of the split row by row as any tile's; a pass without a selection runs 64-row tiles everywhere.
     #[test]
     fn a_selecting_pass_runs_its_tiles_at_or_past_the_cut_row_by_row() {
         let head_dim = 256;
         let room = prompt_workspace_floats(head_dim, 2_048, AttentionAccumulate::F32);
-        let runs = |rows_from: u32| {
+        let runs = |target: Target, firsts: &[u32], selected: bool| {
             prompt_runs(
-                Target::Sm121a,
+                target,
                 128,
-                &[20_000, 40_000],
+                firsts,
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                (0, rows_from),
+                (
+                    0,
+                    selected.then(|| flash_split_rule(target).selected_prompt),
+                ),
                 room,
             )
         };
-        // the seat at 20,000 keeps the tile kernel; the seat at 40,000 (past the cut, no doubling of its split inside it)
-        // runs row by row
+        // (tile run, first tile, tiles, first row, rows)
         let kinds = |runs: &[PromptAttentionRun]| {
             runs.iter()
                 .map(|run| match run {
                     PromptAttentionRun::Tiles {
-                        first_row, rows, ..
-                    } => (true, *first_row, *rows),
-                    PromptAttentionRun::Rows { first_row, rows } => (false, *first_row, *rows),
+                        first_tile,
+                        tiles,
+                        first_row,
+                        rows,
+                        ..
+                    } => (true, *first_tile, *tiles, *first_row, *rows),
+                    PromptAttentionRun::Rows { first_row, rows } => {
+                        (false, 0, 0, *first_row, *rows)
+                    }
                 })
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            kinds(&runs(SELECTED_ROWS_FROM)),
-            vec![(true, 0, 128), (false, 128, 128)]
+            flash_split_rule(Target::Sm121a).selected_prompt,
+            SelectedPrompt {
+                tile: PromptTile::Rows,
+                rows_from: SELECTED_ROWS_FROM
+            }
         );
-        // no cut: every tile is a tile
-        assert!(kinds(&runs(u32::MAX)).iter().all(|&(tile, ..)| tile));
+        assert_eq!(
+            flash_split_rule(Target::Sm86).selected_prompt,
+            SelectedPrompt {
+                tile: PromptTile::Folded,
+                rows_from: u32::MAX
+            }
+        );
+        // the GB10: the seat at 20,000 keeps the 64-row tile; the seat at 40,000 (past the cut, no doubling of its split
+        // inside it) runs row by row
+        assert_eq!(
+            kinds(&runs(Target::Sm121a, &[20_000, 40_000], true)),
+            vec![(true, 0, 2, 0, 128), (false, 0, 0, 128, 128)]
+        );
+        // sm_86: both seats in folded tiles of 8 rows, one run a split (512 positions below 32,768, 1,024 past it)
+        assert_eq!(
+            kinds(&runs(Target::Sm86, &[20_000, 40_000], true)),
+            vec![(true, 0, 16, 0, 128), (true, 16, 16, 128, 128)]
+        );
+        // a seat across 32,768 on sm_86: the folded tile holding the doubling of the split (rows of 32,765 to 32,772
+        // positions) runs row by row, the tiles on either side as tiles
+        assert_eq!(
+            kinds(&runs(Target::Sm86, &[32_700], true)),
+            vec![
+                (true, 0, 8, 0, 64),
+                (false, 0, 0, 64, 8),
+                (true, 9, 7, 72, 56)
+            ]
+        );
+        // without a selection every architecture runs 64-row tiles at every length
+        for target in [Target::Sm86, Target::Sm121a] {
+            assert_eq!(
+                kinds(&runs(target, &[20_000, 40_000], false)),
+                vec![(true, 0, 2, 0, 128), (true, 2, 2, 128, 128)],
+                "{target:?}"
+            );
+        }
+        // a folded run's records are sized for one key head's eight heads: a launch's heads are whole key heads
+        assert_eq!(PromptTile::Folded.head_group(3), 8);
+        assert_eq!(PromptTile::Folded.head_group(16), 16);
+        assert_eq!(PromptTile::Folded.head_group(13), 8);
+        assert_eq!(PromptTile::Rows.head_group(3), 3);
     }
 
     #[test]
@@ -3127,7 +3311,7 @@ mod tests {
                 &[0],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 room
             ),
             vec![PromptAttentionRun::Tiles {
@@ -3149,7 +3333,7 @@ mod tests {
                 &[600, 70_000],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 room
             ),
             vec![
@@ -3181,7 +3365,7 @@ mod tests {
                 &[98_290],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 room
             ),
             vec![PromptAttentionRun::Rows {
@@ -3197,7 +3381,7 @@ mod tests {
                 &[8_000],
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 room
             ),
             vec![PromptAttentionRun::Tiles {
@@ -3217,7 +3401,7 @@ mod tests {
                 &[8_170],
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 room
             ),
             vec![PromptAttentionRun::Rows {
@@ -3259,7 +3443,7 @@ mod tests {
                 &[0],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 one
             )
             .len(),
@@ -3273,7 +3457,7 @@ mod tests {
             &[0, 5, 70_000, 9],
             2,
             (head_dim, AttentionAccumulate::F32),
-            (0, u32::MAX),
+            (0, None),
             room,
         ) {
             let (first, rows) = match run {
@@ -3304,7 +3488,7 @@ mod tests {
                 &[first],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                (window, u32::MAX),
+                (window, None),
                 room,
             )
         };
@@ -3394,7 +3578,7 @@ mod tests {
                 &[first],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                (window, u32::MAX),
+                (window, None),
                 room,
             )
         };
@@ -3449,7 +3633,7 @@ mod tests {
                 &[40_000],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                (0, u32::MAX),
+                (0, None),
                 wide_room,
             )
         };
@@ -3477,7 +3661,7 @@ mod tests {
             &[2_048, 2_300],
             1,
             (head_dim, AttentionAccumulate::F32),
-            (window, u32::MAX),
+            (window, None),
             room,
         );
         assert!(matches!(
@@ -3881,7 +4065,7 @@ mod tests {
                 single,
                 false,
                 RecordColumns::Half,
-                false
+                None
             )
             .is_err()
         );
@@ -3937,7 +4121,7 @@ mod tests {
                     );
                     add(
                         "prompt",
-                        paged_flash_split(target, d, e4m3, accumulate, windowed, record, false),
+                        paged_flash_split(target, d, e4m3, accumulate, windowed, record, None),
                     );
                 }
             }
@@ -3989,29 +4173,36 @@ mod tests {
                         target, d, accumulate,
                     )
                     .expect("the selected decode builds");
-                    let tiles = paged_flash_prompt_split_selected_f16(target, d, accumulate)
-                        .expect("the selected tiles build");
                     assert_eq!(
                         decode.descriptor.name,
                         format!("paged_flash_decode_split_f16_d{d}{acc}{rec}_sel")
                     );
-                    assert_eq!(
-                        tiles.descriptor.name,
-                        format!("paged_flash_split_f16_d{d}{acc}{rec}_sel")
-                    );
-                    for (kernel, last) in [(&decode, "tier_from"), (&tiles, "walkers")] {
-                        let text = kernel.image.text();
+                    for (tile, suffix) in [
+                        (PromptTile::Rows, "_sel"),
+                        (PromptTile::Folded, "_sel_fold"),
+                    ] {
+                        let tiles =
+                            paged_flash_prompt_split_selected_f16(target, d, accumulate, tile)
+                                .expect("the selected tiles build");
+                        assert_eq!(
+                            tiles.descriptor.name,
+                            format!("paged_flash_split_f16_d{d}{acc}{rec}{suffix}")
+                        );
+                        for (kernel, last) in [(&decode, "tier_from"), (&tiles, "walkers")] {
+                            let text = kernel.image.text();
+                            let at = |name: &str| text.find(&format!(" {name}")).expect(name);
+                            assert!(at(&format!("{last},")) < at("select,"));
+                            assert!(at("select,") < at("select_words"));
+                        }
+                        // the tiles read a store in place past the selection, the decode before it
+                        let text = tiles.image.text();
                         let at = |name: &str| text.find(&format!(" {name}")).expect(name);
-                        assert!(at(&format!("{last},")) < at("select,"));
-                        assert!(at("select,") < at("select_words"));
+                        assert!(
+                            at("select_words,") < at("tier_k,")
+                                && at("tier_v,") < at("tier_from\n")
+                        );
+                        assert!(tiles.image.text().contains("red.shared.or.b32"));
                     }
-                    // the tiles read a store in place past the selection, the decode before it
-                    let text = tiles.image.text();
-                    let at = |name: &str| text.find(&format!(" {name}")).expect(name);
-                    assert!(
-                        at("select_words,") < at("tier_k,") && at("tier_v,") < at("tier_from\n")
-                    );
-                    assert!(tiles.image.text().contains("red.shared.or.b32"));
                 }
             }
             for (e4m3, windowed, record) in [
@@ -4038,7 +4229,7 @@ mod tests {
                         AttentionAccumulate::F32,
                         windowed,
                         record,
-                        true
+                        Some(PromptTile::Rows)
                     )
                     .is_err()
                 );
@@ -4051,14 +4242,17 @@ mod tests {
                 )
                 .is_err()
             );
-            assert!(
-                paged_flash_prompt_split_selected_f16(
-                    target,
-                    PAGED_FLASH_WIDE_HEAD,
-                    AttentionAccumulate::F32
-                )
-                .is_err()
-            );
+            for tile in [PromptTile::Rows, PromptTile::Folded] {
+                assert!(
+                    paged_flash_prompt_split_selected_f16(
+                        target,
+                        PAGED_FLASH_WIDE_HEAD,
+                        AttentionAccumulate::F32,
+                        tile
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 
@@ -5000,7 +5194,7 @@ mod flash_order {
             &firsts,
             kv_heads,
             (head_dim, a),
-            (0, u32::MAX),
+            (0, None),
             work_floats,
         ) {
             match run {
@@ -5487,7 +5681,7 @@ mod flash_order {
                 plan.accumulate,
                 windowed_pool,
                 columns,
-                false,
+                None,
             )),
             load(combine_kernel(
                 t,
@@ -5931,7 +6125,7 @@ mod flash_order {
             firsts,
             kv_heads,
             (head_dim, sized),
-            (cut_by, u32::MAX),
+            (cut_by, None),
             work_floats,
         ) {
             match run {
@@ -6689,7 +6883,8 @@ mod flash_order {
             let mut keep = Vec::new();
             let (selected, _) = selected_and_plain(&fx, &mut keep);
             let prompt_tiles = selected.prompt_tiles.as_ref().expect("the selected tiles");
-            let kernels = (&selected.decode, prompt_tiles, &selected.combine);
+            let kernels = (&selected.decode, &selected.combine);
+            let tiles = [(prompt_tiles, flash_split_rule(fx.t).selected_prompt.tile)];
             // every block, and a row's own two thirds of its complete blocks (its last always)
             let lens = fx.lens.clone();
             let sparse = fx.selection(|row, block| {
@@ -6698,18 +6893,18 @@ mod flash_order {
             });
             for (selection, chosen) in [(fx.selection(|_, _| true), "every"), (sparse, "sparse")] {
                 let what = format!("selected {:?} {:?} {chosen}", fx.t, fx.plan.accumulate);
-                let pool = fx.run(kernels, Some(&selection), false);
-                let stored = fx.run(kernels, Some(&selection), true);
+                let pool = fx.run(kernels, &tiles, Some(&selection), Store::Pool);
+                let stored = fx.run(kernels, &tiles, Some(&selection), Store::InPlace);
                 assert!(pool.tiled > 0, "{what}: no row ran through the tile kernel");
                 assert_eq!(stored.tiled, pool.tiled, "{what}: the rows tiled");
                 assert!(
-                    pool.batch.iter().chain(&pool.tile).all(|v| v.is_finite()),
+                    pool.batch.iter().chain(pool.tile()).all(|v| v.is_finite()),
                     "{what}: the pool answers a value that is not finite"
                 );
                 for (road, a, b) in [
-                    ("decode", &stored.batch, &pool.batch),
+                    ("decode", &stored.batch[..], &pool.batch[..]),
                     ("alone", &stored.solo, &pool.solo),
-                    ("prompt", &stored.tile, &pool.tile),
+                    ("prompt", stored.tile(), pool.tile()),
                 ] {
                     identical(&bits(a), &bits(b), &format!("{what}: {road}"));
                 }
@@ -7751,7 +7946,7 @@ mod flash_order {
         q_heads: u32,
         kv_heads: u32,
         per_seat: u32,
-        firsts: [u32; 3],
+        firsts: Vec<u32>,
         max_blocks: usize,
         lens: Vec<u32>,
         keys: Vec<u16>,
@@ -7767,26 +7962,39 @@ mod flash_order {
     }
 
     /// The rows' outputs of one selection: the decode attention in batches and every row alone, the prompt pass as the
-    /// engine cuts it, and the rows the tile kernel took.
+    /// engine cuts it through each tile kernel run, and the rows the first tile kernel took.
     struct SelectedRun {
         batch: Vec<f32>,
         solo: Vec<f32>,
-        tile: Vec<f32>,
+        tiles: Vec<Vec<f32>>,
         tiled: u32,
     }
 
+    impl SelectedRun {
+        /// The prompt pass through the first tile kernel run.
+        fn tile(&self) -> &[f32] {
+            &self.tiles[0]
+        }
+    }
+
     impl Selected {
+        /// Three seats of 128 rows: one inside the budget of 512 blocks (2,048 positions), one past it, one far past it
+        /// (several splits on every architecture).
         fn new(accumulate: Option<AttentionAccumulate>) -> Self {
+            Self::with(accumulate, &[37, 2_900, 9_000], 128)
+        }
+
+        /// Seats of `per_seat` rows whose chunks start at `firsts`.
+        fn with(accumulate: Option<AttentionAccumulate>, firsts: &[u32], per_seat: u32) -> Self {
             let card = Driver::load().expect("driver").open(0).expect("card 0");
             let t = crate::engine::target_of(&card).expect("a served card");
-            let (head_dim, q_heads, kv_heads, per_seat) = (256u32, 16u32, 2u32, 128u32);
+            let (head_dim, q_heads, kv_heads) = (256u32, 16u32, 2u32);
             let bp = CUDA_POOL_BLOCK_POSITIONS;
-            // a seat inside the budget of 512 blocks (2,048 positions), one past it, one far past it (several splits on
-            // every architecture)
-            let firsts = [37u32, 2_900, 9_000];
+            let firsts = firsts.to_vec();
             let seats = firsts.len() as u32;
             let m = seats * per_seat;
-            let max_blocks = (firsts[2] + per_seat).div_ceil(bp) as usize;
+            let max_blocks =
+                (firsts.iter().max().copied().unwrap_or(0) + per_seat).div_ceil(bp) as usize;
             let limits = EngineLimits {
                 seats: seats as usize,
                 pool_blocks: seats as usize * max_blocks,
@@ -7888,17 +8096,23 @@ mod flash_order {
                     || select[row * words + (block / 32) as usize] >> (block % 32) & 1 == 1)
         }
 
-        /// The rows' outputs through `decode`, `tiles` and `combine`, the selected kernels' with `select` (its words
-        /// uploaded), the kernels without a selection with `None`. `stored` (the selected kernels alone): every odd pool
-        /// block lies in a mapped host store at slot `id / 2`, laid out as the pools (a slot a block, its key heads
-        /// head-major), the table naming the store's id `pool_blocks + id / 2` and the pool's copy NaN, so a block read
-        /// from the pool reaches an output.
+        /// The rows' outputs through `decode` and `combine` and each prompt tile kernel of `tiles` (its [`PromptTile`]),
+        /// the selected kernels' with `select` (its words uploaded), the kernels without a selection (64-row tiles) with
+        /// `None`. `store` (the selected kernels alone past [`Store::Pool`]): every odd pool block lies in a mapped host
+        /// store at slot `id / 2`, laid out as the pools (a slot a block, its key heads head-major), the table naming the
+        /// store's id `pool_blocks + id / 2` and the pool's copy NaN, so a block read from the pool reaches an output;
+        /// [`Store::Staged`]: the prompt tiles read the store's slots out of a copy on the card, a launch the splits a
+        /// staged pass launches together (`STAGED_PARTS_A_LAUNCH`), their records in the run's slots, while the decode
+        /// attention reads the store in place.
+        #[allow(clippy::too_many_lines)]
         fn run(
             &self,
-            (decode, tiles, combine): (&Function, &Function, &Function),
+            (decode, combine): (&Function, &Function),
+            tiles: &[(&Function, PromptTile)],
             select: Option<&[u32]>,
-            stored: bool,
+            store: Store,
         ) -> SelectedRun {
+            let stored = store != Store::Pool;
             assert!(
                 !stored || select.is_some(),
                 "a store is read by the selected kernels"
@@ -7917,28 +8131,33 @@ mod flash_order {
             let block = (kv_heads * CUDA_POOL_BLOCK_POSITIONS * head_dim) as usize;
             let pool_blocks = self.keys.len() / block;
             let halves = |h: &[u16]| h.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-            // the store of each side, and the pool and the table the kernels read
+            // the store of each side (and its copy on the card where staged), and the pool and the table the kernels read
             let mut stores = Vec::new();
+            let mut staged_copies = Vec::new();
             let mut pool_of = |side: &[u16]| {
-                let (mut store, address) = self
+                let (mut store_buffer, address) = self
                     .card
                     .alloc_pinned_mapped(pool_blocks.div_ceil(2) * block * 2)
                     .expect("a mapped store");
                 let mut pool = side.to_vec();
+                let mut slots = vec![0u8; pool_blocks.div_ceil(2) * block * 2];
                 for id in (1..pool_blocks).step_by(2) {
-                    store
-                        .copy_in(
-                            id / 2 * block * 2,
-                            &halves(&side[id * block..(id + 1) * block]),
-                        )
-                        .expect("the store's slot");
+                    slots[id / 2 * block * 2..(id / 2 + 1) * block * 2]
+                        .copy_from_slice(&halves(&side[id * block..(id + 1) * block]));
                     pool[id * block..(id + 1) * block].fill(0x7e00);
                 }
-                stores.push(store);
-                (up(&halves(&pool)), address)
+                store_buffer.copy_in(0, &slots).expect("the store's slots");
+                stores.push(store_buffer);
+                let staged_at = (store == Store::Staged).then(|| {
+                    let copy = up(&slots);
+                    let at = copy.address();
+                    staged_copies.push(copy);
+                    at
+                });
+                (up(&halves(&pool)), address, staged_at)
             };
             let stored_pools = stored.then(|| {
-                let ((k_pool, k_store), (v_pool, v_store)) =
+                let ((k_pool, k_store, k_staged), (v_pool, v_store, v_staged)) =
                     (pool_of(&self.keys), pool_of(&self.values));
                 let entries = pool_blocks as u32;
                 let table: Vec<u8> = (0..m)
@@ -7950,12 +8169,29 @@ mod flash_order {
                         })
                     })
                     .collect();
-                (k_pool, v_pool, up(&table), (k_store, v_store, entries))
+                let staged = k_staged.zip(v_staged).map(|(k, v)| (k, v, entries));
+                (
+                    k_pool,
+                    v_pool,
+                    up(&table),
+                    (k_store, v_store, entries),
+                    staged,
+                )
             });
-            let (k_pool, v_pool, table, tier) = match &stored_pools {
-                Some((k_pool, v_pool, table, tier)) => (k_pool, v_pool, table, *tier),
-                None => (&self.k_pool, &self.v_pool, &self.table, (0, 0, u32::MAX)),
+            let (k_pool, v_pool, table, tier, staged) = match &stored_pools {
+                Some((k_pool, v_pool, table, tier, staged)) => {
+                    (k_pool, v_pool, table, *tier, *staged)
+                }
+                None => (
+                    &self.k_pool,
+                    &self.v_pool,
+                    &self.table,
+                    (0, 0, u32::MAX),
+                    None,
+                ),
             };
+            // what the prompt tiles read a store slot over: the copy on the card where staged, else the store in place
+            let tile_tier = staged.unwrap_or(tier);
             let select_d = select.map(|select| {
                 let bytes: Vec<u8> = select.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let b = self.card.alloc(bytes.len()).expect("alloc");
@@ -7963,7 +8199,7 @@ mod flash_order {
                 b
             });
             let scale = 1.0 / (head_dim as f32).sqrt();
-            let outs = [0, 1, 2].map(|_| self.card.alloc(m as usize * width * 4).expect("out"));
+            let outs = [0, 1].map(|_| self.card.alloc(m as usize * width * 4).expect("out"));
             let decode_rows =
                 |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
                     let mut first = from;
@@ -8031,126 +8267,6 @@ mod flash_order {
             decode_rows(&outs[0], 0, m, plan.rows);
             decode_rows(&outs[1], 0, m, 1);
             let a = plan.accumulate;
-            let mut tiled = 0;
-            for run in prompt_runs(
-                self.t,
-                per_seat,
-                &self.firsts,
-                kv_heads,
-                (head_dim, a),
-                (0, u32::MAX),
-                self.work_floats,
-            ) {
-                match run {
-                    PromptAttentionRun::Rows { first_row, rows } => {
-                        decode_rows(&outs[2], first_row, first_row + rows, plan.rows);
-                    }
-                    PromptAttentionRun::Tiles {
-                        first_tile,
-                        tiles: count,
-                        first_row,
-                        rows,
-                        splits,
-                        split,
-                        ..
-                    } => {
-                        tiled += rows;
-                        let span = PromptSplitSpan {
-                            first: 0,
-                            count: splits,
-                            splits,
-                            split,
-                        };
-                        let launch = paged_flash_split_launch_config(
-                            m,
-                            per_seat,
-                            q_heads,
-                            head_dim,
-                            span,
-                            prompt_walk(self.t, head_dim),
-                        )
-                        .unwrap();
-                        let mut fc = launch.config;
-                        fc.grid[1] = count;
-                        let group = prompt_head_group(
-                            self.t,
-                            rows,
-                            splits,
-                            q_heads,
-                            head_dim,
-                            a,
-                            self.work_floats,
-                        );
-                        for head_first in (0..q_heads).step_by(group as usize) {
-                            let heads = group.min(q_heads - head_first);
-                            fc.grid[0] = heads;
-                            let mut args = vec![
-                                Arg::Ptr(&self.q),
-                                Arg::Ptr(k_pool),
-                                Arg::Ptr(v_pool),
-                                Arg::Ptr(table),
-                                Arg::Ptr(&self.len_d),
-                                Arg::Ptr(&self.work),
-                                Arg::U32(q_heads),
-                                Arg::U32(kv_heads),
-                                Arg::U32(max_blocks as u32),
-                                Arg::U32(per_seat),
-                                Arg::U32(splits),
-                                Arg::U32(split),
-                                Arg::U32(0u32.wrapping_sub(first_row)),
-                                Arg::U32(scale.to_bits()),
-                                Arg::U32(first_tile),
-                                Arg::U32(head_first),
-                                Arg::U32(heads),
-                                Arg::U32(0),
-                                Arg::U32(launch.walk),
-                                Arg::U32(launch.walkers),
-                            ];
-                            if let Some(select_d) = &select_d {
-                                args.extend([
-                                    Arg::Ptr(select_d),
-                                    Arg::U32(words),
-                                    Arg::U64(tier.0),
-                                    Arg::U64(tier.1),
-                                    Arg::U32(tier.2),
-                                ]);
-                            }
-                            tiles
-                                .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
-                                .unwrap();
-                            let v_len = self
-                                .len_d
-                                .view(first_row as usize * 4, rows as usize * 4)
-                                .unwrap();
-                            let v_out = outs[2]
-                                .view(first_row as usize * width * 4, rows as usize * width * 4)
-                                .unwrap();
-                            let cc =
-                                paged_flash_combine_launch_config(rows, heads, head_dim).unwrap();
-                            combine
-                                .launch(
-                                    cc.grid,
-                                    cc.block,
-                                    0,
-                                    &[
-                                        Arg::Ptr(&self.work),
-                                        Arg::View(&v_len),
-                                        Arg::View(&v_out),
-                                        Arg::U32(q_heads),
-                                        Arg::U32(splits),
-                                        Arg::U32(split),
-                                        Arg::U32(0),
-                                        Arg::U32(head_first),
-                                        Arg::U32(heads),
-                                    ],
-                                    None,
-                                )
-                                .unwrap();
-                        }
-                        self.card.synchronize().unwrap();
-                    }
-                }
-            }
             let read = |b: &crate::driver::DeviceBuffer| {
                 let mut bytes = vec![0u8; m as usize * width * 4];
                 b.read(&mut bytes).unwrap();
@@ -8161,10 +8277,163 @@ mod flash_order {
                     .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                     .collect::<Vec<f32>>()
             };
+            let mut tiled = 0;
+            let mut tile_outs = Vec::new();
+            for (index, &(tiles_fn, tile)) in tiles.iter().enumerate() {
+                assert!(
+                    select.is_some() || tile == PromptTile::Rows,
+                    "the kernels without a selection run 64-row tiles"
+                );
+                let out = self.card.alloc(m as usize * width * 4).expect("out");
+                for run in prompt_runs(
+                    self.t,
+                    per_seat,
+                    &self.firsts,
+                    kv_heads,
+                    (head_dim, a),
+                    (
+                        0,
+                        select.map(|_| SelectedPrompt {
+                            tile,
+                            rows_from: u32::MAX,
+                        }),
+                    ),
+                    self.work_floats,
+                ) {
+                    match run {
+                        PromptAttentionRun::Rows { first_row, rows } => {
+                            decode_rows(&out, first_row, first_row + rows, plan.rows);
+                        }
+                        PromptAttentionRun::Tiles {
+                            first_tile,
+                            tiles: count,
+                            first_row,
+                            rows,
+                            splits,
+                            split,
+                            ..
+                        } => {
+                            if index == 0 {
+                                tiled += rows;
+                            }
+                            // the run's splits in one launch, or (staged) in the staged pass's launches of parts
+                            let together = if store == Store::Staged {
+                                crate::engine::staged_reads::STAGED_PARTS_A_LAUNCH as u32
+                            } else {
+                                splits
+                            };
+                            let group = tile.head_group(prompt_head_group(
+                                self.t,
+                                rows,
+                                splits,
+                                q_heads,
+                                head_dim,
+                                a,
+                                self.work_floats,
+                            ));
+                            for head_first in (0..q_heads).step_by(group as usize) {
+                                let heads = group.min(q_heads - head_first);
+                                for first in (0..splits).step_by(together as usize) {
+                                    let span = PromptSplitSpan {
+                                        first,
+                                        count: together.min(splits - first),
+                                        splits,
+                                        split,
+                                    };
+                                    let fc = paged_flash_split_launch_config(
+                                        m,
+                                        per_seat,
+                                        q_heads,
+                                        head_dim,
+                                        span,
+                                        prompt_walk(self.t, head_dim),
+                                    )
+                                    .unwrap()
+                                    .spread(
+                                        heads / tile.heads(),
+                                        count,
+                                        self.card.info().multiprocessors,
+                                    );
+                                    let mut args = vec![
+                                        Arg::Ptr(&self.q),
+                                        Arg::Ptr(k_pool),
+                                        Arg::Ptr(v_pool),
+                                        Arg::Ptr(table),
+                                        Arg::Ptr(&self.len_d),
+                                        Arg::Ptr(&self.work),
+                                        Arg::U32(q_heads),
+                                        Arg::U32(kv_heads),
+                                        Arg::U32(max_blocks as u32),
+                                        Arg::U32(per_seat),
+                                        Arg::U32(splits),
+                                        Arg::U32(split),
+                                        Arg::U32(0u32.wrapping_sub(first_row)),
+                                        Arg::U32(scale.to_bits()),
+                                        Arg::U32(first_tile),
+                                        Arg::U32(head_first),
+                                        Arg::U32(heads),
+                                        Arg::U32(first),
+                                        Arg::U32(fc.walk),
+                                        Arg::U32(fc.walkers),
+                                    ];
+                                    if let Some(select_d) = &select_d {
+                                        args.extend([
+                                            Arg::Ptr(select_d),
+                                            Arg::U32(words),
+                                            Arg::U64(tile_tier.0),
+                                            Arg::U64(tile_tier.1),
+                                            Arg::U32(tile_tier.2),
+                                        ]);
+                                    }
+                                    tiles_fn
+                                        .launch(
+                                            fc.config.grid,
+                                            fc.config.block,
+                                            fc.config.dynamic_shared_bytes,
+                                            &args,
+                                            None,
+                                        )
+                                        .unwrap();
+                                }
+                                let v_len = self
+                                    .len_d
+                                    .view(first_row as usize * 4, rows as usize * 4)
+                                    .unwrap();
+                                let v_out = out
+                                    .view(first_row as usize * width * 4, rows as usize * width * 4)
+                                    .unwrap();
+                                let cc = paged_flash_combine_launch_config(rows, heads, head_dim)
+                                    .unwrap();
+                                combine
+                                    .launch(
+                                        cc.grid,
+                                        cc.block,
+                                        0,
+                                        &[
+                                            Arg::Ptr(&self.work),
+                                            Arg::View(&v_len),
+                                            Arg::View(&v_out),
+                                            Arg::U32(q_heads),
+                                            Arg::U32(splits),
+                                            Arg::U32(split),
+                                            Arg::U32(0),
+                                            Arg::U32(head_first),
+                                            Arg::U32(heads),
+                                        ],
+                                        None,
+                                    )
+                                    .unwrap();
+                            }
+                            self.card.synchronize().unwrap();
+                        }
+                    }
+                }
+                tile_outs.push(read(&out));
+            }
             SelectedRun {
                 batch: read(&outs[0]),
                 solo: read(&outs[1]),
-                tile: read(&outs[2]),
+                tiles: tile_outs,
                 tiled,
             }
         }
@@ -8227,6 +8496,22 @@ mod flash_order {
         }
     }
 
+    /// The fixture's selected prompt tile kernels of both tiles: [`PromptTile::Folded`], then [`PromptTile::Rows`].
+    fn selected_tiles(
+        fx: &Selected,
+        keep: &mut Vec<std::sync::Arc<crate::driver::LoadedModule>>,
+    ) -> [Function; 2] {
+        [PromptTile::Folded, PromptTile::Rows].map(|tile| {
+            load_kernel(
+                &fx.card,
+                paged_flash_prompt_split_selected_f16(fx.t, fx.head_dim, fx.plan.accumulate, tile)
+                    .expect("builds"),
+                keep,
+            )
+            .expect("loads")
+        })
+    }
+
     /// The selected kernels of the fixture's plan (through the loader a Stream engine takes) and the kernels without a
     /// selection.
     fn selected_and_plain(
@@ -8266,11 +8551,17 @@ mod flash_order {
             let prompt_tiles = selected.prompt_tiles.as_ref().expect("the selected tiles");
             let every = fx.selection(|_, _| true);
             let masked = fx.run(
-                (&selected.decode, prompt_tiles, &selected.combine),
+                (&selected.decode, &selected.combine),
+                &[(prompt_tiles, flash_split_rule(fx.t).selected_prompt.tile)],
                 Some(&every),
-                false,
+                Store::Pool,
             );
-            let plain = fx.run((&decode, &tiles, &selected.combine), None, false);
+            let plain = fx.run(
+                (&decode, &selected.combine),
+                &[(&tiles, PromptTile::Rows)],
+                None,
+                Store::Pool,
+            );
             assert!(
                 masked.tiled > 0,
                 "{what}: no row ran through the tile kernel"
@@ -8286,12 +8577,12 @@ mod flash_order {
                 &format!("{what}: the decode rows alone"),
             );
             same_bits(
-                &masked.tile,
-                &plain.tile,
+                masked.tile(),
+                plain.tile(),
                 &format!("{what}: the prompt pass"),
             );
             same_bits(
-                &masked.tile,
+                masked.tile(),
                 &masked.batch,
                 &format!("{what}: tile against decode"),
             );
@@ -8300,6 +8591,108 @@ mod flash_order {
                 masked.tiled
             );
         }
+    }
+
+    /// **The folded tile and the 64-row tile answer the decode row of each length, bit for bit** (ignored: a card): the
+    /// two selected prompt tiles ([`PromptTile::Folded`], sm_86's row, and [`PromptTile::Rows`], the GB10's) of
+    /// Qwen4-35B-A3B's attention shape, every row a tile (no cut), against the one-row decode attention of each row alone
+    /// and against each other: three seats of 1 to 2,048 rows (whole folded tiles, a part of one, and of a 64-row tile),
+    /// the third straddling 32,768 (a doubling of the split, run row by row by both, and rows the GB10's cut sends to the
+    /// decode kernel), under a selection of every block and a sparse one (a row's own eighth of its blocks, none of its
+    /// middle third: key tiles and splits no row of a tile attends), at the architecture's accumulation and in single
+    /// precision, every block in the pool, every odd block read in place from a mapped host store, and staged (the
+    /// store's slots out of a copy on the card, the staged pass's launches of parts).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_folded_and_the_64_row_tiles_answer_the_decode_row_of_each_length() {
+        for per_seat in [1u32, 3, 8, 13, 64, 100, 2_048] {
+            for accumulate in [None, Some(AttentionAccumulate::F32)] {
+                let fx = Selected::with(accumulate, &[37, 2_900, 32_768 - per_seat / 2], per_seat);
+                let mut keep = Vec::new();
+                let (selected, _) = selected_and_plain(&fx, &mut keep);
+                let kernels = (&selected.decode, &selected.combine);
+                let [folded, rows] = selected_tiles(&fx, &mut keep);
+                let tiles = [(&folded, PromptTile::Folded), (&rows, PromptTile::Rows)];
+                let lens = fx.lens.clone();
+                let sparse = fx.selection(|row, block| {
+                    let complete = lens[row] / SELECTION_BLOCK_POSITIONS;
+                    let mut rng = Rng(((row as u64) << 24 ^ u64::from(block))
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        | 1);
+                    rng.unit();
+                    block + 1 == complete
+                        || !(complete / 3..2 * complete / 3).contains(&block) && rng.unit() < -0.75
+                });
+                for (selection, chosen) in
+                    [(fx.selection(|_, _| true), "every"), (sparse, "sparse")]
+                {
+                    let mut pool_tile: Option<Vec<f32>> = None;
+                    for store in [Store::Pool, Store::InPlace, Store::Staged] {
+                        let what = format!(
+                            "{:?} {:?} {per_seat} rows a seat, {chosen}, {store:?}",
+                            fx.t, fx.plan.accumulate
+                        );
+                        let run = fx.run(kernels, &tiles, Some(&selection), store);
+                        assert_eq!(
+                            run.tiled,
+                            3 * per_seat - run_rows_by_row(&fx, PromptTile::Folded),
+                            "{what}: the rows tiled"
+                        );
+                        assert!(
+                            run.solo.iter().all(|v| v.is_finite()),
+                            "{what}: a value that is not finite"
+                        );
+                        same_bits(
+                            &run.batch,
+                            &run.solo,
+                            &format!("{what}: decode batch against alone"),
+                        );
+                        same_bits(
+                            &run.tiles[0],
+                            &run.solo,
+                            &format!("{what}: the folded tile against the decode row"),
+                        );
+                        same_bits(
+                            &run.tiles[0],
+                            &run.tiles[1],
+                            &format!("{what}: the folded tile against the 64-row tile"),
+                        );
+                        match &pool_tile {
+                            Some(pool) => {
+                                same_bits(&run.tiles[0], pool, &format!("{what}: against the pool"))
+                            }
+                            None => pool_tile = Some(run.tiles[0].clone()),
+                        }
+                        eprintln!("FOLDED {what}: {} rows tiled, bit for bit", run.tiled);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fixture's rows a selecting pass of `tile` runs row by row with no cut: the tiles across a doubling of the split.
+    fn run_rows_by_row(fx: &Selected, tile: PromptTile) -> u32 {
+        prompt_runs(
+            fx.t,
+            fx.per_seat,
+            &fx.firsts,
+            fx.kv_heads,
+            (fx.head_dim, fx.plan.accumulate),
+            (
+                0,
+                Some(SelectedPrompt {
+                    tile,
+                    rows_from: u32::MAX,
+                }),
+            ),
+            fx.work_floats,
+        )
+        .iter()
+        .map(|run| match run {
+            PromptAttentionRun::Rows { rows, .. } => *rows,
+            PromptAttentionRun::Tiles { .. } => 0,
+        })
+        .sum()
     }
 
     /// **A selected row attends what its selection names, in one order** (ignored: a card): every row of the fixture
@@ -8316,8 +8709,9 @@ mod flash_order {
             let what = format!("{:?} {:?}", fx.t, fx.plan.accumulate);
             let mut keep = Vec::new();
             let (selected, _) = selected_and_plain(&fx, &mut keep);
-            let prompt_tiles = selected.prompt_tiles.as_ref().expect("the selected tiles");
-            let kernels = (&selected.decode, prompt_tiles, &selected.combine);
+            let kernels = (&selected.decode, &selected.combine);
+            let [folded, rows] = selected_tiles(&fx, &mut keep);
+            let tiles = [(&folded, PromptTile::Folded), (&rows, PromptTile::Rows)];
             // a row's own random choice, a function of the row, the block and a seed
             let choice = |seed: u64| {
                 move |row: usize, block: u32| {
@@ -8346,32 +8740,34 @@ mod flash_order {
                 last(row, block)
                     || !gap(row, block) && choice(if row % 2 == 0 { 1 } else { 2 })(row, block)
             });
-            let one = fx.run(kernels, Some(&first), false);
-            let two = fx.run(kernels, Some(&second), false);
+            let one = fx.run(kernels, &tiles, Some(&first), Store::Pool);
+            let two = fx.run(kernels, &tiles, Some(&second), Store::Pool);
             assert!(one.tiled > 0, "{what}: no row ran through the tile kernel");
             same_bits(
                 &one.batch,
                 &one.solo,
                 &format!("{what}: a decode row against itself alone"),
             );
-            same_bits(
-                &one.tile,
-                &one.batch,
-                &format!("{what}: a prompt-tile row against the decode row"),
-            );
-            same_bits(
-                &two.tile,
-                &two.batch,
-                &format!("{what}: the second selection's tile against its decode"),
-            );
             let width = (fx.q_heads * fx.head_dim) as usize;
-            for row in (0..fx.lens.len()).step_by(2) {
-                let at = row * width..(row + 1) * width;
+            for (index, (_, tile)) in tiles.iter().enumerate() {
                 same_bits(
-                    &one.tile[at.clone()],
-                    &two.tile[at],
-                    &format!("{what}: row {row} beside rows that select differently"),
+                    &one.tiles[index],
+                    &one.batch,
+                    &format!("{what}: a {tile:?} prompt-tile row against the decode row"),
                 );
+                same_bits(
+                    &two.tiles[index],
+                    &two.batch,
+                    &format!("{what}: the second selection's {tile:?} tile against its decode"),
+                );
+                for row in (0..fx.lens.len()).step_by(2) {
+                    let at = row * width..(row + 1) * width;
+                    same_bits(
+                        &one.tiles[index][at.clone()],
+                        &two.tiles[index][at],
+                        &format!("{what}: {tile:?} row {row} beside rows that select differently"),
+                    );
+                }
             }
             let tolerance = if fx.plan.accumulate == AttentionAccumulate::F32 {
                 5e-4

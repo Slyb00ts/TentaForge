@@ -72,8 +72,11 @@ const PREP_SLABS: u32 = 128;
 pub const SCORE_TILE_ROWS: u32 = 32;
 /// Blocks of one key tile of `qsa_index_scores`.
 pub const SCORE_TILE_BLOCKS: u32 = 64;
-/// Blocks one `qsa_index_scores` block walks with its rows' queries held (sixteen tiles).
-pub const SCORE_CHUNK_BLOCKS: u32 = 1024;
+/// Blocks one `qsa_index_scores` block walks with its rows' queries held (four tiles). Measured on a 3090 (diagnostic
+/// `the_scores_time_over_a_long_prompt`, 2,048 rows ending at 32,768 positions as the 16 launches of 128 rows a served
+/// pass's scores buffer takes): 1.66 ms where chunks of 1,024 blocks took 3.11 (a launch's 32 blocks filled 32 of the
+/// 82 multiprocessors), 1.76 by chunks of 128; one launch of the 2,048 rows 1.30 ms against 1.31.
+pub const SCORE_BLOCK_SPAN: u32 = 256;
 /// Threads of a score block.
 const SCORE_THREADS: u32 = 256;
 /// Words between two blocks' keys in shared memory (128 and one, so the four blocks a thread reads fall in distinct
@@ -489,7 +492,7 @@ fn emit_score(k: &mut KernelBuilder, score: Reg, dots: &[Reg], clipped: Reg) {
 }
 
 /// Builds `qsa_index_scores` for `target`: **the scores of a tile of one seat's rows**, its queries held in shared
-/// memory and its seat's block keys streamed once a tile, 64 blocks a step, over a chunk of 1,024 blocks. Parameters
+/// memory and its seat's block keys streamed once a tile, 64 blocks a step, over a chunk of [`SCORE_BLOCK_SPAN`] blocks. Parameters
 /// `iqr, index_keys, pos, table, scores, per, max_blocks, score_stride`, then the lane's tier `lanes_tier`, `tier_from`:
 /// a table entry at or past `tier_from` names slot `entry - tier_from` of a host store read in place, whose slots hold
 /// the layer's lane at the pool's own bytes a block from `lanes_tier` (`u32::MAX` for none; only the base moves, so the
@@ -569,12 +572,12 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("shr.u32 {nb_max}, {nb_max}, 2;"));
     k.line(format!("mov.u32 {chunk0}, %ctaid.y;"));
     k.line(format!(
-        "mul.lo.u32 {chunk0}, {chunk0}, {SCORE_CHUNK_BLOCKS};"
+        "mul.lo.u32 {chunk0}, {chunk0}, {SCORE_BLOCK_SPAN};"
     ));
     k.line(format!("setp.ge.u32 {idle}, {chunk0}, {nb_max};"));
     k.line(format!("@{idle} bra done;"));
     k.line(format!(
-        "add.u32 {chunk_end}, {chunk0}, {SCORE_CHUNK_BLOCKS};"
+        "add.u32 {chunk_end}, {chunk0}, {SCORE_BLOCK_SPAN};"
     ));
     k.line(format!("min.u32 {chunk_end}, {chunk_end}, {nb_max};"));
     k.line(format!("mov.u64 {qbase}, smem;"));
@@ -1287,7 +1290,7 @@ pub fn ring_launch_config(seats: u32) -> Option<LaunchConfig> {
 #[must_use]
 pub fn scores_launch_config(seats: u32, per: u32, most_blocks: u32) -> Option<LaunchConfig> {
     let tiles = u64::from(seats) * u64::from(per.div_ceil(SCORE_TILE_ROWS));
-    let chunks = most_blocks.div_ceil(SCORE_CHUNK_BLOCKS).max(1);
+    let chunks = most_blocks.div_ceil(SCORE_BLOCK_SPAN).max(1);
     (tiles > 0 && tiles < 1 << 31 && chunks <= 65_535).then(|| LaunchConfig {
         grid: [u32::try_from(tiles).unwrap_or(u32::MAX), chunks, 1],
         block: [SCORE_THREADS, 1, 1],
@@ -1529,7 +1532,7 @@ mod tests {
     #[test]
     fn the_launches_cover_the_rows_and_the_chunks() {
         let c = scores_launch_config(3, 45, 2001).unwrap();
-        assert_eq!(c.grid, [6, 2, 1]);
+        assert_eq!(c.grid, [6, 8, 1]);
         assert_eq!(c.dynamic_shared_bytes, SCORE_SHARED_BYTES);
         assert_eq!(scores_launch_config(1, 1, 0).unwrap().grid, [1, 1, 1]);
         assert!(scores_launch_config(0, 1, 5).is_none());
@@ -2310,5 +2313,101 @@ mod card {
             })
             .collect();
         check_select(&rows, 12_032);
+    }
+
+    /// **Diagnostic**: the tile scores of one seat's pass of 2,048 rows ending at 32,768 and at 65,536 positions (the
+    /// served prompt's last pass), as one launch and as 16 launches of 128 rows (the slices a scores buffer of 32 rows
+    /// at a 128K reach holds; each slice here the pass's last), and the bits of a launch's first and last rows against
+    /// the host's.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_scores_time_over_a_long_prompt() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let kernel = load_kernel(&card, qsa_index_scores(t).unwrap(), &mut keep).unwrap();
+        let mut rng = Rng(0x5c0e_5000_0000_0011);
+        for (last, per) in [
+            (32_768_u32, 2048_usize),
+            (32_768, 128),
+            (65_536, 2048),
+            (65_536, 128),
+        ] {
+            let launches = 2048 / per;
+            let first = last - per as u32;
+            let max_blocks = (last as usize).div_ceil(16);
+            let l = layout(&[first], per, max_blocks);
+            let stride = max_blocks * 4;
+            let iqr: Vec<f32> = (0..per * 512).map(|_| rng.unit()).collect();
+            let keys: Vec<u16> = (0..l.pool_blocks * 512)
+                .map(|_| f32_to_f16_bits(rng.unit()))
+                .collect();
+            let up = |bytes: &[u8]| {
+                let b = card.alloc(bytes.len().max(16)).expect("alloc");
+                b.write(bytes).expect("write");
+                b
+            };
+            let (iqr_buf, keys_buf, pos_buf, table_buf) = (
+                up(&bytes_f32(&iqr)),
+                up(&bytes_u16(&keys)),
+                up(&bytes_u32(&l.pos)),
+                up(&bytes_u32(&l.table)),
+            );
+            let scores = card.alloc(per * stride * 4).expect("alloc");
+            let most = (last as usize / 4) as u32;
+            let c = scores_launch_config(1, per as u32, most).unwrap();
+            let run = || {
+                kernel
+                    .launch(
+                        c.grid,
+                        c.block,
+                        c.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(&iqr_buf),
+                            Arg::Ptr(&keys_buf),
+                            Arg::Ptr(&pos_buf),
+                            Arg::Ptr(&table_buf),
+                            Arg::Ptr(&scores),
+                            Arg::U32(per as u32),
+                            Arg::U32(max_blocks as u32),
+                            Arg::U32(stride as u32),
+                            Arg::U64(0),
+                            Arg::U32(u32::MAX),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+            };
+            run();
+            card.synchronize().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..5 * launches {
+                run();
+            }
+            card.synchronize().unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1e3 / 5.0;
+            let device = read_f32(&scores, per * stride);
+            for row in [0, per - 1] {
+                let one = |v: &[u32]| v[row..=row].to_vec();
+                let host = scores_reference(
+                    &iqr[row * 512..(row + 1) * 512],
+                    &keys,
+                    &one(&l.pos),
+                    &l.table[row * max_blocks..(row + 1) * max_blocks],
+                    max_blocks,
+                );
+                same_bits_f32(
+                    &device[row * stride..row * stride + host[0].len()],
+                    &host[0],
+                    &format!("row {row} of the pass ending at {last}"),
+                );
+            }
+            let pairs: f64 = l.pos.iter().map(|&p| f64::from((p + 1) / 4)).sum();
+            eprintln!(
+                "diagnostic: the scores of 2,048 rows ending at {last} as {launches} launches of {per}: {ms:.3} ms, {:.1} G \
+                 multiply-adds a second",
+                pairs * launches as f64 * 512.0 / ms / 1e6
+            );
+        }
     }
 }

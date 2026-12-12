@@ -37,6 +37,7 @@ use super::paged_flash::{
     emit_half_widen, emit_half_zero, emit_mma_half, emit_piece_split, half_output_saturates,
     key_tile, paged_flash_split_supports,
 };
+use super::paged_flash_split::{PromptTile, SELECTED_ROWS_FROM, SelectedPrompt};
 use super::paged_flash_split::{
     SELECTION_BLOCK_POSITIONS, SelectedRow, SelectionScratch, emit_next_attended,
     emit_row_tile_bits, emit_selection_mask, emit_unattended_piece,
@@ -105,6 +106,10 @@ pub(crate) struct FlashSplitRule {
     /// loads its query tile once and writes each split's record as a block of that split alone would, so the walk moves
     /// no bit; it amortises the block's fixed cost against fewer blocks a launch.
     pub wide_prompt_walk: u32,
+    /// How a selecting pass's prompt rows run (Qwen4-35B-A3B's sparse attention): the selected tile kernel's tile and the
+    /// position from which rows run the one-row attention. Every choice answers a row the one-row attention's bits of its
+    /// own length, so the row moves no bit.
+    pub selected_prompt: SelectedPrompt,
 }
 
 /// The rule of `target`. sm_121a (the GB10, 273 GB/s of memory): at most 8 splits of 256 positions a row whatever the key
@@ -131,7 +136,12 @@ pub(crate) struct FlashSplitRule {
 /// and 4.5 % over 32K than a block a split, against 16, 14 and 2.6 % at four splits and 16, 12 and 4.1 % at two (a walk of more splits
 /// amortises a block's fixed cost further, but leaves fewer blocks to fill the SMs' waves; a launch of one head over 64
 /// splits of 512 positions is 6.4 % slower at three, 7.7 % served; evidence/TF-P02-104/nvidia-gemma4-split-walk-20261204.md); the GB10
-/// and sm_89 keep a block a split (not measured).
+/// and sm_89 keep a block a split (not measured). sm_86 runs a selecting pass's prompt rows in folded tiles (8 rows by
+/// the 8 query heads of a key head, [`PromptTile::Folded`]) at every length: the 64-row tile's union of its rows'
+/// selections walks nearly every key tile at depth (1,715 of 3,580 tiles past 48K positions on a 64K prompt, against 772
+/// for eight rows), and the one-row kernel rows from 32,768 took 3.4 s of a 64K prompt's attention there
+/// (TF-P02-140's sm_86 profile of 2026-12-12); the GB10 and sm_89 keep the 64-row tile and its
+/// cut at [`SELECTED_ROWS_FROM`] (the GB10's measurement; sm_89 not measured).
 #[must_use]
 pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
     match target {
@@ -145,6 +155,10 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             tile_blocks_per_sm: [3, 2],
             prompt_records_in_flight: 12 << 20,
             wide_prompt_walk: 1,
+            selected_prompt: SelectedPrompt {
+                tile: PromptTile::Rows,
+                rows_from: SELECTED_ROWS_FROM,
+            },
         },
         Target::Sm89 => FlashSplitRule {
             base: PAGED_FLASH_DECODE_SPLIT,
@@ -160,6 +174,10 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             tile_blocks_per_sm: [0, 0],
             prompt_records_in_flight: 0,
             wide_prompt_walk: 1,
+            selected_prompt: SelectedPrompt {
+                tile: PromptTile::Rows,
+                rows_from: SELECTED_ROWS_FROM,
+            },
         },
         Target::Sm86 => FlashSplitRule {
             base: PAGED_FLASH_DECODE_SPLIT,
@@ -175,6 +193,10 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             tile_blocks_per_sm: [0, 0],
             prompt_records_in_flight: 0,
             wide_prompt_walk: 3,
+            selected_prompt: SelectedPrompt {
+                tile: PromptTile::Folded,
+                rows_from: u32::MAX,
+            },
         },
     }
 }

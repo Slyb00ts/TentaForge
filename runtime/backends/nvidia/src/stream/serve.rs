@@ -317,6 +317,12 @@ impl StepEngine for NvidiaStreamEngine {
             .map_or(0, |windows| windows.bytes(reach, cut))
     }
 
+    fn staging_windows_reach(&self, promised: usize, through: usize) -> usize {
+        self.kv
+            .staged_windows()
+            .map_or(promised, |windows| windows.reach_for(promised, through))
+    }
+
     fn staging_windows_hold(
         &self,
         reach: usize,
