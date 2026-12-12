@@ -177,8 +177,8 @@ fn a_wide_passs_buffers_grow_past_the_floor_and_are_priced_at_it() {
         "stream",
         "x",
         "expert_out",
-        "gate",
-        "attn_gated",
+        "z",
+        "attended",
         "index_q",
         "table_rows",
     ] {
@@ -195,7 +195,6 @@ fn a_wide_passs_buffers_grow_past_the_floor_and_are_priced_at_it() {
         "flash_work",
         "logits",
         "x_last",
-        "cos",
     ] {
         assert_eq!(
             of(&wide, name),
@@ -205,8 +204,9 @@ fn a_wide_passs_buffers_grow_past_the_floor_and_are_priced_at_it() {
     }
     let floor_sum: u64 = floor.iter().map(|(_, bytes)| bytes).sum();
     let wide_sum: u64 = wide.iter().map(|(_, bytes)| bytes).sum();
+    // (770 MB past the floor since the phases share their buffers, `SHARED_STEP_BUFFERS`; 1.15 GB before)
     assert!(
-        wide_sum - floor_sum > 1 << 30,
+        wide_sum - floor_sum > 640 << 20,
         "{wide_sum} against {floor_sum}"
     );
     let priced: u64 = working_parts(&s, &l, 4, (false, true))
@@ -529,8 +529,76 @@ fn the_verify_lanes_are_pages_and_the_saved_sets_are_fixed() {
     assert_eq!(sizes.iter().sum::<u64>(), 2 * set + words);
     let with = working_parts(&s, &lanes, 4, (false, true));
     let without = working_parts(&s, &none, 4, (false, true));
+    // (the sets' buffers under a granule join the step buffers' shared small allocation, whose last granule's slack
+    // they may fill)
     assert!(
-        with.pass_scratch.iter().sum::<u64>() >= without.pass_scratch.iter().sum::<u64>() + 2 * set,
+        with.pass_scratch.iter().sum::<u64>()
+            >= without.pass_scratch.iter().sum::<u64>() + 2 * set - crate::engine::held::GRANULE,
         "the saved sets are priced"
     );
+}
+
+/// **A shared step buffer's host holds its guest**: every guest of [`SHARED_STEP_BUFFERS`] is priced by no entry of its
+/// own, and its host's bytes a row are at least the guest's own (a QSA layer's query with its gate, `2 x q_heads x
+/// head_dim` floats; its rows and gates and attention outputs, `q_heads x head_dim`; the n-gram layer's normed stream, a
+/// read's branch rows; the routed experts' `top_k x expert_width` gate and up slots).
+///
+/// **Mutation.** Price `mixed` at the GDN layer's channels alone, or price a guest again: this fails.
+#[test]
+fn a_shared_buffers_host_holds_its_guest() {
+    let s = shape();
+    let l = limits(4, 128);
+    let sizes = step_sizes(&s, &l, 128);
+    let of = |name: &str| sizes.iter().find(|(n, _)| *n == name).map(|(_, b)| *b);
+    let e = &s.engine;
+    let qd = u64::from(e.q_heads * e.head_dim);
+    let stream = u64::from(s.stream_width());
+    let slot_row = u64::from(s.top_k * s.expert_width);
+    let guest = |name: &str| match name {
+        "qfull" => 2 * qd,
+        "normed" | "up" => stream,
+        "gate" | "up_slots" => slot_row,
+        _ => qd,
+    } * 128
+        * 4;
+    for (name, host) in SHARED_STEP_BUFFERS {
+        assert_eq!(of(name), None, "{name} is its host's");
+        let host = of(host).expect("the host is priced");
+        assert!(host >= guest(name), "{name}: {host} below {}", guest(name));
+    }
+}
+
+/// **A piece's indexer scores are cut in slices that cover its rows once**, each at most the rows the buffer holds at the
+/// piece's stride in whole [`SCORE_SLICE_ROWS`] (never below one), whole seats where a seat fits a slice and a seat's
+/// whole tiles of 32 rows otherwise (its last run the rest).
+///
+/// **Mutation.** Step a long seat by the slice's rows less one, or put two seats' rows of 48 in one slice: this fails.
+#[test]
+fn a_pieces_scores_are_taken_in_slices_that_cover_its_rows_once() {
+    for (seats, per, fit) in [
+        (128, 1, 32),
+        (128, 1, 1024),
+        (5, 1, 0),
+        (4, 32, 100),
+        (3, 7, 32),
+        (1, 128, 32),
+        (1, 128, 4096),
+        (1, 2048, 70),
+        (2, 100, 32),
+        (2, 48, 32),
+    ] {
+        let slices = step::score_slices(seats, per, fit);
+        let cap = (fit / SCORE_SLICE_ROWS * SCORE_SLICE_ROWS).max(SCORE_SLICE_ROWS);
+        let mut next = 0;
+        for &(first, here, rows) in &slices {
+            assert_eq!(
+                first, next,
+                "{seats} x {per}: slices in order, none skipped"
+            );
+            assert!(here * rows <= cap, "{seats} x {per}: a slice past its rows");
+            assert!(rows == per || (here == 1 && first % per % SCORE_SLICE_ROWS == 0));
+            next += here * rows;
+        }
+        assert_eq!(next, seats * per, "{seats} x {per}: every row once");
+    }
 }

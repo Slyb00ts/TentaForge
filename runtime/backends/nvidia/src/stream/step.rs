@@ -1612,8 +1612,8 @@ impl NvidiaStreamEngine {
                 Arg::View(&vproj),
                 Arg::Ptr(&qsa.q_norm),
                 Arg::Ptr(&qsa.k_norm),
-                Arg::Ptr(&b.cos),
-                Arg::Ptr(&b.sin),
+                Arg::U64(b.rotary.cos_at),
+                Arg::U64(b.rotary.sin_at),
                 Arg::View(&pos),
                 Arg::Ptr(&qsa.k_pool),
                 Arg::Ptr(&qsa.v_pool),
@@ -1677,12 +1677,12 @@ impl NvidiaStreamEngine {
             view(&b.pos, piece.at, rows, 4)?,
             view(&b.pages, piece.entry, seats, 4)?,
         );
-        // the table's stride is the pass's; the scores' stride and the selection's words are the engine's
+        // the table's stride is the pass's; the selection's words are the engine's
         let max_blocks = s.table_blocks;
         let narrow = |value: u64| {
             u32::try_from(value).map_err(|_| EngineError("an indexer stride past 32 bits".into()))
         };
-        let score_stride = narrow(shape.index_blocks(self.limits.max_blocks))?;
+        let engine_stride = narrow(shape.index_blocks(self.limits.max_blocks))?;
         let select_words = narrow(shape.select_words(self.limits.max_blocks))?;
         // the most indexer blocks a row of the piece sees: its furthest row's, or a decode pass's reach (the chunks of a
         // row's scores past its own blocks return at once, so the bits are the same)
@@ -1694,6 +1694,16 @@ impl NvidiaStreamEngine {
                 .max()
                 .unwrap_or(0)
         });
+        // the scores' stride: the piece's most blocks in whole chunks of the scores kernel, at most the engine's (a row
+        // writes and reads only its own blocks' scores, so the stride is no part of its bits)
+        let chunk = stream_qsa::SCORE_CHUNK_BLOCKS;
+        let score_stride = most_blocks
+            .max(1)
+            .div_ceil(chunk)
+            .saturating_mul(chunk)
+            .min(engine_stride);
+        let slice_rows =
+            u32::try_from(b.index_scores.len() / (score_stride as usize * 4)).unwrap_or(u32::MAX);
         match &s.verify {
             None => self.index_open(
                 qsa,
@@ -1746,59 +1756,72 @@ impl NvidiaStreamEngine {
             }
         }
         // a seat's tile of rows streams its keys once (a prompt chunk); a pass of one row a seat scores a row a block
-        // (both answer the same bits, held by `stream_qsa`'s card tests)
-        if per > 1 {
-            let c = stream_qsa::scores_launch_config(seats, per, most_blocks)
-                .ok_or("indexer scores launch")?;
-            self.kernels.index_scores.launch(
+        // (both answer the same bits, held by `stream_qsa`'s card tests). The scores are taken a slice of rows at a time,
+        // as many as the scores buffer holds at the piece's stride (whole seats or a seat's whole tiles): a row's scores
+        // and its selection are its own, whatever rows a launch carries, so the slices answer the pass's bits.
+        let table_row = max_blocks as usize * 4;
+        let select_row = select_words as usize * 4;
+        for (first, seats_here, per_here) in score_slices(seats, per, slice_rows) {
+            let rows_here = seats_here * per_here;
+            let (rotated, pos, table, select) = (
+                view(&b.index_q_rotated, piece.at + first, rows_here, heads)?,
+                view(&b.pos, piece.at + first, rows_here, 4)?,
+                view(&b.table, first, rows_here, table_row)?,
+                view(&b.select, first, rows_here, select_row)?,
+            );
+            if per > 1 {
+                let c = stream_qsa::scores_launch_config(seats_here, per_here, most_blocks)
+                    .ok_or("indexer scores launch")?;
+                self.kernels.index_scores.launch(
+                    c.grid,
+                    c.block,
+                    c.dynamic_shared_bytes,
+                    &[
+                        Arg::View(&rotated),
+                        Arg::Ptr(&qsa.index_keys),
+                        Arg::View(&pos),
+                        Arg::View(&table),
+                        Arg::Ptr(&b.index_scores),
+                        Arg::U32(per_here),
+                        Arg::U32(max_blocks),
+                        Arg::U32(score_stride),
+                    ],
+                    st,
+                )?;
+            } else {
+                let c = stream_qsa::scores_row_launch_config(rows_here, most_blocks)
+                    .ok_or("indexer row scores launch")?;
+                self.kernels.index_scores_row.launch(
+                    c.grid,
+                    c.block,
+                    c.dynamic_shared_bytes,
+                    &[
+                        Arg::View(&rotated),
+                        Arg::Ptr(&qsa.index_keys),
+                        Arg::View(&pos),
+                        Arg::View(&table),
+                        Arg::Ptr(&b.index_scores),
+                        Arg::U32(max_blocks),
+                        Arg::U32(score_stride),
+                    ],
+                    st,
+                )?;
+            }
+            let c = stream_qsa::select_launch_config(rows_here).ok_or("indexer select launch")?;
+            self.kernels.index_select.launch(
                 c.grid,
                 c.block,
                 c.dynamic_shared_bytes,
                 &[
-                    Arg::View(&rotated),
-                    Arg::Ptr(&qsa.index_keys),
-                    Arg::View(&pos),
-                    Arg::Ptr(&b.table),
                     Arg::Ptr(&b.index_scores),
-                    Arg::U32(per),
-                    Arg::U32(max_blocks),
-                    Arg::U32(score_stride),
-                ],
-                st,
-            )?;
-        } else {
-            let c = stream_qsa::scores_row_launch_config(rows, most_blocks)
-                .ok_or("indexer row scores launch")?;
-            self.kernels.index_scores_row.launch(
-                c.grid,
-                c.block,
-                c.dynamic_shared_bytes,
-                &[
-                    Arg::View(&rotated),
-                    Arg::Ptr(&qsa.index_keys),
                     Arg::View(&pos),
-                    Arg::Ptr(&b.table),
-                    Arg::Ptr(&b.index_scores),
-                    Arg::U32(max_blocks),
+                    Arg::View(&select),
                     Arg::U32(score_stride),
+                    Arg::U32(select_words),
                 ],
                 st,
             )?;
         }
-        let c = stream_qsa::select_launch_config(rows).ok_or("indexer select launch")?;
-        self.kernels.index_select.launch(
-            c.grid,
-            c.block,
-            c.dynamic_shared_bytes,
-            &[
-                Arg::Ptr(&b.index_scores),
-                Arg::View(&pos),
-                Arg::Ptr(&b.select),
-                Arg::U32(score_stride),
-                Arg::U32(select_words),
-            ],
-            st,
-        )?;
         Ok(select_words)
     }
 
@@ -1818,8 +1841,8 @@ impl NvidiaStreamEngine {
                 Arg::View(o.index_k),
                 Arg::Ptr(&qsa.index_q_norm),
                 Arg::Ptr(&qsa.index_k_norm),
-                Arg::Ptr(&b.cos),
-                Arg::Ptr(&b.sin),
+                Arg::U64(b.rotary.cos_at),
+                Arg::U64(b.rotary.sin_at),
                 Arg::View(o.pos),
                 o.table,
                 Arg::View(o.pages.0),
@@ -2245,6 +2268,35 @@ fn view(
     buffer
         .view(first as usize * bytes_a_row, rows as usize * bytes_a_row)
         .map_err(fail)
+}
+
+/// **The slices a piece's indexer scores are taken in** (`seats` seats of `per` consecutive rows, the scores buffer
+/// holding `fit` rows at the piece's stride): `(first row, seats, rows a seat)`, each at most `fit` rows cut to whole
+/// [`super::SCORE_SLICE_ROWS`] (the scores kernel's tiles), never below one such slice (the buffer holds that many at
+/// the engine's whole stride): whole seats where a seat's rows fit a slice, else each seat's rows in runs of the slice's.
+pub(super) fn score_slices(seats: u32, per: u32, fit: u32) -> Vec<(u32, u32, u32)> {
+    let tile = super::SCORE_SLICE_ROWS;
+    let cap = (fit / tile * tile).max(tile);
+    let mut slices = Vec::new();
+    if per <= cap {
+        let step = (cap / per.max(1)).max(1);
+        let mut seat = 0;
+        while seat < seats {
+            let here = step.min(seats - seat);
+            slices.push((seat * per, here, per));
+            seat += here;
+        }
+    } else {
+        for seat in 0..seats {
+            let mut row = 0;
+            while row < per {
+                let here = cap.min(per - row);
+                slices.push((seat * per + row, 1, here));
+                row += here;
+            }
+        }
+    }
+    slices
 }
 
 /// A pass's figures.

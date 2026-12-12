@@ -245,7 +245,14 @@ pub(crate) const DRIVER_HEADROOM: u64 = 2 << 30;
 /// tokens/s; 2 GiB (23.4 GB used) **324 tokens/s** and 2.7 s; with 512 MiB and the pool cut by hand to 1.5 GiB
 /// (24.2 GB used) 200 tokens/s. The earlier 512 MiB (11 slots, the card never above 23 GB) was right for the count it
 /// measured and wrong once the count grew with the lanes cut (`evidence/TF-P02-104/README.md`).
+#[cfg(windows)]
 const DRIVER_HEADROOM_LIVE: u64 = 2048 << 20;
+/// **Linux's row**: `cuMemGetInfo` counts every allocation of every process and no video memory manager pages a
+/// process's memory, so only what the driver takes lazily past the load is kept back. Measured on an RTX 3090 (sm_86)
+/// with Qwen4-35B-A3B under `--vram 99%`, its pool and wide pass scratch full
+/// (`evidence/TF-P02-140/nvidia-qwen4-one-3090-fit-20261212.md`).
+#[cfg(not(windows))]
+const DRIVER_HEADROOM_LIVE: u64 = 256 << 20;
 /// The page a device allocation is charged in, and the alignment of every seam.
 const GRANULE: u64 = 4096;
 

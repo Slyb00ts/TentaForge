@@ -920,14 +920,6 @@ pub(crate) fn tensor_placement(
             1,
         ),
         AttentionSplit::KeyHeads(_) => (Rank::LAYOUT_KEY_HEADS, 0, 1),
-        // no engine answers a group's ranks in query-head shares yet (ADR-0049 amendment of
-        // 2026-12-06): the group rule never chooses them, and a layer's own cut is not placed
-        AttentionSplit::QueryHeads(_) => {
-            return Err(refused(
-                "a group's attention in query-head shares is placed by no AMD engine yet"
-                    .to_owned(),
-            ));
-        }
         AttentionSplit::Grid(places) => {
             let slices = places.first().map_or(1, |place| place.slices).max(1);
             (Rank::LAYOUT_GRID, 0, places.len() / slices)
@@ -1116,36 +1108,27 @@ fn gemma4_tensor_placement(
             working_budgeted: working.budgeted,
         });
     }
-    // **The layout the ranks' key heads add up to** (the host's rule, `admit_tensor_placement`): shares of the widest
-    // kind's key heads where they sum to the shape's, and whole where every rank caches all of them (a model of one key
-    // head a kind, E2B: its query heads are shared over a replicated key head)
+    // **The ranks' key heads add up to the widest kind's** (the host's rule, `admit_tensor_placement`): every layer is
+    // split by key heads, a layer in sequence slices refused above by the engine's rule (ADR-0049 amendment of
+    // 2026-12-12), so no rank caches a key head another holds
     let cached: u64 = answer
         .iter()
         .map(|rank| u64::from(rank.cached_key_heads))
         .sum();
     if cached != repr.kv_heads {
-        if !answer
-            .iter()
-            .all(|rank| u64::from(rank.cached_key_heads) == repr.kv_heads)
-        {
-            return Err(refused(format!(
-                "a Gemma 4 group of {ranks} caches {cached} key heads of the widest kind over its ranks, neither the \
-                 shape's {} in shares nor all of them on every rank",
-                repr.kv_heads
-            )));
-        }
-        for rank in &mut answer {
-            rank.layout = Rank::LAYOUT_WHOLE;
-            rank.whole_reason = Rank::WHOLE_SHAPE;
-        }
+        return Err(refused(format!(
+            "a Gemma 4 group of {ranks} caches {cached} key heads of the widest kind over its ranks, not the shape's {} \
+             in shares",
+            repr.kv_heads
+        )));
     }
     Ok(answer)
 }
 
 /// **Every rank's heads of a Gemma 4 group of `ranks`, by the rule its engine cuts them by**
-/// (`crate::kernels::gemma4::rank_heads_of`, over the facts the placement read off the wire): a share that splits a key head's group over several key heads
-/// (`RANK_UNALIGNED_REFUSED`: three ranks of E4B, the 12B and the 31B) or a layer the rule keeps whole is refused by the
-/// engine's own sentence.
+/// (`crate::kernels::gemma4::rank_heads_of`, over the facts the placement read off the wire): a layer cut in sequence
+/// slices (E2B's and the 12B's pairs, every three-card group), a share that splits a key head's group over several key
+/// heads (`RANK_UNALIGNED_REFUSED`) or a layer the rule keeps whole is refused by the engine's own sentence.
 fn admit_gemma4_shares(
     facts: &tenta_tensor_parallel::residency::ShapeFacts,
     ranks: usize,
@@ -3395,16 +3378,17 @@ mod tests {
     }
 
     /// **The group placement refuses the Gemma 4 shares a rank's cut refuses, by the engine's sentence** (the review of
-    /// `463f0f7d7`): every closed shape's pair is admitted, and of three ranks only E2B's (one key head, read whole by
-    /// every share); E4B's, the 12B's and the 31B's split a key head's group over several key heads.
+    /// `463f0f7d7`; ADR-0049 amendment of 2026-12-12): E4B's and the 31B's pairs are admitted; E2B's and the 12B's pairs
+    /// and every three-card group have a layer cut in sequence slices and are refused by name.
     ///
-    /// **Mutation caught:** the placement admitting a three-rank group its engine refuses at the load, or refusing a
-    /// pair.
+    /// **Mutation caught:** the placement admitting a group its engine refuses at the load, a sliced layer's key head
+    /// replicated, or a pair that splits by key heads refused.
     #[test]
     fn the_group_placement_refuses_the_gemma4_shares_a_rank_refuses() {
-        use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine};
+        use tenta_tensor_parallel::residency::{RankCutRefusal, ShapeFacts, ShardEngine};
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
-        let three: Vec<[char; 2]> = closed
+        let sliced = RankCutRefusal::SequenceSlices.reason();
+        let admitted: Vec<(bool, bool)> = closed
             .iter()
             .map(|(shape, _)| {
                 // the facts the placement reads off the wire are the engine's own (the review of `18e2da1fa`, L2)
@@ -3415,27 +3399,24 @@ mod tests {
                 )
                 .expect("the facts");
                 assert_eq!(facts, crate::kernels::gemma4::gemma4_facts(shape));
-                [2, 3].map(|ranks| match admit_gemma4_shares(&facts, ranks) {
-                    Ok(()) => 'S',
-                    // a layer whose key heads would be cached whole on every rank (the owner's rule)
-                    Err(error) if error.to_string().contains("never whole") => 'W',
+                let admit = |ranks: usize| match admit_gemma4_shares(&facts, ranks) {
+                    Ok(()) => true,
                     Err(error) => {
-                        assert_eq!(
-                            error.to_string(),
-                            crate::kernels::gemma4::RANK_UNALIGNED_REFUSED
-                        );
-                        'U'
+                        assert_eq!(error.to_string(), sliced, "{ranks}");
+                        false
                     }
-                })
+                };
+                (admit(2), admit(3))
             })
             .collect();
-        // E2B's one key head a kind and the 12B's full layers' one are never cached whole on a rank: refused at two and
-        // three; E4B and the 31B split on a pair, and on three cards their key heads do not divide
-        assert_eq!(three, [['W', 'W'], ['S', 'W'], ['W', 'W'], ['S', 'W']]);
+        assert_eq!(
+            admitted,
+            [(false, false), (true, false), (false, false), (true, false)]
+        );
     }
 
     /// **A Gemma 4 group's placement is what its ranks' cut holds** (the review of `18e2da1fa`, L2): over every closed
-    /// shape's pair, each rank's weight bytes are its window's (`gemma4_rank_window` over the same image's manifest, the
+    /// shape's pair that splits by key heads (E4B's and the 31B's; the others are refused by name), each rank's weight bytes are its window's (`gemma4_rank_window` over the same image's manifest, the
     /// bytes `cut_gemma4_ranks` places), its exchange its group state's, its block its own shape's rows stated over the
     /// model's, and its working set the whole program's.
     ///
@@ -3476,7 +3457,7 @@ mod tests {
                 &manifest.content_address().expect("an address"),
             )
             .expect("a hash");
-            let answer = tensor_placement(
+            let answered = tensor_placement(
                 &wire,
                 (&manifest.encode().expect("the manifest's bytes"), hash),
                 None,
@@ -3485,19 +3466,17 @@ mod tests {
                 0,
                 None,
             );
-            // a pair that would cache a layer's key heads whole on both ranks is refused by name (E2B, the 12B)
-            let refused = tenta_tensor_parallel::residency::whole_cache_refusal(
-                &facts,
-                2,
-                tenta_tensor_parallel::residency::AttentionInputs::default(),
-            );
-            let answer = match (answer, refused) {
-                (Err(error), Some(why)) => {
-                    assert!(format!("{error:?}").contains(&why), "{error:?}");
-                    continue;
-                }
-                (answer, _) => answer.expect("the pair's placement"),
-            };
+            // a pair with a layer in sequence slices (E2B's, the 12B's) is refused by name until its programs run
+            if facts.layer_kinds.is_some_and(|_| {
+                (0..facts.layers).any(|layer| {
+                    facts.caches(layer) && !facts.of_layer(layer).kv_heads.is_multiple_of(2)
+                })
+            }) {
+                let error = format!("{:?}", answered.expect_err("a sliced pair is refused"));
+                assert!(error.contains("sequence slices"), "{error}");
+                continue;
+            }
+            let answer = answered.expect("the pair's placement");
             // **an FP8 cache asked of a group is priced as its ranks cut it**: the 31B's pair reads the FP8 cache, a
             // byte an element, half the half-precision block (ADR-0049 amendment of 2026-12-07)
             let fp8 = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(
@@ -3531,20 +3510,12 @@ mod tests {
                     .collect();
                 assert_eq!(asked_fp8, halved, "{} layers", shape.layers);
             }
-            // the host admits the answer: E2B's one key head a kind is cached whole on both ranks, every other size's
-            // widest kind in shares (a pair's replicated head was a malformed answer on two real cards, 2026-12-07)
+            // the host admits the answer: the widest kind's key heads in shares
             tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
                 .expect("the host admits the pair's placement");
-            let replicated = answer
-                .iter()
-                .all(|placed| u64::from(placed.cached_key_heads) == wire.kv_heads);
             assert_eq!(
                 answer[0].layout,
-                if replicated {
-                    tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_WHOLE
-                } else {
-                    tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_KEY_HEADS
-                },
+                tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_KEY_HEADS,
                 "{} layers",
                 shape.layers
             );

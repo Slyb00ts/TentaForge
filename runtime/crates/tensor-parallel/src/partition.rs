@@ -127,7 +127,7 @@ pub fn exchange_slices(length: usize, ranks: usize) -> TensorParallelResult<Vec<
 }
 
 /// The greatest common divisor, for the unit of a split.
-const fn gcd(mut a: usize, mut b: usize) -> usize {
+pub(crate) const fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         let rest = a % b;
         a = b;
@@ -1083,6 +1083,81 @@ pub const fn slice_positions(positions: usize, slice: usize, slices: usize) -> u
     } else {
         whole
     }
+}
+
+/// **The words of one slice's record of a row and head** (ADR-0049 amendment of 2026-12-12, the sequence split): the
+/// head's `head_dim` unnormalized accumulator elements, the slice's running maximum, its total and two words of padding,
+/// all `f32`. Records lie `[head][row][record]`, head-major, in every slice alike, the layout the hybrid grid's
+/// `attention_flash_wide::GRID_RECORD` holds at 256 (1,040 bytes) and a 512-wide head's at 2,064.
+#[must_use]
+pub const fn slice_record_words(head_dim: usize) -> usize {
+    head_dim + 4
+}
+
+/// **One sequence slice's partial softmax of a row and head**: what a slice program leaves instead of the attended row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceRecord {
+    /// The unnormalized accumulator, `head_dim` elements: each value row weighed by its score's exponential against
+    /// [`Self::maximum`].
+    pub accumulator: Vec<f32>,
+    /// The slice's running maximum score (minus infinity or the largest finite negative for a slice that holds no
+    /// position the row reaches).
+    pub maximum: f32,
+    /// The sum of the slice's weights against [`Self::maximum`].
+    pub total: f32,
+}
+
+/// **The one combine of a row and head's slice records, in ascending slice order** (ADR-0049 amendment of 2026-12-12;
+/// the hybrid grid's `AttentionGridMerge`, the fold of the wide decode attention over slices): the largest maximum `M`,
+/// clamped to the largest finite negative so an empty slice weighs nothing; then, slice by slice from the first, its
+/// weight `w = 2^((m − M)·factor)`, `total = fma(w, t, total)` and each accumulator element `a = fma(w, a_s, a)`; one
+/// reciprocal of the total and a multiply. `factor` is `log2 e` for records whose maxima are natural and one for
+/// records whose scores already carry `log2 e`.
+///
+/// The answer is a function of the row's own records and their order alone, never of the batch, so a row's bits are
+/// the same alone and inside any batch on every road that combines by it. One slice merged is that slice's own
+/// normalized row bit for bit where its weight is exactly one. A device's base-two exponential and reciprocal are its
+/// own, so this host form is the definition's reference, its bits a device's only where they share the instructions'
+/// rounding: bits are equal within an architecture, not across.
+///
+/// # Errors
+///
+/// No record, or records of different widths.
+pub fn combine_slice_records(
+    records: &[SliceRecord],
+    factor: f32,
+) -> TensorParallelResult<Vec<f32>> {
+    let width = records
+        .first()
+        .ok_or(TensorParallelError::Empty {
+            what: "a row's slice records",
+        })?
+        .accumulator
+        .len();
+    if records
+        .iter()
+        .any(|record| record.accumulator.len() != width)
+    {
+        return Err(TensorParallelError::MismatchedPartials);
+    }
+    let largest = records
+        .iter()
+        .fold(f32::NEG_INFINITY, |most, record| most.max(record.maximum))
+        .max(-f32::MAX);
+    let mut total = 0.0_f32;
+    let mut accumulator = vec![0.0_f32; width];
+    for record in records {
+        let weight = ((record.maximum - largest) * factor).exp2();
+        total = weight.mul_add(record.total, total);
+        for (sum, element) in accumulator.iter_mut().zip(&record.accumulator) {
+            *sum = weight.mul_add(*element, *sum);
+        }
+    }
+    let reciprocal = total.recip();
+    Ok(accumulator
+        .into_iter()
+        .map(|sum| reciprocal * sum)
+        .collect())
 }
 
 /// **The query heads one unit of the attention output projection's contraction holds**: the fewest

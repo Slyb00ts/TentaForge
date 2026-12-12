@@ -849,8 +849,8 @@ const GEMMA4_E2B_F32_PAIR_DIGEST: u64 = 0x67af_2aca_af4e_3876;
 
 /// **A Gemma 4 group of two rank engines emulated on one card answers a row's bits alone and in any batch under the
 /// `f32` exchange** (ADR-0049 amendment of 2026-12-06, (b)'s bar): E2B, each rank holding its window of the arena and a
-/// pool over its own shape's rows, every layer cut by its own rule (E2B's one key head replicated on both ranks, its
-/// query heads halved), the attention's output projection and the down projection summed by the pair's exchange; the
+/// pool over its own shape's rows, every layer cut by its own rule (E2B's one key head a kind in two sequence slices,
+/// ADR-0049 amendment of 2026-12-12: refused by name until the slice programs run, so this test waits for them), the attention's output projection and the down projection summed by the pair's exchange; the
 /// twins of [`twin_rows_under`], its lone rows the golden [`GEMMA4_E2B_F32_PAIR_DIGEST`].
 ///
 /// **Mutation caught:** a sum order, a kernel or a tile that depends on the batch or on the other rows of a rank's
@@ -1062,7 +1062,8 @@ fn an_emulated_f32_gemma4_31b_pair_answers_a_rows_bits_alone_and_in_any_batch() 
 }
 
 /// **The same on Gemma 4 12B's emulated `f32` pair**: its sliding layers' eight key heads four a rank, its full layers'
-/// one key head replicated on both ranks (query-head shares).
+/// one key head in two sequence slices (ADR-0049 amendment of 2026-12-12: refused by name until the slice programs run,
+/// so this test waits for them).
 #[test]
 #[ignore = "opens /dev/kfd and needs gemma-4-12b-it-qat-q4_0.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
 fn an_emulated_f32_gemma4_12b_pair_answers_a_rows_bits_alone_and_in_any_batch() {

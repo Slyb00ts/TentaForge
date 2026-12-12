@@ -185,16 +185,17 @@ impl StepEngine for NvidiaStreamEngine {
     }
 
     /// The page arenas' mapped bytes: the one budget's records of `P` beside the blocks (zero outside it).
+    /// The state pages mapped and the indexer lanes (mapped whole, outside a block's price).
     fn one_budget_state_mapped(&self) -> u64 {
-        self.pages_mapped_bytes()
+        self.pages_mapped_bytes() + self.lanes_mapped_bytes()
     }
 
-    /// **A block of the seat pool over every arena**: each QSA layer's key and value halves and its indexer lane (the
-    /// shape's key/value block holds no lane), the figure `plugin::placement::kv_block_bytes` prices and the extents'
-    /// bytes over their blocks.
+    /// **A block of the seat pool over the extents' arenas**: each QSA layer's key and value halves, the extents' bytes
+    /// over their blocks. The indexer lanes are mapped whole at the start (`pool::lane_arena`) and counted with the state's
+    /// records (`one_budget_state_mapped`), not in a block's price.
     fn pool_block_bytes(&self) -> Option<u64> {
         use crate::engine::pool_device::PoolEngine as _;
-        let arenas = 3 * self.shape.engine.attention_layers();
+        let arenas = 2 * self.shape.engine.attention_layers();
         Some(
             (0..arenas)
                 .map(|arena| self.arena_block_size(arena) as u64)

@@ -181,17 +181,36 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **Takes the pass scratch for a chunk run's wide passes of up to `rows` rows** (ABI 72 group 48, the Stream engine's
-    /// wide pass): the region taken or grown for the narrowest word that holds them, the free top extents of the pool given
-    /// back for it once where the budget lacks the room. `false` with nothing taken where there is no record or still no
-    /// room: the run's chunks then run a pass each, the same bits a row. Given back by [`Self::give_run_scratch`].
+    /// wide pass): the region taken or grown for the narrowest word that holds them, else for each narrower stated word,
+    /// widest first (the run then passes at that word's rows), the free top extents of the pool given back once for each
+    /// where the budget lacks the room. `false` with nothing taken where there is no record or no word finds room: the
+    /// run's chunks then run a pass each, the same bits a row. Given back by [`Self::give_run_scratch`].
+    ///
+    /// A run of Qwen4-35B-A3B's 8K prompt on a 3090's default start found no room for the 2,048-row word beside its
+    /// promise and ran 64 passes of the floor's 128 rows, 3.3 s, where the room held the 1,024-row word.
     ///
     /// # Errors
     /// A device refusal that is not for room.
     pub(crate) fn take_run_scratch(&mut self, rows: usize) -> NvidiaResult<bool> {
-        if self.scratch.is_none() {
+        let Some(scratch) = self.scratch.as_ref() else {
             return Ok(false);
+        };
+        let stated: Vec<usize> = scratch
+            .words
+            .words()
+            .iter()
+            .map(|(word, _)| *word)
+            .collect();
+        let holding = stated
+            .iter()
+            .position(|word| *word >= rows)
+            .unwrap_or(stated.len().saturating_sub(1));
+        for &word in stated.get(..=holding).unwrap_or_default().iter().rev() {
+            if self.scratch_room_for(word)? {
+                return Ok(true);
+            }
         }
-        self.scratch_room_for(rows)
+        Ok(false)
     }
 
     /// **The run's pass scratch released once its passes ran, kept mapped as the spare** (ruling 2's hysteresis, as

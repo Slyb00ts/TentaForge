@@ -117,7 +117,7 @@ fn every_closed_pair_is_cut_by_its_kinds() {
                 };
                 assert!(
                     format!("{error:?}")
-                        .contains(tenta_tensor_parallel::residency::REPLICATED_KEY_HEADS_REFUSED),
+                        .contains(tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED),
                     "{} layers: {error:?}",
                     shape.layers
                 );

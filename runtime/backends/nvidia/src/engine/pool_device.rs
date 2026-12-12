@@ -1144,6 +1144,7 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
         // an arena past the layers' keys and values (the `Stream` engine's indexer lane of layer `l`) is a part of the
         // layer's key half, as the host prices it
         let sides = 2 * self.engine.kv_pools().len();
+        let maps = self.engine.pool_maps().len();
         resolve
             .pools
             .iter()
@@ -1163,7 +1164,13 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
                     },
                     base: DeviceAddr(base),
                     block_bytes: resolve.block_of(arena),
-                    extent_bytes: arena_extent_bytes_for(&*self.engine, arena) as u64,
+                    // an arena past the extents' maps (the `Stream` engine's lanes, mapped whole) is copied block by
+                    // block but never mapped or charged an extent at a time
+                    extent_bytes: if arena < maps || maps == 0 {
+                        arena_extent_bytes_for(&*self.engine, arena) as u64
+                    } else {
+                        0
+                    },
                     extents: u32::try_from(extents).unwrap_or(u32::MAX),
                     host_extents: u32::try_from(host_extents).unwrap_or(u32::MAX),
                     // the block a padded graph row's key and value go to, right after the card's blocks, mapped at the

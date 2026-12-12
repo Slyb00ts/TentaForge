@@ -4696,7 +4696,7 @@ mod tests {
                 (None, &[]),
                 (None, Some((8, 6)), false),
             );
-            // E2B's one key head a kind and the 12B's full layers' one would be cached whole on both ranks: the pair is
+            // E2B's one key head a kind and the 12B's full layers' one are cut in sequence slices, which no engine runs yet: the pair is
             // refused by name (the owner's rule: a tensor group's cache is never whole on a rank)
             if matches!(honest.layers, 35 | 48) {
                 let Err(error) = answered else {
@@ -4707,7 +4707,7 @@ mod tests {
                 };
                 assert!(
                     format!("{error:?}")
-                        .contains(tenta_tensor_parallel::residency::REPLICATED_KEY_HEADS_REFUSED),
+                        .contains(tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED),
                     "{} layers: {error:?}",
                     honest.layers
                 );

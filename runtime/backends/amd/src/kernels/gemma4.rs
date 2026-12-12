@@ -88,9 +88,7 @@ use tenta_schedule::rotary::{
 };
 use tenta_schedule::shared_kv::{RowsRead, rows_read, skip_from};
 use tenta_tensor_parallel::partition::{AttentionShare, feed_forward_shares, pair_runs_today};
-use tenta_tensor_parallel::residency::{
-    AttentionInputs, AttentionSplit, ShapeFacts, ShardEngine, layer_attention_split,
-};
+use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine};
 
 /// Rows one prompt wave carries, as the dense engine's `CHUNK_TOKENS` (a served chunk of 256 tokens is one wave); the
 /// host's pass ceiling of 128 rows bounds a step's seats, not this.
@@ -2040,10 +2038,6 @@ pub(crate) const fn gemma4_facts(shape: &ModelShape) -> ShapeFacts {
 pub(crate) const RANK_UNALIGNED_REFUSED: &str =
     "a Gemma 4 rank whose query heads are not whole groups of the key heads they read";
 
-/// The refusal of a Gemma 4 group a layer of which the rule keeps whole: no rank of it can be cut.
-pub(crate) const RANK_WHOLE_LAYER_REFUSED: &str =
-    "a Gemma 4 group a layer of which the residency rule keeps whole";
-
 /// **Rank `rank`'s heads of every layer of `shape` in a group of `ranks`**: each layer's own cut
 /// (`residency::layer_attention_split` with no input keeping the attention whole, as `ShardModel::split_runs` cuts the
 /// rank's runs), its query heads and the key heads they read (a shared layer its producer's kind's). One card is every
@@ -2051,9 +2045,9 @@ pub(crate) const RANK_WHOLE_LAYER_REFUSED: &str =
 ///
 /// # Errors
 ///
-/// A shape of no layer kinds, a layer the rule keeps whole in a group ([`RANK_WHOLE_LAYER_REFUSED`]), a share that is
-/// not whole key-head groups and reads several key heads ([`RANK_UNALIGNED_REFUSED`]), or a rank whose
-/// query heads differ between layers (its block states one count).
+/// A shape of no layer kinds, a layer the rule keeps whole in a group or cuts in
+/// sequence slices, a share that is not whole key-head groups and reads several key heads ([`RANK_UNALIGNED_REFUSED`]),
+/// or a rank whose query heads differ between layers (its block states one count).
 pub(crate) fn gemma4_rank_heads(
     shape: &ModelShape,
     rank: usize,
@@ -2073,58 +2067,14 @@ pub(crate) fn rank_heads_of(
     rank: usize,
     ranks: usize,
 ) -> io::Result<Vec<AttentionShare>> {
-    if facts.layer_kinds.is_none() {
-        return Err(invalid("a Gemma 4 shape that states no layer kinds"));
-    }
-    // **a group whose rank would cache a layer's key heads whole is refused by name** (the owner's rule, the
-    // placement's own `whole_cache_refusal`): E2B's one key head a kind on a pair
-    if let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(
-        facts,
-        ranks,
-        AttentionInputs::default(),
-    ) {
-        return Err(refused(why));
-    }
-    let heads = (0..facts.layers)
-        .map(|layer| {
-            if ranks < 2 {
-                return Ok(AttentionShare {
-                    query: 0..facts.query_heads,
-                    key: 0..facts.of_layer(layer).kv_heads,
-                });
-            }
-            match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
-                AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => shares
-                    .into_iter()
-                    .nth(rank)
-                    .ok_or_else(|| invalid("a Gemma 4 rank past its group")),
-                AttentionSplit::Whole(_) | AttentionSplit::Grid(_) => {
-                    Err(refused(RANK_WHOLE_LAYER_REFUSED))
-                }
-            }
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    // **a share's query heads are whole groups of its key heads, or read one key head** (the tiled attention maps a
-    // local query head to its local key head by the share's own group): an unaligned share (the 31B's full layers over
-    // three cards, 10/11/11 of 32 over 4) waits for the programs of any head count
-    let aligned = (0..facts.layers).all(|layer| {
-        let group = facts.query_heads / facts.of_layer(layer).kv_heads.max(1);
-        let share = &heads[layer];
-        share.key.len() == 1
-            || (share.query.start.is_multiple_of(group) && share.query.end.is_multiple_of(group))
-    });
-    if !aligned {
-        return Err(refused(RANK_UNALIGNED_REFUSED));
-    }
-    if heads
-        .windows(2)
-        .any(|pair| pair[0].query.len() != pair[1].query.len())
-    {
-        return Err(refused(
-            "a Gemma 4 rank whose query heads differ between its layers",
-        ));
-    }
-    Ok(heads)
+    // the one rule both backends and the host's placement cut a rank by (`residency::layered_rank_heads`): a layer cut
+    // in sequence slices is refused by name there until this engine runs its slice programs and their combine
+    tenta_tensor_parallel::residency::layered_rank_heads(facts, rank, ranks).map_err(|error| {
+        match error {
+            tenta_tensor_parallel::residency::RankCutRefusal::PastGroup => invalid(error.reason()),
+            _ => refused(error.reason()),
+        }
+    })
 }
 
 /// **Rank `rank`'s shape in a group of `ranks`** ([`gemma4_rank_heads`]): its share's query heads and, each attention
@@ -5506,35 +5456,43 @@ pub(crate) mod rank_tests {
     use tenta_tensor_parallel::residency::{AttentionInputs, layer_cache_key_heads};
 
     /// **A rank's heads are the residency rule's, layer by layer, and its shape is what its programs are chosen by**
-    /// (ADR-0049 amendment of 2026-12-06): over every closed Gemma 4 shape and groups of two and three, each owning
-    /// layer's key heads on each rank are `layer_cache_key_heads`' (the pool the host prices), every rank's query heads
-    /// one count over its layers (the pair's half; three ranks' floor shares, the 31B's 10/11/11 and the 12B's 5/5/6), a
-    /// pair's rank shape halves the query heads and holds `ceil(k / 2)` key heads of each kind, and every layer of a
-    /// pair's rank block has a tiled attention program over its rows.
+    /// (ADR-0049 amendments of 2026-12-06 and 2026-12-12): over every closed Gemma 4 shape and groups of two and three,
+    /// each owning layer's key heads on each rank are `layer_cache_key_heads`' (the pool the host prices), every rank's
+    /// query heads one count over its layers (the pair's half), a pair's rank shape halves the query heads and holds
+    /// `k / 2` key heads of each kind, every layer of a pair's rank block has a tiled attention program over its rows, and
+    /// a group with a layer cut in sequence slices is refused by name on every rank (E2B's and the 12B's pairs, every
+    /// three-card group).
     ///
-    /// **Mutation caught:** a rank's key heads cut by the model-wide rule (a replicated key head dropped, the 12B's full
-    /// layers' one key head on one card), a shared layer cut as another kind, or a rank block keeping the model's heads.
+    /// **Mutation caught:** a rank's key heads cut by the model-wide rule, a shared layer cut as another kind, a rank
+    /// block keeping the model's heads, or a sliced layer's key head replicated instead of refused.
     #[test]
     fn a_ranks_heads_are_the_residency_rules_and_its_programs_are_its_shapes() {
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
-        let mut three = Vec::new();
+        let (mut three, mut pairs) = (Vec::new(), Vec::new());
         for (shape, block) in &closed {
             let facts = gemma4_facts(shape);
             let layout = shape.kv_layout.expect("a layout");
             for ranks in [2, 3] {
                 let mut counts = Vec::new();
                 for rank in 0..ranks {
-                    // (a share that splits a key head's group over several key heads waits for item 7's programs)
+                    // (a layer whose key heads the cards do not divide is cut in sequence slices, refused by name until
+                    // the slice programs run; a share that splits a key head's group over several key heads waits for
+                    // item 7's programs)
                     let heads = match gemma4_rank_heads(shape, rank, ranks) {
                         Ok(heads) => heads,
                         // (a pair or group whose ranks would cache a key head whole is refused by name: E2B, the 12B)
                         Err(error) => {
-                            let words = error.to_string();
-                            assert!(
-                                words == RANK_UNALIGNED_REFUSED || words.contains("never whole"),
-                                "{}: {words}",
-                                shape.layers
-                            );
+                            let sliced = (0..shape.layers).any(|layer| {
+                                facts.caches(layer)
+                                    && !facts.of_layer(layer).kv_heads.is_multiple_of(ranks)
+                            });
+                            let expected = if sliced {
+                                tenta_tensor_parallel::residency::RankCutRefusal::SequenceSlices
+                                    .reason()
+                            } else {
+                                RANK_UNALIGNED_REFUSED
+                            };
+                            assert_eq!(error.to_string(), expected, "{}", shape.layers);
                             counts.push(None);
                             continue;
                         }
@@ -5607,12 +5565,24 @@ pub(crate) mod rank_tests {
                 }
                 if ranks == 3 {
                     three.push(counts);
+                } else {
+                    pairs.push(counts);
                 }
             }
         }
-        // three ranks: no closed size's key heads divide over three cards in every layer, so each would cache a key head
-        // whole on several ranks and is refused by name (the owner's rule)
-        assert_eq!(three, vec![vec![None; 3]; 4]);
+        // three ranks: every size has a kind whose key heads three cards do not divide, so every rank is refused by name
+        // (sequence slices); a pair: E2B's one key head a kind and the 12B's one full key head are sliced and refused, E4B
+        // and the 31B split every layer by key heads
+        assert_eq!(three, vec![vec![None, None, None]; 4]);
+        assert_eq!(
+            pairs,
+            [
+                vec![None, None],
+                vec![Some(4), Some(4)],
+                vec![None, None],
+                vec![Some(16), Some(16)]
+            ]
+        );
         // one card is the model whole, every size
         for (shape, _) in &closed {
             let whole = gemma4_rank_shape(shape, 0, 1).expect("one card");
@@ -5718,8 +5688,8 @@ pub(crate) mod rank_tests {
     }
 
     /// **Every plane the engine reads on a rank holds the whole model's slice it names, at the offset the rank's window
-    /// gives** (the review of `03ee2ad02`, M1): over each closed shape's pair and every aligned three-rank share (E2B's
-    /// three, E4B's first and last, the 12B's last), the window cut by `ShardModel::rank_ranges` under the layered cut
+    /// gives** (the review of `03ee2ad02`, M1): over each closed shape's pair whose every layer splits by key heads (E4B's
+    /// and the 31B's; a group with a layer in sequence slices is refused by name), the window cut by `ShardModel::rank_ranges` under the layered cut
     /// of the model the host's ledger reads (`ShardModel::of_manifest` over the image's manifest, the one reading the
     /// placement prices a rank by: the window's bytes are its `rank_weight_bytes`), and a synthetic arena whose bytes are their model positions,
     /// each row of the engine's fused query, key and value plane is its query or key head's row, each row of its output,
@@ -5751,17 +5721,14 @@ pub(crate) mod rank_tests {
             };
             for ranks in [2, 3] {
                 for rank in 0..ranks {
-                    // (a share that splits a key head's group over several key heads waits for item 7's programs)
-                    // (E2B's and the 12B's ranks would cache a key head whole and are refused by name, at two and three)
-                    let heads = match gemma4_rank_heads(shape, rank, ranks) {
-                        Ok(heads) => heads,
-                        Err(error) => {
-                            assert!(
-                                ranks == 3 || error.to_string().contains("never whole"),
-                                "{index} rank {rank} of {ranks}: {error}"
-                            );
-                            continue;
-                        }
+                    // (a layer cut in sequence slices is refused by name until the slice programs run: every three-card
+                    // group, and E2B's and the 12B's pairs)
+                    let Ok(heads) = gemma4_rank_heads(shape, rank, ranks) else {
+                        assert!(
+                            ranks == 3 || index == 0 || index == 2,
+                            "{index} rank {rank} of {ranks}"
+                        );
+                        continue;
                     };
                     checked.push((index, rank, ranks));
                     let window = gemma4_rank_window(&model, rank, ranks).expect("the window");
@@ -5925,11 +5892,9 @@ pub(crate) mod rank_tests {
                 }
             }
         }
-        // the pairs whose key heads divide in every layer (E4B's, the 31B's), and no three-rank group: the others would
-        // cache a key head whole on a rank and are refused by name
-        assert!(checked.iter().all(|(.., ranks)| *ranks == 2));
-        let pairs: Vec<usize> = checked.iter().map(|(index, ..)| *index).collect();
-        assert_eq!(pairs, [1, 1, 3, 3]);
+        // the pairs that split every layer by key heads (E4B's and the 31B's); every other group has a layer cut in
+        // sequence slices, refused by name until its programs run
+        assert_eq!(checked, [(1, 0, 2), (1, 1, 2), (3, 0, 2), (3, 1, 2)]);
     }
 
     /// **A rank's plane is read where its window packs it**: rows as one run, a share of columns as one plane of

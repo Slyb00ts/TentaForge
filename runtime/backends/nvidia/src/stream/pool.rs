@@ -7,13 +7,13 @@
 // Example: let device = NvidiaPoolDevice::over(&mut engine, InFlight::default()); device.map_extents(0, 1)?;
 // =============================================================================
 
-//! **Arenas of two block sizes.** The pool's arenas are every QSA layer's key pool and value pool (a block of 16
-//! positions, two key heads of 256 `f16` values: 16,384 bytes) and then every QSA layer's indexer lane (the pooled keys of
-//! the block's four indexer blocks: 1,024 bytes). The shared manager maps extent `i` of every arena as the bytes of the
-//! same blocks, so an arena's extent is the extent's blocks times its own block ([`super::super::engine::pool_device::
-//! arena_extent_bytes_for`]). [`stream_extent_blocks`] chooses the extent whose bytes are whole granules in every arena
-//! (2,048 blocks on a card of 2 MiB granules: 32 MiB of a key or value pool, 2 MiB of a lane, 32,768 positions), so no
-//! granule lies in two extents of any arena and an extent given back unmaps whole granules everywhere.
+//! **The arenas.** The pool's arenas are every QSA layer's key pool and value pool (a block of 16 positions, two key heads
+//! of 256 `f16` values: 16,384 bytes). The shared manager maps extent `i` of every arena as the bytes of the same blocks;
+//! [`stream_extent_blocks`] chooses the extent whose bytes are whole granules in each (256 blocks on a card of 2 MiB
+//! granules: 4 MiB of a pool, 4,096 positions), so an extent given back unmaps whole granules. Every QSA layer's indexer
+//! lane (the pooled keys of a block's four indexer blocks: 1,024 bytes) is mapped whole for every block of the pool
+//! ([`lane_arena`]): an extent of the lanes' own would be 2,048 blocks, 671 MB of the pools on the 3090, so a card whose
+//! `P` held less than one such extent beside a seat's record gave a request no block.
 //!
 //! **The recurrent pages** are the hybrid engine's road (`engine.rs`'s `arena_buffer`, `StateMaps`, `EnginePages`): every
 //! part of a page (each GDN layer's state and window, the n-gram history, each QSA layer's ring of raw indexer keys) is an
@@ -34,8 +34,7 @@ type R<T> = Result<T, EngineError>;
 /// **The stream engine's extent, in blocks** (its own table of one row: the arenas' block sizes on a card of `granule`
 /// bytes): the fewest blocks, and at least [`TRIM_BLOCKS`], whose bytes are whole granules in every arena of blocks of
 /// `blocks` bytes, so each arena's extent ([`crate::engine::pool_device::arena_extent_bytes_for`]) is whole granules.
-/// Qwen4-35B-A3B on the GB10 (2 MiB): its lanes' 1,024-byte blocks want 2,048 a granule, its pools' 16,384-byte ones 128,
-/// so 2,048 blocks, 32 MiB of a pool and 2 MiB of a lane.
+/// Qwen4-35B-A3B's pools (16,384-byte blocks) on a card of 2 MiB granules want 128 a granule, so [`TRIM_BLOCKS`].
 #[must_use]
 pub(crate) fn stream_extent_blocks(blocks: &[usize], granule: usize) -> usize {
     const fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -70,6 +69,27 @@ pub(crate) fn pool_arena(
     let arena = card
         .reserve_growable(blocks.max(1).div_ceil(extent_blocks) * extent, extent)
         .map_err(fail)?;
+    let view = arena.buffer();
+    maps.push(arena);
+    Ok(view)
+}
+
+/// **An indexer lane of `blocks` blocks of `block` bytes**: a plain zeroed allocation, or under the one budget (`granule`
+/// the card's) a reservation of whole granules mapped whole now, pushed on `maps`: its blocks are a thirty-second of a key
+/// or value block's, so an extent of the pools' (whole granules of theirs) holds no whole granule of a lane, and the lane
+/// is taken for every block of the pool at once instead (a few percent of `P`, charged when the engine joins the ledger).
+pub(crate) fn lane_arena(
+    card: &Arc<Card>,
+    (blocks, block): (usize, usize),
+    granule: Option<usize>,
+    maps: &mut Vec<GrowableBuffer>,
+) -> R<DeviceBuffer> {
+    let Some(granule) = granule else {
+        return crate::engine::zeros(card, blocks.max(1) * block);
+    };
+    let bytes = (blocks.max(1) * block).next_multiple_of(granule.max(1));
+    let mut arena = card.reserve_growable(bytes, bytes).map_err(fail)?;
+    arena.map(0, bytes).map_err(fail)?;
     let view = arena.buffer();
     maps.push(arena);
     Ok(view)
@@ -402,6 +422,15 @@ impl NvidiaStreamEngine {
         (self.pool_maps.len() + pages) as u64 * self.growable_granule_bytes()
     }
 
+    /// **The bytes the indexer lanes hold mapped** (whole from the start under the one budget, [`lane_arena`]): held by
+    /// the account beside the blocks, outside a block's price, so counted with the state's records.
+    pub(crate) fn lanes_mapped_bytes(&self) -> u64 {
+        self.lane_maps
+            .iter()
+            .map(|lane| lane.mapped_bytes() as u64)
+            .sum()
+    }
+
     /// The bytes the pool arenas hold mapped now.
     pub(crate) fn pool_mapped_bytes(&self) -> u64 {
         self.pool_maps
@@ -419,7 +448,7 @@ impl NvidiaStreamEngine {
         &mut self,
         account: &Arc<tenta_cache::device_ledger::Account>,
     ) -> R<()> {
-        for pool in &mut self.pool_maps {
+        for pool in self.pool_maps.iter_mut().chain(&mut self.lane_maps) {
             pool.attach_account(Arc::clone(account)).map_err(fail)?;
         }
         let mut maps = self
@@ -549,7 +578,8 @@ impl PoolEngine for NvidiaStreamEngine {
         (self.shape.engine.kv_block_bytes_per_layer() / 2) as usize
     }
 
-    /// A key or a value pool's block, or past them a lane's.
+    /// A key or a value pool's block, or past them a lane's (mapped whole, [`lane_arena`], outside the extents' maps, but
+    /// an arena of every block's copies: a moved, spilled or imaged block carries its lane).
     fn arena_block_size(&self, arena: usize) -> usize {
         if arena < 2 * self.shape.engine.attention_layers() {
             self.pool_block_size()

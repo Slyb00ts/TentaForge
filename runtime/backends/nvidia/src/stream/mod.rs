@@ -569,6 +569,12 @@ const fn slice_region_bytes() -> u64 {
     SLICED_DECODE_ROWS as u64 * k_slices::SLICE_PARTS_WIDTH as u64 * 4
 }
 
+/// **The rows of the indexer's scores buffer** (`step::score_slices`): it holds this many rows at the engine's whole
+/// reach, so a pass whose rows see past 256K positions takes its scores a slice of these rows at a time, a shorter one
+/// more rows a slice at its own stride (a row's scores and selection are its own). Whole tiles of `qsa_index_scores`
+/// ([`stream_qsa::SCORE_TILE_ROWS`]).
+pub(crate) const SCORE_SLICE_ROWS: u32 = stream_qsa::SCORE_TILE_ROWS;
+
 /// The tilings `stream_routed::grouped_tiling` answers, each loaded once.
 pub(crate) const ROUTED_TILINGS: [(u32, usize); 3] = [(2, 1), (4, 2), (4, 4)];
 
@@ -614,8 +620,9 @@ pub(crate) struct Buffers {
     pub(crate) attn_out: DeviceBuffer,
     pub(crate) attn_gated: DeviceBuffer,
     pub(crate) flash_work: DeviceBuffer,
-    pub(crate) cos: DeviceBuffer,
-    pub(crate) sin: DeviceBuffer,
+    /// **The rotary table in host memory the card reads in place** (`[position][rotary_dim / 2]` cosines, then sines):
+    /// the whole window's rows, read a few hundred bytes a row by the two prep kernels, so the card keeps none of them.
+    pub(crate) rotary: HostRotaryTable,
     pub(crate) route_logits: DeviceBuffer,
     pub(crate) x_bf16: DeviceBuffer,
     /// A decode pass's products' partial sums, one plane a slice (`[slices][m][n]`, at most [`SLICED_DECODE_ROWS`] rows
@@ -663,6 +670,63 @@ pub(crate) struct Buffers {
     pub(crate) select: DeviceBuffer,
 }
 
+/// **The rotary table, pinned host pages mapped into the card's address space**: the cosines and the sines of every
+/// position of the window, each `[position][rotary_dim / 2]` `f32`s, and the device addresses the kernels read them at.
+pub(crate) struct HostRotaryTable {
+    _cos: crate::driver::PinnedBuffer,
+    _sin: crate::driver::PinnedBuffer,
+    pub(crate) cos_at: u64,
+    pub(crate) sin_at: u64,
+}
+
+impl HostRotaryTable {
+    /// Pins and maps the two tables and writes them.
+    ///
+    /// # Errors
+    /// The pinning's or the mapping's refusal.
+    fn new(card: &Arc<Card>, cos: &[f32], sin: &[f32]) -> R<Self> {
+        let pinned = |values: &[f32]| -> R<(crate::driver::PinnedBuffer, u64)> {
+            let words: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let (mut buffer, at) = card.alloc_pinned_mapped(words.len().max(4)).map_err(fail)?;
+            buffer.copy_in(0, &words).map_err(fail)?;
+            Ok((buffer, at))
+        };
+        let ((cos, cos_at), (sin, sin_at)) = (pinned(cos)?, pinned(sin)?);
+        Ok(Self {
+            _cos: cos,
+            _sin: sin,
+            cos_at,
+            sin_at,
+        })
+    }
+}
+
+/// **The host bytes of the rotary table** ([`HostRotaryTable`]): the window's positions, cosines and sines.
+#[must_use]
+pub(crate) fn rotary_table_bytes(shape: &StreamEngineShape, limits: &EngineLimits) -> u64 {
+    let positions = limits.max_blocks as u64 * u64::from(CUDA_POOL_BLOCK_POSITIONS);
+    2 * positions * (shape.engine.rotary_dim as u64 / 2) * 4
+}
+
+/// **The step buffers a pass's phases share** (guest, host): a QSA layer's buffers live in a GDN layer's and the n-gram
+/// layer's, the n-gram layer's normed rows in a GDN layer's `mixed`, a read's branch rows (`up`) and the routed experts'
+/// gate and up slots in a GDN layer's temporaries. The phases run one after another on the engine's one stream, each
+/// writing a buffer before it reads it, and none reads another's after it ends (a read's rows are spent by its own
+/// `mix_read`, the slots by `kq_silu_quant`), so a guest is the host's bytes ([`step_sizes`] prices the host as wide as
+/// its widest guest). The n-gram layer's `gated` and `value` lend nothing:
+/// a verify commit's replay reads `gated` past the pass.
+pub(crate) const SHARED_STEP_BUFFERS: [(&str, &str); 9] = [
+    ("qfull", "mixed"),
+    ("normed", "mixed"),
+    ("qrow", "conv_out"),
+    ("qgate", "keys"),
+    ("attn_out", "z"),
+    ("attn_gated", "attended"),
+    ("up", "conv_out"),
+    ("gate", "z"),
+    ("up_slots", "attended"),
+];
+
 /// **The bytes of every step buffer of an engine of `shape` over `limits` for passes of `rows` rows**, in [`Buffers`]'
 /// order: the one list the build allocates and the working set prices, so the two agree by construction. A buffer a pass
 /// writes whole follows `rows` (the floor's [`STREAM_MAX_ROWS`] or a wide pass's [`STREAM_WIDE_ROWS`]); one a wide pass
@@ -695,8 +759,6 @@ pub(crate) fn step_sizes(
     // the widest input a `Q8_0` product reads past the block input: the mixers' outputs and the shared `down`
     let widest = inner.max(qd).max(shared).max(stream).max(table);
     let logit_rows = limits.logit_rows().min(STREAM_MAX_ROWS) as u64;
-    let positions = limits.max_blocks as u64 * u64::from(CUDA_POOL_BLOCK_POSITIONS);
-    let half = e.rotary_dim as u64 / 2;
     let flash = crate::engine::flash_decode_bytes(e.head_dim, e.q_heads, e.kv_heads, limits);
     let (_, groups) = stream_routed::grouped_tiling(slots as u32, shape.experts);
     let work = u64::from(stream_routed::work_list_bytes(
@@ -730,7 +792,6 @@ pub(crate) fn step_sizes(
         ("low_codes", rows * rank),
         ("low_scale", rows * rank / 32 * 4),
         ("scalars", rows * u64::from(shape.branches) * 4),
-        ("up", rows * stream * 4),
         ("x", rows * hidden * 4),
         // a prompt pass's BF16 products' input rounded once, as wide as the widest (the stream's `down_inject`)
         ("x_bf16", rows * u64::from(shape.stream_width()) * 2),
@@ -739,24 +800,20 @@ pub(crate) fn step_sizes(
         ("x_codes", rows * hidden),
         ("x_scale", rows * hidden / 32 * 4),
         ("y", rows * hidden * 4),
-        ("mixed", rows * channels * 4),
-        ("z", rows * inner * 4),
+        // a mixer's buffers, each as wide as the widest of the other phases' buffers it lends itself to
+        // ([`SHARED_STEP_BUFFERS`]): a GDN layer's, a QSA layer's, the n-gram layer's, a read's and the routed experts'
+        // never stand at once
+        ("mixed", rows * channels.max(2 * qd).max(stream) * 4),
+        ("z", rows * inner.max(qd).max(top_k * width) * 4),
         ("beta", rows * coefficients * 4),
         ("alpha", rows * coefficients * 4),
-        ("conv_out", rows * channels * 4),
-        ("attended", rows * inner * 4),
+        ("conv_out", rows * channels.max(qd).max(stream) * 4),
+        ("attended", rows * inner.max(qd).max(top_k * width) * 4),
         ("a_codes", rows * widest),
         ("a_scale", rows * widest / 32 * 4),
-        ("qfull", rows * 2 * qd * 4),
         ("kproj", rows * kv * 4),
         ("vproj", rows * kv * 4),
-        ("qrow", rows * qd * 4),
-        ("qgate", rows * qd * 4),
-        ("attn_out", rows * qd * 4),
-        ("attn_gated", rows * qd * 4),
         ("flash_work", flash),
-        ("cos", positions * half * 4),
-        ("sin", positions * half * 4),
         (
             "route_logits",
             stream_routed::route_logits_bytes(rows as u32, shape.experts),
@@ -771,9 +828,7 @@ pub(crate) fn step_sizes(
         ("kq_codes", rows * hidden),
         ("kq_scale", rows * hidden / 32 * 4),
         ("kq_sum", rows * hidden / 32 * 4),
-        ("gate", slots * width * 4),
         ("gate_up_unused", 16),
-        ("up_slots", slots * width * 4),
         ("down_codes", slots * width),
         ("down_scale", slots * width / 32 * 4),
         ("down_sum", slots * width / 32 * 4),
@@ -784,10 +839,9 @@ pub(crate) fn step_sizes(
         ("e", rows * table * 4),
         ("e_codes", rows * table),
         ("e_scale", rows * table / 32 * 4),
-        ("keys", rows * stream * 4),
+        ("keys", rows * stream.max(qd) * 4),
         ("value", rows * hidden * 4),
         ("gated", rows * stream * 4),
-        ("normed", rows * stream * 4),
         ("x_last", seats.min(floor) * hidden * 4),
         // the head's rows: a seat's last row, or every row of a verify pass (at most the logit rows)
         ("last_codes", seats.max(logit_rows).min(floor) * hidden),
@@ -809,7 +863,7 @@ pub(crate) fn step_sizes(
         ),
         (
             "index_scores",
-            floor * shape.index_blocks(limits.max_blocks) * 4,
+            floor.min(u64::from(SCORE_SLICE_ROWS)) * shape.index_blocks(limits.max_blocks) * 4,
         ),
         ("select", floor * shape.select_words(limits.max_blocks) * 4),
     ]
@@ -920,7 +974,8 @@ pub(crate) fn working_parts(
         // a chained round's pinned staging, pick slots and turn pages (`stream::chain`)
         host_held: chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape))
             .iter()
-            .sum(),
+            .sum::<u64>()
+            + rotary_table_bytes(shape, limits),
         ..tenta_pool_runtime::WorkingParts::default()
     }
 }
@@ -1209,9 +1264,12 @@ pub struct NvidiaStreamEngine {
     pub(crate) state_pages: Mutex<crate::engine::pages::RecurrentPagePool>,
     /// **The page arenas of the one budget** and the pages mapped in every one (`pool::PageMaps`); empty outside it.
     pub(crate) page_maps: Mutex<pool::PageMaps>,
-    /// **The pool's arenas of the one budget** (every QSA layer's keys, then its values, then every QSA layer's indexer
-    /// lane: the pool device's arena order), each reserved in whole extents; empty outside it.
+    /// **The pool's arenas of the one budget** (every QSA layer's keys, then its values: the pool device's arena order),
+    /// each reserved in whole extents; empty outside it.
     pub(crate) pool_maps: Vec<crate::driver::GrowableBuffer>,
+    /// **Every QSA layer's indexer lane under the one budget**, mapped whole at the build for every block of the pool and
+    /// charged to the card's account with the pools (records of `P`, `pool::lane_arena`); empty outside it.
+    pub(crate) lane_maps: Vec<crate::driver::GrowableBuffer>,
     /// The pool blocks mapped in every arena from block zero (the one budget's frontier).
     pub(crate) pool_frontier: usize,
     /// The card's transfer jobs the pool device lends the shared spill roads (the engine spills nothing: no host store).
@@ -1360,15 +1418,15 @@ impl NvidiaStreamEngine {
         let qd = e.q_heads * e.head_dim;
         let kv = e.kv_heads * e.head_dim;
         let pool = pool_allocations(&shape, &limits);
-        // under the one budget the pool's arenas are reserved in extents whole granules in every arena, and the pages'
-        // arenas for every page with nothing mapped
-        let extent_blocks = if one_budget {
-            let granule = card.growable_granule().map_err(fail)?;
-            let sizes: Vec<usize> = pool.iter().map(|(_, block)| *block).collect();
-            Some(pool::stream_extent_blocks(&sizes, granule))
+        // under the one budget the key and value pools are reserved in extents whole granules in each, the indexer lanes
+        // mapped whole (`pool::lane_arena`), and the pages' arenas for every page with nothing mapped
+        let granule = if one_budget {
+            Some(card.growable_granule().map_err(fail)?)
         } else {
             None
         };
+        let extent_blocks =
+            granule.map(|granule| pool::stream_extent_blocks(&[pool[0].1], granule));
         let (mut kv_maps, mut lane_maps, mut page_maps) = (Vec::new(), Vec::new(), Vec::new());
         // the tensors every backend reads, by name, encodings and dimensions (`tenta_execution_artifact::StreamTensors`)
         let tensors =
@@ -1420,10 +1478,10 @@ impl NvidiaStreamEngine {
                             .vector(&t.index_q_norm.name, u64::from(shape.index_width))?,
                         index_k_norm: namer
                             .vector(&t.index_k_norm.name, u64::from(shape.index_width))?,
-                        index_keys: pool::pool_arena(
+                        index_keys: pool::lane_arena(
                             card,
                             pool[2 * e.attention_layers()],
-                            extent_blocks,
+                            granule,
                             &mut lane_maps,
                         )?,
                         index_ring: pool::page_arena(
@@ -1559,7 +1617,6 @@ impl NvidiaStreamEngine {
         )?;
         let transfer = crate::engine::transfer::TransferJobs::new(card, false)
             .map_err(|refusal| EngineError(format!("the card's transfer side: {refusal:?}")))?;
-        kv_maps.append(&mut lane_maps);
         let page_bytes = shape.page_bytes(state_format);
         let cut_kept = cut::CutKept::new(card, &shape, &limits, one_budget)?;
         // a chained round's pinned memory; its turn only where a stream of the card waits on a host word (the open probe)
@@ -1602,6 +1659,7 @@ impl NvidiaStreamEngine {
                     mapped_pages: 0,
                 }),
                 pool_maps: kv_maps,
+                lane_maps,
                 pool_frontier: 0,
                 transfer,
                 ledger: None,
@@ -1881,6 +1939,13 @@ impl NvidiaStreamEngine {
         for ((name, low), (_, high)) in floor.iter().zip(&wide) {
             made.insert(*name, tails.zeros(card, *low, *high)?);
         }
+        for (guest, host) in SHARED_STEP_BUFFERS {
+            let host = made
+                .get(host)
+                .ok_or_else(|| EngineError(format!("no step buffer {host}")))?;
+            let view = host.alias(0, host.len()).map_err(fail)?;
+            made.insert(guest, view);
+        }
         let mut take = |name: &str| {
             made.remove(name)
                 .ok_or_else(|| EngineError(format!("no step buffer {name}")))
@@ -1888,7 +1953,6 @@ impl NvidiaStreamEngine {
         let e = &shape.engine;
         let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let (cos, sin) = rotary::rotary_table(e.rope_base, e.rotary_dim, positions);
-        let words = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let slice_parts = take("slice_parts")?;
         let region = slice_region_bytes() as usize;
         let slice_regions = (0..SLICE_REGIONS)
@@ -1933,8 +1997,7 @@ impl NvidiaStreamEngine {
             attn_out: take("attn_out")?,
             attn_gated: take("attn_gated")?,
             flash_work: take("flash_work")?,
-            cos: take("cos")?,
-            sin: take("sin")?,
+            rotary: HostRotaryTable::new(card, &cos, &sin)?,
             route_logits: take("route_logits")?,
             x_bf16: take("x_bf16")?,
             _slice_parts: slice_parts,
@@ -1977,8 +2040,6 @@ impl NvidiaStreamEngine {
             index_scores: take("index_scores")?,
             select: take("select")?,
         };
-        buffers.cos.write(&words(&cos)).map_err(fail)?;
-        buffers.sin.write(&words(&sin)).map_err(fail)?;
         Ok(buffers)
     }
 

@@ -3883,6 +3883,44 @@ fn encode_working_set_artifact(encoder: &mut Encoder, artifact: Option<(&[u8], C
 /// The most bytes the manifest a working-set word carries may be: the manifest's 64 MiB.
 const WORKING_SET_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
+/// **A bound of every field of a working-set or placement word beside its artifacts**: the handle, the shape, the two
+/// content addresses and length words, the placement question, at most [`crate::plugin::repr::PRECISION_PLAN_MAX_ROLES`]
+/// precision rows and the counts and seats; a stage list is added by its own length.
+const WORKING_SET_WORD_FIELDS: usize = 64 * 1024;
+
+/// The wire bytes of one stage of [`Opcode::PlanStageWorkingSet`] counted against the frame (its device handle and its
+/// layer end, with room).
+const WORKING_SET_STAGE_BYTES: usize = 16;
+
+/// **Refuses, at admission, a working-set or placement word (groups 19 and 25, ABI 57, 58 and 83) whose manifest and
+/// resident metadata would pass one frame** ([`MAX_FRAME_PAYLOAD`]): each is admitted alone (64 MiB and 4 MiB), so
+/// together they can pass it, and the frame would be refused only as it is written, a protocol defect that retires the
+/// worker. Refused here as [`PluginRefusal::MalformedBuffer`], before anything is encoded or sent, with no effect.
+fn admit_working_set_frame(
+    function: GroupFunction,
+    artifacts: [usize; 2],
+    stages: usize,
+) -> PluginResult<()> {
+    let bytes = artifacts[0]
+        .checked_add(artifacts[1])
+        .and_then(|bytes| bytes.checked_add(WORKING_SET_WORD_FIELDS))
+        .and_then(|bytes| {
+            stages
+                .checked_mul(WORKING_SET_STAGE_BYTES)
+                .and_then(|stages| bytes.checked_add(stages))
+        });
+    if bytes.is_some_and(|bytes| bytes <= MAX_FRAME_PAYLOAD) {
+        Ok(())
+    } else {
+        Err(PluginRefusal::MalformedBuffer { function })
+    }
+}
+
+/// An artifact's bytes on the wire, zero for none.
+fn artifact_len(artifact: Option<(&[u8], ContentHashRepr)>) -> usize {
+    artifact.map_or(0, |(bytes, _)| bytes.len())
+}
+
 /// [`encode_working_set_artifact`]'s reading, at most `bound` bytes: `None` for an empty slice. The worker's adapter
 /// admits a present one again.
 fn decode_working_set_artifact<'a>(
@@ -6878,6 +6916,11 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         self.admit_placement_word(function, device)?;
         shape.admit_for(function)?;
         crate::plugin::hosting::admit_working_set_artifacts(manifest, metadata, function)?;
+        admit_working_set_frame(
+            function,
+            [artifact_len(manifest), artifact_len(metadata)],
+            0,
+        )?;
         if seats == 0 || positions == 0 {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
@@ -6914,6 +6957,11 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         self.admit_placement_word(function, device)?;
         shape.admit_for(function)?;
         crate::plugin::hosting::admit_working_set_artifacts(manifest, metadata, function)?;
+        admit_working_set_frame(
+            function,
+            [artifact_len(manifest), artifact_len(metadata)],
+            stages.len(),
+        )?;
         if seats == 0 || positions == 0 {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
@@ -6974,6 +7022,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
             query,
             plan,
         )?;
+        admit_working_set_frame(function, [manifest.len(), artifact_len(metadata)], 0)?;
         let mut encoder = Encoder::with_opcode(Opcode::GetTensorPlacement);
         device.encode(&mut encoder);
         shape.encode(&mut encoder);
@@ -17009,6 +17058,40 @@ mod run_graph_bound_tests {
         assert_eq!(
             run_graph_host_staging(HostingMode::WorkerProcess, &overflow),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod working_set_frame_tests {
+    use super::*;
+
+    /// **A working-set or placement word whose manifest and metadata together pass one frame is refused at admission
+    /// as `MalformedBuffer`** (groups 19 and 25), each artifact admissible alone: the largest manifest beside the
+    /// largest metadata, and a stage list past what is left; a pair that fits with the word's fields is admitted.
+    ///
+    /// **Mutation.** Drop the metadata's bytes from the sum: the 64 MiB manifest beside 4 MiB of metadata is admitted and
+    /// would fail only in `write_frame`.
+    #[test]
+    fn a_working_set_word_past_one_frame_is_refused_at_admission() {
+        let function = GroupFunction::GetTensorPlacement;
+        let metadata = 4 * 1024 * 1024;
+        assert_eq!(
+            admit_working_set_frame(function, [WORKING_SET_MANIFEST_BYTES, metadata], 0),
+            Err(PluginRefusal::MalformedBuffer { function })
+        );
+        let room = MAX_FRAME_PAYLOAD - WORKING_SET_WORD_FIELDS;
+        assert_eq!(
+            admit_working_set_frame(function, [room - metadata, metadata], 0),
+            Ok(())
+        );
+        assert_eq!(
+            admit_working_set_frame(function, [room - metadata, metadata], 1),
+            Err(PluginRefusal::MalformedBuffer { function })
+        );
+        assert_eq!(
+            admit_working_set_frame(function, [usize::MAX, 1], 0),
+            Err(PluginRefusal::MalformedBuffer { function })
         );
     }
 }

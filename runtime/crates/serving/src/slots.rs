@@ -359,9 +359,8 @@ pub fn ring_prompt_word<E>(
 /// shape's (Gemma 4's) rank cut by the shared rule ([`tenta_tensor_parallel::residency::layered_rank_heads`] and
 /// [`tenta_tensor_parallel::residency::layered_rank_shape`]), its rows grouped by window
 /// ([`tenta_pool_runtime::KvRows::lanes`]); the model's own lanes for one card and for a shape of one width. A group's
-/// seats are counted in these, never in the model's: the 12B's model has twenty-one lanes (a full lane of two rows) and
-/// a rank of a pair eleven (a full lane of four), so counted in the model's a pair saw 1.91 times its rank's pool and
-/// charged twenty rings where the device promises ten. `None` for a shape that states no rows.
+/// seats are counted in these, never in the model's (a rank's lanes may group otherwise than the model's, and counted in
+/// the model's a group would see more than its rank's pool). `None` for a shape that states no rows.
 ///
 /// # Errors
 ///
@@ -868,34 +867,36 @@ mod tests {
         assert_eq!(fit(PoolBlocks::new(16, Some((&lanes, 0)))).slots, 5, "no W");
     }
 
-    /// **A group's seats are counted in its rank's lanes** (the review of 57839e55d, its High): the 31B's rank lanes are
-    /// its model's (eleven both), a shape of one width is its own, and the 12B's pair, whose ranks would each cache its
-    /// full layers' one key head whole, is refused by name (the owner's rule: a tensor group's cache is never whole on a
-    /// rank), so no seat is counted for it. The 12B's seat count in its rank's lanes (27 where the model's lanes derive
-    /// 29) comes back with the shared sequence split that serves that pair split.
+    /// **A group's seats are counted in its rank's lanes, by the shared rule's cut** (the review of 57839e55d, its High;
+    /// ADR-0049 amendment of 2026-12-12): a pair whose layer is cut in sequence slices (E2B's one key head a kind, the
+    /// 12B's one full key head) is refused by the rule's own word, so no seat is counted for a road no engine runs; the
+    /// pairs that split every layer by key heads (E4B's, the 31B's) lay their ranks' pools out by the model's lanes (eleven
+    /// for the 31B, seven for E4B, their rows halved alike); a shape of one width is its own. The 12B's rank lanes, which
+    /// the model's would over-count, return with the slice programs.
     ///
-    /// **Mutation caught:** the rule cut for one card (the 31B or a shape of one width changed), or the 12B's pair
-    /// counted in lanes of a cut that caches a key head whole on both ranks.
+    /// **Mutation caught:** the rule cut for one card (the 31B or a shape of one width changed), or a sliced pair counted
+    /// as if its key head were replicated.
     #[test]
     fn a_groups_seats_are_counted_in_its_ranks_lanes() {
+        use tenta_tensor_parallel::residency::RankCutRefusal;
         let shapes: Vec<_> = tenta_execution_artifact::gemma4_text_shapes()
             .expect("the closed shapes")
             .into_iter()
             .map(|(shape, _)| shape)
             .collect();
-        let (twelve, thirty_one) = (shapes[2], shapes[3]);
+        let (e2b, e4b, twelve, thirty_one) = (shapes[0], shapes[1], shapes[2], shapes[3]);
         let lanes = |shape, ranks| {
             rank_lanes(&shape, ranks)
                 .expect("a rank's cut")
                 .expect("its rows")
         };
-        assert_eq!(lanes(twelve, 1).lanes().len(), 21);
-        assert_eq!(
-            rank_lanes(&twelve, 2),
-            Err(tenta_tensor_parallel::residency::RankCutRefusal::ReplicatedKeyHeads)
-        );
+        for sliced in [e2b, twelve] {
+            assert_eq!(rank_lanes(&sliced, 2), Err(RankCutRefusal::SequenceSlices));
+            assert!(rank_lanes(&sliced, 1).is_ok());
+        }
         assert_eq!(lanes(thirty_one, 2), lanes(thirty_one, 1));
         assert_eq!(lanes(thirty_one, 2).lanes().len(), 11);
+        assert_eq!(lanes(e4b, 2).lanes().len(), 7);
         let one_width = tenta_core_types::ModelShape {
             kv_layout: None,
             ..thirty_one

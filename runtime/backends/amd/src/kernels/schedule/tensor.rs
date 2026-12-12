@@ -2858,10 +2858,6 @@ impl ScheduleEngine {
             tenta_tensor_parallel::residency::AttentionSplit::Whole(why) => Err(why.reason()),
             tenta_tensor_parallel::residency::AttentionSplit::KeyHeads(_)
             | tenta_tensor_parallel::residency::AttentionSplit::Grid(_) => Err("attention-form"),
-            // the hybrid engine runs no query-head share (ADR-0049 amendment of 2026-12-06)
-            tenta_tensor_parallel::residency::AttentionSplit::QueryHeads(_) => {
-                Err("query-heads-not-run")
-            }
         }
     }
 

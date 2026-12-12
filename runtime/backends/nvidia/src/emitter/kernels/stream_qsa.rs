@@ -1375,7 +1375,7 @@ pub(crate) fn prep_reference(
             let page = pass.pages[seat] as usize;
             let keys: [&[f32]; 4] = std::array::from_fn(|t| {
                 if q0 + t >= first {
-                    raw(row - 3 + t)
+                    raw(row + t - 3)
                 } else {
                     &ring[(page * 4 + t) * width..(page * 4 + t + 1) * width]
                 }

@@ -12900,14 +12900,28 @@ impl PendingLoad {
             )
             .map_err(|error| load_refusal(&error))?;
         // a rank of the hybrid engine holds its shards (ADR-0049 slice S24-4): its share of the attention where the
-        // cut splits it, the attention whole otherwise
-        self.admit_emulated_host_arenas(&cards, |rank| {
+        // cut splits it, the attention whole otherwise; a routed stream's are cut from the arena its plan re-lays, as
+        // the placement prices them (ABI 83), never from the manifest's
+        let model = if plan.stream.is_some() {
+            crate::kernels::schedule::shard_model(
+                &plan.layers,
+                &plan.shape,
+                &plan.recurrence,
+                plan.arena_bytes,
+                plan.stream.as_deref(),
+            )
+            .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))?
+        } else {
             tenta_tensor_parallel::residency::ShardModel::of_manifest(
                 &self.manifest,
                 &shard_facts(&plan),
             )
-            .and_then(|model| model.rank_weight_bytes(first_rank + rank, ranks, split))
-            .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))
+            .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))?
+        };
+        self.admit_emulated_host_arenas(&cards, |rank| {
+            model
+                .rank_weight_bytes(first_rank + rank, ranks, split)
+                .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))
         })?;
         let extent = super::tensor::reserve_for_shards(
             self.extent()?,
