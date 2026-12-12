@@ -528,6 +528,20 @@ impl ShapeFacts {
             && self.kv_heads == 16
     }
 
+    /// **Whether this is the hybrid engine's grouped plain attention** (Qwen3-Reranker 4B, TF-P02-079 slice 4): an
+    /// attention-only shape of heads of [`PLAIN_SHARE_HEAD_DIM`], [`PLAIN_SHARE_GROUP`] query heads a key head, no output
+    /// gate and a norm a head. A split card projects, norms, turns, caches and attends its own heads alone, as the
+    /// gated shapes' cards do (the AMD engine's `Plain128x32` and its share programs).
+    #[must_use]
+    pub const fn plain_grouped(&self) -> bool {
+        matches!(self.engine, ShardEngine::Hybrid)
+            && self.recurrence.is_none()
+            && self.layer_kinds.is_none()
+            && self.head_dim == PLAIN_SHARE_HEAD_DIM
+            && self.kv_heads > 0
+            && self.query_heads == self.kv_heads * PLAIN_SHARE_GROUP
+    }
+
     /// **Whether this is the hybrid engine's small gated attention** (Qwen3.5 0.8B and 4B): recurrent, heads of 256,
     /// four query heads a key head, which no share program reads yet.
     #[must_use]
@@ -627,6 +641,19 @@ pub const ROUTED_SHARE_KEY_HEADS: [usize; 2] = [4, 8];
 
 /// The head width of every share shape the routed engine's split programs are emitted for.
 pub const ROUTED_SHARE_HEAD_DIM: usize = 128;
+
+/// **The share shapes the hybrid engine's grouped plain attention is split by** (Qwen3-Reranker 4B, the owner's rule
+/// that a group's cache is never whole on a rank): a card holds two or four key heads of [`PLAIN_SHARE_HEAD_DIM`], each
+/// read by [`PLAIN_SHARE_GROUP`] query heads — the AMD backend's prompt readers at eight and sixteen heads
+/// (`AttentionFlashH128x32H8`, `..H16`) and its appends of rows of 256 and 512. The reranker's eight key heads over a
+/// pair or a group of four are both ([`ShapeFacts::plain_grouped`]).
+pub const PLAIN_SHARE_KEY_HEADS: [usize; 2] = [2, 4];
+
+/// The head width of the grouped plain attention's share shapes.
+pub const PLAIN_SHARE_HEAD_DIM: usize = 128;
+
+/// The query heads a key head of the grouped plain attention's share shapes.
+pub const PLAIN_SHARE_GROUP: usize = 4;
 
 /// **The share shape of a routed stream's split attention** (ADR-0049 amendment of 2026-12-11): Qwen4-35B-A3B's card
 /// of a pair holds one key head of [`ATTENTION_SHARE_HEAD_DIM`] read by [`STREAM_SHARE_GROUP`] gated query heads (the
@@ -870,7 +897,9 @@ impl From<bool> for AttentionCut {
 /// [`ATTENTION_SHARE_HEAD_DIM`], [`ATTENTION_SHARE_GROUP`] query heads a key head (the hybrid
 /// engine's other attention-only models, with no recurrence, have no split program); the routed engine's
 /// ([`ShapeFacts::routed`], OLMoE) are [`ROUTED_SHARE_KEY_HEADS`] key heads of [`ROUTED_SHARE_HEAD_DIM`], one query
-/// head each, and it has no grid; the dense engine's
+/// head each, and it has no grid; the grouped plain attention's ([`ShapeFacts::plain_grouped`], Qwen3-Reranker 4B) are
+/// [`PLAIN_SHARE_KEY_HEADS`] key heads of [`PLAIN_SHARE_HEAD_DIM`], [`PLAIN_SHARE_GROUP`] query heads each, and it has no
+/// grid; the dense engine's
 /// ([`ShapeFacts::engine`]) shares are [`DENSE_SHARE_KEY_HEADS`] key heads of
 /// [`DENSE_SHARE_HEAD_DIM`], [`DENSE_SHARE_GROUP`] query heads a key head, and it has no grid. The
 /// AMD backend refuses a load whose cut decides otherwise (the hybrid engine's
@@ -892,8 +921,8 @@ pub fn attention_split(
         return whole(WholeAttention::Shape);
     }
     // **The engine decides whose programs a share needs** (S24-7b review M1): the dense engine's,
-    // or the hybrid engine's, whose split programs are a recurrent shape's gated attention — its
-    // attention-only models keep their attention whole
+    // or the hybrid engine's, whose split programs are a recurrent shape's gated attention, OLMoE's routed heads and
+    // the reranker's grouped plain heads — its other attention-only models keep their attention whole
     let (head_dim, group, share_key_heads): (usize, usize, &[usize]) = match shape.engine {
         ShardEngine::Dense => (
             DENSE_SHARE_HEAD_DIM,
@@ -920,6 +949,12 @@ pub fn attention_split(
         ShardEngine::Hybrid if shape.routed() => {
             (ROUTED_SHARE_HEAD_DIM, 1, &ROUTED_SHARE_KEY_HEADS)
         }
+        // the grouped plain attention (Qwen3-Reranker 4B): its key-head shares and no grid
+        ShardEngine::Hybrid if shape.plain_grouped() => (
+            PLAIN_SHARE_HEAD_DIM,
+            PLAIN_SHARE_GROUP,
+            &PLAIN_SHARE_KEY_HEADS,
+        ),
         ShardEngine::Hybrid => return whole(WholeAttention::Shape),
     };
     if shape.head_dim != head_dim
@@ -954,7 +989,11 @@ pub fn attention_split(
     }
     // **The grid** (slice S24-8): past the key heads, or asked by the diagnostic
     // the routed stream's engine runs no grid either
-    if shape.engine == ShardEngine::Dense || shape.routed() || group == STREAM_SHARE_GROUP {
+    if shape.engine == ShardEngine::Dense
+        || shape.routed()
+        || shape.plain_grouped()
+        || group == STREAM_SHARE_GROUP
+    {
         return whole(WholeAttention::GridEngine);
     }
     if inputs.fp8_cache {
@@ -1851,7 +1890,7 @@ impl ShardModel {
     /// **The rows of `layer`'s feed-forward rank `rank` of `ranks` computes**: its gate and up rows
     /// and, divided by 256, its contraction steps of the down product (rule 1 over units of
     /// `lcm(row tile, 256)` rows). A pair is refused an odd unit count, as it always was. The
-    /// hybrid engine splits `Q4_K`, `Q6_K` and MXFP4 planes; the dense engine splits a plane of any
+    /// hybrid engine splits `Q4_K`, `Q6_K`, `Q8_0` (the reranker's), MXFP4, NVFP4 and FP8 planes; the dense engine splits a plane of any
     /// encoding its products read, in units of `lcm(32, 256)` rows.
     ///
     /// # Errors
@@ -1871,13 +1910,14 @@ impl ShardModel {
                         plane.class,
                         PlaneClass::Q4
                             | PlaneClass::Q6
+                            | PlaneClass::Q8
                             | PlaneClass::Mxfp4
                             | PlaneClass::Nvfp4
                             | PlaneClass::Fp8
                     ) {
                         return Err(refused(
-                            "a tensor-parallel feed-forward plane is Q4_K, Q6_K, MXFP4, NVFP4 or \
-                             FP8 channel"
+                            "a tensor-parallel feed-forward plane is Q4_K, Q6_K, Q8_0, MXFP4, \
+                             NVFP4 or FP8 channel"
                                 .to_owned(),
                         ));
                     }
@@ -2184,7 +2224,12 @@ impl ShardModel {
                 // a hybrid query head's rows beside its gate's; a dense query head's are its own
                 // (a shape of layer kinds is Gemma 4's, whose query heads have no gate on either engine)
                 let query_rows = match self.engine {
-                    ShardEngine::Hybrid if self.shape.layer_kinds.is_none() => own.head_dim * 2,
+                    // (the grouped plain attention's query heads have no gate)
+                    ShardEngine::Hybrid
+                        if self.shape.layer_kinds.is_none() && !self.shape.plain_grouped() =>
+                    {
+                        own.head_dim * 2
+                    }
                     ShardEngine::Hybrid | ShardEngine::Dense => own.head_dim,
                 };
                 let kv_rows = own.head_dim;
@@ -3245,10 +3290,11 @@ mod tests {
                 AttentionSplit::Whole(WholeAttention::Shape)
             );
         }
-        // **the engine, not the absence of a recurrence, chooses the dense rule** (review M1): the
-        // hybrid engine's attention-only models (Qwen3-4B, 32 heads of 128 over 8) keep it whole
+        // **the engine, not the absence of a recurrence, chooses the rule** (review M1): the hybrid engine's
+        // attention-only models of another grouping (Qwen3 0.6B's 16 heads of 128 over 8) keep it whole
         let attention_only = ShapeFacts {
             engine: ShardEngine::Hybrid,
+            query_heads: 16,
             ..dense
         };
         for ranks in 2..=8 {
@@ -3343,14 +3389,22 @@ mod tests {
         let narrow = whole_cache_refusal(&routed, 2, AttentionInputs::of_cache(true, false))
             .expect("the narrow cache refused");
         assert!(narrow.contains("narrow-cache"), "{narrow}");
-        // an attention-only shape of the hybrid engine no split program reads (Qwen3-4B's heads)
+        // an attention-only shape of the hybrid engine no split program reads (Qwen3 0.6B's heads)
         let plain = ShapeFacts {
-            query_heads: 32,
+            query_heads: 16,
             kv_heads: 8,
             ..routed
         };
         let why = whole_cache_refusal(&plain, 2, none).expect("refused");
         assert!(why.contains("shape-has-no-split-program"), "{why}");
+        // the grouped plain attention (Qwen3-Reranker 4B) splits on a pair and a group of four, and is refused past them
+        let reranker = ShapeFacts {
+            query_heads: 32,
+            ..plain
+        };
+        assert_eq!(whole_cache_refusal(&reranker, 2, none), None);
+        assert_eq!(whole_cache_refusal(&reranker, 4, none), None);
+        assert!(whole_cache_refusal(&reranker, 8, none).is_some());
         // the small gated shapes (Qwen3.5 0.8B: 8 query heads over 2 of 256) keep their whole road for now
         let small = ShapeFacts {
             query_heads: 8,
@@ -3361,6 +3415,56 @@ mod tests {
         };
         assert!(small.small_gated());
         assert_eq!(whole_cache_refusal(&small, 2, none), None);
+    }
+
+    /// **The reranker's cache is split by key heads** (Qwen3-Reranker 4B: 32 query heads over 8 key heads of 128, no
+    /// recurrence, no gate; the owner's rule that a group's cache is never whole on every rank): four key heads a card on
+    /// a pair, two on a group of four, its query planes cut by heads with no gate rows, and whole by name where no share
+    /// program exists (three and five to eight cards: one key head a card has no append, and there is no grid).
+    ///
+    /// **Mutation caught:** the shape kept whole (each card holding all eight key heads), a grid cut for it, a share of
+    /// one key head admitted, or its query rows read as gated (twice the head width a head).
+    #[test]
+    fn the_rerankers_cache_is_split_by_key_heads() {
+        let reranker = ShapeFacts {
+            layer_kinds: None,
+            engine: ShardEngine::Hybrid,
+            layers: 36,
+            query_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            recurrence: None,
+        };
+        assert!(reranker.plain_grouped() && !reranker.routed());
+        let none = AttentionInputs::of_cache(false, false);
+        assert_eq!(attention_split(&reranker, 2, none).label(), "key-heads 4,4");
+        assert_eq!(cache_key_heads(&reranker, 2, none), [4, 4]);
+        assert_eq!(cache_key_heads(&reranker, 4, none), [2; 4]);
+        for ranks in [3, 5, 6, 7, 8] {
+            assert!(
+                matches!(
+                    attention_split(&reranker, ranks, none),
+                    AttentionSplit::Whole(_)
+                ),
+                "{ranks}"
+            );
+        }
+        assert_eq!(
+            attention_split(&reranker, 2, AttentionInputs::of_cache(true, false)),
+            AttentionSplit::Whole(WholeAttention::NarrowCache)
+        );
+        // a recurrent shape of the same heads is not the plain one
+        assert!(
+            !ShapeFacts {
+                recurrence: Some(RecurrenceFacts {
+                    value_heads: 32,
+                    key_heads: 16,
+                    state: 128,
+                }),
+                ..reranker
+            }
+            .plain_grouped()
+        );
     }
 
     /// **A group whose feed-forward cannot give every card a unit is refused by name, and a
@@ -3866,10 +3970,13 @@ mod tests {
                 "{class:?}"
             );
         }
-        // the hybrid engine refuses a class its feed-forward products do not split
+        // the hybrid engine refuses a class its feed-forward products do not split (`F16`), and splits a `Q8_0` one
+        // (the reranker's)
         let mut hybrid = qwen38();
-        hybrid.layers[0].ffn_up.class = PlaneClass::Q8;
+        hybrid.layers[0].ffn_up.class = PlaneClass::Other;
         assert!(hybrid.rank_weight_bytes(0, 2, false).is_err());
+        hybrid.layers[0].ffn_up.class = PlaneClass::Q8;
+        assert!(hybrid.rank_weight_bytes(0, 2, false).is_ok());
     }
 
     /// **A split's piece is what its kept runs pack into** ([`SplitRuns::rows`] and

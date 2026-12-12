@@ -6632,6 +6632,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionDecodeRowsMha128
         | Program::AttentionFlashMha128H4
         | Program::AttentionFlashMha128H8
+        | Program::AttentionFlashH128x32H16
+        | Program::AttentionFlashH128x32H8
         | Program::AttentionDecodeMha128H4
         | Program::AttentionDecodeMha128H8
         | Program::AttentionDecodeRowsMha128H4
@@ -7582,8 +7584,24 @@ fn grid_prompt(query_heads: usize) -> io::Result<Program> {
 /// program is emitted for
 /// is refused by name (the residency rule admits none, so a defect).
 ///
-/// The routed engine's (OLMoE's split cache) are its own heads of 128 at four or eight key heads.
+/// The routed engine's (OLMoE's split cache) are its own heads of 128 at four or eight key heads; the reranker's
+/// (`Plain128x32`) its own heads of 128 at two or four key heads, four query heads each.
 fn share_prompt(attention: AttentionGeometry, query_heads: usize) -> io::Result<Program> {
+    // the reranker's grouped plain heads of 128 (its split cache): four key heads on a pair's card, two on a group of
+    // four's
+    if attention == AttentionGeometry::Plain128x32 {
+        return match query_heads {
+            16 => Ok(Program::AttentionFlashH128x32H16),
+            8 => Ok(Program::AttentionFlashH128x32H8),
+            other => Err(refused(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "a card attends {other} of the reranker's query heads and its split prompt programs are \
+                     emitted for eight and sixteen"
+                ),
+            )),
+        };
+    }
     match (attention.routed(), query_heads) {
         (false, 12) => Ok(Program::AttentionFlashWideH12),
         (false, 6) => Ok(Program::AttentionFlashWideH6),
@@ -7648,7 +7666,12 @@ fn attention_places_of(
             attention.prompt(RecurrentCache::Half),
             Program::AttentionFlashWide | Program::AttentionFlashWideQ16Kv2
         ))
-        || (attention.routed() && cache == RecurrentCache::Half);
+        || (attention.routed() && cache == RecurrentCache::Half)
+        // the reranker's grouped plain heads of 128 over a half-precision cache, each card's own heads normed, turned,
+        // cached and attended compact
+        || (attention == AttentionGeometry::Plain128x32
+            && form.head_norms
+            && cache == RecurrentCache::Half);
     if !runs {
         return Ok(None);
     }
@@ -7730,8 +7753,9 @@ pub(crate) fn cached_place(
         return Ok(None);
     };
     // the engine that runs the shape: the dense engine's facts for a shape with no recurrence, but the routed
-    // engine's (OLMoE: one query head a key head, a routed feed-forward); the hybrid engine's other attention-only
-    // shapes never split, so never reach here
+    // engine's (OLMoE: one query head a key head, a routed feed-forward); the reranker's grouped plain heads (Bielik's
+    // shape too) split only on a pair and a group of four, where the dense rule's key-head shares are the same; the
+    // hybrid engine's other attention-only shapes never split, so never reach here
     let routed = AttentionGeometry::of(shape).is_ok_and(AttentionGeometry::routed);
     let facts = if shape.recurrence.is_some() || routed {
         tensor::attention_facts(shape)
@@ -15570,6 +15594,20 @@ impl ScheduleEngine {
     /// # Errors
     ///
     /// The word's refusal before its pass, or the pass's before its meeting.
+    /// **The positions an encode word's pass reaches on the selected seat**, from position zero: a packed group's
+    /// pass positions ([`encode_pass_positions`]) or one input's prompt rows. A tensor group rehearses that reach on
+    /// every card before any card runs the word.
+    #[must_use]
+    pub(crate) fn encode_reach(&self, inputs: &[(&[u32], &[u32])], packed: bool) -> usize {
+        if packed {
+            encode_pass_positions(inputs, self.pass)
+        } else {
+            inputs
+                .first()
+                .map_or(0, |(tokens, _)| self.prompt_rows(tokens.len()))
+        }
+    }
+
     pub(crate) fn rehearse<T>(
         &mut self,
         word: impl FnOnce(&mut Self) -> io::Result<T>,
@@ -20293,6 +20331,20 @@ impl ScheduleEngine {
                  attention layer by them",
             ));
         }
+        // **A split plain attention runs prompt passes alone** (Qwen3-Reranker's road, TF-P02-104): its share programs
+        // are the prompt readers, held to the whole program's bits, and no decode or verify reader of a card's own heads
+        // is held by a test yet, so a generative step over that cache waits for its decode test. Refused here, before a
+        // token is uploaded.
+        if self.cache_split
+            && self.attention == AttentionGeometry::Plain128x32
+            && (verify.is_some() || !pass.is_prompt())
+        {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                "a plain attention split by key heads runs prompt passes alone: its decode and verify on a card's \
+                 own heads wait for their device test",
+            ));
+        }
         // **A card that holds its shards alone runs every pass split** (ADR-0049 slice S24-4): a
         // pass that would run the whole plan would read rows and steps of the split tensors this
         // card does not hold. Refused here, before a token is uploaded.
@@ -20665,11 +20717,23 @@ impl ScheduleEngine {
         } else {
             None
         };
+        // **A packed pass's tables address this card's heads** (the reranker's split cache): a card that holds a share
+        // of the key heads stages, turns and appends its own heads alone, compact, as every layer's split attention does
+        let held_heads = self.geometry.row_elements() / shape.head_dim.max(1);
+        let table_shape = if packed.is_some() && held_heads > 0 && held_heads < shape.kv_heads {
+            ModelShape {
+                query_heads: held_heads * (shape.query_heads / shape.kv_heads),
+                kv_heads: held_heads,
+                ..shape
+            }
+        } else {
+            shape
+        };
         // **An equally reserved pass appends every input in one dispatch**, over a segment table
         // in the row-table buffer, which no batched step is using: a packed pass is a sequence.
         let segment_fold = match packed {
             Some(segments) if segments_reservation(segments).is_some() => {
-                let raw = segment_fold_table(&shape, segments);
+                let raw = segment_fold_table(&table_shape, segments);
                 if raw.len() > self.pass * ROW_ENTRY_BYTES {
                     return Err(refused(
                         io::ErrorKind::InvalidInput,
@@ -20688,8 +20752,12 @@ impl ScheduleEngine {
         // MEDIUM-3), through two more tables of the same buffer, past the segment table.
         let packed_turns = match packed {
             Some(segments) => {
-                let query = segment_rotary_table(segments, shape.query_heads * shape.head_dim * 4);
-                let key = segment_rotary_table(segments, shape.kv_heads * shape.head_dim * 4);
+                let query = segment_rotary_table(
+                    segments,
+                    table_shape.query_heads * table_shape.head_dim * 4,
+                );
+                let key =
+                    segment_rotary_table(segments, table_shape.kv_heads * table_shape.head_dim * 4);
                 let at = self.pass * ROW_ENTRY_BYTES;
                 if query.len() > at {
                     return Err(refused(
@@ -21765,13 +21833,28 @@ impl ScheduleEngine {
                     }
                     if let Some((segments, turns)) = packed_turns {
                         // **Each packed input turns, appends and attends on its own**, from position
-                        // zero of the scratch seat (varlen, TF-P02-079 step 5).
+                        // zero of the scratch seat (varlen, TF-P02-079 step 5): a split card's own heads, compact, through
+                        // its share's prompt reader (the reranker's split cache)
+                        let prompt = match (split_attention, grid_heads) {
+                            (Some(_), Some(_)) => grid_prompt(heads_q),
+                            (Some(_), None) => share_prompt(self.attention, heads_q),
+                            (None, _) => Ok(self.attention.prompt(self.cache)),
+                        };
+                        let prompt = match prompt {
+                            Ok(prompt) => prompt,
+                            Err(error) => {
+                                if reached_card {
+                                    settle_folds(&mut self.state_positions, &folds, false);
+                                }
+                                return Err(error);
+                            }
+                        };
                         plan.extend(segmented_attention(
-                            &shape,
+                            &head_shape,
                             rotary,
                             SegmentPrograms {
                                 append: self.append,
-                                prompt: self.attention.prompt(self.cache),
+                                prompt,
                             },
                             SegmentAddresses {
                                 query: work.core.query.va(),
@@ -28628,8 +28711,9 @@ pub(crate) mod tests {
         // pass's attention road (TF-P02-100), a routed decode attention's plan (ADR-0066), an FP8
         // product no scratch region holds (TF-P02-139), the zeroing of the drafter rings an
         // append or a pass-over took (TF-P02-104), and a routed stream's layer read (the n-gram
-        // layer before it), its feed-forward and its final read (ADR-0068).
-        assert_eq!(squeezed.matches(&guarded).count(), 21, "{squeezed}");
+        // layer before it), its feed-forward and its final read (ADR-0068), and a split card's packed encode whose share
+        // no prompt program is emitted for (the reranker's split cache).
+        assert_eq!(squeezed.matches(&guarded).count(), 22, "{squeezed}");
         // The failed flush, and the tensor-parallel exchanges of a layer (the attention's gather or
         // output projection, a grid's merge (S24-8), the mixer's output projection, the
         // feed-forward) whose segments have reached the card, and a member's record of the two
@@ -28655,14 +28739,14 @@ pub(crate) mod tests {
         // sparse attention's four (no indexer buffers, masks off the whole card's readers, an image's packed
         // inputs under masks, a staged seat past the dense rows; ADR-0068 §9), and a step planned ahead on a
         // road it cannot be kept for (`prebuild_chained`), and a routed stream group's layer with no share
-        // (ADR-0068 beside ADR-0049)
-        assert_eq!(squeezed.matches(settle).count(), 47);
+        // (ADR-0068 beside ADR-0049), and a split card's packed encode whose share no prompt program is emitted for
+        assert_eq!(squeezed.matches(settle).count(), 48);
         // And the flag the guarded refusals read is raised before the flush is handed to the queue.
         assert!(
             squeezed.contains("ifself.weights.needs_flush(index){reached_card=true;"),
             "a flush reaches the card without raising `reached_card`"
         );
-        assert_eq!(squeezed.matches("returnErr(").count(), 47);
+        assert_eq!(squeezed.matches("returnErr(").count(), 48);
     }
 
     /// **The folded figures move at the submission and nowhere before it.**
@@ -29082,7 +29166,7 @@ pub(crate) mod tests {
         assert!(squeezed.contains("}else{plan.push(appended);}"));
         assert!(
             squeezed.contains(
-                "ifletSome((segments,turns))=packed_turns{plan.extend(segmented_attention("
+                "ifletSome((segments,turns))=packed_turns{letprompt=match(split_attention,grid_heads){(Some(_),Some(_))=>grid_prompt(heads_q),(Some(_),None)=>share_prompt(self.attention,heads_q),(None,_)=>Ok(self.attention.prompt(self.cache)),};"
             )
         );
         assert!(squeezed.contains(
@@ -34595,18 +34679,17 @@ mod attention_residency_tests {
         }
     }
 
-    /// **An attention-only model of this engine is refused as a group on both sides** (ADR-0049
-    /// S24-7b review M1; the owner's rule that a group's cache is never whole on a rank): Qwen3-4B's
-    /// and Qwen3-Reranker 4B's shape — thirty-two query heads of 128 over eight key heads, a width of
-    /// 2,560, no recurrence — is the dense engine's head geometry, but this engine runs it, and its
-    /// cut has no split program for it. The residency rule reads the engine off the facts, so the
-    /// host finds the attention whole and the cut's own admission refuses every group by name.
+    /// **The reranker's cache is never whole on a rank, on both sides** (the owner's rule that a group's cache is never
+    /// whole on a rank): Qwen3-Reranker 4B's shape, thirty-two query heads of 128 over eight key heads with no
+    /// recurrence, which this engine runs as `Plain128x32`. On a pair and a group of four the host's rule and the cut
+    /// both split it by key heads, four and two a card, read by the share programs, and the cut admits each card's row.
+    /// On three and five to eight cards no share program reads a card's heads, so the host finds it whole and the cut's
+    /// own admission refuses every rank by name.
     ///
-    /// **Mutation caught:** the residency rule choosing the dense engine's shares by the absence of
-    /// a recurrence (the dense engine's split charged where this cut keeps the attention whole), or
-    /// the cut serving the whole cache on every rank.
+    /// **Mutation caught:** the cut keeping the cache whole where the rule splits it, a share program missing for a
+    /// pair's or a group of four's card, or a group past them served with its cache whole on every card.
     #[test]
-    fn an_attention_only_model_keeps_its_attention_whole_on_both_sides() {
+    fn the_rerankers_cache_is_never_whole_on_a_rank() {
         let shape = ModelShape {
             kv_layout: None,
             moe: None,
@@ -34626,13 +34709,16 @@ mod attention_residency_tests {
             recurrence: None,
         };
         let facts = tensor::attention_facts(&shape);
-        assert!(!pair_caches_half(&shape));
+        assert!(facts.plain_grouped());
+        assert!(pair_caches_half(&shape));
+        let attention = AttentionGeometry::of(&shape).unwrap();
         for ranks in 2..=8 {
-            assert!(!tenta_tensor_parallel::residency::attention_splits(
+            let splits = tenta_tensor_parallel::residency::attention_splits(
                 &facts,
                 ranks,
                 tenta_tensor_parallel::residency::AttentionInputs::default(),
-            ));
+            );
+            assert_eq!(splits, matches!(ranks, 2 | 4), "{ranks}");
             let split = tensor_cache_split(
                 &shape,
                 AttentionForm::CAUSAL,
@@ -34640,10 +34726,11 @@ mod attention_residency_tests {
                 ranks,
             )
             .unwrap();
-            assert!(!split, "{ranks}");
+            assert_eq!(split, splits, "{ranks}");
             for rank in 0..ranks {
                 let group = crate::kernels::group::TensorRank::new(rank, ranks).unwrap();
-                let refusal = admit_attention_residency(
+                let held = cached_key_heads(&shape, Some(group), split).unwrap();
+                let admitted = admit_attention_residency(
                     &shape,
                     &NO_RECURRENCE,
                     group,
@@ -34651,25 +34738,21 @@ mod attention_residency_tests {
                     false,
                     false,
                     split.into(),
-                    (cached_key_heads(&shape, Some(group), split).unwrap(), 1),
-                )
-                .expect_err("a group with its cache whole on every card");
-                assert!(
-                    refusal.to_string().contains("never whole"),
-                    "rank {rank} of {ranks}: {refusal}"
+                    (held, 1),
                 );
+                if split {
+                    admitted.unwrap_or_else(|error| panic!("rank {rank} of {ranks}: {error}"));
+                    assert_eq!(held, 8 / ranks);
+                    assert!(share_prompt(attention, held * 4).is_ok());
+                } else {
+                    let refusal = admitted.expect_err("a group with its cache whole on every card");
+                    assert!(
+                        refusal.to_string().contains("never whole"),
+                        "rank {rank} of {ranks}: {refusal}"
+                    );
+                }
             }
         }
-        // the same heads as the dense engine's facts split by key heads: the engine decides
-        let dense = tenta_tensor_parallel::residency::ShapeFacts {
-            engine: tenta_tensor_parallel::residency::ShardEngine::Dense,
-            ..facts
-        };
-        assert!(tenta_tensor_parallel::residency::attention_splits(
-            &dense,
-            2,
-            tenta_tensor_parallel::residency::AttentionInputs::default(),
-        ));
     }
 }
 
@@ -35498,6 +35581,8 @@ mod fp8_ring_tests;
 #[cfg(test)]
 mod dispatch_levers_device_tests;
 
+#[cfg(test)]
+mod plain_share_device_tests;
 #[cfg(test)]
 mod routed_share_device_tests;
 

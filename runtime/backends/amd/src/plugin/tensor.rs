@@ -33,6 +33,9 @@ use crate::kernels::schedule::{RowAnswer, ScheduleEngine, VerifyRun};
 use std::io;
 use std::time::Duration;
 
+/// **One encode pass's inputs**: each input's tokens and selected ids, and whether each answers its mean.
+type EncodeGroup<'a> = (&'a [(&'a [u32], &'a [u32])], &'a [bool]);
+
 /// Repeats of each startup measurement whose median is taken (ADR-0049 S24-9).
 const PROBE_REPEATS: usize = 3;
 /// Round trips of one ping-pong between two cards.
@@ -2587,6 +2590,76 @@ impl LoadedModel {
         );
         let (elapsed, _) = self.settle_group(device_refusal, results)?;
         Ok(elapsed)
+    }
+
+    /// **One encode pass of a tensor-parallel model** (the reranker's split cache): every card selects the seat and runs
+    /// the same pass (a packed group of inputs, or one input), its share of the heads and of the feed-forward, meeting
+    /// the others at the exchanges; the first card writes the answers into `destinations`, the others into scratch of
+    /// the same widths. Every card refusing alike before anything moved is the word's refusal; anything else breaks the
+    /// group up and fences it, as any group word does.
+    pub(super) fn tensor_encode_pass(
+        &mut self,
+        seat: Seat,
+        (group, means): EncodeGroup<'_>,
+        packed: bool,
+        destinations: &mut [&mut [f32]],
+    ) -> AmdPluginResult<()> {
+        self.admit_unfenced()?;
+        let widths: Vec<usize> = destinations.iter().map(|row| row.len()).collect();
+        let pass = move |engine: &mut ResidentEngine, rows: &mut [&mut [f32]]| -> io::Result<()> {
+            let ResidentEngine::Mixed(engine) = engine else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a card of a tensor group's encode word that is not the mixed engine",
+                ));
+            };
+            engine.select_seat(seat)?;
+            if packed {
+                engine.encode_packed_into(group, means, rows)
+            } else {
+                engine.encode_into(group[0].0, group[0].1, means[0], &mut *rows[0])
+            }
+            .map(|_| ())
+        };
+        let follow = |engine: &mut ResidentEngine| -> io::Result<()> {
+            let mut scratch: Vec<Vec<f32>> = widths.iter().map(|width| vec![0.0; *width]).collect();
+            let mut rows: Vec<&mut [f32]> = scratch.iter_mut().map(Vec::as_mut_slice).collect();
+            pass(engine, &mut rows)
+        };
+        // **Every card's room is made before any card runs the word** (the ordinary `BUSY` contract, `plugin::error`):
+        // rehearsed as each card's own encode over the same inputs, so a card short of blocks is the group's `BUSY`,
+        // not its break
+        if self.rehearses() {
+            let reach = match &self.engine {
+                ResidentEngine::Mixed(engine) => engine.encode_reach(group, packed),
+                _ => group.first().map_or(0, |(tokens, _)| tokens.len()),
+            };
+            let answers = rehearse_cards(
+                std::iter::once(&mut self.engine).chain(self.stages.iter_mut()),
+                &[(seat.index(), reach)],
+                &[],
+                |_, engine| {
+                    let mut scratch: Vec<Vec<f32>> =
+                        widths.iter().map(|width| vec![0.0; *width]).collect();
+                    let mut rows: Vec<&mut [f32]> =
+                        scratch.iter_mut().map(Vec::as_mut_slice).collect();
+                    engine.select_seat(seat)?;
+                    if packed {
+                        engine.encode_packed_into(group, means, &mut rows)
+                    } else {
+                        engine.encode_into(group[0].0, group[0].1, means[0], &mut *rows[0])
+                    }
+                    .map(|_| ())
+                },
+            );
+            self.settle_rehearsal(device_refusal, answers)?;
+        }
+        let results = run_group(
+            &mut self.engine,
+            |engine| pass(engine, destinations),
+            self.stages.iter_mut().map(|engine| (engine, follow)),
+        );
+        self.settle_group(device_refusal, results).map(|_| ())
     }
 
     /// **A verify pass of a tensor-parallel model**: every row the single step's own, on both

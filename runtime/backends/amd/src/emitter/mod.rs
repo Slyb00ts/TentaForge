@@ -61,6 +61,8 @@ mod attention_flash_gemma_sliding;
 mod attention_flash_h12;
 mod attention_flash_h128;
 mod attention_flash_h128x32;
+mod attention_flash_h128x32_h16;
+mod attention_flash_h128x32_h8;
 mod attention_flash_h16;
 mod attention_flash_h4;
 mod attention_flash_h64x32_bidirectional;
@@ -634,6 +636,8 @@ pub enum Instruction {
     AttentionDecodeMha128Program,
     AttentionDecodeRowsMha128Program,
     AttentionFlashMha128H4Program,
+    AttentionFlashH128x32H16Program,
+    AttentionFlashH128x32H8Program,
     AttentionFlashMha128H8Program,
     AttentionDecodeMha128H4Program,
     AttentionDecodeMha128H8Program,
@@ -7575,6 +7579,14 @@ impl Emitter {
                 output.extend_from_slice(&attention_decode_rows_mha128::program());
                 return Ok(());
             }
+            Instruction::AttentionFlashH128x32H16Program => {
+                output.extend_from_slice(&attention_flash_h128x32_h16::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashH128x32H8Program => {
+                output.extend_from_slice(&attention_flash_h128x32_h8::program());
+                return Ok(());
+            }
             Instruction::AttentionFlashMha128H4Program => {
                 output.extend_from_slice(&attention_flash_mha128_h4::program());
                 return Ok(());
@@ -9361,6 +9373,14 @@ impl Emitter {
 
     pub fn emit_attention_decode_rows_mha128(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_decode_rows_mha128(self)
+    }
+
+    pub fn emit_attention_flash_h128x32_h16(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_h128x32_h16(self)
+    }
+
+    pub fn emit_attention_flash_h128x32_h8(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_h128x32_h8(self)
     }
 
     pub fn emit_attention_flash_mha128_h4(self) -> Result<NativeModule, EmitterError> {
@@ -11320,6 +11340,14 @@ fn attention_decode_mha128_program() -> [Instruction; 1] {
 
 fn attention_decode_rows_mha128_program() -> [Instruction; 1] {
     [Instruction::AttentionDecodeRowsMha128Program]
+}
+
+fn attention_flash_h128x32_h16_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashH128x32H16Program]
+}
+
+fn attention_flash_h128x32_h8_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashH128x32H8Program]
 }
 
 fn attention_flash_mha128_h4_program() -> [Instruction; 1] {

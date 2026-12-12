@@ -392,6 +392,19 @@ const QWEN3_32: Geometry = Geometry {
     indexed: false,
 };
 
+/// **One card's share of Qwen3-Reranker 4B's heads on a tensor-parallel group** (the group's split cache):
+/// `key_heads` key heads of one hundred and twenty-eight and the four query heads that read each, compact, so a card's
+/// query row and cache row are its own heads'. Every head's arithmetic is [`QWEN3_32`]'s; only the head count and the
+/// strides it addresses by change.
+const fn qwen3_32_share(key_heads: usize) -> Geometry {
+    Geometry {
+        query_stride: key_heads * 4 * 128,
+        heads: key_heads * 4,
+        kv_stride: key_heads * 128,
+        ..QWEN3_32
+    }
+}
+
 /// **The Llama 3.2 1B encoders' layers, bidirectional** (TF-P02-079, Nemotron): thirty-two heads
 /// of sixty-four over eight key heads, four query heads to a key head, a cache row of five hundred
 /// and twelve, and no causal mask — every query of the chunk sees every key of it.
@@ -1976,6 +1989,19 @@ pub const fn mha128_share_file(key_heads: usize) -> &'static str {
 /// **The same prompt attention at Qwen3-Reranker 4B's geometry**: thirty-two heads over eight.
 pub fn write_qwen3_32() -> String {
     emit(QWEN3_32, false)
+}
+
+/// **Qwen3-Reranker 4B's prompt attention over one card's share of `key_heads` key heads** ([`qwen3_32_share`]).
+pub fn write_qwen3_32_share(key_heads: usize) -> String {
+    emit(qwen3_32_share(key_heads), false)
+}
+
+/// The source file of [`write_qwen3_32_share`] at `key_heads`: four (a pair's card) or two (a group of four's).
+pub const fn qwen3_32_share_file(key_heads: usize) -> &'static str {
+    match key_heads {
+        4 => "attention_flash_h128x32_h16_gfx1201_v1.s",
+        _ => "attention_flash_h128x32_h8_gfx1201_v1.s",
+    }
 }
 
 /// **The same body over heads of sixty-four with no causal mask**, for the Llama bidirectional

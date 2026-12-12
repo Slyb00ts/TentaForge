@@ -160,11 +160,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// stream's tensor group (ADR-0049 amendment of 2026-12-11) 290 in a hundred and sixty-four, and a pair rank's share of
 /// Gemma 4 31B's DFlash drafter's two block attentions (thirty-two heads over four, the drafter split by key heads)
 /// 292 in a hundred and sixty-five, and a tensor group's in-kernel handoff over uncached flags
-/// (`tenta_tensor_parallel::flags`) 293 in the same.
+/// (`tenta_tensor_parallel::flags`) 293 in the same, and a pair's and a group of four's card of Qwen3-Reranker 4B's
+/// prompt attention (its cache split by key heads) 295 in a hundred and sixty-six.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 165 * 65_536;
+pub const CODE_BYTES: u64 = 166 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -939,6 +940,11 @@ pub enum Program {
     AttentionFlashMha128H4,
     /// The same at eight key heads (a pair's card).
     AttentionFlashMha128H8,
+    /// **One card's share of Qwen3-Reranker 4B's prompt attention** (its split cache on a tensor group):
+    /// [`Self::AttentionFlashH128x32`]'s body at four key heads of 128, sixteen query heads, compact (a pair's card).
+    AttentionFlashH128x32H16,
+    /// The same at two key heads, eight query heads (a group of four's card).
+    AttentionFlashH128x32H8,
     /// **One card's share of the routed engine's decode reader**: [`Self::AttentionDecodeMha128`] at four key heads,
     /// compact; every head answers what the whole program answers for it.
     AttentionDecodeMha128H4,
@@ -989,7 +995,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 293;
+    pub const COUNT: usize = 295;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1270,6 +1276,8 @@ impl Program {
         Self::AttentionDecodeRowsMha128,
         Self::AttentionFlashMha128H4,
         Self::AttentionFlashMha128H8,
+        Self::AttentionFlashH128x32H16,
+        Self::AttentionFlashH128x32H8,
         Self::AttentionDecodeMha128H4,
         Self::AttentionDecodeMha128H8,
         Self::AttentionDecodeRowsMha128H4,
@@ -1508,6 +1516,8 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => "emit_attention_decode_rows_mha128",
             Self::AttentionFlashMha128H4 => "emit_attention_flash_mha128_h4",
             Self::AttentionFlashMha128H8 => "emit_attention_flash_mha128_h8",
+            Self::AttentionFlashH128x32H16 => "emit_attention_flash_h128x32_h16",
+            Self::AttentionFlashH128x32H8 => "emit_attention_flash_h128x32_h8",
             Self::AttentionDecodeMha128H4 => "emit_attention_decode_mha128_h4",
             Self::AttentionDecodeMha128H8 => "emit_attention_decode_mha128_h8",
             Self::AttentionDecodeRowsMha128H4 => "emit_attention_decode_rows_mha128_h4",
@@ -1843,6 +1853,8 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => emitter.emit_attention_decode_rows_mha128(),
             Self::AttentionFlashMha128H4 => emitter.emit_attention_flash_mha128_h4(),
             Self::AttentionFlashMha128H8 => emitter.emit_attention_flash_mha128_h8(),
+            Self::AttentionFlashH128x32H16 => emitter.emit_attention_flash_h128x32_h16(),
+            Self::AttentionFlashH128x32H8 => emitter.emit_attention_flash_h128x32_h8(),
             Self::AttentionDecodeMha128H4 => emitter.emit_attention_decode_mha128_h4(),
             Self::AttentionDecodeMha128H8 => emitter.emit_attention_decode_mha128_h8(),
             Self::AttentionDecodeRowsMha128H4 => emitter.emit_attention_decode_rows_mha128_h4(),
@@ -2182,6 +2194,8 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => Some("attention_decode_rows_mha128_gfx1201_v1.s"),
             Self::AttentionFlashMha128H4 => Some("attention_flash_mha128_h4_gfx1201_v1.s"),
             Self::AttentionFlashMha128H8 => Some("attention_flash_mha128_h8_gfx1201_v1.s"),
+            Self::AttentionFlashH128x32H16 => Some("attention_flash_h128x32_h16_gfx1201_v1.s"),
+            Self::AttentionFlashH128x32H8 => Some("attention_flash_h128x32_h8_gfx1201_v1.s"),
             Self::AttentionDecodeMha128H4 => Some("attention_decode_mha128_h4_gfx1201_v1.s"),
             Self::AttentionDecodeMha128H8 => Some("attention_decode_mha128_h8_gfx1201_v1.s"),
             Self::AttentionDecodeRowsMha128H4 => {
@@ -2529,7 +2543,10 @@ impl Program {
             Self::KvAppendBatched2048 => 256,
             Self::AttentionDecodeMha128 => ATTENTION_DECODE_WAVES * 32,
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_WAVES * 32,
-            Self::AttentionFlashMha128H4 | Self::AttentionFlashMha128H8 => 32,
+            Self::AttentionFlashMha128H4
+            | Self::AttentionFlashMha128H8
+            | Self::AttentionFlashH128x32H16
+            | Self::AttentionFlashH128x32H8 => 32,
             Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {
                 ATTENTION_DECODE_WAVES * 32
             }
@@ -2845,6 +2862,8 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_ROWS_SEGMENT,
             Self::AttentionFlashMha128H4
             | Self::AttentionFlashMha128H8
+            | Self::AttentionFlashH128x32H16
+            | Self::AttentionFlashH128x32H8
             | Self::CopyColumns
             | Self::ExchangeFlags => 0,
             Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {
@@ -3340,7 +3359,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 105] = [
+        const MIXED_ONLY: [(&str, &str); 107] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3482,6 +3501,14 @@ mod tests {
             (
                 "AttentionFlashMha128",
                 "the routed engine's prompt attention, sixteen heads of 128 over sixteen key heads (ADR-0066)",
+            ),
+            (
+                "AttentionFlashH128x32H16",
+                "a pair's card of Qwen3-Reranker 4B's prompt attention, sixteen heads of 128 over four key heads (its split cache)",
+            ),
+            (
+                "AttentionFlashH128x32H8",
+                "a group of four's card of Qwen3-Reranker 4B's prompt attention, eight heads of 128 over two key heads",
             ),
             (
                 "AttentionFlashMha128H4",

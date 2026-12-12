@@ -119,6 +119,7 @@ use super::{
     attention_flash_gemma4_dflash_sliding_seats_program, attention_flash_h4_program,
     attention_flash_h8_program, attention_flash_h12_program, attention_flash_h16_program,
     attention_flash_h64x32_bidirectional_program, attention_flash_h128_program,
+    attention_flash_h128x32_h8_program, attention_flash_h128x32_h16_program,
     attention_flash_h128x32_program, attention_flash_int4_keys_fp8_values_program,
     attention_flash_int4_keys_program, attention_flash_mha128_h4_program,
     attention_flash_mha128_h8_program, attention_flash_mha128_program, attention_flash_program,
@@ -878,6 +879,18 @@ pub(super) fn build_attention_decode_rows_mha128(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, attention_decode_rows_mha128_spec())
+}
+
+pub(super) fn build_attention_flash_h128x32_h16(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_h128x32_h16_spec())
+}
+
+pub(super) fn build_attention_flash_h128x32_h8(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_h128x32_h8_spec())
 }
 
 pub(super) fn build_attention_flash_mha128_h4(
@@ -4285,6 +4298,31 @@ fn attention_flash_h128x32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0011,
         source_bytes: AttentionFlashH128x32KernelIr::V1.canonical_bytes(),
         program: attention_flash_h128x32_program().to_vec(),
+    }
+}
+
+/// One card's share of 4 key heads of [`attention_flash_h128x32_spec`]'s program (Qwen3-Reranker 4B's split cache on a
+/// tensor group): the same registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_flash_h128x32_h16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-h128x32-h16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashH128x32KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: super::share_identity(AttentionFlashH128x32KernelIr::V1.canonical_bytes(), 4),
+        program: attention_flash_h128x32_h16_program().to_vec(),
+    }
+}
+
+/// One card's share of 2 key heads of [`attention_flash_h128x32_spec`]'s program (a group of four's card).
+fn attention_flash_h128x32_h8_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-h128x32-h8-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashH128x32KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: super::share_identity(AttentionFlashH128x32KernelIr::V1.canonical_bytes(), 2),
+        program: attention_flash_h128x32_h8_program().to_vec(),
     }
 }
 
@@ -8076,6 +8114,8 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-mlx-affine-gather-v1" => Ok(mlx_affine_gather_spec()),
         "gfx1201-attention-flash-h128-v1" => Ok(attention_flash_h128_spec()),
         "gfx1201-attention-flash-h128x32-v1" => Ok(attention_flash_h128x32_spec()),
+        "gfx1201-attention-flash-h128x32-h16-v1" => Ok(attention_flash_h128x32_h16_spec()),
+        "gfx1201-attention-flash-h128x32-h8-v1" => Ok(attention_flash_h128x32_h8_spec()),
         "gfx1201-attention-flash-mha128-v1" => Ok(attention_flash_mha128_spec()),
         "gfx1201-kv-append-batched-2048-v1" => Ok(kv_append_batched_2048_spec()),
         "gfx1201-attention-decode-mha128-v1" => Ok(attention_decode_mha128_spec()),

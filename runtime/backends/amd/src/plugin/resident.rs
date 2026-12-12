@@ -5738,9 +5738,11 @@ impl LoadedModel {
         // a seat a transfer in flight holds takes no encode (ABI 54, the backend's own rule)
         self.admit_not_moving(slot)?;
         self.ensure_seat(slot)?;
-        if self.spanned() {
+        // **a tensor group encodes on every card at once** (the reranker's split cache): each card's pass runs its share
+        // and meets the others at the exchanges, and the first answers; a span by layers offers no encode word
+        if self.spanned() && !self.tensor {
             return Err(AmdPluginRefusal::SpanRefused(
-                "a spanned model offers no encode word in this build".to_owned(),
+                "a model spanned by layers offers no encode word in this build".to_owned(),
             ));
         }
         let seat = self.seat_of(slot)?;
@@ -5914,15 +5916,23 @@ impl LoadedModel {
                     }
                 })
                 .and_then(|()| {
+                    let mut destinations: Vec<&mut [f32]> = answers[first..end]
+                        .iter_mut()
+                        .map(Vec::as_mut_slice)
+                        .collect();
+                    if self.tensor {
+                        return self.tensor_encode_pass(
+                            seat,
+                            (&group, &means),
+                            packed,
+                            &mut destinations,
+                        );
+                    }
                     let ResidentEngine::Mixed(engine) = &mut self.engine else {
                         return Err(AmdPluginRefusal::NoResidentModel(
                             "the dense engine has no encode word",
                         ));
                     };
-                    let mut destinations: Vec<&mut [f32]> = answers[first..end]
-                        .iter_mut()
-                        .map(Vec::as_mut_slice)
-                        .collect();
                     engine
                         .select_seat(seat)
                         .and_then(|()| {

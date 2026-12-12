@@ -3195,7 +3195,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "reads release headers under the test-models directory"]
     fn every_release_is_offered_the_drafters_of_its_class_and_lineage() {
-        let releases: [(&str, &[&str], &[&str]); 8] = [
+        let releases: [(&str, &[&str], &[&str]); 10] = [
             (
                 "bench/bielik-7b-Q4_K_M.gguf",
                 &[],
@@ -3245,6 +3245,16 @@ pub(crate) mod tests {
             ),
             ("bench/qwen36-27b-NVFP4.gguf", &[], &[]),
             (
+                "bench/gemma-4-31B_q4_0-it.gguf",
+                &["google/gemma-4-31B-it"],
+                &["zlab-gemma-4-31b-it-dflash"],
+            ),
+            (
+                "hf/gemma-4-31B-it-NVFP4",
+                &["google/gemma-4-31B-it"],
+                &["zlab-gemma-4-31b-it-dflash"],
+            ),
+            (
                 "bench/qwen36-27b-Q4_K_M.gguf",
                 &["Qwen/Qwen3.6-27B"],
                 &["mtp-qwen38-27b"],
@@ -3253,7 +3263,8 @@ pub(crate) mod tests {
         let mut read = 0;
         for (name, bases, expected) in releases {
             let path = tenta_test_models::path(name);
-            if !std::path::Path::new(path).is_file() {
+            // a GGUF file, or a release's directory
+            if !std::path::Path::new(path).exists() {
                 eprintln!("skipped (absent): {path}");
                 continue;
             }

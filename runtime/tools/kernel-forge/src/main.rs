@@ -728,6 +728,16 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_qwen3_32(),
             "attention_flash_h128x32_gfx1201_v1.s",
         ),
+        // **One card's share of the reranker's heads** (its group's split cache): sixteen heads over four key heads
+        // on a pair's card, eight over two on a group of four's.
+        "attention-flash-h128x32-h16" => (
+            kernels::attention_flash_wide::write_qwen3_32_share(4),
+            kernels::attention_flash_wide::qwen3_32_share_file(4),
+        ),
+        "attention-flash-h128x32-h8" => (
+            kernels::attention_flash_wide::write_qwen3_32_share(2),
+            kernels::attention_flash_wide::qwen3_32_share_file(2),
+        ),
         "delta-chunked" => (
             kernels::delta_chunked::write(),
             "delta_chunked_gfx1201_v1.s",
@@ -1523,6 +1533,8 @@ const EVERY: &[(&str, &str)] = &[
     ("attention-flash-wide", "attention_flash_wide"),
     ("attention-flash-h128", "attention_flash_h128"),
     ("attention-flash-h128x32", "attention_flash_h128x32"),
+    ("attention-flash-h128x32-h16", "attention_flash_h128x32_h16"),
+    ("attention-flash-h128x32-h8", "attention_flash_h128x32_h8"),
     ("attention-flash-mha128", "attention_flash_mha128"),
     ("attention-flash-mha128-h4", "attention_flash_mha128_h4"),
     ("attention-flash-mha128-h8", "attention_flash_mha128_h8"),

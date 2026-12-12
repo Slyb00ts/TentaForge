@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 225] = [
+pub const COMPARED_ELSEWHERE: [&str; 227] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -381,6 +381,10 @@ pub const COMPARED_ELSEWHERE: [&str; 225] = [
     // the whole programs answer those heads; the column copy moves every row's window and nothing past it.
     "AttentionFlashMha128H4",
     "AttentionFlashMha128H8",
+    // `kernels::schedule::plain_share_device_tests` (Qwen3-Reranker 4B's split cache on a tensor group): a card's four
+    // or two key heads attended by the share's prompt reader bit for bit as the whole program answers those heads.
+    "AttentionFlashH128x32H16",
+    "AttentionFlashH128x32H8",
     "AttentionDecodeMha128H4",
     "AttentionDecodeMha128H8",
     "AttentionDecodeRowsMha128H4",

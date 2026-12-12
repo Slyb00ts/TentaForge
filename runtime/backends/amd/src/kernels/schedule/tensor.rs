@@ -1837,12 +1837,13 @@ impl ScheduleEngine {
                         // the whole projection before a head is turned, so the card projects both whole and takes
                         // its own heads' columns after the norm (`Program::CopyColumns`); its values are its heads'
                         let routed = shape_facts(&shape, &self.recurrence).routed();
-                        // a query head's rows beside its gate's (a routed head has no gate)
-                        let query_rows = if routed {
-                            shape.head_dim
-                        } else {
-                            shape.head_dim * 2
-                        };
+                        // a query head's rows beside its gate's (a routed head and the reranker's have no gate)
+                        let query_rows =
+                            if routed || shape_facts(&shape, &self.recurrence).plain_grouped() {
+                                shape.head_dim
+                            } else {
+                                shape.head_dim * 2
+                            };
                         let kv_rows = shape.head_dim;
                         let steps = columns.start / BLOCK_COLUMNS..columns.end / BLOCK_COLUMNS;
                         let output_cut = match (output_splits, layer.output.as_ref()) {
