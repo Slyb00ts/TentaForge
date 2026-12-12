@@ -382,7 +382,9 @@ fn key(seat: usize, token: u32, position: usize) -> tenta_device::plugin::repr::
 /// **Qwen4-35B-A3B on the Metal Stream program answers the oracle's greedy tokens, a decode row's bits alone and in a
 /// batch of seats, and a coherent continuation.** Its rule is AMD's for the model
 /// (`tenta-backend-amd`'s `plugin::qwen4_card_tests::qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight`:
-/// rows of numbers, a row's bits its own alone and in a batch), and every pick the oracle's argmax.
+/// rows of numbers, a row's bits its own alone and in a batch), and every pick the oracle's argmax. The lone order's
+/// rows and the batch order's hold this device class's golden digests, each road its own file
+/// (`evidence/TF-P02-140/qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`, `qwen4-35b-a3b-digests-apple-<class>.txt`).
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
 #[allow(clippy::too_many_lines)]
@@ -694,6 +696,71 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
             "step {step}: the engine's pick is the oracle's"
         );
     }
+    // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
+    // decode rows each alone in its own order (role 23: the lone affine products and the read split by branch, the
+    // ADR-0050 amendments of 2026-12-07 and 2026-12-12), against `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the
+    // rows of the batch's order (d's decode row alone under `--decode-precision exact`, and a and b in one pass) against
+    // `qwen4-35b-a3b-digests-apple-<class>.txt`
+    let class = crate::capability::opened_device_class().expect("a device with matrix units");
+    let mut lone_lines = Vec::new();
+    for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {
+        lone_lines.push(if step == 0 {
+            format!(
+                "qwen4-35b-a3b prompt {} pick {picked} {:016x}",
+                prompt.len(),
+                digest(row)
+            )
+        } else {
+            format!(
+                "qwen4-35b-a3b decode {} pick {picked} {:016x}",
+                step - 1,
+                digest(row)
+            )
+        });
+    }
+    let exact_lines = vec![
+        format!("qwen4-35b-a3b decode 0 alone {:016x}", digest(&exact_alone)),
+        format!(
+            "qwen4-35b-a3b decode {} beside decode 0 {:016x}",
+            DECODES - 1,
+            digest(&batch[..vocabulary])
+        ),
+        format!(
+            "qwen4-35b-a3b decode 0 beside decode {} {:016x}",
+            DECODES - 1,
+            digest(&batch[vocabulary..])
+        ),
+    ];
+    let mut absent = Vec::new();
+    for (name, lines) in [
+        ("qwen4-35b-a3b-lone-row-digests", lone_lines),
+        ("qwen4-35b-a3b-digests", exact_lines),
+    ] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-140/{name}-apple-{class}.txt"
+        ));
+        let text = lines.join("\n") + "\n";
+        match std::fs::read_to_string(&file) {
+            Ok(golden) => assert_eq!(text, golden, "the digests differ from {}", file.display()),
+            Err(_) => {
+                println!("{}:\n{text}", file.display());
+                absent.push(file.display().to_string());
+            }
+        }
+    }
+    assert!(
+        absent.is_empty(),
+        "no golden file for device class `{class}`: {absent:?} absent; freeze each from the lines printed above"
+    );
+}
+
+/// The FNV-1a digest of a row's bits (the Gemma 4 goldens' own).
+fn digest(row: &[f32]) -> u64 {
+    row.iter()
+        .flat_map(|value| value.to_bits().to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 /// **The oracle's store over the landed release** (the test's two checks share it).

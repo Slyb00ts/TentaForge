@@ -2099,6 +2099,276 @@ STREAM_READ_WIDTH(5)
 STREAM_READ_WIDTH(6)
 STREAM_READ_WIDTH(8)
 
+// ---------------------------------------------------------------------------------------------
+// **A lone decode row's gated residual read split by branch** (`lone-decode-row`, role 23, ADR-0050 amendment of
+// 2026-12-12; oMLX's `omlx_qwen4_hc_decode_write_norm_down` and `omlx_qwen4_hc_decode_up` in their partition, sums and
+// meet): two launches whose products run in an order of their own, lossy to the five launches' and to the chains' read
+// above, its bits `test_support::branch_read_down_oracle` and `branch_read_up_oracle`'s.
+// - The block's write and each branch's norm are the chains' read's, bit for bit (`stream_write_norm_f32`'s sums).
+// - A product's terms are its chunks of eight columns (one scale group's): `acc` one `fma` chain from +0 over the chunk's
+//   activations against their codes in column order, `xs` the activations added one after another from +0, and the
+//   chunk's term `fma(scale, acc, xs * bias)`.
+// - `stream_read_down_by_branch_affine` (threadgroup (8-row group, branch b), 256 threads): the branch's normed values
+//   and its chunks' `xs` in threadgroup memory; SIMD group j answers row `8 · group + j` of `[down | inject]` over the
+//   branch's columns alone: lane l adds the terms of the branch's chunks l, l + 32, l + 64, ... in increasing order from
+//   +0, and the lanes meet by the xor tree 16, 8, 4, 2, 1 into `partials[b]`; the threadgroup (0, b) writes the branch's
+//   inverse. The stream is not written here (another threadgroup still reads it).
+// - `stream_read_up_by_branch_affine` (threadgroup 8 columns of every branch, 256 threads): each `[down | inject]` row's
+//   branch sums met in branch order from the first, the mix's activations and the next write's scalars as
+//   `stream_mix_scalars_f32` writes them; each `up` row the terms of its chunks added in increasing order from +0; then
+//   each column's write (stored), its normed values and the mixed read as `stream_mix_read_f32` sums them. A threadgroup
+//   reads and writes its own columns of the stream alone.
+// ---------------------------------------------------------------------------------------------
+constant uint READ_BRANCH_ROWS = 8;
+constant uint READ_BRANCH_COLUMNS = 8;
+constant uint READ_BRANCH_MOST_HIDDEN = 4096;
+
+// The eight codes of the chunk at `at` (its BITS bytes, code j at bits `j · BITS` of their little-endian word).
+template <uint BITS>
+inline void branch_chunk_codes(device const uchar *at, thread float *code) {
+    if (BITS == 8) {
+        const uint2 w = *((device const uint2 *)at);
+        const float4 low = float4(as_type<uchar4>(w.x));
+        const float4 high = float4(as_type<uchar4>(w.y));
+        code[0] = low.x;
+        code[1] = low.y;
+        code[2] = low.z;
+        code[3] = low.w;
+        code[4] = high.x;
+        code[5] = high.y;
+        code[6] = high.z;
+        code[7] = high.w;
+    } else if (BITS == 4) {
+        const uint w = *((device const uint *)at);
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            code[j] = float((w >> (4 * j)) & 15u);
+        }
+    } else if (BITS == 2) {
+        const uint w = uint(*((device const ushort *)at));
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            code[j] = float((w >> (2 * j)) & 3u);
+        }
+    } else {
+        ulong packed = 0;
+        _Pragma("unroll") for (uint k = 0; k < BITS; ++k) {
+            packed |= ulong(at[k]) << (8 * k);
+        }
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            code[j] = float(uint((packed >> (j * BITS)) & ((1ul << BITS) - 1ul)));
+        }
+    }
+}
+
+// One chunk's term: the chunk of `row` starting at `column` (a multiple of eight) against `x` (its eight activations)
+// and `xs` (their sum).
+template <uint BITS, uint GROUP>
+inline float branch_chunk_term(device const uchar *plane, uint row, uint column, uint steps, uint header,
+                               threadgroup const float *x, float xs) {
+    #pragma clang fp contract(off)
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
+    device const uchar *step = plane + block_offset(row, column / 128, steps, step_bytes, 5);
+    const uint chunk = (column % 128) / 8;
+    float code[8];
+    branch_chunk_codes<BITS>(step + header_bytes + ((chunk % 2) * 8 + chunk / 2) * BITS, code);
+    float acc = 0.0f;
+    _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+        acc = fma(x[j], code[j], acc);
+    }
+    const float2 pair = affine_pair(step, (column % 128) / GROUP, header);
+    return fma(pair.x, acc, xs * pair.y);
+}
+
+template <uint BITS, uint GROUP>
+kernel void stream_read_down_by_branch_affine_t(device const float *stream [[buffer(0)]],
+                                                device const float *output [[buffer(1)]],
+                                                device const float *scalars [[buffer(2)]],
+                                                device const float *gain [[buffer(3)]],
+                                                device const uchar *plane [[buffer(4)]],
+                                                device float *partials [[buffer(5)]],
+                                                device float *inverses [[buffer(6)]],
+                                                constant ReadDownParams &params [[buffer(7)]],
+                                                uint2 tile [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]],
+                                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    threadgroup float normed[READ_BRANCH_MOST_HIDDEN];
+    threadgroup float chunk_sums[READ_BRANCH_MOST_HIDDEN / 8];
+    const uint hidden = min(params.hidden, READ_BRANCH_MOST_HIDDEN);
+    const uint b = tile.y;
+    const bool write = params.write != 0;
+    device const float *x = stream + ulong(b) * hidden;
+    // the branch's sum of squares of the written values (`stream_write_norm_body`, `stream_norm_body` with no write)
+    const float s = write ? scalars[b] : 0.0f;
+    float partial = 0.0f;
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        float value = x[i];
+        if (write) {
+            float term = output[i] * s;
+            value = x[i] + term;
+        }
+        partial += value * value;
+        normed[i] = value;
+    }
+    float group_total = simd_sum(partial);
+    if (lane == 0) {
+        sums[simd_group] = group_total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint g = 0; g < STREAM_NORM_THREADS / 32; ++g) {
+        total += sums[g];
+    }
+    const float inverse = 1.0f / sqrt(total / float(hidden) + params.epsilon);
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        normed[i] = (normed[i] * inverse) * gain[ulong(b) * hidden + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint chunks = hidden / 8;
+    for (uint c = tid; c < chunks; c += STREAM_NORM_THREADS) {
+        float xs = 0.0f;
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            xs += normed[8 * c + j];
+        }
+        chunk_sums[c] = xs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = tile.x * READ_BRANCH_ROWS + simd_group;
+    if (row < params.rows) {
+        float sum = 0.0f;
+        for (uint c = lane; c < chunks; c += 32) {
+            sum += branch_chunk_term<BITS, GROUP>(plane, row, b * hidden + 8 * c, params.steps, params.header,
+                                                  normed + 8 * c, chunk_sums[c]);
+        }
+        sum += simd_shuffle_xor(sum, ushort(16));
+        sum += simd_shuffle_xor(sum, ushort(8));
+        sum += simd_shuffle_xor(sum, ushort(4));
+        sum += simd_shuffle_xor(sum, ushort(2));
+        sum += simd_shuffle_xor(sum, ushort(1));
+        if (lane == 0) {
+            partials[ulong(b) * params.row_stride + row] = sum;
+        }
+    }
+    if (tile.x == 0 && tid == 0) {
+        inverses[b] = inverse;
+    }
+}
+
+template <uint BITS, uint GROUP>
+kernel void stream_read_up_by_branch_affine_t(device float *stream [[buffer(0)]],
+                                              device const float *output [[buffer(1)]],
+                                              device const float *scalars [[buffer(2)]],
+                                              device const float *gain [[buffer(3)]],
+                                              device const float *partials [[buffer(4)]],
+                                              device const float *inverses [[buffer(5)]],
+                                              device const uchar *plane [[buffer(6)]],
+                                              device float *mixed [[buffer(7)]],
+                                              device float *next_scalars [[buffer(8)]],
+                                              constant ReadUpParams &params [[buffer(9)]],
+                                              uint tile [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    constexpr uint MOST_CHUNKS = READ_MOST_RANK / 8;
+    constexpr uint MOST_OUTPUTS = READ_MOST_BRANCHES * READ_BRANCH_COLUMNS;
+    threadgroup float low[READ_MOST_RANK];
+    threadgroup float low_sums[MOST_CHUNKS];
+    threadgroup float terms[MOST_OUTPUTS][MOST_CHUNKS + 1];
+    threadgroup float up[MOST_OUTPUTS];
+    const uint hidden = params.hidden;
+    const uint branches = min(params.branches, READ_MOST_BRANCHES);
+    const uint rank = min(params.rank, READ_MOST_RANK);
+    // each `[down | inject]` row's branch sums met in branch order, then the mix's activation or the next write's scalar
+    for (uint r = tid; r < rank + params.injects; r += STREAM_NORM_THREADS) {
+        float total = partials[r];
+        for (uint b = 1; b < branches; ++b) {
+            total += partials[ulong(b) * params.row_stride + r];
+        }
+        float v = total / float(params.branches);
+        float sigmoid = stream_sigmoid(v);
+        if (r < rank) {
+            low[r] = v * sigmoid;
+        } else if (tile == 0) {
+            next_scalars[r - rank] = 2.0f * sigmoid;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint chunks = rank / 8;
+    for (uint c = tid; c < chunks; c += STREAM_NORM_THREADS) {
+        float xs = 0.0f;
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            xs += low[8 * c + j];
+        }
+        low_sums[c] = xs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // output j: branch `j / 8`, column `8 · tile + j % 8`
+    const uint outputs = branches * READ_BRANCH_COLUMNS;
+    for (uint unit = tid; unit < outputs * chunks; unit += STREAM_NORM_THREADS) {
+        const uint j = unit / chunks;
+        const uint c = unit % chunks;
+        const uint row = (j / READ_BRANCH_COLUMNS) * hidden + tile * READ_BRANCH_COLUMNS + j % READ_BRANCH_COLUMNS;
+        terms[j][c] = branch_chunk_term<BITS, GROUP>(plane, row, 8 * c, params.steps, params.header, low + 8 * c,
+                                                     low_sums[c]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < outputs) {
+        float acc = 0.0f;
+        for (uint c = 0; c < chunks; ++c) {
+            acc += terms[tid][c];
+        }
+        up[tid] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < READ_BRANCH_COLUMNS) {
+        const uint c = tile * READ_BRANCH_COLUMNS + tid;
+        float sum = 0.0f;
+        for (uint b = 0; b < branches; ++b) {
+            const float u = up[b * READ_BRANCH_COLUMNS + tid];
+            const ulong at = ulong(b) * hidden + c;
+            float value = stream[at];
+            if (params.write != 0) {
+                float term = output[c] * scalars[b];
+                value = stream[at] + term;
+                stream[at] = value;
+            }
+            float normed = (value * inverses[b]) * gain[at];
+            float term = stream_sigmoid(u) * normed;
+            sum = b == 0 ? term : sum + term;
+        }
+        mixed[c] = sum / float(params.branches);
+    }
+}
+
+#define STREAM_BRANCH_READ_INSTANCE(BITS_, GROUP_)                                                                      \
+    template [[host_name("stream_read_down_by_branch_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                      \
+    stream_read_down_by_branch_affine_t<BITS_, GROUP_>(                                                                 \
+        device const float *stream [[buffer(0)]], device const float *output [[buffer(1)]],                          \
+        device const float *scalars [[buffer(2)]], device const float *gain [[buffer(3)]],                           \
+        device const uchar *plane [[buffer(4)]], device float *partials [[buffer(5)]],                               \
+        device float *inverses [[buffer(6)]], constant ReadDownParams &params [[buffer(7)]],                         \
+        uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);                 \
+    template [[host_name("stream_read_up_by_branch_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                        \
+    stream_read_up_by_branch_affine_t<BITS_, GROUP_>(                                                                   \
+        device float *stream [[buffer(0)]], device const float *output [[buffer(1)]],                                \
+        device const float *scalars [[buffer(2)]], device const float *gain [[buffer(3)]],                           \
+        device const float *partials [[buffer(4)]], device const float *inverses [[buffer(5)]],                      \
+        device const uchar *plane [[buffer(6)]], device float *mixed [[buffer(7)]],                                  \
+        device float *next_scalars [[buffer(8)]], constant ReadUpParams &params [[buffer(9)]],                       \
+        uint tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]);
+#define STREAM_BRANCH_READ_WIDTH(bits)                                                                                \
+    STREAM_BRANCH_READ_INSTANCE(bits, 32)                                                                             \
+    STREAM_BRANCH_READ_INSTANCE(bits, 64)                                                                             \
+    STREAM_BRANCH_READ_INSTANCE(bits, 128)
+STREAM_BRANCH_READ_WIDTH(2)
+STREAM_BRANCH_READ_WIDTH(3)
+STREAM_BRANCH_READ_WIDTH(4)
+STREAM_BRANCH_READ_WIDTH(5)
+STREAM_BRANCH_READ_WIDTH(6)
+STREAM_BRANCH_READ_WIDTH(8)
+
 struct CombineParams {
     uint rows;
     uint hidden;

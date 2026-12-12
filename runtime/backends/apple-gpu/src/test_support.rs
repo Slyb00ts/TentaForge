@@ -144,6 +144,111 @@ pub(crate) fn lone_row_affine_oracle(
         .collect()
 }
 
+/// **One chunk's term of the read split by branch** (`branch_chunk_term` in `stream.metal`): the eight columns of `row`
+/// from `column` (a multiple of eight, inside one scale group) in the affine resident layout of `setting` (rows in groups
+/// of 32), against `x` (their eight activations): `acc` one `fma` chain from +0.0 over the activations against their
+/// codes in column order, `xs` the activations added one after another from +0.0, and the term
+/// `fma(scale, acc, xs · bias)`.
+fn branch_chunk_term(
+    weights: &[u8],
+    setting: tenta_execution_artifact::AffineResident,
+    steps: usize,
+    (row, column): (usize, usize),
+    x: &[f32],
+) -> f32 {
+    let bits = setting.bits() as usize;
+    let width = setting.header().width();
+    let at = (((row >> 5) * steps + column / 128) * 32 + (row & 31)) * setting.step_bytes();
+    let chunk = (column % 128) / 8;
+    let from = at + setting.header_bytes() + ((chunk % 2) * 8 + chunk / 2) * bits;
+    let packed = weights[from..from + bits]
+        .iter()
+        .rev()
+        .fold(0_u64, |value, byte| value << 8 | u64::from(*byte));
+    let mask = (1_u64 << bits) - 1;
+    let (mut acc, mut xs) = (0.0_f32, 0.0_f32);
+    for (j, value) in x[..8].iter().enumerate() {
+        acc = value.mul_add(((packed >> (j * bits)) & mask) as f32, acc);
+        xs += value;
+    }
+    let pair = at + 2 * width * ((column % 128) / setting.group());
+    let word = |at: usize| affine_header_value(setting, &weights[at..at + width]);
+    word(pair).mul_add(acc, xs * word(pair + width))
+}
+
+/// **The definition of a lone decode row's `[down | inject]` product split by branch** (`stream_read_down_by_branch_affine`,
+/// the ADR-0050 amendment of 2026-12-12): `weights` `rows × (branches · hidden)` in the affine resident layout of
+/// `setting`, against the normed row `normed`. Branch `b`'s sum of a row takes the chunks of eight of its columns
+/// `[b · hidden, (b + 1) · hidden)`: lane `l` (of 32) adds the terms ([`branch_chunk_term`]) of the branch's chunks
+/// `l, l + 32, l + 64, ...` in increasing order from +0.0, and the lanes meet by the xor tree 16, 8, 4, 2, 1 (lane 0's
+/// value). The branch sums meet in branch order from the first: the row's product.
+pub(crate) fn branch_read_down_oracle(
+    weights: &[u8],
+    rows: usize,
+    (branches, hidden): (usize, usize),
+    setting: tenta_execution_artifact::AffineResident,
+    normed: &[f32],
+) -> Vec<f32> {
+    let steps = branches * hidden / 128;
+    (0..rows)
+        .map(|row| {
+            let sums: Vec<f32> = (0..branches)
+                .map(|b| {
+                    let mut lanes = [0.0_f32; 32];
+                    for (lane, sum) in lanes.iter_mut().enumerate() {
+                        for chunk in (lane..hidden / 8).step_by(32) {
+                            let column = b * hidden + 8 * chunk;
+                            *sum += branch_chunk_term(
+                                weights,
+                                setting,
+                                steps,
+                                (row, column),
+                                &normed[column..column + 8],
+                            );
+                        }
+                    }
+                    for distance in [16, 8, 4, 2, 1] {
+                        let before = lanes;
+                        for (lane, value) in lanes.iter_mut().enumerate() {
+                            *value += before[lane ^ distance];
+                        }
+                    }
+                    lanes[0]
+                })
+                .collect();
+            sums[1..].iter().fold(sums[0], |total, value| total + value)
+        })
+        .collect()
+}
+
+/// **The definition of a lone decode row's `up` product in the read split by branch** (`stream_read_up_by_branch_affine`,
+/// the ADR-0050 amendment of 2026-12-12): `weights` `rows × columns` in the affine resident layout of `setting`, against
+/// the mix's activations `low`: a row's product is the terms ([`branch_chunk_term`]) of its chunks of eight columns
+/// added in increasing order from +0.0.
+pub(crate) fn branch_read_up_oracle(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    setting: tenta_execution_artifact::AffineResident,
+    low: &[f32],
+) -> Vec<f32> {
+    let steps = columns / 128;
+    (0..rows)
+        .map(|row| {
+            (0..columns / 8).fold(0.0_f32, |total, chunk| {
+                total
+                    + branch_chunk_term(
+                        weights,
+                        setting,
+                        steps,
+                        (row, 8 * chunk),
+                        &low[8 * chunk..8 * chunk + 8],
+                    )
+            })
+        })
+        .collect()
+}
+
 /// **A header value of an affine step as `f32`**: `bytes` one scale or bias in `setting`'s header width, widened
 /// exactly (an `f32` as stored, a `BF16` as the top half of an `f32`, an `F16` by its own value).
 pub(crate) fn affine_header_value(

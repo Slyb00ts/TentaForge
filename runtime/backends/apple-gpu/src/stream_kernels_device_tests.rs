@@ -1666,7 +1666,7 @@ fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
                     scalars: branches.max(injects) * 4,
                 };
                 assert!(
-                    stream.read_serves(shape, (down, up), room),
+                    stream.read_serves(super::ReadOrder::Chains, shape, (down, up), room),
                     "{down:?} and {up:?} serve"
                 );
                 // a place short of what the two launches write there reads in five
@@ -1685,7 +1685,7 @@ fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
                     },
                 ] {
                     assert!(
-                        !stream.read_serves(shape, (down, up), short),
+                        !stream.read_serves(super::ReadOrder::Chains, shape, (down, up), short),
                         "{short:?} is short"
                     );
                 }
@@ -1758,6 +1758,7 @@ fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
                 device
                     .run(&[stream
                         .read_down(
+                            super::ReadOrder::Chains,
                             shape,
                             down,
                             write,
@@ -1770,6 +1771,7 @@ fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
                 device
                     .run(&[stream
                         .read_up(
+                            super::ReadOrder::Chains,
                             shape,
                             (down, up),
                             write,
@@ -1802,6 +1804,264 @@ fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
                         .all(|value| value.is_finite()),
                     "{what}: a row of numbers"
                 );
+            }
+        }
+    }
+}
+
+/// **A lone decode row's gated residual read split by branch is its definition bit for bit** (the ADR-0050 amendment of
+/// 2026-12-12): `stream_read_down_by_branch_affine` then `stream_read_up_by_branch_affine` against the write and its norm
+/// (or the plain norm) on the device, the `[down | inject]` product as `test_support::branch_read_down_oracle` defines
+/// it, the mix's scalars on the device, the `up` product as `test_support::branch_read_up_oracle` defines it and the
+/// mixed read on the device: the stream, the block input and the next write's scalars bit for bit, at Qwen4-35B-A3B's
+/// read (four branches of 2,048, a rank of 256: a layer's read with and without the write before it and the final
+/// mixer's) and at three branches of 512 over a rank of 128, under streams from 1e-2 to 30, the steps' pairs `f32` and
+/// `BF16`. Each `[down | inject]` and `up` output lies within 2^-16 of the sum of its terms' sizes of the exact product
+/// (the order's bound), and a place short of the branch sums reads in another order.
+///
+/// **Mutation.** Meet the branch sums in another order, or let a lane take its chunks in blocks of 16: a word moves and
+/// this fails.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn a_lone_rows_read_split_by_branch_is_its_definition_bit_for_bit() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let device = &opened.device;
+    let mut numbers = Numbers(0x5eed_b4a7);
+    let plane = |setting, rows: usize, columns: usize| super::LonePlane {
+        setting,
+        rows: rows as u32,
+        columns: columns as u32,
+    };
+    // the exact product of one row and the sum of its terms' sizes, in f64
+    let exact = |weights: &[u8], setting: AffineResident, row: usize, x: &[f32]| -> (f64, f64) {
+        let steps = x.len() / 128;
+        let (bits, width) = (setting.bits() as usize, setting.header().width());
+        let (mut value, mut size) = (0.0_f64, 0.0_f64);
+        for (column, x) in x.iter().enumerate() {
+            let at = (((row >> 5) * steps + column / 128) * 32 + (row & 31)) * setting.step_bytes();
+            let chunk = (column % 128) / 8;
+            let from = at + setting.header_bytes() + ((chunk % 2) * 8 + chunk / 2) * bits;
+            let packed = weights[from..from + bits]
+                .iter()
+                .rev()
+                .fold(0_u64, |value, byte| value << 8 | u64::from(*byte));
+            let code = ((packed >> ((column % 8) * bits)) & ((1 << bits) - 1)) as f64;
+            let pair = at + 2 * width * ((column % 128) / setting.group());
+            let word = |at: usize| {
+                f64::from(crate::test_support::affine_header_value(
+                    setting,
+                    &weights[at..at + width],
+                ))
+            };
+            let (scale, bias) = (word(pair), word(pair + width));
+            let x = f64::from(*x);
+            value += (scale * code + bias) * x;
+            size += (scale * code * x).abs() + (bias * x).abs();
+        }
+        (value, size)
+    };
+    let near = |what: &str, got: &[f32], weights: &[u8], setting: AffineResident, x: &[f32]| {
+        for (row, got) in got.iter().enumerate() {
+            let (want, size) = exact(weights, setting, row, x);
+            assert!(
+                (f64::from(*got) - want).abs() <= size / 65_536.0,
+                "{what}: row {row} at {got} against {want} (terms {size})"
+            );
+        }
+    };
+    for (hidden, branches, rank) in [(2_048_usize, 4_usize, 256_usize), (512, 3, 128)] {
+        let width = hidden * branches;
+        for (header, (down_bits, down_group), (up_bits, up_group)) in [
+            (AffineScaleEncoding::Bf16, (8, 64), (8, 64)),
+            (AffineScaleEncoding::F32, (8, 64), (8, 128)),
+            (AffineScaleEncoding::Bf16, (4, 32), (6, 64)),
+            (AffineScaleEncoding::F32, (5, 32), (3, 64)),
+        ] {
+            let setting = |bits, group: usize| {
+                let setting = AffineResident::new(bits, group).expect("a setting");
+                if group <= 64 {
+                    setting.with_header(header)
+                } else {
+                    setting
+                }
+            };
+            for size in [1e-2_f32, 1.0, 30.0] {
+                for (injects, write) in [(branches, true), (branches, false), (0, true)] {
+                    let shape = StreamReadShape::new(1, hidden, branches, rank, injects, 1e-6)
+                        .expect("a read");
+                    let (down_setting, up_setting) =
+                        (setting(down_bits, down_group), setting(up_bits, up_group));
+                    let down = plane(down_setting, rank + injects, width);
+                    let up = plane(up_setting, width, rank);
+                    let stride = super::StreamKernels::read_partial_stride(down);
+                    let room = super::ReadRoom {
+                        partials: branches * stride * 4,
+                        inverses: branches * 4,
+                        scalars: branches.max(injects) * 4,
+                    };
+                    let order = super::ReadOrder::Branches;
+                    assert!(
+                        stream.read_serves(order, shape, (down, up), room),
+                        "{down:?} and {up:?} serve"
+                    );
+                    assert!(
+                        !stream.read_serves(
+                            order,
+                            shape,
+                            (down, up),
+                            super::ReadRoom {
+                                partials: room.partials - 4,
+                                ..room
+                            }
+                        ),
+                        "a place short of the branch sums"
+                    );
+                    let down_weights = lone_plane(&mut numbers, down);
+                    let up_weights = lone_plane(&mut numbers, up);
+                    let (down_buffer, up_buffer) =
+                        (upload(device, &down_weights), upload(device, &up_weights));
+                    let mut values = numbers.values(width, size);
+                    values[3] = -0.0;
+                    let output = upload(device, &bytes(&numbers.values(hidden, size)));
+                    let scalars: Vec<f32> = numbers
+                        .values(branches, 1.0)
+                        .iter()
+                        .map(|s| 1.0 + s)
+                        .collect();
+                    let scalars = upload(device, &bytes(&scalars));
+                    let gain: Vec<f32> =
+                        numbers.values(width, 0.3).iter().map(|w| 1.0 + w).collect();
+                    let gain = upload(device, &bytes(&gain));
+                    // the definition: the device's norm, the host's products, the device's mix
+                    let mut want_stream = upload(device, &bytes(&values));
+                    let mut normed = zeroed(device, shape.stream_bytes());
+                    device
+                        .run(&[if write {
+                            stream
+                                .stream_write_norm(
+                                    shape,
+                                    &mut want_stream,
+                                    &output,
+                                    &scalars,
+                                    &gain,
+                                    &mut normed,
+                                    None::<&mut MetalBuffer>,
+                                )
+                                .expect("a write")
+                        } else {
+                            stream
+                                .stream_norm(
+                                    shape,
+                                    &want_stream,
+                                    &gain,
+                                    &mut normed,
+                                    None::<&mut MetalBuffer>,
+                                )
+                                .expect("a norm")
+                        }])
+                        .expect("ran");
+                    let normed_row = floats(&normed, width);
+                    let di = crate::test_support::branch_read_down_oracle(
+                        &down_weights,
+                        rank + injects,
+                        (branches, hidden),
+                        down_setting,
+                        &normed_row,
+                    );
+                    near(
+                        "the [down | inject] product",
+                        &di,
+                        &down_weights,
+                        down_setting,
+                        &normed_row,
+                    );
+                    let di_buffer = upload(device, &bytes(&di));
+                    let mut low = zeroed(device, shape.low_bytes());
+                    let mut want_scalars = upload(device, &vec![0xee_u8; shape.scalar_bytes()]);
+                    device
+                        .run(&[stream
+                            .stream_mix_scalars(shape, &di_buffer, &mut low, &mut want_scalars)
+                            .expect("the mix scalars")])
+                        .expect("ran");
+                    let low_row = floats(&low, rank);
+                    let u = crate::test_support::branch_read_up_oracle(
+                        &up_weights,
+                        width,
+                        rank,
+                        up_setting,
+                        &low_row,
+                    );
+                    near("the up product", &u, &up_weights, up_setting, &low_row);
+                    let u = upload(device, &bytes(&u));
+                    let mut want_mixed = zeroed(device, shape.hidden_bytes());
+                    device
+                        .run(&[stream
+                            .stream_mix_read(shape, &u, &normed, &mut want_mixed)
+                            .expect("the mixed read")])
+                        .expect("ran");
+                    // the two launches
+                    let mut two_stream = upload(device, &bytes(&values));
+                    let mut partials = upload(device, &vec![0xee_u8; branches * stride * 4]);
+                    let mut inverses = upload(device, &vec![0xee_u8; branches * 4]);
+                    let mut two_mixed = upload(device, &vec![0xee_u8; shape.hidden_bytes()]);
+                    let mut two_scalars = upload(device, &vec![0xee_u8; shape.scalar_bytes()]);
+                    device
+                        .run(&[stream
+                            .read_down(
+                                order,
+                                shape,
+                                down,
+                                write,
+                                (&two_stream, &output, &scalars, &gain),
+                                &down_buffer,
+                                (&mut partials, &mut inverses),
+                            )
+                            .expect("the read's first launch")])
+                        .expect("ran");
+                    device
+                        .run(&[stream
+                            .read_up(
+                                order,
+                                shape,
+                                (down, up),
+                                write,
+                                (&output, &scalars, &gain, &partials, &inverses),
+                                &up_buffer,
+                                (&mut two_stream, &mut two_mixed, &mut two_scalars),
+                            )
+                            .expect("the read's second launch")])
+                        .expect("ran");
+                    let what = format!(
+                        "{hidden} x {branches} over {rank}, {down:?} and {up:?}, size {size}, injects {injects}, \
+                         write {write}"
+                    );
+                    assert_eq!(
+                        bits(&floats(&two_stream, width)),
+                        bits(&floats(&want_stream, width)),
+                        "{what}: the stream"
+                    );
+                    assert_eq!(
+                        bits(&floats(&two_mixed, hidden)),
+                        bits(&floats(&want_mixed, hidden)),
+                        "{what}: the block input"
+                    );
+                    assert_eq!(
+                        bits(&floats(&two_scalars, injects)),
+                        bits(&floats(&want_scalars, injects)),
+                        "{what}: the next write's scalars"
+                    );
+                    assert!(
+                        floats(&want_mixed, hidden)
+                            .iter()
+                            .all(|value| value.is_finite()),
+                        "{what}: a row of numbers"
+                    );
+                }
             }
         }
     }

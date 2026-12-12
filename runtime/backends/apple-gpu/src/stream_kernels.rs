@@ -99,6 +99,10 @@ pub(crate) struct StreamKernels {
     /// in its five launches).
     read_down: ByHeader,
     read_up: ByHeader,
+    /// The same read split by branch ([`ReadOrder::Branches`]), one an MLX affine width and group in
+    /// [`affine_expert_index`]'s order; `None` where the pipeline cannot run its [`READ_THREADS`].
+    read_down_by_branch: ByHeader,
+    read_up_by_branch: ByHeader,
     /// A pass of one row's routed block in fewer launches, one an MLX affine width and group in
     /// [`affine_expert_index`]'s order: the route with the routed gate and up products, and the routed down products
     /// with the combine; `None` where the pipeline cannot run its [`ONE_ROW_GATE_UP_THREADS`] (the block runs its
@@ -117,6 +121,26 @@ const READ_SPLIT: usize = LONE_SPLIT;
 /// `READ_MOST_BRANCHES` and `READ_MOST_RANK` in `stream.metal`: the threadgroup arrays' bounds.
 const READ_MOST_BRANCHES: usize = 4;
 const READ_MOST_RANK: usize = 1_024;
+
+/// `READ_BRANCH_ROWS`, `READ_BRANCH_COLUMNS` and `READ_BRANCH_MOST_HIDDEN` in `stream.metal`: the `[down | inject]` rows
+/// a threadgroup of the read split by branch answers (a SIMD group each), the stream columns of every branch a
+/// threadgroup of its second launch answers, and the widest branch its threadgroup holds normed.
+const READ_BRANCH_ROWS: usize = 8;
+const READ_BRANCH_COLUMNS: usize = 8;
+const READ_BRANCH_MOST_HIDDEN: usize = 4_096;
+
+/// **The order a lone decode row's two-launch read sums its products in.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadOrder {
+    /// `vec_decode_affine_lone_row`'s eight chains over the 128-wide steps, the five launches' words
+    /// (`stream_read_down_affine`, `stream_read_up_affine`).
+    Chains,
+    /// **Split by branch** (`stream_read_down_by_branch_affine`, `stream_read_up_by_branch_affine`; the ADR-0050
+    /// amendment of 2026-12-12, oMLX's partition): a `[down | inject]` row's sums one a branch over that branch's columns,
+    /// met in branch order; its bits [`crate::test_support::branch_read_down_oracle`]'s and
+    /// [`crate::test_support::branch_read_up_oracle`]'s, lossy to the chains'.
+    Branches,
+}
 
 /// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
 const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
@@ -373,6 +397,18 @@ impl StreamKernels {
             (gdn_step.max_threads_per_threadgroup() >= GDN_STEP_THREADS).then_some(gdn_step);
         let read_down = affine_family(device, &library, "read_down_affine", Some(READ_THREADS))?;
         let read_up = affine_family(device, &library, "read_up_affine", Some(READ_THREADS))?;
+        let read_down_by_branch = affine_family(
+            device,
+            &library,
+            "read_down_by_branch_affine",
+            Some(READ_THREADS),
+        )?;
+        let read_up_by_branch = affine_family(
+            device,
+            &library,
+            "read_up_by_branch_affine",
+            Some(READ_THREADS),
+        )?;
         let route_gate_up_one_row = affine_family(
             device,
             &library,
@@ -419,6 +455,8 @@ impl StreamKernels {
             gdn_step,
             read_down,
             read_up,
+            read_down_by_branch,
+            read_up_by_branch,
             route_gate_up_one_row,
             down_combine_one_row,
         })
@@ -693,21 +731,34 @@ impl StreamKernels {
         ))
     }
 
-    /// **Whether a lone decode row's read of `shape` runs in two launches** ([`Self::read_down`], [`Self::read_up`])
-    /// over `down` (its `[down | inject]` plane) and `up` on this device: one row, at most four branches of whole
-    /// 32-column blocks, the planes the read's (`rank + injects` rows over the stream, `branches · hidden` rows over the
-    /// rank), at most `8 · 8` steps a down row and a rank the threadgroup holds, and places of `room` that hold what the
-    /// two launches write and read there (the partial sums, the inverses, either place of the scalars). Else the read runs
-    /// its five launches.
+    /// **Whether a lone decode row's read of `shape` runs in two launches in `order`** ([`Self::read_down`],
+    /// [`Self::read_up`]) over `down` (its `[down | inject]` plane) and `up` on this device: one row, at most four
+    /// branches of whole 32-column blocks, the planes the read's (`rank + injects` rows over the stream,
+    /// `branches · hidden` rows over the rank), a rank the threadgroup holds, in [`ReadOrder::Chains`] at most `8 · 8`
+    /// steps a down row and in [`ReadOrder::Branches`] a branch of at most `READ_BRANCH_MOST_HIDDEN` columns, and places
+    /// of `room` that hold what the two launches write and read there (the partial sums, the inverses, either place of
+    /// the scalars). Else the read runs its five launches.
     pub(crate) fn read_serves(
         &self,
+        order: ReadOrder,
         shape: StreamReadShape,
         (down, up): (LonePlane, LonePlane),
         room: ReadRoom,
     ) -> bool {
         let width = shape.branches() * shape.hidden();
         let scalars = shape.write_scalar_bytes().max(shape.scalar_bytes());
-        room.partials >= READ_SPLIT * Self::read_partial_stride(down) * 4
+        let (by_order, pipelines) = match order {
+            ReadOrder::Chains => (
+                down.steps()
+                    .is_ok_and(|steps| steps as usize <= READ_SPLIT * READ_SPLIT),
+                (&self.read_down, &self.read_up),
+            ),
+            ReadOrder::Branches => (
+                shape.hidden() <= READ_BRANCH_MOST_HIDDEN && down.steps().is_ok(),
+                (&self.read_down_by_branch, &self.read_up_by_branch),
+            ),
+        };
+        room.partials >= Self::read_partial_sums(order, shape) * Self::read_partial_stride(down) * 4
             && room.inverses >= shape.branches() * 4
             && room.scalars >= scalars
             && shape.rows() == 1
@@ -715,15 +766,21 @@ impl StreamKernels {
             && shape.hidden().is_multiple_of(SIMD_WIDTH)
             && down.columns as usize == width
             && down.rows as usize == shape.rank() + shape.injects()
-            && down
-                .steps()
-                .is_ok_and(|steps| steps as usize <= READ_SPLIT * READ_SPLIT)
+            && by_order
             && up.rows as usize == width
             && up.columns as usize == shape.rank()
             && shape.rank() <= READ_MOST_RANK
             && up.steps().is_ok()
-            && down.index(&self.read_down).is_ok()
-            && up.index(&self.read_up).is_ok()
+            && down.index(pipelines.0).is_ok()
+            && up.index(pipelines.1).is_ok()
+    }
+
+    /// The partial sums a `[down | inject]` row of a read in `order` leaves: its chains, or its branches.
+    pub(crate) fn read_partial_sums(order: ReadOrder, shape: StreamReadShape) -> usize {
+        match order {
+            ReadOrder::Chains => READ_SPLIT,
+            ReadOrder::Branches => shape.branches(),
+        }
     }
 
     /// The partials' row stride of a read over `down`: its whole 32-row groups.
@@ -731,14 +788,16 @@ impl StreamKernels {
         down.groups() as usize * 32
     }
 
-    /// **A lone decode row's read, its first launch** (`stream_read_down_affine`): with `write`, the block's write
-    /// `R_b + y · s_b` (`scalars` the previous read's) taken as values, never stored; each branch's norm of them as
-    /// [`Self::stream_write_norm`] takes it ([`Self::stream_norm`]'s without `write`); and the `[down | inject]` product
-    /// of the normed row as `vec_decode_affine_lone_row` sums it, its eight partial sums a row (`partials[g][row]`,
-    /// [`Self::read_partial_stride`] apart), and the branches' inverses.
+    /// **A lone decode row's read, its first launch** (`stream_read_down_affine`, or `stream_read_down_by_branch_affine`
+    /// in [`ReadOrder::Branches`]): with `write`, the block's write `R_b + y · s_b` (`scalars` the previous read's) taken
+    /// as values, never stored; each branch's norm of them as [`Self::stream_write_norm`] takes it
+    /// ([`Self::stream_norm`]'s without `write`); and the `[down | inject]` product of the normed row, its partial sums
+    /// a row ([`Self::read_partial_sums`]: the chains `vec_decode_affine_lone_row` sums, or the branches;
+    /// `partials[g][row]`, [`Self::read_partial_stride`] apart), and the branches' inverses.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_down<'a>(
         &'a self,
+        order: ReadOrder,
         shape: StreamReadShape,
         plane: LonePlane,
         write: bool,
@@ -751,9 +810,13 @@ impl StreamKernels {
         weights: impl KernelInput<'a>,
         (partials, inverses): (impl KernelOutput<'a>, impl KernelOutput<'a>),
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let pipeline = plane.index(&self.read_down)?;
+        let pipeline = plane.index(match order {
+            ReadOrder::Chains => &self.read_down,
+            ReadOrder::Branches => &self.read_down_by_branch,
+        })?;
         let steps = plane.steps()?;
         let stride = Self::read_partial_stride(plane);
+        let sums = Self::read_partial_sums(order, shape);
         at_least("stream", stream.byte_len(), shape.stream_bytes())?;
         at_least("gain", gain.byte_len(), shape.gain_bytes())?;
         if write {
@@ -761,8 +824,16 @@ impl StreamKernels {
             at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
         }
         at_least("weights", weights.byte_len(), plane.weight_bytes())?;
-        at_least("partials", partials.byte_len(), READ_SPLIT * stride * 4)?;
+        at_least("partials", partials.byte_len(), sums * stride * 4)?;
         at_least("inverses", inverses.byte_len(), shape.branches() * 4)?;
+        let grid = match order {
+            ReadOrder::Chains => [plane.groups() as usize, READ_SPLIT, 1],
+            ReadOrder::Branches => [
+                (plane.rows as usize).div_ceil(READ_BRANCH_ROWS),
+                shape.branches(),
+                1,
+            ],
+        };
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -784,19 +855,21 @@ impl StreamKernels {
                     crate::kernels::affine_header(plane.setting),
                 ])),
             ],
-            [plane.groups() as usize, READ_SPLIT, 1],
+            grid,
             [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
         ))
     }
 
-    /// **A lone decode row's read, its second launch** (`stream_read_up_affine`): each `[down | inject]` row from
-    /// [`Self::read_down`]'s partials, the mix's activations and the next write's scalars (`next_scalars`) as
-    /// [`Self::stream_mix_scalars`] writes them, the `up` product as `vec_decode_affine_lone_row` sums it, and the block
+    /// **A lone decode row's read, its second launch** (`stream_read_up_affine`, or `stream_read_up_by_branch_affine`
+    /// in [`ReadOrder::Branches`]): each `[down | inject]` row from [`Self::read_down`]'s partials met in order, the
+    /// mix's activations and the next write's scalars (`next_scalars`) as [`Self::stream_mix_scalars`] writes them, the
+    /// `up` product (as `vec_decode_affine_lone_row` sums it, or its chunks' terms in increasing order), and the block
     /// input as [`Self::stream_mix_read`] writes it over the normed stream; with `write`, the stream's write stored. The
     /// down plane names the partials' stride.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_up<'a>(
         &'a self,
+        order: ReadOrder,
         shape: StreamReadShape,
         (down, plane): (LonePlane, LonePlane),
         write: bool,
@@ -814,18 +887,26 @@ impl StreamKernels {
             impl KernelOutput<'a>,
         ),
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let pipeline = plane.index(&self.read_up)?;
+        let pipeline = plane.index(match order {
+            ReadOrder::Chains => &self.read_up,
+            ReadOrder::Branches => &self.read_up_by_branch,
+        })?;
         let steps = plane.steps()?;
         let stride = Self::read_partial_stride(down);
+        let sums = Self::read_partial_sums(order, shape);
         at_least("stream", stream.byte_len(), shape.stream_bytes())?;
         at_least("gain", gain.byte_len(), shape.gain_bytes())?;
         if write {
             at_least("output", output.byte_len(), shape.hidden_bytes())?;
             at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
         }
-        at_least("partials", partials.byte_len(), READ_SPLIT * stride * 4)?;
+        at_least("partials", partials.byte_len(), sums * stride * 4)?;
         at_least("inverses", inverses.byte_len(), shape.branches() * 4)?;
         at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+        let columns = match order {
+            ReadOrder::Chains => SIMD_WIDTH,
+            ReadOrder::Branches => READ_BRANCH_COLUMNS,
+        };
         at_least("mixed", mixed.byte_len(), shape.hidden_bytes())?;
         at_least(
             "next_scalars",
@@ -855,7 +936,7 @@ impl StreamKernels {
                     crate::kernels::affine_header(plane.setting),
                 ])),
             ],
-            [shape.hidden() / SIMD_WIDTH, 1, 1],
+            [shape.hidden() / columns, 1, 1],
             [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
         ))
     }

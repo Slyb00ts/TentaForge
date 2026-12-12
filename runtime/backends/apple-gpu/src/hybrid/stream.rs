@@ -36,7 +36,7 @@ use crate::shape::{
     GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing,
     RotaryShape,
 };
-use crate::stream_kernels::{LonePlane, StreamKernels};
+use crate::stream_kernels::{LonePlane, ReadOrder, StreamKernels};
 use crate::stream_pass_shape::{
     MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
     QSA_TURNS, QsaShape, STREAM_ROW_WORDS, StreamRows, StreamSeatRun, qsa_turns,
@@ -1691,8 +1691,9 @@ impl HybridEngine {
             ) && !lone;
             this.half_given.set(false);
             let half_slot = slot(HALF);
-            // **A lone decode row's reads in two launches each** (`stream_read_down_affine`, `stream_read_up_affine`, the
-            // five launches' words): where every read of the pass takes them, each read's norm and the block's write
+            // **A lone decode row's reads in two launches each** (split by branch, `stream_read_down_by_branch_affine` and
+            // `stream_read_up_by_branch_affine`, or in the chains' five launches' words, `stream_read_down_affine` and
+            // `stream_read_up_affine`): where every read of the pass takes them, each read's norm and the block's write
             // before it ride the read (the write stands pending from the block's end to the next read), the partial
             // sums in `NORMED`, the inverses in `DI`, and the reads' write scalars alternate between `SCALARS` and `LOW`
             let read_planes =
@@ -1709,16 +1710,26 @@ impl HybridEngine {
                 inverses: sizes[DI],
                 scalars: sizes[SCALARS].min(sizes[LOW]),
             };
-            let read_serves = |read: StreamRead, shape: StreamReadShape| {
+            let read_serves = |order, read: StreamRead, shape: StreamReadShape| {
                 read_planes(read, shape.injects())
-                    .is_some_and(|planes| sk.read_serves(shape, planes, room))
+                    .is_some_and(|planes| sk.read_serves(order, shape, planes, room))
             };
-            let two_launch_reads = lone
-                && segment.is_none()
-                && parts.layers.iter().all(|layer| {
-                    read_serves(layer.attn, read_shape) && read_serves(layer.ffn, read_shape)
+            let every_read_serves = |order| {
+                parts.layers.iter().all(|layer| {
+                    read_serves(order, layer.attn, read_shape)
+                        && read_serves(order, layer.ffn, read_shape)
+                }) && read_serves(order, parts.final_mix, final_shape)
+            };
+            // **the order of a lone row's reads** (role 23): split by branch where every read of the pass takes it (the
+            // ADR-0050 amendment of 2026-12-12), else the chains' five launches' words in two where they serve
+            let read_order = (lone && segment.is_none())
+                .then(|| {
+                    [ReadOrder::Branches, ReadOrder::Chains]
+                        .into_iter()
+                        .find(|order| every_read_serves(*order))
                 })
-                && read_serves(parts.final_mix, final_shape);
+                .flatten();
+            let two_launch_reads = read_order.is_some();
             // the block's write not yet taken by a read, and the place of the last read's scalars
             let mut pending_write = false;
             let mut scalars_at = slot(SCALARS);
@@ -1750,7 +1761,7 @@ impl HybridEngine {
                 ($read:expr, $shape:expr, $injects:expr) => {{
                     let read: StreamRead = $read;
                     let shape: StreamReadShape = $shape;
-                    if two_launch_reads {
+                    if let Some(order) = read_order {
                         let (down, up) = read_planes(read, $injects).ok_or_else(|| {
                             malformed("a read of two launches lost its lone planes".to_owned())
                         })?;
@@ -1780,6 +1791,7 @@ impl HybridEngine {
                             let ([stream, y, scalars], [partials, inverses]) =
                                 set.slots([stream, y, earlier], [partials, inverses])?;
                             sk.read_down(
+                                order,
                                 shape,
                                 down,
                                 write,
@@ -1795,6 +1807,7 @@ impl HybridEngine {
                                     [stream, mixed, next],
                                 )?;
                             sk.read_up(
+                                order,
                                 shape,
                                 (down, up),
                                 write,
