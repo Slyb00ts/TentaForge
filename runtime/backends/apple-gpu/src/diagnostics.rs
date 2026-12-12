@@ -45,6 +45,9 @@ pub struct AppleDiagnostics {
     /// the means of every 128 are printed (`tenta apple step-clock ...`): the split of a decode step between the device,
     /// the gaps and the host.
     pub step_clock: bool,
+    /// **`apple-keep-warm`**: the keep-warm (`crate::keep_warm`) and the residency set say when they start, and the
+    /// keep-warm when it starts ticking and when it rests. Reports only; both run without it.
+    pub keep_warm: bool,
 }
 
 #[cfg(all(

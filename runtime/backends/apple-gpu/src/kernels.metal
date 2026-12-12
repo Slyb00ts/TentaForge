@@ -3245,6 +3245,133 @@ kernel void causal_conv_silu_f32(device const float *input [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
+// gdn_prework_f32: a Gated DeltaNet layer's prework in one launch (oMLX's `gdn_prefill_prework`): the causal convolution
+// through SiLU of `causal_conv_silu_f32` and, for the first `normed_heads` heads of every row (the query and key heads),
+// the division by its length of `l2_norm_f32`, with both kernels' expressions in both kernels' orders, so every word is
+// theirs one after the other. One SIMD group answers one head of `width` channels (a lane its channels lane, lane + 32,
+// ...) over CONV_TOKEN_BLOCK consecutive tokens: a token's l2 norm sums its lane's squares in that order and then across
+// the SIMD group, as `l2_norm_f32`'s SIMD group of the row does. As there, the group of a head's first block alone reads
+// the history and, after its reads, writes the new one.
+// ---------------------------------------------------------------------------------------------
+
+struct PreworkParams {
+    uint tokens;
+    uint channels;
+    uint kernel_size;
+    uint width;
+    uint normed_heads;
+    float epsilon;
+};
+
+// The body for TAPS taps and COLUMNS of a lane's columns, both known at compile time, so the window and the weights stay
+// in registers (a runtime count indexes the arrays in memory).
+template <uint TAPS, uint COLUMNS>
+static void gdn_prework_body(device const float *input, device const float *weight, device float *history,
+                             device float *output, constant PreworkParams &params, uint head, uint first,
+                             uint lane) {
+    const uint channels = params.channels;
+    const bool normed = head < params.normed_heads;
+    float window[COLUMNS][TAPS];
+    float taps_of[COLUMNS][TAPS];
+    for (uint k = 0; k < COLUMNS; ++k) {
+        const uint channel = head * params.width + k * 32 + lane;
+        for (uint tap = 0; tap < TAPS; ++tap) {
+            taps_of[k][tap] = weight[ulong(channel) * TAPS + tap];
+        }
+        for (uint tap = 0; tap + 1 < TAPS; ++tap) {
+            const uint behind = TAPS - 1 - tap;
+            window[k][tap] = first >= behind ? input[ulong(first - behind) * channels + channel]
+                                             : history[ulong(tap + first) * channels + channel];
+        }
+    }
+    const uint last = min(first + CONV_TOKEN_BLOCK, params.tokens);
+    for (uint token = first; token < last; ++token) {
+        float value[COLUMNS];
+        for (uint k = 0; k < COLUMNS; ++k) {
+            window[k][TAPS - 1] = input[ulong(token) * channels + head * params.width + k * 32 + lane];
+        }
+        for (uint k = 0; k < COLUMNS; ++k) {
+            float sum = 0.0f;
+            for (uint tap = 0; tap < TAPS; ++tap) {
+                sum += window[k][tap] * taps_of[k][tap];
+            }
+            value[k] = sum * (1.0f / (1.0f + exp(-sum)));
+            for (uint tap = 0; tap + 1 < TAPS; ++tap) {
+                window[k][tap] = window[k][tap + 1];
+            }
+        }
+        if (normed) {
+            float sum = 0.0f;
+            for (uint k = 0; k < COLUMNS; ++k) {
+                sum += value[k] * value[k];
+            }
+            sum = simd_sum(sum);
+            const float root = sqrt(sum);
+            float scale = 1.0f / (root < params.epsilon ? params.epsilon : root);  // a NaN stays NaN
+            for (uint k = 0; k < COLUMNS; ++k) {
+                value[k] *= scale;
+            }
+        }
+        for (uint k = 0; k < COLUMNS; ++k) {
+            output[ulong(token) * channels + head * params.width + k * 32 + lane] = value[k];
+        }
+    }
+    if (first != 0) {
+        return;
+    }
+    for (uint k = 0; k < COLUMNS; ++k) {
+        const uint channel = head * params.width + k * 32 + lane;
+        for (uint tap = 0; tap + 1 < TAPS; ++tap) {
+            const uint behind = TAPS - 1 - tap;
+            history[ulong(tap) * channels + channel] =
+                params.tokens >= behind ? input[ulong(params.tokens - behind) * channels + channel]
+                                        : window[k][tap];
+        }
+    }
+}
+
+template <uint TAPS>
+static void gdn_prework_columns(device const float *input, device const float *weight, device float *history,
+                                device float *output, constant PreworkParams &params, uint head, uint first,
+                                uint lane) {
+    switch (params.width / 32) {
+    case 1: gdn_prework_body<TAPS, 1>(input, weight, history, output, params, head, first, lane); break;
+    case 2: gdn_prework_body<TAPS, 2>(input, weight, history, output, params, head, first, lane); break;
+    case 3: gdn_prework_body<TAPS, 3>(input, weight, history, output, params, head, first, lane); break;
+    default: gdn_prework_body<TAPS, 4>(input, weight, history, output, params, head, first, lane); break;
+    }
+}
+
+kernel void gdn_prework_f32(device const float *input [[buffer(0)]],
+                            device const float *weight [[buffer(1)]],
+                            device float *history [[buffer(2)]],
+                            device float *output [[buffer(3)]],
+                            constant PreworkParams &params [[buffer(4)]],
+                            uint group_index [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simd_group [[simdgroup_index_in_threadgroup]],
+                            uint simd_groups [[simdgroups_per_threadgroup]]) {
+    const uint heads = params.channels / params.width;
+    const uint blocks = (params.tokens + CONV_TOKEN_BLOCK - 1) / CONV_TOKEN_BLOCK;
+    const uint item = group_index * simd_groups + simd_group;
+    if (item >= heads * blocks) {
+        return;
+    }
+    // neighbouring SIMD groups take neighbouring heads of one block: one token's row is read together
+    const uint head = item % heads;
+    const uint first = (item / heads) * CONV_TOKEN_BLOCK;
+    switch (params.kernel_size) {
+    case 2: gdn_prework_columns<2>(input, weight, history, output, params, head, first, lane); break;
+    case 3: gdn_prework_columns<3>(input, weight, history, output, params, head, first, lane); break;
+    case 4: gdn_prework_columns<4>(input, weight, history, output, params, head, first, lane); break;
+    case 5: gdn_prework_columns<5>(input, weight, history, output, params, head, first, lane); break;
+    case 6: gdn_prework_columns<6>(input, weight, history, output, params, head, first, lane); break;
+    case 7: gdn_prework_columns<7>(input, weight, history, output, params, head, first, lane); break;
+    default: gdn_prework_columns<8>(input, weight, history, output, params, head, first, lane); break;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // gated_delta_f32: the Qwen gated delta rule over `tokens` steps, every value head at once.
 //
 // mixed [token][channels] holds, per token, the query block (key_heads x width), the key block

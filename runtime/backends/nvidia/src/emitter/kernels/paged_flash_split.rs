@@ -456,6 +456,7 @@ impl PromptTile {
 
     /// The query heads a block holds: a launch's heads are a whole number of them, and its grid's first extent is
     /// its heads over this.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     #[must_use]
     pub const fn heads(self) -> u32 {
         match self {
@@ -466,6 +467,7 @@ impl PromptTile {
 
     /// `group` heads (a launch's, [`prompt_head_group`]) cut down to a whole number of the tile's heads, at least one
     /// tile's: [`prompt_runs`] sizes a run so that one tile's heads of its records fit a launch.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     #[must_use]
     pub const fn head_group(self, group: u32) -> u32 {
         let whole = group / self.heads();
@@ -1138,6 +1140,7 @@ pub fn paged_flash_prompt_split_e4m3(
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn paged_flash_prompt_split_selected_f16(
     target: Target,
     head_dim: u32,

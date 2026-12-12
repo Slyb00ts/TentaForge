@@ -749,6 +749,197 @@ mod metal {
     // SAFETY: see `Device`.
     unsafe impl Sync for MtlQueue {}
 
+    /// **`id<MTLResidencySet>`: the device's buffers kept resident between passes** (macOS 15 / iOS 18), as MLX's
+    /// allocator keeps its own (`mlx/backend/metal/resident.cpp`): every buffer is added as it is made and removed as it
+    /// drops, both committed together (`Self::commit_pending`) before the next command buffer opens, before the next
+    /// buffer is made (so a dropped buffer's pages leave the device's count before the room is read) and as the device's
+    /// opening closes, its residency requested again after an addition, and the
+    /// set attached to every queue of the device ([`MtlQueue::add_residency_set`]). Without it the first command buffer
+    /// after the device rested maps the whole footprint again (`evidence/TF-P02-140/apple-gpu-keep-warm-20261212.md`).
+    /// The set holds at most `capacity` bytes (the device's recommended working set); a buffer past it is left out.
+    pub(crate) struct MtlResidencySet {
+        set: Object,
+        capacity: u64,
+        /// What is not yet committed and the bytes the set holds; every message to the set is sent under it.
+        held: std::sync::Mutex<Held>,
+    }
+
+    /// A [`MtlResidencySet`]'s changes not yet committed and the bytes it holds.
+    #[derive(Default)]
+    struct Held {
+        added: bool,
+        removed: bool,
+        bytes: u64,
+    }
+
+    // SAFETY: the set is changed only under `held`, which orders every message to it; Metal's residency set is safe to
+    // commit and attach from any thread.
+    unsafe impl Send for MtlResidencySet {}
+    // SAFETY: as above.
+    unsafe impl Sync for MtlResidencySet {}
+
+    /// One buffer's place in a [`MtlResidencySet`]: removed when it drops, the removal committed with the set's next
+    /// changes ([`MtlResidencySet::commit_pending`]). It holds its own retain of the buffer, so the buffer outlives its
+    /// place in the set whatever order the two drop in.
+    pub(crate) struct ResidentEntry {
+        set: std::sync::Arc<MtlResidencySet>,
+        allocation: Object,
+        bytes: u64,
+    }
+
+    // SAFETY: the entry's only message, its removal, is sent under the set's lock; the retain it holds is of a buffer,
+    // which is thread-safe (`MtlBuffer`).
+    unsafe impl Send for ResidentEntry {}
+    // SAFETY: as above; a shared entry answers nothing.
+    unsafe impl Sync for ResidentEntry {}
+
+    /// The allocations `MTLResidencySetDescriptor`'s initial capacity names: what a served model's buffers come to.
+    const RESIDENCY_INITIAL_ALLOCATIONS: usize = 1024;
+
+    impl MtlDevice {
+        /// A residency set of this device holding at most `capacity` bytes, or `None` where the system has none.
+        pub(crate) fn new_residency_set(&self, capacity: u64) -> Option<MtlResidencySet> {
+            let _pool = Pool::push();
+            if !responds(self.0.raw(), c"newResidencySetWithDescriptor:error:") {
+                return None;
+            }
+            let descriptor_class = class(c"MTLResidencySetDescriptor")?;
+            // SAFETY: `+new` answers an owned descriptor; `-setInitialCapacity:` takes `NSUInteger`.
+            let descriptor = unsafe { Object::owned(send(descriptor_class, c"new", ())) }?;
+            // SAFETY: as above.
+            unsafe {
+                send::<_, ()>(
+                    descriptor.raw(),
+                    c"setInitialCapacity:",
+                    (RESIDENCY_INITIAL_ALLOCATIONS,),
+                );
+            }
+            let mut error: RawId = ptr::null_mut();
+            // SAFETY: answered, as just asked; takes the descriptor and an error out-pointer and answers an owned set or
+            // nil (the autoreleased error then drains with the pool).
+            let set = unsafe {
+                Object::owned(send(
+                    self.0.raw(),
+                    c"newResidencySetWithDescriptor:error:",
+                    (descriptor.raw(), &raw mut error),
+                ))
+            }?;
+            Some(MtlResidencySet {
+                set,
+                capacity,
+                held: std::sync::Mutex::new(Held::default()),
+            })
+        }
+    }
+
+    impl MtlQueue {
+        /// **Attaches `set` to the queue**: every command buffer of the queue keeps the set's allocations resident.
+        /// Answers whether the queue took it (a system without residency sets does not).
+        pub(crate) fn add_residency_set(&self, set: &MtlResidencySet) -> bool {
+            if !responds(self.0.raw(), c"addResidencySet:") {
+                return false;
+            }
+            let _held = set.held();
+            // SAFETY: answered, as just asked; takes an `id<MTLResidencySet>` and answers nothing. Sent under the set's
+            // lock, as every message that reaches the set.
+            unsafe { send::<_, ()>(self.0.raw(), c"addResidencySet:", (set.set.raw(),)) };
+            true
+        }
+    }
+
+    impl MtlResidencySet {
+        fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+            self.held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// **Adds `buffer` to the set** (committed at the next [`Self::commit_pending`]); `None`, and nothing added,
+        /// where the set would pass its capacity.
+        pub(crate) fn add(
+            self: &std::sync::Arc<Self>,
+            buffer: &MtlBuffer,
+        ) -> Option<ResidentEntry> {
+            let bytes = buffer.allocated_bytes() as u64;
+            let mut held = self.held();
+            if held.bytes.saturating_add(bytes) > self.capacity {
+                return None;
+            }
+            // SAFETY: the buffer is live; this takes one more retain of it, released by the entry.
+            let allocation = unsafe { Object::retained(buffer.0.raw()) }?;
+            // SAFETY: `-addAllocation:` takes an `id<MTLAllocation>` (a buffer is one) and answers nothing.
+            unsafe { send::<_, ()>(self.set.raw(), c"addAllocation:", (allocation.raw(),)) };
+            held.added = true;
+            held.bytes += bytes;
+            Some(ResidentEntry {
+                set: std::sync::Arc::clone(self),
+                allocation,
+                bytes,
+            })
+        }
+
+        /// **Commits the additions and removals since the last commit, and requests the set's residency again after an
+        /// addition**; nothing where none is pending. Called before a command buffer opens, before a buffer is made and
+        /// as an opening of the device closes.
+        pub(crate) fn commit_pending(&self) {
+            let mut held = self.held();
+            if !held.added && !held.removed {
+                return;
+            }
+            let _pool = Pool::push();
+            // SAFETY: `-commit` and `-requestResidency` take no arguments and answer nothing.
+            unsafe {
+                send::<_, ()>(self.set.raw(), c"commit", ());
+                if held.added {
+                    send::<_, ()>(self.set.raw(), c"requestResidency", ());
+                }
+            }
+            held.added = false;
+            held.removed = false;
+        }
+
+        /// **Commits the set's changes where a removal is among them**, its residency requested at the next
+        /// [`Self::commit_pending`]: before a buffer is made, so a dropped buffer's pages leave the device's count
+        /// before the room is read, while a burst of new buffers commits nothing.
+        pub(crate) fn commit_removals(&self) {
+            let mut held = self.held();
+            if !held.removed {
+                return;
+            }
+            let _pool = Pool::push();
+            // SAFETY: `-commit` takes no arguments and answers nothing.
+            unsafe { send::<_, ()>(self.set.raw(), c"commit", ()) };
+            held.removed = false;
+        }
+
+        /// **Requests the set's residency again** (the keep-warm's tick, `crate::keep_warm`): what the system let go while
+        /// the device rested is made resident before the next real work.
+        pub(crate) fn request_residency(&self) {
+            let _held = self.held();
+            let _pool = Pool::push();
+            // SAFETY: `-requestResidency` takes no arguments and answers nothing.
+            unsafe { send::<_, ()>(self.set.raw(), c"requestResidency", ()) };
+        }
+    }
+
+    impl Drop for ResidentEntry {
+        fn drop(&mut self) {
+            let mut held = self.set.held();
+            let _pool = Pool::push();
+            // SAFETY: `-removeAllocation:` takes an allocation of the set and answers nothing. The removal is committed
+            // with the set's next changes, not one commit a buffer.
+            unsafe {
+                send::<_, ()>(
+                    self.set.set.raw(),
+                    c"removeAllocation:",
+                    (self.allocation.raw(),),
+                );
+            }
+            held.removed = true;
+            held.bytes = held.bytes.saturating_sub(self.bytes);
+        }
+    }
+
     /// `id<MTLBuffer>` in shared storage.
     pub(crate) struct MtlBuffer(Object);
 

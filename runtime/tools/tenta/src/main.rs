@@ -254,7 +254,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
   --decode-precision <p>  `exact`, `fp8` (the vocabulary head read from its MXFP4 copy, each
                      slice's sixteen largest logits recomputed on the BF16 head) or `fp8-exchange`
                      (that, and a card pair's verify partials crossing the bus as E4M3; one card
-                     runs `fp8`). An FP8 decode head needs a drafter
+                     runs `fp8`). An FP8 decode head needs a drafter. `q8-copy` (NVIDIA, Gemma 4
+                     on one card): every 16-bit matrix of the release, the layers' and the head,
+                     read from a Q8_0 copy made at load; lossy, never a default
   --decode-activation-precision <p>  `exact`, `fp8` or `q8`. `q8` (the CPU's decoders): a decode token's
                      products and the vocabulary head read activations quantised to Q8 blocks against the
                      weights' integer codes, as the CPU's prompt does (the qwen35 hybrid decoder; a decoder
@@ -562,6 +564,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                        (the CPU's hybrid engine prints its row too, below)
                      step-clock  every command buffer's device span, the device idle before it and
                        the host time, as means of every 128
+                     apple-keep-warm  the keep-warm and the residency set say when they start,
+                       tick and rest (both run without it)
                      dump-features=<dir>  the hybrid engine writes the target's f32 residuals after
                        the DSpine target layers (1, 16, 31, 46, 61) of every pass, each request
                        pass by pass into <dir>/<n>, for the DSpine oracle (no comma in <dir>; no
@@ -21588,6 +21592,14 @@ fn precision_of(
         takes,
         arguments.backend.fp8_is_the_cache_alone(),
     )?;
+    // the operator's `--decode-precision q8-copy` is NVIDIA's dense Gemma 4 program's on one card (the owner's word of
+    // 2026-12-12): refused by name anywhere else, before any load
+    precision::q8_copy_refusal(
+        &resolved,
+        backend::weight_copy_listed(arguments.backend),
+        !arguments.tensor_span && arguments.member.is_none() && arguments.devices.len() <= 1,
+        &classes,
+    )?;
     // **Gemma 4 31B's FP8 cache on a tensor group is its backend's** (ADR-0050 amendment of 2026-12-07; ADR-0049
     // amendment of 2026-12-07, the group's FP8 cache): AMD's ranks cut it as one card does; elsewhere a group's ranks cut
     // the half-precision cache, so the model's own FP8 default is not asked there and the pool is priced as it is cut (a
@@ -21715,10 +21727,13 @@ fn precision_of(
             precision::insert_in_role_order(&mut plan, entry);
         }
         // a release's 16-bit matrices are read from a `Q8_0` copy made at load where a row of the table lists its layout on
-        // this target (the owner, 2026-12-12; ADR-0050 amendment of 2026-12-12), and the operator's exact decode keeps them
+        // this target (the owner, 2026-12-12; ADR-0050 amendment of 2026-12-12), and the operator's exact decode keeps them;
+        // the operator's `--decode-precision q8-copy` asks the whole copy whatever the table names
         if !all_encoders
-            && let Some(scope) = backend::weight_copy_scope(arguments.backend, &classes)
-            && let Some(entry) = precision::weight_copy_entry(&resolved, scope)
+            && let Some(entry) = precision::weight_copy_entry(
+                &resolved,
+                backend::weight_copy_scope(arguments.backend, &classes),
+            )
         {
             precision::insert_in_role_order(&mut plan, entry);
         }

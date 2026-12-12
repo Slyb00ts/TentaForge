@@ -46,6 +46,11 @@ pub(crate) enum Decode {
     Fp8,
     /// That, and a tensor-parallel pair's verify partials crossing the bus as E4M3.
     Fp8Exchange,
+    /// **Every 16-bit matrix of the release read from a `Q8_0` copy made at load** (`--decode-precision q8-copy`, the
+    /// owner's word of 2026-12-12, ADR-0050 amendment of 2026-12-12): plan role 26 `weight-copy` REQUIRED over the layers'
+    /// matrices and the head, the head role itself native. Lossy (the guard's bar is missed: 0.33 to 0.84 against 0.108)
+    /// and never a default; refused by name off one NVIDIA card serving Gemma 4 ([`q8_copy_refusal`]).
+    Q8Copy,
 }
 
 /// The key and value cache.
@@ -251,7 +256,8 @@ impl Options {
                     "exact" => Decode::Exact,
                     "fp8" => Decode::Fp8,
                     "fp8-exchange" => Decode::Fp8Exchange,
-                    _ => return Err(unknown("exact, fp8, fp8-exchange")),
+                    "q8-copy" => Decode::Q8Copy,
+                    _ => return Err(unknown("exact, fp8, fp8-exchange, q8-copy")),
                 });
             }
             "--kv-cache" => {
@@ -570,29 +576,79 @@ pub(crate) fn lone_decode_row_entry(resolved: &Resolved) -> Option<Role> {
 /// **The `weight-copy` entry of a load whose classes a row of `backend::WEIGHT_COPY_ROWS` lists** (role 26; the owner's
 /// decision of 2026-12-12, ADR-0050 amendment of 2026-12-12): PREFERRED, `Q8_0` blocks copied from `BF16` over `scope`, so
 /// the release's 16-bit matrices in that scope are read from a `Q8_0` copy made at load, unless the operator wrote the
-/// exact decode (`--decode-precision exact` or `--precision exact`), which keeps the release's own matrices. The caller
-/// asks it only where the table names a scope, and inserts the answer in role order.
+/// exact decode (`--decode-precision exact` or `--precision exact`), which keeps the release's own matrices. `table` is
+/// the scope the table names for the load (`None` where it names none).
+///
+/// The operator's `--decode-precision q8-copy` (the owner's word of 2026-12-12) asks the copy whatever the table says:
+/// REQUIRED, over the layers' matrices and the head, so a backend that does not compute it refuses it by name. The
+/// caller inserts the answer in role order.
 #[must_use]
-pub(crate) fn weight_copy_entry(resolved: &Resolved, scope: u64) -> Option<Role> {
-    (resolved.decode != (Decode::Exact, Chooser::Option) && scope != 0).then(|| {
-        Role::request(
-            role::WEIGHT_COPY,
-            Role::PREFERRED,
-            tenta_serving::plugin::PLAN_Q8_BLOCKS,
-            [u64::from(tenta_serving::plugin::PLAN_BF16), scope, 0, 0],
+pub(crate) fn weight_copy_entry(resolved: &Resolved, table: Option<u64>) -> Option<Role> {
+    let (requirement, scope) = if resolved.decode.0 == Decode::Q8Copy {
+        (
+            Role::REQUIRED,
+            role::WEIGHT_COPY_LAYER_MATRICES | role::WEIGHT_COPY_HEAD,
         )
-    })
+    } else if resolved.decode == (Decode::Exact, Chooser::Option) {
+        return None;
+    } else {
+        (Role::PREFERRED, table.filter(|scope| *scope != 0)?)
+    };
+    Some(Role::request(
+        role::WEIGHT_COPY,
+        requirement,
+        tenta_serving::plugin::PLAN_Q8_BLOCKS,
+        [u64::from(tenta_serving::plugin::PLAN_BF16), scope, 0, 0],
+    ))
 }
 
-/// **The `weight_copy=` word of a run's precision line**: `q8` where the plan asks the load-time `Q8_0` copy, `native`
-/// where it does not.
+/// **The `weight_copy=` word of a run's precision line**: `q8` where the plan asks the load-time `Q8_0` copy of the head
+/// alone, `q8-layers` where it asks the layers' matrices too, `native` where it asks none.
 #[must_use]
 pub(crate) fn weight_copy_word(plan: &[Role]) -> &'static str {
-    if plan.iter().any(|entry| entry.role == role::WEIGHT_COPY) {
-        "q8"
-    } else {
-        "native"
+    match plan.iter().find(|entry| entry.role == role::WEIGHT_COPY) {
+        Some(entry) if entry.parameters[1] & role::WEIGHT_COPY_LAYER_MATRICES != 0 => "q8-layers",
+        Some(_) => "q8",
+        None => "native",
     }
+}
+
+/// **Refuses the written `--decode-precision q8-copy` where it is not computed, by name** (the owner's word of
+/// 2026-12-12): the copy is NVIDIA's dense Gemma 4 program's on one card, on a target a row of
+/// `backend::WEIGHT_COPY_ROWS` names (`listed`: the backend and its target have a row; `one_card` no span, no member and
+/// at most one device), so another backend or target, another family, a tensor group or a span over cards is refused
+/// before any load rather than served without it. A release that keeps no `BF16` layer matrix is refused by the backend
+/// at its load.
+///
+/// # Errors
+///
+/// The part that is not one NVIDIA card serving Gemma 4.
+pub(crate) fn q8_copy_refusal(
+    resolved: &Resolved,
+    listed: bool,
+    one_card: bool,
+    models: &[ModelClass],
+) -> Result<(), String> {
+    if resolved.decode.0 != Decode::Q8Copy {
+        return Ok(());
+    }
+    let what = if !listed {
+        "this backend and target read no load-time Q8_0 copy (a row of the weight copy's table names NVIDIA's sm121a \
+         alone)"
+    } else if !one_card {
+        "a model spanned over cards or a tensor group's member reads no Q8_0 copy (one card alone does)"
+    } else if models.is_empty()
+        || models
+            .iter()
+            .any(|model| model.family != tenta_serving::ModelFamily::Gemma4Text)
+    {
+        "only a Gemma 4 text model's dense program reads a Q8_0 copy"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "--decode-precision q8-copy: {what}; serve without it (--decode-precision exact keeps the release's own matrices)"
+    ))
 }
 
 /// **The default `delta-rule-product` entry** (role 25, ADR-0050 amendment of 2026-12-10): PREFERRED and `NATIVE`, so a
@@ -683,7 +739,8 @@ pub(crate) fn plan_of(
     } else {
         Role::NATIVE
     };
-    let head = if resolved.decode.0 == Decode::Exact {
+    // the written `Q8_0` copy reads its head from the copy (role 26), never the MXFP4 head
+    let head = if matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy) {
         Role::NATIVE
     } else {
         MXFP4
@@ -1318,12 +1375,18 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
     };
     let head = of(role::VOCABULARY_HEAD);
     let exchange = of(role::TENSOR_PARALLEL_EXCHANGE);
+    // the layers' `Q8_0` copy honoured (role 26, the operator's `q8-copy`): not the exact path, and the line says so; the
+    // head's copy alone is the measured default that holds the bar and stays `exact` here
+    let layers_copied = of(role::WEIGHT_COPY).is_some_and(|entry| {
+        entry.honoured() && entry.parameters[1] & role::WEIGHT_COPY_LAYER_MATRICES != 0
+    });
     let decode = match (
         head.is_some_and(|entry| entry.encoding == MXFP4),
         exchange.is_some_and(|entry| entry.encoding == FP8_E4M3),
     ) {
         (true, true) => "fp8-exchange",
         (true, false) => "fp8",
+        _ if layers_copied => "q8-copy",
         _ => "exact",
     };
     let kv_cache = if of(role::KV_CACHE_KEY).is_some_and(|entry| entry.encoding == FP8_E4M3) {
@@ -1370,8 +1433,11 @@ pub(crate) fn served_mixed_plan(plan: Option<&[Role]>) -> ServedMixedPlan {
         |plan| {
             let effective = effective_of(plan);
             ServedMixedPlan {
+                // the layers' `Q8_0` copy (`q8-copy`) is lossy and a function of each row alone, in every row count
+                // (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`): a decode row beside a prompt is its
+                // bits alone, which is all the mixed-round proof reads
                 exact_compute: effective.prompt.0 == "exact"
-                    && effective.decode.0 == "exact"
+                    && matches!(effective.decode.0, "exact" | "q8-copy")
                     && effective.decode_activation != "q8",
                 kv_cache: effective.kv_cache,
                 offered_word: plan
@@ -1549,6 +1615,7 @@ impl Decode {
             Self::Exact => "exact",
             Self::Fp8 => "fp8",
             Self::Fp8Exchange => "fp8-exchange",
+            Self::Q8Copy => "q8-copy",
         }
     }
 }
@@ -1803,7 +1870,11 @@ pub(crate) fn resolve(
                 .to_owned(),
         );
     }
-    if cache_alone && (resolved.prompt.0 != Prompt::Exact || resolved.decode.0 != Decode::Exact) {
+    // the written `Q8_0` copy is no FP8 part: a backend whose FP8 is the cache alone (NVIDIA) is the one that computes it
+    if cache_alone
+        && (resolved.prompt.0 != Prompt::Exact
+            || !matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy))
+    {
         return Err("this backend computes the FP8 (E4M3) key/value cache alone: \
              --prompt-precision and --decode-precision fp8 are options of the amd and apple-gpu backends; \
              use --kv-cache fp8 or --precision fp8"
@@ -1818,7 +1889,7 @@ pub(crate) fn resolve(
     }
     // **a written FP8 prompt narrows the W4A4 model's products, or a class's that declares it where its backend computes
     // it** (Gemma 4 31B on AMD, ADR-0016 amendment of 2026-12-07); the FP8 decode parts narrow MXFP4 activations alone
-    let narrows_products = resolved.decode.0 != Decode::Exact
+    let narrows_products = matches!(resolved.decode.0, Decode::Fp8 | Decode::Fp8Exchange)
         || resolved.decode_activation == Some(DecodeActivationFormat::Fp8);
     if resolved.prompt.0 == Prompt::Fp8
         && let Some(model) = models.iter().find(|model| !model.takes_fp8_prompt())
@@ -2368,6 +2439,9 @@ pub(crate) fn side_load_plan<'a>(
             // a decoder's integer decode (`Q8` blocks, the CPU's word) names a decode pass these models do not have, and
             // a model with one product would read it as that product's
             || (no_cache && entry.role == role::DECODE_ACTIVATION && entry.encoding == Q8_BLOCKS)
+            // the load-time `Q8_0` copy (role 26) is the decoder's: a tower, a speech model or a voice copies nothing, and
+            // a backend that honours the entry by its spelling would answer it for a load that holds no such matrix
+            || entry.role == role::WEIGHT_COPY
     };
     if !plan.iter().any(dropped) {
         return std::borrow::Cow::Borrowed(plan);
@@ -5154,7 +5228,7 @@ mod tests {
     #[test]
     fn the_weight_copy_is_asked_unless_the_exact_decode_was_written() {
         let plain = resolve(&Options::default(), &[DENSE], true, false).expect("auto");
-        let entry = weight_copy_entry(&plain, 3).expect("asked");
+        let entry = weight_copy_entry(&plain, Some(role::WEIGHT_COPY_HEAD)).expect("asked");
         assert_eq!(
             (
                 entry.role,
@@ -5166,18 +5240,97 @@ mod tests {
                 role::WEIGHT_COPY,
                 Role::PREFERRED,
                 tenta_serving::plugin::PLAN_Q8_BLOCKS,
-                [u64::from(tenta_serving::plugin::PLAN_BF16), 3, 0, 0]
+                [
+                    u64::from(tenta_serving::plugin::PLAN_BF16),
+                    role::WEIGHT_COPY_HEAD,
+                    0,
+                    0
+                ]
             )
         );
         assert_eq!(weight_copy_word(&[entry]), "q8");
         assert_eq!(weight_copy_word(&[]), "native");
-        assert_eq!(weight_copy_entry(&plain, 0), None);
+        assert_eq!(weight_copy_entry(&plain, Some(0)), None);
+        assert_eq!(weight_copy_entry(&plain, None), None);
         for words in [
             &[("--decode-precision", "exact")][..],
             &[("--precision", "exact")][..],
         ] {
             let exact = resolve(&options(words).unwrap(), &[DENSE], true, false).expect("exact");
-            assert_eq!(weight_copy_entry(&exact, 3), None, "{words:?}");
+            assert_eq!(weight_copy_entry(&exact, Some(3)), None, "{words:?}");
         }
+    }
+
+    /// **The written `--decode-precision q8-copy` asks the whole copy, REQUIRED, with the head role native** (the owner's
+    /// word of 2026-12-12, ADR-0050 amendment of 2026-12-12): the parser reads the word, NVIDIA's cache-alone resolution
+    /// admits it, the plan's head stays native (no MXFP4 head), role 26 is REQUIRED over the layers and the head whatever the
+    /// table names (none, or the head alone), the line says `q8-layers` and the effective plan's decode `q8-copy` once it
+    /// is honoured; it is lossy (`mixed`). It is refused by name off NVIDIA, on more than one card and for a family other
+    /// than Gemma 4, and nothing is refused where it was not written.
+    ///
+    /// **Mutation.** Ask it PREFERRED, keep the table's scope, read the MXFP4 head for it, let a span or another family
+    /// through, turn mixed rounds off under it, or send it to a side load: this fails.
+    #[test]
+    fn the_written_q8_copy_asks_the_whole_copy_and_is_refused_where_it_is_not_computed() {
+        use crate::backend::release_classes::GEMMA4_31B_Q40 as GEMMA4;
+        let words = options(&[("--decode-precision", "q8-copy")]).expect("a word");
+        let written = resolve(&words, &[GEMMA4], true, true).expect("cache-alone admits it");
+        assert_eq!(written.decode, (Decode::Q8Copy, Chooser::Option));
+        assert_eq!(written.summary(), "mixed");
+        let whole = role::WEIGHT_COPY_LAYER_MATRICES | role::WEIGHT_COPY_HEAD;
+        for table in [None, Some(role::WEIGHT_COPY_HEAD)] {
+            let entry = weight_copy_entry(&written, table).expect("asked");
+            assert_eq!(
+                (entry.requirement, entry.parameters[1]),
+                (Role::REQUIRED, whole),
+                "{table:?}"
+            );
+            assert_eq!(weight_copy_word(&[entry]), "q8-layers");
+        }
+        let plan = plan_of(&written, pass_of(&written, None), false, false);
+        let head = plan
+            .iter()
+            .find(|entry| entry.role == role::VOCABULARY_HEAD)
+            .expect("a head");
+        assert_eq!(head.encoding, Role::NATIVE);
+        let mut honoured = weight_copy_entry(&written, None).expect("asked");
+        honoured.reason = Role::REASON_HONOURED;
+        assert_eq!(effective_of(&[honoured]).decode.0, "q8-copy");
+        let head_alone = Role {
+            parameters: [
+                u64::from(tenta_serving::plugin::PLAN_BF16),
+                role::WEIGHT_COPY_HEAD,
+                0,
+                0,
+            ],
+            ..honoured
+        };
+        assert_eq!(effective_of(&[head_alone]).decode.0, "exact");
+        assert_eq!(q8_copy_refusal(&written, true, true, &[GEMMA4]), Ok(()));
+        for (nvidia, one_card, models, names) in [
+            (false, true, &[GEMMA4][..], "this backend and target"),
+            (true, false, &[GEMMA4][..], "spanned over cards"),
+            (true, true, &[DENSE][..], "Gemma 4"),
+            (true, true, &[][..], "Gemma 4"),
+        ] {
+            let refused = q8_copy_refusal(&written, nvidia, one_card, models).expect_err("refused");
+            assert!(
+                refused.contains("q8-copy") && refused.contains(names),
+                "{refused}"
+            );
+        }
+        let plain = resolve(&Options::default(), &[DENSE], true, true).expect("auto");
+        assert_eq!(q8_copy_refusal(&plain, false, false, &[DENSE]), Ok(()));
+        assert!(options(&[("--decode-precision", "q8")]).is_err());
+        // a copied row is its own bits beside a prompt: the mixed-round proof admits the word
+        assert!(served_mixed_plan(Some(&[honoured])).exact_compute);
+        // a side load (a tower) asks no copy, the default's nor the word's
+        let asked = [honoured];
+        let side = side_load_plan(
+            &asked,
+            tenta_serving::vision_artifact::VISION_PROFILE,
+            false,
+        );
+        assert!(side.iter().all(|entry| entry.role != role::WEIGHT_COPY));
     }
 }

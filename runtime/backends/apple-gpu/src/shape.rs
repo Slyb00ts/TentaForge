@@ -1655,6 +1655,74 @@ impl ConvShape {
     }
 }
 
+/// **A Gated DeltaNet layer's prework in one launch** (`gdn_prework_f32`): the convolution of [`ConvShape`] and the l2
+/// norm of [`L2NormShape`] over the first `normed_heads` heads of `width` channels of every row. The heads are whole
+/// SIMD rows of at most [`MAX_PREWORK_WIDTH`] channels; any other shape runs the two kernels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreworkShape {
+    conv: ConvShape,
+    width: u32,
+    normed_heads: u32,
+    epsilon: f32,
+}
+
+/// The widest head the fused prework holds in a lane's registers (`PREWORK_MAX_COLUMNS` lanes' columns of 32).
+pub const MAX_PREWORK_WIDTH: u32 = 128;
+
+impl PreworkShape {
+    pub fn new(
+        conv: ConvShape,
+        width: u32,
+        normed_heads: u32,
+        epsilon: f32,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("gdn_prework_f32");
+        if width == 0 || !width.is_multiple_of(32) || width > MAX_PREWORK_WIDTH {
+            return Err(refuse(format!(
+                "a head of {width} channels is not a whole number of SIMD rows up to {MAX_PREWORK_WIDTH}"
+            )));
+        }
+        if !conv.channels.is_multiple_of(width) || normed_heads > conv.channels / width {
+            return Err(refuse(format!(
+                "{} channels are not whole heads of {width} with {normed_heads} of them normed",
+                conv.channels
+            )));
+        }
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(refuse(format!(
+                "epsilon {epsilon} is not a positive finite number"
+            )));
+        }
+        Ok(Self {
+            conv,
+            width,
+            normed_heads,
+            epsilon,
+        })
+    }
+
+    pub const fn conv(self) -> ConvShape {
+        self.conv
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn normed_heads(self) -> u32 {
+        self.normed_heads
+    }
+
+    pub const fn epsilon(self) -> f32 {
+        self.epsilon
+    }
+
+    /// The SIMD groups of a launch: one a head and block of tokens.
+    pub const fn items(self, token_block: u32) -> usize {
+        (self.conv.channels / self.width) as usize * self.conv.tokens.div_ceil(token_block) as usize
+    }
+}
+
 /// The widest recurrence head: four threads per value column, each holding up to 32 of its rows in
 /// registers (`DELTA_SPLIT` and `DELTA_MAX_ROWS` in the source). Qwen's heads are 128 wide. Holding
 /// 64 rows a thread, for heads up to 256, measured 2.2 times slower at decode on the M4, so wider

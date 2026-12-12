@@ -56,8 +56,8 @@ use crate::platform::{ImageCall, Pick};
 use crate::refusal::{AppleHandleKind, AppleRefusal, AppleResult};
 use crate::shape::{
     AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape,
-    GatherShape, GemmShape, GemvShape, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing,
-    RotaryShape,
+    GatherShape, GemmShape, GemvShape, L2NormShape, PagedAppendShape, PreworkShape, RmsNormShape,
+    RotaryPairing, RotaryShape,
 };
 use tenta_pool_runtime::weights::StreamStep;
 use tenta_schedule::image_rows::ImageCursor;
@@ -3670,6 +3670,9 @@ impl HybridEngine {
                 )?;
                 let l2 = L2NormShape::new(rows * 2 * key_heads, state, this.epsilon)?
                     .grouped(2 * key_heads, narrow(channels, "channels")?)?;
+                // the convolution and the l2 norms in one launch where the heads are whole SIMD rows
+                // (`gdn_prework_f32`, the two kernels' words)
+                let prework = PreworkShape::new(conv, state, 2 * key_heads, this.epsilon).ok();
                 let delta = DeltaShape::new(
                     rows,
                     key_heads,
@@ -3697,12 +3700,21 @@ impl HybridEngine {
                             conv_weight,
                             widths.channels() * widths.conv_kernel,
                         )?;
-                        kernels.causal_conv_silu_f32(conv, input, weight, history, output)
+                        match prework {
+                            Some(prework) => {
+                                kernels.gdn_prework_f32(prework, input, weight, history, output)
+                            }
+                            None => {
+                                kernels.causal_conv_silu_f32(conv, input, weight, history, output)
+                            }
+                        }
                     })?;
-                    batch.encode(move |set| {
-                        let ([], [values]) = set.slots([], [convolved_slot])?;
-                        kernels.l2_norm_f32(l2, values)
-                    })?;
+                    if prework.is_none() {
+                        batch.encode(move |set| {
+                            let ([], [values]) = set.slots([], [convolved_slot])?;
+                            kernels.l2_norm_f32(l2, values)
+                        })?;
+                    }
                     batch.encode(move |set| {
                         let ([input, alpha, beta], [state, output]) =
                             set.slots([convolved_slot, saves + 1, saves + 2], [state, delta_slot])?;
@@ -4302,6 +4314,8 @@ impl HybridEngine {
         struct RecurrenceRun {
             conv: ConvShape,
             l2: L2NormShape,
+            /// The convolution and the l2 norms in one launch, where the heads are whole SIMD rows.
+            prework: Option<PreworkShape>,
             delta: DeltaShape,
         }
         let recurrent = if widths.value_heads == 0 {
@@ -4313,12 +4327,14 @@ impl HybridEngine {
             let mut per_run = Vec::with_capacity(infos.len());
             for info in &infos {
                 let run_rows = narrow(info.count, "tokens")?;
+                let conv = ConvShape::new(
+                    run_rows,
+                    narrow(widths.channels(), "channels")?,
+                    narrow(widths.conv_kernel, "taps")?,
+                )?;
                 per_run.push(RecurrenceRun {
-                    conv: ConvShape::new(
-                        run_rows,
-                        narrow(widths.channels(), "channels")?,
-                        narrow(widths.conv_kernel, "taps")?,
-                    )?,
+                    conv,
+                    prework: PreworkShape::new(conv, state, 2 * key_heads, epsilon).ok(),
                     l2: L2NormShape::new(run_rows * 2 * key_heads, state, epsilon)?
                         .grouped(2 * key_heads, narrow(widths.channels(), "channels")?)?,
                     delta: DeltaShape::new(
@@ -4897,7 +4913,7 @@ impl HybridEngine {
                         for (run, info) in infos.iter().enumerate() {
                             let planned = &per_run[run];
                             let window_slot = place_slot(run, window);
-                            let conv_shape = planned.conv;
+                            let (conv_shape, prework) = (planned.conv, planned.prework);
                             let (at, length) =
                                 (info.offset * channel_row, info.count * channel_row);
                             encode_grouped!(batch, first_dispatch, |set| {
@@ -4910,13 +4926,21 @@ impl HybridEngine {
                                     conv_weight,
                                     widths.channels() * widths.conv_kernel,
                                 )?;
-                                kernels.causal_conv_silu_f32(
-                                    conv_shape, input, weight, history, output,
-                                )
+                                match prework {
+                                    Some(prework) => kernels
+                                        .gdn_prework_f32(prework, input, weight, history, output),
+                                    None => kernels.causal_conv_silu_f32(
+                                        conv_shape, input, weight, history, output,
+                                    ),
+                                }
                             });
                         }
                         let mut first_dispatch = true;
-                        for (run, info) in infos.iter().enumerate() {
+                        for (run, info) in infos
+                            .iter()
+                            .enumerate()
+                            .filter(|(run, _)| per_run[*run].prework.is_none())
+                        {
                             let l2 = per_run[run].l2;
                             let (at, length) =
                                 (info.offset * channel_row, info.count * channel_row);

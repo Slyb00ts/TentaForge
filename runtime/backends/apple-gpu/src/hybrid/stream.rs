@@ -33,8 +33,8 @@ use crate::platform::Pick;
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{
     AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape, GatherShape,
-    GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing,
-    RotaryShape,
+    GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, PreworkShape, RmsNormShape,
+    RotaryPairing, RotaryShape,
 };
 use crate::stream_kernels::{LonePlane, StreamKernels};
 use crate::stream_pass_shape::{
@@ -1726,21 +1726,28 @@ impl HybridEngine {
             // `mix_read_fuses`): the norms keep each (row, branch)'s inverse in `LOW` beside the half copy, no `f32`
             // normed rows, and each read makes its normed values again from the stream (`gemm_affine_mix_read_stream`,
             // the same words). A pass cut at its layers keeps the normed rows its segments hand on, and folds each read
-            // over them.
+            // over them. No `f32` normed rows are written under the fold, so every read's `[down | inject]` product must
+            // read the half copy the norm writes (`product_reads_half`), not only the first layer's that `norm_half` asks.
             let fold_stream = {
                 let mut folds = !two_launch_reads && norm_half && segment.is_none();
-                for layer in &parts.layers {
-                    for read in [layer.attn, layer.ffn] {
-                        folds = folds
-                            && this
-                                .mix_read_fuses(lone, read.up, width, rows, read_shape)?
-                                .is_some();
-                    }
+                let reads = parts
+                    .layers
+                    .iter()
+                    .flat_map(|layer| [(layer.attn, read_shape), (layer.ffn, read_shape)])
+                    .chain([(parts.final_mix, final_shape)]);
+                for (read, shape) in reads {
+                    folds = folds
+                        && this.product_reads_half(
+                            lone,
+                            read.down_inject,
+                            rank + shape.injects(),
+                            rows,
+                        )
+                        && this
+                            .mix_read_fuses(lone, read.up, width, rows, shape)?
+                            .is_some();
                 }
                 folds
-                    && this
-                        .mix_read_fuses(lone, parts.final_mix.up, width, rows, final_shape)?
-                        .is_some()
             };
             let inverses_slot = slot(LOW);
             // the block's write not yet taken by a read, and the place of the last read's scalars
@@ -2382,6 +2389,11 @@ impl HybridEngine {
                             save_rows!(mixed, saves, channel_row);
                             save_rows!(alpha, saves + 1, gate_row);
                             save_rows!(beta, saves + 2, gate_row);
+                            // **the convolution and the query and key heads' l2 norms in one launch** where the heads
+                            // are whole SIMD rows (`gdn_prework_f32`, the two kernels' words), else the two launches
+                            let (state_width, normed_heads) =
+                                (narrow(state, "state")?, narrow(2 * key_heads, "key heads")?);
+                            let mut fused_prework = true;
                             let mut first_dispatch = true;
                             for (run, info) in infos.iter().enumerate() {
                                 let run_rows = narrow(info.count, "tokens")?;
@@ -2390,23 +2402,37 @@ impl HybridEngine {
                                     narrow(channels, "channels")?,
                                     narrow(taps, "taps")?,
                                 )?;
+                                let prework = PreworkShape::new(
+                                    conv_shape,
+                                    state_width,
+                                    normed_heads,
+                                    epsilon,
+                                )
+                                .ok();
+                                fused_prework &= prework.is_some();
                                 let window_slot = place_slot(run, window)?;
                                 let (at, length) =
                                     (info.offset * channel_row, info.count * channel_row);
                                 encode_grouped!(batch, first_dispatch, |set| {
                                     let ([input], [history, output]) =
                                         set.slots([mixed], [window_slot, convolved])?;
-                                    kernels.causal_conv_silu_f32(
-                                        conv_shape,
+                                    let (input, weight, output) = (
                                         MetalView::new(input, at, length)?,
                                         vector_view(vectors, conv_weight, channels * taps)?,
-                                        history,
                                         MetalViewMut::new(output, at, length)?,
-                                    )
+                                    );
+                                    match prework {
+                                        Some(prework) => kernels.gdn_prework_f32(
+                                            prework, input, weight, history, output,
+                                        ),
+                                        None => kernels.causal_conv_silu_f32(
+                                            conv_shape, input, weight, history, output,
+                                        ),
+                                    }
                                 });
                             }
                             let mut first_dispatch = true;
-                            for info in &infos {
+                            for info in infos.iter().filter(|_| !fused_prework) {
                                 let l2 = L2NormShape::new(
                                     narrow(info.count * 2 * key_heads, "l2 rows")?,
                                     narrow(state, "state")?,
@@ -3691,7 +3717,9 @@ impl HybridEngine {
 
     /// **Whether [`Self::stream_product`] reads `plane`'s input as a half copy on this pass** (the decode tile or the
     /// prompt product on the matrix units; not the lone road, the int8 product or an MXFP4 plane's quantized copy): the
-    /// kernel before it then writes that copy itself and gives it (`half_given`), the bits `f32_to_f16` gives.
+    /// kernel before it then writes that copy itself and gives it (`half_given`), the bits `f32_to_f16` gives. The
+    /// producers that ask it (the norms, the gates, the shared expert) therefore write their half copy on a decode-tile
+    /// pass too (several decode rows, a verify, a prompt chunk under the matrix units' floor), not only on a prompt pass.
     pub(super) fn product_reads_half(
         &self,
         lone: bool,

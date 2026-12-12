@@ -405,6 +405,57 @@ struct Gemma4LaneBuffers {
     origins_cut: DeviceBuffer,
 }
 
+impl Gemma4Layer {
+    /// **Every matrix of the layer**, the products' own: the query, output and feed-forward matrices, the per-layer
+    /// input's gate and projection, the key and the value where the layer holds its own.
+    fn matrices(&self) -> Vec<&Gemma4Matrix> {
+        let mut matrices = vec![&self.query, &self.output, &self.gate, &self.up, &self.down];
+        if let Some((gate, projection, _)) = &self.per_layer_input {
+            matrices.extend([gate, projection]);
+        }
+        if let Some((key, value, _)) = &self.key_value {
+            matrices.push(key);
+            matrices.extend(value);
+        }
+        matrices
+    }
+}
+
+impl Gemma4Part {
+    /// **The scopes of plan role 26 this program reads from a load-time `Q8_0` copy**: what the load copied, never what the
+    /// plan asked (a release that keeps no `BF16` layer matrix copies none of the layers' scope, a table that is not
+    /// `BF16` no head).
+    pub(super) fn copied_scope(&self) -> u64 {
+        let layers = self.layers.iter().any(|layer| {
+            layer
+                .matrices()
+                .iter()
+                .any(|matrix| matches!(matrix.weights, MatrixWeights::Q8Copy { .. }))
+        });
+        let head = if self.head_copy.is_some() {
+            WEIGHT_COPY_HEAD
+        } else {
+            0
+        };
+        head | if layers {
+            WEIGHT_COPY_LAYER_MATRICES
+        } else {
+            0
+        }
+    }
+}
+
+impl DenseEngine {
+    /// **The scopes of plan role 26 the engine's program copied at its load** ([`Gemma4Part::copied_scope`]), zero for a
+    /// program that copies nothing.
+    pub(crate) fn weight_copied(&self) -> u64 {
+        match &self.program {
+            DenseProgram::Gemma4(gemma) => gemma.copied_scope(),
+            _ => 0,
+        }
+    }
+}
+
 /// **Gemma 4's own part of a dense engine** ([`DenseProgram::Gemma4`]).
 pub(super) struct Gemma4Part {
     /// The pool's figures the engine's shared roads read: a lane's slot (a pool pair) a "layer", one key/value head of
@@ -1156,62 +1207,14 @@ impl Gemma4Part {
             ],
             stream,
         )?;
-        let slices = k_slices::k_slices(self.kernels.target, k, n);
-        let operands = |out| {
-            vec![
-                Arg::Ptr(codes),
-                Arg::Ptr(scales),
-                Arg::View(&x_codes),
-                Arg::View(&x_scales),
-                out,
-            ]
-        };
-        if m > crate::stream::SLICED_DECODE_ROWS {
-            let c = q8_gemm::tiled_stages_launch_config(
-                k,
-                n,
-                m,
-                copy_tiled_stages(self.kernels.target),
-            )
-            .ok_or("a Q8_0 tile launch")?;
-            let mut args = operands(Arg::View(&into));
-            args.extend([
-                Arg::U32(k),
-                Arg::U32(n),
-                Arg::U32(m),
-                Arg::U32(k / 64 / slices),
-            ]);
-            return launch(&kernels.tiled, c, &args, stream);
-        }
-        if slices == 1 {
-            let c = q8_gemm::decode_launch_config(k, n, m, n).ok_or("a Q8_0 decode launch")?;
-            let mut args = operands(Arg::View(&into));
-            args.extend([
-                Arg::View(&into),
-                Arg::U32(k),
-                Arg::U32(n),
-                Arg::U32(m),
-                Arg::U32(n),
-            ]);
-            return launch(&kernels.decode, c, &args, stream);
-        }
-        if u64::from(slices) * u64::from(n) * u64::from(m) * 4 > b.records.len() as u64 {
-            return Err("a Q8_0 product's slices past the step's records".into());
-        }
-        let c = q8_gemm::sliced_launch_config(k, n, m, 1, slices).ok_or("a Q8_0 sliced launch")?;
-        let mut args = operands(Arg::Ptr(&b.records));
-        args.extend([Arg::U32(k), Arg::U32(n), Arg::U32(m)]);
-        launch(&kernels.sliced, c, &args, stream)?;
-        let c = k_slices::sum_launch_config(n * m).ok_or("a slices' sum launch")?;
-        launch(
-            &kernels.sum,
-            c,
-            &[
-                Arg::Ptr(&b.records),
-                Arg::View(&into),
-                Arg::U32(n * m),
-                Arg::U32(slices),
-            ],
+        copy_launches(
+            kernels,
+            self.kernels.target,
+            (codes, scales),
+            (&x_codes, &x_scales),
+            &into,
+            &b.records,
+            (k, n, m),
             stream,
         )
     }
@@ -1544,6 +1547,77 @@ impl<'a> LaneRows<'a> {
 }
 
 /// Queues `function` at `config` on `stream`.
+/// **The products of a load-time `Q8_0` copy over its quantised rows** (plan role 26; `Gemma4Part::copy_product`'s route):
+/// past [`crate::stream::SLICED_DECODE_ROWS`] rows the tile, else the decode product where [`k_slices::k_slices`] does not
+/// cut the contraction and the sliced product with its planes summed in order where it does: every choice a function of the
+/// matrix's shape and the row count alone, and every one a row's own bits
+/// (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`).
+#[allow(clippy::too_many_arguments)]
+fn copy_launches(
+    kernels: &CopyKernels,
+    target: Target,
+    (codes, scales): (&DeviceBuffer, &DeviceBuffer),
+    (x_codes, x_scales): (&DeviceView<'_>, &DeviceView<'_>),
+    into: &DeviceView<'_>,
+    records: &DeviceBuffer,
+    (k, n, m): (u32, u32, u32),
+    stream: &Stream,
+) -> R<()> {
+    let slices = k_slices::k_slices(target, k, n);
+    let operands = |out| {
+        vec![
+            Arg::Ptr(codes),
+            Arg::Ptr(scales),
+            Arg::View(x_codes),
+            Arg::View(x_scales),
+            out,
+        ]
+    };
+    if m > crate::stream::SLICED_DECODE_ROWS {
+        let c = q8_gemm::tiled_stages_launch_config(k, n, m, copy_tiled_stages(target))
+            .ok_or("a Q8_0 tile launch")?;
+        let mut args = operands(Arg::View(into));
+        args.extend([
+            Arg::U32(k),
+            Arg::U32(n),
+            Arg::U32(m),
+            Arg::U32(k / 64 / slices),
+        ]);
+        return launch(&kernels.tiled, c, &args, stream);
+    }
+    if slices == 1 {
+        let c = q8_gemm::decode_launch_config(k, n, m, n).ok_or("a Q8_0 decode launch")?;
+        let mut args = operands(Arg::View(into));
+        args.extend([
+            Arg::View(into),
+            Arg::U32(k),
+            Arg::U32(n),
+            Arg::U32(m),
+            Arg::U32(n),
+        ]);
+        return launch(&kernels.decode, c, &args, stream);
+    }
+    if u64::from(slices) * u64::from(n) * u64::from(m) * 4 > records.len() as u64 {
+        return Err("a Q8_0 product's slices past the step's records".into());
+    }
+    let c = q8_gemm::sliced_launch_config(k, n, m, 1, slices).ok_or("a Q8_0 sliced launch")?;
+    let mut args = operands(Arg::Ptr(records));
+    args.extend([Arg::U32(k), Arg::U32(n), Arg::U32(m)]);
+    launch(&kernels.sliced, c, &args, stream)?;
+    let c = k_slices::sum_launch_config(n * m).ok_or("a slices' sum launch")?;
+    launch(
+        &kernels.sum,
+        c,
+        &[
+            Arg::Ptr(records),
+            Arg::View(into),
+            Arg::U32(n * m),
+            Arg::U32(slices),
+        ],
+        stream,
+    )
+}
+
 fn launch(function: &Function, config: LaunchConfig, args: &[Arg<'_>], stream: &Stream) -> R<()> {
     function.launch(
         config.grid,
@@ -3781,21 +3855,7 @@ impl Gemma4Kernels {
         let mut gemv = BTreeMap::new();
         let mut all = Vec::new();
         for layer in layers {
-            let mut matrices = vec![
-                &layer.query,
-                &layer.output,
-                &layer.gate,
-                &layer.up,
-                &layer.down,
-            ];
-            if let Some((gate, projection, _)) = &layer.per_layer_input {
-                matrices.extend([gate, projection]);
-            }
-            if let Some((key, value, _)) = &layer.key_value {
-                matrices.push(key);
-                matrices.extend(value);
-            }
-            all.extend(matrices);
+            all.extend(layer.matrices());
         }
         // an MLX release's affine per-layer projection and table run the program's affine builds
         let mut table_bits = None;
@@ -4607,6 +4667,139 @@ impl Gemma4LaneBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A copied matrix's product is a row's own bits alone and in every row count** (plan role 26 over the layers' scope,
+    /// `--decode-precision q8-copy`; CLAUDE.md's batch invariance): [`copy_launches`] takes the decode or the sliced product
+    /// with its planes summed in order for 1 to [`crate::stream::SLICED_DECODE_ROWS`] rows and the tile past them, and every
+    /// row of a pass of 1 to 8, 9, 64 and 129 rows answers the bits that row answers alone. The shapes are Gemma 4 31B's
+    /// attention products (the queries, the keys, the values and the output over its 5,376 columns), each quantised by the
+    /// copy's own quantiser from `f32` rows of a few hundredths to a few units.
+    ///
+    /// **Mutation caught:** a slice count or a tile chosen by the pass's rows rather than the matrix's shape, the sliced
+    /// planes summed in another order, the tile's stage count read from the rows.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn a_copied_rows_product_is_its_own_alone_and_in_every_row_count() {
+        let card = crate::driver::Driver::load()
+            .expect("driver")
+            .open(0)
+            .expect("card 0");
+        let t = target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let mut load =
+            |kernel| load_kernel(&card, e(kernel).expect("built"), &mut keep).expect("loaded");
+        let kernels = CopyKernels {
+            quantize: load(q8_gemm::q8_quantize_f32(t)),
+            decode: load(q8_gemm::q8_gemm_s8_decode_f16_scales(t)),
+            sliced: load(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, 1)),
+            tiled: load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(
+                t,
+                copy_tiled_stages(t),
+            )),
+            sum: load(k_slices::sum_slices(t)),
+        };
+        let stream = card
+            .create_stream(crate::driver::StreamKind::blocking())
+            .expect("a stream");
+        let up = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len().max(16)).expect("alloc");
+            buffer.write(bytes).expect("write");
+            buffer
+        };
+        let read = |buffer: &DeviceBuffer, len: usize| {
+            let mut bytes = vec![0_u8; len];
+            buffer.read(&mut bytes).expect("read");
+            bytes
+        };
+        let mut seed = 0x51ce_d0c0_9e37_79b9_u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const MOST: u32 = 129;
+        for (k, n) in [
+            (5376_u32, 8192_u32),
+            (5376, 4096),
+            (8192, 5376),
+            (5376, 2048),
+        ] {
+            let codes: Vec<u8> = (0..n * k).map(|_| noise() as u8).collect();
+            // finite block scales of the copy's size (a row's largest value over 127, in half)
+            let scales: Vec<u8> = (0..n * k / 32)
+                .flat_map(|_| {
+                    // a normal half of 2^-13 to 2^-9: exponent fields 2 to 5, any mantissa
+                    ((((2 + noise() % 4) << 10) | (noise() % 1024)) as u16).to_le_bytes()
+                })
+                .collect();
+            let (codes, scales) = (up(&codes), up(&scales));
+            let rows: Vec<f32> = (0..MOST * k)
+                .map(|_| ((noise() % 20_001) as f32 - 10_000.0) * 3e-4)
+                .collect();
+            let x = up(&rows
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>());
+            let slices = k_slices::k_slices(t, k, n);
+            let records = card
+                .alloc((slices * n * MOST * 4) as usize)
+                .expect("records");
+            let x_codes = card.alloc((MOST * k) as usize).expect("codes");
+            let x_scales = card.alloc((MOST * k / 32 * 4) as usize).expect("scales");
+            let out = card.alloc((MOST * n * 4) as usize).expect("out");
+            // the rows `from..from + m` through the copy's quantiser and products; their outputs' bytes
+            let run = |from: u32, m: u32| {
+                out.fill(0x5a).unwrap();
+                let rows = rows_view(&x, k * 4, from, m).unwrap();
+                let (codes_view, scales_view) = (
+                    view(&x_codes, 0, (m * k) as usize).unwrap(),
+                    view(&x_scales, 0, (m * k / 32 * 4) as usize).unwrap(),
+                );
+                launch(
+                    &kernels.quantize,
+                    q8_gemm::quantize_launch_config(k, m).unwrap(),
+                    &[
+                        Arg::View(&rows),
+                        Arg::View(&codes_view),
+                        Arg::View(&scales_view),
+                        Arg::U32(k),
+                        Arg::U32(m),
+                    ],
+                    &stream,
+                )
+                .unwrap();
+                let into = view(&out, 0, (m * n * 4) as usize).unwrap();
+                copy_launches(
+                    &kernels,
+                    t,
+                    (&codes, &scales),
+                    (&codes_view, &scales_view),
+                    &into,
+                    &records,
+                    (k, n, m),
+                    &stream,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                read(&out, (m * n * 4) as usize)
+            };
+            let alone: Vec<Vec<u8>> = (0..MOST).map(|row| run(row, 1)).collect();
+            for m in (2..=crate::stream::SLICED_DECODE_ROWS).chain([9, 64, MOST]) {
+                let batch = run(0, m);
+                for (row, own) in alone.iter().enumerate().take(m as usize) {
+                    let at = row * (n * 4) as usize;
+                    assert!(
+                        batch[at..at + (n * 4) as usize] == own[..],
+                        "k {k} n {n} ({slices} slices): row {row} of a pass of {m} is not its bits alone"
+                    );
+                }
+            }
+            eprintln!(
+                "copy {k} x {n} ({slices} slices): rows of 1 to 8, 9, 64 and 129 their own bits"
+            );
+        }
+    }
 
     fn rows(slot: u32, first: u32, tokens: &[u32]) -> Vec<crate::engine::StepRow> {
         tokens

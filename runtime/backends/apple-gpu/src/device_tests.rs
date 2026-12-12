@@ -29,8 +29,8 @@ use crate::error::MetalError;
 use crate::kernels::{KernelSet, STEP_ORDER_GROUPS};
 use crate::shape::{
     AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GatherShape,
-    GemmShape, GemvShape, L2NormShape, PickRecord, PickShape, RmsNormShape, RotaryPairing,
-    RotaryShape, SampleShape,
+    GemmShape, GemvShape, L2NormShape, PickRecord, PickShape, PreworkShape, RmsNormShape,
+    RotaryPairing, RotaryShape, SampleShape,
 };
 use crate::test_support::{round_half, run_product};
 
@@ -5839,6 +5839,98 @@ fn diagnostic_qwen4_affine_products_at_512_rows() {
             best * 1e6,
             flops / best / 1e12,
             kernels.product_split_of(gemv)
+        );
+    }
+}
+
+/// **The fused Gated DeltaNet prework is the convolution and the l2 norms word for word** (`gdn_prework_f32` against
+/// `causal_conv_silu_f32` then `l2_norm_f32` over every row's query and key heads, as the Stream program ran them): the
+/// outputs and the carried window, bit for bit, at Qwen4-35B-A3B's shape (16 key heads, 32 value heads of 128, a
+/// kernel of 4) over a 2,048-token pass, over one token, fewer tokens than the window, a short last block, and over
+/// narrower heads and the widest kernel.
+///
+/// **Mutation.** Sum a token's squares across the SIMD group before its lane's columns (`simd_sum` per column): the
+/// norms' bits move and the assertion fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn the_fused_gdn_prework_is_the_convolution_and_the_norms_bit_for_bit() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_0dd1);
+    for (tokens, key_heads, value_heads, width, kernel) in [
+        (2048_u32, 16_u32, 32_u32, 128_u32, 4_u32),
+        (1, 16, 32, 128, 4),
+        (2, 2, 4, 128, 4),
+        (9, 2, 4, 128, 4),
+        (37, 1, 2, 64, 2),
+        (21, 2, 2, 32, 8),
+    ] {
+        let channels = (2 * key_heads + value_heads) * width;
+        let conv = ConvShape::new(tokens, channels, kernel).expect("a shape");
+        let prework = PreworkShape::new(conv, width, 2 * key_heads, 1e-6).expect("a prework shape");
+        let l2 = L2NormShape::new(tokens * 2 * key_heads, width, 1e-6)
+            .and_then(|l2| l2.grouped(2 * key_heads, channels))
+            .expect("an l2 shape");
+        let (rows, taps) = ((tokens * channels) as usize, kernel as usize);
+        let input: Vec<f32> = (0..rows).map(|_| numbers.signed_unit() * 3.0).collect();
+        let weight: Vec<f32> = (0..channels as usize * taps)
+            .map(|_| numbers.signed_unit())
+            .collect();
+        let history: Vec<f32> = (0..(taps - 1) * channels as usize)
+            .map(|_| numbers.signed_unit() * 3.0)
+            .collect();
+        let input_buffer = filled(device, &f32_bytes(&input));
+        let weight_buffer = filled(device, &f32_bytes(&weight));
+        let run = |fused: bool| -> (Vec<u32>, Vec<u32>) {
+            let mut history_buffer = filled(device, &f32_bytes(&history));
+            let mut output = filled(device, &f32_bytes(&vec![sentinel(); rows + TAIL]));
+            if fused {
+                device
+                    .run(&[kernels
+                        .gdn_prework_f32(
+                            prework,
+                            &input_buffer,
+                            &weight_buffer,
+                            &mut history_buffer,
+                            &mut output,
+                        )
+                        .expect("a dispatch")])
+                    .expect("it runs");
+            } else {
+                device
+                    .run(&[kernels
+                        .causal_conv_silu_f32(
+                            conv,
+                            &input_buffer,
+                            &weight_buffer,
+                            &mut history_buffer,
+                            &mut output,
+                        )
+                        .expect("a dispatch")])
+                    .expect("it runs");
+                device
+                    .run(&[kernels.l2_norm_f32(l2, &mut output).expect("a dispatch")])
+                    .expect("it runs");
+            }
+            let values = read_f32s(&output);
+            assert_tail_untouched(&values, rows);
+            (
+                values[..rows].iter().map(|v| v.to_bits()).collect(),
+                read_f32s(&history_buffer)[..(taps - 1) * channels as usize]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect(),
+            )
+        };
+        let (apart, fused) = (run(false), run(true));
+        assert!(
+            apart.0 == fused.0,
+            "{tokens} tokens, {key_heads}/{value_heads} heads of {width}, kernel {kernel}: the outputs"
+        );
+        assert!(
+            apart.1 == fused.1,
+            "{tokens} tokens, {key_heads}/{value_heads} heads of {width}, kernel {kernel}: the window"
         );
     }
 }

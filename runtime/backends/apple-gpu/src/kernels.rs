@@ -29,8 +29,8 @@ use crate::error::MetalError;
 use crate::shape::{
     AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape,
     GatherShape, GemmShape, GemvShape, KvCacheFormat, KvPaging, KvPlane, L2NormShape,
-    PagedAppendShape, PickShape, RmsNormShape, RotaryPairing, RotaryShape, SampleShape,
-    ValueHeadOrder, fill_elements,
+    PagedAppendShape, PickShape, PreworkShape, RmsNormShape, RotaryPairing, RotaryShape,
+    SampleShape, ValueHeadOrder, fill_elements,
 };
 use crate::shape::{
     ENCODER_TILE_ROWS, EncoderAttentionShape, GEMMA4_ATTENTION_WIDTHS, Gemma4AttentionShape,
@@ -267,6 +267,8 @@ const ATTENTION_MAX_SIMD_GROUPS: usize = 8;
 const PREFILL_ROWS: usize = 8;
 /// One SIMD group per row, four rows per threadgroup.
 const L2_NORM_ROWS_PER_THREADGROUP: usize = 4;
+/// The SIMD groups (one a head and block of tokens) of a `gdn_prework_f32` threadgroup.
+const PREWORK_HEADS_PER_THREADGROUP: usize = 4;
 /// `DELTA_SPLIT` in the source: threads per value column of the recurrence.
 const DELTA_SPLIT: usize = 4;
 /// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16` (the same bytes at any cut). Two since
@@ -1003,6 +1005,7 @@ pub struct KernelSet {
     kv_append_f32: MetalPipeline,
     l2_norm_f32: MetalPipeline,
     causal_conv_silu_f32: MetalPipeline,
+    gdn_prework_f32: MetalPipeline,
     gated_delta_f32: MetalPipeline,
     gated_delta_w128_f32: MetalPipeline,
     gated_delta_w128_h16: MetalPipeline,
@@ -1596,6 +1599,7 @@ impl KernelSet {
             kv_append_f32: pipeline("kv_append_f32")?,
             l2_norm_f32: pipeline("l2_norm_f32")?,
             causal_conv_silu_f32: pipeline("causal_conv_silu_f32")?,
+            gdn_prework_f32: pipeline("gdn_prework_f32")?,
             gated_delta_f32: pipeline("gated_delta_f32")?,
             gated_delta_w128_f32: pipeline("gated_delta_w128_f32")?,
             gated_delta_w128_h16: pipeline("gated_delta_w128_h16")?,
@@ -6170,6 +6174,53 @@ impl KernelSet {
             [
                 (shape.channels() as usize).div_ceil(threads),
                 (shape.tokens() as usize).div_ceil(CONV_TOKEN_BLOCK),
+                1,
+            ],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **A Gated DeltaNet layer's prework in one launch** ([`PreworkShape`]): [`Self::causal_conv_silu_f32`] of `input`
+    /// into `output`, the window carried in `history`, then [`Self::l2_norm_f32`] of every row's first normed heads,
+    /// word for word the two launches; a SIMD group answers one head's [`CONV_TOKEN_BLOCK`] tokens.
+    pub fn gdn_prework_f32<'a>(
+        &'a self,
+        shape: PreworkShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        history: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let conv = shape.conv();
+        at_least("input", input.byte_len(), conv.rows_bytes())?;
+        at_least("weight", weight.byte_len(), conv.weight_bytes())?;
+        at_least("history", history.byte_len(), conv.history_bytes())?;
+        at_least("output", output.byte_len(), conv.rows_bytes())?;
+        let threads = fixed_threads(
+            &self.gdn_prework_f32,
+            PREWORK_HEADS_PER_THREADGROUP * SIMD_WIDTH,
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.gdn_prework_f32,
+            vec![
+                input.bind(),
+                weight.bind(),
+                history.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    conv.tokens(),
+                    conv.channels(),
+                    conv.kernel(),
+                    shape.width(),
+                    shape.normed_heads(),
+                    shape.epsilon().to_bits(),
+                ])),
+            ],
+            [
+                shape
+                    .items(CONV_TOKEN_BLOCK as u32)
+                    .div_ceil(PREWORK_HEADS_PER_THREADGROUP),
+                1,
                 1,
             ],
             [threads, 1, 1],

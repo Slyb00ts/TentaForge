@@ -360,6 +360,49 @@ pub struct MetalDevice {
     /// so the bytes an idle model has not mapped are a busy one's to take. Every opening of the device in the process holds
     /// the same one ([`accounts_of`]).
     accounts: Arc<DeviceAccounts>,
+    /// **The device's residency set** ([`ffi::MtlResidencySet`]), one a registry id for the process, attached to this
+    /// opening's queue: every buffer made here is in it until it drops. `None` where the system has none.
+    residency: Option<Arc<ffi::MtlResidencySet>>,
+    /// **The device's keep-warm** ([`crate::keep_warm`]): every batch holds it busy while it runs, and this opening
+    /// holds it open (it ticks only while an opening of the device is alive).
+    keep_warm: Option<Arc<crate::keep_warm::KeepWarm>>,
+    _opened: Option<crate::keep_warm::DeviceOpening>,
+}
+
+impl Drop for MetalDevice {
+    /// The residency set's removals of what this opening made are committed as it closes (a model's unload), not left
+    /// to the next work of another opening.
+    fn drop(&mut self) {
+        if let Some(set) = &self.residency {
+            set.commit_pending();
+        }
+    }
+}
+
+/// Every device's residency set in the process, by `registryID` ([`residency_of`]).
+static RESIDENCY_SETS: Mutex<Vec<(u64, Arc<ffi::MtlResidencySet>)>> = Mutex::new(Vec::new());
+
+/// **The residency set of the device `identity` names**, made at its first opening, holding at most the device's
+/// recommended working set; `None` where the system has none.
+fn residency_of(
+    identity: &MetalIdentity,
+    device: &ffi::MtlDevice,
+) -> Option<Arc<ffi::MtlResidencySet>> {
+    let mut sets = RESIDENCY_SETS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, set)) = sets.iter().find(|(id, _)| *id == identity.registry_id) {
+        return Some(Arc::clone(set));
+    }
+    let set = Arc::new(device.new_residency_set(identity.recommended_working_set_bytes)?);
+    if crate::diagnostics::get().keep_warm {
+        eprintln!(
+            "tenta apple residency-set on capacity_bytes={} (--diagnostics apple-keep-warm)",
+            identity.recommended_working_set_bytes
+        );
+    }
+    sets.push((identity.registry_id, Arc::clone(&set)));
+    Some(set)
 }
 
 impl MetalDevice {
@@ -392,12 +435,18 @@ impl MetalDevice {
         let ledger = ledger_of(identity.registry_id);
         let room_device = ffi::MtlDevice::system_default().ok_or(MetalError::NoDevice)?;
         let accounts = accounts_of(&identity, room_device);
+        let residency = residency_of(&identity, &device).filter(|set| queue.add_residency_set(set));
+        let keep_warm = crate::keep_warm::of(identity.registry_id, residency.as_ref());
+        let opened = keep_warm.as_ref().map(crate::keep_warm::KeepWarm::open);
         Ok(Self {
             device,
             queue,
             identity,
             ledger,
             accounts,
+            residency,
+            keep_warm,
+            _opened: opened,
         })
     }
 
@@ -612,6 +661,7 @@ impl MetalDevice {
             totals.requested_bytes += length;
         });
         Ok(MetalBuffer {
+            _resident: None,
             buffer,
             charge: LedgerCharge {
                 requested: length,
@@ -662,6 +712,9 @@ impl MetalDevice {
         if refusals::refuses(bytes) {
             return Err(MetalError::AllocationFailed { bytes });
         }
+        if let Some(set) = &self.residency {
+            set.commit_removals();
+        }
         let pages = bytes.next_multiple_of(ffi::page_bytes()).min(maximum);
         let account = self.accounts.account(holding);
         let promised = promise.and_then(|promise| promise.take(pages as u64));
@@ -702,6 +755,7 @@ impl MetalDevice {
             totals.pooled_bytes += pooled;
         });
         Ok(MetalBuffer {
+            _resident: self.residency.as_ref().and_then(|set| set.add(&buffer)),
             buffer,
             charge: LedgerCharge {
                 requested: bytes,
@@ -794,6 +848,8 @@ impl MetalDevice {
         for dispatch in dispatches {
             encoded.push(dispatch.encode()?);
         }
+        self.commit_residency();
+        let _busy = self.busy();
         self.queue
             .run(&encoded)
             .map(|completion| RunReport {
@@ -816,6 +872,8 @@ impl MetalDevice {
 pub struct MetalBatch<'s> {
     set: &'s mut [MetalBuffer],
     batch: ffi::MtlBatch,
+    /// Dropped after `batch`, whose drop waits for the device.
+    busy: Option<crate::keep_warm::Busy>,
     dispatches: usize,
     /// `--diagnostics apple-profile` (diagnostic): the kernel of each dispatch, one command buffer each.
     profiled: Option<Vec<(String, usize)>>,
@@ -911,6 +969,23 @@ fn largest_read(dispatch: &MetalDispatch<'_>) -> usize {
 }
 
 impl MetalDevice {
+    /// **The residency set's changes committed** (its residency requested after an addition) before a command buffer
+    /// that may read them opens. A buffer made after a batch opened joins the set at the next batch: it is resident
+    /// already, being new, so only the set's standing request waits for it.
+    fn commit_residency(&self) {
+        if let Some(set) = &self.residency {
+            set.commit_pending();
+        }
+    }
+
+    /// **Real work is about to run**: the keep-warm is held busy until the answered guard drops after the work
+    /// completed.
+    fn busy(&self) -> Option<crate::keep_warm::Busy> {
+        self.keep_warm
+            .as_ref()
+            .map(crate::keep_warm::KeepWarm::begin)
+    }
+
     /// A batch over `set`. See [`MetalBatch`].
     pub fn batch<'s>(&'s self, set: &'s mut [MetalBuffer]) -> Result<MetalBatch<'s>, MetalError> {
         self.batch_with(set, false)
@@ -923,12 +998,15 @@ impl MetalDevice {
         set: &'s mut [MetalBuffer],
         concurrent: bool,
     ) -> Result<MetalBatch<'s>, MetalError> {
+        self.commit_residency();
+        let batch = self
+            .queue
+            .begin(concurrent)
+            .map_err(MetalError::Execution)?;
         Ok(MetalBatch {
             set,
-            batch: self
-                .queue
-                .begin(concurrent)
-                .map_err(MetalError::Execution)?,
+            batch,
+            busy: self.busy(),
             dispatches: 0,
             profiled: profiling().then(Vec::new),
             serial: NEXT_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1085,6 +1163,7 @@ impl<'s> MetalBatch<'s> {
         MetalInFlight {
             // SAFETY: forwarded from the caller.
             batch: unsafe { self.batch.detach() },
+            _busy: self.busy,
             profiled: self.profiled,
         }
     }
@@ -1093,6 +1172,8 @@ impl<'s> MetalBatch<'s> {
 /// **A batch committed and not yet waited on** ([`MetalBatch::detach`]): dropped unfinished, it waits.
 pub(crate) struct MetalInFlight {
     batch: ffi::MtlInFlight,
+    /// Dropped after `batch`, whose drop waits for the device.
+    _busy: Option<crate::keep_warm::Busy>,
     profiled: Option<Vec<(String, usize)>>,
 }
 
@@ -1220,6 +1301,9 @@ pub(crate) const SIMD_WIDTH: usize = 32;
 /// The fields drop in declaration order: the Metal buffer is released before its charge leaves the
 /// ledger, so the ledger never shows less than the device holds.
 pub struct MetalBuffer {
+    /// Its place in the device's residency set, left first (it holds a retain of its own, so the order is not what
+    /// keeps the buffer alive).
+    _resident: Option<ffi::ResidentEntry>,
     buffer: ffi::MtlBuffer,
     charge: LedgerCharge,
 }

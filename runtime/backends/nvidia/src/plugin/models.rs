@@ -194,6 +194,9 @@ struct ModelRecord {
     half_prompt: bool,
     /// Whether the engine's pool holds E4M3 rows.
     kv_e4m3: bool,
+    /// The scopes of the load-time `Q8_0` copy the load made (role 26; what was copied, not what was asked), zero for
+    /// none: echoed in the effective plan.
+    weight_copy: u64,
     /// Whether the model's pool is the one byte budget (ABI 50): the effective plan names `pool-accounting` then.
     one_budget: bool,
     /// The host KV store's bytes the pool took of the plan's grant (ABI 50; [`crate::plugin::span::served_for_seal`]),
@@ -1911,6 +1914,20 @@ impl Models {
             }
             _ => None,
         };
+        // **what the load copied, never what the plan asked** (plan role 26): the effective plan echoes it, and a plan that
+        // requires the layers' copy (the operator's `q8-copy`) of a release that keeps no `BF16` layer matrix is refused
+        let copied = match &engine {
+            crate::plugin::span::NvidiaResidentEngine::Dense(dense) => dense.weight_copied(),
+            _ => 0,
+        };
+        let layers = tenta_device::plugin::repr::precision_role::WEIGHT_COPY_LAYER_MATRICES;
+        if weight_copy & layers != 0 && copied & layers == 0 {
+            return Err(NvidiaRefusal::NotComputed(
+                "the plan requires the layers' load-time Q8_0 copy (plan role 26), and this model's program holds no \
+                 BF16 layer matrix to copy"
+                    .to_owned(),
+            ));
+        }
         let reuse_grid = StepEngine::prompt_cut_grid(&engine);
         // the host's prompt word of one seat, what a ring pool's rings are cut for
         let word_rows = self
@@ -1955,6 +1972,7 @@ impl Models {
                 state: state_format,
                 half_prompt,
                 kv_e4m3,
+                weight_copy: copied,
                 one_budget: planned_one_budget,
                 kv_host_store: taken_store,
                 kv_disk_store: opened_disk,
@@ -2204,6 +2222,21 @@ impl Models {
             plan.retain(|entry| {
                 entry.role != tenta_device::plugin::repr::precision_role::KV_DISK_STORE
             });
+        }
+        // the load-time `Q8_0` copy the load honoured (role 26) is echoed with its scope, so the host reads what the
+        // sealed model computes (the operator's `q8-copy` names the layers' copy a lossy decode)
+        if record.weight_copy != 0
+            && let Some(entry) = plan
+                .iter_mut()
+                .find(|entry| entry.role == tenta_device::plugin::repr::precision_role::WEIGHT_COPY)
+        {
+            entry.encoding = crate::plugin::precision::PLAN_Q8_BLOCKS;
+            entry.parameters = [
+                u64::from(crate::plugin::precision::PLAN_BF16),
+                record.weight_copy,
+                0,
+                0,
+            ];
         }
         // the account cap the plan named (ABI 52) is echoed beside the accounting
         if let Some(cap) = record.account_cap

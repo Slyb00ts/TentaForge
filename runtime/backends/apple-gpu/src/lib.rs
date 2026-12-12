@@ -76,6 +76,7 @@ pub use hosting::{
 pub use platform::default_device_facts;
 
 mod ffi;
+mod keep_warm;
 
 #[cfg(all(
     feature = "apple-gpu",

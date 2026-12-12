@@ -82,6 +82,12 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::Nothing,
         backend: Instrumented::AppleGpu,
     },
+    // the Apple GPU's keep-warm and residency set say when they start, tick and rest (both run without it)
+    Known {
+        name: "apple-keep-warm",
+        takes: Takes::Nothing,
+        backend: Instrumented::AppleGpu,
+    },
     // the AMD backend's host clock of a round's words, doorbells and waits (TF-P02-104)
     Known {
         name: "round-clock",

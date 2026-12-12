@@ -1250,6 +1250,7 @@ pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Resu
             graph_profile: list.is_on("apple-graph-profile"),
             stage_times: list.is_on("stage-times"),
             step_clock: list.is_on("step-clock"),
+            keep_warm: list.is_on("apple-keep-warm"),
             dump_features: list.text("dump-features").map(std::path::PathBuf::from),
         })?;
     }
@@ -3202,6 +3203,19 @@ pub(crate) fn weight_copy_scope(
         classes,
         WEIGHT_COPY_ROWS,
     )
+}
+
+/// **Whether a row of [`WEIGHT_COPY_ROWS`] names `backend` on the target its load runs on**: where the operator's
+/// `--decode-precision q8-copy` is computed (the owner's word of 2026-12-12), whatever layout the row names.
+pub(crate) fn weight_copy_listed(backend: Backend) -> bool {
+    backend_target(backend)
+        .is_some_and(|target| weight_copy_listed_in(backend.as_str(), target, WEIGHT_COPY_ROWS))
+}
+
+/// [`weight_copy_listed`] over `rows`.
+fn weight_copy_listed_in(backend: &str, target: &str, rows: &[WeightCopyRow]) -> bool {
+    rows.iter()
+        .any(|row| row.backend == backend && row.target == target)
 }
 
 /// [`weight_copy_scope`] over `rows`, for `backend` on `target`.
@@ -9153,7 +9167,7 @@ pub(crate) mod release_classes {
     /// **Mutation.** Match a row by its backend alone, or answer the first class's scope: this fails.
     #[test]
     fn the_weight_copy_is_named_by_backend_target_and_layout() {
-        use super::{WEIGHT_COPY_ROWS, WeightCopyRow, weight_copy_scope_in};
+        use super::{WEIGHT_COPY_ROWS, WeightCopyRow, weight_copy_listed_in, weight_copy_scope_in};
         use tenta_serving::plugin::precision_role::{WEIGHT_COPY_HEAD, WEIGHT_COPY_LAYER_MATRICES};
         let row = WEIGHT_COPY_ROWS[0];
         let release = tenta_serving::ModelClass {
@@ -9185,5 +9199,9 @@ pub(crate) mod release_classes {
             weight_copy_scope_in("nvidia", "sm121a", &[release, other], &head_only),
             Some(WEIGHT_COPY_HEAD)
         );
+        // the operator's `q8-copy` is computed on a listed backend and target, whatever layout
+        assert!(weight_copy_listed_in("nvidia", "sm121a", WEIGHT_COPY_ROWS));
+        assert!(!weight_copy_listed_in("nvidia", "sm86", WEIGHT_COPY_ROWS));
+        assert!(!weight_copy_listed_in("amd", "sm121a", WEIGHT_COPY_ROWS));
     }
 }

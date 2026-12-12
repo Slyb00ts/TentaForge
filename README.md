@@ -231,6 +231,10 @@ tenta --model big=qwen38-27b-mxfp4.gguf@20GiB --model small=qwen35-0.8b.gguf@2Gi
 # Memory ceilings and an NVMe tier (idle sessions, and a request larger than GPU + RAM)
 tenta --model qwen38-27b-mxfp4.gguf serve --vram 80% --ram 32GiB --nvme 64GiB --nvme-dir /mnt/nvme/tenta
 
+# A faster, lossy decode on a DGX Spark: Gemma 4's 16-bit matrices read from an 8-bit copy made at load
+# (an operator's choice, never a default; `--decode-precision exact` keeps the release's own)
+tenta --backend nvidia --model gemma-4-31B-it-NVFP4/ serve --decode-precision q8-copy
+
 # Speculation is on by default; serve the model alone, without its drafter
 tenta --model gemma-4-31B_q4_0-it.gguf serve --drafter off --speculation off
 
