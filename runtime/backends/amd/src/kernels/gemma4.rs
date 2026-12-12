@@ -402,7 +402,9 @@ pub(crate) struct Gemma4Weights {
 
 /// **Every layer's span of the weights arena** (slice 5's staging, 2026-12-12): the first byte and the end of the sources
 /// named `blk.<layer>.` in the weights span, a layer's planes lying together in the image (`tenta_execution_artifact`'s
-/// constructor order), each widened to whole copy quads; `None` for a layer with no source there.
+/// constructor order), each widened to whole copy quads; `None` for a layer with no source there. A widened end lies at
+/// most fifteen bytes past the last source, inside the arena, whose span is placed in whole pages (`Seam::of`); the
+/// engine refuses a span past that span at its making.
 pub(crate) fn gemma4_layer_spans(
     metadata: &ResidentMetadata,
     layers: usize,
@@ -462,6 +464,59 @@ pub(crate) fn gemma4_stage_bytes(metadata: &ResidentMetadata) -> u64 {
 /// a prompt pass's tiles read a host plane once each (2K's prompt 343 against 258 t/s staged). Only the address a
 /// product reads changes, never a bit.
 const GEMMA4_STAGE_ROWS: usize = 16;
+
+/// **The most rows a pass splits the vocabulary head's product for** on a group whose head splits
+/// ([`gemma4_head_shares`]): a decode step's or a verify's rows. A wider pass computes the whole head on every rank,
+/// the same bits ([`HeadSplit`]), so the buffer of whole rows holds this many.
+pub(crate) const GEMMA4_HEAD_SPLIT_ROWS: usize = 64;
+
+/// **The rows of the tied head each rank of a group of `ranks` computes** (the vocabulary head's split, the 12B pair's
+/// decode lever of 2026-12-12; `tenta_tensor_parallel::residency::vocabulary_head_shares` over the `Q6_K` product's
+/// 128-row tiles), where the head is the interleaved `Q6_K` plane of the GGUF releases; `None` for one card, any other
+/// head encoding (an MLX or MXFP4 release's, computed whole on every rank) or a vocabulary that does not halve. The one
+/// rule the engine, the group state and the placement's price read.
+#[must_use]
+pub(crate) fn gemma4_head_shares(
+    vocabulary: usize,
+    head_is_q6: bool,
+    ranks: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    head_is_q6
+        .then(|| {
+            tenta_tensor_parallel::residency::vocabulary_head_shares(
+                vocabulary,
+                super::qwen::GEMM_Q6_ROWS_PER_GROUP,
+                ranks,
+            )
+        })
+        .flatten()
+}
+
+/// **The card bytes of a rank's buffer of whole logits rows** where its group splits the head ([`gemma4_head_shares`]),
+/// in whole allocation granules; zero where it does not.
+#[must_use]
+pub(crate) fn gemma4_head_rows_bytes(vocabulary: usize, head_is_q6: bool, ranks: usize) -> u64 {
+    if gemma4_head_shares(vocabulary, head_is_q6, ranks).is_none() {
+        return 0;
+    }
+    let granule = super::chunk::DEVICE_ALLOCATION_GRANULE_BYTES;
+    super::qwen::allocation_bytes((GEMMA4_HEAD_SPLIT_ROWS * vocabulary * 4) as u64)
+        .div_ceil(granule)
+        * granule
+}
+
+/// **A rank's share of the split head** (the vocabulary head's split): its rows of the vocabulary, its buffer of whole
+/// rows (the group state's, mapped into every other card of the process), every peer's buffer in rank order, and the
+/// exchange the shares land behind. A pass of at most [`GEMMA4_HEAD_SPLIT_ROWS`] rows computes its rows of the head into
+/// its own buffer at their place in a whole row, copies them into every peer's, and cuts the exchange; every rank's soft
+/// cap and picks then read whole rows. A row of logits depends on its own weights alone, so each logit, and so each
+/// pick, is the bits of the head computed whole.
+#[derive(Clone, Debug)]
+pub(crate) struct HeadSplit {
+    pub(crate) rows: std::ops::Range<usize>,
+    pub(crate) own: u64,
+    pub(crate) peers: Vec<u64>,
+}
 
 /// **A layer's planes copied to the card once a pass** (slice 5's staging): the slot, the span of every layer whose
 /// planes reach past what the card holds, and the span the slot holds while that layer's products run.
@@ -1136,6 +1191,9 @@ pub(crate) struct Gemma4Engine {
     weights: Gemma4Weights,
     /// The staged layers' slot and spans, `None` where no layer is staged.
     staging: Option<Staging>,
+    /// **This rank's share of the split head** ([`HeadSplit`]), set once the group connects; `None` on one card, a
+    /// group that keeps its head whole, or a group with a remote rank.
+    head_split: Option<HeadSplit>,
     /// The per-layer input, `None` for a model that has none.
     per_layer_input: Option<PerLayerInput>,
     constants: MemoryBuffer,
@@ -3369,6 +3427,16 @@ impl Gemma4Engine {
                 if spans.iter().flatten().any(|(lo, hi)| hi - lo > bytes) {
                     return Err(invalid("a Gemma 4 layer wider than its staging slot"));
                 }
+                // (a span's quad-widened end read past the arena's placed pages would copy memory the arena does not hold)
+                let arena = weights
+                    .table
+                    .map_or(weights.card_bytes, |(_, table)| weights.card_bytes + table)
+                    .next_multiple_of(crate::memory::PAGE_BYTES);
+                if spans.iter().flatten().any(|(_, hi)| *hi > arena) {
+                    return Err(invalid(
+                        "a Gemma 4 layer's staged span past its weights arena",
+                    ));
+                }
                 eprintln!(
                     "tenta-backend-amd gemma4_staged layers={} slot_bytes={bytes} bytes_a_pass={}",
                     spans.iter().flatten().count(),
@@ -3387,6 +3455,7 @@ impl Gemma4Engine {
             runner,
             weights,
             staging,
+            head_split: None,
             per_layer_input,
             constants: on_card,
             figures,
@@ -3619,6 +3688,39 @@ impl Gemma4Engine {
 
     /// **The layers of exchanges the group's bank holds for this program**: two a layer, and where its layers are cut in
     /// sequence slices one more each (the records' exchange `2L + l`) and the parity's pad (`3L`), as whole layers.
+    /// **The rows of the head each rank of this engine's group computes** ([`gemma4_head_shares`]).
+    pub(crate) fn head_shares(&self) -> Option<Vec<std::ops::Range<usize>>> {
+        gemma4_head_shares(
+            self.figures.vocabulary,
+            self.embedding.kind == Kind::Q6 && self.embedding.interleaves(),
+            self.ranks,
+        )
+    }
+
+    /// **Hands the engine its share of the split head** once its group connects ([`HeadSplit`]): refused where the
+    /// share is not one of the head's shares.
+    pub(crate) fn set_head_split(&mut self, split: HeadSplit) -> io::Result<()> {
+        if !self
+            .head_shares()
+            .is_some_and(|shares| shares.contains(&split.rows))
+            || split.own == 0
+            || split.peers.is_empty()
+            || split.peers.contains(&0)
+        {
+            return Err(refused(
+                "a Gemma 4 rank's head share that is not one of its group's",
+            ));
+        }
+        self.head_split = Some(split);
+        Ok(())
+    }
+
+    /// **The exchange a split head's shares land behind**: the bank's one past the layers' ([`Self::exchange_layers`]),
+    /// which the group state adds where the head splits.
+    fn head_exchange(&self) -> usize {
+        2 * self.exchange_layers()
+    }
+
     pub(crate) fn exchange_layers(&self) -> usize {
         let layers = self.layers.len();
         if self.slicing.is_some() {
@@ -3990,13 +4092,13 @@ impl Gemma4Engine {
         if let Err(error) = queued {
             // what was queued and never published is dropped: nothing of the pass reached the card, and no frame is
             // left for the next step
-            self.runner.discard();
+            self.discard_queued();
             self.frame = None;
             return Err(ChainRefused::Refused(error));
         }
         // a submission that fails may have reached the card: the ticket's failure
         self.runner.submit_lane().map_err(|error| {
-            self.runner.discard();
+            self.discard_queued();
             ChainRefused::Failed(error)
         })?;
         // each row's seat, where the drafter's capture of the pass is appended at its collect
@@ -4205,7 +4307,7 @@ impl Gemma4Engine {
                 Ok(logits) => logits,
                 Err(error) => {
                     // a wave that failed part way leaves no queued dispatch for the next step's flush, nor a frame
-                    self.runner.discard();
+                    self.discard_queued();
                     self.frame = None;
                     self.segment = None;
                     self.segment_cut = false;
@@ -4367,7 +4469,7 @@ impl Gemma4Engine {
             return self.flush(staged);
         };
         if staged.is_some() {
-            self.runner.discard();
+            self.discard_queued();
             return Err(refused(GROUP_STAGED_REFUSED));
         }
         frame.finish(self, &[])
@@ -4797,6 +4899,105 @@ impl Gemma4Engine {
         self.state_next(&product, false);
         self.mirror_partial(&mut dispatch, out, rows);
         self.dense(&dispatch)
+    }
+
+    /// **This rank's rows of the tied head** ([`HeadSplit`]): the product of the head's rows `split.rows` over the tile
+    /// the last [`Self::tile`] wrote, each of `rows` rows written at its place in a whole row of `split.own` (the
+    /// tiled product told the vocabulary as its output stride, `schedule::tensor::with_output_stride`; a lone row's
+    /// column program writes one row). The rows' programs and their order are the whole head's, so each logit is its bits.
+    fn product_rows(
+        &mut self,
+        plane: Plane,
+        split: &HeadSplit,
+        rows: usize,
+        vocabulary: usize,
+    ) -> io::Result<()> {
+        self.tile_quantized = false;
+        self.fp8_codes_written = false;
+        self.fp8_codes_current = false;
+        let dense = plane.dense();
+        let (start, length) = super::split::row_run(
+            dense.rows,
+            dense.columns,
+            dense.block_bytes,
+            split.rows.start,
+            split.rows.len(),
+        )?;
+        let share = super::resident::Plane {
+            offset: dense.offset + start as u64,
+            rows: split.rows.len(),
+            groups: split.rows.len() / 32,
+            bytes: length,
+            ..dense
+        };
+        let weights = self.plane_address(plane.offset) + start as u64;
+        let out = split.own + (split.rows.start * 4) as u64;
+        let dispatch = match (rows == 1)
+            .then(|| q6_tile_column(share, weights, out, self.tile_at))
+            .flatten()
+        {
+            Some(column) => column,
+            None => super::schedule::tensor::with_output_stride(
+                matrix_product(Product {
+                    plane: share,
+                    weights,
+                    scales: 0,
+                    output: out,
+                    activation: self.tile_at,
+                    tokens: batch_width(rows),
+                    residual: 0,
+                    accumulate: false,
+                    narrow_long: false,
+                })?,
+                vocabulary,
+            ),
+        };
+        self.runner
+            .name_next(|| format!("{:?}Share:{}x{}", plane.kind, share.rows, plane.columns));
+        self.state_next(
+            &Addresses {
+                reads: vec![weights, self.tile_at],
+                writes: vec![split.own],
+                pool: false,
+            },
+            false,
+        );
+        self.dense(&dispatch)
+    }
+
+    /// **This rank's rows of each of `rows` rows of logits into every peer's buffer** at the same place, then the head's
+    /// exchange cut ([`HeadSplit`]): the dispatches after it run behind every peer's shares.
+    fn send_head_share(
+        &mut self,
+        split: &HeadSplit,
+        rows: usize,
+        vocabulary: usize,
+    ) -> io::Result<()> {
+        let bytes = split.rows.len() * 4;
+        let quads = bytes / COPY_QUAD_BYTES;
+        let mut first = true;
+        for peer in &split.peers {
+            for row in 0..rows {
+                let at = (row * vocabulary * 4 + split.rows.start * 4) as u64;
+                if first {
+                    self.state_plain(&[split.own], &[*peer]);
+                }
+                self.dense(&Dispatch {
+                    program: Program::CopyFlat,
+                    barrier: first,
+                    workgroups: quads.div_ceil(COPY_QUADS_PER_WORKGROUP) as u32,
+                    arguments: vec![(0, peer + at), (8, split.own + at), (16, quads as u64)],
+                })?;
+                first = false;
+            }
+        }
+        let exchange = self.head_exchange();
+        let Some(mut frame) = self.frame.take() else {
+            return Err(refused("a Gemma 4 split head with no group frame"));
+        };
+        let cut = frame.cut_beside_slots(self, &mut Vec::new(), exchange);
+        self.frame = Some(frame);
+        cut
     }
 
     /// **A rank's partial written into the peer's slot by the product that writes it** (the pair scaling series of
@@ -5468,9 +5669,27 @@ impl Gemma4Engine {
             None,
         )?;
         self.tile(normed, read, hidden)?;
-        let (embedding, head) = (self.embedding, s(&self.scratch.head));
-        self.product(embedding, head, read)?;
         let vocabulary = figures.vocabulary;
+        // **a split head** ([`HeadSplit`]): this rank's rows of every row read into its buffer of whole rows and every
+        // peer's, the exchange cut, then the picks over whole rows; a wider pass computes the whole head
+        let split = self.head_split.clone().filter(|_| {
+            read <= GEMMA4_HEAD_SPLIT_ROWS
+                && self.frame.is_some()
+                && self.fp8_tokens(read).is_none()
+        });
+        let embedding = self.embedding;
+        let head = match &split {
+            Some(split) => {
+                self.product_rows(embedding, split, read, vocabulary)?;
+                self.send_head_share(split, read, vocabulary)?;
+                split.own
+            }
+            None => {
+                let head = s(&self.scratch.head);
+                self.product(embedding, head, read)?;
+                head
+            }
+        };
         // the picks on the card, beside one another behind the head: a row's word and its record
         let picks = draws.iter().filter(|draw| **draw != RowDraw::Row).count();
         if picks > PICK_RECORDS {
@@ -5645,6 +5864,16 @@ impl Gemma4Engine {
         }) {
             Some(staged) => staged,
             None => self.weights.card + offset,
+        }
+    }
+
+    /// **Drops what is queued and never published**, and the staging record with it: a wave that failed may have
+    /// queued its layer's copy to the slot and never run it, so the slot is no longer known to hold the span it names,
+    /// and the next pass copies its layer again.
+    fn discard_queued(&mut self) {
+        self.runner.discard();
+        if let Some(staging) = self.staging.as_mut() {
+            staging.current = None;
         }
     }
 
@@ -6252,7 +6481,7 @@ impl SegmentRoad for Gemma4Engine {
             .publish_segment(plan, gate, handoff, completion)
             .map_err(|error| self.past_a_cut(error));
         if published.is_err() {
-            self.runner.discard();
+            self.discard_queued();
         }
         published?;
         // the wave road waits in its own flush, so no packet is left for `wait` to name
@@ -6265,7 +6494,7 @@ impl SegmentRoad for Gemma4Engine {
     }
 
     fn discard(&mut self) {
-        self.runner.discard();
+        self.discard_queued();
     }
 
     fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
@@ -6274,7 +6503,7 @@ impl SegmentRoad for Gemma4Engine {
             .map_err(|error| self.past_a_cut(error));
         plan.clear();
         if queued.is_err() {
-            self.runner.discard();
+            self.discard_queued();
         }
         queued
     }

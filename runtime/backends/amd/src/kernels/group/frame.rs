@@ -323,6 +323,23 @@ impl GroupFrame {
         discarded(road, cut)
     }
 
+    /// **[`Self::cut`] for writes that land in no receive slot** (a split head's rows into every peer's buffer of whole
+    /// rows, `gemma4::HeadSplit`): the slot parity stays where it stood, since no slot was written, so a chained pass's
+    /// count of slot exchanges is its layers' alone ([`Self::finish_chained`]). Any failure discards the road's step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cut`].
+    pub(crate) fn cut_beside_slots(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &mut Vec<Dispatch>,
+        exchange: usize,
+    ) -> io::Result<()> {
+        let cut = self.cut_counted(road, plan, exchange, false);
+        discarded(road, cut)
+    }
+
     /// **Copies this card's partial into every peer's slot of parity `parity`, cuts exchange
     /// `exchange`, and adds every card's partial into `output`** — the pair's two-operand add, or
     /// the rank tree past it — once every peer's has landed. `rows` rows of the row width. The sums
@@ -534,6 +551,17 @@ impl GroupFrame {
         plan: &mut Vec<Dispatch>,
         exchange: usize,
     ) -> io::Result<()> {
+        self.cut_counted(road, plan, exchange, true)
+    }
+
+    /// [`Self::cut_segment`], counting the cut among the slot exchanges where `slotted`.
+    fn cut_counted(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &mut Vec<Dispatch>,
+        exchange: usize,
+        slotted: bool,
+    ) -> io::Result<()> {
         // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): the segment ends with the dispatch that raises
         // this card's count on every peer once its copies landed and waits until every peer's has landed in this
         // card's flags, so the next segment needs no gate and this one no handoff
@@ -570,7 +598,7 @@ impl GroupFrame {
         road.publish(plan, self.next_block, gate, handoff.as_slice(), false)?;
         self.next_block += plan.len();
         self.segments += 1;
-        self.slot_cuts += 1;
+        self.slot_cuts += usize::from(slotted);
         plan.clear();
         self.pending_gate = (self.flag_road().is_none()).then_some(Gate::Exchange(exchange));
         Ok(())

@@ -7182,6 +7182,11 @@ impl LoadedModel {
             ));
         }
         self.admit_unfenced()?;
+        // **a seat promised undrafted proposes nothing** (the shared `SeatPool::store_promise_drafts`'s mark on any
+        // card): the empty answer, before any ring is taken or a shadow's backing probed
+        if self.mixed_cards().any(|engine| !engine.seat_drafts(seat)) {
+            return Ok(0);
+        }
         if self.tensor {
             let span = tenta_device::hot_trace::Span::start();
             let proposed = self.tensor_draft(seat, last_token, out.len())?;
@@ -8028,6 +8033,10 @@ impl LoadedModel {
                 .chain(tokens.iter().map(|token| u64::from(*token)))
         }));
         if self.spanned() {
+            // (a run on a seat any card left undrafted waits on every card before any of them runs)
+            if let Some(seat) = self.undrafted_run(runs) {
+                return Err(AmdPluginRefusal::VerifyUndrafted { seat });
+            }
             let planned: Vec<crate::kernels::schedule::VerifyRun<'_>> = runs
                 .iter()
                 .map(
@@ -8086,7 +8095,15 @@ impl LoadedModel {
                     ));
                 }
                 Err(refusal) => {
-                    apply_occupancy(&mut self.occupancy, &seats, None);
+                    // (a pass refused for room another seat's verify holds, or for a seat promised undrafted,
+                    // moved nothing: every seat's figure stays, as on one card)
+                    if !matches!(
+                        refusal,
+                        AmdPluginRefusal::VerifyRoomHeld(_)
+                            | AmdPluginRefusal::VerifyUndrafted { .. }
+                    ) {
+                        apply_occupancy(&mut self.occupancy, &seats, None);
+                    }
                     return Err(refusal);
                 }
             }
@@ -8813,7 +8830,26 @@ impl LoadedModel {
                 }
             }
         }
+        // **one drafting decision for the group or span** (the review's H1 of 2026-12-12): each card asked
+        // `SeatPool::store_promise_drafts` alone, so where any card left the seat undrafted, every card does, and
+        // a verify of it is refused on all of them before any card runs (`Self::undrafted_run`)
+        if answer.is_none() {
+            crate::kernels::schedule::one_drafting_decision(self.mixed_cards_mut(), seat.index());
+        }
         Ok(answer)
+    }
+
+    /// **The seat of a verify run of more than one token that a card left undrafted** (the shared
+    /// `SeatPool::store_promise_drafts`), asked of every card before any rehearsal or stage runs, so no card
+    /// meets or runs a pass another refuses (a refusal releases no peer); `None` where every run's seat drafts
+    /// or is one token.
+    fn undrafted_run(&self, runs: &[(u32, u64, Vec<u32>)]) -> Option<usize> {
+        let cards: Vec<&ScheduleEngine> = self.mixed_cards().collect();
+        crate::kernels::schedule::undrafted_run_of(
+            cards.iter().copied(),
+            runs.iter()
+                .map(|(slot, _, tokens)| (*slot as usize, tokens.len())),
+        )
     }
 
     /// Fences the model by `cause`, answered as the refusal that says so.

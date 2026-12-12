@@ -1572,9 +1572,10 @@ impl ScheduleEngine {
     /// ([`Self::records_still_wanted`]) until it is taken: the promise's hold counts it, the room a
     /// refused promise answers leaves it and the steps' blocks map past it. Answers whether it rides;
     /// a seat that already rides keeps riding. Nothing otherwise (no drafter, rings backed at the
-    /// load, a ring already held), and `false`.
+    /// load, a ring already held, a seat promised undrafted), and `false`.
     pub(super) fn hold_ring_ahead(&mut self, seat: usize) -> bool {
-        if self.drafter.is_none() {
+        // (an undrafted seat wants no ring: the shared `SeatPool::store_promise_drafts`'s mark)
+        if self.drafter.is_none() || !self.records().drafts(seat) {
             return false;
         }
         let mut records = self.records_mut();

@@ -39,6 +39,14 @@
 //! them) and past a pair its query heads' steps of `attn_output`; everything else whole: every pass
 //! of a dense group runs tensor-parallel, so no card needs the bytes another rank holds.
 //!
+//! **A dense group's tied vocabulary head** ([`vocabulary_head_shares`], the 12B pair's decode lever
+//! of 2026-12-12) stays whole on every rank, since it is the embedding every rank gathers from, but
+//! its product is split by rows: each rank computes its whole tiles of every row of logits into a
+//! buffer of whole rows on every card, and every rank's soft cap and pick read the whole row (one
+//! definition of a pick, `GreedyPickRepr::of_row` and `SampledPickRepr::of_row` over the joined
+//! row). A row of logits depends on its own weights alone, so each logit is the bits a card
+//! computing the whole head writes, and the picks are the replicated head's bits.
+//!
 //! **One rule, two readers.** The host reads a model off its execution manifest
 //! ([`ShardModel::of_manifest`]); the backend builds the same [`ShardModel`] from the planes its
 //! engine reads and refuses a load whose two disagree, so the bytes a span's ledger charges a card
@@ -2790,6 +2798,27 @@ impl OwnHeadsShare {
     }
 }
 
+/// **The rows of a dense group's tied vocabulary head each rank computes** (the module's doc): the
+/// head's rows in whole tiles of `tile` rows over `ranks` cards
+/// ([`row_tile_shares`]), or `None` where the group keeps the product whole: one card, a
+/// vocabulary of fewer tiles than cards or not of whole tiles (no rank computes a partial tile, for
+/// any count of cards), or a pair whose halves differ (every rank of a pair computes the same count
+/// of rows). The same answer on every rank and on the host, so every card
+/// of a group cuts the head's exchange or none does.
+#[must_use]
+pub fn vocabulary_head_shares(
+    vocabulary: usize,
+    tile: usize,
+    ranks: usize,
+) -> Option<Vec<Range<usize>>> {
+    if ranks < 2 || tile == 0 || !vocabulary.is_multiple_of(tile) {
+        return None;
+    }
+    row_tile_shares(vocabulary, tile, ranks)
+        .ok()
+        .filter(|shares| pair_runs_today(shares) && shares.iter().all(|share| !share.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5456,5 +5485,31 @@ mod tests {
         let model = read(&[(0, "attn_k")], &one_kind).unwrap();
         assert!(model.layers[0].attention.is_none());
         assert!(model.layers[1].attention.is_some());
+    }
+
+    #[test]
+    fn a_dense_groups_vocabulary_head_is_split_in_whole_tiles_or_not_at_all() {
+        // Gemma 4's 262,144 rows over a pair: two halves of whole 32-row tiles
+        assert_eq!(
+            vocabulary_head_shares(262_144, 32, 2),
+            Some(vec![0..131_072, 131_072..262_144])
+        );
+        // four ranks: every share whole tiles, together every row once
+        let four = vocabulary_head_shares(262_144, 32, 4).expect("four ranks");
+        assert_eq!(four.len(), 4);
+        assert!(
+            four.iter()
+                .all(|share| share.start % 32 == 0 && !share.is_empty())
+        );
+        assert_eq!(four.iter().map(|share| share.len()).sum::<usize>(), 262_144);
+        assert!(four.windows(2).all(|pair| pair[0].end == pair[1].start));
+        // one card keeps the head whole, and so does a pair whose halves would differ
+        assert_eq!(vocabulary_head_shares(262_144, 32, 1), None);
+        assert_eq!(vocabulary_head_shares(96, 32, 2), None);
+        // fewer tiles than cards
+        assert_eq!(vocabulary_head_shares(32, 32, 2), None);
+        // a vocabulary of no whole tiles keeps the head whole for any count of cards, never a partial last tile
+        assert_eq!(vocabulary_head_shares(262_144 + 16, 32, 4), None);
+        assert_eq!(vocabulary_head_shares(262_144 + 16, 32, 8), None);
     }
 }

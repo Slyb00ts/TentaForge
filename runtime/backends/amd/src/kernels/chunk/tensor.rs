@@ -151,6 +151,9 @@ pub(crate) struct TensorState {
     /// **This card's flag block** (`tenta_tensor_parallel::flags`) where every rank runs in this process: what its
     /// peers raise into and its exchanges wait on in the kernel, where the map finds every pair on the peer road.
     flag_block: Option<Arc<crate::kernels::group::FlagBlock>>,
+    /// **This card's buffer of whole logits rows where a Gemma 4 group splits its head** (`gemma4::HeadSplit`): every
+    /// rank of the process writes its rows of the head into it, mapped into each other card; `None` elsewhere.
+    head_rows: Option<ManuallyDrop<MemoryBuffer>>,
 }
 
 /// **The handoff signals a dense card's bank holds**: one an exchange, two exchanges a layer (the
@@ -174,6 +177,10 @@ impl Drop for TensorState {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and never used again.
         crate::kernels::group::keep_mapped(unsafe { ManuallyDrop::take(&mut self.signals) });
+        if let Some(rows) = self.head_rows.as_mut() {
+            // SAFETY: taken once, here, and never used again.
+            crate::kernels::group::keep_mapped(unsafe { ManuallyDrop::take(rows) });
+        }
     }
 }
 
@@ -735,7 +742,7 @@ impl NativePrefillEngine {
         group: TensorRank,
         cards: &GroupCards<'_>,
     ) -> io::Result<TensorPeer> {
-        let (layers, hidden, bf16) = match &self.program {
+        let (layers, hidden, bf16, head) = match &self.program {
             ProgramPart::Gemma4(part) => {
                 let block = part
                     .metadata
@@ -767,21 +774,52 @@ impl NativePrefillEngine {
                         .map_or(block.layers.len(), |engine| engine.exchange_layers()),
                     block.hidden as usize,
                     part.share.as_ref().is_some_and(|share| share.bf16),
+                    // (the rows of the head each rank computes, and the vocabulary: a group with a rank in another
+                    // instance keeps its head whole)
+                    part.engine
+                        .as_ref()
+                        .and_then(crate::kernels::gemma4::Gemma4Engine::head_shares)
+                        .filter(|_| !cards.any_remote())
+                        .map(|shares| (shares, block.vocabulary as usize)),
                 )
             }
             ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
         };
         let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden, group.ranks());
-        let mut state =
-            self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?;
+        // (a split head's exchange is the bank's one past the layers')
+        let mut state = self.open_group_state(
+            group,
+            cards,
+            Vec::new(),
+            (layers + usize::from(head.is_some()), hidden, slot_bytes),
+        )?;
         state.bf16 = bf16;
+        if let Some((_, vocabulary)) = head.as_ref() {
+            let context = self.runner.context().clone();
+            let rows = ManuallyDrop::new(MemoryBuffer::allocate(
+                &context,
+                (crate::kernels::gemma4::GEMMA4_HEAD_SPLIT_ROWS * vocabulary * 4) as u64,
+                MemoryKind::DeviceData,
+            )?);
+            for card in crate::kernels::group::other_cards(&context, group, cards) {
+                crate::kernels::group::map_into_card(&rows, &context, card)?;
+            }
+            state.head_rows = Some(rows);
+        }
         // **what the state holds on the card is no more than the placement priced** (the review of `eb021eace`, L2):
         // the partial, the rank tree's sums and the receive slots in the card's memory, read off the buffers
         // themselves (a slot on the host road holds less, never more)
         let held = state.partial_feed.size() as u64
             + state.tree.as_ref().map_or(0, |tree| tree.size() as u64)
-            + state._received.card_bytes();
-        let priced = crate::kernels::gemma4::gemma4_group_state_bytes(hidden, group.ranks());
+            + state._received.card_bytes()
+            + state
+                .head_rows
+                .as_ref()
+                .map_or(0, |rows| rows.size() as u64);
+        let priced = crate::kernels::gemma4::gemma4_group_state_bytes(hidden, group.ranks())
+            + head.as_ref().map_or(0, |(_, vocabulary)| {
+                crate::kernels::gemma4::gemma4_head_rows_bytes(*vocabulary, true, group.ranks())
+            });
         if held > priced {
             return Err(refused(format!(
                 "a Gemma 4 rank's group state holds {held} bytes on its card past the {priced} its placement priced"
@@ -802,7 +840,7 @@ impl NativePrefillEngine {
             signals: state.signals.va(),
             received: state._received.addresses(),
             roads: state._received.roads(),
-            logits: 0,
+            logits: state.head_rows.as_ref().map_or(0, |rows| rows.va()),
             flags: state.flag_block.as_ref().map_or(0, |block| block.va()),
         }
     }
@@ -877,6 +915,7 @@ impl NativePrefillEngine {
             remote,
             bf16: false,
             flag_block,
+            head_rows: None,
         })
     }
 
@@ -938,6 +977,33 @@ impl NativePrefillEngine {
             }
         };
         state.meeting = Some(meeting);
+        // **a split head's share** (`gemma4::HeadSplit`): this card's buffer of whole rows and every peer's, in rank order
+        let split = match state.head_rows.as_ref() {
+            Some(rows) => {
+                let peers: Vec<u64> = state.group.peers().map(|peer| peers[peer].logits).collect();
+                if peers.contains(&0) {
+                    return Err(refused(
+                        "a Gemma 4 group whose ranks do not all split the head",
+                    ));
+                }
+                Some((state.group.rank(), rows.va(), peers))
+            }
+            None => None,
+        };
+        if let Some((rank, own, peers)) = split {
+            let ProgramPart::Gemma4(part) = &mut self.program else {
+                return Err(refused("a split head of no Gemma 4 program"));
+            };
+            let engine = part
+                .engine
+                .as_mut()
+                .ok_or_else(|| refused("a split head of no Gemma 4 engine"))?;
+            let rows = engine
+                .head_shares()
+                .and_then(|shares| shares.get(rank).cloned())
+                .ok_or_else(|| refused("a Gemma 4 rank with no share of the head"))?;
+            engine.set_head_split(crate::kernels::gemma4::HeadSplit { rows, own, peers })?;
+        }
         Ok(())
     }
 

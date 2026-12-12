@@ -15089,6 +15089,27 @@ impl ScheduleEngine {
         self.state_pages.records_mut().promise(region, promised);
     }
 
+    /// **Whether `seat`'s request drafts** (the shared `SeatPool::store_promise_drafts`'s mark): an
+    /// undrafted seat wants no verify shadow and no drafter ring, proposes nothing and verifies no run
+    /// of more than one token.
+    #[must_use]
+    pub fn seat_drafts(&self, seat: usize) -> bool {
+        self.state_pages.records().drafts(seat)
+    }
+
+    /// **Leaves `seat`'s request undrafted where another card of its group or span did** (one
+    /// group-wide decision at the promise, the review's H1 of 2026-12-12): its ring riding the promise
+    /// is let go and the promised records are held again without its shadow and ring (a hold of less
+    /// than before, so it holds where the one before held).
+    pub fn leave_seat_undrafted(&mut self, seat: usize) {
+        if !self.seat_drafts(seat) {
+            return;
+        }
+        self.state_pages.records_mut().draft(seat, false);
+        let _ = self.drop_rings_ahead(|ahead| ahead == seat);
+        let _ = self.hold_promised_records();
+    }
+
     /// **The positions `seat`'s last granted promise named**, zero for none: a model whose cards
     /// answer one promise differently puts the cards that granted it back to this.
     #[must_use]
@@ -25035,6 +25056,60 @@ impl Drop for ScheduleEngine {
 /// verify word waits: ..`, `BUSY`): no shortage of records, so no host gives a seat for it.
 pub(crate) fn staged_seat_verifies_no_run(seat: usize) -> String {
     format!("seat {seat} is staged from the disk tier and verifies no run")
+}
+
+/// **A card's drafting mark of a seat** (the shared `SeatPool::store_promise_drafts`'s), read and lowered by
+/// [`one_drafting_decision`] and [`undrafted_run_of`] over every card of a group or span.
+pub(crate) trait DraftMark {
+    /// Whether the card lets `seat`'s request draft.
+    fn seat_drafts(&self, seat: usize) -> bool;
+    /// Leaves `seat`'s request undrafted on the card, its holds taken again without its shadow and ring.
+    fn leave_seat_undrafted(&mut self, seat: usize);
+}
+
+impl DraftMark for ScheduleEngine {
+    fn seat_drafts(&self, seat: usize) -> bool {
+        Self::seat_drafts(self, seat)
+    }
+
+    fn leave_seat_undrafted(&mut self, seat: usize) {
+        Self::leave_seat_undrafted(self, seat);
+    }
+}
+
+/// **One drafting decision for a group or span's seat** (the review's H1 of 2026-12-12): each card asked
+/// `SeatPool::store_promise_drafts` alone against its own room, so where any card left `seat` undrafted, every card
+/// does. Answers whether the seat drafts.
+pub(crate) fn one_drafting_decision<'c, C: DraftMark + ?Sized + 'c>(
+    cards: impl IntoIterator<Item = &'c mut C>,
+    seat: usize,
+) -> bool {
+    let mut cards: Vec<&mut C> = cards.into_iter().collect();
+    if cards.iter().all(|card| card.seat_drafts(seat)) {
+        return true;
+    }
+    for card in &mut cards {
+        card.leave_seat_undrafted(seat);
+    }
+    false
+}
+
+/// **The seat of a run of more than one token (`(seat, tokens)`) that any card left undrafted**, asked of every card
+/// of a group or span before any of them rehearses or runs, so no card meets or runs a pass another refuses (a refusal
+/// releases no peer: its meeting would time out and fence the model).
+pub(crate) fn undrafted_run_of<'c, C: DraftMark + ?Sized + 'c>(
+    cards: impl IntoIterator<Item = &'c C> + Clone,
+    runs: impl IntoIterator<Item = (usize, usize)>,
+) -> Option<usize> {
+    runs.into_iter()
+        .filter(|(_, tokens)| *tokens > 1)
+        .map(|(seat, _)| seat)
+        .find(|seat| {
+            cards
+                .clone()
+                .into_iter()
+                .any(|card| !card.seat_drafts(*seat))
+        })
 }
 
 /// **A verify run of more than one token on a seat promised undrafted** (the shared `SeatPool::store_promise_drafts`):
@@ -36898,5 +36973,71 @@ mod qsa_prompt_attention_tests {
         assert_eq!(plan[1].program, Program::AttentionHeadRowsQ8Kv1);
         assert_eq!(plan[1].arguments, grouped(chunk, 96, 160));
         assert_eq!(plan[1].workgroups, 160 / 2);
+    }
+}
+
+#[cfg(test)]
+mod drafting_decision_tests {
+    use super::{DraftMark, one_drafting_decision, undrafted_run_of};
+
+    /// A card whose room let some seats draft.
+    struct Card {
+        drafts: Vec<bool>,
+        holds_taken_again: usize,
+    }
+
+    impl DraftMark for Card {
+        fn seat_drafts(&self, seat: usize) -> bool {
+            self.drafts[seat]
+        }
+
+        fn leave_seat_undrafted(&mut self, seat: usize) {
+            if self.drafts[seat] {
+                self.drafts[seat] = false;
+                self.holds_taken_again += 1;
+            }
+        }
+    }
+
+    /// **Ranks with different room take one drafting decision, and a verify of an undrafted seat is refused on every
+    /// rank before any runs** (the review's H1 of 2026-12-12): rank 1's room left seat 2 undrafted where rank 0's let it
+    /// draft; the decision leaves it undrafted on both (rank 0's holds taken again, rank 1's untouched), so a
+    /// lookup's two-token run on it is found before any rank rehearses or meets, a one-token run is not, and a seat
+    /// every rank lets draft keeps drafting with nothing taken again.
+    ///
+    /// **Mutation caught:** the decision taken by rank 0 alone (rank 1 refuses inside the meeting rank 0 entered), the
+    /// check asked of the first card only, or one-token runs refused.
+    #[test]
+    fn ranks_with_different_room_take_one_drafting_decision() {
+        let mut ranks = [
+            Card {
+                drafts: vec![true; 4],
+                holds_taken_again: 0,
+            },
+            Card {
+                drafts: vec![true, true, false, true],
+                holds_taken_again: 0,
+            },
+        ];
+        assert!(
+            undrafted_run_of(ranks.iter(), [(2, 2)]) == Some(2),
+            "asked of every rank"
+        );
+        assert!(one_drafting_decision(ranks.iter_mut(), 1));
+        assert!(!one_drafting_decision(ranks.iter_mut(), 2));
+        assert!(
+            ranks
+                .iter()
+                .all(|rank| !rank.seat_drafts(2) && rank.seat_drafts(1))
+        );
+        assert_eq!(
+            ranks
+                .iter()
+                .map(|rank| rank.holds_taken_again)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(undrafted_run_of(ranks.iter(), [(1, 3), (2, 2)]), Some(2));
+        assert_eq!(undrafted_run_of(ranks.iter(), [(1, 3), (2, 1)]), None);
     }
 }

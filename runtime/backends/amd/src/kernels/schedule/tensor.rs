@@ -1444,7 +1444,7 @@ fn name_maxima(dispatch: &mut Dispatch, maxima: Option<(u64, u32, u32)>) {
 /// Overrides the row stride a tiled product writes its tokens at. The kernels take one number for
 /// the plane's height and for the distance between two tokens' rows; a product over half of a plane
 /// writes its half into a buffer of the whole height by being told the whole height.
-pub(super) fn with_output_stride(mut dispatch: Dispatch, stride: usize) -> Dispatch {
+pub(crate) fn with_output_stride(mut dispatch: Dispatch, stride: usize) -> Dispatch {
     for (offset, value) in &mut dispatch.arguments {
         if *offset == 28 {
             *value = stride as u64;
