@@ -1887,6 +1887,15 @@ pub fn write_qwen35_small_q8() -> String {
     emit(qwen35_small(2), false)
 }
 
+/// **One card's key head of Qwen3.5's small hybrids' prompt attention on a tensor group** (the group's split cache):
+/// [`write_qwen35_small_q8`]'s body at four query heads over one key head, compact. Every head's arithmetic is the small
+/// geometry's; only the head count and the strides it addresses by change, so each head answers the whole program's
+/// bits for that head (the AMD backend's card test holds them). A card of two key heads (Qwen3.5 4B on a pair) runs
+/// [`write_qwen35_small_q8`] itself.
+pub fn write_qwen35_small_q4() -> String {
+    emit(qwen35_small(1), false)
+}
+
 /// **The prompt attention of Qwen3.5 4B's full-attention layers**: 16 heads of 256 over 4 key heads.
 pub fn write_qwen35_small_q16() -> String {
     emit(qwen35_small(4), false)

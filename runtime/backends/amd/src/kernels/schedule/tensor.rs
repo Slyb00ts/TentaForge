@@ -7397,7 +7397,8 @@ mod residency_tests {
                 host,
                 "shape {index}"
             );
-            assert_eq!(host, index == 0, "only Qwen 3.8's shape splits");
+            // (Qwen 3.8's shape, and Qwen3.5's small hybrids' four query heads a key head since their share programs)
+            assert_eq!(host, index != 3, "every gated shape of heads of 256 splits");
         }
         // **The two no longer differ** (ADR-0049 S24-7): the placement words read the residency
         // rule itself, so the shape alone with no recurrence (a model the dense engine runs, which

@@ -161,11 +161,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Gemma 4 31B's DFlash drafter's two block attentions (thirty-two heads over four, the drafter split by key heads)
 /// 292 in a hundred and sixty-five, and a tensor group's in-kernel handoff over uncached flags
 /// (`tenta_tensor_parallel::flags`) 293 in the same, and a pair's and a group of four's card of Qwen3-Reranker 4B's
-/// prompt attention (its cache split by key heads) 295 in a hundred and sixty-six.
+/// prompt attention (its cache split by key heads) 295 in a hundred and sixty-six, and a card's key head of Qwen3.5's
+/// small hybrids on a tensor group (four heads of 256 over one) 296 in a hundred and sixty-seven.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 166 * 65_536;
+pub const CODE_BYTES: u64 = 167 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -683,6 +684,9 @@ pub enum Program {
     /// **Qwen3.5 0.8B: 8 heads over 2 key heads, prompt attention**: `AttentionFlashWide`'s body at four query heads to a key
     /// head of 256 (TF-P02-104).
     AttentionFlashWideQ8,
+    /// **One card's key head of Qwen3.5's small hybrids on a tensor group** (the group's split cache): `AttentionFlashWideQ8`'s
+    /// body at four heads over one key head of 256, compact; every head answers the whole program's bits for that head.
+    AttentionFlashWideQ4,
     /// **Qwen3.5 4B: 16 heads over 4 key heads, prompt attention**: `AttentionFlashWide`'s body at four query heads to a key
     /// head of 256 (TF-P02-104).
     AttentionFlashWideQ16,
@@ -995,7 +999,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 295;
+    pub const COUNT: usize = 296;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1167,6 +1171,7 @@ impl Program {
         Self::AttentionFlashWideH12,
         Self::AttentionFlashWideH6,
         Self::AttentionFlashWideQ8,
+        Self::AttentionFlashWideQ4,
         Self::AttentionFlashWideQ16,
         Self::AttentionFlashWideQ16Kv2,
         Self::AttentionHeadRowsQ16Kv2,
@@ -1540,6 +1545,7 @@ impl Program {
             Self::MoeCombine => "emit_moe_combine",
             Self::AttentionFlashWideH12 => "emit_attention_flash_wide_h12",
             Self::AttentionFlashWideQ8 => "emit_attention_flash_wide_q8",
+            Self::AttentionFlashWideQ4 => "emit_attention_flash_wide_q4",
             Self::AttentionFlashWideQ16 => "emit_attention_flash_wide_q16",
             Self::AttentionFlashWideQ16Kv2 => "emit_attention_flash_wide_q16_kv2",
             Self::AttentionHeadRowsQ16Kv2 => "emit_attention_head_rows_q16_kv2",
@@ -1877,6 +1883,7 @@ impl Program {
             Self::MoeCombine => emitter.emit_moe_combine(),
             Self::AttentionFlashWideH12 => emitter.emit_attention_flash_wide_h12(),
             Self::AttentionFlashWideQ8 => emitter.emit_attention_flash_wide_q8(),
+            Self::AttentionFlashWideQ4 => emitter.emit_attention_flash_wide_q4(),
             Self::AttentionFlashWideQ16 => emitter.emit_attention_flash_wide_q16(),
             Self::AttentionFlashWideQ16Kv2 => emitter.emit_attention_flash_wide_q16_kv2(),
             Self::AttentionHeadRowsQ16Kv2 => emitter.emit_attention_head_rows_q16_kv2(),
@@ -2222,6 +2229,7 @@ impl Program {
             Self::MoeCombine => Some("moe_combine_gfx1201_v1.s"),
             Self::AttentionFlashWideH12 => Some("attention_flash_wide_h12_gfx1201_v1.s"),
             Self::AttentionFlashWideQ8 => Some("attention_flash_wide_q8_gfx1201_v1.s"),
+            Self::AttentionFlashWideQ4 => Some("attention_flash_wide_q4_gfx1201_v1.s"),
             Self::AttentionFlashWideQ16 => Some("attention_flash_wide_q16_gfx1201_v1.s"),
             Self::AttentionFlashWideQ16Kv2 => Some("attention_flash_wide_q16_kv2_gfx1201_v1.s"),
             Self::AttentionHeadRowsQ16Kv2 => Some("attention_head_rows_q16_kv2_gfx1201_v1.s"),
@@ -2342,7 +2350,9 @@ impl Program {
             | Self::AttentionFlashFp8CacheH6
             | Self::AttentionFlashFp8CacheH12 => 6,
             // Qwen3.5's small hybrids: four query heads to a key head
-            Self::AttentionFlashWideQ8 | Self::AttentionFlashWideQ16 => 4,
+            Self::AttentionFlashWideQ8
+            | Self::AttentionFlashWideQ4
+            | Self::AttentionFlashWideQ16 => 4,
             // Qwen4-35B-A3B: eight query heads to a key head
             Self::AttentionFlashWideQ16Kv2 | Self::AttentionFlashWideQ8Kv1 => 8,
             _ => 1,
@@ -2571,6 +2581,7 @@ impl Program {
             Self::MoeCombine => MOE_COMBINE_THREADS,
             Self::AttentionFlashWideH12 => 192,
             Self::AttentionFlashWideQ8 => 128,
+            Self::AttentionFlashWideQ4 => 128,
             Self::AttentionFlashWideQ16 => 128,
             Self::AttentionFlashWideQ16Kv2 => 256,
             Self::AttentionHeadRowsQ16Kv2 => 32,
@@ -2888,6 +2899,7 @@ impl Program {
             Self::MoeCombine => 0,
             Self::AttentionFlashWideH12 => 32_768,
             Self::AttentionFlashWideQ8 => 32_768,
+            Self::AttentionFlashWideQ4 => 32_768,
             Self::AttentionFlashWideQ16 => 32_768,
             Self::AttentionFlashWideQ16Kv2 => 32_768,
             Self::AttentionHeadRowsQ16Kv2 => 0,
@@ -3359,7 +3371,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 107] = [
+        const MIXED_ONLY: [(&str, &str); 108] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3585,6 +3597,10 @@ mod tests {
             (
                 "AttentionFlashWideQ8",
                 "Qwen3.5 0.8B's prompt attention, 8 heads of 256 over 2 key heads (TF-P02-104)",
+            ),
+            (
+                "AttentionFlashWideQ4",
+                "one card's key head of Qwen3.5's small hybrids on a tensor group, 4 heads of 256 over 1",
             ),
             (
                 "AttentionFlashWideQ16",

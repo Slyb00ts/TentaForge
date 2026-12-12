@@ -127,21 +127,21 @@ use super::{
     attention_flash_wide_grid_h12_program, attention_flash_wide_grid_program,
     attention_flash_wide_h6_program, attention_flash_wide_h12_program,
     attention_flash_wide_int4_keys_fp8_values_program, attention_flash_wide_program,
-    attention_flash_wide_q8_kv1_program, attention_flash_wide_q8_program,
-    attention_flash_wide_q16_kv2_program, attention_flash_wide_q16_program,
-    attention_fp8_fold_program, attention_fp8_program, attention_fp8_shared3_program,
-    attention_fp8_shared4_program, attention_fp8_shared5_program, attention_fp8_shared6_program,
-    attention_grid_merge_program, attention_head_rows_q8_kv1_program,
-    attention_head_rows_q16_kv2_program, attention_prefill_program, attention_wide_grid_program,
-    attention_wide_indexed_kv1_program, attention_wide_indexed_program,
-    attention_wide_int4_keys_fp8_values_program, attention_wide_program,
-    attention_wide_rows_program, attention_wide_tiled_program, bf16_gemm_f16_program,
-    bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program, bf16_gemm_f16_t32_program,
-    bf16_rerank_program, chain_ids_program, conv_causal_program, copy_columns_program,
-    copy_flat_program, copy_list_program, delta_chunked_program, delta_rule_f16_program,
-    delta_rule_program, delta_rule_sigmoid_program, delta_split_program, delta_wmma_program,
-    dflash_conv_program, dspine_finish_program, dspine_message_program, dspine_rank_sum_program,
-    dspine_resolve_program, dspine_row_scale_program, elementwise_program,
+    attention_flash_wide_q4_program, attention_flash_wide_q8_kv1_program,
+    attention_flash_wide_q8_program, attention_flash_wide_q16_kv2_program,
+    attention_flash_wide_q16_program, attention_fp8_fold_program, attention_fp8_program,
+    attention_fp8_shared3_program, attention_fp8_shared4_program, attention_fp8_shared5_program,
+    attention_fp8_shared6_program, attention_grid_merge_program,
+    attention_head_rows_q8_kv1_program, attention_head_rows_q16_kv2_program,
+    attention_prefill_program, attention_wide_grid_program, attention_wide_indexed_kv1_program,
+    attention_wide_indexed_program, attention_wide_int4_keys_fp8_values_program,
+    attention_wide_program, attention_wide_rows_program, attention_wide_tiled_program,
+    bf16_gemm_f16_program, bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program,
+    bf16_gemm_f16_t32_program, bf16_rerank_program, chain_ids_program, conv_causal_program,
+    copy_columns_program, copy_flat_program, copy_list_program, delta_chunked_program,
+    delta_rule_f16_program, delta_rule_program, delta_rule_sigmoid_program, delta_split_program,
+    delta_wmma_program, dflash_conv_program, dspine_finish_program, dspine_message_program,
+    dspine_rank_sum_program, dspine_resolve_program, dspine_row_scale_program, elementwise_program,
     embed_gather_bf16_program, embed_gather_program, embed_gather_q4_program,
     embed_gather_q5_program, embed_gather_q6_program, embed_gather_q8_program,
     exchange_flags_program, f16_gemm_f16_program, f16_gemm_f16_t16_program,
@@ -2562,6 +2562,11 @@ pub(super) fn build_attention_flash_wide_q8(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, attention_flash_wide_q8_spec())
+}
+pub(super) fn build_attention_flash_wide_q4(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_wide_q4_spec())
 }
 pub(super) fn build_attention_flash_wide_q16(
     emitter: Emitter,
@@ -6651,6 +6656,18 @@ fn attention_flash_wide_q8_spec() -> ModuleSpec {
         program: attention_flash_wide_q8_program().to_vec(),
     }
 }
+/// One card's key head of Qwen3.5's small hybrids' prompt attention on a tensor group (4 heads over 1 key head): the
+/// eight-head program's body and arguments at one key head, its identity the eight-head program's share of one.
+fn attention_flash_wide_q4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-wide-q4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashWideQ8KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001f,
+        source_bytes: super::share_identity(AttentionFlashWideQ8KernelIr::V1.canonical_bytes(), 1),
+        program: attention_flash_wide_q4_program().to_vec(),
+    }
+}
 /// Qwen3.5's small hybrids' prompt attention at 16 heads over 4 key heads: the twenty-four-head
 /// program's body, the same registers, so the same granule.
 fn attention_flash_wide_q16_spec() -> ModuleSpec {
@@ -7689,6 +7706,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-attention-flash-wide-v1" => Ok(attention_flash_wide_spec()),
         "gfx1201-attention-flash-wide-h12-v1" => Ok(attention_flash_wide_h12_spec()),
         "gfx1201-attention-flash-wide-q8-v1" => Ok(attention_flash_wide_q8_spec()),
+        "gfx1201-attention-flash-wide-q4-v1" => Ok(attention_flash_wide_q4_spec()),
         "gfx1201-attention-flash-wide-q16-v1" => Ok(attention_flash_wide_q16_spec()),
         "gfx1201-attention-flash-wide-q16-kv2-v1" => Ok(attention_flash_wide_q16_kv2_spec()),
         "gfx1201-attention-head-rows-q16-kv2-v1" => Ok(attention_head_rows_q16_kv2_spec()),

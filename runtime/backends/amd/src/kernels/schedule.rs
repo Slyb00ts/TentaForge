@@ -6662,6 +6662,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::MoeCombine
         | Program::AttentionFlashWideH12
         | Program::AttentionFlashWideQ8
+        | Program::AttentionFlashWideQ4
         | Program::AttentionFlashWideQ16
         | Program::AttentionFlashWideH6
         | Program::AttentionFlashFp8
@@ -7602,6 +7603,24 @@ fn share_prompt(attention: AttentionGeometry, query_heads: usize) -> io::Result<
             )),
         };
     }
+    // Qwen3.5's small hybrids' gated heads of 256, four query heads a key head: two key heads on a card (the 4B on a pair)
+    // run the 0.8B's whole program, one key head its four-head share
+    if matches!(
+        attention,
+        AttentionGeometry::Gated256Q8 | AttentionGeometry::Gated256Q16
+    ) {
+        return match query_heads {
+            8 => Ok(Program::AttentionFlashWideQ8),
+            4 => Ok(Program::AttentionFlashWideQ4),
+            other => Err(refused(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "a card attends {other} of a small hybrid's query heads and its split prompt programs are \
+                     emitted for four and eight"
+                ),
+            )),
+        };
+    }
     match (attention.routed(), query_heads) {
         (false, 12) => Ok(Program::AttentionFlashWideH12),
         (false, 6) => Ok(Program::AttentionFlashWideH6),
@@ -7658,13 +7677,16 @@ fn attention_places_of(
     ranks: usize,
 ) -> io::Result<Option<Vec<tenta_tensor_parallel::partition::AttentionPlace>>> {
     // the hybrid's gated heads of 256 at six query heads a key head, or Qwen4-35B-A3B's at eight (ADR-0049 amendment of
-    // 2026-12-11), or the routed engine's heads of 128 over a half-precision cache (OLMoE: its query and key normed over
+    // 2026-12-11), or Qwen3.5's small hybrids' at four (0.8B and 4B, each card one or two key heads), or the routed engine's heads of 128 over a half-precision cache (OLMoE: its query and key normed over
     // the whole projection, then each card's own heads compact)
     let runs = (attention.gated()
         && form.head_norms
         && matches!(
             attention.prompt(RecurrentCache::Half),
-            Program::AttentionFlashWide | Program::AttentionFlashWideQ16Kv2
+            Program::AttentionFlashWide
+                | Program::AttentionFlashWideQ16Kv2
+                | Program::AttentionFlashWideQ8
+                | Program::AttentionFlashWideQ16
         ))
         || (attention.routed() && cache == RecurrentCache::Half)
         // the reranker's grouped plain heads of 128 over a half-precision cache, each card's own heads normed, turned,
@@ -35585,6 +35607,8 @@ mod dispatch_levers_device_tests;
 mod plain_share_device_tests;
 #[cfg(test)]
 mod routed_share_device_tests;
+#[cfg(test)]
+mod small_share_device_tests;
 
 #[cfg(test)]
 mod flat_rows_device_tests;

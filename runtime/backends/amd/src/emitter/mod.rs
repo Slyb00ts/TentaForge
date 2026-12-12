@@ -82,6 +82,7 @@ mod attention_flash_wide_h6;
 mod attention_flash_wide_int4_keys_fp8_values;
 mod attention_flash_wide_q16;
 mod attention_flash_wide_q16_kv2;
+mod attention_flash_wide_q4;
 mod attention_flash_wide_q8;
 mod attention_flash_wide_q8_kv1;
 mod attention_fp8;
@@ -661,6 +662,7 @@ pub enum Instruction {
     MoeCombineProgram,
     AttentionFlashWideH12Program,
     AttentionFlashWideQ8Program,
+    AttentionFlashWideQ4Program,
     AttentionFlashWideQ16Program,
     AttentionFlashWideQ16Kv2Program,
     AttentionFlashWideQ8Kv1Program,
@@ -7707,6 +7709,10 @@ impl Emitter {
                 output.extend_from_slice(&attention_flash_wide_q8::program());
                 return Ok(());
             }
+            Instruction::AttentionFlashWideQ4Program => {
+                output.extend_from_slice(&attention_flash_wide_q4::program());
+                return Ok(());
+            }
             Instruction::AttentionFlashWideQ16Program => {
                 output.extend_from_slice(&attention_flash_wide_q16::program());
                 return Ok(());
@@ -9495,6 +9501,10 @@ impl Emitter {
 
     pub fn emit_attention_flash_wide_q8(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_wide_q8(self)
+    }
+    /// One card's key head of Qwen3.5's small hybrids' prompt attention on a tensor group: four heads over one key head.
+    pub fn emit_attention_flash_wide_q4(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_wide_q4(self)
     }
     pub fn emit_attention_flash_wide_q16(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_wide_q16(self)
@@ -11454,6 +11464,9 @@ fn attention_flash_fp8_cache_h6_program() -> [Instruction; 1] {
 
 fn attention_flash_wide_q8_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashWideQ8Program]
+}
+fn attention_flash_wide_q4_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashWideQ4Program]
 }
 fn attention_flash_wide_q16_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashWideQ16Program]

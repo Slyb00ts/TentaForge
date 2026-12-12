@@ -542,17 +542,6 @@ impl ShapeFacts {
             && self.query_heads == self.kv_heads * PLAIN_SHARE_GROUP
     }
 
-    /// **Whether this is the hybrid engine's small gated attention** (Qwen3.5 0.8B and 4B): recurrent, heads of 256,
-    /// four query heads a key head, which no share program reads yet.
-    #[must_use]
-    pub const fn small_gated(&self) -> bool {
-        matches!(self.engine, ShardEngine::Hybrid)
-            && self.recurrence.is_some()
-            && self.layer_kinds.is_none()
-            && self.head_dim == ATTENTION_SHARE_HEAD_DIM
-            && self.query_heads == self.kv_heads * 4
-    }
-
     /// **Whether layer `layer` caches keys and values of its own**: every layer of a shape with no layer kinds; an
     /// owning layer of one that names them (a shared layer reads an earlier layer's cache and holds none).
     #[must_use]
@@ -660,6 +649,15 @@ pub const PLAIN_SHARE_GROUP: usize = 4;
 /// AMD backend's `AttentionFlashWideQ8Kv1` and `AttentionHeadRowsQ8Kv1`, its indexed reader and append over a row of
 /// 256), every block key of the replicated indexer beside it.
 pub const STREAM_SHARE_KEY_HEADS: [usize; 1] = [1];
+
+/// **The share shapes of Qwen3.5's small hybrids** (0.8B: 8 gated query heads over 2 key heads of 256; 4B: 16 over 4):
+/// a card holds one or two key heads and the four query heads that read each — the AMD backend's `AttentionFlashWideQ4`
+/// and `AttentionFlashWideQ8` prompt programs and its cache appends of rows of 256 and 512. The 0.8B splits on a pair,
+/// the 4B on two to four cards; every other count is refused by the never-whole rule.
+pub const SMALL_SHARE_KEY_HEADS: [usize; 2] = [1, 2];
+
+/// The query heads a key head of Qwen3.5's small hybrids' share shapes.
+pub const SMALL_SHARE_GROUP: usize = 4;
 
 /// The query heads a key head of the routed stream's share shape.
 pub const STREAM_SHARE_GROUP: usize = 8;
@@ -940,6 +938,18 @@ pub fn attention_split(
                 &STREAM_SHARE_KEY_HEADS,
             )
         }
+        // Qwen3.5's small hybrids (0.8B and 4B): four gated query heads a key head of 256, one or two key heads a card
+        ShardEngine::Hybrid
+            if shape.recurrence.is_some()
+                && shape.kv_heads > 0
+                && shape.query_heads == shape.kv_heads * SMALL_SHARE_GROUP =>
+        {
+            (
+                ATTENTION_SHARE_HEAD_DIM,
+                SMALL_SHARE_GROUP,
+                &SMALL_SHARE_KEY_HEADS,
+            )
+        }
         ShardEngine::Hybrid if shape.recurrence.is_some() => (
             ATTENTION_SHARE_HEAD_DIM,
             ATTENTION_SHARE_GROUP,
@@ -988,11 +998,13 @@ pub fn attention_split(
         };
     }
     // **The grid** (slice S24-8): past the key heads, or asked by the diagnostic
-    // the routed stream's engine runs no grid either
+    // the routed stream's engine runs no grid either, nor Qwen3.5's small hybrids (no slice program of four heads a key
+    // head is emitted)
     if shape.engine == ShardEngine::Dense
         || shape.routed()
         || shape.plain_grouped()
         || group == STREAM_SHARE_GROUP
+        || group == SMALL_SHARE_GROUP
     {
         return whole(WholeAttention::GridEngine);
     }
@@ -1057,9 +1069,6 @@ pub const SEQUENCE_SLICES_REFUSED: &str = "a layer's key heads do not divide ove
 /// A shape of layer kinds whose cards cannot cut a layer by key heads (Gemma 4 E2B's one key head a kind) is cut in
 /// sequence slices, which hold no key head whole: an engine that runs no slice program for it refuses it by name at its
 /// own cut ([`SEQUENCE_SLICES_REFUSED`]).
-///
-/// The hybrid engine's small gated shapes (Qwen3.5 0.8B and 4B: four query heads a key head of 256) keep their
-/// whole attention until their share programs land, so their served pairs are never left without a road.
 #[must_use]
 pub fn whole_cache_refusal(
     shape: &ShapeFacts,
@@ -1089,7 +1098,6 @@ pub fn whole_cache_refusal(
     }
     match attention_split(shape, ranks, inputs) {
         AttentionSplit::Whole(WholeAttention::OneCard) => None,
-        AttentionSplit::Whole(WholeAttention::Shape) if shape.small_gated() => None,
         AttentionSplit::Whole(why) => Some(format!(
             "a group of {ranks} would hold the attention of {} query heads over {} key heads of {} whole on every \
              card ({}): {never}",
@@ -3234,8 +3242,9 @@ mod tests {
                 head_dim: 128,
                 ..qwen
             },
+            // (four query heads a key head is Qwen3.5's small hybrids', which split: five is no program's)
             ShapeFacts {
-                query_heads: 16,
+                query_heads: 20,
                 ..qwen
             },
         ] {
@@ -3405,7 +3414,8 @@ mod tests {
         assert_eq!(whole_cache_refusal(&reranker, 2, none), None);
         assert_eq!(whole_cache_refusal(&reranker, 4, none), None);
         assert!(whole_cache_refusal(&reranker, 8, none).is_some());
-        // the small gated shapes (Qwen3.5 0.8B: 8 query heads over 2 of 256) keep their whole road for now
+        // the small gated shapes (Qwen3.5 0.8B: 8 query heads over 2 of 256) split on a pair and are refused past it:
+        // no whole road is left
         let small = ShapeFacts {
             query_heads: 8,
             kv_heads: 2,
@@ -3413,8 +3423,55 @@ mod tests {
             recurrence,
             ..routed
         };
-        assert!(small.small_gated());
         assert_eq!(whole_cache_refusal(&small, 2, none), None);
+        assert!(whole_cache_refusal(&small, 4, none).is_some());
+    }
+
+    /// **Qwen3.5's small hybrids split their cache by key heads** (0.8B: 8 gated query heads over 2 key heads of 256;
+    /// 4B: 16 over 4; the owner's rule that a group's cache is never whole on a rank): one or two key heads a card, four
+    /// gated query heads each (the 0.8B on a pair, the 4B on two to four cards), never a grid, and every other count
+    /// refused by name.
+    ///
+    /// **Mutation caught:** the whole road kept for these shapes, a grid cut for them, a share of three or four key heads
+    /// admitted, or their query rows read without the gate.
+    #[test]
+    fn the_small_hybrids_caches_are_split_by_key_heads() {
+        let recurrence = Some(RecurrenceFacts {
+            value_heads: 16,
+            key_heads: 16,
+            state: 128,
+        });
+        let small = |query_heads, kv_heads| ShapeFacts {
+            layer_kinds: None,
+            engine: ShardEngine::Hybrid,
+            layers: 24,
+            query_heads,
+            kv_heads,
+            head_dim: 256,
+            recurrence,
+        };
+        let none = AttentionInputs::of_cache(false, false);
+        let (tiny, four) = (small(8, 2), small(16, 4));
+        assert_eq!(attention_split(&tiny, 2, none).label(), "key-heads 1,1");
+        assert_eq!(attention_split(&four, 2, none).label(), "key-heads 2,2");
+        assert_eq!(attention_split(&four, 3, none).label(), "key-heads 1,1,2");
+        assert_eq!(attention_split(&four, 4, none).label(), "key-heads 1,1,1,1");
+        for (shape, ranks) in [(tiny, 2), (four, 2), (four, 3), (four, 4)] {
+            assert_eq!(whole_cache_refusal(&shape, ranks, none), None, "{ranks}");
+        }
+        for (shape, ranks) in [(tiny, 3), (tiny, 4), (four, 5), (four, 8)] {
+            assert!(
+                matches!(
+                    attention_split(&shape, ranks, none),
+                    AttentionSplit::Whole(_)
+                ),
+                "{ranks}"
+            );
+            assert!(
+                whole_cache_refusal(&shape, ranks, none).is_some(),
+                "{ranks}"
+            );
+        }
     }
 
     /// **The reranker's cache is split by key heads** (Qwen3-Reranker 4B: 32 query heads over 8 key heads of 128, no

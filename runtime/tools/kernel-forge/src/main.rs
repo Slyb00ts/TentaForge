@@ -674,6 +674,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_qwen35_small_q8(),
             "attention_flash_wide_q8_gfx1201_v1.s",
         ),
+        // **One card's key head of Qwen3.5's small hybrids on a tensor group**: four heads of 256 over one key head.
+        "attention-flash-wide-q4" => (
+            kernels::attention_flash_wide::write_qwen35_small_q4(),
+            "attention_flash_wide_q4_gfx1201_v1.s",
+        ),
         "attention-flash-wide-q16" => (
             kernels::attention_flash_wide::write_qwen35_small_q16(),
             "attention_flash_wide_q16_gfx1201_v1.s",
@@ -1541,6 +1546,7 @@ const EVERY: &[(&str, &str)] = &[
     ("attention-flash-wide-h12", "attention_flash_wide_h12"),
     ("attention-flash-wide-h6", "attention_flash_wide_h6"),
     ("attention-flash-wide-q8", "attention_flash_wide_q8"),
+    ("attention-flash-wide-q4", "attention_flash_wide_q4"),
     ("attention-flash-wide-q16", "attention_flash_wide_q16"),
     (
         "attention-flash-wide-q16-kv2",
