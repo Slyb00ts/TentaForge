@@ -394,6 +394,15 @@ pub fn write_hoisted_grouped(
     out.line(&format!(
         "s_load_dwordx2 s[38:39], s[0:1], {SLICE_ARGUMENT:#x}"
     ));
+    out.comment("s[34:35] the mirror (zero none), s33 its tokens and the BF16 exchange's bit");
+    out.line(&format!(
+        "s_load_dwordx2 s[34:35], s[0:1], {:#x}",
+        super::gemm_mxfp4::MIRROR_ARGUMENT
+    ));
+    out.line(&format!(
+        "s_load_dword s33, s[0:1], {:#x}",
+        super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT
+    ));
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
@@ -666,6 +675,34 @@ pub fn write_hoisted_grouped(
             ));
         }
     }
+    out.comment("**the same rows into the mirror** (the pair scaling series of 2026-12-12), the tile's tokens below the");
+    out.comment("mirror's (the pass's real rows), as f32 rows or, under the BF16 exchange, two bytes a value at half the offset");
+    out.line("s_mov_b32 s36, exec_lo");
+    super::gemm_mxfp4::mirror_block(&mut out, (sc, sc + 1), |out, bf16| {
+        for tile in 0..ROW_TILES {
+            for token in 0..TOKEN_TILES {
+                let source = acc + 8 * (tile * TOKEN_TILES + token);
+                // (every lane back before its token is computed: the last tile's mask may have left none)
+                out.line("s_mov_b32 exec_lo, s36");
+                out.line(&format!("v_add_u32 v{tmp}, v{tbase}, v3"));
+                if token > 0 {
+                    out.line(&format!("v_add_u32 v{tmp}, {}, v{tmp}", 16 * token));
+                }
+                out.line(&format!("v_cmp_gt_u32 vcc_lo, s33, v{tmp}"));
+                out.line("s_and_b32 exec_lo, s36, vcc_lo");
+                out.line(&format!("v_mul_lo_u32 v{tmp}, s11, v{tmp}"));
+                out.line(&format!("v_add_u32 v{}, v{rowb}, v{}", tmp + 1, tmp + 2));
+                if tile > 0 {
+                    out.line(&format!("v_add_u32 v{0}, {1}, v{0}", tmp + 1, 16 * tile));
+                }
+                out.line(&format!("v_add_u32 v{tmp}, v{}, v{tmp}", tmp + 1));
+                out.line(&format!("v_lshlrev_b32 v{tmp}, 2, v{tmp}"));
+                super::gemm_mxfp4::mirror_store(out, source, tmp, bf16);
+            }
+        }
+    });
+    out.label(".Lnomirror");
+    out.line("s_mov_b32 exec_lo, s36");
     if flat {
         stream_fold(&mut out, rows_per_group);
     }

@@ -36,7 +36,7 @@ use crate::shape::{
     GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing,
     RotaryShape,
 };
-use crate::stream_kernels::{LonePlane, ReadOrder, StreamKernels};
+use crate::stream_kernels::{LonePlane, StreamKernels};
 use crate::stream_pass_shape::{
     MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
     QSA_TURNS, QsaShape, STREAM_ROW_WORDS, StreamRows, StreamSeatRun, qsa_turns,
@@ -1170,6 +1170,7 @@ impl HybridEngine {
         // its MLX affine products run in the row's own order (`stream_product`), every larger pass the tile
         let lone = self.lone_decode_row
             && !self.prompt_rows
+            && !verify
             && runs.len() == 1
             && runs.iter().all(|run| run.tokens.len() == 1);
         // **A prompt chunk's pass** (the delta rule, as the products choose the prefill product): one seat's chunk
@@ -1692,8 +1693,7 @@ impl HybridEngine {
             this.half_given.set(false);
             let half_slot = slot(HALF);
             // **A lone decode row's reads in two launches each** (split by branch, `stream_read_down_by_branch_affine` and
-            // `stream_read_up_by_branch_affine`, or in the chains' five launches' words, `stream_read_down_affine` and
-            // `stream_read_up_affine`): where every read of the pass takes them, each read's norm and the block's write
+            // `stream_read_up_by_branch_affine`): where every read of the pass takes them, each read's norm and the block's write
             // before it ride the read (the write stands pending from the block's end to the next read), the partial
             // sums in `NORMED`, the inverses in `DI`, and the reads' write scalars alternate between `SCALARS` and `LOW`
             let read_planes =
@@ -1710,26 +1710,18 @@ impl HybridEngine {
                 inverses: sizes[DI],
                 scalars: sizes[SCALARS].min(sizes[LOW]),
             };
-            let read_serves = |order, read: StreamRead, shape: StreamReadShape| {
+            let read_serves = |read: StreamRead, shape: StreamReadShape| {
                 read_planes(read, shape.injects())
-                    .is_some_and(|planes| sk.read_serves(order, shape, planes, room))
+                    .is_some_and(|planes| sk.read_serves(shape, planes, room))
             };
-            let every_read_serves = |order| {
-                parts.layers.iter().all(|layer| {
-                    read_serves(order, layer.attn, read_shape)
-                        && read_serves(order, layer.ffn, read_shape)
-                }) && read_serves(order, parts.final_mix, final_shape)
-            };
-            // **the order of a lone row's reads** (role 23): split by branch where every read of the pass takes it (the
-            // ADR-0050 amendment of 2026-12-12), else the chains' five launches' words in two where they serve
-            let read_order = (lone && segment.is_none())
-                .then(|| {
-                    [ReadOrder::Branches, ReadOrder::Chains]
-                        .into_iter()
-                        .find(|order| every_read_serves(*order))
+            // **a lone row's reads split by branch** (role 23, the ADR-0050 amendment of 2026-12-12) where every read of the
+            // pass takes them, else every read in its five launches
+            let two_launch_reads = lone
+                && segment.is_none()
+                && parts.layers.iter().all(|layer| {
+                    read_serves(layer.attn, read_shape) && read_serves(layer.ffn, read_shape)
                 })
-                .flatten();
-            let two_launch_reads = read_order.is_some();
+                && read_serves(parts.final_mix, final_shape);
             // the block's write not yet taken by a read, and the place of the last read's scalars
             let mut pending_write = false;
             let mut scalars_at = slot(SCALARS);
@@ -1761,7 +1753,7 @@ impl HybridEngine {
                 ($read:expr, $shape:expr, $injects:expr) => {{
                     let read: StreamRead = $read;
                     let shape: StreamReadShape = $shape;
-                    if let Some(order) = read_order {
+                    if two_launch_reads {
                         let (down, up) = read_planes(read, $injects).ok_or_else(|| {
                             malformed("a read of two launches lost its lone planes".to_owned())
                         })?;
@@ -1791,7 +1783,6 @@ impl HybridEngine {
                             let ([stream, y, scalars], [partials, inverses]) =
                                 set.slots([stream, y, earlier], [partials, inverses])?;
                             sk.read_down(
-                                order,
                                 shape,
                                 down,
                                 write,
@@ -1807,7 +1798,6 @@ impl HybridEngine {
                                     [stream, mixed, next],
                                 )?;
                             sk.read_up(
-                                order,
                                 shape,
                                 (down, up),
                                 write,
@@ -1868,7 +1858,7 @@ impl HybridEngine {
                     let (stream, output, scalars, normed) =
                         (slot(STREAM), slot(Y), scalars_at, slot(NORMED));
                     if two_launch_reads && !$now {
-                        // the next read takes the write (`stream_read_down_affine`)
+                        // the next read takes the write (`stream_read_down_by_branch_affine`)
                         let _ = (next, stream, output, scalars, normed);
                         pending_write = true;
                     } else if norm_half {
@@ -2723,6 +2713,104 @@ impl HybridEngine {
                     slot(SHARED_ACT),
                     slot(SHARED),
                 );
+                let next = parts
+                    .layers
+                    .get(layer_index + 1)
+                    .map_or(parts.final_mix.norm, |next| next.attn.norm);
+                // **A lone decode row's routed block in MLX's `qmv` order** (role 23, the ADR-0050 amendment of 2026-12-12,
+                // decision 3): the router's logits, then the route with the routed and the shared gate and up products,
+                // then the routed and the shared down products with the combine, three launches one after another (their
+                // bits `test_support::lone_route_logits_oracle`'s and `lone_qmv_oracle`'s); where its stacks and the shared
+                // expert's planes are a pair the launches take. Every other pass (a verify, `--decode-precision exact`, a
+                // prompt chunk, several rows) and a lone row of another pair runs the launches below.
+                let lone_shared = [
+                    (shared_gate_plane, shared_width),
+                    (shared_up_plane, shared_width),
+                    (shared_down_plane, hidden),
+                ]
+                .map(|(plane, plane_rows)| this.lone_plane(lone, rows, plane, plane_rows));
+                if let [
+                    Some(shared_gate_lone),
+                    Some(shared_up_lone),
+                    Some(shared_down_lone),
+                ] = lone_shared
+                    && !prompt_pass
+                    && sk.lone_routed_serves(
+                        routed_shape,
+                        (gate_stack, up_stack, down_stack),
+                        [shared_gate_lone, shared_up_lone, shared_down_lone],
+                    )
+                {
+                    let stacks = (gate_stack, up_stack, down_stack);
+                    let lone_planes = [shared_gate_lone, shared_up_lone, shared_down_lone];
+                    let (shared_gate_weights, shared_up_weights, shared_down_weights) = (
+                        this.weights(arena, shared_gate_plane)?,
+                        this.weights(arena, shared_up_plane)?,
+                        this.weights(arena, shared_down_plane)?,
+                    );
+                    batch.encode(move |set| {
+                        let ([input], [logits]) = set.slots([x], [route_logits])?;
+                        sk.lone_route_logits(
+                            routed_shape,
+                            input,
+                            vector_view(vectors, router, experts * hidden)?,
+                            vector_view(vectors, shared_gate, hidden)?,
+                            logits,
+                        )
+                    })?;
+                    batch.encode(move |set| {
+                        let (
+                            [logits, input],
+                            [
+                                ids,
+                                weights,
+                                gates,
+                                order,
+                                slot_of,
+                                offsets,
+                                work,
+                                items,
+                                activated,
+                                shared_activated,
+                            ],
+                        ) = set.slots(
+                            [route_logits, x],
+                            [
+                                ids, weights, gates, order_slot, slot_of, offsets, work, items,
+                                activated, sact,
+                            ],
+                        )?;
+                        sk.lone_route_gate_up(
+                            routed_shape,
+                            stacks,
+                            lone_planes,
+                            (gate_view, up_view, shared_gate_weights, shared_up_weights),
+                            (logits, input),
+                            (ids, weights, gates),
+                            (order, slot_of, offsets, work, items),
+                            (activated, shared_activated),
+                        )
+                    })?;
+                    let y = slot(Y);
+                    batch.encode(move |set| {
+                        let ([activated, shared_activated, ids, weights, gates], [combined]) =
+                            set.slots([activated, sact, ids, weights, gates], [y])?;
+                        sk.lone_down_combine(
+                            routed_shape,
+                            stacks,
+                            lone_planes,
+                            (down_view, shared_down_weights),
+                            (activated, shared_activated, ids, weights, gates),
+                            combined,
+                        )
+                    })?;
+                    // as the lone products leave them: no half copy stands, no quantization is pending
+                    this.half_ready.set(false);
+                    this.half_given.set(false);
+                    this.qdq_pending.set(false);
+                    write_stream!(next);
+                    continue;
+                }
                 // **Two chains side by side**: the shared expert (gate and up, the activation, down) and the route
                 // (logits, rule, order), each step of one beside the same step of the other, so neither waits behind
                 // the other's barriers; then the routed products and the combine. No dispatch of one chain reads or
@@ -3005,10 +3093,6 @@ impl HybridEngine {
                         )
                     })?;
                 }
-                let next = parts
-                    .layers
-                    .get(layer_index + 1)
-                    .map_or(parts.final_mix.norm, |next| next.attn.norm);
                 let y = slot(Y);
                 if !routed_fused {
                     batch.encode(move |set| {

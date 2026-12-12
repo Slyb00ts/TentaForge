@@ -246,7 +246,7 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
         "q8_gemm_f16_t1_gfx1201_v1.s",
         Roles {
             reads: 0x33334000017f,
-            writes: 0x20ff00000383,
+            writes: 0x20ff30000383,
             scalar_reads: 0x000000000000,
             atomics: 0x200d00000100,
             indexed: 0x33f300000103,
@@ -257,7 +257,7 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
         "q8_gemm_f16_t16_gfx1201_v1.s",
         Roles {
             reads: 0x00014000037c,
-            writes: 0x000300000383,
+            writes: 0x000330000383,
             scalar_reads: 0x000000000000,
             atomics: 0x000000000000,
             indexed: 0x000000000000,

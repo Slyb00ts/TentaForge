@@ -44,6 +44,8 @@ mod gemma4_fp8_prompt_device_tests;
 mod gemma4_gelu_device_tests;
 #[cfg(test)]
 mod gemma4_head_norm_device_tests;
+#[cfg(test)]
+mod gemma4_norm_fold_device_tests;
 pub mod group;
 pub mod int4_attention;
 pub mod kv_ring;

@@ -93,30 +93,29 @@ pub(crate) struct StreamKernels {
     /// the delta rule, the output norm and gate (`None` where the pipeline cannot run its [`GDN_STEP_THREADS`]).
     lone_rows_conv: ByHeader,
     gdn_step: Option<MetalPipeline>,
-    /// A lone decode row's gated residual read in two launches, one an MLX affine width and group in
-    /// [`affine_expert_index`]'s order: the write, the norm and the `[down | inject]` product's partial sums, then the
-    /// mix, the `up` product and the mixed read; `None` where the pipeline cannot run its [`READ_THREADS`] (the read runs
-    /// in its five launches).
+    /// A lone decode row's gated residual read in two launches split by branch (the ADR-0050 amendment of 2026-12-12),
+    /// one an MLX affine width and group in [`affine_expert_index`]'s order: the write, the norm and the `[down | inject]`
+    /// product's branch sums, then the mix, the `up` product and the mixed read; `None` where the pipeline cannot run its
+    /// [`READ_THREADS`] (the read runs in its five launches).
     read_down: ByHeader,
     read_up: ByHeader,
-    /// The same read split by branch ([`ReadOrder::Branches`]), one an MLX affine width and group in
-    /// [`affine_expert_index`]'s order; `None` where the pipeline cannot run its [`READ_THREADS`].
-    read_down_by_branch: ByHeader,
-    read_up_by_branch: ByHeader,
     /// A pass of one row's routed block in fewer launches, one an MLX affine width and group in
     /// [`affine_expert_index`]'s order: the route with the routed gate and up products, and the routed down products
     /// with the combine; `None` where the pipeline cannot run its [`ONE_ROW_GATE_UP_THREADS`] (the block runs its
     /// launches one by one).
     route_gate_up_one_row: ByHeader,
     down_combine_one_row: ByHeader,
+    /// **A lone decode row's routed block in MLX's `qmv` order** (the ADR-0050 amendment of 2026-12-12, decision 3):
+    /// the router's logits, then the route with the routed and the shared gate and up products, then the routed and the
+    /// shared down products with the combine; the last two one a pair of [`LONE_ROUTED_PAIRS`] in its order, built for
+    /// the routed planes' header (`None` where the first cannot run its [`LONE_ROUTED_THREADS`]).
+    lone_route_logits: MetalPipeline,
+    lone_route_gate_up: ByHeader,
+    lone_down_combine: ByHeader,
 }
 
-/// The threads of a threadgroup of `stream_read_down_affine` and `stream_read_up_affine`.
+/// The threads of a threadgroup of `stream_read_down_by_branch_affine` and `stream_read_up_by_branch_affine`.
 const READ_THREADS: usize = STREAM_NORM_THREADS;
-
-/// `READ_SPLIT` in `stream.metal`: the lone product's partial sums (its chains), and the most steps a chain's
-/// threadgroup folds (a SIMD group a step).
-const READ_SPLIT: usize = LONE_SPLIT;
 
 /// `READ_MOST_BRANCHES` and `READ_MOST_RANK` in `stream.metal`: the threadgroup arrays' bounds.
 const READ_MOST_BRANCHES: usize = 4;
@@ -128,19 +127,6 @@ const READ_MOST_RANK: usize = 1_024;
 const READ_BRANCH_ROWS: usize = 8;
 const READ_BRANCH_COLUMNS: usize = 8;
 const READ_BRANCH_MOST_HIDDEN: usize = 4_096;
-
-/// **The order a lone decode row's two-launch read sums its products in.**
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadOrder {
-    /// `vec_decode_affine_lone_row`'s eight chains over the 128-wide steps, the five launches' words
-    /// (`stream_read_down_affine`, `stream_read_up_affine`).
-    Chains,
-    /// **Split by branch** (`stream_read_down_by_branch_affine`, `stream_read_up_by_branch_affine`; the ADR-0050
-    /// amendment of 2026-12-12, oMLX's partition): a `[down | inject]` row's sums one a branch over that branch's columns,
-    /// met in branch order; its bits [`crate::test_support::branch_read_down_oracle`]'s and
-    /// [`crate::test_support::branch_read_up_oracle`]'s, lossy to the chains'.
-    Branches,
-}
 
 /// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
 const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
@@ -194,8 +180,8 @@ pub(crate) struct LonePlane {
     pub(crate) columns: u32,
 }
 
-/// **The bytes of the places a lone decode row's two-launch read takes** ([`StreamKernels::read_serves`]): the partial
-/// sums' (`READ_SPLIT` rows of the down plane's whole 32-row groups), the inverses' (`branches` words) and the smaller of
+/// **The bytes of the places a lone decode row's two-launch read takes** ([`StreamKernels::read_serves`]): the branch
+/// sums' (`branches` rows of the down plane's whole 32-row groups), the inverses' (`branches` words) and the smaller of
 /// the two places the reads' scalars alternate between (a layer read's `branches` words read, `injects` words written).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadRoom {
@@ -207,6 +193,30 @@ pub(crate) struct ReadRoom {
 /// The partial sums a lone row's product meets in group order (`LONE_SPLIT` in `stream.metal`, the oracle's
 /// [`crate::kernels::LONE_AFFINE_SPLIT`]).
 pub(crate) const LONE_SPLIT: usize = 8;
+
+/// `LONE_LOGIT_GROUPS`, `LONE_ROUTED_THREADS`, `LONE_ROUTED_ROWS` and `LONE_DOWN_ROWS` in `stream.metal`: the logit rows a
+/// threadgroup of `stream_lone_route_logits_f32` answers (a SIMD group each), the threads of a threadgroup of
+/// `stream_lone_route_gate_up_affine` (the route's [`ROUTE_THREADS`]), the activated rows each of its SIMD groups answers,
+/// and the output rows a threadgroup of `stream_lone_down_combine_affine` answers.
+const LONE_LOGIT_GROUPS: usize = 4;
+const LONE_ROUTED_THREADS: usize = ROUTE_THREADS;
+const LONE_ROUTED_ROWS: usize = 2;
+const LONE_DOWN_ROWS: usize = 2;
+/// The activated rows a threadgroup of `stream_lone_route_gate_up_affine` answers.
+const LONE_ROUTED_TILE: usize = LONE_ROUTED_THREADS / SIMD_WIDTH * LONE_ROUTED_ROWS;
+
+/// **The pairs of settings a lone decode row's routed block runs in MLX's `qmv` order** (`stream.metal`'s
+/// `STREAM_LONE_ROUTED_INSTANCE` list, in its order): the routed experts' `(bits, group)`, then the shared expert's. The
+/// release's pair (Qwen4-35B-A3B: 4-bit experts at group 64 beside an 8-bit shared expert at group 128) first, then pairs
+/// that hold every other width and group to the definition; a model of another pair runs the one-row launches.
+pub(crate) const LONE_ROUTED_PAIRS: [((u32, usize), (u32, usize)); 6] = [
+    ((4, 64), (8, 128)),
+    ((8, 32), (4, 32)),
+    ((3, 128), (6, 64)),
+    ((5, 32), (2, 128)),
+    ((6, 64), (5, 32)),
+    ((2, 128), (3, 64)),
+];
 
 impl LonePlane {
     fn refused(self, reason: &str) -> MetalError {
@@ -395,15 +405,13 @@ impl StreamKernels {
         let gdn_step = pipeline("stream_gdn_step_f32")?;
         let gdn_step =
             (gdn_step.max_threads_per_threadgroup() >= GDN_STEP_THREADS).then_some(gdn_step);
-        let read_down = affine_family(device, &library, "read_down_affine", Some(READ_THREADS))?;
-        let read_up = affine_family(device, &library, "read_up_affine", Some(READ_THREADS))?;
-        let read_down_by_branch = affine_family(
+        let read_down = affine_family(
             device,
             &library,
             "read_down_by_branch_affine",
             Some(READ_THREADS),
         )?;
-        let read_up_by_branch = affine_family(
+        let read_up = affine_family(
             device,
             &library,
             "read_up_by_branch_affine",
@@ -421,6 +429,24 @@ impl StreamKernels {
             "down_combine_one_row_affine",
             Some(ONE_ROW_GATE_UP_THREADS),
         )?;
+        let lone_routed = |stem: &str| {
+            ByHeader::build(
+                device,
+                &library,
+                LONE_ROUTED_PAIRS
+                    .iter()
+                    .map(|((bits, group), (shared_bits, shared_group))| {
+                        (
+                            format!(
+                                "stream_lone_{stem}_affine_b{bits}_g{group}_s{shared_bits}_g{shared_group}"
+                            ),
+                            Some(*group),
+                        )
+                    }),
+            )
+        };
+        let lone_route_gate_up = lone_routed("route_gate_up")?.written_for(LONE_ROUTED_THREADS);
+        let lone_down_combine = lone_routed("down_combine")?;
         Ok(Self {
             norm: pipeline("stream_norm_f32")?,
             norm_half: pipeline("stream_norm_f16")?,
@@ -455,10 +481,11 @@ impl StreamKernels {
             gdn_step,
             read_down,
             read_up,
-            read_down_by_branch,
-            read_up_by_branch,
             route_gate_up_one_row,
             down_combine_one_row,
+            lone_route_logits: pipeline("stream_lone_route_logits_f32")?,
+            lone_route_gate_up,
+            lone_down_combine,
         })
     }
 
@@ -731,56 +758,62 @@ impl StreamKernels {
         ))
     }
 
-    /// **Whether a lone decode row's read of `shape` runs in two launches in `order`** ([`Self::read_down`],
-    /// [`Self::read_up`]) over `down` (its `[down | inject]` plane) and `up` on this device: one row, at most four
-    /// branches of whole 32-column blocks, the planes the read's (`rank + injects` rows over the stream,
-    /// `branches · hidden` rows over the rank), a rank the threadgroup holds, in [`ReadOrder::Chains`] at most `8 · 8`
-    /// steps a down row and in [`ReadOrder::Branches`] a branch of at most `READ_BRANCH_MOST_HIDDEN` columns, and places
-    /// of `room` that hold what the two launches write and read there (the partial sums, the inverses, either place of
-    /// the scalars). Else the read runs its five launches.
+    /// **Whether a lone decode row's read of `shape` runs in two launches split by branch** ([`Self::read_down`],
+    /// [`Self::read_up`]) over `down` (its `[down | inject]` plane) and `up` on this device: one row, a shape the
+    /// launches hold ([`Self::read_held`]), the planes the read's (`rank + injects` rows over the stream,
+    /// `branches · hidden` rows over the rank, whole 128-wide steps), and places of `room` that hold what the two
+    /// launches write and read there (the branch sums, the inverses, either place of the scalars). Else the read runs its
+    /// five launches.
     pub(crate) fn read_serves(
         &self,
-        order: ReadOrder,
         shape: StreamReadShape,
         (down, up): (LonePlane, LonePlane),
         room: ReadRoom,
     ) -> bool {
         let width = shape.branches() * shape.hidden();
         let scalars = shape.write_scalar_bytes().max(shape.scalar_bytes());
-        let (by_order, pipelines) = match order {
-            ReadOrder::Chains => (
-                down.steps()
-                    .is_ok_and(|steps| steps as usize <= READ_SPLIT * READ_SPLIT),
-                (&self.read_down, &self.read_up),
-            ),
-            ReadOrder::Branches => (
-                shape.hidden() <= READ_BRANCH_MOST_HIDDEN && down.steps().is_ok(),
-                (&self.read_down_by_branch, &self.read_up_by_branch),
-            ),
-        };
-        room.partials >= Self::read_partial_sums(order, shape) * Self::read_partial_stride(down) * 4
+        Self::read_held(shape).is_ok()
+            && room.partials >= Self::read_partial_sums(shape) * Self::read_partial_stride(down) * 4
             && room.inverses >= shape.branches() * 4
             && room.scalars >= scalars
             && shape.rows() == 1
-            && (1..=READ_MOST_BRANCHES).contains(&shape.branches())
-            && shape.hidden().is_multiple_of(SIMD_WIDTH)
             && down.columns as usize == width
             && down.rows as usize == shape.rank() + shape.injects()
-            && by_order
+            && down.steps().is_ok()
             && up.rows as usize == width
             && up.columns as usize == shape.rank()
-            && shape.rank() <= READ_MOST_RANK
             && up.steps().is_ok()
-            && down.index(pipelines.0).is_ok()
-            && up.index(pipelines.1).is_ok()
+            && down.index(&self.read_down).is_ok()
+            && up.index(&self.read_up).is_ok()
     }
 
-    /// The partial sums a `[down | inject]` row of a read in `order` leaves: its chains, or its branches.
-    pub(crate) fn read_partial_sums(order: ReadOrder, shape: StreamReadShape) -> usize {
-        match order {
-            ReadOrder::Chains => READ_SPLIT,
-            ReadOrder::Branches => shape.branches(),
+    /// **A read the two launches hold**: one to `READ_MOST_BRANCHES` branches of whole 32-column blocks of at most
+    /// `READ_BRANCH_MOST_HIDDEN` columns (the first launch's normed branch), a rank of at most `READ_MOST_RANK` (the
+    /// second's activations). Each launch refuses another, never clamps it.
+    fn read_held(shape: StreamReadShape) -> Result<(), MetalError> {
+        if (1..=READ_MOST_BRANCHES).contains(&shape.branches())
+            && shape.hidden().is_multiple_of(SIMD_WIDTH)
+            && shape.hidden() <= READ_BRANCH_MOST_HIDDEN
+            && shape.rank() <= READ_MOST_RANK
+        {
+            return Ok(());
         }
+        Err(MetalError::InvalidShape {
+            kernel: "stream_read_down_by_branch_affine",
+            reason: format!(
+                "{} branches of {} columns over a rank of {}: the read split by branch holds 1 to {READ_MOST_BRANCHES} \
+                 branches of whole 32-column blocks of at most {READ_BRANCH_MOST_HIDDEN} columns, a rank of at most \
+                 {READ_MOST_RANK}",
+                shape.branches(),
+                shape.hidden(),
+                shape.rank()
+            ),
+        })
+    }
+
+    /// The partial sums a `[down | inject]` row of a read leaves: one a branch.
+    pub(crate) fn read_partial_sums(shape: StreamReadShape) -> usize {
+        shape.branches()
     }
 
     /// The partials' row stride of a read over `down`: its whole 32-row groups.
@@ -788,16 +821,19 @@ impl StreamKernels {
         down.groups() as usize * 32
     }
 
-    /// **A lone decode row's read, its first launch** (`stream_read_down_affine`, or `stream_read_down_by_branch_affine`
-    /// in [`ReadOrder::Branches`]): with `write`, the block's write `R_b + y · s_b` (`scalars` the previous read's) taken
-    /// as values, never stored; each branch's norm of them as [`Self::stream_write_norm`] takes it
-    /// ([`Self::stream_norm`]'s without `write`); and the `[down | inject]` product of the normed row, its partial sums
-    /// a row ([`Self::read_partial_sums`]: the chains `vec_decode_affine_lone_row` sums, or the branches;
-    /// `partials[g][row]`, [`Self::read_partial_stride`] apart), and the branches' inverses.
+    /// **A lone decode row's read, its first launch** (`stream_read_down_by_branch_affine`): with `write`, the block's
+    /// write `R_b + y · s_b` (`scalars` the previous read's) taken as values, never stored; each branch's norm of them as
+    /// [`Self::stream_write_norm`] takes it ([`Self::stream_norm`]'s without `write`); and the `[down | inject]` product
+    /// of the normed row, a row's branch sums (`partials[b][row]`, [`Self::read_partial_stride`] apart), and the branches'
+    /// inverses.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::read_held`]'s refusal of a shape the launch does not hold, a plane of no whole steps or that no pipeline
+    /// reads, and a short buffer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_down<'a>(
         &'a self,
-        order: ReadOrder,
         shape: StreamReadShape,
         plane: LonePlane,
         write: bool,
@@ -810,13 +846,11 @@ impl StreamKernels {
         weights: impl KernelInput<'a>,
         (partials, inverses): (impl KernelOutput<'a>, impl KernelOutput<'a>),
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let pipeline = plane.index(match order {
-            ReadOrder::Chains => &self.read_down,
-            ReadOrder::Branches => &self.read_down_by_branch,
-        })?;
+        Self::read_held(shape)?;
+        let pipeline = plane.index(&self.read_down)?;
         let steps = plane.steps()?;
         let stride = Self::read_partial_stride(plane);
-        let sums = Self::read_partial_sums(order, shape);
+        let sums = Self::read_partial_sums(shape);
         at_least("stream", stream.byte_len(), shape.stream_bytes())?;
         at_least("gain", gain.byte_len(), shape.gain_bytes())?;
         if write {
@@ -826,14 +860,6 @@ impl StreamKernels {
         at_least("weights", weights.byte_len(), plane.weight_bytes())?;
         at_least("partials", partials.byte_len(), sums * stride * 4)?;
         at_least("inverses", inverses.byte_len(), shape.branches() * 4)?;
-        let grid = match order {
-            ReadOrder::Chains => [plane.groups() as usize, READ_SPLIT, 1],
-            ReadOrder::Branches => [
-                (plane.rows as usize).div_ceil(READ_BRANCH_ROWS),
-                shape.branches(),
-                1,
-            ],
-        };
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -855,21 +881,28 @@ impl StreamKernels {
                     crate::kernels::affine_header(plane.setting),
                 ])),
             ],
-            grid,
+            [
+                (plane.rows as usize).div_ceil(READ_BRANCH_ROWS),
+                shape.branches(),
+                1,
+            ],
             [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
         ))
     }
 
-    /// **A lone decode row's read, its second launch** (`stream_read_up_affine`, or `stream_read_up_by_branch_affine`
-    /// in [`ReadOrder::Branches`]): each `[down | inject]` row from [`Self::read_down`]'s partials met in order, the
-    /// mix's activations and the next write's scalars (`next_scalars`) as [`Self::stream_mix_scalars`] writes them, the
-    /// `up` product (as `vec_decode_affine_lone_row` sums it, or its chunks' terms in increasing order), and the block
-    /// input as [`Self::stream_mix_read`] writes it over the normed stream; with `write`, the stream's write stored. The
-    /// down plane names the partials' stride.
+    /// **A lone decode row's read, its second launch** (`stream_read_up_by_branch_affine`): each `[down | inject]` row's
+    /// branch sums from [`Self::read_down`] met in branch order, the mix's activations and the next write's scalars
+    /// (`next_scalars`) as [`Self::stream_mix_scalars`] writes them, the `up` product (its chunks' terms in increasing
+    /// order), and the block input as [`Self::stream_mix_read`] writes it over the normed stream; with `write`, the
+    /// stream's write stored. The down plane names the partials' stride.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::read_held`]'s refusal of a shape the launch does not hold, a plane of no whole steps or that no pipeline
+    /// reads, and a short buffer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_up<'a>(
         &'a self,
-        order: ReadOrder,
         shape: StreamReadShape,
         (down, plane): (LonePlane, LonePlane),
         write: bool,
@@ -887,13 +920,11 @@ impl StreamKernels {
             impl KernelOutput<'a>,
         ),
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let pipeline = plane.index(match order {
-            ReadOrder::Chains => &self.read_up,
-            ReadOrder::Branches => &self.read_up_by_branch,
-        })?;
+        Self::read_held(shape)?;
+        let pipeline = plane.index(&self.read_up)?;
         let steps = plane.steps()?;
         let stride = Self::read_partial_stride(down);
-        let sums = Self::read_partial_sums(order, shape);
+        let sums = Self::read_partial_sums(shape);
         at_least("stream", stream.byte_len(), shape.stream_bytes())?;
         at_least("gain", gain.byte_len(), shape.gain_bytes())?;
         if write {
@@ -903,10 +934,6 @@ impl StreamKernels {
         at_least("partials", partials.byte_len(), sums * stride * 4)?;
         at_least("inverses", inverses.byte_len(), shape.branches() * 4)?;
         at_least("weights", weights.byte_len(), plane.weight_bytes())?;
-        let columns = match order {
-            ReadOrder::Chains => SIMD_WIDTH,
-            ReadOrder::Branches => READ_BRANCH_COLUMNS,
-        };
         at_least("mixed", mixed.byte_len(), shape.hidden_bytes())?;
         at_least(
             "next_scalars",
@@ -936,7 +963,7 @@ impl StreamKernels {
                     crate::kernels::affine_header(plane.setting),
                 ])),
             ],
-            [shape.hidden() / columns, 1, 1],
+            [shape.hidden() / READ_BRANCH_COLUMNS, 1, 1],
             [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
         ))
     }
@@ -1554,6 +1581,316 @@ impl StreamKernels {
             ],
             [shape.hidden().div_ceil(32), 1, 1],
             [ONE_ROW_GATE_UP_THREADS, 1, 1],
+        ))
+    }
+
+    /// **The pair of [`LONE_ROUTED_PAIRS`] (its index and the routed setting) a lone decode row's routed block runs in MLX's `qmv` order** over these stacks
+    /// and the shared expert's planes (`[gate, up, down]`) on this device, else the refusal that names what it does not
+    /// hold: one row of a hidden size of whole 128-wide steps; the routed gate, up and down of one MLX affine setting in
+    /// 32-row groups, `width` rows a whole number of [`LONE_ROUTED_TILE`]; the shared gate and up one plane of
+    /// `LONE_ROUTED_ROWS`-row multiples over the hidden size, its down the hidden size over its rows in the same setting;
+    /// a pair listed, and pipelines that run its threads.
+    fn lone_routed_pair(
+        &self,
+        shape: RoutedShape,
+        (gate, up, down): (ExpertStack, ExpertStack, ExpertStack),
+        [shared_gate, shared_up, shared_down]: [LonePlane; 3],
+    ) -> Result<(usize, tenta_execution_artifact::AffineResident), MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "stream_lone_route_gate_up_affine",
+            reason,
+        };
+        let BlockFormat::Affine(setting) = gate.format else {
+            return Err(refused(format!("a routed stack of {:?}", gate.format)));
+        };
+        if shape.rows() != 1
+            || !shape.hidden().is_multiple_of(128)
+            || !shape.hidden().is_multiple_of(LONE_DOWN_ROWS)
+            || !shape.width().is_multiple_of(LONE_ROUTED_TILE)
+            || !gate.pairs_with(up)
+            || !gate.pairs_with(down)
+            || gate.shift != 5
+        {
+            return Err(refused(format!(
+                "a pass of {} rows, hidden {}, width {}, or stacks not of one setting in 32-row groups",
+                shape.rows(),
+                shape.hidden(),
+                shape.width()
+            )));
+        }
+        let shared = shared_gate.setting;
+        if shared_up != shared_gate
+            || shared_gate.columns as usize != shape.hidden()
+            || !(shared_gate.rows as usize).is_multiple_of(LONE_ROUTED_ROWS)
+            || shared_gate.steps().is_err()
+            || shared_down.setting != shared
+            || shared_down.rows as usize != shape.hidden()
+            || shared_down.columns != shared_gate.rows
+            || shared_down.steps().is_err()
+        {
+            return Err(refused(format!(
+                "a shared expert of {shared_gate:?}, {shared_up:?} and {shared_down:?} over hidden {}",
+                shape.hidden()
+            )));
+        }
+        let pair = LONE_ROUTED_PAIRS
+            .iter()
+            .position(|(routed, shared_pair)| {
+                *routed == (setting.bits(), setting.group())
+                    && *shared_pair == (shared.bits(), shared.group())
+            })
+            .ok_or_else(|| {
+                refused(format!(
+                    "no lone routed block of {setting:?} beside a shared expert of {shared:?}"
+                ))
+            })?;
+        let threads = (shape.top_k() + 1) * SIMD_WIDTH;
+        let gate_up = self.lone_route_gate_up.of(pair, setting);
+        let down_combine = self.lone_down_combine.of(pair, setting);
+        if gate_up.is_none()
+            || down_combine.is_none_or(|pipeline| pipeline.max_threads_per_threadgroup() < threads)
+        {
+            return Err(refused(format!(
+                "no lone routed block of {setting:?} runs on this device with {} ranks",
+                shape.top_k()
+            )));
+        }
+        Ok((pair, setting))
+    }
+
+    /// **Whether a lone decode row's routed block runs in MLX's `qmv` order** ([`Self::lone_route_logits`],
+    /// [`Self::lone_route_gate_up`], [`Self::lone_down_combine`]) over these stacks and the shared expert's planes on
+    /// this device ([`Self::lone_routed_pair`]'s rule); else the row runs the one-row launches.
+    pub(crate) fn lone_routed_serves(
+        &self,
+        shape: RoutedShape,
+        stacks: (ExpertStack, ExpertStack, ExpertStack),
+        shared: [LonePlane; 3],
+    ) -> bool {
+        self.lone_routed_pair(shape, stacks, shared).is_ok()
+    }
+
+    /// `LonePlaneParams` of a shared expert's plane: its rows, columns, 128-wide steps and header.
+    fn lone_plane_words(plane: LonePlane) -> Result<Vec<u8>, MetalError> {
+        Ok(crate::stream_shape::words(&[
+            plane.rows,
+            plane.columns,
+            plane.steps()?,
+            crate::kernels::affine_header(plane.setting),
+        ]))
+    }
+
+    /// **A lone decode row's router logits in MLX's one-row `gemv` order** (`stream_lone_route_logits_f32`): `logits`
+    /// holds the experts' logits, then the shared expert's gate logit, each lane `l` an `fma` chain over the columns
+    /// `128 i + 4 l + t`, the lanes met by the xor tree (its bits [`crate::test_support::lone_route_logits_oracle`]'s).
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] for a pass of several rows or a hidden size of no whole 128-wide steps;
+    /// [`MetalError::BufferTooSmall`] for a short buffer.
+    pub(crate) fn lone_route_logits<'a>(
+        &'a self,
+        shape: RoutedShape,
+        input: impl KernelInput<'a>,
+        router: impl KernelInput<'a>,
+        shared_gate: impl KernelInput<'a>,
+        logits: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.rows() != 1 || !shape.hidden().is_multiple_of(128) {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_lone_route_logits_f32",
+                reason: format!(
+                    "a pass of {} rows, or a hidden size of {} is not whole 128-wide steps",
+                    shape.rows(),
+                    shape.hidden()
+                ),
+            });
+        }
+        at_least("input", input.byte_len(), shape.hidden_bytes())?;
+        at_least("router", router.byte_len(), shape.router_bytes())?;
+        at_least("shared_gate", shared_gate.byte_len(), shape.hidden() * 4)?;
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        let threads = fixed_threads(&self.lone_route_logits, LONE_LOGIT_GROUPS * SIMD_WIDTH)?;
+        Ok(MetalDispatch::checked(
+            &self.lone_route_logits,
+            vec![
+                input.bind(),
+                router.bind(),
+                shared_gate.bind(),
+                logits.bind(),
+                MetalBinding::Inline(shape.route_words()),
+            ],
+            [(shape.experts() + 1).div_ceil(LONE_LOGIT_GROUPS), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **A lone decode row's route with the routed and the shared gate and up products in MLX's `qmv` order**
+    /// (`stream_lone_route_gate_up_affine`): what [`Self::route_order_one_row`] writes, word for word, the ranks'
+    /// activated rows as [`Self::route_gate_up_one_row`] activates them, and the shared expert's activated row as
+    /// [`Self::lone_gated`] activates it, each product's sums in the `qmv` order (its bits
+    /// [`crate::test_support::lone_qmv_oracle`]'s).
+    ///
+    /// # Errors
+    ///
+    /// [`Self::lone_routed_pair`]'s refusal, and a short buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lone_route_gate_up<'a>(
+        &'a self,
+        shape: RoutedShape,
+        (gate, up, down): (ExpertStack, ExpertStack, ExpertStack),
+        shared: [LonePlane; 3],
+        (gate_planes, up_planes, shared_gate, shared_up): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        (logits, input): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (ids, weights, gates): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        (order, slot_of, offsets, work, items): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        (activated, shared_activated): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (pair, setting) = self.lone_routed_pair(shape, (gate, up, down), shared)?;
+        let pipeline =
+            self.lone_route_gate_up
+                .at("stream_lone_route_gate_up_affine", pair, setting)?;
+        let plane = shared[0];
+        let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        at_least(
+            "gate_planes",
+            gate_planes.byte_len(),
+            gate.stack_bytes(shape.experts()),
+        )?;
+        at_least(
+            "up_planes",
+            up_planes.byte_len(),
+            up.stack_bytes(shape.experts()),
+        )?;
+        at_least("shared_gate", shared_gate.byte_len(), plane.weight_bytes())?;
+        at_least("shared_up", shared_up.byte_len(), plane.weight_bytes())?;
+        at_least("input", input.byte_len(), shape.hidden_bytes())?;
+        at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("weights", weights.byte_len(), shape.slot_bytes())?;
+        at_least("gates", gates.byte_len(), shape.gate_bytes())?;
+        at_least("order", order.byte_len(), shape.slot_bytes())?;
+        at_least("slot_of", slot_of.byte_len(), shape.slot_bytes())?;
+        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+        at_least("work", work.byte_len(), shape.work_bytes())?;
+        at_least("items", items.byte_len(), 4)?;
+        at_least("activated", activated.byte_len(), shape.activated_bytes())?;
+        at_least(
+            "shared_activated",
+            shared_activated.byte_len(),
+            plane.rows as usize * 4,
+        )?;
+        let tiles = (plane.rows as usize).div_ceil(LONE_ROUTED_TILE)
+            + shape.top_k() * (shape.width() / LONE_ROUTED_TILE);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                logits.bind(),
+                gate_planes.bind(),
+                up_planes.bind(),
+                input.bind(),
+                ids.bind(),
+                weights.bind(),
+                gates.bind(),
+                order.bind(),
+                slot_of.bind(),
+                offsets.bind(),
+                work.bind(),
+                items.bind(),
+                activated.bind(),
+                shared_gate.bind(),
+                shared_up.bind(),
+                shared_activated.bind(),
+                MetalBinding::Inline(shape.route_words()),
+                MetalBinding::Inline(words),
+                MetalBinding::Inline(Self::lone_plane_words(plane)?),
+            ],
+            [tiles, 1, 1],
+            [fixed_threads(pipeline, LONE_ROUTED_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// **A lone decode row's routed and shared down products with the combine in MLX's `qmv` order**
+    /// (`stream_lone_down_combine_affine`): each rank's and the shared expert's down rows in the `qmv` order (their bits
+    /// [`crate::test_support::lone_qmv_oracle`]'s), then the combine [`Self::combine`] writes over them, from the ranks'
+    /// experts `ids`, weights and activated rows and the shared expert's gate and activated row.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::lone_routed_pair`]'s refusal, and a short buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lone_down_combine<'a>(
+        &'a self,
+        shape: RoutedShape,
+        (gate, up, down): (ExpertStack, ExpertStack, ExpertStack),
+        shared: [LonePlane; 3],
+        (planes, shared_down): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (activated, shared_activated, ids, weights, gates): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        combined: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (pair, setting) = self.lone_routed_pair(shape, (gate, up, down), shared)?;
+        let pipeline =
+            self.lone_down_combine
+                .at("stream_lone_down_combine_affine", pair, setting)?;
+        let plane = shared[2];
+        let words = down.words(shape.hidden(), shape.width(), down, shape.top_k())?;
+        at_least(
+            "planes",
+            planes.byte_len(),
+            down.stack_bytes(shape.experts()),
+        )?;
+        at_least("shared_down", shared_down.byte_len(), plane.weight_bytes())?;
+        at_least("activated", activated.byte_len(), shape.activated_bytes())?;
+        at_least(
+            "shared_activated",
+            shared_activated.byte_len(),
+            plane.columns as usize * 4,
+        )?;
+        at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("weights", weights.byte_len(), shape.slot_bytes())?;
+        at_least("gates", gates.byte_len(), shape.gate_bytes())?;
+        at_least("combined", combined.byte_len(), shape.hidden_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                planes.bind(),
+                activated.bind(),
+                ids.bind(),
+                weights.bind(),
+                gates.bind(),
+                shared_down.bind(),
+                shared_activated.bind(),
+                combined.bind(),
+                MetalBinding::Inline(words),
+                MetalBinding::Inline(Self::lone_plane_words(plane)?),
+            ],
+            [shape.hidden() / LONE_DOWN_ROWS, 1, 1],
+            [
+                fixed_threads(pipeline, (shape.top_k() + 1) * SIMD_WIDTH)?,
+                1,
+                1,
+            ],
         ))
     }
 

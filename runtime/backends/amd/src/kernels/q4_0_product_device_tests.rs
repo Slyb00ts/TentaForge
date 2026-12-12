@@ -745,3 +745,127 @@ fn the_one_row_q6_k_head_priced_row_major_and_interleaved() {
         }
     }
 }
+
+/// `value` rounded to BF16, nearest even, as the exchange's `round` does (a NaN the quiet NaN).
+fn bf16_of(value: f32) -> u16 {
+    if value.is_nan() {
+        return 0x7fc0;
+    }
+    let bits = value.to_bits();
+    (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
+
+/// **Every `Q4_0` product mirrors its real rows into a pair's peer** (the pair scaling series of 2026-12-12,
+/// `schedule::tensor::mirror_partial`): the one-row column form, the sixteen- and thirty-two-token tiles and the wide
+/// tile (Gemma 4 12B's 3,840-row output, 512- and 256-row planes), at real rows below the pass's width, under the
+/// exact and the BF16 exchange: the product's own rows are the bits of the same pass unmirrored, the mirror holds
+/// those rows (`f32`, or each rounded to BF16 two bytes a value) for the real tokens and the sentinel past them; and a
+/// product that mirrors nothing writes zero mirror tokens (the argument arena is reused, so no stale slot's address
+/// and count is ever read).
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn every_q4_0_product_mirrors_its_real_rows() {
+    const SENTINEL: u8 = 0xa5;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let columns = 1_024;
+    let mut total = 0_usize;
+    for (rows, tokens, real) in [
+        (3_840_usize, 1_usize, 1_usize),
+        (3_840, 16, 5),
+        (512, 32, 29),
+        (256, 16, 16),
+        (3_840, 64, 64),
+        (3_840, 256, 200),
+        (3_840, 256, 256),
+    ] {
+        let bytes = plane_bytes(Kind::Q40, rows, columns, 0x4d_0000 + rows as u64);
+        let weights = upload(&runner, &bytes);
+        let plane = Plane::row_major(0, rows, columns, Kind::Q40, kernel_block_bytes(Kind::Q40));
+        let width = tokens.max(16);
+        let input: Vec<f32> = (0..width * columns)
+            .map(|index| pseudo_random(0x77, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((width * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, width),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let count = width * rows;
+        let plain = upload(&runner, &vec![SENTINEL; count * 4]);
+        let unmirrored = dispatch(plane, &weights, &tile, &plain, tokens);
+        assert!(
+            unmirrored
+                .arguments
+                .iter()
+                .any(|(at, value)| *at == super::qwen::GEMM_MXFP4_SPLIT_ARGUMENT && *value == 0),
+            "a product that mirrors nothing writes zero mirror tokens"
+        );
+        runner
+            .submit(std::slice::from_ref(&unmirrored))
+            .expect("the pass runs");
+        let mut want = vec![0_u8; count * 4];
+        plain.read(0, &mut want).expect("read");
+        for bf16 in [false, true] {
+            let own = upload(&runner, &vec![SENTINEL; count * 4]);
+            let mirror = upload(&runner, &vec![SENTINEL; count * 4]);
+            let mut mirrored = [dispatch(plane, &weights, &tile, &own, tokens)];
+            assert!(
+                super::schedule::tensor::mirror_partial(
+                    &mut mirrored,
+                    own.va(),
+                    mirror.va(),
+                    real,
+                    None,
+                    bf16
+                )
+                .is_some(),
+                "{:?} mirrors",
+                mirrored[0].program
+            );
+            runner.submit(&mirrored).expect("the pass runs");
+            let mut got = vec![0_u8; count * 4];
+            own.read(0, &mut got).expect("read");
+            let mut mirror_got = vec![0_u8; count * 4];
+            mirror.read(0, &mut mirror_got).expect("read");
+            let mut expected = vec![SENTINEL; count * 4];
+            let kept = &want[..real * rows * 4];
+            if bf16 {
+                for (at, value) in kept.chunks(4).enumerate() {
+                    let value = f32::from_le_bytes(value.try_into().expect("a word"));
+                    expected[2 * at..2 * at + 2].copy_from_slice(&bf16_of(value).to_le_bytes());
+                }
+            } else {
+                expected[..kept.len()].copy_from_slice(kept);
+            }
+            let own_differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            let mirror_differing = mirror_got
+                .iter()
+                .zip(&expected)
+                .filter(|(a, b)| a != b)
+                .count();
+            let value_bytes = if bf16 { 2 } else { 4 };
+            let mut differing_tokens: Vec<usize> = mirror_got
+                .iter()
+                .zip(&expected)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(at, _)| at / value_bytes / rows)
+                .collect();
+            differing_tokens.dedup();
+            differing_tokens.truncate(12);
+            println!(
+                "q4_0_mirror program={:?} rows={rows} tokens={tokens} real={real} bf16={bf16} own_differing={own_differing} mirror_differing={mirror_differing} tokens={differing_tokens:?}",
+                mirrored[0].program
+            );
+            total += own_differing + mirror_differing;
+        }
+    }
+    assert_eq!(total, 0, "every byte of every output and every mirror");
+}

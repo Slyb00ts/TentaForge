@@ -923,6 +923,9 @@ pub(crate) struct NormArguments {
     pool: Option<(u64, u32, u32, u32, u64, u32)>,
     /// The input's segments a row, where its rows carry other segments too (0: back to back).
     input_row: u32,
+    /// **The pair's received partial and its forms** (flag bit 9, in the next block's words): the input is this card's
+    /// partial and each value the norm reads is `own + received` ([`NormArguments::folding`]).
+    fold: Option<(u64, u32)>,
 }
 
 impl NormArguments {
@@ -975,6 +978,7 @@ impl NormArguments {
             rotary: None,
             pool: None,
             input_row: 0,
+            fold: None,
         })
     }
 
@@ -1174,10 +1178,38 @@ impl NormArguments {
         Ok(self)
     }
 
-    /// The dispatch's arguments: this norm's block, alone.
+    /// **The input made a pair's sum in the norm** (the pair scaling series of 2026-12-12, the mixed engine's `RmsRow`
+    /// fold): the input is this card's partial, `received` the peer's (stored as BF16 where `received_bf16`), and each
+    /// value the norm reads is `own + received`, this card's own rounded to BF16 where `own_rounded`, as the pair's
+    /// all-reduce add reads them; the norm answers the bits it answers over that add's sum, and the add is not run.
+    ///
+    /// # Errors
+    /// No received partial, or a fold beside a rotary or a pool (a sum is a residual input, never a head).
+    pub(crate) fn folding(
+        mut self,
+        received: u64,
+        (own_rounded, received_bf16): (bool, bool),
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if received == 0 || self.rotary.is_some() || self.pool.is_some() || self.input_row != 0 {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's fold of no received partial, or beside a rotary or a pool",
+            ));
+        }
+        self.fold = Some((
+            received,
+            u32::from(own_rounded) | (u32::from(received_bf16) << 1),
+        ));
+        Ok(self)
+    }
+
+    /// The dispatch's arguments: this norm's block, alone (and a fold's words in the next block's place).
     pub(crate) fn kernarg(&self) -> Vec<u8> {
         let mut block = self.block(false);
         block.resize(usize::from(NORM_KERNARG_BYTES), 0);
+        if let Some((received, forms)) = self.fold {
+            put_u64(&mut block, NORM_BLOCK_BYTES, received);
+            put_u32(&mut block, NORM_BLOCK_BYTES + 8, forms);
+        }
         block
     }
 
@@ -1201,6 +1233,10 @@ impl NormArguments {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm chain of a segment past the norm's width",
             ));
+        }
+        // (a fold's words take the next block's place)
+        if norms.iter().any(|norm| norm.fold.is_some()) {
+            return Err(Gemma4ArgumentError("a Gemma 4 norm chain of a folded norm"));
         }
         let mut arguments = Vec::with_capacity(usize::from(NORM_KERNARG_BYTES));
         let mut workgroups = 0_u32;
@@ -1263,7 +1299,8 @@ impl NormArguments {
                 | (u32::from(followed) << 4)
                 | self.pool.map_or(0, |(.., codes)| codes)
                 | (u32::from(self.tile_mx) << 7)
-                | (u32::from(self.codes.is_some()) << 8),
+                | (u32::from(self.codes.is_some()) << 8)
+                | (u32::from(self.fold.is_some()) << 9),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -1313,9 +1350,11 @@ impl NormArguments {
         } else {
             0
         };
+        let received = self.fold.map_or(0, |(received, _)| received);
         Addresses {
             reads: vec![
                 self.x,
+                received,
                 self.weight,
                 self.scale,
                 out_read,

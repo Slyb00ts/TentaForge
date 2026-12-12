@@ -697,10 +697,11 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
         );
     }
     // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
-    // decode rows each alone in its own order (role 23: the lone affine products and the read split by branch, the
-    // ADR-0050 amendments of 2026-12-07 and 2026-12-12), against `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the
-    // rows of the batch's order (d's decode row alone under `--decode-precision exact`, and a and b in one pass) against
-    // `qwen4-35b-a3b-digests-apple-<class>.txt`
+    // decode rows each alone in its own order (role 23: the lone affine products, the read split by branch and the routed
+    // block in MLX's `qmv` order, the ADR-0050 amendments of 2026-12-07 and 2026-12-12), against
+    // `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the rows of the batch's order (d's decode row alone under
+    // `--decode-precision exact`, and a and b in one pass) against `qwen4-35b-a3b-digests-apple-<class>.txt` (a's row
+    // there reads the history its lone steps wrote, so it moves with the lone order; d's never does)
     let class = crate::capability::opened_device_class().expect("a device with matrix units");
     let mut lone_lines = Vec::new();
     for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {

@@ -5825,7 +5825,7 @@ mod spill_jobs;
 mod state_pages;
 mod state_records;
 mod swap;
-mod tensor;
+pub(crate) mod tensor;
 
 /// **Where a text row of `seat` standing at `position` turns** (ADR-0065 slice S4a-1): its position
 /// plus its seat's image shift in this pass, `position` itself where the pass carries none.

@@ -33,6 +33,34 @@ use crate::partition::{E4M3_BLOCK, ExchangeAlgorithm, exchange_slices};
 use crate::planner::LinkFigures;
 use std::ops::Range;
 
+/// **Where a split product's partial goes and where its sum is formed** (the pair scaling series of 2026-12-12), one
+/// rule for every road that ends a layer's split on a group (the mixed engine's tensor step, Gemma 4's group frame):
+/// on a pair exchanging one-shot, a product whose program mirrors ([`SplitEnd::mirrored`]) stores its rows into the
+/// peer's slot as it stores its own, and no copy or pack runs; wherever the next dispatch is a norm that reads the
+/// exchange's sum as its input, the norm adds the two operands itself ([`SplitEnd::summed_in_norm`]) and no add runs.
+/// Neither changes a bit: the mirror stores the bytes the copy or pack stores, and the norm adds the operands the
+/// all-reduce's add reads in their forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitEnd {
+    /// The product writes the peer's copy of its partial.
+    pub mirrored: bool,
+    /// The next norm forms the sum.
+    pub summed_in_norm: bool,
+}
+
+/// [`SplitEnd`] of a split on a pair exchanging one-shot or not (`one_shot_pair`), whose last product's program
+/// mirrors or not, and whose sum the next dispatch reads as a norm's input or not.
+pub const fn split_end(
+    one_shot_pair: bool,
+    product_mirrors: bool,
+    norm_reads_the_sum: bool,
+) -> SplitEnd {
+    SplitEnd {
+        mirrored: one_shot_pair && product_mirrors,
+        summed_in_norm: norm_reads_the_sum,
+    }
+}
+
 /// Elements a two-shot slice is whole multiples of: one block of the compressed exchange's codes,
 /// so a slice carries its own blocks' scales, and sixteen-byte quads of `f32` for a device's copy.
 pub const SLICE_BLOCK: usize = E4M3_BLOCK;
@@ -783,5 +811,15 @@ mod tests {
         assert_eq!(median_us(&[4.0, 1.0, 3.0, 2.0]), Some(2.0));
         assert_eq!(median_us(&[]), None);
         assert_eq!(median_us(&[1.0, f64::NAN]), None);
+    }
+
+    #[test]
+    fn a_split_ends_by_one_rule() {
+        let end = split_end(true, true, true);
+        assert!(end.mirrored && end.summed_in_norm);
+        assert!(!split_end(false, true, true).mirrored);
+        assert!(!split_end(true, false, false).mirrored);
+        assert!(!split_end(true, true, false).summed_in_norm);
+        assert!(split_end(false, false, true).summed_in_norm);
     }
 }

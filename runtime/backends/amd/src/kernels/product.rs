@@ -829,6 +829,12 @@ fn build_product(product: Product, tiles: usize) -> Dispatch {
         // a sum that is not cut, unless `cut_sum` says otherwise
         arguments.push((crate::kernels::qwen::GEMM_MXFP4_SPLIT_ARGUMENT, 0));
     }
+    if matches!(plane.kind, Kind::Q40 | Kind::Q8) {
+        // **no rows mirrored, unless a pair's split says otherwise** (the pair scaling series of 2026-12-12,
+        // `schedule::tensor::mirror_partial`): the word's high half is the mirror's tokens, and the argument arena is
+        // reused, so a product that mirrors nothing writes zero tokens, never a slot's stale address and count
+        arguments.push((crate::kernels::qwen::GEMM_MXFP4_SPLIT_ARGUMENT, 0));
+    }
     Dispatch {
         program,
         workgroups,

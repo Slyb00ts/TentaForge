@@ -176,12 +176,43 @@ fn branch_chunk_term(
     word(pair).mul_add(acc, xs * word(pair + width))
 }
 
+/// **One row's sum over the chunks of eight of its columns from `first`, `chunks` of them, as 32 lanes take them**:
+/// lane `l` adds the terms ([`branch_chunk_term`]) of the chunks `l, l + 32, l + 64, ...` in increasing order from +0.0,
+/// and the lanes meet by the xor tree 16, 8, 4, 2, 1 (lane 0's value). `x` holds the row's activations from column zero.
+fn lanes_met(
+    weights: &[u8],
+    setting: tenta_execution_artifact::AffineResident,
+    steps: usize,
+    (row, first, chunks): (usize, usize, usize),
+    x: &[f32],
+) -> f32 {
+    let mut lanes = [0.0_f32; 32];
+    for (lane, sum) in lanes.iter_mut().enumerate() {
+        for chunk in (lane..chunks).step_by(32) {
+            let column = first + 8 * chunk;
+            *sum += branch_chunk_term(
+                weights,
+                setting,
+                steps,
+                (row, column),
+                &x[column..column + 8],
+            );
+        }
+    }
+    for distance in [16, 8, 4, 2, 1] {
+        let before = lanes;
+        for (lane, value) in lanes.iter_mut().enumerate() {
+            *value += before[lane ^ distance];
+        }
+    }
+    lanes[0]
+}
+
 /// **The definition of a lone decode row's `[down | inject]` product split by branch** (`stream_read_down_by_branch_affine`,
 /// the ADR-0050 amendment of 2026-12-12): `weights` `rows × (branches · hidden)` in the affine resident layout of
 /// `setting`, against the normed row `normed`. Branch `b`'s sum of a row takes the chunks of eight of its columns
-/// `[b · hidden, (b + 1) · hidden)`: lane `l` (of 32) adds the terms ([`branch_chunk_term`]) of the branch's chunks
-/// `l, l + 32, l + 64, ...` in increasing order from +0.0, and the lanes meet by the xor tree 16, 8, 4, 2, 1 (lane 0's
-/// value). The branch sums meet in branch order from the first: the row's product.
+/// `[b · hidden, (b + 1) · hidden)` as [`lanes_met`] takes them. The branch sums meet in branch order from the first: the
+/// row's product.
 pub(crate) fn branch_read_down_oracle(
     weights: &[u8],
     rows: usize,
@@ -194,29 +225,71 @@ pub(crate) fn branch_read_down_oracle(
         .map(|row| {
             let sums: Vec<f32> = (0..branches)
                 .map(|b| {
-                    let mut lanes = [0.0_f32; 32];
-                    for (lane, sum) in lanes.iter_mut().enumerate() {
-                        for chunk in (lane..hidden / 8).step_by(32) {
-                            let column = b * hidden + 8 * chunk;
-                            *sum += branch_chunk_term(
-                                weights,
-                                setting,
-                                steps,
-                                (row, column),
-                                &normed[column..column + 8],
-                            );
-                        }
-                    }
-                    for distance in [16, 8, 4, 2, 1] {
-                        let before = lanes;
-                        for (lane, value) in lanes.iter_mut().enumerate() {
-                            *value += before[lane ^ distance];
-                        }
-                    }
-                    lanes[0]
+                    lanes_met(
+                        weights,
+                        setting,
+                        steps,
+                        (row, b * hidden, hidden / 8),
+                        normed,
+                    )
                 })
                 .collect();
             sums[1..].iter().fold(sums[0], |total, value| total + value)
+        })
+        .collect()
+}
+
+/// **The definition of a lone decode row's routed and shared expert products in MLX's `qmv` order**
+/// (`stream_lone_route_gate_up_affine`, `stream_lone_down_combine_affine`; the ADR-0050 amendment of 2026-12-12,
+/// decision 3): `weights` `rows × columns` in the affine resident layout of `setting`, against the row `x`. A row's
+/// product is its chunks of eight columns as [`lanes_met`] takes them: lane `l` adds the terms of the chunks
+/// `l, l + 32, ...` from +0.0, the lanes met by the xor tree.
+pub(crate) fn lone_qmv_oracle(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    setting: tenta_execution_artifact::AffineResident,
+    x: &[f32],
+) -> Vec<f32> {
+    (0..rows)
+        .map(|row| lanes_met(weights, setting, columns / 128, (row, 0, columns / 8), x))
+        .collect()
+}
+
+/// **The definition of a lone decode row's router logits in MLX's one-row `gemv` order** (`stream_lone_route_logits_f32`,
+/// the ADR-0050 amendment of 2026-12-12, decision 3): `router` `experts × hidden` `f32` rows, then the shared expert's
+/// gate row `shared_gate`, each against `x`. Lane `l` (of 32) folds the columns `128 i + 4 l + t` (i ascending, then
+/// t = 0 to 3) into one `fma` chain from +0.0, `weight · x` onto the chain, and the lanes meet by the xor tree
+/// 16, 8, 4, 2, 1 (lane 0's value). `experts + 1` logits.
+pub(crate) fn lone_route_logits_oracle(
+    router: &[f32],
+    shared_gate: &[f32],
+    (experts, hidden): (usize, usize),
+    x: &[f32],
+) -> Vec<f32> {
+    (0..=experts)
+        .map(|e| {
+            let w = if e < experts {
+                &router[e * hidden..(e + 1) * hidden]
+            } else {
+                &shared_gate[..hidden]
+            };
+            let mut lanes = [0.0_f32; 32];
+            for (lane, acc) in lanes.iter_mut().enumerate() {
+                for i in 0..hidden / 128 {
+                    for t in 0..4 {
+                        let column = 128 * i + 4 * lane + t;
+                        *acc = w[column].mul_add(x[column], *acc);
+                    }
+                }
+            }
+            for distance in [16, 8, 4, 2, 1] {
+                let before = lanes;
+                for (lane, value) in lanes.iter_mut().enumerate() {
+                    *value += before[lane ^ distance];
+                }
+            }
+            lanes[0]
         })
         .collect()
 }

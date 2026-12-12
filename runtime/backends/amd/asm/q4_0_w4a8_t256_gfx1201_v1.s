@@ -11,6 +11,9 @@
         s_load_dwordx2 s[16:17], s[0:1], 0x30
         s_load_dwordx2 s[48:49], s[0:1], 0x38
         s_load_dword s50, s[0:1], 0x40
+        // a pair's mirror (the pair scaling series of 2026-12-12): s[68:69] the peer's slot, s70 its tokens and BF16 bit
+        s_load_dwordx2 s[68:69], s[0:1], 0x70
+        s_load_dword s70, s[0:1], 0x6c
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
@@ -2392,6 +2395,1198 @@
         global_store_dword v249, v119, s[4:5] offset:64
         global_store_dword v249, v127, s[4:5] offset:128
         global_store_dword v249, v135, s[4:5] offset:192
+        s_cmp_eq_u64 s[68:69], 0
+        s_cbranch_scc1 .Lnomirror
+        s_mov_b32 s71, exec_lo
+        s_bitcmp1_b32 s70, 31
+        s_cselect_b32 s72, 1, 0
+        s_bitset0_b32 s70, 31
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 0, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_0
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v8, s[68:69] offset:0
+        global_store_dword v249, v16, s[68:69] offset:64
+        global_store_dword v249, v24, s[68:69] offset:128
+        global_store_dword v249, v32, s[68:69] offset:192
+        s_branch .Lmirrored_0_0
+.Lmirror_bf16_0_0:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v8, 16, 1
+        v_add3_u32 v230, v8, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v8, v8
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v16, 16, 1
+        v_add3_u32 v230, v16, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v16, v16
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v24, 16, 1
+        v_add3_u32 v230, v24, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v24, v24
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v32, 16, 1
+        v_add3_u32 v230, v32, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v32, v32
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_0:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 1, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_1
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v9, s[68:69] offset:0
+        global_store_dword v249, v17, s[68:69] offset:64
+        global_store_dword v249, v25, s[68:69] offset:128
+        global_store_dword v249, v33, s[68:69] offset:192
+        s_branch .Lmirrored_0_1
+.Lmirror_bf16_0_1:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v9, 16, 1
+        v_add3_u32 v230, v9, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v9, v9
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v17, 16, 1
+        v_add3_u32 v230, v17, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v17, v17
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v25, 16, 1
+        v_add3_u32 v230, v25, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v25, v25
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v33, 16, 1
+        v_add3_u32 v230, v33, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v33, v33
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_1:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 2, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_2
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v10, s[68:69] offset:0
+        global_store_dword v249, v18, s[68:69] offset:64
+        global_store_dword v249, v26, s[68:69] offset:128
+        global_store_dword v249, v34, s[68:69] offset:192
+        s_branch .Lmirrored_0_2
+.Lmirror_bf16_0_2:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v10, 16, 1
+        v_add3_u32 v230, v10, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v10, v10
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v18, 16, 1
+        v_add3_u32 v230, v18, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v18, v18
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v26, 16, 1
+        v_add3_u32 v230, v26, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v26, v26
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v34, 16, 1
+        v_add3_u32 v230, v34, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v34, v34
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_2:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 3, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_3
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v11, s[68:69] offset:0
+        global_store_dword v249, v19, s[68:69] offset:64
+        global_store_dword v249, v27, s[68:69] offset:128
+        global_store_dword v249, v35, s[68:69] offset:192
+        s_branch .Lmirrored_0_3
+.Lmirror_bf16_0_3:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v11, 16, 1
+        v_add3_u32 v230, v11, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v11, v11
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v19, 16, 1
+        v_add3_u32 v230, v19, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v19, v19
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v27, 16, 1
+        v_add3_u32 v230, v27, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v27, v27
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v35, 16, 1
+        v_add3_u32 v230, v35, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v35, v35
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_3:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 4, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_4
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v12, s[68:69] offset:0
+        global_store_dword v249, v20, s[68:69] offset:64
+        global_store_dword v249, v28, s[68:69] offset:128
+        global_store_dword v249, v36, s[68:69] offset:192
+        s_branch .Lmirrored_0_4
+.Lmirror_bf16_0_4:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v12, 16, 1
+        v_add3_u32 v230, v12, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v12, v12
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v20, 16, 1
+        v_add3_u32 v230, v20, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v20, v20
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v28, 16, 1
+        v_add3_u32 v230, v28, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v28, v28
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v36, 16, 1
+        v_add3_u32 v230, v36, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v36, v36
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_4:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 5, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_5
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v13, s[68:69] offset:0
+        global_store_dword v249, v21, s[68:69] offset:64
+        global_store_dword v249, v29, s[68:69] offset:128
+        global_store_dword v249, v37, s[68:69] offset:192
+        s_branch .Lmirrored_0_5
+.Lmirror_bf16_0_5:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v13, 16, 1
+        v_add3_u32 v230, v13, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v13, v13
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v21, 16, 1
+        v_add3_u32 v230, v21, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v21, v21
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v29, 16, 1
+        v_add3_u32 v230, v29, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v29, v29
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v37, 16, 1
+        v_add3_u32 v230, v37, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v37, v37
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_5:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 6, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_6
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v14, s[68:69] offset:0
+        global_store_dword v249, v22, s[68:69] offset:64
+        global_store_dword v249, v30, s[68:69] offset:128
+        global_store_dword v249, v38, s[68:69] offset:192
+        s_branch .Lmirrored_0_6
+.Lmirror_bf16_0_6:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v14, 16, 1
+        v_add3_u32 v230, v14, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v14, v14
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v22, 16, 1
+        v_add3_u32 v230, v22, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v22, v22
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v30, 16, 1
+        v_add3_u32 v230, v30, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v30, v30
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v38, 16, 1
+        v_add3_u32 v230, v38, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v38, v38
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_6:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 7, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_0_7
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v15, s[68:69] offset:0
+        global_store_dword v249, v23, s[68:69] offset:64
+        global_store_dword v249, v31, s[68:69] offset:128
+        global_store_dword v249, v39, s[68:69] offset:192
+        s_branch .Lmirrored_0_7
+.Lmirror_bf16_0_7:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v15, 16, 1
+        v_add3_u32 v230, v15, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v15, v15
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v23, 16, 1
+        v_add3_u32 v230, v23, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v23, v23
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v31, 16, 1
+        v_add3_u32 v230, v31, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v31, v31
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v39, 16, 1
+        v_add3_u32 v230, v39, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v39, v39
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_0_7:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 16, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_0
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v40, s[68:69] offset:0
+        global_store_dword v249, v48, s[68:69] offset:64
+        global_store_dword v249, v56, s[68:69] offset:128
+        global_store_dword v249, v64, s[68:69] offset:192
+        s_branch .Lmirrored_1_0
+.Lmirror_bf16_1_0:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v40, 16, 1
+        v_add3_u32 v230, v40, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v40, v40
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v48, 16, 1
+        v_add3_u32 v230, v48, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v48, v48
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v56, 16, 1
+        v_add3_u32 v230, v56, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v56, v56
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v64, 16, 1
+        v_add3_u32 v230, v64, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v64, v64
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_0:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 17, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_1
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v41, s[68:69] offset:0
+        global_store_dword v249, v49, s[68:69] offset:64
+        global_store_dword v249, v57, s[68:69] offset:128
+        global_store_dword v249, v65, s[68:69] offset:192
+        s_branch .Lmirrored_1_1
+.Lmirror_bf16_1_1:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v41, 16, 1
+        v_add3_u32 v230, v41, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v41, v41
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v49, 16, 1
+        v_add3_u32 v230, v49, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v49, v49
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v57, 16, 1
+        v_add3_u32 v230, v57, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v57, v57
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v65, 16, 1
+        v_add3_u32 v230, v65, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v65, v65
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_1:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 18, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_2
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v42, s[68:69] offset:0
+        global_store_dword v249, v50, s[68:69] offset:64
+        global_store_dword v249, v58, s[68:69] offset:128
+        global_store_dword v249, v66, s[68:69] offset:192
+        s_branch .Lmirrored_1_2
+.Lmirror_bf16_1_2:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v42, 16, 1
+        v_add3_u32 v230, v42, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v42, v42
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v50, 16, 1
+        v_add3_u32 v230, v50, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v50, v50
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v58, 16, 1
+        v_add3_u32 v230, v58, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v58, v58
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v66, 16, 1
+        v_add3_u32 v230, v66, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v66, v66
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_2:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 19, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_3
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v43, s[68:69] offset:0
+        global_store_dword v249, v51, s[68:69] offset:64
+        global_store_dword v249, v59, s[68:69] offset:128
+        global_store_dword v249, v67, s[68:69] offset:192
+        s_branch .Lmirrored_1_3
+.Lmirror_bf16_1_3:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v43, 16, 1
+        v_add3_u32 v230, v43, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v43, v43
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v51, 16, 1
+        v_add3_u32 v230, v51, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v51, v51
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v59, 16, 1
+        v_add3_u32 v230, v59, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v59, v59
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v67, 16, 1
+        v_add3_u32 v230, v67, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v67, v67
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_3:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 20, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_4
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v44, s[68:69] offset:0
+        global_store_dword v249, v52, s[68:69] offset:64
+        global_store_dword v249, v60, s[68:69] offset:128
+        global_store_dword v249, v68, s[68:69] offset:192
+        s_branch .Lmirrored_1_4
+.Lmirror_bf16_1_4:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v44, 16, 1
+        v_add3_u32 v230, v44, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v44, v44
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v52, 16, 1
+        v_add3_u32 v230, v52, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v52, v52
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v60, 16, 1
+        v_add3_u32 v230, v60, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v60, v60
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v68, 16, 1
+        v_add3_u32 v230, v68, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v68, v68
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_4:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 21, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_5
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v45, s[68:69] offset:0
+        global_store_dword v249, v53, s[68:69] offset:64
+        global_store_dword v249, v61, s[68:69] offset:128
+        global_store_dword v249, v69, s[68:69] offset:192
+        s_branch .Lmirrored_1_5
+.Lmirror_bf16_1_5:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v45, 16, 1
+        v_add3_u32 v230, v45, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v45, v45
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v53, 16, 1
+        v_add3_u32 v230, v53, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v53, v53
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v61, 16, 1
+        v_add3_u32 v230, v61, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v61, v61
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v69, 16, 1
+        v_add3_u32 v230, v69, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v69, v69
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_5:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 22, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_6
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v46, s[68:69] offset:0
+        global_store_dword v249, v54, s[68:69] offset:64
+        global_store_dword v249, v62, s[68:69] offset:128
+        global_store_dword v249, v70, s[68:69] offset:192
+        s_branch .Lmirrored_1_6
+.Lmirror_bf16_1_6:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v46, 16, 1
+        v_add3_u32 v230, v46, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v46, v46
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v54, 16, 1
+        v_add3_u32 v230, v54, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v54, v54
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v62, 16, 1
+        v_add3_u32 v230, v62, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v62, v62
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v70, 16, 1
+        v_add3_u32 v230, v70, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v70, v70
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_6:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 23, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_1_7
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v47, s[68:69] offset:0
+        global_store_dword v249, v55, s[68:69] offset:64
+        global_store_dword v249, v63, s[68:69] offset:128
+        global_store_dword v249, v71, s[68:69] offset:192
+        s_branch .Lmirrored_1_7
+.Lmirror_bf16_1_7:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v47, 16, 1
+        v_add3_u32 v230, v47, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v47, v47
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v55, 16, 1
+        v_add3_u32 v230, v55, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v55, v55
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v63, 16, 1
+        v_add3_u32 v230, v63, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v63, v63
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v71, 16, 1
+        v_add3_u32 v230, v71, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v71, v71
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_1_7:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 32, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_0
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v72, s[68:69] offset:0
+        global_store_dword v249, v80, s[68:69] offset:64
+        global_store_dword v249, v88, s[68:69] offset:128
+        global_store_dword v249, v96, s[68:69] offset:192
+        s_branch .Lmirrored_2_0
+.Lmirror_bf16_2_0:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v72, 16, 1
+        v_add3_u32 v230, v72, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v72, v72
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v80, 16, 1
+        v_add3_u32 v230, v80, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v80, v80
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v88, 16, 1
+        v_add3_u32 v230, v88, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v88, v88
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v96, 16, 1
+        v_add3_u32 v230, v96, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v96, v96
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_0:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 33, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_1
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v73, s[68:69] offset:0
+        global_store_dword v249, v81, s[68:69] offset:64
+        global_store_dword v249, v89, s[68:69] offset:128
+        global_store_dword v249, v97, s[68:69] offset:192
+        s_branch .Lmirrored_2_1
+.Lmirror_bf16_2_1:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v73, 16, 1
+        v_add3_u32 v230, v73, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v73, v73
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v81, 16, 1
+        v_add3_u32 v230, v81, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v81, v81
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v89, 16, 1
+        v_add3_u32 v230, v89, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v89, v89
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v97, 16, 1
+        v_add3_u32 v230, v97, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v97, v97
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_1:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 34, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_2
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v74, s[68:69] offset:0
+        global_store_dword v249, v82, s[68:69] offset:64
+        global_store_dword v249, v90, s[68:69] offset:128
+        global_store_dword v249, v98, s[68:69] offset:192
+        s_branch .Lmirrored_2_2
+.Lmirror_bf16_2_2:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v74, 16, 1
+        v_add3_u32 v230, v74, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v74, v74
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v82, 16, 1
+        v_add3_u32 v230, v82, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v82, v82
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v90, 16, 1
+        v_add3_u32 v230, v90, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v90, v90
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v98, 16, 1
+        v_add3_u32 v230, v98, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v98, v98
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_2:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 35, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_3
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v75, s[68:69] offset:0
+        global_store_dword v249, v83, s[68:69] offset:64
+        global_store_dword v249, v91, s[68:69] offset:128
+        global_store_dword v249, v99, s[68:69] offset:192
+        s_branch .Lmirrored_2_3
+.Lmirror_bf16_2_3:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v75, 16, 1
+        v_add3_u32 v230, v75, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v75, v75
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v83, 16, 1
+        v_add3_u32 v230, v83, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v83, v83
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v91, 16, 1
+        v_add3_u32 v230, v91, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v91, v91
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v99, 16, 1
+        v_add3_u32 v230, v99, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v99, v99
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_3:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 36, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_4
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v76, s[68:69] offset:0
+        global_store_dword v249, v84, s[68:69] offset:64
+        global_store_dword v249, v92, s[68:69] offset:128
+        global_store_dword v249, v100, s[68:69] offset:192
+        s_branch .Lmirrored_2_4
+.Lmirror_bf16_2_4:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v76, 16, 1
+        v_add3_u32 v230, v76, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v76, v76
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v84, 16, 1
+        v_add3_u32 v230, v84, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v84, v84
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v92, 16, 1
+        v_add3_u32 v230, v92, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v92, v92
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v100, 16, 1
+        v_add3_u32 v230, v100, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v100, v100
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_4:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 37, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_5
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v77, s[68:69] offset:0
+        global_store_dword v249, v85, s[68:69] offset:64
+        global_store_dword v249, v93, s[68:69] offset:128
+        global_store_dword v249, v101, s[68:69] offset:192
+        s_branch .Lmirrored_2_5
+.Lmirror_bf16_2_5:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v77, 16, 1
+        v_add3_u32 v230, v77, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v77, v77
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v85, 16, 1
+        v_add3_u32 v230, v85, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v85, v85
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v93, 16, 1
+        v_add3_u32 v230, v93, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v93, v93
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v101, 16, 1
+        v_add3_u32 v230, v101, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v101, v101
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_5:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 38, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_6
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v78, s[68:69] offset:0
+        global_store_dword v249, v86, s[68:69] offset:64
+        global_store_dword v249, v94, s[68:69] offset:128
+        global_store_dword v249, v102, s[68:69] offset:192
+        s_branch .Lmirrored_2_6
+.Lmirror_bf16_2_6:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v78, 16, 1
+        v_add3_u32 v230, v78, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v78, v78
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v86, 16, 1
+        v_add3_u32 v230, v86, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v86, v86
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v94, 16, 1
+        v_add3_u32 v230, v94, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v94, v94
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v102, 16, 1
+        v_add3_u32 v230, v102, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v102, v102
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_6:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 39, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_2_7
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v79, s[68:69] offset:0
+        global_store_dword v249, v87, s[68:69] offset:64
+        global_store_dword v249, v95, s[68:69] offset:128
+        global_store_dword v249, v103, s[68:69] offset:192
+        s_branch .Lmirrored_2_7
+.Lmirror_bf16_2_7:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v79, 16, 1
+        v_add3_u32 v230, v79, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v79, v79
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v87, 16, 1
+        v_add3_u32 v230, v87, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v87, v87
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v95, 16, 1
+        v_add3_u32 v230, v95, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v95, v95
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v103, 16, 1
+        v_add3_u32 v230, v103, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v103, v103
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_2_7:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 48, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_0
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v104, s[68:69] offset:0
+        global_store_dword v249, v112, s[68:69] offset:64
+        global_store_dword v249, v120, s[68:69] offset:128
+        global_store_dword v249, v128, s[68:69] offset:192
+        s_branch .Lmirrored_3_0
+.Lmirror_bf16_3_0:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v104, 16, 1
+        v_add3_u32 v230, v104, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v104, v104
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v112, 16, 1
+        v_add3_u32 v230, v112, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v112, v112
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v120, 16, 1
+        v_add3_u32 v230, v120, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v120, v120
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v128, 16, 1
+        v_add3_u32 v230, v128, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v128, v128
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_0:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 49, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_1
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v105, s[68:69] offset:0
+        global_store_dword v249, v113, s[68:69] offset:64
+        global_store_dword v249, v121, s[68:69] offset:128
+        global_store_dword v249, v129, s[68:69] offset:192
+        s_branch .Lmirrored_3_1
+.Lmirror_bf16_3_1:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v105, 16, 1
+        v_add3_u32 v230, v105, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v105, v105
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v113, 16, 1
+        v_add3_u32 v230, v113, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v113, v113
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v121, 16, 1
+        v_add3_u32 v230, v121, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v121, v121
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v129, 16, 1
+        v_add3_u32 v230, v129, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v129, v129
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_1:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 50, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_2
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v106, s[68:69] offset:0
+        global_store_dword v249, v114, s[68:69] offset:64
+        global_store_dword v249, v122, s[68:69] offset:128
+        global_store_dword v249, v130, s[68:69] offset:192
+        s_branch .Lmirrored_3_2
+.Lmirror_bf16_3_2:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v106, 16, 1
+        v_add3_u32 v230, v106, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v106, v106
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v114, 16, 1
+        v_add3_u32 v230, v114, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v114, v114
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v122, 16, 1
+        v_add3_u32 v230, v122, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v122, v122
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v130, 16, 1
+        v_add3_u32 v230, v130, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v130, v130
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_2:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 51, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_3
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v107, s[68:69] offset:0
+        global_store_dword v249, v115, s[68:69] offset:64
+        global_store_dword v249, v123, s[68:69] offset:128
+        global_store_dword v249, v131, s[68:69] offset:192
+        s_branch .Lmirrored_3_3
+.Lmirror_bf16_3_3:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v107, 16, 1
+        v_add3_u32 v230, v107, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v107, v107
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v115, 16, 1
+        v_add3_u32 v230, v115, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v115, v115
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v123, 16, 1
+        v_add3_u32 v230, v123, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v123, v123
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v131, 16, 1
+        v_add3_u32 v230, v131, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v131, v131
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_3:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 52, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_4
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v108, s[68:69] offset:0
+        global_store_dword v249, v116, s[68:69] offset:64
+        global_store_dword v249, v124, s[68:69] offset:128
+        global_store_dword v249, v132, s[68:69] offset:192
+        s_branch .Lmirrored_3_4
+.Lmirror_bf16_3_4:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v108, 16, 1
+        v_add3_u32 v230, v108, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v108, v108
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v116, 16, 1
+        v_add3_u32 v230, v116, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v116, v116
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v124, 16, 1
+        v_add3_u32 v230, v124, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v124, v124
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v132, 16, 1
+        v_add3_u32 v230, v132, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v132, v132
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_4:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 53, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_5
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v109, s[68:69] offset:0
+        global_store_dword v249, v117, s[68:69] offset:64
+        global_store_dword v249, v125, s[68:69] offset:128
+        global_store_dword v249, v133, s[68:69] offset:192
+        s_branch .Lmirrored_3_5
+.Lmirror_bf16_3_5:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v109, 16, 1
+        v_add3_u32 v230, v109, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v109, v109
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v117, 16, 1
+        v_add3_u32 v230, v117, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v117, v117
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v125, 16, 1
+        v_add3_u32 v230, v125, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v125, v125
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v133, 16, 1
+        v_add3_u32 v230, v133, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v133, v133
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_5:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 54, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_6
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v110, s[68:69] offset:0
+        global_store_dword v249, v118, s[68:69] offset:64
+        global_store_dword v249, v126, s[68:69] offset:128
+        global_store_dword v249, v134, s[68:69] offset:192
+        s_branch .Lmirrored_3_6
+.Lmirror_bf16_3_6:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v110, 16, 1
+        v_add3_u32 v230, v110, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v110, v110
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v118, 16, 1
+        v_add3_u32 v230, v118, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v118, v118
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v126, 16, 1
+        v_add3_u32 v230, v126, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v126, v126
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v134, 16, 1
+        v_add3_u32 v230, v134, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v134, v134
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_6:
+        s_mov_b32 exec_lo, s71
+        v_add_u32 v250, 55, v5
+        v_cmp_gt_u32 vcc_lo, s70, v250
+        s_and_b32 exec_lo, s71, vcc_lo
+        v_mul_lo_u32 v249, s11, v250
+        v_add_u32 v249, v7, v249
+        s_cmp_eq_u32 s72, 0
+        s_cbranch_scc0 .Lmirror_bf16_3_7
+        v_lshlrev_b32 v249, 2, v249
+        global_store_dword v249, v111, s[68:69] offset:0
+        global_store_dword v249, v119, s[68:69] offset:64
+        global_store_dword v249, v127, s[68:69] offset:128
+        global_store_dword v249, v135, s[68:69] offset:192
+        s_branch .Lmirrored_3_7
+.Lmirror_bf16_3_7:
+        v_lshlrev_b32 v249, 1, v249
+        v_bfe_u32 v230, v111, 16, 1
+        v_add3_u32 v230, v111, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v111, v111
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:0
+        v_bfe_u32 v230, v119, 16, 1
+        v_add3_u32 v230, v119, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v119, v119
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:32
+        v_bfe_u32 v230, v127, 16, 1
+        v_add3_u32 v230, v127, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v127, v127
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:64
+        v_bfe_u32 v230, v135, 16, 1
+        v_add3_u32 v230, v135, v230, 0x7fff
+        v_cmp_u_f32 vcc_lo, v135, v135
+        v_cndmask_b32_e64 v230, v230, 0x7fc00000, vcc_lo
+        global_store_d16_hi_b16 v249, v230, s[68:69] offset:96
+.Lmirrored_3_7:
+        s_mov_b32 exec_lo, s71
+.Lnomirror:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_endpgm

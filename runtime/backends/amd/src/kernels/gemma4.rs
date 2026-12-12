@@ -1086,6 +1086,10 @@ pub(crate) struct Gemma4Engine {
     /// **The wave's frame**, from its first dispatch to its last segment ([`GroupFrame::finish`]); taken out where a
     /// layer's all-reduce needs the engine as its road ([`Self::all_reduce`]).
     frame: Option<GroupFrame>,
+    /// **A pair's exchanged sum the next norm adds** (the pair scaling series of 2026-12-12): the buffer the all-reduce
+    /// would have written, this card's partial, the received one and their forms ([`Self::exchange_fold`]); the norm
+    /// reading that buffer takes them instead ([`Self::norm_input`]).
+    fold: Option<(u64, u64, u64, (bool, bool))>,
     /// **The FP8 prompt products' buffers** (ADR-0016 amendment of 2026-12-07), `None` where the model's precision
     /// names the exact prompt.
     fp8_prompt: Option<Fp8Prompt>,
@@ -1331,7 +1335,7 @@ pub(crate) fn q4_0_w4a8_dispatch(
     };
     // a split's workgroup numbers its part in its two lowest bits, above them its row group and its token tile
     let workgroups = dense.rows / Q4_0_W4A8_ROWS * tiles * if parts > 1 { 4 } else { 1 };
-    Some(Dispatch {
+    let mut dispatch = Dispatch {
         program,
         barrier: true,
         workgroups: u32::try_from(workgroups).ok()?,
@@ -1350,7 +1354,14 @@ pub(crate) fn q4_0_w4a8_dispatch(
             (56, region),
             (64, q4_0_w4a8_split_word(parts, steps)),
         ],
-    })
+    };
+    if program == Program::Q40W4a8T256 {
+        // (no rows mirrored unless a pair's split says so: the arena is reused)
+        dispatch
+            .arguments
+            .push((super::qwen::GEMM_MXFP4_SPLIT_ARGUMENT, 0));
+    }
+    Some(dispatch)
 }
 
 /// **The eight-bit prompt product of a plane of `kind` and the columns of one of its steps**: `Q4_0`'s 256-value steps,
@@ -2997,6 +3008,7 @@ impl Gemma4Engine {
             slice_first: rank - slicing.map_or(0, |(slice, _)| slice),
             group: None,
             frame: None,
+            fold: None,
             fp8_prompt,
             wave_rows,
             wide_rows,
@@ -3950,6 +3962,53 @@ impl Gemma4Engine {
         reduced
     }
 
+    /// **A layer's exchange whose sum the next norm adds** (the pair scaling series of 2026-12-12): on a pair, this
+    /// card's partial into the peer's slot and the exchange cut, the sum left to the norm that reads `output`
+    /// ([`GroupFrame::exchange_for_fold`], [`Self::norm_input`]); elsewhere [`Self::all_reduce`].
+    fn reduce_into_norm(
+        &mut self,
+        exchange: usize,
+        output: u64,
+        rows: usize,
+        norm_reads_the_sum: bool,
+    ) -> io::Result<()> {
+        if !tenta_tensor_parallel::exchange::split_end(false, false, norm_reads_the_sum)
+            .summed_in_norm
+        {
+            return self.all_reduce(exchange, output, rows);
+        }
+        if self.fold.is_some() {
+            return Err(refused(
+                "a Gemma 4 pair's fold left unread before the next exchange",
+            ));
+        }
+        let Some(mut frame) = self.frame.take() else {
+            return Ok(());
+        };
+        let parity = frame.next_parity();
+        let folded = frame.exchange_for_fold(self, &mut Vec::new(), (exchange, parity), rows);
+        self.frame = Some(frame);
+        match folded? {
+            Some((own, (received, forms))) => {
+                self.fold = Some((output, own, received, forms));
+                Ok(())
+            }
+            None => self.all_reduce(exchange, output, rows),
+        }
+    }
+
+    /// **A norm's input**: `x`, or where `x` is the buffer a pair's folded exchange would have summed into
+    /// ([`Self::reduce_into_norm`]), this card's partial with the received one and its forms, which the norm adds.
+    fn norm_input(&mut self, x: u64) -> (u64, Option<super::group::frame::ReceivedPartial>) {
+        match self.fold {
+            Some((output, own, received, forms)) if output == x => {
+                self.fold = None;
+                (own, Some((received, forms)))
+            }
+            _ => (x, None),
+        }
+    }
+
     /// **A sliced layer's merge** (ADR-0049 amendment of 2026-12-12): this card's `records` (`[run][row][260]`, `rows`
     /// rows a run) of each peer's runs copied into that peer's slot, exchange `exchange` cut, then every slice's records
     /// of this card's runs folded in slice order into `attended` (`[row][run][256]` over this card's runs), the dense
@@ -4192,7 +4251,10 @@ impl Gemma4Engine {
                     fp8.split.as_ref().map_or(0, MemoryBuffer::va),
                 )
             });
-            for dispatch in dispatches {
+            for mut dispatch in dispatches {
+                if dispatch.program == Program::Q40W4a8T256 {
+                    self.mirror_partial(&mut dispatch, out, rows);
+                }
                 // (the quantization reads the tile and writes the operand; the product reads the operand, its plane,
                 // its references and its split counters, and writes its output and the counters)
                 if let Some((operand, references, split)) = fp8
@@ -4280,10 +4342,11 @@ impl Gemma4Engine {
             writes: vec![out],
             pool: false,
         };
-        if let Some(dispatch) = column {
+        if let Some(mut dispatch) = column {
             self.runner
                 .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
             self.state_next(&product, false);
+            self.mirror_partial(&mut dispatch, out, rows);
             return self.dense(&dispatch);
         }
         // (a one-row pass over a `Q4_0` plane takes the tile's column program, and over an affine plane its column form
@@ -4294,7 +4357,7 @@ impl Gemma4Engine {
         } else {
             batch_width(rows)
         };
-        let dispatch = matrix_product(Product {
+        let mut dispatch = matrix_product(Product {
             plane: dense,
             weights,
             scales: 0,
@@ -4308,7 +4371,34 @@ impl Gemma4Engine {
         self.runner
             .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
         self.state_next(&product, false);
+        self.mirror_partial(&mut dispatch, out, rows);
         self.dense(&dispatch)
+    }
+
+    /// **A rank's partial written into the peer's slot by the product that writes it** (the pair scaling series of
+    /// 2026-12-12, the mixed engine's road): where `out` is this card's partial of a pair and the product's program
+    /// mirrors ([`super::schedule::tensor::mirrors`]), its `rows` rows go to the peer's slot of the next all-reduce as
+    /// they go to `out`, `f32` or BF16 as the exchange travels, and the all-reduce copies nothing. The bits are the
+    /// copy's: the same values, rounded by the same rule under BF16.
+    fn mirror_partial(&mut self, dispatch: &mut Dispatch, out: u64, rows: usize) {
+        let Some(frame) = self.frame.as_mut() else {
+            return;
+        };
+        let Some((peer, bf16)) = frame.mirror_slot().filter(|_| out == frame.partial) else {
+            return;
+        };
+        if super::schedule::tensor::mirror_partial(
+            std::slice::from_mut(dispatch),
+            out,
+            peer,
+            rows,
+            None,
+            bf16,
+        )
+        .is_some()
+        {
+            frame.note_mirrored();
+        }
     }
 
     /// **Whether the product of `plane` over `rows` rows reads its tile MXFP4-quantized**: an MXFP4 plane off the FP8
@@ -4497,6 +4587,7 @@ impl Gemma4Engine {
         add: bool,
         scale: Option<u64>,
     ) -> io::Result<()> {
+        let (x, fold) = self.norm_input(x);
         let mut args = NormArguments::new(
             out,
             x,
@@ -4505,6 +4596,7 @@ impl Gemma4Engine {
             width as u64,
             self.figures.epsilon,
         )
+        .and_then(|args| folded(args, fold))
         .map_err(argument)?;
         if add {
             args = args.adding();
@@ -4530,6 +4622,7 @@ impl Gemma4Engine {
         reader: Plane,
     ) -> io::Result<()> {
         let quantized = self.quantizes_tile(reader, rows);
+        let (x, fold) = self.norm_input(x);
         let mut args = NormArguments::new(
             out,
             x,
@@ -4538,6 +4631,7 @@ impl Gemma4Engine {
             self.figures.hidden as u64,
             self.figures.epsilon,
         )
+        .and_then(|args| folded(args, fold))
         .and_then(|args| args.tiling(self.scratch.tile.va()))
         .map_err(argument)?;
         self.tile_at = self.scratch.tile.va();
@@ -4671,6 +4765,7 @@ impl Gemma4Engine {
                 .frame(count, chain.map(|_| self.lane))?;
             self.runner.open_group()?;
             self.frame = Some(frame);
+            self.fold = None;
         }
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
@@ -5409,16 +5504,18 @@ impl Gemma4Engine {
         }
         let partial = self.partial_or(projected);
         self.product(output, partial, rows)?;
-        self.all_reduce(2 * ordinal, projected, rows)?;
+        self.reduce_into_norm(2 * ordinal, projected, rows, true)?;
         // (x' = rms(h) · w_ffn and its tile by the same dispatch, from the h it stores)
+        let (x, fold) = self.norm_input(projected);
         let args = NormArguments::new(
             state,
-            projected,
+            x,
             Some(self.constants.va() + norms.2),
             rows as u64,
             hidden as u64,
             figures.epsilon,
         )
+        .and_then(|args| folded(args, fold))
         .and_then(|args| {
             args.adding()
                 .then_norm(Some(self.constants.va() + norms.3), normed)
@@ -5453,7 +5550,12 @@ impl Gemma4Engine {
         // (a rank's down product is its share's partial, summed over the group, exchange 2l + 1)
         let partial = self.partial_or(projected);
         self.product(down, partial, rows)?;
-        self.all_reduce(2 * ordinal + 1, projected, rows)?;
+        // (the down product's sum read by a stage read of the layer stays summed into `projected`)
+        let staged = self
+            .layer_rows
+            .as_ref()
+            .is_some_and(|(_, read)| read.is_some());
+        self.reduce_into_norm(2 * ordinal + 1, projected, rows, !staged)?;
         self.read_stage(ordinal, 1, projected)?;
         // a model with no per-layer input ends the layer on the feed-forward's sum:
         // h = (h + rms(D · …) · w_post_ffn) · layer_output_scale
@@ -5510,14 +5612,16 @@ impl Gemma4Engine {
         };
         let normed = self.scratch.normed.va();
         let tile = self.scratch.tile.va();
+        let (x, fold) = self.norm_input(projected);
         let args = NormArguments::new(
             state,
-            projected,
+            x,
             Some(self.constants.va() + post),
             rows as u64,
             hidden as u64,
             self.figures.epsilon,
         )
+        .and_then(|args| folded(args, fold))
         .and_then(|args| {
             args.adding()
                 .scaled_by(self.constants.va() + scale)
@@ -5533,6 +5637,17 @@ impl Gemma4Engine {
         self.tile_quantized = self.quantizes_tile(reader, rows);
         self.fp8_codes_written = codes;
         Ok(())
+    }
+}
+
+/// `args` folding a pair's received partial where one is given ([`NormArguments::folding`]).
+fn folded(
+    args: NormArguments,
+    fold: Option<(u64, (bool, bool))>,
+) -> Result<NormArguments, crate::emitter::gemma4_program::Gemma4ArgumentError> {
+    match fold {
+        Some((received, forms)) => args.folding(received, forms),
+        None => Ok(args),
     }
 }
 

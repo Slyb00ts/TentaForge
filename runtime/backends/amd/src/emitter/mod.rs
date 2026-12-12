@@ -6343,7 +6343,7 @@ impl MlxAffineQ4W4a8T256KernelIr {
 impl Q40W4a8T256KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 72,
+        kernarg_bytes: 120,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {

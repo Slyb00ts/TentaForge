@@ -118,6 +118,138 @@
         s_cbranch_scc1 .Ln_fetched14
         global_load_dword v22, v7, s[6:7] offset:14336
 .Ln_fetched14:
+        // a pair's fold (flag bit 9): the received partial's values beside the input's, f32 or BF16
+        s_bitcmp1_b32 s15, 9
+        s_cbranch_scc0 .Ln_fold_issued
+        s_load_dwordx2 s[28:29], s[0:1], 0x80
+        s_load_dword s30, s[0:1], 0x88
+        s_wait_kmcnt 0x0
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc1 .Ln_fold_bf16
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_fold_f0
+        global_load_dword v30, v7, s[28:29] offset:0
+.Ln_fold_f0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_fold_f1
+        global_load_dword v31, v7, s[28:29] offset:1024
+.Ln_fold_f1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_fold_f2
+        global_load_dword v32, v7, s[28:29] offset:2048
+.Ln_fold_f2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_fold_f3
+        global_load_dword v33, v7, s[28:29] offset:3072
+.Ln_fold_f3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_fold_f4
+        global_load_dword v34, v7, s[28:29] offset:4096
+.Ln_fold_f4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_fold_f5
+        global_load_dword v35, v7, s[28:29] offset:5120
+.Ln_fold_f5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_fold_f6
+        global_load_dword v36, v7, s[28:29] offset:6144
+.Ln_fold_f6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_fold_f7
+        global_load_dword v37, v7, s[28:29] offset:7168
+.Ln_fold_f7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_fold_f8
+        global_load_dword v38, v7, s[28:29] offset:8192
+.Ln_fold_f8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_fold_f9
+        global_load_dword v39, v7, s[28:29] offset:9216
+.Ln_fold_f9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_fold_f10
+        global_load_dword v40, v7, s[28:29] offset:10240
+.Ln_fold_f10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_fold_f11
+        global_load_dword v41, v7, s[28:29] offset:11264
+.Ln_fold_f11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_fold_f12
+        global_load_dword v42, v7, s[28:29] offset:12288
+.Ln_fold_f12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_fold_f13
+        global_load_dword v43, v7, s[28:29] offset:13312
+.Ln_fold_f13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_fold_f14
+        global_load_dword v44, v7, s[28:29] offset:14336
+.Ln_fold_f14:
+        s_branch .Ln_fold_issued
+.Ln_fold_bf16:
+        v_lshrrev_b32 v6, 1, v7
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_fold_b0
+        global_load_u16 v30, v6, s[28:29] offset:0
+.Ln_fold_b0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_fold_b1
+        global_load_u16 v31, v6, s[28:29] offset:512
+.Ln_fold_b1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_fold_b2
+        global_load_u16 v32, v6, s[28:29] offset:1024
+.Ln_fold_b2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_fold_b3
+        global_load_u16 v33, v6, s[28:29] offset:1536
+.Ln_fold_b3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_fold_b4
+        global_load_u16 v34, v6, s[28:29] offset:2048
+.Ln_fold_b4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_fold_b5
+        global_load_u16 v35, v6, s[28:29] offset:2560
+.Ln_fold_b5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_fold_b6
+        global_load_u16 v36, v6, s[28:29] offset:3072
+.Ln_fold_b6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_fold_b7
+        global_load_u16 v37, v6, s[28:29] offset:3584
+.Ln_fold_b7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_fold_b8
+        global_load_u16 v38, v6, s[28:29] offset:4096
+.Ln_fold_b8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_fold_b9
+        global_load_u16 v39, v6, s[28:29] offset:4608
+.Ln_fold_b9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_fold_b10
+        global_load_u16 v40, v6, s[28:29] offset:5120
+.Ln_fold_b10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_fold_b11
+        global_load_u16 v41, v6, s[28:29] offset:5632
+.Ln_fold_b11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_fold_b12
+        global_load_u16 v42, v6, s[28:29] offset:6144
+.Ln_fold_b12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_fold_b13
+        global_load_u16 v43, v6, s[28:29] offset:6656
+.Ln_fold_b13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_fold_b14
+        global_load_u16 v44, v6, s[28:29] offset:7168
+.Ln_fold_b14:
+.Ln_fold_issued:
         // the scale's word asked beside the loads, waited on only where it is applied
         s_cmp_eq_u64 s[10:11], 0
         s_cselect_b32 s20, 0, 1
@@ -276,6 +408,249 @@
         global_load_dword v81, v2, s[4:5] offset:14336
 .Ln_a_fetched14:
         s_wait_loadcnt 0x0
+        s_bitcmp1_b32 s15, 9
+        s_cbranch_scc0 .Ln_folded
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_fold_added0
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide0
+        v_lshlrev_b32 v30, 16, v30
+.Ln_fold_wide0:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own0
+        v_bfe_u32 v45, v8, 16, 1
+        v_add3_u32 v45, v8, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v8, v8
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v8, 0xffff0000, v45
+.Ln_fold_own0:
+        v_add_f32 v8, v8, v30
+.Ln_fold_added0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_fold_added1
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide1
+        v_lshlrev_b32 v31, 16, v31
+.Ln_fold_wide1:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own1
+        v_bfe_u32 v45, v9, 16, 1
+        v_add3_u32 v45, v9, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v9, v9
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v9, 0xffff0000, v45
+.Ln_fold_own1:
+        v_add_f32 v9, v9, v31
+.Ln_fold_added1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_fold_added2
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide2
+        v_lshlrev_b32 v32, 16, v32
+.Ln_fold_wide2:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own2
+        v_bfe_u32 v45, v10, 16, 1
+        v_add3_u32 v45, v10, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v10, v10
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v10, 0xffff0000, v45
+.Ln_fold_own2:
+        v_add_f32 v10, v10, v32
+.Ln_fold_added2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_fold_added3
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide3
+        v_lshlrev_b32 v33, 16, v33
+.Ln_fold_wide3:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own3
+        v_bfe_u32 v45, v11, 16, 1
+        v_add3_u32 v45, v11, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v11, v11
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v11, 0xffff0000, v45
+.Ln_fold_own3:
+        v_add_f32 v11, v11, v33
+.Ln_fold_added3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_fold_added4
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide4
+        v_lshlrev_b32 v34, 16, v34
+.Ln_fold_wide4:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own4
+        v_bfe_u32 v45, v12, 16, 1
+        v_add3_u32 v45, v12, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v12, v12
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v12, 0xffff0000, v45
+.Ln_fold_own4:
+        v_add_f32 v12, v12, v34
+.Ln_fold_added4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_fold_added5
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide5
+        v_lshlrev_b32 v35, 16, v35
+.Ln_fold_wide5:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own5
+        v_bfe_u32 v45, v13, 16, 1
+        v_add3_u32 v45, v13, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v13, v13
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v13, 0xffff0000, v45
+.Ln_fold_own5:
+        v_add_f32 v13, v13, v35
+.Ln_fold_added5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_fold_added6
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide6
+        v_lshlrev_b32 v36, 16, v36
+.Ln_fold_wide6:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own6
+        v_bfe_u32 v45, v14, 16, 1
+        v_add3_u32 v45, v14, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v14, v14
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v14, 0xffff0000, v45
+.Ln_fold_own6:
+        v_add_f32 v14, v14, v36
+.Ln_fold_added6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_fold_added7
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide7
+        v_lshlrev_b32 v37, 16, v37
+.Ln_fold_wide7:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own7
+        v_bfe_u32 v45, v15, 16, 1
+        v_add3_u32 v45, v15, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v15, v15
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v15, 0xffff0000, v45
+.Ln_fold_own7:
+        v_add_f32 v15, v15, v37
+.Ln_fold_added7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_fold_added8
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide8
+        v_lshlrev_b32 v38, 16, v38
+.Ln_fold_wide8:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own8
+        v_bfe_u32 v45, v16, 16, 1
+        v_add3_u32 v45, v16, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v16, v16
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v16, 0xffff0000, v45
+.Ln_fold_own8:
+        v_add_f32 v16, v16, v38
+.Ln_fold_added8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_fold_added9
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide9
+        v_lshlrev_b32 v39, 16, v39
+.Ln_fold_wide9:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own9
+        v_bfe_u32 v45, v17, 16, 1
+        v_add3_u32 v45, v17, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v17, v17
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v17, 0xffff0000, v45
+.Ln_fold_own9:
+        v_add_f32 v17, v17, v39
+.Ln_fold_added9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_fold_added10
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide10
+        v_lshlrev_b32 v40, 16, v40
+.Ln_fold_wide10:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own10
+        v_bfe_u32 v45, v18, 16, 1
+        v_add3_u32 v45, v18, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v18, v18
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v18, 0xffff0000, v45
+.Ln_fold_own10:
+        v_add_f32 v18, v18, v40
+.Ln_fold_added10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_fold_added11
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide11
+        v_lshlrev_b32 v41, 16, v41
+.Ln_fold_wide11:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own11
+        v_bfe_u32 v45, v19, 16, 1
+        v_add3_u32 v45, v19, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v19, v19
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v19, 0xffff0000, v45
+.Ln_fold_own11:
+        v_add_f32 v19, v19, v41
+.Ln_fold_added11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_fold_added12
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide12
+        v_lshlrev_b32 v42, 16, v42
+.Ln_fold_wide12:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own12
+        v_bfe_u32 v45, v20, 16, 1
+        v_add3_u32 v45, v20, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v20, v20
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v20, 0xffff0000, v45
+.Ln_fold_own12:
+        v_add_f32 v20, v20, v42
+.Ln_fold_added12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_fold_added13
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide13
+        v_lshlrev_b32 v43, 16, v43
+.Ln_fold_wide13:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own13
+        v_bfe_u32 v45, v21, 16, 1
+        v_add3_u32 v45, v21, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v21, v21
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v21, 0xffff0000, v45
+.Ln_fold_own13:
+        v_add_f32 v21, v21, v43
+.Ln_fold_added13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_fold_added14
+        s_bitcmp1_b32 s30, 1
+        s_cbranch_scc0 .Ln_fold_wide14
+        v_lshlrev_b32 v44, 16, v44
+.Ln_fold_wide14:
+        s_bitcmp1_b32 s30, 0
+        s_cbranch_scc0 .Ln_fold_own14
+        v_bfe_u32 v45, v22, 16, 1
+        v_add3_u32 v45, v22, v45, 0x7fff
+        v_cmp_u_f32 vcc_lo, v22, v22
+        v_cndmask_b32_e64 v45, v45, 0x7fc00000, vcc_lo
+        v_and_b32 v22, 0xffff0000, v45
+.Ln_fold_own14:
+        v_add_f32 v22, v22, v44
+.Ln_fold_added14:
+.Ln_folded:
         v_mov_b32 v24, 0
         s_cmp_ge_u32 0, s18
         s_cbranch_scc1 .Ln_a_loaded0

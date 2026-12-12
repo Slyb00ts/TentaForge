@@ -953,8 +953,10 @@ fn admit_tiled_rows(kind: Kind, rows: usize) -> io::Result<()> {
 /// **Whether `program` stores its rows into a second output as well** (`MIRROR_ARGUMENT`): the
 /// pipelined single- and sixteen-token MXFP4 products, the streamed 32- and 64-token ones
 /// (TF-P02-131), the prompt's 256-token one, its NVFP4 form, and every FP8 W8A8 product (TF-P02-139: the same
-/// mirror words, `f32` rows or BF16 values under `GEMM_MXFP4_MIRROR_BF16`).
-pub(super) const fn mirrors(program: Program) -> bool {
+/// mirror words, `f32` rows or BF16 values under `GEMM_MXFP4_MIRROR_BF16`), and the `Q4_0` products of every width and
+/// the FP8 prompt's and the `Q8_0` products of every width (the pair scaling series, 2026-12-12: Gemma 4's output and
+/// down products, Qwen4's attention and mixer output products).
+pub(crate) const fn mirrors(program: Program) -> bool {
     matches!(
         program,
         Program::Mxfp4GemmF16T1
@@ -963,6 +965,15 @@ pub(super) const fn mirrors(program: Program) -> bool {
             | Program::Mxfp4GemmF16T32
             | Program::Mxfp4GemmF16T64
             | Program::Nvfp4GemmF16T256
+            | Program::Q40GemmF16T1c
+            | Program::Q40GemmF16T16
+            | Program::Q40GemmF16T32
+            | Program::Q40GemmF16
+            | Program::Q40W4a8T256
+            | Program::Q8GemmF16T1
+            | Program::Q8GemmF16T16
+            | Program::Q8GemmF16T32
+            | Program::Q8GemmF16
     ) || crate::kernels::fp8_channel::is_product(program)
 }
 
@@ -1042,7 +1053,7 @@ pub(super) const fn pipelined_tokens(program: Program) -> Option<u64> {
 /// **Makes the plan's last dispatch mirror its rows into `peer`**, when it is a pipelined MXFP4
 /// product writing `partial`: the mirror's address and the `real` tokens it mirrors are two of the
 /// product's own arguments. Answers whether it did.
-fn mirror_partial(
+pub(crate) fn mirror_partial(
     plan: &mut [Dispatch],
     partial: u64,
     peer: u64,
@@ -1054,7 +1065,9 @@ fn mirror_partial(
         GEMM_MXFP4_EXCHANGE_ARGUMENT, GEMM_MXFP4_MIRROR_ARGUMENT, GEMM_MXFP4_SPLIT_ARGUMENT,
     };
     let last = plan.last_mut()?;
-    let pipelined = mirrors(last.program);
+    // (the caller asks only on a pair exchanging one-shot)
+    let pipelined =
+        tenta_tensor_parallel::exchange::split_end(true, mirrors(last.program), false).mirrored;
     let writes_partial = last
         .arguments
         .iter()
@@ -3105,10 +3118,12 @@ impl TensorStep {
                         .iter()
                         .any(|op| reads(last, 28) == Some(*op as u64))
             });
+        let norm_reads_the_sum = norm.program == Program::RmsRow
+            && reads(norm, 8) == Some(sum.residual)
+            && (norm.workgroups as usize) >= sum.rows;
         if !adds
-            || norm.program != Program::RmsRow
-            || reads(norm, 8) != Some(sum.residual)
-            || (norm.workgroups as usize) < sum.rows
+            || !tenta_tensor_parallel::exchange::split_end(false, false, norm_reads_the_sum)
+                .summed_in_norm
         {
             return;
         }
@@ -5741,7 +5756,8 @@ mod head_mirror_tests {
     use super::*;
     use crate::kernels::qwen::{GEMM_MXFP4_MIRROR_ARGUMENT, GEMM_MXFP4_SPLIT_ARGUMENT};
 
-    /// **The BF16 products, the pipelined MXFP4 ones and the FP8 ones mirror the tile's first rows; each guard
+    /// **The BF16 products, the pipelined MXFP4 ones, the FP8 ones and (since 2026-12-12) the `Q8_0` ones mirror the
+    /// tile's first rows; each guard
     /// refuses a case of its own**: a product that carries no mirror, no rows, and rows that are not
     /// the tile's first in order (the mirror takes a count of tokens from the first). The
     /// single-token BF16 form mirrors since TF-P02-104 (a flat pass's rows and the single row).
@@ -5762,7 +5778,8 @@ mod head_mirror_tests {
         ] {
             assert!(head_mirrors(program, &rows), "{program:?}");
         }
-        assert!(!head_mirrors(Program::Q8GemmF16T16, &rows));
+        assert!(!head_mirrors(Program::Q6GemmF16T16, &rows));
+        assert!(head_mirrors(Program::Q8GemmF16T16, &rows));
         assert!(!head_mirrors(Program::Bf16GemmF16T16, &[]));
         assert!(!head_mirrors(Program::Bf16GemmF16T16, &[0, 2, 3]));
         assert!(!head_mirrors(Program::Bf16GemmF16T16, &[1, 2, 3]));

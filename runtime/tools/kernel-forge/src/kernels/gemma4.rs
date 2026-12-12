@@ -198,6 +198,7 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
         ));
         out.label(&format!(".Ln_fetched{j}"));
     }
+    norm_fold_issue(&mut out, layout);
     out.comment("the scale's word asked beside the loads, waited on only where it is applied");
     out.line("s_cmp_eq_u64 s[10:11], 0");
     out.line("s_cselect_b32 s20, 0, 1");
@@ -220,6 +221,7 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
         out.label(".Ln_seconds_asked");
     }
     out.line("s_wait_loadcnt 0x0");
+    norm_fold_add(&mut out, layout);
     norm_reduce(&mut out, layout, "a", 0);
     out.line("s_wait_kmcnt 0x0");
     norm_apply(
@@ -330,6 +332,84 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
     out.label(".Ln_end");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **The received partial's registers of a folded norm** ([`NORM_FOLD_FLAG`]): `v30` up, a lane's values, then one
+/// scratch register, below the weights at `v52` (the wide norm's 21 and its scratch end at `v51`); nothing between the
+/// loads and the fold's add writes them (the weights' offset is `v29`, the reduction's words `v24` to `v28`).
+const fn fold_registers(_layout: NormLayout) -> u32 {
+    30
+}
+
+const _: () = assert!(fold_registers(NORM_WIDE) + NORM_WIDE.lanes() < NORM_WEIGHTS);
+const _: () = assert!(fold_registers(NORM_NARROW) + NORM_NARROW.lanes() < NORM_WEIGHTS);
+
+/// **A folded norm's received loads**, issued beside the input's ([`NORM_FOLD_FLAG`]): `s[28:29]` the received partial,
+/// `s30` its forms; `f32` values at the input's offsets, or BF16 values at half of them.
+fn norm_fold_issue(out: &mut Source, layout: NormLayout) {
+    let received = fold_registers(layout);
+    out.comment(
+        "a pair's fold (flag bit 9): the received partial's values beside the input's, f32 or BF16",
+    );
+    out.line(&format!("s_bitcmp1_b32 s15, {NORM_FOLD_FLAG}"));
+    out.line("s_cbranch_scc0 .Ln_fold_issued");
+    out.line(&format!(
+        "s_load_dwordx2 s[28:29], s[0:1], {NORM_FOLD_RECEIVED:#x}"
+    ));
+    out.line(&format!("s_load_dword s30, s[0:1], {NORM_FOLD_FORMS:#x}"));
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_bitcmp1_b32 s30, 1");
+    out.line("s_cbranch_scc1 .Ln_fold_bf16");
+    for j in 0..layout.lanes() {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_fold_f{j}"));
+        out.line(&format!(
+            "global_load_dword v{}, v7, s[28:29] offset:{}",
+            received + j,
+            1024 * j
+        ));
+        out.label(&format!(".Ln_fold_f{j}"));
+    }
+    out.line("s_branch .Ln_fold_issued");
+    out.label(".Ln_fold_bf16");
+    out.line("v_lshrrev_b32 v6, 1, v7");
+    for j in 0..layout.lanes() {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_fold_b{j}"));
+        out.line(&format!(
+            "global_load_u16 v{}, v6, s[28:29] offset:{}",
+            received + j,
+            512 * j
+        ));
+        out.label(&format!(".Ln_fold_b{j}"));
+    }
+    out.label(".Ln_fold_issued");
+}
+
+/// **A folded norm's input made the pair's sum** once its loads have landed: each value `own + received`, this card's
+/// own rounded to BF16 where the forms say so (bit 0) and the received widened from BF16 (bit 1), as the all-reduce's
+/// add reads them.
+fn norm_fold_add(out: &mut Source, layout: NormLayout) {
+    let received = fold_registers(layout);
+    let scratch = received + layout.lanes();
+    out.line(&format!("s_bitcmp1_b32 s15, {NORM_FOLD_FLAG}"));
+    out.line("s_cbranch_scc0 .Ln_folded");
+    for j in 0..layout.lanes() {
+        let (own, peer) = (layout.values + j, received + j);
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_fold_added{j}"));
+        out.line("s_bitcmp1_b32 s30, 1");
+        out.line(&format!("s_cbranch_scc0 .Ln_fold_wide{j}"));
+        out.line(&format!("v_lshlrev_b32 v{peer}, 16, v{peer}"));
+        out.label(&format!(".Ln_fold_wide{j}"));
+        out.line("s_bitcmp1_b32 s30, 0");
+        out.line(&format!("s_cbranch_scc0 .Ln_fold_own{j}"));
+        super::exchange_bf16::round_in_place(out, own as usize, scratch as usize);
+        out.label(&format!(".Ln_fold_own{j}"));
+        out.line(&format!("v_add_f32 v{own}, v{own}, v{peer}"));
+        out.label(&format!(".Ln_fold_added{j}"));
+    }
+    out.label(".Ln_folded");
 }
 
 /// Segments of a head norm's workgroup: one a wave.
@@ -888,6 +968,17 @@ pub const GEMMA4_FP8_VALUE_RUN: u32 = 32;
 /// at half the byte place of its half in the tile (a lane's codes in contraction order `0 .. 7`). The two words are the
 /// rotary's, which a tile never has.
 pub const NORM_CODES_FLAG: u32 = 8;
+
+/// **The flag bit of a norm whose input is a pair's two partials** (the pair scaling series, 2026-12-12; the mixed
+/// engine's `RmsRow` fold on Gemma 4's road): the input at `0x08` is this card's partial, and the block's next
+/// [`NORM_BLOCK_BYTES`] hold the peer's received partial (`+0x00`) and its forms (`+0x08`: bit 0 this card's own
+/// rounded to BF16, bit 1 the received stored as BF16, two bytes a value); each value the norm reads is `own + received`
+/// in `f32`, the pair's all-reduce add with the same operands, so the norm answers the bits it answered over the sum.
+/// Never beside bit 4 (the fold's words take the next block's place).
+pub const NORM_FOLD_FLAG: u32 = 9;
+/// The fold's words, past the norm's block: the received partial's address and its forms.
+pub const NORM_FOLD_RECEIVED: u32 = NORM_BLOCK_BYTES;
+pub const NORM_FOLD_FORMS: u32 = NORM_BLOCK_BYTES + 8;
 
 /// The group segment's bytes before the eight waves' largest magnitudes: the sums and the tile's values.
 const fn norm_maxima_at(layout: NormLayout) -> u32 {

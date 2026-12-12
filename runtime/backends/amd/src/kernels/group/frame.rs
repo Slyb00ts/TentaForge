@@ -241,6 +241,10 @@ pub(crate) struct GroupFrame {
     /// slot (past a pair, once into the tree's first sum as staging and copied from there), every sum reading this
     /// card's own partial rounded and a peer's stored values, in `f32`.
     bf16: bool,
+    /// **Whether the next all-reduce's partial is already in the peer's slot**, written there by the product that ended
+    /// the split as it wrote its own ([`Self::mirror_slot`], the pair scaling series of 2026-12-12): the reduce then
+    /// copies nothing.
+    mirrored: bool,
 }
 
 /// What a [`GroupFrame`] is made of.
@@ -282,6 +286,7 @@ impl GroupFrame {
             width: parts.width,
             remote: parts.remote,
             bf16: parts.bf16,
+            mirrored: false,
         }
     }
 
@@ -320,6 +325,35 @@ impl GroupFrame {
     ) -> io::Result<()> {
         let reduced = self.reduce(road, plan, exchange, output, rows);
         discarded(road, reduced)
+    }
+
+    /// **A pair's exchange whose sum the next norm adds** (the pair scaling series of 2026-12-12, the mixed engine's
+    /// `fold_sum` on every road): this card's partial copied (or already mirrored) into the peer's slot of parity
+    /// `parity` and exchange `exchange` cut, as [`Self::all_reduce`] does, but no add: answers the two operands the add
+    /// would read, this card's partial and the received one, and their forms (`own rounded`, `received BF16`), for a
+    /// norm that reads `own + received` itself. `None`, with nothing done, past a pair or across processes, where the
+    /// caller runs [`Self::all_reduce`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cut`].
+    pub(crate) fn exchange_for_fold(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &mut Vec<Dispatch>,
+        (exchange, parity): (usize, usize),
+        rows: usize,
+    ) -> io::Result<Option<(u64, ReceivedPartial)>> {
+        if self.mirror_slot().is_none() || parity != self.next_parity() {
+            return Ok(None);
+        }
+        let exchanged = self.pair_exchange(plan, parity, rows * self.row_values);
+        let cut = exchanged.and_then(|()| self.cut_segment(road, plan, exchange));
+        discarded(road, cut)?;
+        Ok(Some((
+            self.partial,
+            (self.map.pair_from(parity), (self.bf16, self.bf16)),
+        )))
     }
 
     /// **Publishes the last segment of the step with the completion signal, waits for it, and
@@ -456,6 +490,22 @@ impl GroupFrame {
         slot_parity(self.slot_cuts)
     }
 
+    /// **Where the product that ends a split may write its partial into the peer as it writes its own** (the pair
+    /// scaling series of 2026-12-12, the mixed engine's `mirror_partial` on every road): a pair's one-shot exchange, the
+    /// peer's slot of the next all-reduce's parity, and whether its values travel as BF16; `None` past a pair, where
+    /// the partial goes to every peer by copies.
+    pub(crate) fn mirror_slot(&self) -> Option<(u64, bool)> {
+        let peer = self.map.group().pair_peer()?;
+        (self.gathers.is_none() && self.remote.is_none())
+            .then(|| (self.map.slot_on[peer][self.next_parity()], self.bf16))
+    }
+
+    /// **Notes that the product ending the split wrote the peer's slot** ([`Self::mirror_slot`]): the next all-reduce
+    /// copies nothing and goes straight to its cut.
+    pub(crate) fn note_mirrored(&mut self) {
+        self.mirrored = true;
+    }
+
     /// [`Self::cut`]'s body, which leaves the discard to its caller.
     fn cut_segment(
         &mut self,
@@ -491,6 +541,33 @@ impl GroupFrame {
         Ok(())
     }
 
+    /// **A pair's partial into the peer's slot of `parity`**: nothing where the product mirrored it
+    /// ([`Self::note_mirrored`]), else the pair's one copy, exact (a row of a width that is not whole copy workgroups,
+    /// Gemma 4 E2B's 1,536 values a row, is copied whole and nothing past it written; whole workgroups are `copy`'s
+    /// dispatch), or under the BF16 exchange packed straight into the slot, two bytes a value.
+    fn pair_exchange(
+        &mut self,
+        plan: &mut Vec<Dispatch>,
+        parity: usize,
+        values: usize,
+    ) -> io::Result<()> {
+        let mirrored = std::mem::take(&mut self.mirrored);
+        for peer in self.map.group().peers() {
+            let slot = self.map.slot_on[peer][parity];
+            if mirrored {
+                // (the product wrote it as it wrote its own: the bytes are the copy's, its dispatch gone)
+                self.wrote(slot, (values * if self.bf16 { 2 } else { 4 }, 0, 1))?;
+            } else if self.bf16 {
+                plan.push(pack_bf16(slot, self.partial, values));
+                self.wrote(slot, (values * 2, 0, 1))?;
+            } else {
+                plan.push(copy_exact(slot, self.partial, values * 4));
+                self.wrote(slot, (values * 4, 0, 1))?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::all_reduce`]'s body, which leaves the discard to its caller.
     fn reduce(
         &mut self,
@@ -514,19 +591,7 @@ impl GroupFrame {
             );
         }
         if self.map.group().pair_peer().is_some() {
-            // the pair's one copy, exact: a row of a width that is not whole copy workgroups (Gemma 4 E2B's 1,536 values
-            // a row) is copied whole and nothing past it written; whole workgroups are `copy`'s dispatch; under the
-            // BF16 exchange the partial is packed straight into the peer's slot, two bytes a value
-            for peer in self.map.group().peers() {
-                let slot = self.map.slot_on[peer][parity];
-                if self.bf16 {
-                    plan.push(pack_bf16(slot, self.partial, values));
-                    self.wrote(slot, (values * 2, 0, 1))?;
-                } else {
-                    plan.push(copy_exact(slot, self.partial, values * 4));
-                    self.wrote(slot, (values * 4, 0, 1))?;
-                }
-            }
+            self.pair_exchange(plan, parity, values)?;
         } else if self.bf16 {
             // past a pair under the BF16 exchange: packed once into the tree's first sum (no add writes it before every
             // copy out of it has run: the copies come first in this card's queue, the adds behind the exchange's gate),
@@ -687,6 +752,10 @@ impl GroupFrame {
         Ok(submitted)
     }
 }
+
+/// **The received partial a folding norm adds to this card's own**: its address and the two forms (this card's own
+/// rounded to BF16, the received stored as BF16), the all-reduce's add operands (the pair scaling series, 2026-12-12).
+pub(crate) type ReceivedPartial = (u64, (bool, bool));
 
 #[cfg(test)]
 mod tests {

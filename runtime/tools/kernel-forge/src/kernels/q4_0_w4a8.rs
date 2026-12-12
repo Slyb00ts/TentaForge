@@ -116,6 +116,15 @@ pub fn write() -> String {
         "s_load_dwordx2 s[48:49], s[0:1], {SPLIT_REGION_ARGUMENT:#x}"
     ));
     out.line(&format!("s_load_dword s50, s[0:1], {SPLIT_ARGUMENT:#x}"));
+    out.comment("a pair's mirror (the pair scaling series of 2026-12-12): s[68:69] the peer's slot, s70 its tokens and BF16 bit");
+    out.line(&format!(
+        "s_load_dwordx2 s[68:69], s[0:1], {:#x}",
+        super::gemm_mxfp4::MIRROR_ARGUMENT
+    ));
+    out.line(&format!(
+        "s_load_dword s70, s[0:1], {:#x}",
+        super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT
+    ));
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
@@ -477,9 +486,70 @@ pub fn write() -> String {
             }
         }
     }
+    mirror(&mut out, TM, TN, &acc, (t0, t1, idx));
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **The mirror of a pair's partial** (the pair scaling series of 2026-12-12, `gemm_mxfp4::MIRROR_ARGUMENT`): where
+/// `s[68:69]` names the peer's slot, the stored values of the real tokens (below `s70`'s low 31 bits) again at their
+/// offsets in it, as `f32`, or under `gemm_mxfp4::MIRROR_BF16` rounded to BF16 (`exchange_bf16::round`) two bytes a
+/// value at half the offset: the bytes the exchange's copy or pack would store. `v5` the lane's first token, `v7` its
+/// row, `s11` the output's stride; `s71` holds the exec mask.
+fn mirror(
+    out: &mut Source,
+    tm: usize,
+    tn: usize,
+    acc: &dyn Fn(usize, usize) -> usize,
+    (address, token, rounded): (usize, usize, usize),
+) {
+    out.line("s_cmp_eq_u64 s[68:69], 0");
+    out.line("s_cbranch_scc1 .Lnomirror");
+    out.line("s_mov_b32 s71, exec_lo");
+    out.line(&format!(
+        "s_bitcmp1_b32 s70, {}",
+        super::gemm_mxfp4::MIRROR_BF16_BIT
+    ));
+    out.line("s_cselect_b32 s72, 1, 0");
+    out.line(&format!(
+        "s_bitset0_b32 s70, {}",
+        super::gemm_mxfp4::MIRROR_BF16_BIT
+    ));
+    for i in 0..tm {
+        for e in 0..8 {
+            // (every lane back before its token is computed: the last token's mask may have left none)
+            out.line("s_mov_b32 exec_lo, s71");
+            out.line(&format!("v_add_u32 v{token}, {}, v5", 16 * i + e));
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, s70, v{token}"));
+            out.line("s_and_b32 exec_lo, s71, vcc_lo");
+            out.line(&format!("v_mul_lo_u32 v{address}, s11, v{token}"));
+            out.line(&format!("v_add_u32 v{address}, v7, v{address}"));
+            out.line("s_cmp_eq_u32 s72, 0");
+            out.line(&format!("s_cbranch_scc0 .Lmirror_bf16_{i}_{e}"));
+            out.line(&format!("v_lshlrev_b32 v{address}, 2, v{address}"));
+            for j in 0..tn {
+                out.line(&format!(
+                    "global_store_dword v{address}, v{}, s[68:69] offset:{}",
+                    acc(i, j) + e,
+                    64 * j
+                ));
+            }
+            out.line(&format!("s_branch .Lmirrored_{i}_{e}"));
+            out.label(&format!(".Lmirror_bf16_{i}_{e}"));
+            out.line(&format!("v_lshlrev_b32 v{address}, 1, v{address}"));
+            for j in 0..tn {
+                super::exchange_bf16::round(out, acc(i, j) + e, rounded);
+                out.line(&format!(
+                    "global_store_d16_hi_b16 v{address}, v{rounded}, s[68:69] offset:{}",
+                    32 * j
+                ));
+            }
+            out.label(&format!(".Lmirrored_{i}_{e}"));
+        }
+    }
+    out.line("s_mov_b32 exec_lo, s71");
+    out.label(".Lnomirror");
 }
 
 /// **A split's fold**: the wave's sums stored at its part's place, the wave counted in at its row group's counter, and

@@ -9,6 +9,9 @@
         s_load_dwordx2 s[12:13], s[0:1], 0x20
         s_load_dword s25, s[0:1], 0x78
         s_load_dwordx2 s[38:39], s[0:1], 0x80
+        // s[34:35] the mirror (zero none), s33 its tokens and the BF16 exchange's bit
+        s_load_dwordx2 s[34:35], s[0:1], 0x70
+        s_load_dword s33, s[0:1], 0x6c
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
@@ -491,6 +494,75 @@
         v_lshlrev_b32 v100, 2, v100
         global_store_dwordx4 v100, v[80:83], s[4:5]
         global_store_dwordx4 v100, v[84:87], s[4:5] offset:16
+        // **the same rows into the mirror** (the pair scaling series of 2026-12-12), the tile's tokens below the
+        // mirror's (the pass's real rows), as f32 rows or, under the BF16 exchange, two bytes a value at half the offset
+        s_mov_b32 s36, exec_lo
+        s_cmp_eq_u64 s[34:35], 0
+        s_cbranch_scc1 .Lnomirror
+        s_bitcmp1_b32 s33, 31
+        s_cbranch_scc1 .Lmirrorbf16
+        s_mov_b32 exec_lo, s36
+        v_add_u32 v100, v99, v3
+        v_cmp_gt_u32 vcc_lo, s33, v100
+        s_and_b32 exec_lo, s36, vcc_lo
+        v_mul_lo_u32 v100, s11, v100
+        v_add_u32 v101, v98, v102
+        v_add_u32 v100, v101, v100
+        v_lshlrev_b32 v100, 2, v100
+        global_store_dwordx4 v100, v[80:83], s[34:35]
+        global_store_dwordx4 v100, v[84:87], s[34:35] offset:16
+        s_branch .Lnomirror
+        // the BF16 exchange: each value rounded to BF16, two bytes a value (MIRROR_BF16)
+.Lmirrorbf16:
+        s_bitset0_b32 s33, 31
+        s_mov_b32 exec_lo, s36
+        v_add_u32 v100, v99, v3
+        v_cmp_gt_u32 vcc_lo, s33, v100
+        s_and_b32 exec_lo, s36, vcc_lo
+        v_mul_lo_u32 v100, s11, v100
+        v_add_u32 v101, v98, v102
+        v_add_u32 v100, v101, v100
+        v_lshlrev_b32 v100, 2, v100
+        v_bfe_u32 v88, v80, 16, 1
+        v_add3_u32 v88, v80, v88, 0x7fff
+        v_cmp_u_f32 vcc_lo, v80, v80
+        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
+        v_bfe_u32 v89, v81, 16, 1
+        v_add3_u32 v89, v81, v89, 0x7fff
+        v_cmp_u_f32 vcc_lo, v81, v81
+        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
+        v_perm_b32 v80, v89, v88, 0x7060302
+        v_bfe_u32 v88, v82, 16, 1
+        v_add3_u32 v88, v82, v88, 0x7fff
+        v_cmp_u_f32 vcc_lo, v82, v82
+        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
+        v_bfe_u32 v89, v83, 16, 1
+        v_add3_u32 v89, v83, v89, 0x7fff
+        v_cmp_u_f32 vcc_lo, v83, v83
+        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
+        v_perm_b32 v81, v89, v88, 0x7060302
+        v_bfe_u32 v88, v84, 16, 1
+        v_add3_u32 v88, v84, v88, 0x7fff
+        v_cmp_u_f32 vcc_lo, v84, v84
+        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
+        v_bfe_u32 v89, v85, 16, 1
+        v_add3_u32 v89, v85, v89, 0x7fff
+        v_cmp_u_f32 vcc_lo, v85, v85
+        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
+        v_perm_b32 v82, v89, v88, 0x7060302
+        v_bfe_u32 v88, v86, 16, 1
+        v_add3_u32 v88, v86, v88, 0x7fff
+        v_cmp_u_f32 vcc_lo, v86, v86
+        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
+        v_bfe_u32 v89, v87, 16, 1
+        v_add3_u32 v89, v87, v89, 0x7fff
+        v_cmp_u_f32 vcc_lo, v87, v87
+        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
+        v_perm_b32 v83, v89, v88, 0x7060302
+        v_lshrrev_b32 v100, 1, v100
+        global_store_dwordx4 v100, v[80:83], s[34:35]
+.Lnomirror:
+        s_mov_b32 exec_lo, s36
         // the stream read's fold: s[48:49] counters, s[50:51] out, s[52:53] its half form, s[54:55] c,
         // s56 the fold, s57 the waves a key waits for, s58 the width, s59 the groups a key stands for
         s_load_dwordx8 s[48:55], s[0:1], 0x88
