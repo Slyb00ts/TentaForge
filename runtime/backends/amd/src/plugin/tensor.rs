@@ -318,8 +318,10 @@ fn run_releasing<E: GroupCard, T>(
 ) -> io::Result<T> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| word(&mut *card)))
         .unwrap_or_else(|_| Err(io::Error::other("a card's thread panicked")));
+    // (a prompt pass cut at a layer's end moved nothing: every rank stopped at the same layer, ABI 80)
     if let Err(error) = &result
         && !refused_before_moving(error)
+        && !crate::kernels::gemma4::is_prompt_pass_cut(error)
     {
         card.release();
     }
@@ -531,6 +533,12 @@ enum GroupOutcome {
 /// they may not agree.
 fn group_outcome<A, B>(lead: &io::Result<A>, followers: &[io::Result<B>]) -> GroupOutcome {
     let refused = |result: Option<&io::Error>| result.is_some_and(refused_before_moving);
+    let cut =
+        |result: Option<&io::Error>| result.is_some_and(crate::kernels::gemma4::is_prompt_pass_cut);
+    // **a prompt pass cut at the same layer on every rank is the group's ordinary `BUSY`** (ABI 80): nothing committed
+    if cut(lead.as_ref().err()) && followers.iter().all(|result| cut(result.as_ref().err())) {
+        return GroupOutcome::Refused;
+    }
     if lead.is_ok() && followers.iter().all(Result::is_ok) {
         GroupOutcome::Answered
     } else if refused(lead.as_ref().err())
@@ -1912,11 +1920,23 @@ impl LoadedModel {
                 self.settle_rehearsal(device_refusal, answers)
                     .map_err(partial)?;
             }
+            // **a lone chunk under a cut budget** (ABI 80 on an in-process group): every rank runs the layers rank 0
+            // chose, or every rank runs the pass whole
+            if width == request.tokens.len() {
+                self.order_group_cut(chosen, piece, base, decide)
+                    .map_err(|error| device_refusal(&error))?;
+            }
             let results = run_group(
                 &mut self.engine,
                 word,
                 self.stages.iter_mut().map(|engine| (engine, word)),
             );
+            // (an order no pass took, a word refused before its pass, is no order for the next word)
+            for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+                if let ResidentEngine::Mixed(engine) = card {
+                    engine.order_cut_layers(None);
+                }
+            }
             let ((answered, time), _) = self
                 .settle_group(device_refusal, results)
                 .map_err(partial)?;
@@ -1928,6 +1948,43 @@ impl LoadedModel {
         }
         super::resident::answer_row(into, row)?;
         Ok(elapsed)
+    }
+
+    /// **Orders the layers a lone prompt pass of an in-process mixed group runs on every rank** (ABI 80, the pair
+    /// scaling series of 2026-12-12, as NVIDIA's dense group does it): every rank is asked where its cut of the pass
+    /// would start; where all answer one layer, rank 0 chooses the layers within the word's budget by its own layer time
+    /// and every rank runs them, so their segments' exchanges meet and every rank stops at the same layer's end. Where
+    /// the ranks disagree (a kept cut one of them gave up), every rank gives its kept cut up and runs the pass whole.
+    /// Nothing for a group of another engine.
+    fn order_group_cut(
+        &mut self,
+        chosen: Seat,
+        piece: &[u32],
+        base: usize,
+        decide: bool,
+    ) -> io::Result<()> {
+        let mut starts = Vec::with_capacity(1 + self.stages.len());
+        for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            let ResidentEngine::Mixed(engine) = card else {
+                return Ok(());
+            };
+            engine.select_seat(chosen)?;
+            starts.push(engine.cut_start(base, piece, decide));
+        }
+        let agreed = starts.windows(2).all(|pair| pair[0] == pair[1]);
+        let layers = match &self.engine {
+            ResidentEngine::Mixed(engine) if agreed => engine.group_cut_layers(base, piece, decide),
+            _ => None,
+        };
+        for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            if let ResidentEngine::Mixed(engine) = card {
+                if !agreed {
+                    engine.drop_cut_of(chosen.index());
+                }
+                engine.order_cut_layers(layers);
+            }
+        }
+        Ok(())
     }
 
     /// Runs a batched decode on every card; the first writes `rows`, the others leave theirs on the

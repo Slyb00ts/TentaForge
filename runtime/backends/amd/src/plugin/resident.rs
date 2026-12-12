@@ -7605,8 +7605,14 @@ impl LoadedModel {
         // call's** (ABI 82, the amendment of 2026-12-11 on a packed call's cut): the mixed engine's packed pass of
         // several seats' chunks takes the one budget the admission held equal on every chunk
         let whole_card = !self.tensor && !self.spanned() && !self.piped();
+        // (a lone chunk's on the mixed engine's in-process tensor group too: every rank cuts at the layer its rank 0
+        // chose, `tensor::order_group_cut`)
+        let in_process_group = self.tensor
+            && self.member.is_none()
+            && self.member_link.is_none()
+            && matches!(self.engine, ResidentEngine::Mixed(_));
         let cut = match chunks {
-            [chunk] if chunk.cut_ms > 0 && whole_card => {
+            [chunk] if chunk.cut_ms > 0 && (whole_card || in_process_group) => {
                 Some(std::time::Duration::from_millis(u64::from(chunk.cut_ms)))
             }
             // (only a call that runs as one packed pass: a call of several groups or lone chunks runs whole)
@@ -7644,12 +7650,16 @@ impl LoadedModel {
         }
     }
 
-    /// **The cut budget of the prompt word about to run on this card** (ABI 80), `None` after it.
+    /// **The cut budget of the prompt word about to run on this card** (ABI 80), and on every rank of a tensor group
+    /// (whose rank 0 chooses the layers), `None` after it.
     fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
-        match &mut self.engine {
-            ResidentEngine::Dense(engine) => engine.set_prompt_cut(budget),
-            ResidentEngine::Mixed(engine) => engine.set_prompt_cut(budget),
-            _ => {}
+        let ranks = if self.tensor { self.stages.len() } else { 0 };
+        for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut().take(ranks)) {
+            match card {
+                ResidentEngine::Dense(engine) => engine.set_prompt_cut(budget),
+                ResidentEngine::Mixed(engine) => engine.set_prompt_cut(budget),
+                _ => {}
+            }
         }
     }
 

@@ -10369,6 +10369,10 @@ pub struct ScheduleEngine {
     /// **The cut budget of the prompt word being run** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by
     /// its layers): set by the plugin around a lone chunk's `prefill_rows`, `None` otherwise.
     prompt_cut: Option<Duration>,
+    /// **The layers a tensor group's rank 0 chose for the lone prompt pass about to run** (ABI 80 on an in-process group,
+    /// [`Self::order_cut_layers`]): every rank runs the same layers, so their segments' exchanges meet and every rank
+    /// stops at the same layer's end; taken by the pass. A rank never chooses its own.
+    cut_layers: Option<(usize, usize)>,
     /// **The rows a lone prompt's joined words run as one pass** ([`Self::joined_prompt_words`]): set by the plugin around
     /// the `prefill_rows` of a group 48 run's joined words, `None` otherwise, when a chunk runs in passes of the plan's.
     joined_pass: Option<usize>,
@@ -11686,10 +11690,8 @@ impl ScheduleEngine {
                 &shape,
                 &scratch.layout,
                 stream_layer::CutLoad {
-                    whole_card: stage_port.is_none()
-                        && !sharded
-                        && attention_place.is_none()
-                        && range == (0..shape.layers),
+                    every_layer: range == (0..shape.layers),
+                    group: sharded,
                     fp8_cache: cache == RecurrentCache::Fp8,
                     disk_tier: disk_tier_asked,
                 },
@@ -12365,6 +12367,7 @@ impl ScheduleEngine {
             #[cfg(test)]
             layer_cut: None,
             prompt_cut: None,
+            cut_layers: None,
             joined_pass: None,
             segment_next: None,
             pass_cut: None,
@@ -16204,19 +16207,70 @@ impl ScheduleEngine {
         }
         let record = cut.layout.record.bytes as u64;
         // the seat's record is one run from its slot's start (states, windows, history), and the copy of it, whole
-        // granules, stays inside the slot's stride: a copy back writes nothing of the next record
-        let records = self.record_layout();
-        let content =
-            records.history(0) + 4 * stream_layer::shape_history_elements(&self.shape) as u64;
-        let record_fits = self.state_heads.is_none()
-            && content.next_multiple_of(COPY_GRANULE as u64) == record
-            && record <= records.stride();
+        // granules, stays inside the slot's stride and the cut's copy: a copy back writes nothing of the next record
+        // (a group's rank walks its own heads' states, a record no longer than the whole one the cut is priced by)
+        let copy = self.cut_copy_bytes();
+        let record_fits = copy <= record && copy <= self.record_layout().stride();
         self.drafter.is_none()
-            && self.tensor.is_none()
+            // (a group's rank where its group packs prompts: in one process, no grid, no compressed exchange)
+            && self.tensor_packs_prompts()
             && self.grid.is_none()
             && self.timing.is_none()
             && self.rope_is_plain(seat)
             && record_fits
+    }
+
+    /// **The bytes a cut pass copies of a seat's record** (ABI 80): its states, windows and history, one run from the
+    /// slot's start, in whole copy granules; the whole record's [`stream_layer::cut_record_bytes`] on one card, a group's
+    /// rank's own heads' on a rank.
+    fn cut_copy_bytes(&self) -> u64 {
+        let records = self.record_layout();
+        (records.history(0) + 4 * stream_layer::shape_history_elements(&self.shape) as u64)
+            .next_multiple_of(COPY_GRANULE as u64)
+    }
+
+    /// **Where a lone prompt pass of `tokens` from `base` on the selected seat would start its cut on this rank** (ABI 80
+    /// on an in-process tensor group): the layer a kept cut of the same call left it at, else zero; `None` where this
+    /// rank cuts no such pass ([`Self::cut_segment_of`]'s every condition but the budget). The plugin asks every rank and
+    /// cuts the pass only where every rank answers the same layer ([`Self::order_cut_layers`]).
+    pub(crate) fn cut_start(&self, base: usize, tokens: &[u32], decides: bool) -> Option<usize> {
+        self.cut_from(&[(self.seat, base, tokens, decides)])
+    }
+
+    /// **The layers a tensor group's lone prompt pass runs before its cut, as rank 0 chooses them for every rank** (ABI
+    /// 80): this rank's [`Self::cut_start`] and the layers that fit the word's budget by its own last cut's layer time;
+    /// `None` where the word carries no budget or this rank cuts no such pass.
+    pub(crate) fn group_cut_layers(
+        &self,
+        base: usize,
+        tokens: &[u32],
+        decides: bool,
+    ) -> Option<(usize, usize)> {
+        let budget = self.prompt_cut?;
+        let from = self.cut_start(base, tokens, decides)?;
+        Some(self.cut_layers_within(from, prefill_width(tokens.len(), self.chunk()), budget))
+    }
+
+    /// **The layers a cut pass from `from` of `rows` rows runs within `budget`** by this card's last cut's layer time
+    /// (an eighth of them before one was seen), at least one: what a group's rank 0 chooses for every rank.
+    pub(crate) fn cut_layers_within(
+        &self,
+        from: usize,
+        rows: usize,
+        budget: Duration,
+    ) -> (usize, usize) {
+        let layers = self.shape.layers;
+        let fit = self.cut_layer_time.map_or(layers / 8, |(layer, at)| {
+            let layer = layer.as_nanos().saturating_mul(rows.max(1) as u128) / at.max(1) as u128;
+            usize::try_from(budget.as_nanos() / layer.max(1)).unwrap_or(layers)
+        });
+        (from, from.saturating_add(fit.max(1)).min(layers))
+    }
+
+    /// **Orders the layers the next lone prompt pass of a tensor group's rank runs** (ABI 80): rank 0's choice, the
+    /// same on every rank; `None` runs it whole.
+    pub(crate) fn order_cut_layers(&mut self, layers: Option<(usize, usize)>) {
+        self.cut_layers = layers;
     }
 
     /// **The layers a lone prompt pass of `tokens` from `base` on the selected seat runs before its cut** (ABI 80): where
@@ -16230,11 +16284,35 @@ impl ScheduleEngine {
     /// `rows` rows, at most the records the cut regions hold ([`stream_layer::CutRecord`]), every seat one the engine cuts;
     /// the layers' time is the last cut's at its rows, priced in proportion to this pass's.
     fn cut_segment_of(
-        &self,
+        &mut self,
         runs: &[(usize, usize, &[u32], bool)],
         rows: usize,
     ) -> Option<Segment> {
+        let segment = |(from, to): (usize, usize)| {
+            (from > 0 || to < self.shape.layers).then(|| Segment {
+                from,
+                to,
+                runs: runs
+                    .iter()
+                    .map(|(seat, base, tokens, decides)| (*seat, *base, tokens.to_vec(), *decides))
+                    .collect(),
+            })
+        };
+        // **a tensor group's rank runs the layers its rank 0 chose** (`order_cut_layers`), never its own
+        if self.tensor.is_some() {
+            let ordered = self.cut_layers.take()?;
+            return (runs.len() == 1 && self.cut_from(runs) == Some(ordered.0))
+                .then(|| segment(ordered))
+                .flatten();
+        }
         let budget = self.prompt_cut?;
+        let from = self.cut_from(runs)?;
+        segment(self.cut_layers_within(from, rows, budget))
+    }
+
+    /// **The layer a cut pass of `runs` starts at** ([`Self::cut_segment_of`]): where a cut of the same call on the
+    /// same record, blocks and folded positions left it, else zero; `None` where the pass runs whole whatever its budget.
+    fn cut_from(&self, runs: &[(usize, usize, &[u32], bool)]) -> Option<usize> {
         let records = self.cut_scratch.as_ref()?.layout.record.records;
         if runs.is_empty()
             || runs.len() > records
@@ -16244,7 +16322,6 @@ impl ScheduleEngine {
         {
             return None;
         }
-        let layers = self.shape.layers;
         let from =
             match &self.pass_cut {
                 Some(cut)
@@ -16294,19 +16371,7 @@ impl ScheduleEngine {
                 return None;
             }
         }
-        let fit = self.cut_layer_time.map_or(layers / 8, |(layer, at)| {
-            let layer = layer.as_nanos().saturating_mul(rows.max(1) as u128) / at.max(1) as u128;
-            usize::try_from(budget.as_nanos() / layer.max(1)).unwrap_or(layers)
-        });
-        let to = from.saturating_add(fit.max(1)).min(layers);
-        (from > 0 || to < layers).then(|| Segment {
-            from,
-            to,
-            runs: runs
-                .iter()
-                .map(|(seat, base, tokens, decides)| (*seat, *base, tokens.to_vec(), *decides))
-                .collect(),
-        })
+        Some(from)
     }
 
     /// **The blocks `seat` maps**, in order: what a cut pass wrote its first layers' keys and values into.
@@ -20097,7 +20162,10 @@ impl ScheduleEngine {
             .filter(|segment| segment.from > 0)
             .and(self.pass_cut.as_ref())
             .map(|cut| cut.pending);
+        // (a rehearsal moves nothing and gives nothing up: a group rehearses a cut pass's word whole on every rank
+        // before the ranks run its segment, `tensor::order_group_cut`)
         if let Some(cut) = self.pass_cut.as_ref()
+            && !rehearsal
             && ((resumed.is_none() && cut.runs.iter().any(|run| named.contains(&run.seat)))
                 || segment
                     .as_ref()
@@ -21062,7 +21130,7 @@ impl ScheduleEngine {
                     .map(|&(seat, copy)| {
                         let record =
                             self.record_address(seat, None, |layout, slot| layout.slot(slot));
-                        copy_dispatch(copy, record, kept.record.bytes, true)
+                        copy_dispatch(copy, record, self.cut_copy_bytes() as usize, true)
                     })
                     .collect();
                 prelude.append(&mut walk_clearing);
@@ -23764,7 +23832,12 @@ impl ScheduleEngine {
             } else {
                 for &(seat, copy) in &walked.copies {
                     let record = self.record_address(seat, None, |layout, slot| layout.slot(slot));
-                    plan.push(copy_dispatch(record, copy, kept.record.bytes, true));
+                    plan.push(copy_dispatch(
+                        record,
+                        copy,
+                        self.cut_copy_bytes() as usize,
+                        true,
+                    ));
                 }
             }
         }

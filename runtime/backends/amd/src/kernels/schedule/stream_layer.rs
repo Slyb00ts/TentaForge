@@ -136,8 +136,11 @@ pub(crate) struct CutLayout {
 /// words that price it and to the engine's `finish` that cuts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CutLoad {
-    /// The model is whole on one card: no rank of a group, no stage of a span.
-    pub(crate) whole_card: bool,
+    /// The load runs every layer: no stage of a span (one card, or a rank of a tensor group).
+    pub(crate) every_layer: bool,
+    /// The load is a rank of a tensor group, whose lone prompt pass a cut walks one record (a group cuts no packed
+    /// pass), every rank at the layer its rank 0 chose.
+    pub(crate) group: bool,
     /// Its key/value cache is the FP8 one (it reads the store through a ring, `kv_stream`).
     pub(crate) fp8_cache: bool,
     /// Its plan names a key/value disk tier (role 21): a staged request's passes read through the stage.
@@ -146,8 +149,8 @@ pub(crate) struct CutLoad {
 
 impl CutLayout {
     /// **The one predicate of a load that cuts a lone prompt pass at a layer's end** (ABI 80), and the regions it keeps,
-    /// `None` for every other load (nothing is cut or priced for it): a routed stream's recurrent model whole on one
-    /// card, its cache half precision and no disk tier below it, whose stream, `hidden` and mix rows (of `stream`'s
+    /// `None` for every other load (nothing is cut or priced for it): a routed stream's recurrent model of every layer
+    /// (one card, or a rank of a tensor group), its cache half precision and no disk tier below it, whose stream, `hidden` and mix rows (of `stream`'s
     /// layout) and whole record move by whole copy granules. What only a served engine knows (a
     /// drafter attached after the load, a priced timing, a seat's rows that are not plain text) is asked again at each
     /// pass (`ScheduleEngine::cuts_prompt_passes`).
@@ -166,7 +169,7 @@ impl CutLayout {
         let whole = |bytes: usize| bytes.is_multiple_of(super::COPY_GRANULE);
         if !(shape.stream.is_some()
             && recurrent
-            && load.whole_card
+            && load.every_layer
             && !load.fp8_cache
             && !load.disk_tier
             && whole(stream.width * 4)
@@ -187,7 +190,12 @@ impl CutLayout {
         let mix = take(mix);
         // one record a run of the widest packed pass the stream was cut for (ABI 82): a pass of `rows` rows packs at
         // most `rows / CHUNK_TOKENS` whole chunks a cut walks
-        let records = (stream.rows / crate::kernels::working::CHUNK_TOKENS).max(1);
+        // (a group's rank walks the lone pass's one record)
+        let records = if load.group {
+            1
+        } else {
+            (stream.rows / crate::kernels::working::CHUNK_TOKENS).max(1)
+        };
         let stride =
             (record + super::record_layout::STATE_TAIL_BYTES as usize).next_multiple_of(256);
         let record = CutRecord {
@@ -1133,9 +1141,10 @@ pub(crate) mod tests {
         assert!(stream_working_bytes(&plain, 256, 32_768).is_empty());
     }
 
-    /// **The regions a cut prompt pass keeps are cut and priced only for a load that can cut** (ABI 80): one whole
-    /// card, a half-precision cache and no disk tier answer them, apart and inside their allocation; a rank or a stage,
-    /// the FP8 cache, a disk tier and a shape without a stream answer none, and the price is the cut's.
+    /// **The regions a cut prompt pass keeps are cut and priced only for a load that can cut** (ABI 80): a load of every
+    /// layer (one card or a group's rank), a half-precision cache and no disk tier answer them, apart and inside their
+    /// allocation, a rank one record; a stage, the FP8 cache, a disk tier and a shape without a
+    /// stream answer none, and the price is the cut's.
     ///
     /// **Mutation caught.** The predicate answering a region for a load of any one of those kinds (81.8 MB priced and
     /// held for a load that never cuts), or the price read off another predicate than the cut's.
@@ -1144,7 +1153,8 @@ pub(crate) mod tests {
         let shape = qwen4_35b();
         let stream = StreamLayout::of(&shape, 256, 32_768).expect("a stream shape");
         let cuts = CutLoad {
-            whole_card: true,
+            every_layer: true,
+            group: false,
             fp8_cache: false,
             disk_tier: false,
         };
@@ -1174,9 +1184,23 @@ pub(crate) mod tests {
             cut_working_bytes(&shape, 256, 32_768, cuts),
             vec![allocation_bytes(cut.bytes)]
         );
+        // a group's rank walks one record whatever its pass (it cuts a lone pass alone, every rank at its rank 0's
+        // layer)
+        let rank = CutLayout::of(
+            &shape,
+            &wide,
+            CutLoad {
+                group: true,
+                ..cuts
+            },
+        )
+        .expect("a rank that cuts");
+        assert_eq!(rank.record.records, 1);
+        assert_eq!((rank.stream, rank.hidden), (packed.stream, packed.hidden));
+        assert!(rank.bytes < packed.bytes);
         for load in [
             CutLoad {
-                whole_card: false,
+                every_layer: false,
                 ..cuts
             },
             CutLoad {

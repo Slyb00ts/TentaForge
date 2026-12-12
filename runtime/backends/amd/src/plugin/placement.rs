@@ -1408,7 +1408,8 @@ fn card_working_parts(
                     crate::kernels::schedule::stream_rows(pass, row_seats),
                     positions,
                     crate::kernels::schedule::CutLoad {
-                        whole_card: group.is_none() && stage.is_none(),
+                        every_layer: stage.is_none(),
+                        group: group.is_some(),
                         fp8_cache: fp8_cache_selected(&shape, precision.cache),
                         disk_tier,
                     },

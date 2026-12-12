@@ -71,6 +71,17 @@ fn load_asking(
     context: u64,
     questions: &[&str],
 ) -> Option<Loaded> {
+    load_on(plan, context, questions, false)
+}
+
+/// [`load_asking`], and with `pair` the load spans the host's two cards as an in-process tensor group, as
+/// `tenta --devices 0,1 --span tensor` loads it.
+fn load_on(
+    plan: Option<Vec<PrecisionRoleRepr>>,
+    context: u64,
+    questions: &[&str],
+    pair: bool,
+) -> Option<Loaded> {
     let file = std::path::PathBuf::from(tenta_test_models::path(
         "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
     ));
@@ -92,7 +103,11 @@ fn load_asking(
     let side = tenta_serving::side_rows::side_rows_of(&model)
         .expect("the side rows' reader")
         .expect("a qwen4exp step reads side rows");
-    let mut host = Host::open();
+    let mut host = if pair {
+        Host::open_pair()
+    } else {
+        Host::open()
+    };
     host.plan = plan;
     let text = host.load_spanning(
         produced.manifest(),
@@ -101,7 +116,7 @@ fn load_asking(
         vocabulary as u64 * 4,
         SEATS as u32,
         crate::kernels::working::CHUNK_TOKENS as u64,
-        false,
+        pair,
         |write| {
             produced
                 .upload(&model, |chunk| -> Result<(), Box<dyn std::error::Error>> {
@@ -937,6 +952,21 @@ enum CutRun {
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
 fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    prompt_cut_bits(false);
+}
+
+/// **[`qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`] on an in-process tensor pair** (ABI 80 on a
+/// group, the pair scaling series of 2026-12-12): every rank runs the layers its rank 0 chose
+/// (`tensor::order_group_cut`), walks its own heads' record copy and stops at the same layer's end, the call answering
+/// the group's ordinary `BUSY`; every prompt and decode row is the pair's whole run's, bit for bit.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits_on_a_pair() {
+    prompt_cut_bits(true);
+}
+
+/// The body of [`qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`], on one card or the pair.
+fn prompt_cut_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
     let split = PrecisionRoleRepr::request(
@@ -945,7 +975,7 @@ fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         PrecisionRoleRepr::NATIVE,
         [0; 4],
     );
-    let Some(mut loaded) = load(Some(vec![split]), 2_048) else {
+    let Some(mut loaded) = load_on(Some(vec![split]), 2_048, &QUESTIONS, pair) else {
         return;
     };
     let chunk: Vec<u32> = loaded.prompts[7]
@@ -1009,7 +1039,7 @@ fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         a.iter().zip(b).map(|(x, y)| differing(x, y)).sum()
     };
     println!(
-        "qwen4_prompt_cut segments={segments} abandoned_segments={again} prompt_cut={} prompt_abandoned={} \
+        "qwen4_prompt_cut pair={pair} segments={segments} abandoned_segments={again} prompt_cut={} prompt_abandoned={} \
          decode_cut={} decode_abandoned={}",
         differing(&whole, &cut),
         differing(&whole, &abandoned),
