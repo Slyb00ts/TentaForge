@@ -32,9 +32,9 @@ use crate::stream_pass_shape::{
     QSA_TURNS, QsaShape, StreamRows,
 };
 use crate::stream_shape::{
-    EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, ROUTE_THREADS, ROUTE_TILE, ROUTE_TILE_THREADS,
-    RoutedShape, STREAM_ELEMENT_THREADS, STREAM_NORM_THREADS, StreamReadShape, affine_expert_index,
-    expert_format_index,
+    EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, ROUTE_MOST_TOP_K, ROUTE_THREADS, ROUTE_TILE,
+    ROUTE_TILE_THREADS, RoutedShape, STREAM_ELEMENT_THREADS, STREAM_NORM_THREADS, StreamReadShape,
+    affine_expert_index, expert_format_index,
 };
 use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
 
@@ -88,10 +88,42 @@ pub(crate) struct StreamKernels {
     /// the pipeline cannot run its [`LONE_ROWS_THREADS`] or [`LONE_GATED_THREADS`] (each product runs alone).
     lone_rows: ByHeader,
     lone_gated: ByHeader,
+    /// A lone decode row's recurrent mixer in two launches: its four products with the convolution of the first (one an
+    /// MLX affine width and group, `None` where the pipeline cannot run its [`LONE_ROWS_THREADS`]), then the L2 norms,
+    /// the delta rule, the output norm and gate (`None` where the pipeline cannot run its [`GDN_STEP_THREADS`]).
+    lone_rows_conv: ByHeader,
+    gdn_step: Option<MetalPipeline>,
+    /// A lone decode row's gated residual read in two launches, one an MLX affine width and group in
+    /// [`affine_expert_index`]'s order: the write, the norm and the `[down | inject]` product's partial sums, then the
+    /// mix, the `up` product and the mixed read; `None` where the pipeline cannot run its [`READ_THREADS`] (the read runs
+    /// in its five launches).
+    read_down: ByHeader,
+    read_up: ByHeader,
+    /// A pass of one row's routed block in fewer launches, one an MLX affine width and group in
+    /// [`affine_expert_index`]'s order: the route with the routed gate and up products, and the routed down products
+    /// with the combine; `None` where the pipeline cannot run its [`ONE_ROW_GATE_UP_THREADS`] (the block runs its
+    /// launches one by one).
+    route_gate_up_one_row: ByHeader,
+    down_combine_one_row: ByHeader,
 }
+
+/// The threads of a threadgroup of `stream_read_down_affine` and `stream_read_up_affine`.
+const READ_THREADS: usize = STREAM_NORM_THREADS;
+
+/// `READ_SPLIT` in `stream.metal`: the lone product's partial sums (its chains), and the most steps a chain's
+/// threadgroup folds (a SIMD group a step).
+const READ_SPLIT: usize = LONE_SPLIT;
+
+/// `READ_MOST_BRANCHES` and `READ_MOST_RANK` in `stream.metal`: the threadgroup arrays' bounds.
+const READ_MOST_BRANCHES: usize = 4;
+const READ_MOST_RANK: usize = 1_024;
 
 /// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
 const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
+/// `GDN_STEP_THREADS` in `stream.metal`: a value head's four 32-column blocks of four parts.
+const GDN_STEP_THREADS: usize = 512;
+/// The most taps of a convolution (`CONV_MAX_KERNEL` in `kernels.metal`).
+const CONV_MOST_TAPS: u32 = 8;
 
 /// The threads of a threadgroup of `stream_lone_gated_affine`: [`LONE_SPLIT`] SIMD groups for each of the two planes.
 const LONE_GATED_THREADS: usize = 2 * LONE_SPLIT * SIMD_WIDTH;
@@ -318,6 +350,29 @@ impl StreamKernels {
             "lone_gated_affine",
             Some(LONE_GATED_THREADS),
         )?;
+        let lone_rows_conv = affine_family(
+            device,
+            &library,
+            "lone_rows_conv_affine",
+            Some(LONE_ROWS_THREADS),
+        )?;
+        let gdn_step = pipeline("stream_gdn_step_f32")?;
+        let gdn_step =
+            (gdn_step.max_threads_per_threadgroup() >= GDN_STEP_THREADS).then_some(gdn_step);
+        let read_down = affine_family(device, &library, "read_down_affine", Some(READ_THREADS))?;
+        let read_up = affine_family(device, &library, "read_up_affine", Some(READ_THREADS))?;
+        let route_gate_up_one_row = affine_family(
+            device,
+            &library,
+            "route_gate_up_one_row_affine",
+            Some(ONE_ROW_GATE_UP_THREADS),
+        )?;
+        let down_combine_one_row = affine_family(
+            device,
+            &library,
+            "down_combine_one_row_affine",
+            Some(ONE_ROW_GATE_UP_THREADS),
+        )?;
         Ok(Self {
             norm: pipeline("stream_norm_f32")?,
             norm_half: pipeline("stream_norm_f16")?,
@@ -348,6 +403,12 @@ impl StreamKernels {
             norm_gate: pipeline("stream_norm_gate_f32")?,
             lone_rows,
             lone_gated,
+            lone_rows_conv,
+            gdn_step,
+            read_down,
+            read_up,
+            route_gate_up_one_row,
+            down_combine_one_row,
         })
     }
 
@@ -454,6 +515,143 @@ impl StreamKernels {
         ))
     }
 
+    /// **Whether a lone decode row's recurrent mixer runs in two launches** ([`Self::lone_rows_conv`],
+    /// [`Self::gdn_step`]) over these planes on this device: the four planes share a setting the pipeline runs, the
+    /// convolution has at most [`CONV_MOST_TAPS`] taps, the step's pipeline runs.
+    pub(crate) fn recurrent_two_launches_serve(&self, planes: &[LonePlane; 4], taps: u32) -> bool {
+        self.gdn_step.is_some()
+            && (1..=CONV_MOST_TAPS).contains(&taps)
+            && planes
+                .iter()
+                .all(|plane| plane.setting == planes[0].setting)
+            && planes[0].index(&self.lone_rows_conv).is_ok()
+    }
+
+    /// **A lone decode row's four products with the convolution of the first** (`stream_lone_rows_conv_affine`): what
+    /// [`Self::lone_rows`] then `causal_conv_silu_f32` over one token of `planes[0].rows` channels write, word for word
+    /// (a device test holds them so): `outputs[0]` the convolved rows, `history` the window the convolution leaves.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lone_rows_conv<'a, W: KernelInput<'a>, O: KernelOutput<'a>>(
+        &'a self,
+        planes: [LonePlane; 4],
+        weights: [W; 4],
+        input: impl KernelInput<'a>,
+        outputs: [O; 4],
+        (conv_weight, taps): (impl KernelInput<'a>, u32),
+        history: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !(1..=CONV_MOST_TAPS).contains(&taps) {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_lone_rows_conv_affine",
+                reason: format!("{taps} taps, the most {CONV_MOST_TAPS}"),
+            });
+        }
+        let (words, groups) = LonePlane::words(&planes)?;
+        let pipeline = planes[0].index(&self.lone_rows_conv)?;
+        at_least("input", input.byte_len(), planes[0].columns as usize * 4)?;
+        let channels = planes[0].rows as usize;
+        at_least(
+            "conv_weight",
+            conv_weight.byte_len(),
+            channels * taps as usize * 4,
+        )?;
+        at_least(
+            "history",
+            history.byte_len(),
+            channels * (taps as usize - 1) * 4,
+        )?;
+        let mut bindings = Vec::with_capacity(13);
+        for (plane, weights) in planes.iter().zip(weights) {
+            at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+            bindings.push(weights.bind());
+        }
+        bindings.push(input.bind());
+        for (plane, output) in planes.iter().zip(outputs) {
+            at_least("output", output.byte_len(), plane.rows as usize * 4)?;
+            bindings.push(output.bind());
+        }
+        bindings.push(MetalBinding::Inline(words));
+        bindings.push(conv_weight.bind());
+        bindings.push(history.bind());
+        bindings.push(MetalBinding::Inline(crate::stream_shape::words(&[taps])));
+        Ok(MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [groups as usize, 1, 1],
+            [LONE_ROWS_THREADS, 1, 1],
+        ))
+    }
+
+    /// **A lone decode row's Gated DeltaNet step in one launch** (`stream_gdn_step_f32`, a threadgroup a value head):
+    /// what `l2_norm_f32` over the query and key heads, `gated_delta_w128_h16_parts` over one token and
+    /// [`Self::norm_gate`] write, word for word (a device test holds them so), from the convolved row: the state
+    /// updated in place, `output` the gated norm. The width-128 half state alone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_step<'a>(
+        &'a self,
+        delta: crate::shape::DeltaShape,
+        (l2_epsilon, norm_epsilon): (f32, f32),
+        (convolved, alpha, beta, dt_bias, decay_scale): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        state: impl KernelOutput<'a>,
+        (norm_weight, gate): (impl KernelInput<'a>, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "stream_gdn_step_f32",
+            reason,
+        };
+        let pipeline = self
+            .gdn_step
+            .as_ref()
+            .ok_or_else(|| refused("the pipeline does not run its threads here".to_owned()))?;
+        if delta.width() != 128 || delta.tokens() != 1 {
+            return Err(refused(format!(
+                "width {} over {} tokens: the step is one token of the width-128 half state",
+                delta.width(),
+                delta.tokens()
+            )));
+        }
+        at_least("convolved", convolved.byte_len(), delta.mixed_bytes())?;
+        at_least("alpha", alpha.byte_len(), delta.gate_bytes())?;
+        at_least("beta", beta.byte_len(), delta.gate_bytes())?;
+        at_least("dt_bias", dt_bias.byte_len(), delta.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), delta.head_bytes())?;
+        at_least("state", state.byte_len(), delta.state_bytes() / 2)?;
+        at_least("norm_weight", norm_weight.byte_len(), 128 * 4)?;
+        at_least("gate", gate.byte_len(), delta.output_bytes())?;
+        at_least("output", output.byte_len(), delta.output_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                convolved.bind(),
+                alpha.bind(),
+                beta.bind(),
+                dt_bias.bind(),
+                decay_scale.bind(),
+                state.bind(),
+                norm_weight.bind(),
+                gate.bind(),
+                output.bind(),
+                MetalBinding::Inline(crate::stream_shape::words(&[
+                    delta.key_heads(),
+                    delta.value_heads(),
+                    delta.query_scale().to_bits(),
+                    u32::from(delta.order() == crate::shape::ValueHeadOrder::Grouped),
+                    l2_epsilon.to_bits(),
+                    norm_epsilon.to_bits(),
+                ])),
+            ],
+            [delta.value_heads() as usize, 1, 1],
+            [GDN_STEP_THREADS, 1, 1],
+        ))
+    }
+
     /// **The shared expert's gate and up over one lone decode row, with its activation** (`lone-decode-row`):
     /// `activated[r] = (g / (1 + exp(-g))) * u`, `gated_silu_f32`'s form over the two lone rows' sums of `gate` and `up`.
     pub(crate) fn lone_gated<'a>(
@@ -480,6 +678,167 @@ impl StreamKernels {
             ],
             [groups as usize, 1, 1],
             [LONE_GATED_THREADS, 1, 1],
+        ))
+    }
+
+    /// **Whether a lone decode row's read of `shape` runs in two launches** ([`Self::read_down`], [`Self::read_up`])
+    /// over `down` (its `[down | inject]` plane) and `up` on this device: one row, at most four branches of whole
+    /// 32-column blocks, the planes the read's (`rank + injects` rows over the stream, `branches · hidden` rows over the
+    /// rank), at most `8 · 8` steps a down row and a rank the threadgroup holds. Else the read runs its five launches.
+    pub(crate) fn read_serves(
+        &self,
+        shape: StreamReadShape,
+        down: LonePlane,
+        up: LonePlane,
+    ) -> bool {
+        let width = shape.branches() * shape.hidden();
+        shape.rows() == 1
+            && (1..=READ_MOST_BRANCHES).contains(&shape.branches())
+            && shape.hidden().is_multiple_of(SIMD_WIDTH)
+            && down.columns as usize == width
+            && down.rows as usize == shape.rank() + shape.injects()
+            && down
+                .steps()
+                .is_ok_and(|steps| steps as usize <= READ_SPLIT * READ_SPLIT)
+            && up.rows as usize == width
+            && up.columns as usize == shape.rank()
+            && shape.rank() <= READ_MOST_RANK
+            && up.steps().is_ok()
+            && down.index(&self.read_down).is_ok()
+            && up.index(&self.read_up).is_ok()
+    }
+
+    /// The partials' row stride of a read over `down`: its whole 32-row groups.
+    pub(crate) fn read_partial_stride(down: LonePlane) -> usize {
+        down.groups() as usize * 32
+    }
+
+    /// **A lone decode row's read, its first launch** (`stream_read_down_affine`): with `write`, the block's write
+    /// `R_b + y · s_b` (`scalars` the previous read's) taken as values, never stored; each branch's norm of them as
+    /// [`Self::stream_write_norm`] takes it ([`Self::stream_norm`]'s without `write`); and the `[down | inject]` product
+    /// of the normed row as `vec_decode_affine_lone_row` sums it, its eight partial sums a row (`partials[g][row]`,
+    /// [`Self::read_partial_stride`] apart), and the branches' inverses.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_down<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        plane: LonePlane,
+        write: bool,
+        (stream, output, scalars, gain): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        weights: impl KernelInput<'a>,
+        (partials, inverses): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let pipeline = plane.index(&self.read_down)?;
+        let steps = plane.steps()?;
+        let stride = Self::read_partial_stride(plane);
+        at_least("stream", stream.byte_len(), shape.stream_bytes())?;
+        at_least("gain", gain.byte_len(), shape.gain_bytes())?;
+        if write {
+            at_least("output", output.byte_len(), shape.hidden_bytes())?;
+            at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
+        }
+        at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+        at_least("partials", partials.byte_len(), READ_SPLIT * stride * 4)?;
+        at_least("inverses", inverses.byte_len(), shape.branches() * 4)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                stream.bind(),
+                output.bind(),
+                scalars.bind(),
+                gain.bind(),
+                weights.bind(),
+                partials.bind(),
+                inverses.bind(),
+                MetalBinding::Inline(crate::stream_shape::words(&[
+                    shape.hidden() as u32,
+                    shape.branches() as u32,
+                    shape.epsilon().to_bits(),
+                    u32::from(write),
+                    plane.rows,
+                    steps,
+                    stride as u32,
+                    crate::kernels::affine_header(plane.setting),
+                ])),
+            ],
+            [plane.groups() as usize, READ_SPLIT, 1],
+            [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// **A lone decode row's read, its second launch** (`stream_read_up_affine`): each `[down | inject]` row from
+    /// [`Self::read_down`]'s partials, the mix's activations and the next write's scalars (`next_scalars`) as
+    /// [`Self::stream_mix_scalars`] writes them, the `up` product as `vec_decode_affine_lone_row` sums it, and the block
+    /// input as [`Self::stream_mix_read`] writes it over the normed stream; with `write`, the stream's write stored. The
+    /// down plane names the partials' stride.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_up<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        (down, plane): (LonePlane, LonePlane),
+        write: bool,
+        (output, scalars, gain, partials, inverses): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        weights: impl KernelInput<'a>,
+        (stream, mixed, next_scalars): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let pipeline = plane.index(&self.read_up)?;
+        let steps = plane.steps()?;
+        let stride = Self::read_partial_stride(down);
+        at_least("stream", stream.byte_len(), shape.stream_bytes())?;
+        at_least("gain", gain.byte_len(), shape.gain_bytes())?;
+        if write {
+            at_least("output", output.byte_len(), shape.hidden_bytes())?;
+            at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
+        }
+        at_least("partials", partials.byte_len(), READ_SPLIT * stride * 4)?;
+        at_least("inverses", inverses.byte_len(), shape.branches() * 4)?;
+        at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+        at_least("mixed", mixed.byte_len(), shape.hidden_bytes())?;
+        at_least(
+            "next_scalars",
+            next_scalars.byte_len(),
+            shape.scalar_bytes(),
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                stream.bind(),
+                output.bind(),
+                scalars.bind(),
+                gain.bind(),
+                partials.bind(),
+                inverses.bind(),
+                weights.bind(),
+                mixed.bind(),
+                next_scalars.bind(),
+                MetalBinding::Inline(crate::stream_shape::words(&[
+                    shape.hidden() as u32,
+                    shape.branches() as u32,
+                    u32::from(write),
+                    shape.rank() as u32,
+                    shape.injects() as u32,
+                    stride as u32,
+                    steps,
+                    crate::kernels::affine_header(plane.setting),
+                ])),
+            ],
+            [shape.hidden() / SIMD_WIDTH, 1, 1],
+            [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
         ))
     }
 
@@ -923,6 +1282,178 @@ impl StreamKernels {
                 MetalBinding::Inline(words),
             ],
             shape.expert_groups(gate, shape.width()),
+            [ONE_ROW_GATE_UP_THREADS, 1, 1],
+        ))
+    }
+
+    /// **Whether a pass of one row's routed block runs in fewer launches** ([`Self::route_gate_up_one_row`],
+    /// [`Self::down_combine_one_row`]) over these stacks on this device: one row, MLX affine stacks of 32-row groups, the
+    /// gate and up a pair, at most [`ROUTE_MOST_TOP_K`] ranks.
+    pub(crate) fn routed_one_row_serves(
+        &self,
+        shape: RoutedShape,
+        (gate, up, down): (ExpertStack, ExpertStack, ExpertStack),
+    ) -> bool {
+        let pipeline = |stack: ExpertStack, family: &ByHeader| match stack.format {
+            BlockFormat::Affine(setting) => affine_expert_index(setting.bits(), setting.group())
+                .and_then(|index| family.of(index, setting))
+                .is_some(),
+            _ => false,
+        };
+        shape.rows() == 1
+            && shape.top_k() <= ROUTE_MOST_TOP_K
+            && gate.pairs_with(up)
+            && pipeline(gate, &self.route_gate_up_one_row)
+            && pipeline(down, &self.down_combine_one_row)
+    }
+
+    /// **A pass of one row's route with its routed gate and up products** (`stream_route_gate_up_one_row_affine`): what
+    /// [`Self::route_order_one_row`] writes, word for word, and the activated rows [`Self::gate_up_one_row`] writes
+    /// after it (a device test holds them so): every threadgroup works out the route from the logits, one writes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn route_gate_up_one_row<'a>(
+        &'a self,
+        shape: RoutedShape,
+        (gate, up): (ExpertStack, ExpertStack),
+        (gate_planes, up_planes): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (logits, input): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (ids, weights, gates): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        (order, slot_of, offsets, work, items): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        activated: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "stream_route_gate_up_one_row_affine",
+            reason,
+        };
+        if shape.rows() != 1 || shape.top_k() > ROUTE_MOST_TOP_K || !gate.pairs_with(up) {
+            return Err(refused(format!(
+                "a pass of {} rows, {} ranks, or stacks that do not pair",
+                shape.rows(),
+                shape.top_k()
+            )));
+        }
+        let BlockFormat::Affine(setting) = gate.format else {
+            return Err(refused(format!("a stack of {:?}", gate.format)));
+        };
+        let pipeline = affine_expert_index(setting.bits(), setting.group())
+            .and_then(|index| self.route_gate_up_one_row.of(index, setting))
+            .ok_or_else(|| refused(format!("no product of {setting:?} runs on this device")))?;
+        let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        at_least(
+            "gate_planes",
+            gate_planes.byte_len(),
+            gate.stack_bytes(shape.experts()),
+        )?;
+        at_least(
+            "up_planes",
+            up_planes.byte_len(),
+            up.stack_bytes(shape.experts()),
+        )?;
+        at_least("input", input.byte_len(), shape.hidden_bytes())?;
+        at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("weights", weights.byte_len(), shape.slot_bytes())?;
+        at_least("gates", gates.byte_len(), shape.gate_bytes())?;
+        at_least("order", order.byte_len(), shape.slot_bytes())?;
+        at_least("slot_of", slot_of.byte_len(), shape.slot_bytes())?;
+        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+        at_least("work", work.byte_len(), shape.work_bytes())?;
+        at_least("items", items.byte_len(), 4)?;
+        at_least("activated", activated.byte_len(), shape.activated_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                logits.bind(),
+                gate_planes.bind(),
+                up_planes.bind(),
+                input.bind(),
+                ids.bind(),
+                weights.bind(),
+                gates.bind(),
+                order.bind(),
+                slot_of.bind(),
+                offsets.bind(),
+                work.bind(),
+                items.bind(),
+                activated.bind(),
+                MetalBinding::Inline(shape.route_words()),
+                MetalBinding::Inline(words),
+            ],
+            [shape.top_k(), shape.width().div_ceil(32), 1],
+            [ONE_ROW_GATE_UP_THREADS, 1, 1],
+        ))
+    }
+
+    /// **A pass of one row's routed down products with the combine** (`stream_down_combine_one_row_affine`): the block
+    /// output [`Self::down`] then [`Self::combine`] write, word for word (a device test holds them so), from the ranks'
+    /// experts `ids` and activated rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn down_combine_one_row<'a>(
+        &'a self,
+        shape: RoutedShape,
+        down: ExpertStack,
+        planes: impl KernelInput<'a>,
+        (activated, ids, weights, shared, gates): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        combined: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "stream_down_combine_one_row_affine",
+            reason,
+        };
+        if shape.rows() != 1 || shape.top_k() > ROUTE_MOST_TOP_K {
+            return Err(refused(format!(
+                "a pass of {} rows or {} ranks",
+                shape.rows(),
+                shape.top_k()
+            )));
+        }
+        let BlockFormat::Affine(setting) = down.format else {
+            return Err(refused(format!("a stack of {:?}", down.format)));
+        };
+        let pipeline = affine_expert_index(setting.bits(), setting.group())
+            .and_then(|index| self.down_combine_one_row.of(index, setting))
+            .ok_or_else(|| refused(format!("no product of {setting:?} runs on this device")))?;
+        let words = down.words(shape.hidden(), shape.width(), down, shape.top_k())?;
+        at_least(
+            "planes",
+            planes.byte_len(),
+            down.stack_bytes(shape.experts()),
+        )?;
+        at_least("activated", activated.byte_len(), shape.activated_bytes())?;
+        at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("weights", weights.byte_len(), shape.slot_bytes())?;
+        at_least("shared", shared.byte_len(), shape.hidden_bytes())?;
+        at_least("gates", gates.byte_len(), shape.gate_bytes())?;
+        at_least("combined", combined.byte_len(), shape.hidden_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                planes.bind(),
+                activated.bind(),
+                ids.bind(),
+                weights.bind(),
+                shared.bind(),
+                gates.bind(),
+                combined.bind(),
+                MetalBinding::Inline(words),
+            ],
+            [shape.hidden().div_ceil(32), 1, 1],
             [ONE_ROW_GATE_UP_THREADS, 1, 1],
         ))
     }

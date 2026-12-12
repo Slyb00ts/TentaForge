@@ -1691,8 +1691,36 @@ impl HybridEngine {
             ) && !lone;
             this.half_given.set(false);
             let half_slot = slot(HALF);
+            // **A lone decode row's reads in two launches each** (`stream_read_down_affine`, `stream_read_up_affine`, the
+            // five launches' words): where every read of the pass takes them, each read's norm and the block's write
+            // before it ride the read (the write stands pending from the block's end to the next read), the partial
+            // sums in `NORMED`, the inverses in `DI`, and the reads' write scalars alternate between `SCALARS` and `LOW`
+            let read_planes =
+                |read: StreamRead, injects: usize| -> Option<(LonePlane, LonePlane)> {
+                    Some((
+                        this.lone_plane(lone, rows, read.down_inject, rank + injects)?,
+                        this.lone_plane(lone, rows, read.up, width)?,
+                    ))
+                };
+            let read_serves = |read: StreamRead, shape: StreamReadShape| {
+                read_planes(read, shape.injects())
+                    .is_some_and(|(down, up)| sk.read_serves(shape, down, up))
+            };
+            let two_launch_reads = lone
+                && segment.is_none()
+                && parts.layers.iter().all(|layer| {
+                    read_serves(layer.attn, read_shape) && read_serves(layer.ffn, read_shape)
+                })
+                && read_serves(parts.final_mix, final_shape);
+            // a test's layer instrument reads the stream a stopped pass leaves in the `STREAM` role, so its passes write
+            // the stream at each block's end
+            #[cfg(test)]
+            let two_launch_reads = two_launch_reads && program.cut_before.is_none();
+            // the block's write not yet taken by a read, and the place of the last read's scalars
+            let mut pending_write = false;
+            let mut scalars_at = slot(SCALARS);
             // (a cut pass that goes on starts from the stream and its next norm its segment before kept)
-            if !goes_on {
+            if !goes_on && !two_launch_reads {
                 if norm_half {
                     batch.encode(move |set| {
                         let ([stream], [normed, half]) =
@@ -1719,6 +1747,64 @@ impl HybridEngine {
                 ($read:expr, $shape:expr, $injects:expr) => {{
                     let read: StreamRead = $read;
                     let shape: StreamReadShape = $shape;
+                    if two_launch_reads {
+                        let (down, up) = read_planes(read, $injects).ok_or_else(|| {
+                            malformed("a read of two launches lost its lone planes".to_owned())
+                        })?;
+                        let write = std::mem::take(&mut pending_write);
+                        let (earlier, next) = (
+                            scalars_at,
+                            if scalars_at == slot(SCALARS) {
+                                slot(LOW)
+                            } else {
+                                slot(SCALARS)
+                            },
+                        );
+                        scalars_at = next;
+                        let (stream, y, partials, inverses, mixed) = (
+                            slot(STREAM),
+                            slot(Y),
+                            slot(NORMED),
+                            slot(DI),
+                            slot(BLOCK_INPUT),
+                        );
+                        let norm = read.norm;
+                        let (down_weights, up_weights) = (
+                            this.weights(arena, read.down_inject)?,
+                            this.weights(arena, read.up)?,
+                        );
+                        batch.encode(move |set| {
+                            let ([stream, y, scalars], [partials, inverses]) =
+                                set.slots([stream, y, earlier], [partials, inverses])?;
+                            sk.read_down(
+                                shape,
+                                down,
+                                write,
+                                (stream, y, scalars, gain(norm)?),
+                                down_weights,
+                                (partials, inverses),
+                            )
+                        })?;
+                        batch.encode(move |set| {
+                            let ([y, scalars, partials, inverses], [stream, mixed, next]) = set
+                                .slots(
+                                    [y, earlier, partials, inverses],
+                                    [stream, mixed, next],
+                                )?;
+                            sk.read_up(
+                                shape,
+                                (down, up),
+                                write,
+                                (y, scalars, gain(norm)?, partials, inverses),
+                                up_weights,
+                                (stream, mixed, next),
+                            )
+                        })?;
+                        // as the lone products leave them: no half copy stands, no quantization is pending
+                        this.half_ready.set(false);
+                        this.half_given.set(false);
+                        this.qdq_pending.set(false);
+                    } else {
                     this.stream_product(
                         &mut batch,
                         lone,
@@ -1753,15 +1839,23 @@ impl HybridEngine {
                         let ([up, normed], [mixed]) = set.slots([up, normed], [mixed])?;
                         sk.stream_mix_read(shape, up, normed, mixed)
                     })?;
+                    }
                 }};
             }
             // **A write and the next read's norm**: `R_b += s_b · Y`, then the stream normed under `next`.
+            // (two-launch reads) the write stands pending for the next read; `now` writes it at once (the n-gram layer's
+            // stream is the written one)
             macro_rules! write_stream {
-                ($next:expr) => {{
+                ($next:expr) => {{ write_stream!($next, false) }};
+                ($next:expr, $now:expr) => {{
                     let next: u64 = $next;
                     let (stream, output, scalars, normed) =
-                        (slot(STREAM), slot(Y), slot(SCALARS), slot(NORMED));
-                    if norm_half {
+                        (slot(STREAM), slot(Y), scalars_at, slot(NORMED));
+                    if two_launch_reads && !$now {
+                        // the next read takes the write (`stream_read_down_affine`)
+                        let _ = (next, stream, output, scalars, normed);
+                        pending_write = true;
+                    } else if norm_half {
                         batch.encode(move |set| {
                             let ([output, scalars], [stream, normed, half]) =
                                 set.slots([output, scalars], [stream, normed, half_slot])?;
@@ -1833,6 +1927,10 @@ impl HybridEngine {
                         .places
                         .history
                         .ok_or_else(|| malformed("no n-gram history place".to_owned()))?;
+                    // (two-launch reads) the gate reads the written stream: a pending write is written here
+                    if std::mem::take(&mut pending_write) {
+                        write_stream!(stream_layer.attn.norm, true);
+                    }
                     // its products read the embedded rows: the norm's half copy before them is not theirs (the norm
                     // after them makes the read's again)
                     this.half_given.set(false);
@@ -1927,7 +2025,9 @@ impl HybridEngine {
                         })?;
                     }
                     let norm = stream_layer.attn.norm;
-                    if norm_half {
+                    if two_launch_reads {
+                        // the read norms the stream itself
+                    } else if norm_half {
                         batch.encode(move |set| {
                             let ([stream], [normed, half]) =
                                 set.slots([stream_slot], [normed_slot, half_slot])?;
@@ -1989,130 +2089,226 @@ impl HybridEngine {
                             (alpha_plane, value_heads, slot(ALPHA)),
                             (beta_plane, value_heads, slot(BETA)),
                         ];
-                        let fused = this.stream_lone_four(
-                            &mut batch,
-                            sk,
-                            lone,
-                            rows,
-                            arena,
-                            products,
-                            slot(BLOCK_INPUT),
-                        )?;
-                        for (index, (plane, rows_read, output)) in
-                            products.into_iter().enumerate().filter(|_| !fused)
-                        {
-                            this.stream_product(
-                                &mut batch,
-                                lone,
-                                arena,
-                                plane,
-                                rows_read,
-                                rows,
-                                slot(BLOCK_INPUT),
-                                output,
-                                slot(HALF),
-                                index == 0,
-                            )?;
-                        }
-                        let (mixed, convolved, z) = (slot(MIXED), slot(CONVOLVED), slot(Z));
-                        let (alpha, beta, delta_out) = (slot(ALPHA), slot(BETA), slot(DELTA));
-                        let (conv_weight, ssm_a, dt_bias, ssm_norm) =
-                            (layer.conv, layer.ssm_a, layer.dt_bias, layer.ssm_norm);
-                        let taps = size(f.conv_kernel)?;
-                        let (channel_row, gate_row, inner_row) =
-                            (channels * 4, value_heads * 4, inner * 4);
-                        // a verify's inputs of the recurrence, which a shorter commit replays from
-                        let saves = saves_at + 3 * recurrent_ordinal;
-                        save_rows!(mixed, saves, channel_row);
-                        save_rows!(alpha, saves + 1, gate_row);
-                        save_rows!(beta, saves + 2, gate_row);
-                        let mut first_dispatch = true;
-                        for (run, info) in infos.iter().enumerate() {
-                            let run_rows = narrow(info.count, "tokens")?;
-                            let conv_shape = ConvShape::new(
-                                run_rows,
-                                narrow(channels, "channels")?,
-                                narrow(taps, "taps")?,
-                            )?;
-                            let window_slot = place_slot(run, window)?;
-                            let (at, length) =
-                                (info.offset * channel_row, info.count * channel_row);
-                            encode_grouped!(batch, first_dispatch, |set| {
-                                let ([input], [history, output]) =
-                                    set.slots([mixed], [window_slot, convolved])?;
-                                kernels.causal_conv_silu_f32(
-                                    conv_shape,
-                                    MetalView::new(input, at, length)?,
-                                    vector_view(vectors, conv_weight, channels * taps)?,
+                        // **A lone decode row's recurrent mixer in two launches** (`stream_lone_rows_conv_affine`,
+                        // `stream_gdn_step_f32`, the launches' words): the four products with the convolution, then the
+                        // norms, the delta rule and the gated output norm, a threadgroup a value head
+                        let gdn_taps = size(f.conv_kernel)?;
+                        let gdn_planes = {
+                            let mut planes = Vec::with_capacity(4);
+                            for (plane, rows_read, _) in products {
+                                if let Some(lone_plane) =
+                                    this.lone_plane(lone, rows, plane, rows_read)
+                                {
+                                    planes.push(lone_plane);
+                                }
+                            }
+                            <[LonePlane; 4]>::try_from(planes).ok()
+                        };
+                        let gdn_fused = lone
+                            && state == 128
+                            && kernels.state_is_half(128)
+                            && infos.len() == 1
+                            && infos
+                                .iter()
+                                .all(|info| info.count == 1 && info.save_at.is_none())
+                            && gdn_planes.is_some_and(|planes| {
+                                planes
+                                    .iter()
+                                    .all(|plane| plane.columns == planes[0].columns)
+                                    && u32::try_from(gdn_taps).is_ok_and(|taps| {
+                                        sk.recurrent_two_launches_serve(&planes, taps)
+                                    })
+                            });
+                        let attended = slot(ATTENDED);
+                        if let (true, Some(planes)) = (gdn_fused, gdn_planes) {
+                            let weights = [
+                                this.weights(arena, products[0].0)?,
+                                this.weights(arena, products[1].0)?,
+                                this.weights(arena, products[2].0)?,
+                                this.weights(arena, products[3].0)?,
+                            ];
+                            let (convolved, z) = (slot(CONVOLVED), slot(Z));
+                            let (alpha, beta) = (slot(ALPHA), slot(BETA));
+                            let window_slot = place_slot(0, window)?;
+                            let state_slot = place_slot(0, state_place)?;
+                            let (conv_weight, ssm_a, dt_bias, ssm_norm) =
+                                (layer.conv, layer.ssm_a, layer.dt_bias, layer.ssm_norm);
+                            let taps = narrow(gdn_taps, "taps")?;
+                            let block_input = slot(BLOCK_INPUT);
+                            batch.encode(move |set| {
+                                let ([source], [convolved, z, alpha, beta, history]) = set.slots(
+                                    [block_input],
+                                    [convolved, z, alpha, beta, window_slot],
+                                )?;
+                                sk.lone_rows_conv(
+                                    planes,
+                                    weights,
+                                    source,
+                                    [convolved, z, alpha, beta],
+                                    (
+                                        vector_view(vectors, conv_weight, channels * gdn_taps)?,
+                                        taps,
+                                    ),
                                     history,
-                                    MetalViewMut::new(output, at, length)?,
                                 )
-                            });
-                        }
-                        let mut first_dispatch = true;
-                        for info in &infos {
-                            let l2 = L2NormShape::new(
-                                narrow(info.count * 2 * key_heads, "l2 rows")?,
-                                narrow(state, "state")?,
-                                epsilon,
-                            )?
-                            .grouped(
-                                narrow(2 * key_heads, "key heads")?,
-                                narrow(channels, "channels")?,
-                            )?;
-                            let (at, length) =
-                                (info.offset * channel_row, info.count * channel_row);
-                            encode_grouped!(batch, first_dispatch, |set| {
-                                let ([], [values]) = set.slots([], [convolved])?;
-                                kernels.l2_norm_f32(l2, MetalViewMut::new(values, at, length)?)
-                            });
-                        }
-                        let mut first_dispatch = true;
-                        for (run, info) in infos.iter().enumerate() {
+                            })?;
+                            // as the lone road leaves them: no half copy stands, no quantization is pending
+                            this.half_ready.set(false);
+                            this.half_given.set(false);
+                            this.qdq_pending.set(false);
                             let delta = DeltaShape::new(
-                                narrow(info.count, "tokens")?,
+                                1,
                                 narrow(key_heads, "key heads")?,
                                 narrow(value_heads, "value heads")?,
                                 narrow(state, "state")?,
                                 (state as f32).sqrt().recip(),
                             )?
                             .with_order(order)?;
-                            let state_slot = place_slot(run, state_place)?;
-                            let (at, length) =
-                                (info.offset * channel_row, info.count * channel_row);
-                            let (gate_at, gate_length) =
-                                (info.offset * gate_row, info.count * gate_row);
-                            let (out_at, out_length) =
-                                (info.offset * inner_row, info.count * inner_row);
-                            encode_grouped!(batch, first_dispatch, |set| {
-                                let ([input, alpha, beta], [state, output]) =
-                                    set.slots([convolved, alpha, beta], [state_slot, delta_out])?;
-                                kernels.gated_delta_f32(
+                            let norm_epsilon = delta_norm.epsilon();
+                            batch.encode(move |set| {
+                                let ([convolved, alpha, beta, gate], [state_view, output]) =
+                                    set.slots([convolved, alpha, beta, z], [state_slot, attended])?;
+                                sk.gdn_step(
                                     delta,
-                                    MetalView::new(input, at, length)?,
-                                    MetalView::new(alpha, gate_at, gate_length)?,
-                                    MetalView::new(beta, gate_at, gate_length)?,
-                                    vector_view(vectors, dt_bias, value_heads)?,
-                                    vector_view(vectors, ssm_a, value_heads)?,
-                                    state,
-                                    MetalViewMut::new(output, out_at, out_length)?,
+                                    (epsilon, norm_epsilon),
+                                    (
+                                        convolved,
+                                        alpha,
+                                        beta,
+                                        vector_view(vectors, dt_bias, value_heads)?,
+                                        vector_view(vectors, ssm_a, value_heads)?,
+                                    ),
+                                    state_view,
+                                    (vector_view(vectors, ssm_norm, state)?, gate),
+                                    output,
                                 )
-                            });
+                            })?;
+                            recurrent_ordinal += 1;
+                        } else {
+                            let fused = this.stream_lone_four(
+                                &mut batch,
+                                sk,
+                                lone,
+                                rows,
+                                arena,
+                                products,
+                                slot(BLOCK_INPUT),
+                            )?;
+                            for (index, (plane, rows_read, output)) in
+                                products.into_iter().enumerate().filter(|_| !fused)
+                            {
+                                this.stream_product(
+                                    &mut batch,
+                                    lone,
+                                    arena,
+                                    plane,
+                                    rows_read,
+                                    rows,
+                                    slot(BLOCK_INPUT),
+                                    output,
+                                    slot(HALF),
+                                    index == 0,
+                                )?;
+                            }
+                            let (mixed, convolved, z) = (slot(MIXED), slot(CONVOLVED), slot(Z));
+                            let (alpha, beta, delta_out) = (slot(ALPHA), slot(BETA), slot(DELTA));
+                            let (conv_weight, ssm_a, dt_bias, ssm_norm) =
+                                (layer.conv, layer.ssm_a, layer.dt_bias, layer.ssm_norm);
+                            let taps = size(f.conv_kernel)?;
+                            let (channel_row, gate_row, inner_row) =
+                                (channels * 4, value_heads * 4, inner * 4);
+                            // a verify's inputs of the recurrence, which a shorter commit replays from
+                            let saves = saves_at + 3 * recurrent_ordinal;
+                            save_rows!(mixed, saves, channel_row);
+                            save_rows!(alpha, saves + 1, gate_row);
+                            save_rows!(beta, saves + 2, gate_row);
+                            let mut first_dispatch = true;
+                            for (run, info) in infos.iter().enumerate() {
+                                let run_rows = narrow(info.count, "tokens")?;
+                                let conv_shape = ConvShape::new(
+                                    run_rows,
+                                    narrow(channels, "channels")?,
+                                    narrow(taps, "taps")?,
+                                )?;
+                                let window_slot = place_slot(run, window)?;
+                                let (at, length) =
+                                    (info.offset * channel_row, info.count * channel_row);
+                                encode_grouped!(batch, first_dispatch, |set| {
+                                    let ([input], [history, output]) =
+                                        set.slots([mixed], [window_slot, convolved])?;
+                                    kernels.causal_conv_silu_f32(
+                                        conv_shape,
+                                        MetalView::new(input, at, length)?,
+                                        vector_view(vectors, conv_weight, channels * taps)?,
+                                        history,
+                                        MetalViewMut::new(output, at, length)?,
+                                    )
+                                });
+                            }
+                            let mut first_dispatch = true;
+                            for info in &infos {
+                                let l2 = L2NormShape::new(
+                                    narrow(info.count * 2 * key_heads, "l2 rows")?,
+                                    narrow(state, "state")?,
+                                    epsilon,
+                                )?
+                                .grouped(
+                                    narrow(2 * key_heads, "key heads")?,
+                                    narrow(channels, "channels")?,
+                                )?;
+                                let (at, length) =
+                                    (info.offset * channel_row, info.count * channel_row);
+                                encode_grouped!(batch, first_dispatch, |set| {
+                                    let ([], [values]) = set.slots([], [convolved])?;
+                                    kernels.l2_norm_f32(l2, MetalViewMut::new(values, at, length)?)
+                                });
+                            }
+                            let mut first_dispatch = true;
+                            for (run, info) in infos.iter().enumerate() {
+                                let delta = DeltaShape::new(
+                                    narrow(info.count, "tokens")?,
+                                    narrow(key_heads, "key heads")?,
+                                    narrow(value_heads, "value heads")?,
+                                    narrow(state, "state")?,
+                                    (state as f32).sqrt().recip(),
+                                )?
+                                .with_order(order)?;
+                                let state_slot = place_slot(run, state_place)?;
+                                let (at, length) =
+                                    (info.offset * channel_row, info.count * channel_row);
+                                let (gate_at, gate_length) =
+                                    (info.offset * gate_row, info.count * gate_row);
+                                let (out_at, out_length) =
+                                    (info.offset * inner_row, info.count * inner_row);
+                                encode_grouped!(batch, first_dispatch, |set| {
+                                    let ([input, alpha, beta], [state, output]) = set
+                                        .slots([convolved, alpha, beta], [state_slot, delta_out])?;
+                                    kernels.gated_delta_f32(
+                                        delta,
+                                        MetalView::new(input, at, length)?,
+                                        MetalView::new(alpha, gate_at, gate_length)?,
+                                        MetalView::new(beta, gate_at, gate_length)?,
+                                        vector_view(vectors, dt_bias, value_heads)?,
+                                        vector_view(vectors, ssm_a, value_heads)?,
+                                        state,
+                                        MetalViewMut::new(output, out_at, out_length)?,
+                                    )
+                                });
+                            }
+                            recurrent_ordinal += 1;
+                            // the output norm and its sigmoid gate in one launch (`stream_norm_gate_f32`, the two kernels'
+                            // words)
+                            batch.encode(move |set| {
+                                let ([input, gate], [output]) =
+                                    set.slots([delta_out, z], [attended])?;
+                                sk.norm_gate(
+                                    delta_norm,
+                                    delta_gate,
+                                    (input, vector_view(vectors, ssm_norm, state)?, gate),
+                                    output,
+                                )
+                            })?;
                         }
-                        recurrent_ordinal += 1;
-                        let attended = slot(ATTENDED);
-                        // the output norm and its sigmoid gate in one launch (`stream_norm_gate_f32`, the two kernels'
-                        // words)
-                        batch.encode(move |set| {
-                            let ([input, gate], [output]) =
-                                set.slots([delta_out, z], [attended])?;
-                            sk.norm_gate(
-                                delta_norm,
-                                delta_gate,
-                                (input, vector_view(vectors, ssm_norm, state)?, gate),
-                                output,
-                            )
-                        })?;
                         this.stream_product(
                             &mut batch,
                             lone,
@@ -2551,13 +2747,60 @@ impl HybridEngine {
                 // activation one launch beside the logits, the route waits on the logits behind its own barrier and the
                 // shared down product runs beside it
                 let one_row = routed_shape.rows() == 1;
+                // **A pass of one row's routed block in three launches** (`stream_route_gate_up_one_row_affine`,
+                // `stream_down_combine_one_row_affine`, the one-row launches' words): the route with the routed gate and
+                // up products, then the routed down products with the combine
+                let routed_fused = one_row
+                    && !prompt_pass
+                    && sk.routed_one_row_serves(routed_shape, (gate_stack, up_stack, down_stack));
                 if !shared_fused {
                     batch.encode(move |set| {
                         let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
                         kernels.gated_silu_f32(shared_activation, gate, up, output)
                     })?;
                 }
-                if one_row {
+                if routed_fused {
+                    macro_rules! route_gate_up {
+                        ($encode:ident) => {
+                            batch.$encode(move |set| {
+                                let (
+                                    [logits, input],
+                                    [
+                                        ids,
+                                        weights,
+                                        gates,
+                                        order,
+                                        slot_of,
+                                        offsets,
+                                        work,
+                                        items,
+                                        activated,
+                                    ],
+                                ) = set.slots(
+                                    [route_logits, x],
+                                    [
+                                        ids, weights, gates, order_slot, slot_of, offsets, work,
+                                        items, activated,
+                                    ],
+                                )?;
+                                sk.route_gate_up_one_row(
+                                    routed_shape,
+                                    (gate_stack, up_stack),
+                                    (gate_view, up_view),
+                                    (logits, input),
+                                    (ids, weights, gates),
+                                    (order, slot_of, offsets, work, items),
+                                    activated,
+                                )
+                            })?
+                        };
+                    }
+                    if shared_fused {
+                        route_gate_up!(encode);
+                    } else {
+                        route_gate_up!(encode_unordered);
+                    }
+                } else if one_row {
                     macro_rules! route_order {
                         ($encode:ident) => {
                             batch.$encode(move |set| {
@@ -2656,6 +2899,20 @@ impl HybridEngine {
                             expert_operands,
                         )
                     })?;
+                } else if routed_fused {
+                    // the route and the gate and up ran above; the down products and the combine write the block's output
+                    let y = slot(Y);
+                    batch.encode(move |set| {
+                        let ([activated, ids, weights, shared, gates], [combined]) =
+                            set.slots([activated, ids, weights, shared, gates], [y])?;
+                        sk.down_combine_one_row(
+                            routed_shape,
+                            down_stack,
+                            down_view,
+                            (activated, ids, weights, shared, gates),
+                            combined,
+                        )
+                    })?;
                 } else if one_row
                     && gate_stack.pairs_with(up_stack)
                     && matches!(gate_stack.format, BlockFormat::Affine(setting) if sk.gate_up_one_row_serves(setting))
@@ -2724,19 +2981,21 @@ impl HybridEngine {
                     .get(layer_index + 1)
                     .map_or(parts.final_mix.norm, |next| next.attn.norm);
                 let y = slot(Y);
-                batch.encode(move |set| {
-                    let ([outputs, slot_of, weights, shared, gates], [combined]) =
-                        set.slots([outputs, slot_of, weights, shared, gates], [y])?;
-                    sk.combine(
-                        routed_shape,
-                        outputs,
-                        slot_of,
-                        weights,
-                        shared,
-                        gates,
-                        combined,
-                    )
-                })?;
+                if !routed_fused {
+                    batch.encode(move |set| {
+                        let ([outputs, slot_of, weights, shared, gates], [combined]) =
+                            set.slots([outputs, slot_of, weights, shared, gates], [y])?;
+                        sk.combine(
+                            routed_shape,
+                            outputs,
+                            slot_of,
+                            weights,
+                            shared,
+                            gates,
+                            combined,
+                        )
+                    })?;
+                }
                 write_stream!(next);
             }
             let _ = (attention_ordinal, recurrent_ordinal);

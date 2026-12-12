@@ -1617,6 +1617,623 @@ fn a_lone_rows_products_in_fewer_launches_are_its_lone_products_bit_for_bit() {
     }
 }
 
+/// **A lone decode row's gated residual read in two launches is its five launches' words**: `stream_read_down_affine`
+/// then `stream_read_up_affine` against the write and its norm (or the plain norm), the `[down | inject]` product alone
+/// (`gemv_lone_row`), the mix's scalars, the `up` product alone and the mixed read, at Qwen4-35B-A3B's read (four
+/// branches of 2,048, a rank of 256): a layer's read with and without the write before it and the final mixer's (no
+/// scalars), the stream, the block input and the next write's scalars bit for bit, under streams from 1e-2 to 30, the
+/// steps' pairs `f32` and `BF16`. The scalars a read writes land in a place apart from the ones it reads.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let device = &opened.device;
+    let mut numbers = Numbers(0x5eed_4ead);
+    let (hidden, branches, rank) = (2_048_usize, 4_usize, 256_usize);
+    let width = hidden * branches;
+    let plane = |setting, rows: usize, columns: usize| super::LonePlane {
+        setting,
+        rows: rows as u32,
+        columns: columns as u32,
+    };
+    for (header, (down_bits, down_group), (up_bits, up_group)) in [
+        (AffineScaleEncoding::F32, (8, 64), (8, 128)),
+        (AffineScaleEncoding::Bf16, (4, 32), (6, 64)),
+    ] {
+        let setting = |bits, group: usize| {
+            let setting = AffineResident::new(bits, group).expect("a setting");
+            if group <= 64 {
+                setting.with_header(header)
+            } else {
+                setting
+            }
+        };
+        for size in [1e-2_f32, 1.0, 30.0] {
+            for (injects, write) in [(branches, true), (branches, false), (0, true)] {
+                let shape =
+                    StreamReadShape::new(1, hidden, branches, rank, injects, 1e-6).expect("a read");
+                let down = plane(setting(down_bits, down_group), rank + injects, width);
+                let up = plane(setting(up_bits, up_group), width, rank);
+                assert!(
+                    stream.read_serves(shape, down, up),
+                    "{down:?} and {up:?} serve"
+                );
+                let down_weights = upload(device, &lone_plane(&mut numbers, down));
+                let up_weights = upload(device, &lone_plane(&mut numbers, up));
+                let mut values = numbers.values(width, size);
+                values[3] = -0.0;
+                let output = upload(device, &bytes(&numbers.values(hidden, size)));
+                let scalars: Vec<f32> = numbers
+                    .values(branches, 1.0)
+                    .iter()
+                    .map(|s| 1.0 + s)
+                    .collect();
+                let scalars = upload(device, &bytes(&scalars));
+                let gain: Vec<f32> = numbers.values(width, 0.3).iter().map(|w| 1.0 + w).collect();
+                let gain = upload(device, &bytes(&gain));
+                // the five launches
+                let mut five_stream = upload(device, &bytes(&values));
+                let mut normed = zeroed(device, shape.stream_bytes());
+                device
+                    .run(&[if write {
+                        stream
+                            .stream_write_norm(
+                                shape,
+                                &mut five_stream,
+                                &output,
+                                &scalars,
+                                &gain,
+                                &mut normed,
+                                None::<&mut MetalBuffer>,
+                            )
+                            .expect("a write")
+                    } else {
+                        stream
+                            .stream_norm(
+                                shape,
+                                &five_stream,
+                                &gain,
+                                &mut normed,
+                                None::<&mut MetalBuffer>,
+                            )
+                            .expect("a norm")
+                    }])
+                    .expect("ran");
+                let di = upload(
+                    device,
+                    &bytes(&lone_alone(&opened, down, &down_weights, &normed)),
+                );
+                let mut low = zeroed(device, shape.low_bytes());
+                let mut five_scalars = upload(device, &vec![0xee_u8; shape.scalar_bytes()]);
+                device
+                    .run(&[stream
+                        .stream_mix_scalars(shape, &di, &mut low, &mut five_scalars)
+                        .expect("the mix scalars")])
+                    .expect("ran");
+                let u = upload(device, &bytes(&lone_alone(&opened, up, &up_weights, &low)));
+                let mut five_mixed = zeroed(device, shape.hidden_bytes());
+                device
+                    .run(&[stream
+                        .stream_mix_read(shape, &u, &normed, &mut five_mixed)
+                        .expect("the mixed read")])
+                    .expect("ran");
+                // the two
+                let stride = super::StreamKernels::read_partial_stride(down);
+                let mut two_stream = upload(device, &bytes(&values));
+                let mut partials = upload(device, &vec![0xee_u8; 8 * stride * 4]);
+                let mut inverses = upload(device, &vec![0xee_u8; branches * 4]);
+                let mut two_mixed = upload(device, &vec![0xee_u8; shape.hidden_bytes()]);
+                let mut two_scalars = upload(device, &vec![0xee_u8; shape.scalar_bytes()]);
+                device
+                    .run(&[stream
+                        .read_down(
+                            shape,
+                            down,
+                            write,
+                            (&two_stream, &output, &scalars, &gain),
+                            &down_weights,
+                            (&mut partials, &mut inverses),
+                        )
+                        .expect("the read's first launch")])
+                    .expect("ran");
+                device
+                    .run(&[stream
+                        .read_up(
+                            shape,
+                            (down, up),
+                            write,
+                            (&output, &scalars, &gain, &partials, &inverses),
+                            &up_weights,
+                            (&mut two_stream, &mut two_mixed, &mut two_scalars),
+                        )
+                        .expect("the read's second launch")])
+                    .expect("ran");
+                let what =
+                    format!("{down:?} and {up:?}, size {size}, injects {injects}, write {write}");
+                assert_eq!(
+                    bits(&floats(&two_stream, width)),
+                    bits(&floats(&five_stream, width)),
+                    "{what}: the stream"
+                );
+                assert_eq!(
+                    bits(&floats(&two_mixed, hidden)),
+                    bits(&floats(&five_mixed, hidden)),
+                    "{what}: the block input"
+                );
+                assert_eq!(
+                    bits(&floats(&two_scalars, injects)),
+                    bits(&floats(&five_scalars, injects)),
+                    "{what}: the next write's scalars"
+                );
+                assert!(
+                    floats(&five_mixed, hidden)
+                        .iter()
+                        .all(|value| value.is_finite()),
+                    "{what}: a row of numbers"
+                );
+            }
+        }
+    }
+}
+
+/// **A lone decode row's recurrent mixer in two launches is its launches' words**: `stream_lone_rows_conv_affine` against
+/// `stream_lone_rows_affine` then `causal_conv_silu_f32` (the convolution's window and the other three products), and
+/// `stream_gdn_step_f32` against `l2_norm_f32`, `gated_delta_w128_h16_parts` and `stream_norm_gate_f32` (the half state
+/// and the gated norm), at Qwen4-35B-A3B's shape (16 key heads, 32 value heads, grouped, 8-bit at group 64 with `f32`
+/// pairs) and at a small tiled one (2 and 4 heads, 4-bit at group 32 with `BF16` pairs), inputs of every size.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn a_lone_rows_recurrent_mixer_in_two_launches_is_its_launches_words() {
+    let mut opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    opened.kernels.set_recurrent_state_half(true);
+    let stream = compile(&opened);
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x5eed_6d17);
+    let (hidden, width, taps, epsilon) = (2_048_usize, 128_usize, 4_u32, 1e-6_f32);
+    for (key_heads, value_heads, order, (plane_bits, group, header)) in [
+        (
+            16_usize,
+            32_usize,
+            ValueHeadOrder::Grouped,
+            (8_u32, 64_usize, AffineScaleEncoding::F32),
+        ),
+        (
+            2,
+            4,
+            ValueHeadOrder::Tiled,
+            (4, 32, AffineScaleEncoding::Bf16),
+        ),
+    ] {
+        let setting = AffineResident::new(plane_bits, group)
+            .expect("a setting")
+            .with_header(header);
+        let key_span = key_heads * width;
+        let channels = 2 * key_span + value_heads * width;
+        let inner = value_heads * width;
+        let rows = [channels, inner, value_heads, value_heads];
+        let planes = rows.map(|rows| super::LonePlane {
+            setting,
+            rows: rows as u32,
+            columns: hidden as u32,
+        });
+        assert!(
+            stream.recurrent_two_launches_serve(&planes, taps),
+            "{setting:?} serves"
+        );
+        let weights: Vec<MetalBuffer> = planes
+            .iter()
+            .map(|p| upload(device, &lone_plane(&mut numbers, *p)))
+            .collect();
+        let delta = DeltaShape::new(
+            1,
+            key_heads as u32,
+            value_heads as u32,
+            width as u32,
+            (width as f32).sqrt().recip(),
+        )
+        .and_then(|shape| shape.with_order(order))
+        .expect("a delta rule");
+        for size in [0.05_f32, 1.0, 8.0] {
+            let mut values = numbers.values(hidden, size);
+            values[0] = -0.0;
+            let input = upload(device, &bytes(&values));
+            let conv_weight = upload(
+                device,
+                &bytes(&numbers.values(channels * taps as usize, 0.5)),
+            );
+            let history = bytes(&numbers.values(channels * (taps as usize - 1), size));
+            let state: Vec<u8> = numbers
+                .values(value_heads * width * width, 0.3)
+                .iter()
+                .flat_map(|value| tenta_quant::f32_to_fp16(*value).to_le_bytes())
+                .collect();
+            let dt_bias = upload(device, &bytes(&numbers.values(value_heads, 0.5)));
+            let decay_scale: Vec<f32> = numbers
+                .values(value_heads, 1.0)
+                .iter()
+                .map(|a| -a.abs().exp())
+                .collect();
+            let decay_scale = upload(device, &bytes(&decay_scale));
+            let norm_weight: Vec<f32> =
+                numbers.values(width, 0.3).iter().map(|w| 1.0 + w).collect();
+            let norm_weight = upload(device, &bytes(&norm_weight));
+            let fresh = |count: usize| upload(device, &vec![0xee_u8; count * 4]);
+            // the launches one by one
+            let mut apart: Vec<MetalBuffer> = rows.iter().map(|rows| fresh(*rows)).collect();
+            {
+                let [o0, o1, o2, o3] = &mut apart[..] else {
+                    unreachable!("four outputs")
+                };
+                device
+                    .run(&[stream
+                        .lone_rows(
+                            planes,
+                            [&weights[0], &weights[1], &weights[2], &weights[3]],
+                            &input,
+                            [o0, o1, o2, o3],
+                        )
+                        .expect("four planes")])
+                    .expect("ran");
+            }
+            let mut apart_history = upload(device, &history);
+            let mut convolved = fresh(channels);
+            device
+                .run(&[kernels
+                    .causal_conv_silu_f32(
+                        crate::shape::ConvShape::new(1, channels as u32, taps)
+                            .expect("a convolution"),
+                        &apart[0],
+                        &conv_weight,
+                        &mut apart_history,
+                        &mut convolved,
+                    )
+                    .expect("the convolution")])
+                .expect("ran");
+            let l2 = crate::shape::L2NormShape::new(2 * key_heads as u32, width as u32, epsilon)
+                .and_then(|shape| shape.grouped(2 * key_heads as u32, channels as u32))
+                .expect("the norms");
+            device
+                .run(&[kernels.l2_norm_f32(l2, &mut convolved).expect("the norms")])
+                .expect("ran");
+            let mut apart_state = upload(device, &state);
+            let mut delta_out = fresh(inner);
+            device
+                .run(&[kernels
+                    .gated_delta_parts(
+                        delta,
+                        &convolved,
+                        &apart[2],
+                        &apart[3],
+                        &dt_bias,
+                        &decay_scale,
+                        &mut apart_state,
+                        &mut delta_out,
+                    )
+                    .expect("the delta rule")])
+                .expect("ran");
+            let mut apart_attended = fresh(inner);
+            device
+                .run(&[stream
+                    .norm_gate(
+                        RmsNormShape::new(value_heads as u32, width as u32, epsilon)
+                            .expect("a norm"),
+                        GateShape::new(1, inner as u32, inner as u32).expect("a gate"),
+                        (&delta_out, &norm_weight, &apart[1]),
+                        &mut apart_attended,
+                    )
+                    .expect("the norm and gate")])
+                .expect("ran");
+            // the two
+            let mut together: Vec<MetalBuffer> = rows.iter().map(|rows| fresh(*rows)).collect();
+            let mut together_history = upload(device, &history);
+            {
+                let [o0, o1, o2, o3] = &mut together[..] else {
+                    unreachable!("four outputs")
+                };
+                device
+                    .run(&[stream
+                        .lone_rows_conv(
+                            planes,
+                            [&weights[0], &weights[1], &weights[2], &weights[3]],
+                            &input,
+                            [o0, o1, o2, o3],
+                            (&conv_weight, taps),
+                            &mut together_history,
+                        )
+                        .expect("four planes with the convolution")])
+                    .expect("ran");
+            }
+            let mut together_state = upload(device, &state);
+            let mut together_attended = fresh(inner);
+            device
+                .run(&[stream
+                    .gdn_step(
+                        delta,
+                        (epsilon, epsilon),
+                        (
+                            &together[0],
+                            &together[2],
+                            &together[3],
+                            &dt_bias,
+                            &decay_scale,
+                        ),
+                        &mut together_state,
+                        (&norm_weight, &together[1]),
+                        &mut together_attended,
+                    )
+                    .expect("the step")])
+                .expect("ran");
+            let case = format!("{key_heads} key heads, {setting:?}, size {size}");
+            for at in 1..4 {
+                assert_eq!(
+                    bits(&floats(&together[at], rows[at])),
+                    bits(&floats(&apart[at], rows[at])),
+                    "{case}: product {at}"
+                );
+            }
+            assert_eq!(
+                bits(&floats(&together_history, channels * (taps as usize - 1))),
+                bits(&floats(&apart_history, channels * (taps as usize - 1))),
+                "{case}: the convolution's window"
+            );
+            assert_eq!(
+                together_state.as_bytes()[..state.len()],
+                apart_state.as_bytes()[..state.len()],
+                "{case}: the state"
+            );
+            let attended = floats(&apart_attended, inner);
+            assert!(
+                attended.iter().all(|value| value.is_finite()),
+                "{case}: a row of numbers"
+            );
+            assert_eq!(
+                bits(&floats(&together_attended, inner)),
+                bits(&attended),
+                "{case}: the gated norm"
+            );
+        }
+    }
+}
+
+/// **A pass of one row's routed block in three launches is its launches' words**: `stream_route_gate_up_one_row_affine`
+/// against `stream_route_order_one_row` then `stream_expert_gate_up_one_row_affine` (the route's every word and the
+/// activated rows), and `stream_down_combine_one_row_affine` against `stream_expert_down_affine` then
+/// `stream_combine_f32` (the block's output), at Qwen4-35B-A3B's expert shape (2,048 by 512, eight ranks) over sixteen
+/// experts, 4-bit at group 64 with `f32` pairs and 8-bit at group 32 with `BF16` ones, under logits of every size, ties,
+/// infinities and a NaN, activations of both signs.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn a_one_rows_routed_block_in_three_launches_is_its_launches_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let device = &opened.device;
+    let mut numbers = Numbers(0x5eed_0a0e);
+    let (hidden, experts, top_k, width) = (2_048_usize, 16_usize, 8_usize, 512_usize);
+    let shape = RoutedShape::new(1, hidden, experts, top_k, width).expect("a routed block");
+    for (width_bits, group, header) in [
+        (4_u32, 64_usize, AffineScaleEncoding::F32),
+        (8, 32, AffineScaleEncoding::Bf16),
+    ] {
+        let setting = AffineResident::new(width_bits, group)
+            .expect("a setting")
+            .with_header(header);
+        let format = BlockFormat::Affine(setting);
+        let stack = |rows, columns| {
+            ExpertStack::of(&expert_plane(format, rows, columns), format).expect("a stack")
+        };
+        let (gate, up, down) = (
+            stack(width, hidden),
+            stack(width, hidden),
+            stack(hidden, width),
+        );
+        assert!(
+            stream.routed_one_row_serves(shape, (gate, up, down)),
+            "{format:?} serves"
+        );
+        let gate_planes = upload(
+            device,
+            &expert_stack(&mut numbers, format, experts, width, hidden).0,
+        );
+        let up_planes = upload(
+            device,
+            &expert_stack(&mut numbers, format, experts, width, hidden).0,
+        );
+        let down_planes = upload(
+            device,
+            &expert_stack(&mut numbers, format, experts, hidden, width).0,
+        );
+        for case in 0..5 {
+            let mut logits = numbers.values(experts + 1, [0.01, 1.0, 30.0, 3.0, 3.0][case]);
+            match case {
+                3 => logits.iter_mut().step_by(3).for_each(|value| *value = 0.25),
+                4 => {
+                    logits[1] = f32::INFINITY;
+                    logits[experts / 3] = f32::NAN;
+                }
+                _ => {}
+            }
+            let logits = upload(device, &bytes(&logits));
+            let mut values = numbers.values(hidden, [0.5, 2.0, 8.0, 1.0, 1.0][case]);
+            values[0] = -0.0;
+            let x = upload(device, &bytes(&values));
+            let shared = upload(device, &bytes(&numbers.values(hidden, 1.0)));
+            let outputs = || {
+                [
+                    shape.slot_bytes(),
+                    shape.slot_bytes(),
+                    shape.gate_bytes(),
+                    shape.slot_bytes(),
+                    shape.slot_bytes(),
+                    shape.offset_bytes(),
+                    shape.work_bytes(),
+                    4,
+                    shape.activated_bytes(),
+                ]
+                .map(|bytes| upload(device, &vec![0xee_u8; bytes]))
+            };
+            // the launches one by one
+            let [
+                mut ids,
+                mut weights,
+                mut gates,
+                mut order,
+                mut slot_of,
+                mut offsets,
+                mut work,
+                mut items,
+                mut activated,
+            ] = outputs();
+            device
+                .run(&[stream
+                    .route_order_one_row(
+                        shape,
+                        &logits,
+                        (&mut ids, &mut weights, &mut gates),
+                        &mut order,
+                        &mut slot_of,
+                        &mut offsets,
+                        &mut work,
+                        &mut items,
+                    )
+                    .expect("the route and order")])
+                .expect("ran");
+            device
+                .run(&[stream
+                    .gate_up_one_row(
+                        shape,
+                        gate,
+                        up,
+                        (&gate_planes, &up_planes),
+                        &x,
+                        (&order, &work, &items),
+                        &mut activated,
+                    )
+                    .expect("the gate and up")])
+                .expect("ran");
+            let mut expert_outputs = zeroed(device, shape.output_bytes());
+            device
+                .run(&[stream
+                    .down(
+                        shape,
+                        down,
+                        &down_planes,
+                        &activated,
+                        &work,
+                        &items,
+                        &mut expert_outputs,
+                    )
+                    .expect("the down")])
+                .expect("ran");
+            let mut combined = upload(device, &vec![0xee_u8; shape.hidden_bytes()]);
+            device
+                .run(&[stream
+                    .combine(
+                        shape,
+                        &expert_outputs,
+                        &slot_of,
+                        &weights,
+                        &shared,
+                        &gates,
+                        &mut combined,
+                    )
+                    .expect("the combine")])
+                .expect("ran");
+            let apart = [
+                ids, weights, gates, order, slot_of, offsets, work, items, activated,
+            ];
+            // the three
+            let [
+                mut ids,
+                mut weights,
+                mut gates,
+                mut order,
+                mut slot_of,
+                mut offsets,
+                mut work,
+                mut items,
+                mut activated,
+            ] = outputs();
+            device
+                .run(&[stream
+                    .route_gate_up_one_row(
+                        shape,
+                        (gate, up),
+                        (&gate_planes, &up_planes),
+                        (&logits, &x),
+                        (&mut ids, &mut weights, &mut gates),
+                        (
+                            &mut order,
+                            &mut slot_of,
+                            &mut offsets,
+                            &mut work,
+                            &mut items,
+                        ),
+                        &mut activated,
+                    )
+                    .expect("the route with the gate and up")])
+                .expect("ran");
+            let mut fused = upload(device, &vec![0xee_u8; shape.hidden_bytes()]);
+            device
+                .run(&[stream
+                    .down_combine_one_row(
+                        shape,
+                        down,
+                        &down_planes,
+                        (&activated, &ids, &weights, &shared, &gates),
+                        &mut fused,
+                    )
+                    .expect("the down with the combine")])
+                .expect("ran");
+            let together = [
+                ids, weights, gates, order, slot_of, offsets, work, items, activated,
+            ];
+            let used = [
+                top_k,
+                top_k,
+                1,
+                top_k,
+                top_k,
+                experts + 1,
+                3 * top_k,
+                1,
+                top_k * width,
+            ];
+            for (at, (one, other)) in apart.iter().zip(&together).enumerate() {
+                assert_eq!(
+                    words(one, used[at]),
+                    words(other, used[at]),
+                    "{format:?} case {case}: word set {at} of the route and the activated rows"
+                );
+            }
+            assert_eq!(
+                bits(&floats(&fused, hidden)),
+                bits(&floats(&combined, hidden)),
+                "{format:?} case {case}: the block's output"
+            );
+            assert!(
+                floats(&combined, hidden)
+                    .iter()
+                    .all(|value| !value.is_nan())
+                    || case == 4,
+                "{format:?} case {case}: a row of numbers"
+            );
+        }
+    }
+}
+
 /// **A pass of one row's route and slot order in one launch writes the two kernels' words**: `stream_route_order_one_row`
 /// against `stream_route_f32` then `stream_route_order`, every output word for word (the ids, the weights and the gate's
 /// bits, the order, the slots' places, the offsets, the work list and its length), over Qwen4-35B-A3B's 256 experts

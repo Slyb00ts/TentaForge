@@ -1151,6 +1151,193 @@ kernel void stream_expert_gate_up_one_row_affine_t(device const uchar *gate_plan
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// **A pass of one row's routed block in fewer launches** (`lone-decode-row`, role 23; oMLX's
+// `omlx_qwen35_moe_gate_up_topk_*` and `omlx_qwen35_moe_down_combine_decode_*` in structure), every word the launches'
+// they replace:
+// - `stream_route_gate_up_one_row_affine` (threadgroup (rank, 32-row group), 2 x EXPERT_AFFINE_SPLIT SIMD groups): every
+//   threadgroup works out the row's route from its logits as `stream_route_order_one_row` does, on its first
+//   ROUTE_THREADS threads (the others take no part in a sum: their thread index is past every expert), the threadgroup
+//   (0, 0) writes that kernel's words, and each threadgroup's gate and up products of its rank's expert are
+//   `stream_expert_gate_up_one_row_affine`'s;
+// - `stream_down_combine_one_row_affine` (threadgroup a 32-row group of the output, 2 x EXPERT_AFFINE_SPLIT SIMD groups):
+//   each rank's down product as `stream_expert_down_affine` sums it (a step's partial sum a SIMD group, those past
+//   `min(8, steps)` +0, met in group order), then the combine as `stream_combine_f32` writes it.
+// ---------------------------------------------------------------------------------------------
+constant uint ROUTED_ONE_ROW_GROUPS = 2 * EXPERT_AFFINE_SPLIT;
+
+template <uint BITS, uint GROUP>
+kernel void stream_route_gate_up_one_row_affine_t(device const float *row_logits [[buffer(0)]],
+                                                  device const uchar *gate_planes [[buffer(1)]],
+                                                  device const uchar *up_planes [[buffer(2)]],
+                                                  device const float *input [[buffer(3)]],
+                                                  device uint *ids [[buffer(4)]],
+                                                  device float *weights [[buffer(5)]],
+                                                  device float *gates [[buffer(6)]],
+                                                  device uint *order [[buffer(7)]],
+                                                  device uint *slot_of [[buffer(8)]],
+                                                  device uint *offsets [[buffer(9)]],
+                                                  device uint *work [[buffer(10)]],
+                                                  device uint *items [[buffer(11)]],
+                                                  device float *activated [[buffer(12)]],
+                                                  constant RouteParams &route [[buffer(13)]],
+                                                  constant ExpertParams &params [[buffer(14)]],
+                                                  uint2 group [[threadgroup_position_in_grid]],
+                                                  uint tid [[thread_index_in_threadgroup]],
+                                                  uint lane [[thread_index_in_simdgroup]],
+                                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float logits[ROUTE_MOST_EXPERTS + 1];
+    threadgroup float chances[ROUTE_MOST_EXPERTS];
+    threadgroup uint picked[ROUTE_MOST_TOP_K];
+    threadgroup float sums[ROUTED_ONE_ROW_GROUPS];
+    threadgroup float most[ROUTED_ONE_ROW_GROUPS];
+    threadgroup uint winners[ROUTE_MOST_TOP_K];
+    threadgroup float partial[ROUTED_ONE_ROW_GROUPS][32];
+    const uint experts = route.experts;
+    const uint k = stream_route_k(route);
+    // the route's threads are the first ROUTE_THREADS; the others' index lies past every expert and every rank
+    const uint route_tid = tid < ROUTE_THREADS ? tid : ROUTE_MOST_EXPERTS + ROUTE_THREADS;
+    stream_route_chances(row_logits, route, 0, route_tid, lane, simd_group, logits, chances, sums, most);
+    stream_route_top_k(chances, experts, k, route_tid, lane, simd_group, winners, picked);
+    if (group.x == 0 && group.y == 0) {
+        stream_route_answer(ids, weights, gates, route, 0, route_tid, logits, chances, picked);
+        for (uint e = route_tid; e <= experts; e += ROUTE_THREADS) {
+            uint below = 0;
+            for (uint rank = 0; rank < k; ++rank) {
+                below += picked[rank] < e ? 1u : 0u;
+            }
+            offsets[e] = below;
+        }
+        if (route_tid < k) {
+            order[route_tid] = route_tid;
+            slot_of[route_tid] = route_tid;
+            work[3 * route_tid] = picked[route_tid];
+            work[3 * route_tid + 1] = route_tid;
+            work[3 * route_tid + 2] = 1;
+        }
+        if (route_tid == 0) {
+            items[0] = k;
+        }
+    }
+    if (group.x >= k) {
+        return;
+    }
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
+    constexpr uint WORDS = 4 * BITS;
+    const uint split = min(EXPERT_AFFINE_SPLIT, params.steps);
+    const uint expert = picked[group.x];
+    const uint first = group.x;
+    const uint row = group.y * 32 + lane;
+    const bool is_up = simd_group >= EXPERT_AFFINE_SPLIT;
+    const uint g = simd_group % EXPERT_AFFINE_SPLIT;
+    device const uchar *plane =
+        is_up ? up_planes + ulong(expert) * params.second_plane_bytes : gate_planes + ulong(expert) * params.plane_bytes;
+    // the slot's row: `order[first] / top_k`, row zero of a pass of one row
+    device const float *x = input;
+    float acc = 0.0f;
+    for (uint b = g; b < params.steps; b += split) {
+        device const uchar *step = plane + block_offset(row, b, params.steps, step_bytes, 5);
+        uint w[WORDS + 2];
+        expert_affine_codes<BITS>(step + header_bytes, w);
+        acc = expert_affine_fold<BITS, GROUP>(step, header, w, (device const float4 *)(x + b * 128), acc);
+    }
+    partial[simd_group][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0 && row < params.rows) {
+        float gate_total = partial[0][lane];
+        float up_total = partial[EXPERT_AFFINE_SPLIT][lane];
+        for (uint s = 1; s < EXPERT_AFFINE_SPLIT; ++s) {
+            gate_total += s < split ? partial[s][lane] : 0.0f;
+            up_total += s < split ? partial[EXPERT_AFFINE_SPLIT + s][lane] : 0.0f;
+        }
+        activated[ulong(first) * params.rows + row] = (gate_total * stream_sigmoid(gate_total)) * up_total;
+    }
+}
+
+template <uint BITS, uint GROUP>
+kernel void stream_down_combine_one_row_affine_t(device const uchar *planes [[buffer(0)]],
+                                                 device const float *activated [[buffer(1)]],
+                                                 device const uint *ids [[buffer(2)]],
+                                                 device const float *weights [[buffer(3)]],
+                                                 device const float *shared [[buffer(4)]],
+                                                 device const float *gates [[buffer(5)]],
+                                                 device float *combined [[buffer(6)]],
+                                                 constant ExpertParams &params [[buffer(7)]],
+                                                 uint tile [[threadgroup_position_in_grid]],
+                                                 uint lane [[thread_index_in_simdgroup]],
+                                                 uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float partial[ROUTE_MOST_TOP_K][EXPERT_AFFINE_SPLIT][32];
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
+    constexpr uint WORDS = 4 * BITS;
+    const uint k = min(params.top_k, ROUTE_MOST_TOP_K);
+    const uint split = min(EXPERT_AFFINE_SPLIT, params.steps);
+    const uint row = tile * 32 + lane;
+    for (uint unit = simd_group; unit < k * split; unit += ROUTED_ONE_ROW_GROUPS) {
+        const uint rank = unit / split;
+        const uint g = unit % split;
+        device const uchar *down = planes + ulong(ids[rank]) * params.plane_bytes;
+        float d = 0.0f;
+        for (uint b = g; b < params.steps; b += split) {
+            device const uchar *step = down + block_offset(row, b, params.steps, step_bytes, 5);
+            uint w[WORDS + 2];
+            expert_affine_codes<BITS>(step + header_bytes, w);
+            d = expert_affine_fold<BITS, GROUP>(
+                step, header, w, (device const float4 *)(activated + ulong(rank) * params.columns + b * 128), d);
+        }
+        partial[rank][g][lane] = d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0 && row < params.rows) {
+        float sum = 0.0f;
+        for (uint rank = 0; rank < k; ++rank) {
+            float total = partial[rank][0][lane];
+            for (uint s = 1; s < EXPERT_AFFINE_SPLIT; ++s) {
+                total += s < split ? partial[rank][s][lane] : 0.0f;
+            }
+            float term = weights[rank] * total;
+            sum += term;
+        }
+        float shared_term = gates[0] * shared[row];
+        combined[row] = sum + shared_term;
+    }
+}
+
+#define STREAM_ROUTED_ONE_ROW_INSTANCE(BITS_, GROUP_)                                                                  \
+    template [[host_name("stream_route_gate_up_one_row_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                    \
+    stream_route_gate_up_one_row_affine_t<BITS_, GROUP_>(                                                               \
+        device const float *row_logits [[buffer(0)]], device const uchar *gate_planes [[buffer(1)]],                 \
+        device const uchar *up_planes [[buffer(2)]], device const float *input [[buffer(3)]],                        \
+        device uint *ids [[buffer(4)]], device float *weights [[buffer(5)]], device float *gates [[buffer(6)]],      \
+        device uint *order [[buffer(7)]], device uint *slot_of [[buffer(8)]], device uint *offsets [[buffer(9)]],    \
+        device uint *work [[buffer(10)]], device uint *items [[buffer(11)]], device float *activated [[buffer(12)]], \
+        constant RouteParams &route [[buffer(13)]], constant ExpertParams &params [[buffer(14)]],                    \
+        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);                 \
+    template [[host_name("stream_down_combine_one_row_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                     \
+    stream_down_combine_one_row_affine_t<BITS_, GROUP_>(                                                                \
+        device const uchar *planes [[buffer(0)]], device const float *activated [[buffer(1)]],                       \
+        device const uint *ids [[buffer(2)]], device const float *weights [[buffer(3)]],                             \
+        device const float *shared [[buffer(4)]], device const float *gates [[buffer(5)]],                           \
+        device float *combined [[buffer(6)]], constant ExpertParams &params [[buffer(7)]],                           \
+        uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],                         \
+        uint simd_group [[simdgroup_index_in_threadgroup]]);
+#define STREAM_ROUTED_ONE_ROW_WIDTH(bits)                                                                             \
+    STREAM_ROUTED_ONE_ROW_INSTANCE(bits, 32)                                                                          \
+    STREAM_ROUTED_ONE_ROW_INSTANCE(bits, 64)                                                                          \
+    STREAM_ROUTED_ONE_ROW_INSTANCE(bits, 128)
+STREAM_ROUTED_ONE_ROW_WIDTH(2)
+STREAM_ROUTED_ONE_ROW_WIDTH(3)
+STREAM_ROUTED_ONE_ROW_WIDTH(4)
+STREAM_ROUTED_ONE_ROW_WIDTH(5)
+STREAM_ROUTED_ONE_ROW_WIDTH(6)
+STREAM_ROUTED_ONE_ROW_WIDTH(8)
+
 #define STREAM_EXPERT_AFFINE_INSTANCE(BITS_, GROUP_)                                                                    \
     template [[host_name("stream_expert_gate_up_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                           \
     stream_expert_gate_up_affine_t<BITS_, GROUP_>(                                                                      \
@@ -1231,6 +1418,160 @@ kernel void stream_norm_gate_f32(device const float *input [[buffer(0)]],
     for (uint column = thread_index; column < params.columns; column += threads) {
         float normed = x[column] * inverse * weight[column];
         y[column] = normed * (1.0f / (1.0f + exp(-g[column])));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// **A lone decode row's Gated DeltaNet step in one launch** (oMLX's `omlx_qwen4_gdn_decode_step` in structure;
+// threadgroup a value head, GDN_STEP_THREADS threads), every word the launches' it replaces, each part written as the
+// kernel it stands for (outside this file's contract pragmas, under those kernels' rule):
+// - the head's key row and query row L2-normed as `l2_norm_f32` norms a row (a SIMD group a row) into threadgroup memory;
+// - the delta rule as `gated_delta_w128_h16_parts` runs one token, its four 32-column blocks' threadgroups as four
+//   blocks of four SIMD groups here, the parts' sums meeting in threadgroup memory in that kernel's order, the state read
+//   and written in half;
+// - the head's output norm and gate as `stream_norm_gate_f32` writes them, its 256 threads the first 256 here.
+// The width-128 half state alone (`GatedDeltaStep` on the host refuses any other).
+// ---------------------------------------------------------------------------------------------
+constant uint GDN_STEP_THREADS = 512;
+constant uint GDN_WIDTH = 128;
+
+struct GdnStepParams {
+    uint key_heads;
+    uint value_heads;
+    float query_scale;
+    uint grouped;
+    float l2_epsilon;
+    float norm_epsilon;
+};
+
+kernel void stream_gdn_step_f32(device const float *convolved [[buffer(0)]],
+                                device const float *alpha [[buffer(1)]],
+                                device const float *beta_raw [[buffer(2)]],
+                                device const float *dt_bias [[buffer(3)]],
+                                device const float *decay_scale [[buffer(4)]],
+                                device half *state [[buffer(5)]],
+                                device const float *norm_weight [[buffer(6)]],
+                                device const float *gate [[buffer(7)]],
+                                device float *output [[buffer(8)]],
+                                constant GdnStepParams &params [[buffer(9)]],
+                                uint head [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float q_normed[GDN_WIDTH];
+    threadgroup float k_normed[GDN_WIDTH];
+    threadgroup float sums[GDN_WIDTH / 32][DELTA_SPLIT][32];
+    threadgroup float outs[GDN_WIDTH];
+    threadgroup float partial[32];
+    const uint width = GDN_WIDTH;
+    const uint key_head =
+        params.grouped != 0 ? head / (params.value_heads / params.key_heads) : head % params.key_heads;
+    const ulong key_span = ulong(params.key_heads) * width;
+    // the query row (SIMD group 0) and the key row (SIMD group 1), each `l2_norm_f32`'s row
+    if (simd_group < 2) {
+        device const float *x = convolved + (simd_group == 0 ? 0 : key_span) + ulong(key_head) * width;
+        threadgroup float *normed = simd_group == 0 ? q_normed : k_normed;
+        float sum = 0.0f;
+        for (uint column = lane; column < width; column += 32) {
+            sum += x[column] * x[column];
+        }
+        sum = simd_sum(sum);
+        const float root = sqrt(sum);
+        float scale = 1.0f / (root < params.l2_epsilon ? params.l2_epsilon : root);  // a NaN stays NaN
+        for (uint column = lane; column < width; column += 32) {
+            float value = x[column];
+            value *= scale;
+            normed[column] = value;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the delta rule: block `simd_group / 4`'s part `simd_group % 4`, a lane a column
+    {
+        const uint block = simd_group / DELTA_SPLIT;
+        const uint part = simd_group % DELTA_SPLIT;
+        const uint column = block * 32 + lane;
+        constexpr uint rows_per_part = 32;
+        const uint first_row = part * rows_per_part;
+        device half *s = state + ulong(head) * width * width;
+        threadgroup const float *q = q_normed;
+        threadgroup const float *k = k_normed;
+        float slots[DELTA_MAX_ROWS];
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            slots[r] = float(s[ulong(first_row + r) * width + column]);
+        }
+        const ulong gate_index = head;
+        float decay_gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
+        float beta = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
+        float decay = exp(decay_gate);
+        float read = 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            uint i = first_row + r;
+            {
+                slots[r] *= decay;
+                read += slots[r] * k[i];
+            }
+        }
+        sums[block][part][lane] = read;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        read = (sums[block][0][lane] + sums[block][1][lane]) + (sums[block][2][lane] + sums[block][3][lane]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v = convolved[2 * key_span + ulong(head) * width + column];
+        float correction = beta * (v - read);
+        float out = 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            uint i = first_row + r;
+            {
+                slots[r] += k[i] * correction;
+                out += slots[r] * (q[i] * params.query_scale);
+            }
+        }
+        sums[block][part][lane] = out;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part == 0) {
+            out = (sums[block][0][lane] + sums[block][1][lane]) + (sums[block][2][lane] + sums[block][3][lane]);
+            outs[column] = out;
+        }
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            slots[r] = float(half(slots[r]));
+        }
+        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
+            s[ulong(first_row + r) * width + column] = half(slots[r]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the output norm and gate: `stream_norm_gate_f32` on its 256 threads, the first here
+    constexpr uint NORM_THREADS = 256;
+    const bool norm_thread = tid < NORM_THREADS;
+    float sum = 0.0f;
+    if (norm_thread) {
+        for (uint column = tid; column < width; column += NORM_THREADS) {
+            float value = outs[column];
+            sum += value * value;
+        }
+    }
+    sum = simd_sum(sum);
+    if (norm_thread && lane == 0) {
+        partial[simd_group] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        float total = lane < NORM_THREADS / 32 ? partial[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            partial[0] = total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (norm_thread) {
+        float inverse = 1.0f / sqrt(partial[0] / float(width) + params.norm_epsilon);
+        device const float *g = gate + ulong(head) * width;
+        device float *y = output + ulong(head) * width;
+        for (uint column = tid; column < width; column += NORM_THREADS) {
+            float normed = outs[column] * inverse * norm_weight[column];
+            y[column] = normed * (1.0f / (1.0f + exp(-g[column])));
+        }
     }
 }
 
@@ -1339,6 +1680,69 @@ kernel void stream_lone_gated_affine_t(device const uchar *gate [[buffer(0)]],
     }
 }
 
+// **A lone decode row's causal convolution of one channel** (`causal_conv_silu_f32` of one token, outside this file's
+// contract pragmas, so under that kernel's rule): the window of the history's rows and `x`, its sum over the taps in order
+// from +0, SiLU, and the history left holding the window's last `taps - 1` rows. A channel's history is its thread's alone.
+inline float lone_conv_silu(float x, uint channel, uint channels, uint taps, device const float *weight,
+                            device float *history) {
+    float window[CONV_MAX_KERNEL];
+    for (uint tap = 0; tap + 1 < taps; ++tap) {
+        window[tap] = history[ulong(tap) * channels + channel];
+    }
+    window[taps - 1] = x;
+    float sum = 0.0f;
+    for (uint tap = 0; tap < taps; ++tap) {
+        sum += window[tap] * weight[ulong(channel) * taps + tap];
+    }
+    const float out = sum * (1.0f / (1.0f + exp(-sum)));
+    for (uint tap = 0; tap + 1 < taps; ++tap) {
+        history[ulong(tap) * channels + channel] = window[tap + 1];
+    }
+    return out;
+}
+
+// **The recurrent mixer's four products with the convolution of the first** (a lone decode row,
+// `stream_lone_rows_affine` then `causal_conv_silu_f32` of plane 0's rows): plane 0's row r is channel r's product,
+// passed through its convolution where it is summed (`lone_conv_silu`), the history of the channels written there.
+template <uint BITS, uint GROUP>
+kernel void stream_lone_rows_conv_affine_t(device const uchar *plane0 [[buffer(0)]],
+                                           device const uchar *plane1 [[buffer(1)]],
+                                           device const uchar *plane2 [[buffer(2)]],
+                                           device const uchar *plane3 [[buffer(3)]],
+                                           device const float *input [[buffer(4)]],
+                                           device float *output0 [[buffer(5)]],
+                                           device float *output1 [[buffer(6)]],
+                                           device float *output2 [[buffer(7)]],
+                                           device float *output3 [[buffer(8)]],
+                                           constant LoneRowsParams &params [[buffer(9)]],
+                                           device const float *conv_weight [[buffer(10)]],
+                                           device float *history [[buffer(11)]],
+                                           constant uint &taps [[buffer(12)]],
+                                           uint2 tile [[threadgroup_position_in_grid]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float partial[LONE_SPLIT][32];
+    uint p = 0;
+    while (p + 1 < params.planes && tile.x >= params.first[p + 1]) {
+        ++p;
+    }
+    device const uchar *plane = p == 0 ? plane0 : p == 1 ? plane1 : p == 2 ? plane2 : plane3;
+    device float *output = p == 0 ? output0 : p == 1 ? output1 : p == 2 ? output2 : output3;
+    const uint row = (tile.x - params.first[p]) * 32 + lane;
+    partial[simd_group][lane] = lone_partial<BITS, GROUP>(plane, input, row, simd_group, params.steps, params.header);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0 && row < params.rows[p]) {
+        float total = partial[0][lane];
+        for (uint g = 1; g < LONE_SPLIT; ++g) {
+            total += partial[g][lane];
+        }
+        output[row] = p == 0 ? lone_conv_silu(total, row, params.rows[0], min(taps, CONV_MAX_KERNEL), conv_weight,
+                                              history)
+                             : total;
+    }
+}
+
 #define STREAM_LONE_INSTANCE(BITS_, GROUP_)                                                                             \
     template [[host_name("stream_lone_rows_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                                \
     stream_lone_rows_affine_t<BITS_, GROUP_>(                                                                           \
@@ -1349,6 +1753,16 @@ kernel void stream_lone_gated_affine_t(device const uchar *gate [[buffer(0)]],
         device float *output3 [[buffer(8)]], constant LoneRowsParams &params [[buffer(9)]],                          \
         uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],                        \
         uint simd_group [[simdgroup_index_in_threadgroup]]);                                                          \
+    template [[host_name("stream_lone_rows_conv_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                           \
+    stream_lone_rows_conv_affine_t<BITS_, GROUP_>(                                                                      \
+        device const uchar *plane0 [[buffer(0)]], device const uchar *plane1 [[buffer(1)]],                          \
+        device const uchar *plane2 [[buffer(2)]], device const uchar *plane3 [[buffer(3)]],                          \
+        device const float *input [[buffer(4)]], device float *output0 [[buffer(5)]],                                \
+        device float *output1 [[buffer(6)]], device float *output2 [[buffer(7)]],                                    \
+        device float *output3 [[buffer(8)]], constant LoneRowsParams &params [[buffer(9)]],                          \
+        device const float *conv_weight [[buffer(10)]], device float *history [[buffer(11)]],                        \
+        constant uint &taps [[buffer(12)]], uint2 tile [[threadgroup_position_in_grid]],                             \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);                 \
     template [[host_name("stream_lone_gated_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                               \
     stream_lone_gated_affine_t<BITS_, GROUP_>(                                                                          \
         device const uchar *gate [[buffer(0)]], device const uchar *up [[buffer(1)]],                                \
@@ -1365,6 +1779,309 @@ STREAM_LONE_WIDTH(4)
 STREAM_LONE_WIDTH(5)
 STREAM_LONE_WIDTH(6)
 STREAM_LONE_WIDTH(8)
+
+// ---------------------------------------------------------------------------------------------
+// **A lone decode row's gated residual read in two launches** (`lone-decode-row`, role 23; oMLX's
+// `omlx_qwen4_hc_decode_write_norm_down` and `omlx_qwen4_hc_decode_up` in structure): the five launches of a read (the
+// block's write and the norm, the `[down | inject]` product, the mix's scalars, the `up` product, the mixed read) as two,
+// every word the five's bit for bit:
+// - `stream_read_down_affine` (threadgroup (32-row group, chain g), 256 threads): the write's values and each branch's
+//   sum of squares as `stream_write_norm_f32` takes them (thread t elements t, t + 256, ..., `simd_sum`, the eight sums
+//   in group order from +0), the normed values of the steps `g, g + 8, ...` the product's chain g folds, then each of
+//   those steps' group sums on a SIMD group of its own (the codes against the normed values in column order from +0,
+//   the values one after another from +0), met on SIMD group 0 by `fma(scale, qx, fma(bias, xs, acc))` in step order:
+//   `vec_decode_affine_lone_row`'s partial sum g of each row, written to `partials[g]`; the threadgroup (0, 0) writes
+//   the branches' inverses. The stream is not written here (another threadgroup still reads it).
+// - `stream_read_up_affine` (threadgroup 32 columns of every branch, 256 threads): each `[down | inject]` row the eight
+//   partials in group order from the first, the mix's activations and the next write's scalars as
+//   `stream_mix_scalars_f32` writes them, the `up` rows of the threadgroup's columns as the lone product sums them (the
+//   partial sums past its steps +0, met in group order), then each column's write (stored), its normed values and the
+//   mixed read as `stream_mix_read_f32` sums it. A threadgroup reads and writes its own columns of the stream alone.
+// A read's scalars land beside the previous read's (the caller alternates two places): the up kernel reads the one and
+// writes the other.
+// ---------------------------------------------------------------------------------------------
+constant uint READ_SPLIT = 8;
+constant uint READ_MOST_BRANCHES = 4;
+constant uint READ_MOST_RANK = 1024;
+
+struct ReadDownParams {
+    uint hidden;
+    uint branches;
+    float epsilon;
+    // nonzero: the block's write `R_b + y s_b` stands before the norm
+    uint write;
+    // the plane's rows (`rank + injects`), its 128-wide steps, and the partials' row stride (whole 32-row groups)
+    uint rows;
+    uint steps;
+    uint row_stride;
+    uint header;
+};
+
+struct ReadUpParams {
+    uint hidden;
+    uint branches;
+    uint write;
+    uint rank;
+    uint injects;
+    // the down partials' row stride, the `up` plane's 128-wide steps and header
+    uint row_stride;
+    uint steps;
+    uint header;
+};
+
+// One step's group sums of one row (`expert_affine_fold`'s `qx` and `xs`, before the fold onto `acc`) against
+// threadgroup activations.
+template <uint BITS, uint GROUP>
+inline void read_affine_sums(thread const uint *w, threadgroup const float4 *x, thread float *qxs, thread float *xss) {
+    #pragma clang fp contract(off)
+    constexpr uint GROUPS = 128 / GROUP;
+    constexpr uint CHUNKS = GROUP / 8;
+    _Pragma("unroll") for (uint g = 0; g < GROUPS; ++g) {
+        float qx = 0.0f;
+        float xs = 0.0f;
+        _Pragma("unroll") for (uint k = 0; k < CHUNKS; ++k) {
+            const uint c = g * CHUNKS + k;
+            const ulong packed = expert_affine_chunk<BITS>(w, (c % 2) * 8 + c / 2);
+            const float4 x0 = x[2 * c];
+            const float4 x1 = x[2 * c + 1];
+            const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+                qx = fma(xv[j], float(expert_affine_code<BITS>(packed, j)), qx);
+                xs += xv[j];
+            }
+        }
+        qxs[g] = qx;
+        xss[g] = xs;
+    }
+}
+
+template <uint BITS, uint GROUP>
+kernel void stream_read_down_affine_t(device const float *stream [[buffer(0)]],
+                                      device const float *output [[buffer(1)]],
+                                      device const float *scalars [[buffer(2)]],
+                                      device const float *gain [[buffer(3)]],
+                                      device const uchar *plane [[buffer(4)]],
+                                      device float *partials [[buffer(5)]],
+                                      device float *inverses [[buffer(6)]],
+                                      constant ReadDownParams &params [[buffer(7)]],
+                                      uint2 tile [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    constexpr uint GROUPS = 128 / GROUP;
+    constexpr uint WORDS = 4 * BITS;
+    threadgroup float sums[READ_MOST_BRANCHES][STREAM_NORM_THREADS / 32];
+    threadgroup float4 act[READ_SPLIT][32];
+    threadgroup float qxs[READ_SPLIT][GROUPS][32];
+    threadgroup float xss[READ_SPLIT][GROUPS][32];
+    const uint hidden = params.hidden;
+    const uint branches = min(params.branches, READ_MOST_BRANCHES);
+    const bool write = params.write != 0;
+    const uint chain = tile.y;
+    // each branch's sum of squares of the written values (`stream_write_norm_body`, `stream_norm_body` with no write)
+    for (uint b = 0; b < branches; ++b) {
+        device const float *x = stream + ulong(b) * hidden;
+        const float s = write ? scalars[b] : 0.0f;
+        float partial = 0.0f;
+        for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+            float value = x[i];
+            if (write) {
+                float term = output[i] * s;
+                value = x[i] + term;
+            }
+            partial += value * value;
+        }
+        float group_total = simd_sum(partial);
+        if (lane == 0) {
+            sums[b][simd_group] = group_total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inverse[READ_MOST_BRANCHES];
+    for (uint b = 0; b < branches; ++b) {
+        float total = 0.0f;
+        for (uint g = 0; g < STREAM_NORM_THREADS / 32; ++g) {
+            total += sums[b][g];
+        }
+        inverse[b] = 1.0f / sqrt(total / float(hidden) + params.epsilon);
+    }
+    // the normed values of the chain's steps, step j of the chain (`chain + 8 j`) on row j of `act`
+    for (uint at = tid; at < READ_SPLIT * 128; at += STREAM_NORM_THREADS) {
+        const uint b_step = chain + READ_SPLIT * (at / 128);
+        float normed = 0.0f;
+        if (b_step < params.steps) {
+            const uint c = b_step * 128 + at % 128;
+            const uint b = min(c / hidden, branches - 1);
+            float value = stream[c];
+            if (write) {
+                float term = output[c % hidden] * scalars[b];
+                value = stream[c] + term;
+            }
+            normed = (value * inverse[b]) * gain[c];
+        }
+        ((threadgroup float *)act)[at] = normed;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = tile.x * 32 + lane;
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
+    {
+        const uint b_step = chain + READ_SPLIT * simd_group;
+        if (b_step < params.steps) {
+            device const uchar *step = plane + block_offset(row, b_step, params.steps, step_bytes, 5);
+            uint w[WORDS + 2];
+            expert_affine_codes<BITS>(step + header_bytes, w);
+            float qx[GROUPS];
+            float xs[GROUPS];
+            read_affine_sums<BITS, GROUP>(w, act[simd_group], qx, xs);
+            _Pragma("unroll") for (uint g = 0; g < GROUPS; ++g) {
+                qxs[simd_group][g][lane] = qx[g];
+                xss[simd_group][g][lane] = xs[g];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        float acc = 0.0f;
+        for (uint j = 0; j < READ_SPLIT; ++j) {
+            const uint b_step = chain + READ_SPLIT * j;
+            if (b_step >= params.steps) {
+                break;
+            }
+            device const uchar *step = plane + block_offset(row, b_step, params.steps, step_bytes, 5);
+            _Pragma("unroll") for (uint g = 0; g < GROUPS; ++g) {
+                const float2 pair = affine_pair(step, g, header);
+                acc = fma(pair.x, qxs[j][g][lane], fma(pair.y, xss[j][g][lane], acc));
+            }
+        }
+        partials[ulong(chain) * params.row_stride + row] = acc;
+    }
+    if (tile.x == 0 && chain == 0 && tid < branches) {
+        inverses[tid] = inverse[tid];
+    }
+}
+
+template <uint BITS, uint GROUP>
+kernel void stream_read_up_affine_t(device float *stream [[buffer(0)]],
+                                    device const float *output [[buffer(1)]],
+                                    device const float *scalars [[buffer(2)]],
+                                    device const float *gain [[buffer(3)]],
+                                    device const float *partials [[buffer(4)]],
+                                    device const float *inverses [[buffer(5)]],
+                                    device const uchar *plane [[buffer(6)]],
+                                    device float *mixed [[buffer(7)]],
+                                    device float *next_scalars [[buffer(8)]],
+                                    constant ReadUpParams &params [[buffer(9)]],
+                                    uint tile [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    constexpr uint WORDS = 4 * BITS;
+    threadgroup float4 low[READ_MOST_RANK / 4];
+    threadgroup float up[READ_MOST_BRANCHES][READ_SPLIT][32];
+    const uint hidden = params.hidden;
+    const uint branches = min(params.branches, READ_MOST_BRANCHES);
+    const uint rank = min(params.rank, READ_MOST_RANK);
+    // each `[down | inject]` row as the lone product meets it, then the mix's activation or the next write's scalar
+    for (uint r = tid; r < rank + params.injects; r += STREAM_NORM_THREADS) {
+        float total = partials[r];
+        for (uint g = 1; g < READ_SPLIT; ++g) {
+            total += partials[ulong(g) * params.row_stride + r];
+        }
+        float v = total / float(params.branches);
+        float sigmoid = stream_sigmoid(v);
+        if (r < rank) {
+            ((threadgroup float *)low)[r] = v * sigmoid;
+        } else if (tile == 0) {
+            next_scalars[r - rank] = 2.0f * sigmoid;
+        }
+    }
+    // the lone product's partial sums past the plane's steps are +0
+    const uint used = min(READ_SPLIT, params.steps);
+    for (uint at = tid; at < READ_MOST_BRANCHES * READ_SPLIT * 32; at += STREAM_NORM_THREADS) {
+        if ((at / 32) % READ_SPLIT >= used) {
+            ((threadgroup float *)up)[at] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint header = params.header;
+    const uint header_bytes = affine_header_bytes(GROUP, header);
+    const uint step_bytes = header_bytes + 16 * BITS;
+    for (uint unit = simd_group; unit < branches * used; unit += STREAM_NORM_THREADS / 32) {
+        const uint b = unit / used;
+        const uint g = unit % used;
+        const uint row = b * hidden + tile * 32 + lane;
+        float acc = 0.0f;
+        for (uint s = g; s < params.steps; s += READ_SPLIT) {
+            device const uchar *step = plane + block_offset(row, s, params.steps, step_bytes, 5);
+            uint w[WORDS + 2];
+            expert_affine_codes<BITS>(step + header_bytes, w);
+            constexpr uint GROUPS = 128 / GROUP;
+            float qx[GROUPS];
+            float xs[GROUPS];
+            read_affine_sums<BITS, GROUP>(w, low + s * 32, qx, xs);
+            _Pragma("unroll") for (uint k = 0; k < GROUPS; ++k) {
+                const float2 pair = affine_pair(step, k, header);
+                acc = fma(pair.x, qx[k], fma(pair.y, xs[k], acc));
+            }
+        }
+        up[b][g][lane] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        const uint c = tile * 32 + lane;
+        float sum = 0.0f;
+        for (uint b = 0; b < branches; ++b) {
+            float u = up[b][0][lane];
+            for (uint g = 1; g < READ_SPLIT; ++g) {
+                u += up[b][g][lane];
+            }
+            const ulong at = ulong(b) * hidden + c;
+            float value = stream[at];
+            if (params.write != 0) {
+                float term = output[c] * scalars[b];
+                value = stream[at] + term;
+                stream[at] = value;
+            }
+            float normed = (value * inverses[b]) * gain[at];
+            float term = stream_sigmoid(u) * normed;
+            sum = b == 0 ? term : sum + term;
+        }
+        mixed[c] = sum / float(params.branches);
+    }
+}
+
+#define STREAM_READ_INSTANCE(BITS_, GROUP_)                                                                             \
+    template [[host_name("stream_read_down_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                                \
+    stream_read_down_affine_t<BITS_, GROUP_>(                                                                           \
+        device const float *stream [[buffer(0)]], device const float *output [[buffer(1)]],                          \
+        device const float *scalars [[buffer(2)]], device const float *gain [[buffer(3)]],                           \
+        device const uchar *plane [[buffer(4)]], device float *partials [[buffer(5)]],                               \
+        device float *inverses [[buffer(6)]], constant ReadDownParams &params [[buffer(7)]],                         \
+        uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);                 \
+    template [[host_name("stream_read_up_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                                  \
+    stream_read_up_affine_t<BITS_, GROUP_>(                                                                             \
+        device float *stream [[buffer(0)]], device const float *output [[buffer(1)]],                                \
+        device const float *scalars [[buffer(2)]], device const float *gain [[buffer(3)]],                           \
+        device const float *partials [[buffer(4)]], device const float *inverses [[buffer(5)]],                      \
+        device const uchar *plane [[buffer(6)]], device float *mixed [[buffer(7)]],                                  \
+        device float *next_scalars [[buffer(8)]], constant ReadUpParams &params [[buffer(9)]],                       \
+        uint tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                        \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+#define STREAM_READ_WIDTH(bits)                                                                                       \
+    STREAM_READ_INSTANCE(bits, 32)                                                                                    \
+    STREAM_READ_INSTANCE(bits, 64)                                                                                    \
+    STREAM_READ_INSTANCE(bits, 128)
+STREAM_READ_WIDTH(2)
+STREAM_READ_WIDTH(3)
+STREAM_READ_WIDTH(4)
+STREAM_READ_WIDTH(5)
+STREAM_READ_WIDTH(6)
+STREAM_READ_WIDTH(8)
 
 struct CombineParams {
     uint rows;

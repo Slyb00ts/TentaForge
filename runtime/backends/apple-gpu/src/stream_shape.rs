@@ -187,6 +187,10 @@ impl StreamReadShape {
         self.injects as usize
     }
 
+    pub(crate) const fn epsilon(self) -> f32 {
+        self.epsilon
+    }
+
     /// Bytes of the pass's stream (and of its normed copy).
     pub(crate) const fn stream_bytes(self) -> usize {
         self.rows() * self.branches() * self.hidden() * 4
