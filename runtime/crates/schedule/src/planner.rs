@@ -1174,6 +1174,29 @@ pub fn plan_chunk_run(
     taken
 }
 
+/// **Whether a lone prompt's slice ends after a chunk run instead of running one chunk alone** (ABI 72, the NVIDIA 3090
+/// session's measure of 2026-12-12): after a run, with nothing live beside the prompt (`beside` false), where what is left
+/// of the hold (`hold_left`) would plan no run of two chunks ([`plan_chunk_run`] answers one) and the prompt still has two
+/// chunks or more, the next call would be one chunk crossing as a word of its own: a pass of one chunk where the run's
+/// next pass would carry it beside the chunks after it (Qwen4-35B-A3B on NVIDIA's `Stream` engine: 110 ms alone against
+/// 56 ms inside a 2,048-row pass, sixteen of them in a 32K prompt). The slice ends instead, and the next slice's run
+/// starts with that chunk. Only the word boundaries move, never what a chunk computes; a slice that ends early holds
+/// nobody longer, and where a decoder waits or a request is queued no run is planned, so the hold is today's.
+#[must_use]
+pub fn run_ends_the_slice(
+    rules: &BackendRules,
+    left: PromptLeft,
+    beside: bool,
+    stated: Option<&PassCostRow>,
+    observed: &ObservedCost,
+    hold_left: Duration,
+) -> bool {
+    rules.chunk_run
+        && !beside
+        && left.chunks >= 2
+        && plan_chunk_run(rules, left, (true, false), stated, observed, hold_left) < 2
+}
+
 /// The entries of a drafter's verify width table: one a live request, one to eight
 /// ([`tenta_execution_artifact::DSPINE_VERIFY_SEATS`]).
 pub const DRAFTER_VERIFY_TABLE: usize = tenta_execution_artifact::DSPINE_VERIFY_SEATS;
@@ -1591,8 +1614,8 @@ mod tests {
         StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
         decode_round_due, lane_cut, multi_token_runs, offer_stands, pack_mixed, pack_prompts,
         packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes,
-        prompt_fits, reads_picks, stated_prompt_cost, verify_calls, verify_gate_inputs,
-        verify_width,
+        prompt_fits, reads_picks, run_ends_the_slice, stated_prompt_cost, verify_calls,
+        verify_gate_inputs, verify_width,
     };
     use super::{CUT_FLOOR, pack_cut_prompts, packed_rows_while_decoders_wait};
     use std::time::{Duration, Instant};
@@ -2852,6 +2875,68 @@ mod tests {
             plan_chunk_run(&rules, last, (true, false), None, &fresh, hold),
             1
         );
+    }
+
+    /// **A lone 32K prompt's slice ends after its run where the hold left plans no second run** (ABI 72, the NVIDIA 3090
+    /// session's measure of 2026-12-12): 256-token chunks priced at 56 ms each, a run of eight leaves 52 ms of a 500 ms
+    /// hold, which runs no two chunks, so the slice ends rather than run the ninth chunk alone; with 120 ms left a run of
+    /// two still plans and the slice goes on; beside a decoder or a queued request, or with one chunk left, or with no
+    /// run rule, nothing changes.
+    ///
+    /// **Mutation.** `run_ends_the_slice` answering `false`, or dropping its `beside` clause: this fails.
+    #[test]
+    fn a_lone_32k_prompts_slice_ends_after_its_run_rather_than_run_one_chunk() {
+        let rules = BackendRules {
+            chunk_run: true,
+            ..BackendRules::UNBATCHED
+        };
+        let mut observed = ObservedCost::default();
+        for _ in 0..8 {
+            observed.observe(256, Duration::from_millis(56));
+        }
+        let left = PromptLeft {
+            chunks: 120,
+            tokens: 120 * 256,
+            grid: 256,
+            end: 32_768,
+        };
+        let short = Duration::from_millis(52);
+        assert_eq!(
+            plan_chunk_run(&rules, left, (true, false), None, &observed, short),
+            1,
+            "today's lone chunk"
+        );
+        assert!(run_ends_the_slice(
+            &rules, left, false, None, &observed, short
+        ));
+        assert!(!run_ends_the_slice(
+            &rules,
+            left,
+            false,
+            None,
+            &observed,
+            Duration::from_millis(120)
+        ));
+        assert!(!run_ends_the_slice(
+            &rules, left, true, None, &observed, short
+        ));
+        assert!(!run_ends_the_slice(
+            &BackendRules::UNBATCHED,
+            left,
+            false,
+            None,
+            &observed,
+            short
+        ));
+        let last = PromptLeft {
+            chunks: 1,
+            tokens: 256,
+            grid: 256,
+            end: 32_768,
+        };
+        assert!(!run_ends_the_slice(
+            &rules, last, false, None, &observed, short
+        ));
     }
 
     /// **A lone 32K prompt with nothing priced runs at most 2,048 tokens first** (ABI 72, the review of eda176125): no

@@ -2,7 +2,8 @@
 // File: tests/prompt_chunk_runs.rs
 // Description: ABI 72's prompt chunk run at the host: a lone prompt crosses as one word of its
 //              pinned chunks, its chunks and answer those of one chunk a word; a prompt beside a
-//              decoding seat stays one chunk a word; a stopped run's rest runs one chunk a word.
+//              decoding seat stays one chunk a word; a stopped run's rest runs one chunk a word; a lone
+//              prompt's slice ends after a run rather than run one chunk alone.
 // Example: cargo test -p tenta-serving prompt_chunk_runs
 // =============================================================================
 
@@ -238,4 +239,123 @@ fn a_run_ends_where_a_handle_at_its_own_end_stands() {
     assert_eq!(run.prefilled, one_a_word.prefilled);
     assert_eq!(run.wrote, one_a_word.wrote);
     assert_eq!(run.answers, one_a_word.answers);
+}
+
+/// Serves `prompts` over a packing executor that runs chunk runs on virtual time, each chunk `chunk` long, with prefill
+/// slices of `hold`; seat zero's script is `decodes` tokens long. Answers the runs, the one-chunk calls, the order of the
+/// steps with their virtual times and the answers.
+#[allow(clippy::type_complexity)]
+fn serve_timed(
+    prompts: &[usize],
+    (chunk, hold): (Duration, Duration),
+    decodes: usize,
+) -> (
+    Vec<Vec<(u32, u64, usize, bool)>>,
+    Vec<Vec<(u32, u64, usize, bool)>>,
+    Vec<(u32, bool, Duration)>,
+    Vec<Vec<u32>>,
+) {
+    let scripts: Vec<Vec<u32>> = (0..prompts.len().max(2))
+        .map(|seat| {
+            let steps = if seat == 0 { decodes } else { 6 };
+            (0..steps).map(|step| ((seat + step) % 2) as u32).collect()
+        })
+        .collect();
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .packing_prefill()
+        .running_chunks(None)
+        .pausing_prefill(chunk)
+        .pausing_decode(Duration::from_millis(1))
+        .on_virtual_time();
+    let mut world = ConcurrentWorld::over(steps).expect("a world");
+    world.serving.set_prefill_slice(hold);
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        chunk_run: true,
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    for (seat, words) in prompts.iter().enumerate() {
+        world
+            .seat(&prompt_of(*words))
+            .unwrap_or_else(|error| panic!("seat {seat}: {error:?}"));
+    }
+    drain(&mut world);
+    let mut answers = world.serving.take_answers();
+    answers.sort_by_key(|answer| answer.request().get());
+    let steps = world.steps.borrow();
+    let order = steps
+        .order
+        .iter()
+        .zip(&steps.order_times)
+        .map(|((slot, kind), at)| (*slot, matches!(kind, super::StepKind::Decode), *at))
+        .collect();
+    (
+        steps.chunk_run_calls.clone(),
+        steps.prefill_calls.clone(),
+        order,
+        answers
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect(),
+    )
+}
+
+/// **A lone long prompt's runs leave no chunk to cross alone** (ABI 72, the NVIDIA 3090 session's measure of 2026-12-12,
+/// [`tenta_schedule::planner::run_ends_the_slice`]): the fixture's window is 4K, so its 4K prompt cut at 128 stands for a
+/// 32K one cut at 256 (the planner's test holds that shape): each chunk 10 ms against a 165 ms hold, a slice runs
+/// sixteen chunks (the unpriced first run's 2,048 tokens) and leaves 5 ms, which ran the seventeenth chunk as a word of
+/// its own; now the slice ends there, so every chunk crosses inside a run and no one-chunk call is made.
+///
+/// **Mutation.** `run_ends_the_slice` answering `false`: a one-chunk call, and this fails.
+#[test]
+fn a_lone_long_prompts_runs_leave_no_chunk_to_cross_alone() {
+    let (runs, calls, _, answers) = serve_timed(
+        &[660],
+        (Duration::from_millis(10), Duration::from_millis(165)),
+        6,
+    );
+    assert!(calls.is_empty(), "one-chunk calls: {}", calls.len());
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs.iter().all(|run| run.len() >= 2));
+    let written: usize = runs.iter().flatten().map(|chunk| chunk.2).sum();
+    assert!(written >= 3_960, "{written} tokens in runs");
+    assert_eq!(answers.len(), 1);
+}
+
+/// **Beside a decoding seat the hold is today's** (ABI 72): a short prompt decoding while a 4K prompt is written, the
+/// long prompt crosses one chunk a word while the short one decodes, and between two of its decode steps the prompt
+/// spends no more than the hold and one chunk.
+#[test]
+fn beside_a_decoding_seat_the_hold_is_kept() {
+    let chunk = Duration::from_millis(10);
+    let hold = Duration::from_millis(165);
+    let (runs, _, order, _) = serve_timed(&[10, 660], (chunk, hold), 200);
+    let decodes: Vec<Duration> = order
+        .iter()
+        .filter(|(slot, decode, _)| *slot == 0 && *decode)
+        .map(|(_, _, at)| *at)
+        .collect();
+    assert!(decodes.len() >= 2, "{} decode steps", decodes.len());
+    let last_decode = *decodes.last().expect("a decode");
+    for pair in decodes.windows(2) {
+        let prompt: Duration = order
+            .iter()
+            .filter(|(slot, decode, at)| *slot == 1 && !*decode && *at > pair[0] && *at <= pair[1])
+            .map(|_| chunk)
+            .sum();
+        assert!(
+            prompt <= hold + chunk,
+            "{prompt:?} between two decode steps"
+        );
+    }
+    // no run while seat zero still decodes
+    let first_run = runs.first().map(|run| run[0].1);
+    let runs_before = order
+        .iter()
+        .filter(|(slot, decode, at)| *slot == 1 && !*decode && *at <= last_decode)
+        .count();
+    assert!(
+        first_run.is_none_or(|first| first as usize >= runs_before * 128),
+        "a run started at {first_run:?} while seat zero decoded"
+    );
 }

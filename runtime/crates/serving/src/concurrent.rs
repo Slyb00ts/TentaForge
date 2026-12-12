@@ -3328,6 +3328,29 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // for its every call and then start beside the slice's first finished prompts as decoders, one chunk a call;
         // handed back, they are seated into the next call and packed with the prompts already running
         let hand_back = !self.a_decoder_waits();
+        // **a run's slice ends rather than run one chunk alone** (ABI 72, [`tenta_schedule::planner::run_ends_the_slice`]):
+        // where what is left of the hold plans no second run, the next slice's run starts with that chunk
+        let ran_a_run = call.len() > 1 && call.iter().all(|(slot, _)| Some(*slot) == head);
+        if ran_a_run
+            && hand_back
+            && claimed
+                .head_remaining
+                .is_some_and(|remaining| remaining > 0)
+            && head
+                .and_then(|slot| self.seated.iter().find(|seat| seat.flight.slot() == slot))
+                .is_some_and(|seat| {
+                    tenta_schedule::planner::run_ends_the_slice(
+                        &self.rules,
+                        prompt_left(seat),
+                        self.seated.len() > 1 || self.queued > 0,
+                        self.rules.pass_cost.as_ref(),
+                        &slice.price,
+                        slice.hold.left(now),
+                    )
+                })
+        {
+            return SliceStep::Stop;
+        }
         match claimed.head_remaining {
             // The head's prompt has chunks left: the slice keeps writing it, after a decode round where one is due.
             Some(remaining) if remaining > 0 && (due || hand_back) => SliceStep::Pause(head),
