@@ -8044,7 +8044,7 @@ struct ChainedPass {
     folds: Vec<(usize, usize)>,
     failed: Option<(io::ErrorKind, String)>,
     /// **A pass that waits on the card for its side rows** (ABI 79): its rows' count while its turn to the host is
-    /// still held, `None` once [`ScheduleEngine::stage_side_rows_behind`] released it or for any other pass.
+    /// still held, `None` once [`ScheduleEngine::land_side_rows_behind`] released it or for any other pass.
     behind: Option<usize>,
 }
 
@@ -10059,12 +10059,16 @@ pub struct ScheduleEngine {
     prebuilding: bool,
     /// **Whether the chained pass being planned takes its side rows behind it** (ABI 79, `side-rows-behind`): its
     /// tokens are read on the card from the previous picks, its n-gram rows are not written at its submission, and a
-    /// turn to the host holds it before the first layer that reads them until [`Self::stage_side_rows_behind`]. Set
+    /// turn to the host holds it before the first layer that reads them until [`Self::land_side_rows_behind`]. Set
     /// only for the length of [`Self::decode_chained_submit`].
     behind_next: bool,
     /// **The turn signals of the passes that wait for their side rows** (ABI 79): registered user pages mapped into the
     /// card, a posted and a done signal a lane ([`turn_signals_at`]), allocated at the first such pass.
     turn_signals: Option<MemoryBuffer>,
+    /// **The lane whose turn a tensor group's chained pass armed while it is built** (ABI 79): set at the arm, taken
+    /// when the pass's record is kept (which releases it from then on), and let go by [`Self::let_go_armed_turn`]
+    /// wherever the build fails, so no rank's queue waits at a turn no record names.
+    armed_turn: Option<usize>,
     /// **The halves of a drafter's feed-forwards the first card of a pair holds** (TF-P02-095
     /// S12), and on the second card whether its drafter splits them with the first.
     drafter_mlp: Option<crate::kernels::dflash::DrafterMlpShard>,
@@ -12229,6 +12233,7 @@ impl ScheduleEngine {
             prebuilding: false,
             behind_next: false,
             turn_signals: None,
+            armed_turn: None,
             drafter_mlp: None,
             drafter_mlp_peer: false,
             kept_rank: None,
@@ -13638,11 +13643,14 @@ impl ScheduleEngine {
     ///
     /// No pass waiting for its side rows at the front of the chain, another count of keys than its rows, rows of
     /// another shape than the table's or missing a key: refused before anything is written.
-    pub(crate) fn stage_side_rows_behind(
-        &mut self,
+    ///
+    /// This is the admission, nothing written: the waiting pass's page and its rows decoded, so a tensor group admits
+    /// the rows on every rank before any rank's turn is let go; [`Self::land_side_rows_behind`] writes them.
+    pub(crate) fn admit_side_rows_behind(
+        &self,
         keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
         rows: &tenta_device::plugin::repr::StepSideRows,
-    ) -> io::Result<()> {
+    ) -> io::Result<(usize, Vec<f32>)> {
         let Some(stream) = self.stream.as_deref() else {
             return Err(refused(
                 io::ErrorKind::Unsupported,
@@ -13670,7 +13678,18 @@ impl ScheduleEngine {
                 ));
             }
         };
-        let decoded = decode_side_rows(rows, keys, width)?;
+        Ok((page, decode_side_rows(rows, keys, width)?))
+    }
+
+    /// **Writes rows [`Self::admit_side_rows_behind`] admitted and lets their pass go on past its turn.**
+    ///
+    /// # Errors
+    ///
+    /// A card without the stream's buffers, or a failed write of the turn page.
+    pub(crate) fn land_side_rows_behind(
+        &mut self,
+        (page, decoded): (usize, Vec<f32>),
+    ) -> io::Result<()> {
         self.working
             .stream
             .as_mut()
@@ -13686,6 +13705,42 @@ impl ScheduleEngine {
             pass.behind = None;
         }
         Ok(())
+    }
+
+    /// **Lets the oldest chained pass go on past its turn where its side rows never landed** (ABI 79): its turn lowered,
+    /// the pass still marked unstaged, so its collect fails it. Nothing for any other pass.
+    pub(crate) fn let_go_unstaged(&mut self) -> io::Result<()> {
+        match self.chained.front() {
+            Some(pass) if pass.behind.is_some() => {
+                let page = pass.page;
+                self.release_turn(page)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// **Lets go the turn a chained pass armed and kept no record of** ([`Self::armed_turn`]): the turns the runner
+    /// still holds for a segment not yet published dropped, the lane's done signal lowered. Nothing where no turn is
+    /// armed.
+    pub(crate) fn let_go_armed_turn(&mut self) -> io::Result<()> {
+        let Some(page) = self.armed_turn.take() else {
+            return Ok(());
+        };
+        self.runner.unlink();
+        self.release_turn(page)
+    }
+
+    /// **Lowers every lane's turn** (a broken tensor group, [`Self::tensor_break_up`]): any pass held at a turn, its
+    /// record kept or not, goes on, so no queue of the card waits on a host that will never stage its rows.
+    pub(crate) fn let_go_every_turn(&mut self) {
+        if let Err(error) = self.let_go_armed_turn() {
+            eprintln!("tenta-backend-amd break-up: an armed turn could not be let go: {error}");
+        }
+        for page in 0..SELECTION_PAGES {
+            if let Err(error) = self.release_turn(page) {
+                eprintln!("tenta-backend-amd break-up: turn {page} could not be let go: {error}");
+            }
+        }
     }
 
     /// **Arms lane `page`'s turn to the host** (ABI 79): both signals raised to one, the page allocated at the first
@@ -13738,7 +13793,7 @@ impl ScheduleEngine {
 
     /// **Submits a chained pass whose side rows land behind it** (ABI 79): shaped as every chained pass is
     /// ([`shape_chained`]), with a turn to the host before the first dispatch that reads the stream's n-gram rows; the
-    /// turn is armed here and released by [`Self::stage_side_rows_behind`] (or by the pass's collect).
+    /// turn is armed here and released by [`Self::land_side_rows_behind`] (or by the pass's collect).
     fn submit_behind(
         &mut self,
         plan: &mut Vec<Dispatch>,
@@ -13889,7 +13944,7 @@ impl ScheduleEngine {
         &self,
         index: usize,
         parts: &tenta_schedule::stream::StreamLayerParts,
-        mixer_y: (u64, usize),
+        mixer_y: (u64, usize, Option<(u64, u32, u32)>),
         routed: &tenta_schedule::mixed::RoutedLayer,
         buffers: routed::RoutedBufferAddresses,
         at: StreamFeedPlanes<'_>,
@@ -13917,6 +13972,7 @@ impl ScheduleEngine {
                 y: mixer_y.0,
                 y_slices: mixer_y.1,
                 y_slice: scratch.layout.mixer_slice,
+                received: mixer_y.2,
             }),
         )?;
         // the shared expert from the input's half form, into `projected`: its gate and up products cut by their shape
@@ -14067,6 +14123,7 @@ impl ScheduleEngine {
                 y: self.working.core.hidden.va(),
                 y_slices: 1,
                 y_slice: 0,
+                received: None,
             },
         ))
     }
@@ -17231,13 +17288,8 @@ impl ScheduleEngine {
         let rows = streams.len();
         // a tensor group chains on a connected pair in one process alone, over the exact exchange
         if self.tensor.is_some() {
-            // **a routed stream's group steps unchained** (ADR-0068 beside ADR-0049): its chained round would read its
-            // picks on the card and its side rows staged behind it on every rank, which no rank's pass waits for yet
-            if self.stream.is_some() {
-                return Some(
-                    "a routed stream's tensor group chains no greedy step in this version",
-                );
-            }
+            // (a routed stream's group chains too since the pair scaling series of 2026-12-12: a round that reads its
+            // picks on the card waits on every rank at its own turn to the host for its side rows, ABI 79)
             if let Some(reason) = self.tensor_chain_refusal() {
                 return Some(reason);
             }
@@ -17358,7 +17410,7 @@ impl ScheduleEngine {
     /// its seat; the records are read by [`Self::complete_chained`].
     ///
     /// **`behind`** (ABI 79): a side-reading model's pass whose side rows the host stages behind it
-    /// ([`Self::stage_side_rows_behind`]); its pass waits on the card before the first layer that reads them.
+    /// ([`Self::land_side_rows_behind`]); its pass waits on the card before the first layer that reads them.
     pub(crate) fn decode_chained_submit(
         &mut self,
         tokens: &[u32],
@@ -17415,6 +17467,15 @@ impl ScheduleEngine {
         self.behind_next = behind;
         let ran = self.chained_pass(tokens, streams);
         self.behind_next = false;
+        // **a build that failed after it armed its turn lets the turn go** (a group's rank, whose pass is published
+        // segment by segment): nothing would ever lower it, and the rank's queue would wait there for good
+        if ran.is_err()
+            && let Err(error) = self.let_go_armed_turn()
+        {
+            eprintln!(
+                "tenta-backend-amd chained pass: its armed turn could not be let go: {error}"
+            );
+        }
         self.chain_next = None;
         self.pick_streams.clear();
         self.sampled_streams.clear();
@@ -19897,10 +19958,10 @@ impl ScheduleEngine {
         // **The layers this pass runs** (ABI 80): every one, or a cut prompt pass's segment
         let segment = std::mem::take(&mut self.segment_next);
         let segment_began = Instant::now();
-        if behind && (chain.is_none() || self.tensor.is_some() || self.stream.is_none()) {
+        if behind && (chain.is_none() || self.stream.is_none()) {
             return Err(refused(
                 io::ErrorKind::ResourceBusy,
-                "only one card's chained pass of a side-reading model takes its side rows behind it",
+                "only a chained pass of a side-reading model takes its side rows behind it",
             ));
         }
         if prebuilding && (chain.is_none() || self.tensor.is_some()) {
@@ -20710,6 +20771,19 @@ impl ScheduleEngine {
         if verify.is_some() {
             crate::kernels::round_clock::mark("pass.met", 0);
         }
+        // **a tensor group's chained pass that takes its side rows behind it** (ABI 79) waits at a turn to the host in
+        // the segment that first reads its n-gram rows, each rank at its own turn
+        if let (true, Some(next), Some(step), Some(scratch)) = (
+            behind,
+            chain.as_ref(),
+            tensor.as_mut(),
+            self.working.stream.as_ref(),
+        ) {
+            let reads = scratch.at(scratch.layout.ngram_in);
+            let signals = self.arm_turn(next.page)?;
+            self.armed_turn = Some(next.page);
+            step.turn_before_reading(reads, signals);
+        }
         if let Some(step) = tensor.as_mut() {
             step.live = real;
             step.fp8_rows = fp8_rows;
@@ -21176,7 +21250,7 @@ impl ScheduleEngine {
             let streamed = self.stream.as_deref().map(|parts| &parts.layers[index]);
             // **A stream layer's mixer output**, where its write reads it: `hidden`, or the stream's mixer planes of a
             // cut contraction (`stream_mixer_output`), and their slices
-            let mut mixer_y = (work.core.hidden.va(), 1_usize);
+            let mut mixer_y = (work.core.hidden.va(), 1_usize, None);
             let attn_norm_published = streamed.is_none()
                 && index > 0
                 && publishes(&self.layers[index - 1].ffn_down, count);
@@ -22506,7 +22580,7 @@ impl ScheduleEngine {
                             published_post,
                         );
                         crate::kernels::product::slice_contraction(&mut product, y_shift, y_slice);
-                        mixer_y = (y_at, 1 << y_shift);
+                        mixer_y = (y_at, 1 << y_shift, None);
                         // a group past a pair splits this projection by its contraction (its key
                         // heads' columns), so one card cuts it into its canonical pieces as well
                         // (ADR-0049 S24-3)
@@ -23048,16 +23122,25 @@ impl ScheduleEngine {
                         reached_card = true;
                         // **a stream layer's mixer output stands alone in `hidden`** (the stream write reads it): the
                         // row the last block's output stood in is cleared, the residual the group's partials add to
-                        if streamed.is_some() {
-                            if let Err(error) = step.clear_from_zeros(
+                        // (a one-shot pair's sum is added by the feed-forward's read norm instead: `fold_next_into_stream`)
+                        let folds_into_the_read = streamed.is_some()
+                            && segment.is_none()
+                            && layer.routed.is_some()
+                            && work.routed.is_some();
+                        if folds_into_the_read {
+                            step.fold_next_into_stream(count * shape.hidden * 4);
+                        } else if streamed.is_some()
+                            && let Err(error) = step.clear_from_zeros(
                                 &mut plan,
                                 work.core.hidden.va(),
                                 count * shape.hidden * 4,
-                            ) {
-                                settle_folds(&mut self.state_positions, &folds, false);
-                                return Err(error);
-                            }
-                            mixer_y = (work.core.hidden.va(), 1);
+                            )
+                        {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                            return Err(error);
+                        }
+                        if streamed.is_some() {
+                            mixer_y = (work.core.hidden.va(), 1, None);
                         }
                         if let Err(error) = step.mixer_out(
                             &mut self.runner,
@@ -23073,6 +23156,9 @@ impl ScheduleEngine {
                         ) {
                             settle_folds(&mut self.state_positions, &folds, false);
                             return Err(error);
+                        }
+                        if let Some((own, (received, forms))) = step.take_folded() {
+                            mixer_y = (own, 1, Some((received, forms, real as u32)));
                         }
                         // the all-reduce added the contribution to the stream itself
                         fused = true;
@@ -23098,7 +23184,7 @@ impl ScheduleEngine {
                             published_post,
                         );
                         crate::kernels::product::slice_contraction(&mut product, y_shift, y_slice);
-                        mixer_y = (y_at, 1 << y_shift);
+                        mixer_y = (y_at, 1 << y_shift, None);
                         // the sum a tensor-parallel group cuts between its cards' heads, cut here
                         // into its canonical pieces too, so one card answers what the pair and the
                         // groups of four and eight answer (TF-P02-095 S9, ADR-0049 S24-3)
@@ -23217,11 +23303,20 @@ impl ScheduleEngine {
                     },
                 );
                 match feed {
-                    Ok((feed, write)) => {
+                    Ok((feed, mut write)) => {
                         plan.extend(feed);
-                        pending_write = Some(write);
                         if let Some(step) = tensor.as_mut() {
                             reached_card = true;
+                            // **the sum left to the next read's norm** where one reads it next in this pass: not the
+                            // n-gram layer's own write, nor a cut pass's carried write
+                            if segment.is_none()
+                                && self
+                                    .stream
+                                    .as_deref()
+                                    .is_none_or(|stream| stream.ngram.layer != index + 1)
+                            {
+                                step.fold_next_into_stream(count * shape.hidden * 4);
+                            }
                             if let Err(error) = step.stream_sum(
                                 &mut self.runner,
                                 &mut plan,
@@ -23233,7 +23328,12 @@ impl ScheduleEngine {
                                 settle_folds(&mut self.state_positions, &folds, false);
                                 return Err(error);
                             }
+                            if let Some((own, (received, forms))) = step.take_folded() {
+                                write.y = own;
+                                write.received = Some((received, forms, real as u32));
+                            }
                         }
+                        pending_write = Some(write);
                     }
                     Err(error) => {
                         if reached_card {
@@ -24136,6 +24236,8 @@ impl ScheduleEngine {
                 behind: behind.then_some(real),
             });
             self.chain_page = (next.page + 1) % SELECTION_PAGES;
+            // the pass's record holds its turn from here: its stage or its collect lets it go
+            self.armed_turn = None;
             return Ok(Vec::new());
         }
         if let Some(submitted) = deferred_plan {
@@ -25048,6 +25150,64 @@ pub(crate) mod tests {
     ///
     /// **Mutation.** Clear the seats at the top of `run_chunk_ending`, or call
     /// `clear_carried_states_of(&starting)` from `decode_batch_dispatch` again: this fails.
+    /// **A chained pass's turn armed on a group's rank is never left with no owner** (ABI 79 on a tensor group, the
+    /// review of 2026-12-12): armed in `run_chunk_ending` after the meeting, it is handed to the pass's record only at
+    /// the record's push; every failed build lets it go in `decode_chained_submit` before its answer, and a broken
+    /// group lowers every lane's turn before its bank.
+    ///
+    /// **Mutation.** Drop the `let_go_armed_turn` of a failed `chained_pass`, hand the turn over before the record is
+    /// pushed, or lower the bank before the turns in `tensor_break_up`: this fails.
+    #[test]
+    fn a_chained_pass_lets_its_armed_turn_go_wherever_its_build_fails() {
+        let source = code_without_comments(include_str!("schedule.rs"));
+        let pass = &source[source.find("    fn run_chunk_ending(").expect("the pass")..];
+        let pass = &pass[..pass.find("\n    }\n").expect("the pass's end")];
+        let armed = pass
+            .find("self.armed_turn = Some(next.page)")
+            .expect("the group's pass arms its turn");
+        let handed = pass
+            .find("self.armed_turn = None")
+            .expect("the record takes the turn");
+        let pushed = pass
+            .find("self.chained.push_back(ChainedPass")
+            .expect("the record is kept");
+        assert!(
+            armed < pushed && pushed < handed,
+            "the turn is handed over before its record is kept"
+        );
+        assert_eq!(
+            pass.matches("armed_turn").count(),
+            2,
+            "the pass hands its turn over once"
+        );
+        let submit = &source[source
+            .find("fn decode_chained_submit(")
+            .expect("the submit")..];
+        let submit = &submit[..submit.find("\n    }\n").expect("the submit's end")];
+        let ran = submit
+            .find("self.chained_pass(tokens, streams)")
+            .expect("the build");
+        let let_go = submit
+            .find("ran.is_err()")
+            .and_then(|at| {
+                submit[at..]
+                    .find("self.let_go_armed_turn()")
+                    .map(|to| at + to)
+            })
+            .expect("a failed build lets its armed turn go");
+        let answered = submit.find("match ran").expect("the answer");
+        assert!(ran < let_go && let_go < answered);
+        let tensor = code_without_comments(include_str!("schedule/tensor.rs"));
+        let break_up = &tensor[tensor
+            .find("pub fn tensor_break_up(")
+            .expect("the break-up")..];
+        let turns = break_up
+            .find("self.let_go_every_turn()")
+            .expect("a break-up lowers every turn");
+        let bank = break_up.find("release_bank(").expect("the bank");
+        assert!(turns < bank, "the turns are lowered before the bank");
+    }
+
     #[test]
     fn a_pass_clears_its_starting_seats_after_its_last_mapping_and_before_it_meets() {
         let source = code_without_comments(include_str!("schedule.rs"));

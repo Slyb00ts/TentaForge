@@ -1427,6 +1427,13 @@ fn complete_chained_on(
             "a chained round on an engine that chains none",
         )),
     };
+    // **a group's pass whose side rows never landed is let go on every rank before any rank waits** (ABI 79): a rank
+    // held at its turn would hold the others at their exchanges, so the first rank's wait could never end
+    for card in std::iter::once(&mut *engine).chain(stages.iter_mut()) {
+        if let ResidentEngine::Mixed(card) = card {
+            card.let_go_unstaged()?;
+        }
+    }
     let answered = complete(engine);
     let mut failed = answered.as_ref().err().map(|error| error.to_string());
     // **a Gemma 4 group's ranks pick on their own cards** (ABI 44 group 41), each `ChainIds` reading its own card's
@@ -1661,17 +1668,16 @@ impl LoadedModel {
         }
         // **a side-reading model's round that reads a pick on the card takes its side rows behind it** (ABI 79): its
         // tokens are not the host's yet, so its rows are staged by `stage_side_rows_behind` once the round before is
-        // collected; one card's engine only (a group's round runs the given-token road)
+        // collected; a tensor group's every rank waits at its own turn for them (the pair scaling series of 2026-12-12)
         let behind = matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.reads_side_rows())
             && asks.iter().any(|ask| ask.previous);
-        if behind && self.chains_on_the_group() {
-            return Err(AmdPluginRefusal::StepInFlight(
-                "a tensor group's side-reading round is given its tokens",
-            ));
-        }
         if self.chains_on_the_group() {
-            self.tensor_enqueue_chained(&tokens, &streams, &sources)?;
+            self.tensor_enqueue_chained(&tokens, &streams, &sources, behind)?;
             self.chained.start(key, word, planned, Ok(()));
+            if behind {
+                // every rank's pass waits at its turn until its rows are staged
+                self.chained.await_side_rows(key);
+            }
             return Ok(());
         }
         let submitted = match &mut self.engine {
@@ -2765,14 +2771,37 @@ impl LoadedModel {
                 "side rows behind a chained call that are not its rows",
             ));
         }
-        let ResidentEngine::Mixed(engine) = &mut self.engine else {
-            return Err(AmdPluginRefusal::StepRefused(
-                "side rows staged on a model whose step reads none".to_owned(),
-            ));
-        };
-        engine
-            .stage_side_rows_behind(&keys, rows)
-            .map_err(|error| device_refusal(&error))?;
+        // **every rank of a tensor group waits at its own turn** for the same rows: each rank admits them before any
+        // rank's are written or its turn let go, then each lands them, the first rank last (a rank that fails to land
+        // leaves the others' turns to the round's collect)
+        let ranks = if self.tensor { self.stages.len() } else { 0 };
+        let mut admitted = Vec::with_capacity(ranks + 1);
+        for engine in std::iter::once(&self.engine).chain(self.stages.iter().take(ranks)) {
+            let ResidentEngine::Mixed(engine) = engine else {
+                return Err(AmdPluginRefusal::StepRefused(
+                    "side rows staged on a model or a group rank whose step reads none".to_owned(),
+                ));
+            };
+            admitted.push(
+                engine
+                    .admit_side_rows_behind(&keys, rows)
+                    .map_err(|error| device_refusal(&error))?,
+            );
+        }
+        let mut admitted = admitted.into_iter();
+        let first = admitted.next();
+        for (stage, rows) in self.stages.iter_mut().zip(admitted) {
+            if let ResidentEngine::Mixed(engine) = stage {
+                engine
+                    .land_side_rows_behind(rows)
+                    .map_err(|error| device_refusal(&error))?;
+            }
+        }
+        if let (ResidentEngine::Mixed(engine), Some(rows)) = (&mut self.engine, first) {
+            engine
+                .land_side_rows_behind(rows)
+                .map_err(|error| device_refusal(&error))?;
+        }
         self.chained.mark_staged_behind(ticket);
         Ok(())
     }

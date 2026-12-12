@@ -2413,6 +2413,7 @@ impl LoadedModel {
         tokens: &[u32],
         streams: &[BatchStream],
         sources: &[u32],
+        behind: bool,
     ) -> AmdPluginResult<()> {
         use crate::kernels::schedule::ChainRefused;
         self.admit_unfenced()?;
@@ -2464,7 +2465,7 @@ impl LoadedModel {
                 std::iter::once(&mut self.engine).chain(self.stages.iter_mut()),
                 &rows,
                 &[],
-                |_, engine| match engine.decode_chained_submit(tokens, streams, sources, false) {
+                |_, engine| match engine.decode_chained_submit(tokens, streams, sources, behind) {
                     Ok(()) => Ok(()),
                     Err(ChainRefused::Refused(error) | ChainRefused::Failed(error)) => Err(error),
                 },
@@ -2477,7 +2478,7 @@ impl LoadedModel {
         let word = |engine: &mut ResidentEngine| -> io::Result<()> {
             match engine {
                 ResidentEngine::Mixed(engine) => {
-                    match engine.decode_chained_submit(tokens, streams, sources, false) {
+                    match engine.decode_chained_submit(tokens, streams, sources, behind) {
                         Ok(()) => Ok(()),
                         Err(ChainRefused::Refused(error)) => Err(io::Error::new(
                             io::ErrorKind::ResourceBusy,

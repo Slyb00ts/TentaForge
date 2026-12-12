@@ -1941,10 +1941,22 @@ impl DispatchRunner {
         completion: bool,
     ) -> io::Result<u64> {
         self.settle_behind(block, plan.len())?;
+        // **a segment's turns to the host** ([`Self::turn_to_host_after`], ABI 79 on a tensor group): taken by this
+        // segment, every turn before its last dispatch
+        let turns = std::mem::take(&mut self.turns);
         if plan.is_empty() || plan.len() > MAX_DISPATCHES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "an enqueued plan carries at least one dispatch and at most the arena holds",
+            ));
+        }
+        if turns
+            .last()
+            .is_some_and(|turn| turn.after + 1 >= plan.len())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a turn to the host after a segment's last dispatch",
             ));
         }
         let base = block
@@ -1997,7 +2009,8 @@ impl DispatchRunner {
         }
         let mut submitted = 0u64;
         let (stated, mut fences) = self.take_proof(plan);
-        let fresh_after: [usize; 0] = [];
+        let fresh_after: Vec<usize> = turns.iter().map(|turn| turn.after + 1).collect();
+        let mut next_turn = 0usize;
         for (index, dispatch) in plan.iter().enumerate() {
             let last = index + 1 == plan.len();
             let threads = dispatch.program.threads();
@@ -2032,6 +2045,12 @@ impl DispatchRunner {
             submitted = self.queue.publish_deferred(packet)?;
             if stamping {
                 self.note_stamp(dispatch);
+            }
+            while let Some(turn) = turns.get(next_turn).filter(|turn| turn.after == index) {
+                for barrier in turn.packets()? {
+                    submitted = self.queue.publish_barrier_deferred(barrier)?;
+                }
+                next_turn += 1;
             }
         }
         self.give_back_proof(stated, fences);

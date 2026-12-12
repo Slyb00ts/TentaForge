@@ -233,6 +233,11 @@ pub struct FusedWrite {
     /// The planes `y` is summed over in ascending order (one: `y` whole) and the elements between two.
     pub y_slices: u32,
     pub y_slice_stride: u32,
+    /// **A pair's received partial of `y`** (the pair scaling series of 2026-12-12), `None` for none: its address,
+    /// its forms (`kernel-forge`'s `stream::NORM_FOLD_ARGUMENT`: bit 0 this card's own `y` rounded to BF16, bit 1 the
+    /// received stored as BF16) and the real rows the exchange carried. The write adds `0 + (y + received)`, the
+    /// operands and the order of the all-reduce that summed the two into a cleared row.
+    pub received: Option<(u64, u32, u32)>,
 }
 
 impl StreamDispatch {
@@ -254,6 +259,20 @@ impl StreamDispatch {
             (0x78, Field::Word(write.y_slice_stride)),
         ]);
         self.arguments.extend(fields);
+        if let Some((received, forms, rows)) = write.received {
+            if write.y_slices > 1 {
+                return Err(invalid(
+                    "a pair's received partial is added to a `y` of one plane",
+                ));
+            }
+            self.arguments.extend(words(&[
+                (0x88, Field::Pointer(received)),
+                (0x90, Field::Word(forms)),
+                (0x94, Field::Word(rows)),
+            ]));
+        }
+        // in offset order (the norm's tile word at `0x80` stands before the fold's words)
+        self.arguments.sort_by_key(|&(offset, _)| offset);
         Ok(self)
     }
 

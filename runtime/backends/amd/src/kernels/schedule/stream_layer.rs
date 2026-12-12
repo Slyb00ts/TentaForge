@@ -672,6 +672,9 @@ pub(super) struct PendingWrite {
     /// The planes `y` is summed over (one: `y` whole) and the elements between two.
     pub(super) y_slices: usize,
     pub(super) y_slice: usize,
+    /// **A pair's received partial `y` is added to** (`y` then this card's own partial; the pair scaling series of
+    /// 2026-12-12), its forms and the real rows: [`FusedWrite::received`]. Only a read's norm adds it.
+    pub(super) received: Option<(u64, u32, u32)>,
 }
 
 /// **The gated read of `count` rows into `x`** (`hidden` `f32` a row): the two norms, `down`-and-inject, `silu`,
@@ -800,6 +803,7 @@ fn read_folding(
                 slice_stride: l.mix_slice as u32,
                 y_slices: write.y_slices as u32,
                 y_slice_stride: write.y_slice as u32,
+                received: write.received,
             }),
             None => Ok(dispatch),
         })
@@ -914,7 +918,7 @@ pub(super) fn write(scratch: &StreamScratch, pending: PendingWrite) -> io::Resul
         ..
     } = pending;
     let l = scratch.layout;
-    if y_slices > 1 {
+    if y_slices > 1 || pending.received.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a stream write of a cut `y` dispatched without a norm to add its planes",

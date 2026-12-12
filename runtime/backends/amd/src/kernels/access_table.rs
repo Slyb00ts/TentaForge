@@ -344,11 +344,11 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
     (
         "stream_norm_gfx1201_v1.s",
         Roles {
-            reads: 0x0000413083fc,
+            reads: 0x000c413083fc,
             writes: 0x0000000f8f8f,
             scalar_reads: 0x000016c08080,
             atomics: 0x000000000000,
-            indexed: 0x0000413c8cf0,
+            indexed: 0x000c413c8cf0,
             untracked: false,
         },
     ),

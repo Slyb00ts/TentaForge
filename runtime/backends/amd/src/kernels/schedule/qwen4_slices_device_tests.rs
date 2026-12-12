@@ -503,6 +503,7 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
                     slice_stride: stride as u32,
                     y_slices: y_slices as u32,
                     y_slice_stride: y_plane as u32,
+                    received: None,
                 })
                 .expect("the fused write")
             } else {
@@ -1090,4 +1091,249 @@ fn qwen4_the_shared_expert_folds_answer_the_unfolded_bits() {
             "qwen4-shared-folds {kind:?} slices={slices} activation_equal=true gate_equal=true"
         );
     }
+}
+
+/// **A pair's sum left to the read's norm answers the cleared row's all-reduce** (the pair scaling series of
+/// 2026-12-12): the norm's fused write over this card's partial with the received one added in its forms, against the
+/// exchange's own add (`AddAdd` of the two leaves into a cleared row) and the same norm over that row, `f32` and BF16
+/// leaves, one row and sixteen, every row real and five of sixteen padding; with negative zeros, an infinity and a
+/// subnormal among the leaves. The stream the norm leaves and its normed rows and quarter rows are compared over the
+/// whole pass (a padding row reads the cleared row's `+0` on both roads).
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_a_pairs_sum_folded_into_the_read_answers_the_cleared_rows_sum() {
+    use crate::kernels::program::{Dispatch, Program};
+    use crate::kernels::qwen::{OPERAND_B_SHIFT, OPERAND_ROUNDED, OPERAND_STORED};
+    use crate::kernels::stream::{FusedWrite, NormStrides, Quartered, norm};
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let width = BRANCHES * HIDDEN;
+    let columns = ROWS;
+    let weight: Vec<f32> = (0..width)
+        .map(|index| 1.0 + unit(53, index) * 0.5)
+        .collect();
+    let weight = device(&mut runner, &floats(&weight));
+    let strides = NormStrides {
+        row: width,
+        group: HIDDEN,
+    };
+    let special = |index: usize, value: f32| match index % 997 {
+        3 => -0.0,
+        5 => 0.0,
+        7 => f32::from_bits(0x0000_0123),
+        11 => 3.0e38,
+        13 if index.is_multiple_of(2) => f32::INFINITY,
+        _ => value,
+    };
+    for (count, real, bf16) in [
+        (1_usize, 1_usize, false),
+        (1, 1, true),
+        (16, 16, false),
+        (16, 16, true),
+        (16, 11, true),
+    ] {
+        let slices = 16;
+        let stride = MOST * columns;
+        let stream: Vec<f32> = (0..count * width).map(|index| unit(59, index)).collect();
+        let own: Vec<f32> = (0..count * HIDDEN)
+            .map(|index| special(index, unit(61, index) * 4.0))
+            .collect();
+        let received: Vec<f32> = (0..count * HIDDEN)
+            .map(|index| special(index + 2, unit(67, index) * 4.0))
+            .collect();
+        let received_bytes: Vec<u8> = if bf16 {
+            received
+                .iter()
+                .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        } else {
+            floats(&received)
+        };
+        let mix: Vec<f32> = (0..slices * stride)
+            .map(|index| unit(71, index) * 3.0)
+            .collect();
+        let (own, received, mix) = (
+            device(&mut runner, &floats(&own)),
+            device(&mut runner, &received_bytes),
+            device(&mut runner, &floats(&mix)),
+        );
+        let leaves = if bf16 {
+            OPERAND_ROUNDED | (OPERAND_STORED << OPERAND_B_SHIFT)
+        } else {
+            0
+        };
+        let run = |runner: &mut DispatchRunner, folded: bool| {
+            let rows = device(runner, &floats(&stream));
+            let cleared = device(runner, &floats(&vec![0.0; count * HIDDEN]));
+            let normed = runner
+                .allocate_device((count * width * 4) as u64)
+                .expect("normed");
+            let quarter = runner
+                .allocate_device((count * width * 4) as u64)
+                .expect("quarter");
+            let mut plan = Vec::new();
+            if !folded {
+                plan.push(Dispatch {
+                    program: Program::Elementwise,
+                    barrier: true,
+                    workgroups: (real * HIDDEN).div_ceil(256) as u32,
+                    arguments: super::tensor::exchange_sum_arguments(
+                        cleared.va(),
+                        own.va(),
+                        received.va(),
+                        real * HIDDEN,
+                        (0, leaves),
+                    ),
+                });
+            }
+            let read = norm(
+                normed.va(),
+                rows.va(),
+                weight.va(),
+                HIDDEN,
+                BRANCHES,
+                count,
+                strides,
+                strides,
+                BRANCHES,
+                1e-6,
+                Some(Quartered {
+                    rows: quarter.va(),
+                    half: None,
+                    tile: false,
+                }),
+            )
+            .expect("the norm")
+            .with_write(FusedWrite {
+                y: Operand::new(if folded { own.va() } else { cleared.va() }, HIDDEN),
+                inputs: Operand::new(mix.va(), columns),
+                first: RANK as u32,
+                slices: slices as u32,
+                slice_stride: stride as u32,
+                y_slices: 1,
+                y_slice_stride: 0,
+                received: folded.then(|| (received.va(), if bf16 { 0b11 } else { 0 }, real as u32)),
+            })
+            .expect("the fused write");
+            plan.push(read.mixed().expect("the norm in the mixed buffer"));
+            runner.submit(&plan).expect("the read runs");
+            let mut answer = rows.read_f32(0, count * width).expect("read");
+            answer.extend(normed.read_f32(0, count * width).expect("read"));
+            answer.extend(quarter.read_f32(0, count * width).expect("read"));
+            answer
+        };
+        let folded = run(&mut runner, true);
+        let plain = run(&mut runner, false);
+        let differing: Vec<usize> = folded
+            .iter()
+            .zip(&plain)
+            .enumerate()
+            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+            .map(|(at, _)| at)
+            .take(8)
+            .collect();
+        assert!(
+            differing.is_empty(),
+            "{count} rows ({real} real), BF16 {bf16}: the folded read differs at {differing:?}"
+        );
+        println!("qwen4-folded read rows={count} real={real} bf16={bf16} differing=0");
+    }
+}
+
+/// `value` rounded to BF16, nearest even, as the exchange's `round` does (a NaN the quiet NaN).
+fn bf16_of(value: f32) -> u16 {
+    if value.is_nan() {
+        return 0x7fc0;
+    }
+    let bits = value.to_bits();
+    (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
+
+/// **Every `Q8_0` product mirrors its real rows into a pair's peer** (the pair scaling series of 2026-12-12,
+/// `schedule::tensor::mirror_partial`; Qwen4's attention and mixer output products): the one-row form, the sixteen-
+/// and thirty-two-token tiles and the wide tile, at real rows below the pass's width, under the exact and the BF16
+/// exchange: the product's own rows are the bits of the same pass unmirrored, and the mirror holds those rows (`f32`,
+/// or each rounded to BF16 two bytes a value) for the real tokens and the sentinel past them.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_every_q8_0_product_mirrors_its_real_rows() {
+    const SENTINEL: u8 = 0xa5;
+    const OUT_ROWS: usize = 2_048;
+    const IN_COLUMNS: usize = 2_048;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let weights = shaped(Kind::Q8, 0x51, OUT_ROWS, OUT_ROWS, IN_COLUMNS);
+    let weight_buffer = device(&mut runner, &weights.bytes);
+    let base = weight_buffer.va();
+    let rows: Vec<f32> = (0..MOST * IN_COLUMNS)
+        .map(|index| unit(73, index) * 2.0)
+        .collect();
+    let activations = device(&mut runner, &floats(&rows));
+    let mut total = 0_usize;
+    for (tokens, real) in [
+        (1_usize, 1_usize),
+        (16, 5),
+        (32, 29),
+        (64, 64),
+        (256, 200),
+        (256, 256),
+    ] {
+        let half_rows = runner
+            .allocate_device((tokens.max(16) * IN_COLUMNS * 2) as u64)
+            .expect("the half rows");
+        runner
+            .submit(&[half(half_rows.va(), activations.va(), IN_COLUMNS, tokens)])
+            .expect("the half rows are written");
+        let count = tokens.max(16) * OUT_ROWS;
+        let plain = device(&mut runner, &vec![SENTINEL; count * 4]);
+        let unmirrored = gemm(&weights.plane, plain.va(), half_rows.va(), base, tokens);
+        runner
+            .submit(std::slice::from_ref(&unmirrored))
+            .expect("the pass runs");
+        let mut want = vec![0_u8; count * 4];
+        plain.read(0, &mut want).expect("read");
+        for bf16 in [false, true] {
+            let own = device(&mut runner, &vec![SENTINEL; count * 4]);
+            let mirror = device(&mut runner, &vec![SENTINEL; count * 4]);
+            let mut mirrored = [gemm(&weights.plane, own.va(), half_rows.va(), base, tokens)];
+            assert!(
+                super::tensor::mirror_partial(
+                    &mut mirrored,
+                    own.va(),
+                    mirror.va(),
+                    real,
+                    None,
+                    bf16
+                )
+                .is_some(),
+                "{:?} mirrors",
+                mirrored[0].program
+            );
+            runner.submit(&mirrored).expect("the pass runs");
+            let mut got = vec![0_u8; count * 4];
+            own.read(0, &mut got).expect("read");
+            let mut mirror_got = vec![0_u8; count * 4];
+            mirror.read(0, &mut mirror_got).expect("read");
+            let mut expected = vec![SENTINEL; count * 4];
+            let kept = &want[..real * OUT_ROWS * 4];
+            if bf16 {
+                for (at, value) in kept.chunks(4).enumerate() {
+                    let value = f32::from_le_bytes(value.try_into().expect("a word"));
+                    expected[2 * at..2 * at + 2].copy_from_slice(&bf16_of(value).to_le_bytes());
+                }
+            } else {
+                expected[..kept.len()].copy_from_slice(kept);
+            }
+            let own_differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            let mirror_differing = mirror_got
+                .iter()
+                .zip(&expected)
+                .filter(|(a, b)| a != b)
+                .count();
+            println!(
+                "q8_0_mirror program={:?} tokens={tokens} real={real} bf16={bf16} own_differing={own_differing} mirror_differing={mirror_differing}",
+                mirrored[0].program
+            );
+            total += own_differing + mirror_differing;
+        }
+    }
+    assert_eq!(total, 0, "every byte of every output and every mirror");
 }

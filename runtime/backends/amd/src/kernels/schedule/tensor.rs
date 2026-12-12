@@ -870,6 +870,16 @@ pub(super) struct TensorStep {
     /// **The exchanges a streamed pass has cut**, `None` for a pass that streams nothing: each is cut
     /// once a pass, so a handoff the copy queue waits on is lowered by its attention's segment alone.
     ring_cuts: Option<Vec<bool>>,
+    /// **The next all-reduce's sum asked of the stream's next norm** (the pair scaling series of 2026-12-12): the bytes
+    /// of the residual row a sum the norm cannot take clears first ([`Self::fold_next_into_stream`]).
+    fold_next: Option<usize>,
+    /// **What the last all-reduce left the stream's norm to add**: the received partial and its forms (bit 0 this
+    /// card's own rounded, bit 1 the received stored as BF16), this card's own in [`Self::stream_partial`].
+    folded: Option<(u64, u32)>,
+    /// **A chained pass's turn to the host before it reads its side rows** (ABI 79 on a tensor group): the address its
+    /// first reading dispatch names, and the turn's posted and done signals, placed in the segment holding that
+    /// dispatch ([`Self::turn_before_reading`]).
+    turn: Option<(u64, u64, u64)>,
 }
 
 /// **The sum an all-reduce ended with**, as the dispatch that adds it and where that dispatch stands in
@@ -2769,6 +2779,8 @@ impl ScheduleEngine {
     /// **Breaks this card's meeting with the other and releases the signals the other waits on**, so
     /// that a card that failed a pass does not leave the other's queue stopped at a gate for good.
     pub fn tensor_break_up(&mut self) {
+        // **every turn to the host lowered first** (ABI 79): a rank held at a turn its rows will never reach goes on
+        self.let_go_every_turn();
         if let Some(state) = self.tensor.as_mut() {
             // every page of the bank, a chained pass's included (ABI 44 group 41)
             crate::kernels::group::release_bank(
@@ -3021,6 +3033,9 @@ impl ScheduleEngine {
             heads: state.heads.clone(),
             attention: state.attention.clone(),
             pending: None,
+            fold_next: None,
+            folded: None,
+            turn: None,
             head: state
                 .head
                 .as_ref()
@@ -3240,6 +3255,7 @@ impl TensorStep {
         exchange: usize,
     ) -> io::Result<()> {
         self.shape_segment(plan)?;
+        self.place_turn(runner, plan)?;
         let (gate, handoff) = (
             self.pending_gate.take(),
             Some(self.map.out_signals[exchange]),
@@ -3510,8 +3526,59 @@ impl TensorStep {
         count: usize,
         real: usize,
     ) -> io::Result<()> {
-        self.clear_from_zeros(plan, hidden, count * width * 4)?;
+        if self.fold_next.is_none() {
+            self.clear_from_zeros(plan, hidden, count * width * 4)?;
+        }
         self.all_reduce(runner, plan, index * EXCHANGES + 1, hidden, width, real)
+    }
+
+    /// **Holds this chained pass at a turn to the host before its first dispatch reading `reads`** (ABI 79,
+    /// `side-rows-behind` on a tensor group): every rank's pass waits there until the host has staged its side rows and
+    /// lowered `done` ([`ScheduleEngine::land_side_rows_behind`] on each rank).
+    pub(super) fn turn_before_reading(&mut self, reads: u64, (posted, done): (u64, u64)) {
+        self.turn = Some((reads, posted, done));
+    }
+
+    /// **Places the pass's turn to the host in `plan`, the segment about to be published**, where it holds the first
+    /// dispatch naming the turn's address: after the dispatch before it. Nothing where no turn waits or the segment
+    /// does not name the address. A dispatch that only wrote the address would be held too, never let past: no
+    /// dispatch of a pass whose rows land behind it writes them (the host stages them), so the first that names them
+    /// reads them.
+    fn place_turn(&mut self, runner: &mut DispatchRunner, plan: &[Dispatch]) -> io::Result<()> {
+        let Some((reads, posted, done)) = self.turn else {
+            return Ok(());
+        };
+        let Some(first) = plan
+            .iter()
+            .position(|dispatch| dispatch.arguments.iter().any(|(_, value)| *value == reads))
+        else {
+            return Ok(());
+        };
+        if first == 0 {
+            return Err(refused_input(
+                "a turn to the host before a segment's first dispatch",
+            ));
+        }
+        runner.turn_to_host_after(first - 1, posted, done)?;
+        self.turn = None;
+        Ok(())
+    }
+
+    /// **Asks the next all-reduce to leave its sum to the stream's next norm** (the pair scaling series of
+    /// 2026-12-12, the mixed engine's [`Self::fold_sum`] on the routed stream's road): a one-shot pair cuts the
+    /// exchange and adds nothing, and the norm that writes the block into the stream adds `0 + (own + received)`
+    /// itself ([`Self::take_folded`]); any other exchange clears the residual row of `bytes` and sums into it as
+    /// before. The residual is not cleared by the caller.
+    pub(super) fn fold_next_into_stream(&mut self, bytes: usize) {
+        self.fold_next = Some(bytes);
+    }
+
+    /// **The partials the last all-reduce left to the stream's norm**: this card's own and the received one with its
+    /// forms, `None` where the exchange summed into the residual.
+    pub(super) fn take_folded(&mut self) -> Option<(u64, (u64, u32))> {
+        self.folded
+            .take()
+            .map(|(received, forms)| (self.partial, (received, forms)))
     }
 
     /// **The token maxima of a row-parallel FP8 product's input, gathered on every card**
@@ -3680,6 +3747,8 @@ impl TensorStep {
     ) -> io::Result<()> {
         let count = real * hidden;
         let pair = self.map.group().ranks() == 2;
+        let fold = self.fold_next.take();
+        self.folded = None;
         // **The BF16 exchange** (TF-P02-104), except for the 256-token product the FP8 prompt mode
         // rewrites into its W4A8 product (`w4a8_rewrite`), whose exchange is that mode's own
         let rewritten = !self.w4a8.is_empty()
@@ -3704,6 +3773,9 @@ impl TensorStep {
         if self.algorithm == ExchangeAlgorithm::TwoShot
             && let (Some(first), Some(two)) = (self.gathers, TwoShot::of(self.map.group(), count)?)
         {
+            if let Some(bytes) = fold {
+                self.clear_from_zeros(plan, residual, bytes)?;
+            }
             return self.two_shot_reduce(
                 runner,
                 plan,
@@ -3754,6 +3826,16 @@ impl TensorStep {
             plan.extend(copy_list(&ranges));
         }
         self.cut(runner, plan, exchange)?;
+        if let Some(bytes) = fold {
+            // **a one-shot pair's sum left to the stream's norm**: one add of two leaves, `0 + (own + received)`
+            if pair && scales == 0 {
+                self.pending = None;
+                let forms = if bf16 { 0b11 } else { 0 };
+                self.folded = Some((self.map.slot_from[1 - self.rank][parity], forms));
+                return Ok(());
+            }
+            self.clear_from_zeros(plan, residual, bytes)?;
+        }
         self.tree_sum(
             plan,
             parity,
@@ -4125,6 +4207,12 @@ impl TensorStep {
         let gate = self.pending_gate.take();
         let mut last: Vec<Dispatch> = plan.to_vec();
         self.shape_segment(&mut last)?;
+        self.place_turn(runner, &last)?;
+        if self.turn.is_some() {
+            return Err(refused_input(
+                "a chained pass whose turn to the host no segment read",
+            ));
+        }
         let gate = match gate.as_ref() {
             Some(gate) => self.map.gate(gate)?,
             None => &[],
@@ -4280,7 +4368,7 @@ const fn folded_rows_word(rows: usize, compressed: u64) -> u64 {
 /// `AddAdd` (its operands' `forms` at [`crate::kernels::qwen::ELEMENTWISE_EXCHANGE_ARGUMENT`]
 /// under the BF16 exchange), or `AddAddCompressed` with the scales' offset there when the exchange
 /// is compressed.
-fn exchange_sum_arguments(
+pub(super) fn exchange_sum_arguments(
     residual: u64,
     left: u64,
     right: u64,
@@ -4457,6 +4545,9 @@ mod head_tests {
             attention: Vec::new(),
             head: None,
             pending: None,
+            fold_next: None,
+            folded: None,
+            turn: None,
             partial: 0x1000,
             zeros: 0,
             tree: 0,
@@ -5907,6 +5998,9 @@ mod tree_tests {
             attention: Vec::new(),
             head: None,
             pending: None,
+            fold_next: None,
+            folded: None,
+            turn: None,
             partial: partial(rank),
             zeros: 0,
             tree: scratch(rank),

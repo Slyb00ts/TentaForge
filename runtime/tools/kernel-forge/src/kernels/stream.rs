@@ -431,6 +431,13 @@ pub const TILE_HALF_ARGUMENT: usize = 0x60;
 /// [`TILE_HALF_ARGUMENT`].
 pub const NORM_TILE_HALF_ARGUMENT: usize = 0x80;
 
+/// **Where the norm reads a pair's received partial of `y`** (`0x88`, zero: none; the pair scaling series of
+/// 2026-12-12): the fused write's `y` is this card's partial and the received one is added to it as the pair's
+/// all-reduce added the two into a cleared row, `0 + (own + received)`. At `0x90` their forms (bit 0: this card's own
+/// rounded to BF16, bit 1: the received stored as BF16, two bytes a value at the element's index), at `0x94` the real
+/// rows the exchange carried (a row past them keeps its own partial alone: a padding row no seat reads).
+pub const NORM_FOLD_ARGUMENT: usize = 0x88;
+
 /// **The half form of one element in the products' sixteen-token tile**, `PrefillHalf`'s layout bit for bit: `v{value}`
 /// of row `s{row}` at column `v{column}` of rows `s{width}` wide, into `s[{base}:{base}+1]`. Token group `g = row / 16`
 /// takes `32 · width` bytes; inside it, a contraction step of 128 columns 4096 bytes, its eight runs of sixteen columns
@@ -535,6 +542,12 @@ pub fn norm() -> String {
     out.comment("s56: the quarter's half form is the products' tile (several rows) rather than one row's flat half");
     out.line(&format!(
         "s_load_dword s56, s[0:1], {NORM_TILE_HALF_ARGUMENT:#x}"
+    ));
+    out.comment(
+        "s[60:61] a pair's received partial of `y` (zero: none), s62 the forms, s63 the real rows",
+    );
+    out.line(&format!(
+        "s_load_dwordx4 s[60:63], s[0:1], {NORM_FOLD_ARGUMENT:#x}"
     ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s20, ttmp9");
@@ -645,6 +658,57 @@ pub fn norm() -> String {
     out.line("s_branch .Ln_y_slices");
     out.label(".Ln_y_summed");
     out.line("s_wait_loadcnt 0x0");
+    out.comment("**a pair's received partial added**, `0 + (own + received)` in the forms the all-reduce's add read");
+    out.line("s_cmp_eq_u64 s[60:61], 0");
+    out.line("s_cbranch_scc1 .Ln_unfolded");
+    out.line("s_cmp_ge_u32 s21, s63");
+    out.line("s_cbranch_scc0 .Ln_real_row");
+    out.comment(
+        "a padding row reads the cleared row's `+0`, as the exchange summed only the real rows",
+    );
+    each(&mut out, ".Ln_padding", &|out, i| {
+        out.line(&format!("v_mov_b32 v{}, 0", side(i)));
+    });
+    out.line("s_branch .Ln_unfolded");
+    out.label(".Ln_real_row");
+    out.line("s_bitcmp1_b32 s62, 0");
+    out.line("s_cbranch_scc0 .Ln_own_kept");
+    each(&mut out, ".Ln_own_round", &|out, i| {
+        round_bf16(out, slice(i), side(i));
+        out.line(&format!("v_mov_b32 v{}, v{}", side(i), slice(i)));
+    });
+    out.label(".Ln_own_kept");
+    out.line("s_bitcmp1_b32 s62, 1");
+    out.line("s_cbranch_scc0 .Ln_received_f32");
+    each(&mut out, ".Ln_received_bf16", &|out, i| {
+        out.line("v_add_u32 v21, s49, v3");
+        out.line("v_lshlrev_b32 v21, 1, v21");
+        out.line(&format!("global_load_u16 v{}, v21, s[60:61]", slice(i)));
+    });
+    out.line("s_wait_loadcnt 0x0");
+    each(&mut out, ".Ln_received_widened", &|out, i| {
+        out.line(&format!("v_lshlrev_b32 v{0}, 16, v{0}", slice(i)));
+    });
+    out.line("s_branch .Ln_received");
+    out.label(".Ln_received_f32");
+    each(&mut out, ".Ln_received_f32_load", &|out, i| {
+        out.line("v_add_u32 v21, s49, v3");
+        out.line("v_lshlrev_b32 v21, 2, v21");
+        out.line(&format!("global_load_dword v{}, v21, s[60:61]", slice(i)));
+    });
+    out.label(".Ln_received");
+    out.line("s_wait_loadcnt 0x0");
+    each(&mut out, ".Ln_fold", &|out, i| {
+        out.line(&format!(
+            "v_add_f32 v{}, v{}, v{}",
+            side(i),
+            side(i),
+            slice(i)
+        ));
+        out.comment("the cleared row's zero, as the add added it (a `-0` sum becomes `+0`)");
+        out.line(&format!("v_add_f32 v{0}, 0, v{0}", side(i)));
+    });
+    out.label(".Ln_unfolded");
     each(&mut out, ".Ln_write", &|out, i| {
         out.line(&format!("v_mul_f32 v23, v29, v{}", side(i)));
         out.line(&format!("v_add_f32 v{}, v{}, v23", held(i), held(i)));
