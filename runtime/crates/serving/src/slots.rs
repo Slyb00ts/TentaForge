@@ -402,8 +402,9 @@ pub fn ring_prompt_word<E>(
 }
 
 /// **The lanes each rank of a group of `ranks` lays its pool out by** (ADR-0069 amendment of 2026-12-05): a layered
-/// shape's (Gemma 4's) rank cut by the shared rule ([`tenta_tensor_parallel::residency::layered_rank_heads`] and
-/// [`tenta_tensor_parallel::residency::layered_rank_shape`]), its rows grouped by window
+/// shape's (Gemma 4's) pool shape by the shared rule a backend lays its pool by
+/// ([`tenta_tensor_parallel::residency::layered_pool_shape`]: a sliced group's the model's, a rank's own cut otherwise),
+/// its rows grouped by window
 /// ([`tenta_pool_runtime::KvRows::lanes`]); the model's own lanes for one card and for a shape of one width. A group's
 /// seats are counted in these, never in the model's (a rank's lanes may group otherwise than the model's, and counted in
 /// the model's a group would see more than its rank's pool). `None` for a shape that states no rows.
@@ -415,22 +416,15 @@ pub fn rank_lanes(
     shape: &tenta_core_types::ModelShape,
     ranks: usize,
 ) -> Result<Option<crate::execute::KvLanes>, tenta_tensor_parallel::residency::RankCutRefusal> {
-    use tenta_tensor_parallel::residency::{
-        RankCutRefusal, ShapeFacts, layered_rank_heads, layered_rank_shape,
-    };
+    use tenta_tensor_parallel::residency::{RankCutRefusal, layered_pool_shape};
     let lanes_of = |shape: &tenta_core_types::ModelShape| {
         tenta_pool_runtime::KvRows::of(shape).map(|rows| rows.lanes())
     };
     if ranks < 2 || shape.kv_layout.is_none() {
         return Ok(lanes_of(shape));
     }
-    let facts = ShapeFacts::of_dense(shape);
     let lanes = (0..ranks)
-        .map(|rank| {
-            layered_rank_heads(&facts, rank, ranks)
-                .and_then(|heads| layered_rank_shape(shape, &heads))
-                .map(|rank_shape| lanes_of(&rank_shape))
-        })
+        .map(|rank| layered_pool_shape(shape, rank, ranks).map(|pooled| lanes_of(&pooled)))
         .collect::<Result<Vec<_>, _>>()?;
     match lanes.split_first() {
         Some((first, rest)) if rest.iter().all(|other| other == first) => Ok(first.clone()),
@@ -973,6 +967,16 @@ mod tests {
         // block: its rank's rows, and so its lanes, are one card's; its table's block is twice as wide)
         for sliced in [e2b, twelve] {
             assert_eq!(lanes(sliced, 2), lanes(sliced, 1));
+        }
+        // (the 12B pair cuts its sliding layers by key heads but its full layers in two slices: its pool is still laid
+        // by the model's rows, the lanes its backend allocates, `residency::layered_pool_shape`)
+        let model_lanes = tenta_pool_runtime::KvRows::of(&twelve)
+            .expect("its rows")
+            .lanes();
+        for ranks in [2, 4, 8] {
+            if let Ok(Some(counted)) = rank_lanes(&twelve, ranks) {
+                assert_eq!(counted, model_lanes, "the 12B group of {ranks}");
+            }
         }
         assert_eq!(lanes(thirty_one, 2), lanes(thirty_one, 1));
         assert_eq!(lanes(thirty_one, 2).lanes().len(), 11);

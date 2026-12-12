@@ -74,6 +74,9 @@ pub(crate) struct NvidiaSeatPool {
     promised: Vec<usize>,
     /// The host store a streamed pool spills into ([`Self::add_store`]), `None` for a pool that never spills.
     store: Option<SpillRule>,
+    /// **The keep tail once more than one seat is promised** ([`Self::spill_keep`]): one prompt chunk's blocks and one
+    /// more, where the store rule's `keep` is a lone prompt's wide chunk run's; `None` where the two are one.
+    narrow_keep: Option<usize>,
     /// **Whether the pool's spills are the shared room road's** (`SeatPool::card_room_for` over one card's device, ADR-0069
     /// N1; [`Self::spill_on_the_card`]): its admissions try no spill and its steps never spill through
     /// [`Self::map_spilling`]. `false` for a tensor group's ranks, which spill on their own road until the group map.
@@ -232,6 +235,7 @@ impl NvidiaSeatPool {
             rewinds: false,
             promised: vec![0; seats],
             store: None,
+            narrow_keep: None,
             card_spills: false,
             poisoned: vec![false; seats],
             rings: RingMarks::new(seats),
@@ -565,14 +569,33 @@ impl NvidiaSeatPool {
     }
 
     /// The host store's spill rule, `None` without a store.
-    pub(crate) const fn spill_rule(&self) -> Option<SpillRule> {
-        self.store
+    pub(crate) fn spill_rule(&self) -> Option<SpillRule> {
+        self.store.map(|rule| SpillRule {
+            keep: self.spill_keep(),
+            ..rule
+        })
     }
 
-    /// The blocks a seat that spills keeps on the card (the blocks its widest step writes and one more), zero without a
-    /// store.
+    /// **The blocks a seat that spills keeps on the card** (the blocks its widest step writes and one more), zero without a
+    /// store. **A lone prompt's wide chunk run only for a lone seat** (ABI 72: the host runs a chunk run only for a lone
+    /// prompt): once more than one seat is promised every seat's step writes one prompt chunk at most, so the keep tail is
+    /// the narrow one ([`Self::narrow_keep_tail`]), and the room a second promise is weighed against holds two such tails
+    /// where it held two wide ones (the 3090's drafter-on own-2K: two 129-block tails against one 256-block extent served
+    /// the eight requests one at a time). A chunk run already admitted keeps the blocks it mapped.
     pub(crate) fn spill_keep(&self) -> usize {
-        self.store.map_or(0, |rule| rule.keep)
+        let Some(rule) = self.store else {
+            return 0;
+        };
+        match self.narrow_keep {
+            Some(narrow) if self.admitted() > 1 => narrow.min(rule.keep),
+            _ => rule.keep,
+        }
+    }
+
+    /// **The keep tail once more than one seat is promised** ([`Self::spill_keep`]): `blocks`, no more than the store
+    /// rule's.
+    pub(crate) fn narrow_keep_tail(&mut self, blocks: usize) {
+        self.narrow_keep = Some(blocks.max(1));
     }
 
     /// Stamps `seat` as mapped for a step now (the spill order's recency, least recently mapped first), every lane region
@@ -2233,6 +2256,36 @@ pub(crate) mod tests {
     /// without a store maps as before and refuses the dry card; the placement report's store figures follow the store
     /// (4 slots, 2 after the spill, 4 after the release, none without a store) and nothing is leaving. **Mutation.** Spill the other seat's blocks or the written
     /// one, let a spill change `pool_blocks`, or skip the keep rule: this fails.
+    /// **The keep tail is a lone prompt's wide one only while one seat is promised** (ABI 72: a chunk run is run only for a
+    /// lone prompt): a pool whose store keeps 9 blocks and whose narrow tail is 3 keeps 9 for one promised seat, 3 once a
+    /// second is promised (the spill rule answers it too), and 9 again once that one is released; a narrow tail past the
+    /// store's is the store's.
+    ///
+    /// **Mutation.** Keep the wide tail beside a second seat, or the narrow one for a lone seat: this fails.
+    #[test]
+    fn the_keep_tail_narrows_once_a_second_seat_is_promised() {
+        let mut pool = NvidiaSeatPool::new(2, 8 * BLOCK, 6, 1).expect("a pool");
+        pool.add_store(
+            4,
+            SpillRule {
+                keep: 9,
+                quantum: 2,
+            },
+        )
+        .expect("a store");
+        pool.narrow_keep_tail(3);
+        pool.reserve(0, BLOCK).expect("a promise");
+        assert_eq!(pool.spill_keep(), 9, "a lone seat keeps the wide tail");
+        pool.reserve(1, BLOCK).expect("a second promise");
+        assert_eq!(pool.spill_keep(), 3);
+        assert_eq!(pool.spill_rule().map(|rule| rule.keep), Some(3));
+        pool.reserve(1, 0).expect("a release");
+        assert_eq!(pool.spill_keep(), 9);
+        pool.narrow_keep_tail(20);
+        pool.reserve(1, BLOCK).expect("a second promise");
+        assert_eq!(pool.spill_keep(), 9, "never past the store's");
+    }
+
     #[test]
     fn a_seat_spills_its_own_oldest_blocks_and_the_capacity_counts_card_and_store() {
         let rule = SpillRule {

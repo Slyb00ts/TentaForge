@@ -2393,7 +2393,8 @@ impl HybridEngine {
                             // are whole SIMD rows (`gdn_prework_f32`, the two kernels' words), else the two launches
                             let (state_width, normed_heads) =
                                 (narrow(state, "state")?, narrow(2 * key_heads, "key heads")?);
-                            let mut fused_prework = true;
+                            // each run's own word: a run the fused launch took has its norms already
+                            let mut fused = vec![false; infos.len()];
                             let mut first_dispatch = true;
                             for (run, info) in infos.iter().enumerate() {
                                 let run_rows = narrow(info.count, "tokens")?;
@@ -2409,7 +2410,7 @@ impl HybridEngine {
                                     epsilon,
                                 )
                                 .ok();
-                                fused_prework &= prework.is_some();
+                                fused[run] = prework.is_some();
                                 let window_slot = place_slot(run, window)?;
                                 let (at, length) =
                                     (info.offset * channel_row, info.count * channel_row);
@@ -2432,7 +2433,9 @@ impl HybridEngine {
                                 });
                             }
                             let mut first_dispatch = true;
-                            for info in infos.iter().filter(|_| !fused_prework) {
+                            for (_, info) in
+                                infos.iter().enumerate().filter(|(run, _)| !fused[*run])
+                            {
                                 let l2 = L2NormShape::new(
                                     narrow(info.count * 2 * key_heads, "l2 rows")?,
                                     narrow(state, "state")?,

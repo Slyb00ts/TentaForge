@@ -39,7 +39,10 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
             .map_err(|error| refusal(format!("the admitted bytes' descriptor: {error}")))
     };
     let document = model.source().document();
-    let side = side_rows_of_document(document, descriptor()?)?;
+    // one mapping of the admitted files, shared by the table's reads and its warm-up, so the pages the warm-up touches
+    // are the ones the reads copy from
+    let mapped = std::sync::Arc::new(MappedBytes::of(descriptor()?));
+    let side = side_rows_of_document(document, std::sync::Arc::clone(&mapped))?;
     let (_, parts, rows) = table_of(document)?;
     let spans: Vec<(u64, u64)> = parts
         .iter()
@@ -56,7 +59,7 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
         available.map_or_else(|| "unread".to_owned(), |bytes| bytes.to_string())
     );
     if limit > 0 {
-        let warm = descriptor()?;
+        let warm = mapped;
         // a thread the system will not start leaves the table cold: its rows are read as they are asked for, nothing
         // else
         let _ = std::thread::Builder::new()
@@ -64,6 +67,86 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
             .spawn(move || warm_spans(&warm, &spans, limit));
     }
     Ok(Some(side))
+}
+
+/// **The admitted bytes read through read-only mappings of their files** (`tenta_device::plugin::ffi::FileMapping`): a
+/// stretch that lies in a file as it is ([`tenta_model_formats::FileStretch`]) is copied out of its file's mapping, every
+/// other byte read by the admitted bytes' own read, so a read answers the bytes a positional read answers. A table's
+/// row parts are then copies, where each was an `fstat` and a `pread` (Qwen4-35B-A3B's 8,192-token prompt, 131,072 rows
+/// of three parts through the file cache: 317 to 354 ms of system calls against 1.2 to 1.5 ms of copies from pages
+/// already touched, a C probe of the same reads on the M5 Max; `evidence/TF-P02-140/apple-side-rows-mapped-20261212.md`).
+/// The files' lengths are checked once a batch ([`PositionalRead::before_batch`]), not once a piece: a file whose length
+/// changed is refused at the next batch. Where a file maps nothing (Windows, a refusal) every read is the admitted
+/// bytes' own.
+pub struct MappedBytes {
+    bytes: tenta_model_formats::AdmittedBytes,
+    maps: Vec<tenta_device::plugin::ffi::FileMapping>,
+    stretches: Vec<tenta_model_formats::FileStretch>,
+}
+
+impl MappedBytes {
+    /// `bytes` read through mappings of every file they are read from, or through their own reads where any file maps
+    /// nothing (named on stderr once).
+    #[must_use]
+    pub fn of(bytes: tenta_model_formats::AdmittedBytes) -> Self {
+        // each file at the length it was admitted at: one rewritten since is refused here and read by the bytes' own
+        // reads, which refuse it
+        let mapped = bytes
+            .files()
+            .and_then(|files| {
+                files
+                    .into_iter()
+                    .map(|(file, admitted)| {
+                        tenta_device::plugin::ffi::FileMapping::of(file, admitted)
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .and_then(|maps| Ok((maps, bytes.stretches()?)));
+        match mapped {
+            Ok((maps, stretches)) => Self {
+                bytes,
+                maps,
+                stretches,
+            },
+            Err(error) => {
+                eprintln!(
+                    "tenta side-rows: the model's files are read in place, unmapped ({error})"
+                );
+                Self {
+                    bytes,
+                    maps: Vec::new(),
+                    stretches: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+impl PositionalRead for MappedBytes {
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        let index = self
+            .stretches
+            .partition_point(|stretch| stretch.start + stretch.length <= at);
+        if let Some(stretch) = self.stretches.get(index)
+            && stretch.start <= at
+            && at + into.len() as u64 <= stretch.start + stretch.length
+            && let Some(map) = self.maps.get(stretch.file)
+        {
+            return map.read(into, stretch.offset + (at - stretch.start));
+        }
+        self.bytes.read_exact_at(into, at)
+    }
+
+    fn before_batch(&self) -> std::io::Result<()> {
+        for map in &self.maps {
+            if !map.unchanged()? {
+                return Err(std::io::Error::other(
+                    "a model file changed length since it was admitted",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// **The host memory a table warm-up leaves free**: the operating system's reserve and what the serving process still
@@ -101,8 +184,9 @@ pub const WARM_READ_BYTES: usize = 8 << 20;
 /// before steps ask for its rows (ADR-0013 amendment of 2026-12-09, a side-reading model's chain): a step's rows are a
 /// hash of its tokens, spread over the whole table, and each one the cache does not hold is a read of the disk on the
 /// step's critical path (Qwen4-35B-A3B on one AMD card, eight clients: 332 against 421 tokens a second in aggregate
-/// with the table evicted). Reads at most `limit` bytes ([`warm_budget`]), the spans' front; stops at the first read that
-/// fails; answers the bytes read.
+/// with the table evicted). Reads at most `limit` bytes ([`warm_budget`]), the spans' front; checks the files before each
+/// window it reads ([`PositionalRead::before_batch`]: a mapping's files at their admitted lengths, so a file truncated
+/// since is never touched); stops at the first check or read that fails; answers the bytes read.
 pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)], limit: u64) -> u64 {
     let mut buffer = vec![0_u8; WARM_READ_BYTES];
     let mut read = 0_u64;
@@ -113,7 +197,7 @@ pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)], limit: u64) 
             let Some(window) = buffer.get_mut(..take) else {
                 return read;
             };
-            if bytes.read_exact_at(window, offset + at).is_err() {
+            if bytes.before_batch().is_err() || bytes.read_exact_at(window, offset + at).is_err() {
                 return read;
             }
             at += take as u64;
@@ -353,6 +437,105 @@ mod tests {
             encoding.decode(stored, &mut values).expect("decode");
             let (scale, bias) = ((row % 4 + 1) as f32 / 8.0, -((row % 3) as f32));
             assert_eq!(values[3], scale * ((row + 3) % 16) as f32 + bias);
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// **The mapped bytes answer what the release's own reads answer** ([`super::MappedBytes`]): every byte of a small MLX
+    /// release of Qwen4 MoE, read in windows of 1 to 97 bytes that cross every stretch's edges (its n-gram table's joined
+    /// shards, its other tensors, its derived bytes), equals the stream's own read; the side rows staged through the
+    /// mapping are the ones staged through the stream; and a shard whose length changed is refused at the next batch.
+    ///
+    /// **Mutation caught.** A stretch's file offset taken without the read's place within it; the length check dropped.
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn mapped_bytes_are_the_streams_bytes() {
+        use tenta_device::plugin::repr::SideRowKey;
+        use tenta_model_formats::AdmittedBytes;
+        use tenta_model_formats::qwen4exp_fixture::{ReleaseFixture, write_release};
+        use tenta_ngram::PositionalRead;
+        let directory =
+            std::env::temp_dir().join(format!("tenta-side-rows-mapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        write_release(&directory, ReleaseFixture::default());
+        let (document, files) = tenta_model_formats::read_release(&directory).expect("the release");
+        let length = files.len();
+        let plain = AdmittedBytes::Release(files.try_clone().expect("a clone"));
+        let mapped =
+            super::MappedBytes::of(AdmittedBytes::Release(files.try_clone().expect("a clone")));
+        assert!(
+            !mapped.maps.is_empty() || cfg!(not(unix)),
+            "every shard maps on Unix"
+        );
+        mapped.before_batch().expect("unchanged");
+        let (mut at, mut window) = (0_u64, 1_usize);
+        while at < length {
+            let take = (window as u64).min(length - at) as usize;
+            let (mut ours, mut theirs) = (vec![0_u8; take], vec![1_u8; take]);
+            mapped.read_exact_at(&mut ours, at).expect("a mapped read");
+            plain.read_exact_at(&mut theirs, at).expect("a read");
+            assert_eq!(ours, theirs, "{take} bytes from {at}");
+            at += take as u64;
+            window = window % 97 + 1;
+        }
+        let keys: Vec<SideRowKey> = (0..40_u32)
+            .map(|position| SideRowKey {
+                slot: 0,
+                token: position * 7 % 50,
+                position: u64::from(position),
+            })
+            .collect();
+        let staged = |bytes: Box<dyn Fn() -> AdmittedBytes>, mapped: bool| {
+            let mut side = if mapped {
+                super::side_rows_of_document(&document, super::MappedBytes::of(bytes()))
+            } else {
+                super::side_rows_of_document(&document, bytes())
+            }
+            .expect("the side rows");
+            side.stage(&keys).expect("staged").rows.bytes().to_vec()
+        };
+        let clone = || AdmittedBytes::Release(files.try_clone().expect("a clone"));
+        assert_eq!(
+            staged(Box::new(clone), true),
+            staged(Box::new(clone), false)
+        );
+        // a shard grown under the mapping: refused at the next batch
+        if cfg!(unix) {
+            let shard = std::fs::read_dir(&directory)
+                .expect("the directory")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "safetensors")
+                })
+                .expect("a shard");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&shard)
+                .expect("open");
+            std::io::Write::write_all(&mut file, &[0]).expect("grown");
+            assert!(mapped.before_batch().is_err(), "a changed shard is refused");
+        }
+        drop(mapped);
+        // a shard rewritten after the admission, before the mapping: never mapped at its new length, every read of it
+        // refused, and the warm-up reads none of it
+        if cfg!(unix) {
+            let late =
+                super::MappedBytes::of(AdmittedBytes::Release(files.try_clone().expect("a clone")));
+            assert!(late.maps.is_empty(), "a changed shard maps nothing");
+            let mut byte = [0_u8; 1];
+            let refused = (0..length)
+                .step_by(4_093)
+                .any(|at| late.read_exact_at(&mut byte, at).is_err());
+            assert!(refused, "the changed shard's bytes are refused");
+            let mapped_after =
+                super::MappedBytes::of(AdmittedBytes::Release(files.try_clone().expect("a clone")));
+            assert_eq!(
+                super::warm_spans(&mapped_after, &[(0, length)], u64::MAX),
+                0,
+                "the warm-up reads nothing of a changed release"
+            );
         }
         let _ = std::fs::remove_dir_all(&directory);
     }

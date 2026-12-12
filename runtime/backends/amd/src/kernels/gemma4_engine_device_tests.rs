@@ -430,6 +430,7 @@ impl TestPool {
             keys: self.keys.clone(),
             values: self.values.clone(),
             row_bytes: self.row_bytes,
+            tiles: Vec::new(),
             codes: false,
         }
     }

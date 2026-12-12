@@ -1141,22 +1141,24 @@ impl NativePrefillEngine {
         // widest kind (each layer cut by its own rule, `gemma4_rank_shape`), one card the layered cut's name
         if let ProgramPart::Gemma4(part) = &self.program {
             return match &part.share {
-                // a group cut in sequence slices (E2B's and the 12B's pairs, ADR-0049 amendment of 2026-12-12) holds its
-                // key-head group's heads over one slice of every block, as the placement answers it
-                // (`gemma4_tensor_placement`)
-                Some(share) => match crate::kernels::gemma4::gemma4_rank_shape(
-                    &part.metadata.shape,
-                    share.rank,
-                    share.ranks,
+                // a group cut in sequence slices (E2B's pair, ADR-0049 amendment of 2026-12-12) holds its key-head
+                // group's heads over one slice of every block; a group that cuts its kinds differently (the 12B's pair)
+                // answers its widest kind's cut, as the placement answers it (`gemma4_tensor_placement`,
+                // `gemma4_widest_place`)
+                Some(share) => match (
+                    crate::kernels::gemma4::gemma4_rank_shape(
+                        &part.metadata.shape,
+                        share.rank,
+                        share.ranks,
+                    ),
+                    crate::kernels::gemma4::gemma4_widest_place(
+                        &part.metadata.shape,
+                        share.rank,
+                        share.ranks,
+                    ),
                 ) {
-                    Ok(shape) => Ok((
-                        shape.kv_heads,
-                        crate::kernels::gemma4::gemma4_table_block(
-                            &part.metadata.shape,
-                            share.ranks,
-                        ) / super::KV_BLOCK_POSITIONS,
-                    )),
-                    Err(_) => Err("gemma4-rank-refused"),
+                    (Ok(shape), Ok(widest)) => Ok((shape.kv_heads, widest.slices)),
+                    _ => Err("gemma4-rank-refused"),
                 },
                 None => Err("gemma4-layers-own-cut"),
             };

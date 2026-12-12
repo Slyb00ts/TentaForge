@@ -842,10 +842,12 @@ fn gemma4(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(tenta_test_models::path(name))
 }
 
-/// **The lone rows' digest of Gemma 4 E2B's emulated `f32` pair** (gfx1201, frozen on card 0 on 2026-12-07 from finite
-/// rows whose prompts and steps [`an_emulated_f32_gemma4_e2b_pair_answers_the_cpu_oracle`] holds to the CPU oracle's
-/// bound): a numerics change of the group's road moves it.
-const GEMMA4_E2B_F32_PAIR_DIGEST: u64 = 0x67af_2aca_af4e_3876;
+/// **The lone rows' digest of Gemma 4 E2B's emulated `f32` pair** (gfx1201, frozen on card 0 from finite rows whose
+/// prompts and steps [`an_emulated_f32_gemma4_e2b_pair_answers_the_cpu_oracle`] holds to the CPU oracle's bound): a
+/// numerics change of the group's road moves it. Frozen again on 2026-12-12 for the sequence slices of ADR-0049's
+/// amendment of 2026-12-12 (`d9bf15913`): the digest of 2026-12-07, `67af2acaaf4e3876`, was its one key head cached whole
+/// on both ranks, a cut refused since `944204c55`.
+const GEMMA4_E2B_F32_PAIR_DIGEST: u64 = 0x5017_ea90_01b0_3419;
 
 /// **A Gemma 4 group of two rank engines emulated on one card answers a row's bits alone and in any batch under the
 /// `f32` exchange** (ADR-0049 amendment of 2026-12-06, (b)'s bar): E2B, each rank holding its window of the arena and a

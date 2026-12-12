@@ -275,7 +275,8 @@ const DELTA_SPLIT: usize = 4;
 /// the kernel stages its rows in blocks of tokens (a block's key and query rows are read once a threadgroup, so a wider
 /// threadgroup reads them fewer times): Qwen4-35B-A3B's 512-row pass on the M5 Max (diagnostic,
 /// `delta_rule_column_cut_speed`) 708 us at two against 896 at four; an 8,192-token prompt's 120 calls 257 against
-/// 301 ms (the unstaged kernel at four, 325 ms).
+/// 301 ms (the unstaged kernel at four, 325 ms). With the state held in half registers (2026-12-12) 642 us at two, 1,030
+/// to 1,069 at four, 785 at one.
 const DELTA_COLUMN_BLOCKS: usize = 2;
 /// The most rows a pass of the width-128 half-state delta rule runs on `gated_delta_w128_h16_parts` (its parts on SIMD
 /// groups, two barriers a row; the same bytes as the shuffled kernel): a decode row and a verify. Measured on the M5 Max

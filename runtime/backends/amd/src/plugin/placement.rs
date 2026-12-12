@@ -1052,13 +1052,21 @@ fn gemma4_tensor_placement(
         }
     };
     let mut answer = Vec::with_capacity(ranks);
+    let mut widest_slices = 1;
     // **a group cut in sequence slices** (ADR-0049 amendment of 2026-12-12, the uniform cut): each card caches its key-head
     // group's heads over one slice of every block, so a block of the group's pool costs it its row over the slices
     let slices = tenta_tensor_parallel::residency::layered_slices(facts, ranks);
     for rank in 0..ranks {
         let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
             .map_err(|error| refused(error.to_string()))?;
-        let mine = gemma4_block_bytes(&own, encodings.0, encodings.1)?;
+        // (a rank's pool is laid by its pool shape's rows: a sliced group's the model's, `gemma4_pool_shape`; the widest
+        // kind's cut is the layout it answers)
+        let pooled = crate::kernels::gemma4::gemma4_pool_shape(&shape, rank, ranks)
+            .map_err(|error| refused(error.to_string()))?;
+        let mine = gemma4_block_bytes(&pooled, encodings.0, encodings.1)?;
+        let widest = crate::kernels::gemma4::gemma4_widest_place(&shape, rank, ranks)
+            .map_err(|error| refused(error.to_string()))?;
+        widest_slices = widest.slices;
         // (the whole program's scratch and tables, its row table a lane of the rank's own pool, and the FP8 prompt
         // products' buffers over the rank's planes where the plan names them)
         let fp8 = if fp8_prompt {
@@ -1074,7 +1082,7 @@ fn gemma4_tensor_placement(
         };
         let working = crate::kernels::gemma4::gemma4_working_set_of(
             &block,
-            &own,
+            &pooled,
             constants,
             (figure(query.seats)?, figure(query.positions)?),
             (
@@ -1082,6 +1090,12 @@ fn gemma4_tensor_placement(
                 crate::kernels::gemma4::gemma4_wave_rows(fp8_prompt, ranks),
             ),
             &fp8,
+            (
+                crate::kernels::gemma4::gemma4_rank_spread_bytes(&block, &shape, rank, ranks)
+                    .map_err(|error| refused(error.to_string()))?,
+                crate::kernels::gemma4::gemma4_rank_table(&shape, rank, ranks)
+                    .map_err(|error| refused(error.to_string()))?,
+            ),
         )
         .map_err(|error| unanswered(error.to_string()))?;
         // the rank's bytes a block over every row it caches, a row of the model's word
@@ -1099,15 +1113,19 @@ fn gemma4_tensor_placement(
         answer.push(Rank {
             struct_size: std::mem::size_of::<Rank>(),
             rank: word(rank)?,
-            layout: if slices > 1 {
+            layout: if widest.sliced() {
                 Rank::LAYOUT_GRID
             } else {
                 Rank::LAYOUT_KEY_HEADS
             },
             whole_reason: 0,
             cached_key_heads: word(own.kv_heads)?,
-            key_groups: if slices > 1 { word(ranks / slices)? } else { 1 },
-            slices: word(slices)?,
+            key_groups: if widest.sliced() {
+                word(ranks / widest.slices)?
+            } else {
+                1
+            },
+            slices: word(widest.slices)?,
             cache_bytes_per_block,
             weight_bytes,
             exchange_bytes: exchange,
@@ -1122,7 +1140,7 @@ fn gemma4_tensor_placement(
         .iter()
         .map(|rank| u64::from(rank.cached_key_heads))
         .sum::<u64>()
-        / slices as u64;
+        / widest_slices.max(1) as u64;
     if cached != repr.kv_heads {
         return Err(refused(format!(
             "a Gemma 4 group of {ranks} caches {cached} key heads of the widest kind over its ranks, not the shape's {} \
@@ -3527,9 +3545,12 @@ mod tests {
             // the host admits the answer: the widest kind's key heads in shares
             tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
                 .expect("the host admits the pair's placement");
+            // (the widest kind's cut is the rank's layout: each kind by its own rule, ADR-0049 amendment of 2026-12-12)
+            let widest =
+                crate::kernels::gemma4::gemma4_widest_place(shape, 0, 2).expect("the place");
             assert_eq!(
                 (answer[0].layout, answer[0].slices),
-                if slices > 1 {
+                if widest.sliced() {
                     (
                         tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_GRID,
                         2,
@@ -3559,10 +3580,19 @@ mod tests {
                     placed.exchange_bytes,
                     crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, 2)
                 );
+                // the rank's pool shape: a sliced pair's is the model's, so its pool's bytes are the uniform cut's
+                // (ADR-0049 amendment of 2026-12-12)
+                let pooled =
+                    crate::kernels::gemma4::gemma4_pool_shape(shape, rank, 2).expect("pooled");
                 let own = crate::kernels::gemma4::gemma4_rank_shape(shape, rank, 2).expect("own");
-                let rows = tenta_pool_runtime::KvRows::of(&own).expect("the rows");
-                // the rank's own block: its rows' keys and values in half precision a block's positions, stated a row
-                // of the model's word (rounded up), over the slices it holds one of
+                if slices > 1 {
+                    assert_eq!(pooled, *shape, "{} rank {rank}", shape.layers);
+                } else {
+                    assert_eq!(pooled, own, "{} rank {rank}", shape.layers);
+                }
+                let rows = tenta_pool_runtime::KvRows::of(&pooled).expect("the rows");
+                // the rank's own block: its pool rows' keys and values in half precision a block's positions, stated a
+                // row of the model's word (rounded up), over the slices it holds one of
                 assert_eq!(
                     placed.cache_bytes_per_block,
                     (rows
@@ -3584,11 +3614,17 @@ mod tests {
                     .unwrap_or(0);
                 let working = crate::kernels::gemma4::gemma4_working_set_of(
                     block,
-                    &own,
+                    &crate::kernels::gemma4::gemma4_pool_shape(shape, rank, 2).expect("pooled"),
                     constants,
                     (4, 4096),
                     (0, crate::kernels::gemma4::GEMMA4_WAVE_ROWS),
                     &[],
+                    (
+                        crate::kernels::gemma4::gemma4_rank_spread_bytes(block, shape, rank, 2)
+                            .expect("the spread region"),
+                        crate::kernels::gemma4::gemma4_rank_table(shape, rank, 2)
+                            .expect("the table"),
+                    ),
                 )
                 .expect("the working set");
                 assert_eq!(

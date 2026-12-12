@@ -2384,3 +2384,177 @@ pub(crate) fn fixture_free_lent_pages(address: usize, layout: std::alloc::Layout
     // drops its record with it), with no reference to its bytes left (the lent region's unregister rule).
     unsafe { std::alloc::dealloc(address as *mut u8, layout) };
 }
+
+/// **A file mapped read-only, whole** (Unix): the bytes of a model's file read in place through the system's file cache
+/// by a copy, where a positional read costs a system call a piece (the n-gram table's side rows, `tenta_serving`'s
+/// `side_rows`: Qwen4-35B-A3B's 8,192-token prompt reads 393,216 row parts of 8 to 64 bytes). A page is mapped into the
+/// process at its first touch and stays mapped; file-backed pages are no part of the process's own memory (`RssAnon`,
+/// the physical footprint).
+///
+/// **The admitted length.** A file is mapped at the length it was admitted at (a release's shard as its header was read)
+/// and refused where it no longer has it, so a file rewritten in place between the admission and the mapping is never
+/// read; [`Self::unchanged`] holds it to that length afterwards.
+///
+/// **A file truncated under the mapping** faults the process at the next copy past its new end (`SIGBUS`): the reader
+/// checks the length once a batch of copies ([`Self::unchanged`], and before each window of a warm-up) and refuses a
+/// changed file there, so only a truncation between that check and the copy reaches the fault. That window is the
+/// exception every mapped weight file already takes: an admitted release's bytes are immutable while it is served
+/// (`ReleaseFiles`' admitted lengths, the Apple GPU's weights wrapped in place by `wrap_mapped`, the process-lifetime
+/// spill exception of ADR-0016 and ADR-0040), and a file changed under a running server is outside it.
+pub struct FileMapping {
+    address: std::ptr::NonNull<u8>,
+    length: usize,
+    file: std::fs::File,
+}
+
+// SAFETY: the mapping is read-only and owned here; it is only read, by copies, from any thread.
+unsafe impl Send for FileMapping {}
+// SAFETY: as above.
+unsafe impl Sync for FileMapping {}
+
+impl std::fmt::Debug for FileMapping {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileMapping")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+mod file_pages {
+    use std::ffi::c_void;
+
+    pub(super) const PROT_READ: i32 = 1;
+    pub(super) const MAP_SHARED: i32 = 1;
+
+    unsafe extern "C" {
+        pub(super) fn mmap(
+            address: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub(super) fn munmap(address: *mut c_void, length: usize) -> i32;
+    }
+}
+
+impl FileMapping {
+    /// **`file` mapped whole, read-only, at its `admitted` length** (its own descriptor, duplicated); an error for a file
+    /// that is no longer `admitted` bytes long, an empty file, a length past the address space, a mapping the system
+    /// refuses, or a platform without one (Windows: the caller reads in place).
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn of(file: &std::fs::File, admitted: u64) -> std::io::Result<Self> {
+        let file = file.try_clone()?;
+        let now = file.metadata()?.len();
+        if now != admitted {
+            return Err(std::io::Error::other(format!(
+                "a file is {now} bytes, {admitted} when it was admitted"
+            )));
+        }
+        let length = usize::try_from(admitted)
+            .map_err(|_| std::io::Error::other("a file past the address space"))?;
+        if length == 0 {
+            return Err(std::io::Error::other("an empty file maps nothing"));
+        }
+        Self::map(file, length)
+    }
+
+    #[cfg(unix)]
+    fn map(file: std::fs::File, length: usize) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a fresh shared read-only mapping of a file this value owns a descriptor of, at an address the kernel
+        // chooses, touching no existing memory; it is unmapped once, at drop.
+        let address = unsafe {
+            file_pages::mmap(
+                std::ptr::null_mut(),
+                length,
+                file_pages::PROT_READ,
+                file_pages::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let Some(address) = std::ptr::NonNull::new(address.cast::<u8>()) else {
+            // SAFETY: the mapping just made, `length` bytes, unmapped once and never read.
+            unsafe { file_pages::munmap(address, length) };
+            return Err(std::io::Error::other("a mapping at address zero"));
+        };
+        Ok(Self {
+            address,
+            length,
+            file,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn map(_file: std::fs::File, _length: usize) -> std::io::Result<Self> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    /// The mapped length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.length
+    }
+
+    /// Whether the mapping holds no byte (never: an empty file is refused).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// **Whether the file is still the length it was admitted and mapped at** (one `fstat`): a reader asks it once a
+    /// batch of copies and refuses a changed file.
+    ///
+    /// # Errors
+    ///
+    /// The `fstat`'s own.
+    pub fn unchanged(&self) -> std::io::Result<bool> {
+        Ok(self.file.metadata()?.len() == self.length as u64)
+    }
+
+    /// **`into.len()` bytes from byte `at`**, copied out of the mapping.
+    ///
+    /// # Errors
+    ///
+    /// A range past the mapping.
+    pub fn read(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        let start = usize::try_from(at)
+            .ok()
+            .filter(|start| {
+                start
+                    .checked_add(into.len())
+                    .is_some_and(|end| end <= self.length)
+            })
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        // SAFETY: `start .. start + into.len()` lies within the live mapping (checked above), which nothing writes; the
+        // destination is an exclusive borrow that cannot overlap a read-only mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.address.as_ptr().add(start),
+                into.as_mut_ptr(),
+                into.len(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileMapping {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: the mapping `map` made, unmapped once; every copy out of it ended with its borrow of `self`.
+        unsafe {
+            file_pages::munmap(self.address.as_ptr().cast(), self.length);
+        }
+    }
+}

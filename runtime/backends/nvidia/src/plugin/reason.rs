@@ -390,7 +390,8 @@ impl BackendRefusal for NvidiaRefusal {
             | R::SeatInUse(_)
             | R::VerifyLanesFull { .. }
             | R::VerifyPassesPending { .. }
-            | R::VerifyStaged { .. } => ReasonRule::Fixed(Reason::OTHER),
+            | R::VerifyStaged { .. }
+            | R::VerifyUndrafted { .. } => ReasonRule::Fixed(Reason::OTHER),
             // Memory the card or the pool does not have.
             R::AllocationBeyondCard
             | R::OutOfDeviceMemory

@@ -1184,6 +1184,14 @@ impl PreparedRows {
         self.widest_held = self.widest_held.max(self.rows.len() + self.picks.len());
     }
 
+    /// **Whether the row held for `slot` is exactly the step of `token` at `position`**, taking nothing.
+    #[must_use]
+    pub fn holds_row(&self, slot: RequestSlotId, token: u32, position: u64) -> bool {
+        self.rows
+            .iter()
+            .any(|(held, _)| held.slot == slot && held.token == token && held.position == position)
+    }
+
     /// Holds `row` for `step`, replacing whatever the slot held.
     pub fn hold(&mut self, step: BatchedStep, row: Vec<f32>) {
         self.replace_slot(step.slot);
@@ -7100,15 +7108,24 @@ impl AdapterModelStepExecutor {
             self.committed_ahead.push((run.slot, true));
             return Ok(Vec::new());
         }
-        // **A run whose first token a batched verify already stepped as a plain run**: that row is
-        // this run's first row, and the step is kept as it ran; the rest is verified from the
-        // next position. The request's commit then keeps one position fewer of the rest.
-        if self.commit_owed.contains(&run.slot)
-            && let Some(first) = run.tokens.first().copied()
+        // **A run whose first token a batch already stepped as a plain run**: that row is this
+        // run's first row, and the step is kept as it ran; the rest is verified from the next
+        // position. The request's commit then keeps one position fewer of the rest. A batched
+        // verify's plain run is owed its commit; a plain batched decode's row is held for exactly
+        // this step and owes none, but its seat already stands one past the run's first position
+        // (the GB10's eight clients under `verify-width=8`, 2026-12-12: a plain round of three
+        // seats, then each seat's own run verified from where it stood before that round, refused
+        // `INVALID` by NVIDIA as a run that does not start where its seat stands, a 400 inside
+        // three open streams).
+        let owed = self.commit_owed.contains(&run.slot);
+        if let Some(first) = run.tokens.first().copied()
+            && (owed || self.prepared.holds_row(run.slot, first, run.position))
             && let Some(row) = self.prepared.take(run.slot, first, run.position)
         {
-            self.commit_owed.retain(|owed| *owed != run.slot);
-            self.defer_commit(run.slot, 1);
+            if owed {
+                self.commit_owed.retain(|owed| *owed != run.slot);
+                self.defer_commit(run.slot, 1);
+            }
             let rest = DraftRun {
                 slot: run.slot,
                 position: run.position + 1,

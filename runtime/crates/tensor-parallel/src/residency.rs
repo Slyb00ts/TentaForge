@@ -1208,10 +1208,13 @@ pub fn layer_attention_split(
     if inputs.replicated || inputs.vector_attention || inputs.one_kv_head {
         return whole(WholeAttention::Diagnostic);
     }
-    // **one cut for every layer** (ADR-0049 amendment of 2026-12-12, decision 1): the group's table has one block, so
-    // a shape any of whose layers the cards cannot cut by key heads slices every layer alike
+    // **each kind by its own rule** (ADR-0049 amendment of 2026-12-12, decision 1 as amended on 2026-12-12 for a pair
+    // whose kinds split differently): a layer whose key heads the cards divide is cut by key heads, each card caching
+    // its heads for every position of the group table's blocks of `16·s` positions; a layer whose key heads they do
+    // not divide is cut in the `s` sequence slices of that one table. No key head's cache is whole on two cards either
+    // way.
     let slices = layered_slices(shape, ranks);
-    if slices == 1 {
+    if slices == 1 || own.kv_heads.is_multiple_of(ranks) {
         return key_head_shares(own.query_heads, own.kv_heads, ranks)
             .map_or(whole(WholeAttention::Shape), AttentionSplit::KeyHeads);
     }
@@ -1296,7 +1299,7 @@ pub enum RankCutRefusal {
     SequenceSlices,
     /// A share whose query heads are not whole groups of the several key heads they read.
     Unaligned,
-    /// A rank whose query heads differ between its layers (its block states one count).
+    /// A rank whose query heads differ between the layers of one kind (a kind's layers run one program).
     QueryHeadsDiffer,
     /// A rank that holds different key heads of the layers of one attention kind.
     KindKeyHeadsDiffer,
@@ -1316,7 +1319,9 @@ impl RankCutRefusal {
             Self::Unaligned => {
                 "a Gemma 4 rank whose query heads are not whole groups of the key heads they read"
             }
-            Self::QueryHeadsDiffer => "a Gemma 4 rank whose query heads differ between its layers",
+            Self::QueryHeadsDiffer => {
+                "a Gemma 4 rank whose query heads differ between the layers of one kind"
+            }
             Self::KindKeyHeadsDiffer => {
                 "a Gemma 4 rank that holds different key heads of one attention kind"
             }
@@ -1366,9 +1371,24 @@ pub fn layered_rank_heads(
     if !aligned {
         return Err(RankCutRefusal::Unaligned);
     }
-    if heads
-        .windows(2)
-        .any(|pair| matches!(pair, [a, b] if a.query.len() != b.query.len()))
+    // (one count a kind: a kind's layers run one program; the kinds may differ where one is cut by key heads and the other
+    // in sequence slices, the rank's block stating its widest, `layered_rank_shape`)
+    let windowed = |layer: usize| {
+        facts
+            .layer_kinds
+            .as_ref()
+            .is_some_and(|layout| layout.is_windowed(layer))
+    };
+    let kind_heads = |kind: bool| {
+        heads
+            .iter()
+            .enumerate()
+            .filter(move |(layer, _)| windowed(*layer) == kind)
+            .map(|(_, share)| share.query.len())
+    };
+    if [true, false]
+        .into_iter()
+        .any(|kind| kind_heads(kind).min() != kind_heads(kind).max())
     {
         return Err(RankCutRefusal::QueryHeadsDiffer);
     }
@@ -1471,14 +1491,38 @@ pub fn layered_rank_shape(
     let (kv_heads, head_dim) = kv_layout.widest();
     Ok(tenta_core_types::ModelShape {
         query_heads: heads
-            .first()
-            .map_or(shape.query_heads, |share| share.query.len()),
+            .iter()
+            .map(|share| share.query.len())
+            .max()
+            .unwrap_or(shape.query_heads),
         kv_heads,
         head_dim,
         kv_elements: kv_heads * head_dim,
         kv_layout: Some(kv_layout),
         ..*shape
     })
+}
+
+/// **The shape whose rows lay rank `rank`'s pool** in a group of `ranks` of the layered `shape` (ADR-0049 amendment of
+/// 2026-12-12, each kind by its own rule), the one rule the host's count of a group's lanes and a backend's pool read:
+/// the model's own where the group's table holds `16 · s` positions a block ([`layered_slices`] past one), so a sliced
+/// group's pool is the uniform cut's (its rows, lanes and slots), a lane cut by key heads reading each of its layers at
+/// `1/s` of the place in `s` tiles of a row; the rank's own shape ([`layered_rank_shape`]) otherwise; the model's own on
+/// one card.
+///
+/// # Errors
+///
+/// What [`layered_rank_heads`] and [`layered_rank_shape`] refuse.
+pub fn layered_pool_shape(
+    shape: &tenta_core_types::ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> Result<tenta_core_types::ModelShape, RankCutRefusal> {
+    let facts = ShapeFacts::of_dense(shape);
+    if ranks < 2 || layered_slices(&facts, ranks) > 1 {
+        return Ok(*shape);
+    }
+    layered_rank_heads(&facts, rank, ranks).and_then(|heads| layered_rank_shape(shape, &heads))
 }
 
 /// **Whether a key-head split's output projection is split by its contraction, for a shape of one kind** (ADR-0049
@@ -4598,14 +4642,15 @@ mod tests {
         assert_eq!(PlaneClass::Nvfp4.row_tile(), 128);
     }
 
-    /// **A Gemma 4 group some layer of which the cards cannot cut by key heads is cut in sequence slices, every layer
-    /// alike** (ADR-0049 amendment of 2026-12-12): for the four sizes over two to eight cards, every layer a grid of
-    /// `G = gcd(N, every layer's key heads)` key-head groups by `N / G` slices (one table, one block); every query head attended by each slice of its group and projected by exactly one
+    /// **A Gemma 4 layer whose key heads the cards do not divide is cut in sequence slices** (ADR-0049 amendment of
+    /// 2026-12-12, each kind by its own rule): for the four sizes over two to eight cards, such a layer a grid of
+    /// `G = gcd(N, every layer's key heads)` key-head groups by `N / G` slices (one table, one block of `16·s`
+    /// positions), a layer whose key heads they divide cut by key heads over the same blocks; every query head attended by each slice of its group and projected by exactly one
     /// card; no key head cached by two key-head groups, each card caching its group's key heads for one slice of the
     /// blocks; the output projection split at every size, a pair included.
     ///
     /// **Mutation caught:** the replicated query-head shares answered again (a key head cached whole on two cards), a
-    /// slice count that is not `N / G`, or one layer of a sliced group cut by key heads (two block sizes in one table).
+    /// slice count that is not `N / G`, or a layer whose key heads the cards do not divide cut by key heads.
     #[test]
     fn a_layer_whose_key_heads_do_not_divide_the_cards_is_cut_in_sequence_slices() {
         let none = AttentionInputs::default();
@@ -4617,7 +4662,7 @@ mod tests {
                     let common = (0..facts.layers).fold(ranks, |common, other| {
                         crate::partition::gcd(common, facts.of_layer(other).kv_heads)
                     });
-                    if common == ranks {
+                    if common == ranks || own.kv_heads.is_multiple_of(ranks) {
                         assert!(
                             matches!(split, AttentionSplit::KeyHeads(_)),
                             "{name} {layer} {ranks}"
@@ -4833,6 +4878,69 @@ mod tests {
 
     /// Gemma 4's closed shapes as the ABI carries them (ABI 75): the widest figures and the layout block, read back by
     /// `ShapeFacts::of_abi` for the dense engine.
+    /// **A pair whose layer kinds split differently cuts each kind by its own rule, and no other pair moves** (ADR-0049
+    /// amendment of 2026-12-12 for such a pair): the 12B's sliding layers by key heads and its full layers in two sequence
+    /// slices of the one table's 32-position blocks, a rank's sliding layers reading eight query heads and its full layers
+    /// sixteen, its block stating the widest; E2B's pair stays every layer in slices, E4B's and the 31B's every layer by
+    /// key heads, each rank's places what the one-cut rule answered.
+    ///
+    /// **Mutation caught:** the key-head branch taken where a kind's heads do not divide the cards (a full layer's one
+    /// key head), a pair that divides every kind sliced, or a rank's differing kinds refused as one kind.
+    #[test]
+    fn a_pair_cuts_each_kind_by_its_own_rule_and_no_other_pair_moves() {
+        let by_name = |wanted: &str| {
+            gemma4_facts()
+                .into_iter()
+                .find(|(name, ..)| *name == wanted)
+                .expect("a closed shape")
+        };
+        for (name, sliced) in [
+            ("gemma4-e2b", true),
+            ("gemma4-e4b", false),
+            ("gemma4-31b", false),
+        ] {
+            let (_, facts, _) = by_name(name);
+            for rank in 0..2 {
+                let places = layered_rank_places(&facts, rank, 2).expect("a rank's places");
+                for (layer, place) in places.iter().enumerate() {
+                    let own = facts.of_layer(layer);
+                    if sliced {
+                        assert_eq!((place.slice, place.slices), (rank, 2), "{name} {layer}");
+                        assert_eq!(place.key, 0..own.kv_heads, "{name} {layer}");
+                        assert_eq!(place.query, 0..facts.query_heads, "{name} {layer}");
+                    } else {
+                        let keys = own.kv_heads / 2;
+                        assert_eq!((place.slice, place.slices), (0, 1), "{name} {layer}");
+                        assert_eq!(place.key, rank * keys..(rank + 1) * keys, "{name} {layer}");
+                        assert_eq!(place.output, place.query, "{name} {layer}");
+                    }
+                }
+                assert!(layered_rank_heads(&facts, rank, 2).is_ok(), "{name}");
+            }
+            assert_eq!(
+                layered_block_positions(&facts, 2),
+                if sliced { 32 } else { 16 }
+            );
+        }
+        let (_, b12, layout) = by_name("gemma4-12b");
+        assert_eq!(layered_block_positions(&b12, 2), 32);
+        for rank in 0..2 {
+            let places = layered_rank_places(&b12, rank, 2).expect("the 12B's places");
+            let heads = layered_rank_heads(&b12, rank, 2).expect("the 12B's rank");
+            for (layer, (place, share)) in places.iter().zip(&heads).enumerate() {
+                if layout.is_windowed(layer) {
+                    assert_eq!((place.slice, place.slices), (0, 1), "{layer}");
+                    assert_eq!(place.key, rank * 4..rank * 4 + 4, "{layer}");
+                    assert_eq!(share.query.len(), 8, "{layer}");
+                } else {
+                    assert_eq!((place.slice, place.slices), (rank, 2), "{layer}");
+                    assert_eq!(place.key, 0..1, "{layer}");
+                    assert_eq!(share.query.len(), 16, "{layer}");
+                }
+            }
+        }
+    }
+
     fn gemma4_facts() -> Vec<(&'static str, ShapeFacts, tenta_core_types::KvLayout)> {
         tenta_execution_artifact::gemma4_text_shapes()
             .expect("the closed shapes")
@@ -4894,7 +5002,7 @@ mod tests {
                     );
                     match &split {
                         AttentionSplit::KeyHeads(shares) => {
-                            assert_eq!(slices, 1, "{name} {layer} {ranks}");
+                            // (a kind the cards divide is cut by key heads beside a sliced kind, over the same blocks)
                             assert!(kv_heads.is_multiple_of(ranks), "{name} {layer} {ranks}");
                             assert!(
                                 shares
@@ -4961,7 +5069,8 @@ mod tests {
         assert_eq!(label(&b31, full, 2), "key-heads 2,2");
         assert_eq!(label(&b31, full, 4), "key-heads 1,1,1,1");
         assert_eq!(label(&b31, full, 8), "grid 4x2");
-        assert_eq!(label(&b31, sliding, 8), "grid 4x2");
+        // (eight cards divide the sliding layers' sixteen key heads: each kind by its own rule)
+        assert_eq!(label(&b31, sliding, 8), "key-heads 2,2,2,2,2,2,2,2");
         assert_eq!(label(&b31, full, 3), "grid 1x3");
         assert_eq!(layered_block_positions(&b31, 2), 16);
         assert_eq!(layered_block_positions(&b31, 8), 32);
@@ -4969,10 +5078,15 @@ mod tests {
         let full12 = (0..b12.layers)
             .find(|layer| !layout12.is_windowed(*layer))
             .expect("full");
-        // the 12B's sliding layers follow its full layers' one key head: every layer in two slices of 32-position blocks
-        assert_eq!(label(&b12, 0, 2), "grid 1x2");
+        // **each kind by its own rule** (the amendment of 2026-12-12 for a pair whose kinds split differently): the 12B's
+        // sliding layers by key heads, four a card over the table's 32-position blocks, its full layers' one key head in
+        // two slices of them
+        assert_eq!(label(&b12, 0, 2), "key-heads 4,4");
         assert_eq!(label(&b12, full12, 2), "grid 1x2");
-        assert_eq!(layer_cache_key_heads(&b12, 0, 2, none), vec![8, 8]);
+        assert_eq!(layer_cache_key_heads(&b12, 0, 2, none), vec![4, 4]);
+        assert_eq!(layer_cache_slices(&b12, 0, 2, none), vec![1, 1]);
+        assert_eq!(label(&b12, 0, 4), "key-heads 2,2,2,2");
+        assert_eq!(label(&b12, full12, 4), "grid 1x4");
         assert_eq!(layered_block_positions(&b12, 2), 32);
         assert_eq!(layered_block_positions(&b12, 4), 64);
         assert_eq!(layer_cache_key_heads(&b12, full12, 2, none), vec![1, 1]);

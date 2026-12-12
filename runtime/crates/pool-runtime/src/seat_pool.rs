@@ -741,13 +741,82 @@ impl SeatPool {
         records: &R,
         holds: &M,
     ) -> Option<(usize, usize)> {
+        self.store_promise_past(
+            seat,
+            account,
+            (keep, seats),
+            records.records_still_wanted(Some(seat), false),
+            holds,
+        )
+    }
+
+    /// **Whether a new live seat is promised, and whether its request drafts** (the coordinator's
+    /// rule of 2026-12-12): [`Self::store_promise_shortfall`] with the seat's verify records
+    /// ([`RecordDemand::verify_records_of`]), `Ok(true)` where it holds them; else the same rule
+    /// without them, `Ok(false)` where the seat is promised undrafted (its texts at `T = 0` are the
+    /// drafted ones, only its speed moves; the drafter's own memory is never given back), and the
+    /// shortfall with them where even that is short. The budget then holds every drafting seat's
+    /// shadow beside the first chunks it promised, so no verify takes the extent a seated prompt
+    /// was promised (the 3090's 429s of 2026-12-12). **The records are weighed apart from the keep
+    /// tails** (the series review's H1): a seat whose keep tail fits an extent already backed still
+    /// drafts only where the budget's free bytes hold its records with the verify records, granules
+    /// rounded as the ledger's hold rounds them, so the hold after the promise never refuses a
+    /// drafting seat its shadow alone. A seat with no verify record is answered as
+    /// [`Self::store_promise_shortfall`] answers it.
+    ///
+    /// # Errors
+    /// `(blocks wanted, room)` where the promise fails undrafted too.
+    pub fn store_promise_drafts<R: RecordDemand + ?Sized, M: MoveHolds + ?Sized>(
+        &self,
+        seat: usize,
+        account: Option<&Account>,
+        (keep, seats): (usize, usize),
+        records: &R,
+        holds: &M,
+    ) -> Result<bool, (usize, usize)> {
+        let wanted = records.records_still_wanted(Some(seat), false);
+        let drafted = self.store_promise_past(seat, account, (keep, seats), wanted, holds);
+        // the budget's free bytes hold `bytes` of records as the ledger's hold rounds them
+        let affords = |bytes: u64| {
+            account.is_none_or(|account| {
+                let granule = account.granule().max(1);
+                bytes.div_ceil(granule).saturating_mul(granule) <= budget_free(Some(account))
+            })
+        };
+        if drafted.is_none() && affords(wanted) {
+            return Ok(true);
+        }
+        let verify = records.verify_records_of(seat);
+        if verify == 0 {
+            return drafted.map_or(Ok(true), Err);
+        }
+        match self.store_promise_past(
+            seat,
+            account,
+            (keep, seats),
+            wanted.saturating_sub(verify),
+            holds,
+        ) {
+            None => Ok(false),
+            Some(short) => Err(drafted.unwrap_or(short)),
+        }
+    }
+
+    /// [`Self::store_promise_shortfall`] past `wanted` record bytes.
+    fn store_promise_past<M: MoveHolds + ?Sized>(
+        &self,
+        seat: usize,
+        account: Option<&Account>,
+        (keep, seats): (usize, usize),
+        wanted: u64,
+        holds: &M,
+    ) -> Option<(usize, usize)> {
         let extents = self.extents?;
         if !self.table.has_store() {
             return None;
         }
         // the budget's free bytes past the states and shadows the promised seats still want
-        let spare =
-            budget_free(account).saturating_sub(records.records_still_wanted(Some(seat), false));
+        let spare = budget_free(account).saturating_sub(wanted);
         let backable = extents.backed + self.extents_a_spare_backs(account, spare);
         let more = extents
             .limit(backable)

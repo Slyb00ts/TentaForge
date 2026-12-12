@@ -2581,6 +2581,11 @@ pub struct NativePrefillEngine {
     /// this round changes the addressing and not the layout — a paged address and the linear one it
     /// replaces are the same address, to the byte, until something writes a different table.
     block_table: MemoryBuffer,
+    /// **The table in 16-position tiles** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): where a group's
+    /// table holds `16 · s` positions a block and a lane is cut by key heads, that lane's programs read block `b`'s tile
+    /// `k` at entry `s · b + k` of this mirror, a row rewritten at each of its lane's sends
+    /// ([`Self::tiled_lane_row`]). `None` for a table of sixteen positions a block.
+    tiled_table: Option<TiledTable>,
     /// **The shared seat pool the row addresses come from** (ADR-0069; [`tenta_pool_runtime::SeatPool`] over one
     /// [`BlockTable`], [`Self::table`]): the pool is cut whole on the card, with no extents and no store, so the
     /// pool's roads below the card find nothing to move yet.
@@ -4146,6 +4151,7 @@ impl NativePrefillEngine {
             opened_with: context.opened_with(),
             weight_bytes: placed_bytes,
             block_table,
+            tiled_table: None,
             pool: tenta_pool_runtime::SeatPool::cut(
                 tenta_cache::kv_table::KvTable::Whole(map),
                 kv_extents,
@@ -9384,6 +9390,34 @@ impl NativePrefillEngine {
     /// one hundred and ninety tests green. What sees a dead upload is `examples/row-upload`, which
     /// claims a region and compares the buffer the card reads with the map the host holds; the
     /// mutation table in `evidence/TF-P02-054/raw/` records that it does, for both spellings.
+    /// **Where a tiled lane's programs read region `region`'s row** (ADR-0049 amendment of 2026-12-12), its row just sent
+    /// at `at` by [`Self::send_row`]: the row's tiled entries in [`TiledTable`] and the tiles a table entry, rewritten
+    /// from the map's own row at every send (only its entries that differ from what the mirror last wrote), so no road that
+    /// writes the table itself (a swap, an image, a fill) leaves them stale; `None` for a lane the mirror does not tile.
+    pub(super) fn tiled_lane_row(
+        &mut self,
+        region: usize,
+        at: usize,
+        lane: usize,
+    ) -> io::Result<Option<(u64, u64)>> {
+        if !self
+            .tiled_table
+            .as_ref()
+            .is_some_and(|table| table.tiles_lane(lane))
+        {
+            return Ok(None);
+        }
+        let whole = self
+            .table()?
+            .row_le_bytes(region)
+            .map_err(io::Error::other)?;
+        let Some(table) = self.tiled_table.as_mut() else {
+            return Ok(None);
+        };
+        table.write(at, &whole)?;
+        Ok(Some((table.row(at), table.tiles as u64)))
+    }
+
     fn send_row(&mut self, expected_region: usize, mapped: MappedRow) -> io::Result<RowVa> {
         // **A tautology at every call site, said plainly, because the commit that added this claimed
         // otherwise.** It claimed this was "the one place in the tree where a region comparison is
@@ -10166,6 +10200,111 @@ pub use tenta_core_types::seat::{BatchStream, Seat};
 /// are counted — it is not an impossibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowVa(u64);
+
+/// **A pool table's mirror in 16-position tiles** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): the
+/// group's table holds `16 · tiles` positions a block, and a lane cut by key heads holds every position of a block, so
+/// its one-card programs read block `b`'s tile `k` at entry `tiles · b + k`, a pool row of the lane's width a position.
+/// Every entry of the table is mirrored (an unmapped entry stays unmapped in every tile), so a row the table sends is
+/// current here too.
+pub(crate) struct TiledTable {
+    buffer: MemoryBuffer,
+    /// The table's own entries as the mirror last wrote them: a send writes only the entries that differ, since the
+    /// buffer is uncached host memory and a whole row a seat, lane and rank every round held an eight-seat decode
+    /// round at 30 ms where its passes took 13.
+    shadow: Vec<u8>,
+    tiles: usize,
+    /// One a pool lane: whether its programs read this mirror.
+    lanes: Vec<bool>,
+}
+
+impl TiledTable {
+    /// The mirror of the table `raw` (its little-endian `u32` entries) in `tiles` tiles a block.
+    pub(crate) fn of(
+        context: &NativeContext,
+        raw: &[u8],
+        tiles: usize,
+        lanes: Vec<bool>,
+    ) -> io::Result<Self> {
+        let expanded = tiled_entries(raw, tiles);
+        let mut buffer =
+            MemoryBuffer::allocate(context, expanded.len() as u64, MemoryKind::HostData)?;
+        buffer.write(0, &expanded)?;
+        Ok(Self {
+            buffer,
+            shadow: raw.to_vec(),
+            tiles,
+            lanes,
+        })
+    }
+
+    /// Whether pool lane `lane`'s programs read this mirror.
+    pub(crate) fn tiles_lane(&self, lane: usize) -> bool {
+        self.lanes.get(lane).copied().unwrap_or(false)
+    }
+
+    /// Each pool lane's tiles a table block: the mirror's for a lane that reads it, one otherwise.
+    pub(crate) fn lane_tiles(&self) -> Vec<u64> {
+        self.lanes
+            .iter()
+            .map(|tiled| if *tiled { self.tiles as u64 } else { 1 })
+            .collect()
+    }
+
+    fn write(&mut self, at: usize, row: &[u8]) -> io::Result<()> {
+        let end = at
+            .checked_add(row.len())
+            .filter(|end| {
+                *end <= self.shadow.len() && at.is_multiple_of(4) && row.len().is_multiple_of(4)
+            })
+            .ok_or_else(|| io::Error::other("a tiled row past the mirror's table"))?;
+        let mut word = 0;
+        while word < row.len() {
+            if row[word..word + 4] == self.shadow[at + word..at + word + 4] {
+                word += 4;
+                continue;
+            }
+            // (one write a run of changed entries)
+            let from = word;
+            while word < row.len() && row[word..word + 4] != self.shadow[at + word..at + word + 4] {
+                word += 4;
+            }
+            self.buffer.write(
+                (at + from) * self.tiles,
+                &tiled_entries(&row[from..word], self.tiles),
+            )?;
+        }
+        self.shadow[at..end].copy_from_slice(row);
+        Ok(())
+    }
+
+    /// Where the tiled entries of the row at byte `at` of the table begin.
+    fn row(&self, at: usize) -> u64 {
+        self.buffer.va() + (at * self.tiles) as u64
+    }
+}
+
+/// **A table row's entries in `tiles` tiles a block**: entry `b` becomes `tiles · b + k` for `k` below `tiles`, an
+/// unmapped entry (`u32::MAX`) unmapped in each.
+pub(crate) fn tiled_entries(row: &[u8], tiles: usize) -> Vec<u8> {
+    let tiles = tiles.max(1);
+    row.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|word| {
+            let entry = u32::from_le_bytes(*word);
+            (0..tiles).flat_map(move |tile| {
+                if entry == u32::MAX {
+                    u32::MAX
+                } else {
+                    entry
+                        .saturating_mul(tiles as u32)
+                        .saturating_add(tile as u32)
+                }
+                .to_le_bytes()
+            })
+        })
+        .collect()
+}
 
 impl RowVa {
     /// The eight bytes a batched step's record carries.
@@ -16466,5 +16605,65 @@ mod dense_room_tests {
                 && span.contains("crate::kernels::schedule::PromptPassesWritten"),
             "a chunk refused after a written one answers its refusal as one without effect"
         );
+    }
+}
+
+#[cfg(test)]
+mod tiled_table_tests {
+    use super::tiled_entries;
+    use tenta_pool_runtime::ring_blocks;
+
+    /// **A ring's bounds stay in table blocks, and a lane cut by key heads reads each of its positions at its tiled
+    /// entry** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): the table holds `16 · s` positions a
+    /// block, a ring drops and bounds whole table blocks, and a tiled lane's program reads position `p` of a row whose
+    /// first entry is ring origin `o` at entry `p / 16 − o · s` of the tiled row, the block `16 · s` positions named by
+    /// the table's entry `p / (16 · s) − o`, tile `(p / 16) mod s`. Every position a sliding window of 1,024 reads
+    /// behind a row the ring still holds lies on such an entry, and an unmapped entry stays unmapped in every tile.
+    ///
+    /// **Mutation caught:** a tiled entry that does not scale by `s` or does not add the tile, an origin not scaled by
+    /// `s`, or a ring counted in sixteen-position tiles where the table counts blocks of `16 · s`.
+    #[test]
+    fn a_tiled_lane_reads_every_window_position_at_its_ring_entry() {
+        let window = 1024;
+        for slices in [2_usize, 4] {
+            let block = 16 * slices;
+            for last in [window - 1, window, 3 * window + 7, 9 * window + block - 1] {
+                let first = (last + 1).saturating_sub(window);
+                let origin = first / block;
+                let held = last / block - origin + 1;
+                assert!(
+                    held <= ring_blocks(window, 1, block),
+                    "a ring of {slices} slices holds {held} table blocks past its bound"
+                );
+                // (the ring's row: its blocks from the origin, then one unmapped entry)
+                let row: Vec<u32> = (0..held as u32)
+                    .map(|index| 1000 + 7 * index)
+                    .chain([u32::MAX])
+                    .collect();
+                let raw: Vec<u8> = row.iter().flat_map(|entry| entry.to_le_bytes()).collect();
+                let tiled: Vec<u32> = tiled_entries(&raw, slices)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect();
+                assert_eq!(tiled.len(), row.len() * slices);
+                for position in first..=last {
+                    let at = position / 16 - origin * slices;
+                    let table = row[position / block - origin];
+                    assert_eq!(
+                        tiled[at],
+                        table * slices as u32 + ((position / 16) % slices) as u32,
+                        "position {position} of a ring at block {origin}, {slices} slices"
+                    );
+                }
+                assert!(
+                    tiled[held * slices..]
+                        .iter()
+                        .all(|entry| *entry == u32::MAX),
+                    "an unmapped entry mapped in a tile"
+                );
+            }
+        }
     }
 }

@@ -260,6 +260,29 @@ impl StepEngine for NvidiaStreamEngine {
         self.next_page_map_bytes()
     }
 
+    fn verify_shadows_missing(&self, seats: &[usize]) -> usize {
+        seats
+            .iter()
+            .filter(|&&seat| self.shadow_held(seat).is_none())
+            .count()
+    }
+
+    fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+        self.takes_map_bytes(takes)
+    }
+
+    fn state_verify_records_of(&self, promised: &[usize], seat: usize) -> u64 {
+        self.verify_records_of(promised, seat)
+    }
+
+    fn state_draft(&self, seat: usize, drafts: bool) {
+        self.draft_state(seat, drafts);
+    }
+
+    fn state_drafts(&self, seat: usize) -> bool {
+        self.state_drafts_of(seat)
+    }
+
     /// **Charges the engine's maps to its card's ledger** under `p` (the one budget); `None` outside it.
     fn join_device_ledger(
         &mut self,

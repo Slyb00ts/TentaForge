@@ -909,6 +909,16 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
                 .drafter_contexts_wanted(&self.seats.promised_positions())
     }
 
+    fn verify_records_of(&self, seat: usize) -> u64 {
+        if self.budget.is_none() {
+            return 0;
+        }
+        let promised: Vec<usize> = (0..self.taken.len())
+            .filter(|&other| other == seat || self.seats.promised_blocks(other) > 0)
+            .collect();
+        self.engine.state_verify_records_of(&promised, seat)
+    }
+
     /// One seat's recurrent page and drafter ring as records of `P` (its verify lane is allocated beside the pool, not a
     /// record of it); zero outside the one budget.
     fn seat_record_charges(&self) -> RecordCharges {

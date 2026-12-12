@@ -139,16 +139,18 @@ impl<M: PageMemory> RecordDevice for PageDevice<'_, M> {
 impl RecurrentPagePool {
     /// A pool of `pages` pages for `seats` seat ids, a page `page_bytes` over every arena.
     pub(crate) fn new(seats: usize, pages: usize, page_bytes: u64) -> Self {
-        Self::with_shadows(seats, pages, 0, page_bytes)
+        Self::with_shadows(seats, pages, 0, false, page_bytes)
     }
 
     /// **A pool of `pages` pages and `shadows` verify shadows** (the Stream engine's verify lanes, ADR-0069 step 4b's note
     /// of 2026-12-09): a shadow is a page of the same arenas, the shared table's `Shadow` kind in the states table, at most
-    /// `shadows` held at once; the arenas hold `pages + shadows` pages.
+    /// `shadows` held at once; the arenas hold `pages + shadows` pages. `verifies`: the pool's seats verify (its verify
+    /// lanes, not the prompt cut's walked copies alone), so every promised seat is charged a shadow.
     pub(crate) fn with_shadows(
         seats: usize,
         pages: usize,
         shadows: usize,
+        verifies: bool,
         page_bytes: u64,
     ) -> Self {
         Self {
@@ -156,10 +158,15 @@ impl RecurrentPagePool {
                 seats,
                 RecordCaps::counted(pages, shadows, 0, 0),
                 // a page is charged whole (`granule` its own bytes): the shared demand reads the table
-                // (`Self::records_still_wanted`); nothing else reads the granule
+                // (`Self::records_still_wanted`); nothing else reads the granule. **A pool that verifies charges every
+                // promised seat its shadow too** (a page of the same arenas a verify pass maps): left out, a promise and
+                // the extents backed past the records counted the states alone, and eight drafting 8K prompts' verify
+                // passes mapped their shadows out of the budget the first chunks' extents were promised from, so a
+                // seated prompt found no block and was refused after the drain bound (the 3090's 429s of 2026-12-12)
                 RecordRule {
                     granule: Some(page_bytes.max(1)),
                     state: Some(page_bytes),
+                    shadow: verifies.then_some(page_bytes),
                     ..RecordRule::default()
                 },
             ),
@@ -307,6 +314,11 @@ impl RecurrentPagePool {
         self.table.free_slots(RecordTable::States).first().copied()
     }
 
+    /// The `n`-th lowest free page (from zero), the one the `n + 1`-th take is given.
+    pub(crate) fn nth_free(&self, n: usize) -> Option<u32> {
+        self.table.free_slots(RecordTable::States).get(n).copied()
+    }
+
     pub(crate) fn free_pages(&self) -> usize {
         self.table.takeable(RecordKind::State)
     }
@@ -337,11 +349,33 @@ impl RecurrentPagePool {
     /// each such seat that holds none, past the free pages still backed. What the serving road's `RecordDemand` answers in
     /// place of its own count, the same figure (`the_shared_demand_answers_the_pages_old_count`).
     pub(crate) fn records_still_wanted(&self, promised: impl Fn(usize) -> bool) -> u64 {
+        self.promised_view(promised)
+            .records_still_wanted(None, false)
+    }
+
+    /// **The bytes `seat`'s verify shadow adds to what the seats `promised` names still want** (the shared
+    /// `PoolRecords::verify_records_of`): what the seat leaves of `P` by running undrafted.
+    pub(crate) fn verify_records_of(&self, promised: impl Fn(usize) -> bool, seat: usize) -> u64 {
+        self.promised_view(promised).verify_records_of(seat)
+    }
+
+    /// **Notes whether `seat`'s request drafts** (the shared `PoolRecords::draft`): an undrafted seat wants no shadow.
+    pub(crate) fn draft(&mut self, seat: usize, drafts: bool) {
+        self.table.draft(seat, drafts);
+    }
+
+    /// **Whether `seat`'s request drafts** (the shared `PoolRecords::drafts`).
+    pub(crate) fn drafts(&self, seat: usize) -> bool {
+        self.table.drafts(seat)
+    }
+
+    /// The table with the seats `promised` names marked promised.
+    fn promised_view(&self, promised: impl Fn(usize) -> bool) -> PoolRecords {
         let mut view = self.table.clone();
         for seat in 0..view.seats() {
             view.promise(seat, promised(seat));
         }
-        view.records_still_wanted(None, false)
+        view
     }
 }
 
@@ -433,6 +467,42 @@ mod tests {
         assert_eq!(arenas.zeroed, vec![0], "the reused page is zeroed");
     }
 
+    /// **The page a word's `n + 1`-th take lands on is `nth_free(n)`**, a seat's page and a verify shadow alike, so the
+    /// verify word's admission prices its shadows' maps up to the page the pass maps (a shadow its admission left out met
+    /// the shortage inside the pass, answered `PARTIAL`).
+    ///
+    /// **Mutation.** Count only the seats' own kind in `nth_free`, or skip the held pages: this fails.
+    #[test]
+    fn the_nth_free_page_is_where_the_word_s_takes_land() {
+        let mut arenas = Arenas::one_budget(usize::MAX);
+        let mut pool = RecurrentPagePool::with_shadows(4, 3, 2, true, 64);
+        assert_eq!((pool.nth_free(0), pool.nth_free(1)), (Some(0), Some(1)));
+        assert_eq!(pool.take(2, &mut arenas).unwrap(), PageTake::Taken(0));
+        let (page, shadow) = (pool.nth_free(0), pool.nth_free(1));
+        assert_eq!(
+            pool.take(0, &mut arenas).unwrap(),
+            PageTake::Taken(page.unwrap() as usize)
+        );
+        assert_eq!(
+            pool.take_shadow(0, &mut arenas).unwrap(),
+            PageTake::Taken(shadow.unwrap() as usize),
+            "the second take of a word lands on the second free page"
+        );
+        assert_eq!(
+            arenas.frontier,
+            Some(3),
+            "the arenas mapped up to the shadow"
+        );
+        pool.give_back(2);
+        assert_eq!(
+            pool.nth_free(0),
+            Some(0),
+            "a page given back is the lowest free again"
+        );
+        assert_eq!(pool.nth_free(2), Some(4));
+        assert_eq!(pool.nth_free(3), None);
+    }
+
     /// **A verify shadow is a page of the same arenas** (the Stream engine's verify lanes): taken past the seats' pages'
     /// cap only up to the shadows' cap, never zeroed when taken, counted by `top`, and adopted whole: the seat holds the
     /// shadow's page, its old page is free and zeroed at its next take as a seat's page.
@@ -442,7 +512,7 @@ mod tests {
     #[test]
     fn a_verify_shadow_is_a_page_taken_unzeroed_and_adopted_whole() {
         let mut arenas = Arenas::whole();
-        let mut pool = RecurrentPagePool::with_shadows(4, 3, 1, 64);
+        let mut pool = RecurrentPagePool::with_shadows(4, 3, 1, true, 64);
         assert_eq!(
             pool.pages(),
             4,
@@ -581,5 +651,30 @@ mod tests {
             let old = missing.saturating_sub(pool.spare_pages()) as u64 * 64;
             assert_eq!(pool.records_still_wanted(|seat| promised[seat]), old);
         }
+    }
+
+    /// **A pool that verifies charges every promised seat its shadow beside its page** (the shared rule's `shadow`):
+    /// two promised seats holding nothing want four pages, a seat holding its page still wants its shadow, a seat holding
+    /// both wants nothing, and a pool whose shadows are the prompt cut's walked copies alone charges pages only.
+    ///
+    /// **Mutation.** Leave the shadow out of the rule, or charge it where the pool does not verify: this fails.
+    #[test]
+    fn a_verifying_pool_charges_each_promised_seat_its_shadow() {
+        let mut arenas = Arenas::whole();
+        let mut pool = RecurrentPagePool::with_shadows(4, 4, 2, true, 64);
+        assert_eq!(pool.records_still_wanted(|seat| seat < 2), 4 * 64);
+        assert_eq!(pool.take(0, &mut arenas).unwrap(), PageTake::Taken(0));
+        assert_eq!(
+            pool.records_still_wanted(|seat| seat == 0),
+            64,
+            "its shadow"
+        );
+        assert_eq!(
+            pool.take_shadow(0, &mut arenas).unwrap(),
+            PageTake::Taken(1)
+        );
+        assert_eq!(pool.records_still_wanted(|seat| seat == 0), 0);
+        let cut_only = RecurrentPagePool::with_shadows(4, 4, 1, false, 64);
+        assert_eq!(cut_only.records_still_wanted(|seat| seat < 2), 2 * 64);
     }
 }

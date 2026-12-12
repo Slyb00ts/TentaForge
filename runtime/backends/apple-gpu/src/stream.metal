@@ -1673,9 +1673,7 @@ kernel void stream_gdn_step_f32(device const float *convolved [[buffer(0)]],
             out = (sums[block][0][lane] + sums[block][1][lane]) + (sums[block][2][lane] + sums[block][3][lane]);
             outs[column] = out;
         }
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            slots[r] = float(half(slots[r]));
-        }
+        // the one token's state, rounded once to the half it is kept in (the parts kernel's round and store)
         for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
             s[ulong(first_row + r) * width + column] = half(slots[r]);
         }

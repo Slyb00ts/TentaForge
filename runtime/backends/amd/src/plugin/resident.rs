@@ -10933,7 +10933,7 @@ impl PendingLoad {
                 crate::kernels::gemma4::gemma4_rank_window(&model, rank, ranks)
                     .map_err(|error| span(&error))?,
             );
-            let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
+            let own = crate::kernels::gemma4::gemma4_pool_shape(&shape, rank, ranks)
                 .map_err(|error| span(&error))?;
             rows.push(tenta_pool_runtime::KvRows::of(&own).ok_or_else(|| {
                 AmdPluginRefusal::ModelManifest("a Gemma 4 rank's shape states no rows".to_owned())

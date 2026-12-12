@@ -888,9 +888,8 @@ fn a_tier_mapped_at_the_cut_is_priced_as_the_files_and_a_sealed_tier_is_never_ma
     };
     let device = &opened.device;
     let raw = || {
-        crate::ffi::MtlDevice::system_default()
-            .expect("the device")
-            .current_allocated_bytes() as u64
+        crate::device::allocated_now(&crate::ffi::MtlDevice::system_default().expect("the device"))
+            as u64
     };
     for sealed in [false, true] {
         let mut host = cached(device, NARROW, CacheKind::Half, false, 1);

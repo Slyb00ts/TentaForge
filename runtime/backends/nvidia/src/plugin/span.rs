@@ -615,6 +615,9 @@ pub(crate) fn served_for_seal(
     // one byte budget (ABI 50) by `hold_under_budget`
     if let Some((slots, rule, _)) = spill {
         served.add_store(slots, rule)?;
+        // a lone prompt's chunk run keeps the wide tail; beside another seat a step writes one prompt word (the floor
+        // the host cuts a seated prompt by) or one pass at most
+        served.narrow_keep_tail(word(word_rows)?.max(limits.max_rows));
     }
     if let Some(ask) = disk.filter(|_| one_depth) {
         served.open_disk_tier(ask)?;
@@ -3250,6 +3253,46 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::next_state_page_map_bytes(&**engine),
             Self::Stream(engine) => StepEngine::next_state_page_map_bytes(&**engine),
             _ => 0,
+        }
+    }
+
+    fn verify_shadows_missing(&self, seats: &[usize]) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::verify_shadows_missing(&**engine, seats),
+            Self::Stream(engine) => StepEngine::verify_shadows_missing(&**engine, seats),
+            _ => 0,
+        }
+    }
+
+    fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::state_takes_map_bytes(&**engine, takes),
+            Self::Stream(engine) => StepEngine::state_takes_map_bytes(&**engine, takes),
+            _ => 0,
+        }
+    }
+
+    fn state_verify_records_of(&self, promised: &[usize], seat: usize) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::state_verify_records_of(&**engine, promised, seat),
+            Self::Stream(engine) => StepEngine::state_verify_records_of(&**engine, promised, seat),
+            _ => 0,
+        }
+    }
+
+    fn state_draft(&self, seat: usize, drafts: bool) {
+        match self {
+            Self::Card(engine) => StepEngine::state_draft(&**engine, seat, drafts),
+            Self::Stream(engine) => StepEngine::state_draft(&**engine, seat, drafts),
+            _ => {}
+        }
+    }
+
+    fn state_drafts(&self, seat: usize) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::state_drafts(&**engine, seat),
+            Self::Stream(engine) => StepEngine::state_drafts(&**engine, seat),
+            _ => true,
         }
     }
 

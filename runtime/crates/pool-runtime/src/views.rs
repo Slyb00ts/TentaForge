@@ -116,6 +116,13 @@ pub trait RecordDemand: crate::DeviceErrors {
     /// What one seat's records charge.
     fn seat_record_charges(&self) -> RecordCharges;
 
+    /// **The bytes `seat`'s verify records add to [`Self::records_still_wanted`]** with `seat` named
+    /// (its shadow; `PoolRecords::verify_records_of`): what its request leaves of the budget by
+    /// running undrafted. Zero for a device that charges no verify record.
+    fn verify_records_of(&self, _seat: usize) -> u64 {
+        0
+    }
+
     /// **Gives the spare records back** (and the drafter's spare rings): the `make_room` of
     /// [`crate::PoolArena::map_extent`].
     ///

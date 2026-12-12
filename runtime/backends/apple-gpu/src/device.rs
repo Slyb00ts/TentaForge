@@ -238,7 +238,7 @@ impl MetalRoom {
             return free;
         }
         self.working_set
-            .saturating_sub(device_count(self.device.current_allocated_bytes()))
+            .saturating_sub(device_count(allocated_now(&self.device)))
     }
 }
 
@@ -371,10 +371,10 @@ pub struct MetalDevice {
 
 impl Drop for MetalDevice {
     /// The residency set's removals of what this opening made are committed as it closes (a model's unload), not left
-    /// to the next work of another opening.
+    /// to the next work of another opening; with no opening left, a buffer dropped later commits its removal at once.
     fn drop(&mut self) {
         if let Some(set) = &self.residency {
-            set.commit_pending();
+            set.closed();
         }
     }
 }
@@ -384,6 +384,24 @@ static RESIDENCY_SETS: Mutex<Vec<(u64, Arc<ffi::MtlResidencySet>)>> = Mutex::new
 
 /// **The residency set of the device `identity` names**, made at its first opening, holding at most the device's
 /// recommended working set; `None` where the system has none.
+/// **`currentAllocatedSize` with no removal pending**: every residency set's removals are committed first, so a buffer
+/// dropped since the last commit (whose retain waits for that commit, [`ffi::MtlResidencySet`]) is no longer counted.
+/// Every read of the device's own count goes through here: a ledger charge leaves at the drop, and the room an admission
+/// reads must leave with it, or a graph unloaded beside an open device would keep its bytes counted until the next
+/// allocation, which a refused admission never reaches.
+pub(crate) fn allocated_now(device: &ffi::MtlDevice) -> usize {
+    let sets: Vec<Arc<ffi::MtlResidencySet>> = RESIDENCY_SETS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(_, set)| Arc::clone(set))
+        .collect();
+    for set in sets {
+        set.commit_removals();
+    }
+    device.current_allocated_bytes()
+}
+
 fn residency_of(
     identity: &MetalIdentity,
     device: &ffi::MtlDevice,
@@ -436,6 +454,9 @@ impl MetalDevice {
         let room_device = ffi::MtlDevice::system_default().ok_or(MetalError::NoDevice)?;
         let accounts = accounts_of(&identity, room_device);
         let residency = residency_of(&identity, &device).filter(|set| queue.add_residency_set(set));
+        if let Some(set) = &residency {
+            set.opened();
+        }
         let keep_warm = crate::keep_warm::of(identity.registry_id, residency.as_ref());
         let opened = keep_warm.as_ref().map(crate::keep_warm::KeepWarm::open);
         Ok(Self {
@@ -607,7 +628,7 @@ impl MetalDevice {
     /// covers what Metal allocates for queues, libraries and pipelines, without the files mapped into it
     /// ([`device_count`]).
     pub fn device_allocated_bytes(&self) -> usize {
-        usize::try_from(device_count(self.device.current_allocated_bytes())).unwrap_or(usize::MAX)
+        usize::try_from(device_count(allocated_now(&self.device))).unwrap_or(usize::MAX)
     }
 
     /// **The bytes the device can still give**: its recommended working set less what is allocated

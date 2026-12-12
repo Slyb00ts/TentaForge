@@ -764,12 +764,17 @@ mod metal {
         held: std::sync::Mutex<Held>,
     }
 
-    /// A [`MtlResidencySet`]'s changes not yet committed and the bytes it holds.
+    /// A [`MtlResidencySet`]'s changes not yet committed, the bytes it holds and the device's live openings.
     #[derive(Default)]
     struct Held {
         added: bool,
-        removed: bool,
+        /// The retains of the allocations removed since the last commit: kept until the commit that carries their
+        /// removal, so the set never names a freed buffer (whether or not the set retains what it holds).
+        leaving: Vec<Object>,
         bytes: u64,
+        /// The openings of the device that use the set ([`MtlResidencySet::opened`]); with none, a removal is committed
+        /// at once, since no command buffer or allocation will commit it.
+        openings: usize,
     }
 
     // SAFETY: the set is changed only under `held`, which orders every message to it; Metal's residency set is safe to
@@ -783,7 +788,8 @@ mod metal {
     /// place in the set whatever order the two drop in.
     pub(crate) struct ResidentEntry {
         set: std::sync::Arc<MtlResidencySet>,
-        allocation: Object,
+        /// `None` only once dropped (the retain moved to the set's [`Held::leaving`]).
+        allocation: Option<Object>,
         bytes: u64,
     }
 
@@ -873,43 +879,71 @@ mod metal {
             held.bytes += bytes;
             Some(ResidentEntry {
                 set: std::sync::Arc::clone(self),
-                allocation,
+                allocation: Some(allocation),
                 bytes,
             })
         }
 
         /// **Commits the additions and removals since the last commit, and requests the set's residency again after an
-        /// addition**; nothing where none is pending. Called before a command buffer opens, before a buffer is made and
-        /// as an opening of the device closes.
+        /// addition**; nothing where none is pending. Called before a command buffer opens and as an opening of the device
+        /// closes ([`Self::closed`]).
         pub(crate) fn commit_pending(&self) {
-            let mut held = self.held();
-            if !held.added && !held.removed {
-                return;
-            }
-            let _pool = Pool::push();
-            // SAFETY: `-commit` and `-requestResidency` take no arguments and answer nothing.
-            unsafe {
-                send::<_, ()>(self.set.raw(), c"commit", ());
-                if held.added {
-                    send::<_, ()>(self.set.raw(), c"requestResidency", ());
+            let leaving = {
+                let mut held = self.held();
+                if !held.added && held.leaving.is_empty() {
+                    return;
                 }
-            }
-            held.added = false;
-            held.removed = false;
+                let request = held.added;
+                self.commit_locked(&mut held, request)
+            };
+            drop(leaving);
         }
 
         /// **Commits the set's changes where a removal is among them**, its residency requested at the next
         /// [`Self::commit_pending`]: before a buffer is made, so a dropped buffer's pages leave the device's count
         /// before the room is read, while a burst of new buffers commits nothing.
         pub(crate) fn commit_removals(&self) {
-            let mut held = self.held();
-            if !held.removed {
-                return;
-            }
+            let leaving = {
+                let mut held = self.held();
+                if held.leaving.is_empty() {
+                    return;
+                }
+                self.commit_locked(&mut held, false)
+            };
+            drop(leaving);
+        }
+
+        /// The set committed (its residency requested where `request`), under its lock: answers the retains of the
+        /// removed allocations the commit carried, released by the caller once the lock is left.
+        fn commit_locked(&self, held: &mut Held, request: bool) -> Vec<Object> {
             let _pool = Pool::push();
-            // SAFETY: `-commit` takes no arguments and answers nothing.
-            unsafe { send::<_, ()>(self.set.raw(), c"commit", ()) };
-            held.removed = false;
+            // SAFETY: `-commit` and `-requestResidency` take no arguments and answer nothing.
+            unsafe {
+                send::<_, ()>(self.set.raw(), c"commit", ());
+                if request {
+                    send::<_, ()>(self.set.raw(), c"requestResidency", ());
+                }
+            }
+            if request {
+                held.added = false;
+            }
+            std::mem::take(&mut held.leaving)
+        }
+
+        /// **An opening of the device that uses the set begins**: while one is open, a removal waits for the set's next
+        /// commit.
+        pub(crate) fn opened(&self) {
+            self.held().openings += 1;
+        }
+
+        /// **An opening of the device closes**: what it left pending is committed, and with no opening left a later
+        /// removal commits at once.
+        pub(crate) fn closed(&self) {
+            {
+                let mut held = self.held();
+                held.openings = held.openings.saturating_sub(1);
+            }
+            self.commit_pending();
         }
 
         /// **Requests the set's residency again** (the keep-warm's tick, `crate::keep_warm`): what the system let go while
@@ -924,19 +958,28 @@ mod metal {
 
     impl Drop for ResidentEntry {
         fn drop(&mut self) {
-            let mut held = self.set.held();
-            let _pool = Pool::push();
-            // SAFETY: `-removeAllocation:` takes an allocation of the set and answers nothing. The removal is committed
-            // with the set's next changes, not one commit a buffer.
-            unsafe {
-                send::<_, ()>(
-                    self.set.set.raw(),
-                    c"removeAllocation:",
-                    (self.allocation.raw(),),
-                );
-            }
-            held.removed = true;
-            held.bytes = held.bytes.saturating_sub(self.bytes);
+            let Some(allocation) = self.allocation.take() else {
+                return;
+            };
+            let leaving = {
+                let mut held = self.set.held();
+                let _pool = Pool::push();
+                // SAFETY: `-removeAllocation:` takes an allocation of the set and answers nothing. The removal is
+                // committed with the set's next changes, not one commit a buffer, and the entry's retain is kept until
+                // then.
+                unsafe {
+                    send::<_, ()>(
+                        self.set.set.raw(),
+                        c"removeAllocation:",
+                        (allocation.raw(),),
+                    );
+                }
+                held.leaving.push(allocation);
+                held.bytes = held.bytes.saturating_sub(self.bytes);
+                // no opening left to commit it: now
+                (held.openings == 0).then(|| self.set.commit_locked(&mut held, false))
+            };
+            drop(leaving);
         }
     }
 

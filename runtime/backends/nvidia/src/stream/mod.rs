@@ -1662,6 +1662,7 @@ impl NvidiaStreamEngine {
                     limits.seats,
                     limits.pages(),
                     limits.verify_lanes + cut::cut_pages(one_budget),
+                    limits.verify_lanes > 0,
                     page_bytes,
                 )),
                 page_maps: Mutex::new(pool::PageMaps {

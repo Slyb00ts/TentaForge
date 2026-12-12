@@ -482,6 +482,9 @@ pub struct PoolRecords {
     /// Whether the drafter knows each seat's context (AMD's `held(seat).is_some()`): known from the
     /// start and after a reset, unknown once forgotten ([`Self::note_context`]).
     context: Vec<bool>,
+    /// **Seats whose request runs undrafted** ([`Self::draft`]): no verify shadow and no ring is
+    /// wanted for them.
+    undrafted: Vec<bool>,
     dry: u64,
     pub(crate) rule: crate::record_demand::RecordRule,
     /// The order a give-back takes spares in ([`GiveBackOrder`]).
@@ -513,6 +516,7 @@ impl PoolRecords {
             promise: vec![PromiseMark::Unsaid; seats],
             ahead: vec![false; seats],
             context: vec![true; seats],
+            undrafted: vec![false; seats],
             dry: 0,
             rule,
             give_back_order: GiveBackOrder::DEFAULT,
@@ -1168,6 +1172,20 @@ impl PoolRecords {
         if !promised {
             self.hold_ahead(seat, false);
         }
+    }
+
+    /// **Notes whether `seat`'s request drafts** (`SeatPool::store_promise_drafts`): a seat that
+    /// does not wants no verify shadow and no ring. Every seat drafts until told otherwise.
+    pub fn draft(&mut self, seat: usize, drafts: bool) {
+        if let Some(undrafted) = self.undrafted.get_mut(seat) {
+            *undrafted = !drafts;
+        }
+    }
+
+    /// Whether `seat`'s request drafts ([`Self::draft`]).
+    #[must_use]
+    pub fn drafts(&self, seat: usize) -> bool {
+        !self.undrafted.get(seat).copied().unwrap_or(false)
     }
 
     /// `seat`'s promise mark.

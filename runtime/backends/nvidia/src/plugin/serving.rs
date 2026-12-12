@@ -1010,6 +1010,30 @@ pub(crate) trait StepEngine {
     fn next_state_page_map_bytes(&self) -> u64 {
         0
     }
+    /// How many of `seats` would take a verify shadow they do not hold yet (a verify run of more than one row holds one
+    /// at its pass's end); zero for an engine whose verify takes no record of the one budget.
+    fn verify_shadows_missing(&self, _seats: &[usize]) -> usize {
+        0
+    }
+    /// **The bytes `seat`'s verify records add to what the seats `promised` names still want of `P`** (the shared
+    /// `RecordDemand::verify_records_of`); zero for an engine whose verify takes no record of the one budget.
+    fn state_verify_records_of(&self, _promised: &[usize], _seat: usize) -> u64 {
+        0
+    }
+    /// **Notes whether `seat`'s request drafts** (the shared `SeatPool::store_promise_drafts`): an undrafted seat's verify
+    /// records are not wanted. Nothing for an engine whose verify takes no record of the one budget.
+    fn state_draft(&self, _seat: usize, _drafts: bool) {}
+    /// **Whether `seat`'s request drafts** ([`Self::state_draft`]'s mark): an undrafted seat holds no verify shadow
+    /// in the records `P` holds, so it verifies no run of more than one token. `true` for an engine that marks none.
+    fn state_drafts(&self, _seat: usize) -> bool {
+        true
+    }
+    /// **The bytes `takes` more records of the state arenas map before they are taken** (pages and verify shadows alike,
+    /// each the lowest free one, granules rounded; the one-budget mode): by default `takes` times the next page's map.
+    fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+        self.next_state_page_map_bytes()
+            .saturating_mul(takes as u64)
+    }
     /// **Charges the engine's maps to its card's ledger** under the device's one byte budget `p` (the memory plan's A12), and
     /// answers the account; `None` for an engine with no map of its own.
     ///
@@ -2432,6 +2456,10 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// promise keeps the drafter's short, so it halves to one its draft and verify passes run beside a context; a request's
     /// promise is its prompt's, never the window first.
     warm_up_seat: Option<usize>,
+    /// **The seat whose fresh promise `promise_room` is making**: every `reserve_backed` of it weighs it as a new live
+    /// seat (`SeatPool::store_promise_drafts`), the one after its rings are priced too, where the seat already counts as
+    /// admitted.
+    fresh_promise: Option<usize>,
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -2518,6 +2546,7 @@ impl<E: StepEngine> ServedModel<E> {
             staging_prompts: std::collections::BTreeSet::new(),
             prompt_cut: None,
             warm_up_seat: None,
+            fresh_promise: None,
         })
     }
 
@@ -2547,6 +2576,13 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(());
         };
         self.seats.offer_floor(lanes, floor)
+    }
+
+    /// **The keep tail once more than one seat is promised** (`NvidiaSeatPool::narrow_keep_tail`): one step of
+    /// `rows` rows' blocks and one more.
+    pub(crate) fn narrow_keep_tail(&mut self, rows: usize) {
+        self.seats
+            .narrow_keep_tail(rows.div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize) + 1);
     }
 
     /// **Gives the seat pool the engine's host store** of `slots` slots (plan role `kv-host-store`): a seat that needs a block
@@ -2921,6 +2957,34 @@ impl<E: StepEngine> ServedModel<E> {
             .hold_promised_records(Some(account), self)
     }
 
+    /// **A fresh promise the hold refuses for its verify records alone runs undrafted** (the series review's H1, the
+    /// coordinator's rule of 2026-12-12): its shadow is struck from the records the hold states and the hold is asked
+    /// again; where that holds, the seat's drafter is left out (its texts at `T = 0` are the drafted ones), else its
+    /// drafting mark is restored and `short` answered. Only a seat promised afresh in this call, never the pool
+    /// warm-up's (it measures its draft and verify passes), and only a seat that still drafts.
+    fn hold_undrafted(
+        &mut self,
+        seat: usize,
+        short: tenta_cache::one_budget::Shortfall,
+    ) -> Result<(), tenta_cache::one_budget::Shortfall> {
+        if self.fresh_promise != Some(seat)
+            || self.warm_up_seat == Some(seat)
+            || tenta_pool_runtime::RecordDemand::verify_records_of(&*self, seat) == 0
+        {
+            return Err(short);
+        }
+        self.engine.state_draft(seat, false);
+        if self.hold_promises().is_err() {
+            self.engine.state_draft(seat, true);
+            return Err(short);
+        }
+        self.engine.drafter_leave_out(seat, true);
+        eprintln!(
+            "tenta-backend-nvidia drafter_left_out seat={seat} reason=its-verify-records-lack-the-hold"
+        );
+        Ok(())
+    }
+
     /// **Whether another workspace shares this one's card budget** (under one byte budget with an account).
     fn shares_its_card(&self) -> bool {
         self.budget
@@ -2971,6 +3035,7 @@ impl<E: StepEngine> ServedModel<E> {
         // (a request's first promise may draft again, whatever the seat's last request did)
         if before == 0 && positions > 0 {
             self.engine.drafter_leave_out(seat, false);
+            self.engine.state_draft(seat, true);
         }
         let short = self.reserve_in_extents(seat, positions)?;
         // **the drafter's context is promised with the blocks** (AMD's `reserve_sequence`, the one-pool rule of
@@ -3020,20 +3085,51 @@ impl<E: StepEngine> ServedModel<E> {
         // tail fits what the card can give (its free blocks, what the budget still backs past the promised seats'
         // records and what the seats can spill below their tails); else the promise is taken back and the shortfall
         // answered
+        // **and its request drafts only where the budget holds its verify records too** (the shared
+        // `SeatPool::store_promise_drafts`, the coordinator's rule of 2026-12-12): where they alone are short the seat is
+        // promised undrafted, its shadow and ring never taken (its texts at T = 0 are the drafted ones; the drafter's own
+        // memory stays placed)
         if short.is_none()
             && positions > 0
             && self.seats.in_extents()
-            && self.seats.admitted() > live
-            && let Some(shortfall) = self.seats.shared().store_promise_shortfall(
+            && (self.seats.admitted() > live || self.fresh_promise == Some(seat))
+        {
+            match self.seats.shared().store_promise_drafts(
                 seat,
                 self.account(),
                 (self.seats.spill_keep(), self.seats.seats()),
                 &*self,
                 &*self,
-            )
-        {
-            self.seats.reserve(seat, 0)?;
-            return Ok(Some(shortfall));
+            ) {
+                Ok(true) => {}
+                // the pool warm-up's seat measures its draft and verify passes (left undrafted, it would measure no
+                // transient memory of theirs): it keeps the short and halves its promise, as for its drafter's context
+                Ok(false) if self.warm_up_seat == Some(seat) => {
+                    let shortfall = self.seats.shared().store_promise_shortfall(
+                        seat,
+                        self.account(),
+                        (self.seats.spill_keep(), self.seats.seats()),
+                        &*self,
+                        &*self,
+                    );
+                    if let Some(shortfall) = shortfall {
+                        self.seats.reserve(seat, 0)?;
+                        return Ok(Some(shortfall));
+                    }
+                }
+                Ok(false) => {
+                    self.engine.state_draft(seat, false);
+                    self.engine.drafter_leave_out(seat, true);
+                    eprintln!(
+                        "tenta-backend-nvidia drafter_left_out seat={seat} positions={positions} \
+                         reason=its-verify-records-lack-room"
+                    );
+                }
+                Err(shortfall) => {
+                    self.seats.reserve(seat, 0)?;
+                    return Ok(Some(shortfall));
+                }
+            }
         }
         Ok(short)
     }
@@ -3741,6 +3837,23 @@ impl<E: StepEngine> ServedModel<E> {
         positions: u64,
         before: usize,
     ) -> NvidiaResult<(BlocksShort, Option<u64>)> {
+        // **a fresh promise is weighed after its rings are priced too** (the 3090's drafter-on own-8K of 2026-12-12: the
+        // check read the records before the streaming rings were priced, the retry after the price skipped it as a seat
+        // already admitted, and a lone 8K request was seated with 75 MB of `P` past its records, short of one 80 MiB extent,
+        // and refused 429 at its first chunk; now it waits at the head of the queue)
+        self.fresh_promise = (before == 0 && positions > 0).then_some(seat);
+        let answer = self.promise_room_roads(seat, positions, before);
+        self.fresh_promise = None;
+        answer
+    }
+
+    /// [`Self::promise_room`]'s roads, the fresh promise marked.
+    fn promise_room_roads(
+        &mut self,
+        seat: usize,
+        positions: u64,
+        before: usize,
+    ) -> NvidiaResult<(BlocksShort, Option<u64>)> {
         let mut shortfall = self.reserve_backed(seat, position(positions)?)?;
         let mut rings_short = None;
         // **the drafter's spare records give their room back before a promise is short** (ruling 2's hysteresis: a ring
@@ -3837,13 +3950,16 @@ impl<E: StepEngine> ServedModel<E> {
         // another model on the card mapped first; a hold the ledger refuses takes the promise back and answers the shortfall
         // (spare drafter rings give their records back first: a hold they alone refuse is no shortfall)
         if shortfall.is_none()
-            && let Err(short) = self.hold_promises().or_else(|short| {
-                if self.give_back_spares() {
-                    self.hold_promises()
-                } else {
-                    Err(short)
-                }
-            })
+            && let Err(short) = self
+                .hold_promises()
+                .or_else(|short| {
+                    if self.give_back_spares() {
+                        self.hold_promises()
+                    } else {
+                        Err(short)
+                    }
+                })
+                .or_else(|short| self.hold_undrafted(seat, short))
         {
             self.seats.reserve(
                 seat,
@@ -5907,17 +6023,30 @@ impl<E: StepEngine> ServedModel<E> {
     /// wait on it, [`NvidiaRefusal::StagedRequestHolds`] (`BUSY` before anything moved, recorded OTHER `staged-request:
     /// the staged request holds the room`), never a shortage the give rule runs for.
     fn admit_state_pages(&mut self, reaches: &[(usize, usize)]) -> NvidiaResult<()> {
+        self.admit_state_records(reaches, &[])
+    }
+
+    /// **[`Self::admit_state_pages`] with the verify shadows the word's runs of more than one row take** (`shadows`, their
+    /// seats): a shadow is a record of the same arenas, mapped inside the step as a page is, so the maps of the pages and
+    /// the shadows together are held to the budget before anything moves. Without this a verify word whose shadow the
+    /// card could not map met the shortage inside its pass and was answered `PARTIAL`, its request given up (eight own 8K
+    /// clients of Qwen4-35B-A3B with the drafter on one 3090: three to six of eight answered 429).
+    pub(crate) fn admit_state_records(
+        &mut self,
+        reaches: &[(usize, usize)],
+        shadows: &[usize],
+    ) -> NvidiaResult<()> {
         let seats: Vec<usize> = reaches.iter().map(|&(seat, _)| seat).collect();
         let missing = self.engine.state_pages_missing(&seats);
         if missing > self.engine.state_pages_free() {
             return Err(NvidiaRefusal::StatePagesDry);
         }
-        let map = self.engine.next_state_page_map_bytes();
+        let takes = missing + self.engine.verify_shadows_missing(shadows);
+        let maps = self.engine.state_takes_map_bytes(takes);
         // a pool backed in extents: the pages are grants of the account, mapped inside the step; the room their maps lack
         // beside the budget's free bytes is given back from the backed tail now, before anything moves, never while a step
         // or a chained round is on the card (its cut drains the card) nor where work holds the blocks a compaction moves
-        if self.budget.is_some() && self.seats.in_extents() && missing > 0 && map > 0 {
-            let maps = map.saturating_mul(missing as u64);
+        if self.budget.is_some() && self.seats.in_extents() && takes > 0 && maps > 0 {
             // the drafter's spare rings give their records back first (ruling 2), before the backed tail is asked
             if tenta_pool_runtime::budget_free(self.account()) < maps {
                 self.give_back_spares();
@@ -6256,6 +6385,8 @@ mod tests {
         expected_after: Vec<(usize, usize, u32)>,
         /// Seats the fake drafter lost the context of.
         forgotten: Vec<usize>,
+        /// Seats promised undrafted (`state_draft`).
+        undrafted: RefCell<std::collections::BTreeSet<usize>>,
         /// A speech model: the seats that hold a cross region, which a step needs (ABI 31 group 32).
         speech: bool,
         cross: Vec<bool>,
@@ -6830,6 +6961,19 @@ mod tests {
     }
 
     impl StepEngine for FakeEngine {
+        fn state_draft(&self, seat: usize, drafts: bool) {
+            let mut undrafted = self.undrafted.borrow_mut();
+            if drafts {
+                undrafted.remove(&seat);
+            } else {
+                undrafted.insert(seat);
+            }
+        }
+
+        fn state_drafts(&self, seat: usize) -> bool {
+            !self.undrafted.borrow().contains(&seat)
+        }
+
         fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
             self.card_steps.as_deref()
         }
@@ -15711,6 +15855,39 @@ mod tests {
             attention_accumulate: None,
         };
         ServedModel::new(FakeEngine::new(seats), &small_shape(), &limits).expect("served")
+    }
+
+    /// **A seat promised undrafted verifies no run** (the series review's H2): a prompt lookup's run of more than one
+    /// token over a repeating prompt (the host's lookup drafts beside a drafter that proposes nothing) answers the
+    /// ordinary `BUSY` by name before any block or record is admitted, so nothing is backed, given back or taken inside
+    /// the pass (the run at an extent boundary that backed an extent, gave it up for its shadow and failed the shadow
+    /// inside the pass, `PARTIAL`, the request ended); the host steps its tokens plain. A run of one token is a step and
+    /// runs; a drafting seat's run is verified as before.
+    /// **Mutation caught:** the undrafted check dropped (the run verified, a lane and a shadow taken), or applied to runs of
+    /// one token.
+    #[test]
+    fn an_undrafted_seat_verifies_no_lookup_run() {
+        let mut served = served_lanes(2, 2);
+        let row = served.row_bytes();
+        // a repeating prompt whose lookup proposes its own continuation
+        for slot in 0..2 {
+            served
+                .execute_payload(true, &payload(slot, 0, &[5, 6]), row)
+                .expect("a prompt");
+        }
+        served.engine.state_draft(0, false);
+        let refused = served.verify_rows(&[run_in(0, 2, &[5, 6, 5])], 3 * row);
+        assert_eq!(refused, Err(NvidiaRefusal::VerifyUndrafted { seat: 0 }));
+        assert_eq!(refused.unwrap_err().status(), Status::BUSY, "ordinary");
+        assert_eq!(served.seats().held(0), 2, "nothing moved");
+        assert!(!served.pending.contains_key(&0), "no lane taken");
+        assert!(!served.engine.runs.contains_key(&0), "no pass ran");
+        served
+            .verify_rows(&[run_in(0, 2, &[5])], row)
+            .expect("a run of one token is a step");
+        served
+            .verify_rows(&[run_in(1, 2, &[5, 6])], 2 * row)
+            .expect("a drafting seat verifies");
     }
 
     /// **K lanes shared by the seats**: the seal allocates the lanes the limits name; a run of more than one token

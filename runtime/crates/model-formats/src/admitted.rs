@@ -82,6 +82,40 @@ pub enum AdmittedBytes {
     Release(crate::ReleaseFiles),
 }
 
+impl AdmittedBytes {
+    /// **The files these bytes are read from, each with the length it was admitted at**, in the order
+    /// [`crate::FileStretch::file`] names them: a release's shards at the lengths their headers were read at (a read
+    /// refuses any other), or the GGUF file at its length now (its own reads hold it to none).
+    ///
+    /// # Errors
+    ///
+    /// The GGUF file's `fstat`.
+    pub fn files(&self) -> io::Result<Vec<(&File, u64)>> {
+        Ok(match self {
+            Self::File(file) => vec![(file, file.metadata()?.len())],
+            Self::Release(files) => files.files().collect(),
+        })
+    }
+
+    /// **Every stretch of these bytes that lies in a file as it is**, in stream order: the whole GGUF file, or a
+    /// release's ([`crate::ReleaseFiles::stretches`]).
+    ///
+    /// # Errors
+    ///
+    /// The GGUF file's `fstat`.
+    pub fn stretches(&self) -> io::Result<Vec<crate::FileStretch>> {
+        Ok(match self {
+            Self::File(file) => vec![crate::FileStretch {
+                start: 0,
+                length: file.metadata()?.len(),
+                file: 0,
+                offset: 0,
+            }],
+            Self::Release(files) => files.stretches(),
+        })
+    }
+}
+
 impl tenta_ngram::PositionalRead for AdmittedBytes {
     fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
         match self {

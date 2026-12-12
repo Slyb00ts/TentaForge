@@ -67,6 +67,15 @@ impl Geometry {
         q8_blocks: 1,
         affine_blocks: 2,
     };
+    /// The wide step tile ([`q8_step_gemm_f16_wide`]): 128 weight rows by 128 tokens, two blocks of `k` a stage.
+    const STEPS_WIDE: Self = Self {
+        warps: F16_TILE_ROWS / 16,
+        tokens: STEP_WIDE_TOKENS,
+        stages: 2,
+        small: false,
+        q8_blocks: 2,
+        affine_blocks: 2,
+    };
     // three stages: 4.5 ms of product time on a 5-token jina encode against 5.4 with two
     const SMALL: Self = Self {
         warps: F16_SMALL_WARPS,
@@ -154,6 +163,34 @@ pub fn q8_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
 /// Only a builder error.
 pub fn q8_step_gemm_f16(target: Target) -> Result<PtxKernel, EmitError> {
     build(target, Weights::Steps, Geometry::LARGE)
+}
+
+/// Tokens a block of [`q8_step_gemm_f16_wide`] covers.
+pub const STEP_WIDE_TOKENS: u32 = 128;
+/// The dynamic shared memory of [`q8_step_gemm_f16_wide`]: its two stages, past the 48 KB a static array may take.
+pub const STEP_WIDE_SHARED_BYTES: u32 =
+    Geometry::STEPS_WIDE.stages * StageLayout::of(false, Geometry::STEPS_WIDE).bytes;
+
+/// Builds `q8_step_gemm_f16_wide`: [`q8_step_gemm_f16`] on blocks of 128 weight rows by [`STEP_WIDE_TOKENS`] tokens with two
+/// blocks of 32 elements of `k` a stage (two stages, [`STEP_WIDE_SHARED_BYTES`] of dynamic shared memory; launch
+/// [`f16_step_wide_launch_config`]). Every output's blocks are accumulated in the same ascending order by the same `mma`
+/// and `fma`, so the two kernels answer the same bits. A block holds a multiprocessor's shared memory alone, so the tile
+/// wins only where its grid fills the card ([`step_wide`]). Measured on the GB10 (sm_121a, 48 multiprocessors) over
+/// 2,048 rows: a `5376 x 5376` product 3.37 -> 2.07 ms, `5376 -> 1024` 0.70 -> 0.43 ms (`examples/q8_step_bench.rs`).
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_step_gemm_f16_wide(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, Geometry::STEPS_WIDE)
+}
+
+/// **Whether a step product of `m` tokens against `n` rows runs [`q8_step_gemm_f16_wide`]** on a card of
+/// `multiprocessors`: where its grid holds at least two thirds of them (the GB10's crossover: 24 wide blocks lose to the
+/// narrow tile's 48, 40 win against its 80). The two kernels answer the same bits, so the choice moves none.
+#[must_use]
+pub const fn step_wide(n: u32, m: u32, multiprocessors: u32) -> bool {
+    let blocks = n.div_ceil(F16_TILE_ROWS) as u64 * m.div_ceil(STEP_WIDE_TOKENS) as u64;
+    3 * blocks >= 2 * multiprocessors as u64
 }
 
 /// Builds `q8_gemm_f16_small`: [`q8_gemm_f16_tiled`] on blocks of [`F16_SMALL_WARPS`] warps and [`F16_SMALL_TOKENS`]
@@ -277,12 +314,16 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         (Weights::TileMajor, false) => "q8_gemm_f16_tiled",
         (Weights::Affine, true) => "affine_gemm_f16_small",
         (Weights::TileMajor, true) => "q8_gemm_f16_small",
-        // (built on the large tile alone, `q8_step_gemm_f16`)
+        (Weights::Steps, _) if shape.tokens == STEP_WIDE_TOKENS => "q8_step_gemm_f16_wide",
         (Weights::Steps, _) => "q8_step_gemm_f16",
     };
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([threads, 1, 1])?;
-    k.shared(stages * stage_bytes, 0);
+    if stages * stage_bytes > 48 * 1024 {
+        k.shared(0, stages * stage_bytes);
+    } else {
+        k.shared(stages * stage_bytes, 0);
+    }
     let pointers: &[&str] = match weights {
         Weights::Affine => &["w_codes", "w_scale", "w_bias", "x", "x_sum", "out"],
         Weights::TileMajor => &["w_codes", "w_scale", "x", "out"],
@@ -880,6 +921,16 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
 #[must_use]
 pub fn f16_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
     launch_config(Geometry::LARGE, k, n, m)
+}
+
+/// The launch of [`q8_step_gemm_f16_wide`] for `m` tokens against `n` rows of `k` elements (a multiple of 64), its dynamic
+/// shared memory named.
+#[must_use]
+pub fn f16_step_wide_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    launch_config(Geometry::STEPS_WIDE, k, n, m).map(|c| LaunchConfig {
+        dynamic_shared_bytes: STEP_WIDE_SHARED_BYTES,
+        ..c
+    })
 }
 
 /// The launch of `q8_gemm_f16_small` / `affine_gemm_f16_small` for `m` tokens (at most [`F16_SMALL_LIMIT`]) against `n` rows

@@ -171,6 +171,12 @@ pub(crate) enum NvidiaRefusal {
     VerifyStaged {
         seat: usize,
     },
+    /// **A verify run of more than one token on a seat promised undrafted** (the coordinator's rule of 2026-12-12, the
+    /// series review's H2): `P` holds no verify shadow for it. Retryable `BUSY`, nothing taken, recorded OTHER (no record
+    /// is short, so no host gives a seat for it): the host steps the run's tokens plain.
+    VerifyUndrafted {
+        seat: usize,
+    },
     /// A `prefill_rows` failure after its admission passed and a dispatch began: some seat may have moved. `PARTIAL`.
     PrefillRowsPartial(String),
     /// **A retryable refusal met inside a step's body, after its admission passed**: the seats it named were already
@@ -310,6 +316,7 @@ impl NvidiaRefusal {
             | Self::TowerRegionExhausted { .. }
             | Self::VerifyPassesPending { .. }
             | Self::VerifyStaged { .. }
+            | Self::VerifyUndrafted { .. }
             | Self::StatePagesDry
             | Self::StagedRequestHolds
             | Self::SeatInUse(_)
@@ -517,6 +524,10 @@ impl fmt::Display for NvidiaRefusal {
             Self::VerifyStaged { seat } => write!(
                 formatter,
                 "the verify word waits: seat {seat} is staged from the disk tier and verifies no run"
+            ),
+            Self::VerifyUndrafted { seat } => write!(
+                formatter,
+                "the verify word waits: seat {seat} is promised undrafted and verifies no run"
             ),
             Self::StepInFlight(why) => write!(formatter, "a step is in flight: {why}"),
             Self::SeatIdsExhausted => formatter.write_str("seat-ids: every id of the range is acquired"),

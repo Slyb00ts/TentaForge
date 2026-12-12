@@ -9671,6 +9671,62 @@ fn a_verify_run_that_meets_a_pick_answers_no_row_and_keeps_the_pick() {
     fixture.shutdown();
 }
 
+/// **A verify run whose first token a plain batched decode already stepped takes that row and verifies the rest from
+/// the next position** (the GB10's eight clients under `verify-width=8`, 2026-12-12: a plain round of three seats, then
+/// each seat's own run verified from where it stood before that round, refused `INVALID` as a run that does not start
+/// where its seat stands, a 400 inside three open streams). The batch's row is the run's first row, the backend is asked
+/// the rest from the position the seat stands at, the commit keeps the run's positions, and the other seat's held row
+/// is untouched.
+///
+/// **Mutation.** Take the held row only where a verify commit is owed (the arm before the fix): the run is verified
+/// from the position before the batch's step and refused.
+#[test]
+fn a_verify_run_over_a_plain_batched_step_takes_its_row_and_verifies_the_rest() {
+    let vocab = 8_u32;
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor(vocab);
+    let (first, second) = (RequestSlotId::new(0), RequestSlotId::new(1));
+    executor.reserve_seat(first, 64).expect("seat 0 reserved");
+    executor.reserve_seat(second, 64).expect("seat 1 reserved");
+    let steps = [
+        crate::execute::BatchedStep {
+            slot: first,
+            token: 11,
+            position: 5,
+        },
+        crate::execute::BatchedStep {
+            slot: second,
+            token: 22,
+            position: 9,
+        },
+    ];
+    assert_eq!(executor.decode_batched(&steps).expect("the batch"), 2);
+    let rows = executor
+        .verify_run(&crate::execute::DraftRun {
+            slot: second,
+            position: 9,
+            tokens: vec![22, 23, 24],
+        })
+        .expect("a run over the batch's plain step is verified, not refused");
+    assert_eq!(rows.len(), 3, "the batch's row and the rest's two");
+    assert_eq!(
+        rows[0],
+        expected_row(vocab, 1, 22, 9),
+        "the first row is the batch's"
+    );
+    assert_eq!(rows[1], expected_row(vocab, 1, 23, 10));
+    assert_eq!(rows[2], expected_row(vocab, 1, 24, 11));
+    executor.commit_verified(second, 3).expect("kept the run");
+    executor
+        .decode(second, 25, 12)
+        .expect("the seat stands past the run");
+    assert_eq!(
+        executor.decode(first, 11, 5).expect("seat 0 row"),
+        expected_row(vocab, 0, 11, 5),
+        "the other seat's row is untouched"
+    );
+    fixture.shutdown();
+}
+
 /// The two runs the verify-greedy witnesses below share: a drafted run on each of the two prompted seats.
 fn greedy_verify_runs(seats: [RequestSlotId; 2]) -> [crate::execute::DraftRun; 2] {
     [

@@ -160,10 +160,10 @@ impl NativePrefillEngine {
             positions,
             pool,
         } = extent;
-        // (a rank's rows are its own shape's: its share's key heads of each kind)
+        // (a rank's rows are its pool shape's: its own shape's, a sliced group's the model's, `gemma4_pool_shape`)
         let shape = match &share {
             Some(share) => {
-                crate::kernels::gemma4::gemma4_rank_shape(&metadata.shape, share.rank, share.ranks)?
+                crate::kernels::gemma4::gemma4_pool_shape(&metadata.shape, share.rank, share.ranks)?
             }
             None => metadata.shape,
         };
@@ -210,6 +210,22 @@ impl NativePrefillEngine {
         // (a pool of ring lanes cuts its host store and its disk tier as one lane does: the shared roads read a seat by
         // its lanes, `SeatLanes::lane_regions`, the table stages a seat's full lanes together and a staged pass reads
         // them through one window, `kv_stage::staged_rows_of`)
+        // **each kind by its own rule** (ADR-0049 amendment of 2026-12-12 for a pair whose kinds split differently): a
+        // lane whose layers are cut by key heads in a sliced group's table holds every position of a block, `s` tiles of
+        // sixteen rows of `1/s` of the row, read through the tiled table; a sliced lane its sixteen rows.
+        let tiles = table_block / KV_BLOCK_POSITIONS;
+        let tiled_lanes = match share.as_ref().filter(|_| tiles > 1) {
+            Some(share) => crate::kernels::gemma4::gemma4_tiled_lanes(
+                &crate::kernels::gemma4::gemma4_rank_places(
+                    &metadata.shape,
+                    share.rank,
+                    share.ranks,
+                )?,
+                &rows,
+                &lanes,
+            )?,
+            None => Vec::new(),
+        };
         let geometry = if table_block == KV_BLOCK_POSITIONS {
             dense_geometry_of(regions, positions, rows.row_elements())?
         } else {
@@ -362,6 +378,8 @@ impl NativePrefillEngine {
             stage_sets,
             block_offset: GEMMA4_BLOCK_OFFSET,
         })?;
+        // (the tiled table mirrors the table as it was cut)
+        let table_raw = map.to_le_bytes();
         // (a staged seat's rows: one a full lane, the lanes staged together)
         if let Some(stage) = kv_stage.as_mut() {
             let full = lanes
@@ -427,6 +445,16 @@ impl NativePrefillEngine {
             streams: 0,
             opened_with: context.opened_with(),
             weight_bytes: arena_bytes,
+            tiled_table: if tiled_lanes.iter().any(|tiled| *tiled) {
+                Some(TiledTable::of(
+                    context,
+                    &table_raw,
+                    tiles,
+                    tiled_lanes.clone(),
+                )?)
+            } else {
+                None
+            },
             block_table,
             pool: seat_pool,
             fitted_from,
@@ -914,8 +942,13 @@ impl NativePrefillEngine {
         for (lane, row) in rows.into_iter().enumerate() {
             let region = self.pool.lanes.region(index, lane);
             let origin = self.pool.lanes.origin(index, lane) as u64;
+            // (a lane cut by key heads in a sliced group's table is read through the tiled table, `s` entries a block)
+            let at = row.at();
             let address = self.send_row(region, row)?.0;
-            tables.push(address - origin * 4);
+            let (address, tiles) = self
+                .tiled_lane_row(region, at, lane)?
+                .unwrap_or((address, 1));
+            tables.push(address - origin * 4 * tiles);
         }
         // **a staged seat's full lanes read their rows through the staged table** (the dense engine's rule,
         // `staged_or`, over every full lane at once: their tier blocks share the window); its rings, never staged,
@@ -960,6 +993,11 @@ impl NativePrefillEngine {
             row_bytes: self.cache.dense_rows().0.bytes(
                 self.geometry.row_elements() * self.geometry.block_positions() / KV_BLOCK_POSITIONS,
             ) as u64,
+            tiles: self
+                .tiled_table
+                .as_ref()
+                .map(TiledTable::lane_tiles)
+                .unwrap_or_default(),
             codes: self.cache.fixed_key_scale,
         }
     }
@@ -2029,7 +2067,7 @@ mod tests {
         // (and once in `gemma4_fp8_cache_runs`, the plan's question whether every layer has an FP8 program)
         assert_eq!(flat.matches("tiled_attention(TiledShape {").count(), 2);
         assert!(flat.contains(
-            "let attention = layer_attention(block, row, rows.row_elements()).ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
+            "let attention = layer_program(block, index, layer_query, &lane_rows).ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
         ));
         assert!(flat.contains("(layer.kv_heads, layer.values_from_keys, layer.attention)"));
         assert_eq!(flat.matches("push_loading( attention,").count(), 1);

@@ -3494,7 +3494,7 @@ mod imp {
     /// where there is no device.
     pub(crate) fn device_allocated_bytes() -> Option<u64> {
         ffi::MtlDevice::system_default()
-            .map(|device| crate::device::device_count(device.current_allocated_bytes()))
+            .map(|device| crate::device::device_count(crate::device::allocated_now(&device)))
     }
 
     /// The kernel's page counters [`crate::placement::reclaimable_room`] is made of, or `None`

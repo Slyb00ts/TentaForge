@@ -163,6 +163,12 @@ impl<E: StepEngine> ServedModel<E> {
             if run.tokens.len() > 1 && self.seats.staged_seat() == Some(seat) {
                 return Err(NvidiaRefusal::VerifyStaged { seat });
             }
+            // **an undrafted seat verifies no run** (the series review's H2): `P` holds no shadow for it, so a run of
+            // more than one token (a prompt lookup's draft) answers the ordinary `BUSY` before any block is admitted and
+            // the host steps its tokens plain; a run of one token is a step and runs
+            if run.tokens.len() > 1 && !self.engine.state_drafts(seat) {
+                return Err(NvidiaRefusal::VerifyUndrafted { seat });
+            }
             let first = position(run.first)?;
             if first != self.seats.held(seat) {
                 return Err(malformed("a run that does not start where its seat stands"));
@@ -227,7 +233,13 @@ impl<E: StepEngine> ServedModel<E> {
             self.precheck_images(&[&rows], &[], true)?;
         }
         self.admit_blocks(&reaches)?;
-        self.admit_state_pages(&reaches)?;
+        // a run of more than one row takes its seat's verify shadow inside the pass: its map is admitted with the pages
+        let shadows: Vec<usize> = engine_runs
+            .iter()
+            .filter(|run| run.tokens.len() > 1)
+            .map(|run| run.slot as usize)
+            .collect();
+        self.admit_state_records(&reaches, &shadows)?;
         let ring_runs: Vec<(usize, usize, usize)> = engine_runs
             .iter()
             .zip(&reaches)

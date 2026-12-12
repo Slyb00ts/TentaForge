@@ -252,6 +252,20 @@ impl PageMaps {
         self.ranges_up_to(self.mapped_pages).1 as u64
     }
 
+    /// **The bytes mapping the arenas up to and including `page` takes**, granules rounded: zero where it is mapped
+    /// already (or the pages are whole); with no page named (fewer free than asked: the take is refused by count), the
+    /// next page's.
+    pub(crate) fn map_bytes_up_to(&self, page: Option<u32>) -> u64 {
+        if self.arenas.is_empty() {
+            return 0;
+        }
+        let page = page.map_or(self.mapped_pages, |page| page as usize);
+        if page < self.mapped_pages {
+            return 0;
+        }
+        self.ranges_up_to(page).1 as u64
+    }
+
     /// The frontier under the one budget, `None` where the pages are whole.
     pub(crate) fn frontier(&self) -> Option<usize> {
         (!self.arenas.is_empty()).then_some(self.mapped_pages)
@@ -357,6 +371,30 @@ impl NvidiaStreamEngine {
             .records_still_wanted(|seat| promised.contains(&seat))
     }
 
+    /// **The bytes seat `seat`'s verify shadow adds to what the seats `promised` names still want of `P`**.
+    pub(crate) fn verify_records_of(&self, promised: &[usize], seat: usize) -> u64 {
+        self.state_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .verify_records_of(|other| other == seat || promised.contains(&other), seat)
+    }
+
+    /// **Notes whether seat `seat`'s request drafts**: an undrafted seat wants no verify shadow of `P`.
+    pub(crate) fn draft_state(&self, seat: usize, drafts: bool) {
+        self.state_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .draft(seat, drafts);
+    }
+
+    /// **Whether `seat`'s request drafts** (the page pool's mark, [`Self::draft_state`]).
+    pub(crate) fn state_drafts_of(&self, seat: usize) -> bool {
+        self.state_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drafts(seat)
+    }
+
     /// **Gives seat `slot`'s page back** to the table; it is zeroed when it is next taken.
     pub(crate) fn give_page_back(&self, slot: usize) {
         self.state_pages
@@ -392,6 +430,24 @@ impl NvidiaStreamEngine {
     }
 
     /// The bytes the next page's map takes (the one budget; zero where the lowest free page is mapped, or outside it).
+    /// **The bytes `takes` more pages or shadows map before they are taken**: each take is the lowest free page, so the
+    /// arenas are mapped up to the `takes`-th lowest free one (granules rounded); zero where it is mapped already or no
+    /// take is asked, and the next page's where fewer pages are free (such a take is refused by count).
+    pub(crate) fn takes_map_bytes(&self, takes: usize) -> u64 {
+        let Some(last) = takes.checked_sub(1) else {
+            return 0;
+        };
+        let page = self
+            .state_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nth_free(last);
+        self.page_maps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_bytes_up_to(page)
+    }
+
     pub(crate) fn next_page_map_bytes(&self) -> u64 {
         let lowest = self
             .state_pages

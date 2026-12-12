@@ -589,6 +589,47 @@ fn the_ledger_moves_with_the_device_counter() {
     );
 }
 
+/// **A dropped buffer's bytes are room again at once** (the residency set's removals wait for its next commit, the
+/// buffer's retain with them): with the device open and no command buffer or allocation after the drop, the device's
+/// count and the room it leaves (`free_bytes`, the device's arm of every admission's room) come back to what they were
+/// before a large buffer, so a graph
+/// unloaded beside an open device leaves the room the next load is admitted against.
+///
+/// **Mutation caught.** The counter read without committing the pending removals (`allocated_now`): the room stays short
+/// by the dropped buffer until the next allocation.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_dropped_buffers_bytes_are_room_again_at_once() {
+    let Opened { device, .. } = &open!();
+    // settle what the open left pending
+    let _ = device.device_allocated_bytes();
+    let (counted, room) = (device.device_allocated_bytes(), device.free_bytes());
+    let size = usize::try_from(room / 2)
+        .unwrap_or(usize::MAX)
+        .min(8 << 30)
+        .min(device.identity().max_buffer_bytes);
+    let mut buffer = device.allocate(size).expect("a large buffer");
+    buffer.as_bytes_mut()[size - 1] = 1;
+    assert!(
+        device.free_bytes() + size as u64 / 2 <= room,
+        "the buffer takes its room: {} of {room}",
+        device.free_bytes()
+    );
+    drop(buffer);
+    assert_eq!(
+        device.device_allocated_bytes(),
+        counted,
+        "the device no longer counts the dropped buffer"
+    );
+    let back = device.free_bytes();
+    assert!(
+        back + (64 << 20) >= room,
+        "the room an admission reads is back: {back} of {room}"
+    );
+    // and an admission of the same size is granted again
+    drop(device.allocate(size).expect("the room it left"));
+}
+
 #[test]
 #[ignore = "opens the Metal device"]
 fn a_new_buffer_reads_as_zero() {
@@ -5092,25 +5133,41 @@ fn delta_rule_column_cut_speed() {
         let buffers = inputs
             .each_ref()
             .map(|values| filled(device, &f32_bytes(values)));
-        for blocks in [1usize, 2, 4, 8, 16] {
+        // every cut, then (blocks 0) the parts kernel for a pass it serves
+        for blocks in [1usize, 2, 4, 8, 16, 0] {
+            if blocks == 0 && tokens > crate::kernels::DELTA_PARTS_MOST_TOKENS as usize {
+                continue;
+            }
             let mut state_buffer = filled(device, &state);
             let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
             let mut best = f64::MAX;
             for _ in 0..300 {
+                let dispatch = if blocks == 0 {
+                    kernels.gated_delta_parts(
+                        shape,
+                        &buffers[0],
+                        &buffers[1],
+                        &buffers[2],
+                        &buffers[3],
+                        &buffers[4],
+                        &mut state_buffer,
+                        &mut output,
+                    )
+                } else {
+                    kernels.gated_delta_blocks(
+                        shape,
+                        blocks,
+                        &buffers[0],
+                        &buffers[1],
+                        &buffers[2],
+                        &buffers[3],
+                        &buffers[4],
+                        &mut state_buffer,
+                        &mut output,
+                    )
+                };
                 let report = device
-                    .run(&[kernels
-                        .gated_delta_blocks(
-                            shape,
-                            blocks,
-                            &buffers[0],
-                            &buffers[1],
-                            &buffers[2],
-                            &buffers[3],
-                            &buffers[4],
-                            &mut state_buffer,
-                            &mut output,
-                        )
-                        .expect("a dispatch")])
+                    .run(&[dispatch.expect("a dispatch")])
                     .expect("it runs");
                 best = best.min(report.gpu_seconds);
             }
@@ -5847,7 +5904,7 @@ fn diagnostic_qwen4_affine_products_at_512_rows() {
 /// `causal_conv_silu_f32` then `l2_norm_f32` over every row's query and key heads, as the Stream program ran them): the
 /// outputs and the carried window, bit for bit, at Qwen4-35B-A3B's shape (16 key heads, 32 value heads of 128, a
 /// kernel of 4) over a 2,048-token pass, over one token, fewer tokens than the window, a short last block, and over
-/// narrower heads and the widest kernel.
+/// every compiled (taps, columns) pair the switches reach: heads of 32, 64, 96 and 128, kernels of 2 to 8.
 ///
 /// **Mutation.** Sum a token's squares across the SIMD group before its lane's columns (`simd_sum` per column): the
 /// norms' bits move and the assertion fails.
@@ -5858,14 +5915,26 @@ fn the_fused_gdn_prework_is_the_convolution_and_the_norms_bit_for_bit() {
         device, kernels, ..
     } = &open!();
     let mut numbers = Numbers(0x5eed_0dd1);
-    for (tokens, key_heads, value_heads, width, kernel) in [
+    let named = [
         (2048_u32, 16_u32, 32_u32, 128_u32, 4_u32),
         (1, 16, 32, 128, 4),
         (2, 2, 4, 128, 4),
         (9, 2, 4, 128, 4),
         (37, 1, 2, 64, 2),
         (21, 2, 2, 32, 8),
-    ] {
+        // three columns a lane (width 96) and the kernels of 3, 5, 6 and 7 over other head counts and short runs
+        (19, 2, 3, 96, 3),
+        (40, 1, 2, 96, 5),
+        (3, 1, 1, 96, 7),
+        (11, 2, 2, 64, 6),
+        (25, 2, 4, 128, 7),
+        (17, 1, 3, 32, 5),
+    ];
+    // and every compiled (taps, columns) pair the switches reach: heads of 32, 64, 96 and 128 by kernels of 2 to 8
+    let every = [32_u32, 64, 96, 128].into_iter().flat_map(|width| {
+        (2_u32..=8).map(move |kernel| (11 + 3 * kernel, 2_u32, 3_u32, width, kernel))
+    });
+    for (tokens, key_heads, value_heads, width, kernel) in named.into_iter().chain(every) {
         let channels = (2 * key_heads + value_heads) * width;
         let conv = ConvShape::new(tokens, channels, kernel).expect("a shape");
         let prework = PreworkShape::new(conv, width, 2 * key_heads, 1e-6).expect("a prework shape");

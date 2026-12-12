@@ -291,12 +291,14 @@ impl PoolRecords {
                 mandatory += state;
             }
             if let Some(shadow) = self.rule.shadow
+                && self.drafts(seat)
                 && !self.backed(RecordKind::Shadow, seat)
             {
                 mandatory += shadow;
             }
         }
         if let Some(ring) = self.rule.ring
+            && self.drafts(seat)
             && !self.held_ahead(seat)
             && !self.ring_backed(seat)
         {
@@ -412,6 +414,34 @@ impl PoolRecords {
     #[must_use]
     pub fn records_still_wanted(&self, region: Option<usize>, optional: bool) -> u64 {
         self.wanted(region, optional, region.is_none())
+    }
+
+    /// **The bytes `seat`'s verify records add to what the promised seats still want**
+    /// ([`Self::records_still_wanted`] with `seat` named): what its request leaves of the budget by
+    /// running undrafted ([`Self::draft`]); zero for a seat already undrafted.
+    /// Computed in place, no copy (the series review's Medium): of the mandatory records only the
+    /// seat's own shadow is a draft's, so the difference is that shadow's bytes past the spare
+    /// states the sum is reduced by.
+    #[must_use]
+    pub fn verify_records_of(&self, seat: usize) -> u64 {
+        if self.rule.granule.is_none() || !self.drafts(seat) {
+            return 0;
+        }
+        let Some(shadow) = self
+            .rule
+            .shadow
+            .filter(|_| self.rule.state.is_some() && !self.backed(RecordKind::Shadow, seat))
+        else {
+            return 0;
+        };
+        let records: u64 = (0..self.seats())
+            .filter(|&other| self.promised_for(other, Some(seat)))
+            .map(|other| self.records_unbacked(other, 0).0)
+            .sum();
+        let spare = self.spare_state_bytes();
+        records
+            .saturating_sub(spare)
+            .saturating_sub(records.saturating_sub(shadow).saturating_sub(spare))
     }
 
     /// **The bytes a ring's take for `seats` must leave free** (AMD's `ring_take_keep`, the ring
@@ -844,6 +874,10 @@ impl<D: RecordDevice> RecordDemand for RecordsOn<'_, D> {
 
     fn seat_record_charges(&self) -> RecordCharges {
         self.records.seat_record_charges()
+    }
+
+    fn verify_records_of(&self, seat: usize) -> u64 {
+        self.records.verify_records_of(seat)
     }
 
     fn give_back_spare_records(&mut self) -> Result<(), Self::Error> {

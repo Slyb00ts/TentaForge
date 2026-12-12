@@ -370,7 +370,55 @@ pub struct ReleaseFiles {
     total: u64,
 }
 
+/// **A stretch of a stream that lies in a file as it is**: the stream's bytes `start .. start + length` are the bytes of
+/// file `file` (an index of [`ReleaseFiles::files`] or [`crate::AdmittedBytes::files`]) from `offset`, unchanged. A reader
+/// that maps the files reads such a stretch by a copy; every other byte of the stream (derived, re-laid) is read by the
+/// stream's own read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStretch {
+    pub start: u64,
+    pub length: u64,
+    pub file: usize,
+    pub offset: u64,
+}
+
 impl ReleaseFiles {
+    /// **The shards' files**, in the order [`FileStretch::file`] names them.
+    pub fn files(&self) -> impl Iterator<Item = (&File, u64)> {
+        self.shards.iter().map(|shard| (&shard.file, shard.length))
+    }
+
+    /// **Every stretch of the stream that lies in a shard as it is**, in stream order: a shard's range whole, a joined
+    /// tensor's pieces each (a release's n-gram table).
+    #[must_use]
+    pub fn stretches(&self) -> Vec<FileStretch> {
+        let mut stretches = Vec::new();
+        for segment in &self.segments {
+            match &segment.backing {
+                Backing::Shard { shard, offset } => stretches.push(FileStretch {
+                    start: segment.start,
+                    length: segment.length,
+                    file: *shard,
+                    offset: *offset,
+                }),
+                Backing::Joined(pieces) => {
+                    let mut start = segment.start;
+                    for (shard, offset, length) in pieces {
+                        stretches.push(FileStretch {
+                            start,
+                            length: *length,
+                            file: *shard,
+                            offset: *offset,
+                        });
+                        start += length;
+                    }
+                }
+                Backing::Bytes(_) | Backing::FourBit { .. } => {}
+            }
+        }
+        stretches
+    }
+
     /// The virtual stream's length.
     #[must_use]
     pub const fn len(&self) -> u64 {

@@ -482,14 +482,19 @@ pub(crate) struct Gemma4PoolView {
     pub(crate) keys: Vec<u64>,
     pub(crate) values: Vec<u64>,
     pub(crate) row_bytes: u64,
+    /// **Each pool lane's tiles a table block** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): one, or a
+    /// lane cut by key heads in a table of `16 · s` positions a block `s`, whose programs read a pool row of
+    /// `row_bytes / s` a position through the tiled table. Empty: one a lane.
+    pub(crate) tiles: Vec<u64>,
     /// **The pool is the FP8 cache** (ADR-0050 amendment of 2026-12-07): a byte an element, written by the norm's codes
     /// and read by the FP8 programs of the layers' attention ([`Gemma4Kernel::over_codes`]).
     pub(crate) codes: bool,
 }
 
 impl Gemma4PoolView {
-    /// The keys and values of the layer at `place`, its row in the arenas of slot `slot`.
-    fn place(&self, slot: usize, place: RowPlace) -> io::Result<PoolPlace> {
+    /// The keys and values of the layer at `place` of pool lane `lane`, its row in the arenas of slot `slot`.
+    fn place(&self, slot: usize, lane: usize, place: RowPlace) -> io::Result<PoolPlace> {
+        let tiles = self.tiles.get(lane).copied().unwrap_or(1).max(1);
         Ok(PoolPlace {
             keys: *self
                 .keys
@@ -499,8 +504,9 @@ impl Gemma4PoolView {
                 .values
                 .get(slot)
                 .ok_or_else(|| refused("a Gemma 4 layer's slot past the pool's arenas"))?,
-            row_bytes: self.row_bytes,
-            offset: place.offset as u64,
+            row_bytes: self.row_bytes / tiles,
+            // (a tiled lane's layer lies at `1/s` of its place in each tile's row, `gemma4_pool_shape`)
+            offset: (place.offset / tiles as usize) as u64,
             codes: self.codes,
         })
     }
@@ -913,7 +919,39 @@ pub(crate) fn gemma4_working_set(
         (seats, window),
         (cwsr_size, gemma4_scratch_rows(fp8_prompt, 1)),
         &fp8,
+        (
+            gemma4_rank_spread_bytes(block, &metadata.shape, 0, 1)?,
+            gemma4_rank_table(&metadata.shape, 0, 1)?,
+        ),
     )
+}
+
+/// **Rank `rank`'s block table as its load cuts it** in a group of `ranks` (one card: `0` of `1`): the positions of a
+/// table block ([`gemma4_table_block`]) and the tiles of its tiled mirror (`TiledTable`), zero where no lane of its pool
+/// is read through one ([`gemma4_tiled_lanes`]), so the working set prices both host buffers.
+///
+/// # Errors
+///
+/// What [`gemma4_pool_shape`] or [`gemma4_rank_places`] refuses.
+pub(crate) fn gemma4_rank_table(
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<(usize, usize)> {
+    let table_block = if ranks > 1 {
+        gemma4_table_block(shape, ranks)
+    } else {
+        super::chunk::KV_BLOCK_POSITIONS
+    };
+    let tiles = table_block / super::chunk::KV_BLOCK_POSITIONS;
+    if tiles < 2 {
+        return Ok((table_block, 0));
+    }
+    let rows = KvRows::of(&gemma4_pool_shape(shape, rank, ranks)?)
+        .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
+    let lanes = gemma4_lanes(&rows);
+    let tiled = gemma4_tiled_lanes(&gemma4_rank_places(shape, rank, ranks)?, &rows, &lanes)?;
+    Ok((table_block, if tiled.contains(&true) { tiles } else { 0 }))
 }
 
 /// **How the FP8 prompt products read a layer plane, for their pricing**: an MXFP4 plane by its rows' reference bytes,
@@ -1007,7 +1045,8 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
 ///
 /// What [`gemma4_working_set`] refuses.
 ///
-/// `wave_rows` is the rows the engine's permanent scratch holds ([`gemma4_scratch_rows`]).
+/// `wave_rows` is the rows the engine's permanent scratch holds ([`gemma4_scratch_rows`]); beside the spread region's
+/// bytes, the rank's table block and its mirror's tiles ([`gemma4_rank_table`]).
 pub(crate) fn gemma4_working_set_of(
     block: &Gemma4Metadata,
     shape: &ModelShape,
@@ -1015,6 +1054,7 @@ pub(crate) fn gemma4_working_set_of(
     (seats, window): (usize, usize),
     (cwsr_size, wave_rows): (u32, usize),
     fp8_prompt: &[usize],
+    (spread, (table_block, mirror_tiles)): (u64, (usize, usize)),
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let figures = Figures::of(block);
     let width = block.layers.len() * figures.per_layer;
@@ -1043,20 +1083,22 @@ pub(crate) fn gemma4_working_set_of(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
     ));
     scratch.push(allocated(records_bytes(block.layers.len())));
-    scratch.push(allocated(spread_region_of(block, rows.row_elements())));
+    scratch.push(allocated(spread));
     scratch.push(allocated(cut_rows_bytes(&figures, width, wave_rows) as u64));
     scratch.extend(fp8_prompt.iter().map(|bytes| allocated(*bytes as u64)));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
     // images, ABI 28 group 30 and group 43) in host memory
     let host = allocated(bytes[LOGITS_AT] as u64)
         + allocated((SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64)
-        + crate::kernels::transfer::TRANSFER_STAGING_BYTES
-        + allocated(tenta_pool_runtime::block_table_bytes(
-            seats,
-            lanes,
-            window,
-            super::chunk::KV_BLOCK_POSITIONS,
-        )?);
+        + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
+    // the block table in the table's own blocks, and its tiled mirror (`s` entries an entry) where a lane reads one
+    let table = tenta_pool_runtime::block_table_bytes(seats, lanes, window, table_block)?;
+    let mirror = if mirror_tiles > 1 {
+        allocated(table * mirror_tiles as u64)
+    } else {
+        0
+    };
+    let host = host + allocated(table) + mirror;
     super::whisper::runner_working_set(&runner, &scratch, host)
         .map_err(|past| invalid(past.to_string()))
 }
@@ -1121,6 +1163,9 @@ pub(crate) struct Gemma4Engine {
     /// read by the attention alone): each workgroup's sums at its wave rows, and a counter a tile, head and half.
     /// One region for both lanes of a chained step: their passes run one after the other on the card.
     spread: MemoryBuffer,
+    /// **Where the key-head layers' part of [`Self::spread`] begins** (ADR-0049 amendment of 2026-12-12, each kind by its
+    /// own rule, [`spread_parts`]): zero where every layer reads the region's start.
+    spread_keys_at: u64,
     /// The current wave's segments of each half (the wave's rows, the rows read past the skip), one list a pool lane
     /// (each segment naming that lane's table row): consecutive rows of one seat at consecutive positions.
     segments: [Vec<Vec<TiledRows>>; 2],
@@ -1159,6 +1204,9 @@ pub(crate) struct Gemma4Engine {
     /// **This card's sequence slice and its group's slices** (ADR-0049 amendment of 2026-12-12), `None` on a card that
     /// holds every position of its cache.
     slicing: Option<(usize, usize)>,
+    /// **The pool lanes read through the tiled table** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): a
+    /// lane cut by key heads beside sliced ones writes and reads every position of a block, `p / 16` its tiled entry.
+    tiled_lanes: Vec<bool>,
     /// The first rank of this card's key-head group (its slices' cards, in slice order).
     slice_first: usize,
     /// **The group's exchange state, lent for a step** (ADR-0049 amendment of 2026-12-06): the dense engine's
@@ -2044,15 +2092,131 @@ pub(crate) fn gemma4_fp8_cache_runs(shape: &ModelShape) -> bool {
 
 /// **The spread region a model's programs walk through**: its heads' region, sized for E2B's and E4B's decode programs
 /// only where a full layer of the model runs them.
-fn spread_region_of(block: &Gemma4Metadata, row_elements: usize) -> u64 {
-    let decode = block
-        .layers
+fn spread_of_programs(query_heads: u32, programs: &[Gemma4Kernel]) -> u64 {
+    let decode = programs
         .iter()
-        .filter_map(|layer| layer_attention(block, layer, row_elements))
+        .copied()
         .map(decode_region_bytes)
         .max()
         .unwrap_or(0);
-    gemma4_spread_region_bytes(block.query_heads, decode)
+    gemma4_spread_region_bytes(query_heads, decode)
+}
+
+/// **A layer's program and how it is cut**, as its load chooses them ([`layer_program`]): its query heads and whether
+/// it runs a slice program (a sliced layer of a group cut in sequence slices).
+#[derive(Clone, Copy)]
+struct LayerProgram {
+    program: Gemma4Kernel,
+    query_heads: usize,
+    sliced: bool,
+}
+
+/// **The spread region's two parts** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): the sliced layers'
+/// programs' region first, then, where a group cuts one kind by key heads beside a sliced one, the key-head layers'
+/// region at the bytes the first part takes rounded to a page. Two programs of different layouts never share counters:
+/// a key-head program's sums written over a 16-tile slot (a wave past 128 rows) lay where the slice program's arrival
+/// counters lie, and the slice program never finished (the 12B pair's card oracle, its 530-token case). Every other
+/// load (one card, a group of one cut) has one part, its programs' region at the block's query heads, as before.
+/// Answers the bytes and where the key-head part begins (zero: there is none, every layer reads the region's start).
+fn spread_parts(query_heads: u32, layers: &[LayerProgram]) -> (u64, u64) {
+    let programs = |sliced: bool| -> Vec<Gemma4Kernel> {
+        layers
+            .iter()
+            .filter(|layer| layer.sliced == sliced)
+            .map(|layer| layer.program)
+            .collect()
+    };
+    let (sliced, keys) = (programs(true), programs(false));
+    if sliced.is_empty() || keys.is_empty() {
+        let all: Vec<Gemma4Kernel> = layers.iter().map(|layer| layer.program).collect();
+        return (spread_of_programs(query_heads, &all), 0);
+    }
+    let key_heads = layers
+        .iter()
+        .filter(|layer| !layer.sliced)
+        .map(|layer| layer.query_heads)
+        .max()
+        .unwrap_or(0);
+    let first = spread_of_programs(query_heads, &sliced).next_multiple_of(4096);
+    let second = spread_of_programs(u32::try_from(key_heads).unwrap_or(u32::MAX), &keys);
+    (first + second, first)
+}
+
+/// **The pool rows a rank's layers read** (ADR-0049 amendment of 2026-12-12): its pool shape's rows and lanes
+/// ([`gemma4_pool_shape`]) and the lanes read through the tiled table, `tiles` a table block.
+struct LaneRows<'a> {
+    rows: &'a KvRows,
+    lanes: &'a tenta_pool_runtime::KvLanes,
+    tiled: &'a [bool],
+    tiles: usize,
+}
+
+/// **Layer `index`'s program** over `block` (a rank's, its layers' key heads its own), `query` heads a layer: the row it
+/// reads is the pool's, a tiled lane's tile of it (`row / s`). One choice for the load and for the spread region's price
+/// ([`gemma4_rank_spread_bytes`]).
+fn layer_program(
+    block: &Gemma4Metadata,
+    index: usize,
+    query: usize,
+    lane_rows: &LaneRows<'_>,
+) -> Option<Gemma4Kernel> {
+    let layer = block.layers.get(index)?;
+    let lane = lane_rows
+        .rows
+        .place(index)
+        .and_then(|place| lane_rows.lanes.of_row(place.row))
+        .map(|(lane, _)| lane);
+    let row = if lane.is_some_and(|lane| lane_rows.tiled.get(lane).copied().unwrap_or(false)) {
+        lane_rows.rows.row_elements() / lane_rows.tiles.max(1)
+    } else {
+        lane_rows.rows.row_elements()
+    };
+    layer_attention_of(block, layer, query, row)
+}
+
+/// **The spread walks' region rank `rank` of a group of `ranks` takes** (one card: `0` of `1`): over every layer's own
+/// program as its load chooses it ([`layer_program`]), the decode region of the widest, at the block's query heads, in
+/// its two parts where the group cuts its kinds differently ([`spread_parts`]).
+///
+/// # Errors
+///
+/// What [`gemma4_rank_places`] or the rank's block refuses.
+pub(crate) fn gemma4_rank_spread_bytes(
+    whole: &Gemma4Metadata,
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<u64> {
+    let places = gemma4_rank_places(shape, rank, ranks)?;
+    let rows = KvRows::of(&gemma4_pool_shape(shape, rank, ranks)?)
+        .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
+    let lanes = gemma4_lanes(&rows);
+    let tiled = gemma4_tiled_lanes(&places, &rows, &lanes)?;
+    let tiles = gemma4_table_block(shape, ranks) / super::chunk::KV_BLOCK_POSITIONS;
+    let lane_rows = LaneRows {
+        rows: &rows,
+        lanes: &lanes,
+        tiled: &tiled,
+        tiles,
+    };
+    let heads = gemma4_rank_heads(shape, rank, ranks)?;
+    let block = rank_block(whole, &heads)?;
+    // (the load's own choice, refused by name where no program is written for a layer: the placement never answers a cut
+    // the load would refuse, `Gemma4Engine::new`)
+    let programs = (0..block.layers.len())
+        .map(|index| {
+            let query = places
+                .get(index)
+                .map_or(block.query_heads as usize, |place| place.query.len());
+            Ok(LayerProgram {
+                program: layer_program(&block, index, query, &lane_rows)
+                    .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?,
+                query_heads: query,
+                sliced: places.get(index).is_some_and(AttentionPlace::sliced),
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(spread_parts(whole.query_heads, &programs).0)
 }
 
 /// The refusal of a Gemma 4 layer the tiled attention's programs do not hold (kernel-forge's `GEMMA4_ATTENTION_PROGRAMS`:
@@ -2067,8 +2231,19 @@ pub(crate) fn layer_attention(
     layer: &Gemma4Layer,
     row_elements: usize,
 ) -> Option<Gemma4Kernel> {
+    layer_attention_of(block, layer, block.query_heads as usize, row_elements)
+}
+
+/// [`layer_attention`] for a layer that reads `query_heads` of the block's (a rank's kind cut by key heads beside a
+/// sliced one, ADR-0049 amendment of 2026-12-12).
+pub(crate) fn layer_attention_of(
+    block: &Gemma4Metadata,
+    layer: &Gemma4Layer,
+    query_heads: usize,
+    row_elements: usize,
+) -> Option<Gemma4Kernel> {
     tiled_attention(TiledShape {
-        heads: block.query_heads,
+        heads: u32::try_from(query_heads).ok()?,
         key_heads: layer.kv_heads,
         window: (layer.attention != GEMMA4_FULL_ATTENTION).then_some(block.sliding_window),
         row_halves: u32::try_from(row_elements).ok()?,
@@ -2210,6 +2385,96 @@ pub(crate) fn gemma4_table_block(shape: &ModelShape, ranks: usize) -> usize {
     tenta_tensor_parallel::residency::layered_block_positions(&gemma4_facts(shape), ranks)
 }
 
+/// **Rank `rank`'s place in a layer of the widest kind** of `shape` in a group of `ranks` (the kind whose key heads are
+/// the shape's): the cut a placement answers for the rank, key heads or its grid (ADR-0049 amendment of 2026-12-12,
+/// each kind by its own rule).
+///
+/// # Errors
+///
+/// What [`gemma4_rank_places`] refuses, or a shape with no layer of its own widest kind.
+pub(crate) fn gemma4_widest_place(
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<AttentionPlace> {
+    let facts = gemma4_facts(shape);
+    let places = gemma4_rank_places(shape, rank, ranks)?;
+    (0..facts.layers)
+        .find(|layer| facts.of_layer(*layer).kv_heads == facts.kv_heads)
+        .and_then(|layer| places.get(layer).cloned())
+        .ok_or_else(|| invalid("a Gemma 4 shape with no layer of its widest kind"))
+}
+
+/// **The shape whose rows lay rank `rank`'s pool** in a group of `ranks` (ADR-0049 amendment of 2026-12-12, each kind
+/// by its own rule): the model's own where the group's table holds `16 · s` positions a block, so a sliced group's pool
+/// is the uniform cut's (its rows, lanes and slots), a lane cut by key heads reading each of its layers at `1/s` of the
+/// place in `s` tiles of a row; the rank's own shape otherwise.
+///
+/// # Errors
+///
+/// What [`gemma4_rank_shape`] refuses.
+pub(crate) fn gemma4_pool_shape(
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<ModelShape> {
+    // (the shared rule the host counts a group's lanes by, `residency::layered_pool_shape`; a rank's own cut is asked
+    // through this backend's refusals first)
+    if gemma4_table_block(shape, ranks) <= super::chunk::KV_BLOCK_POSITIONS && ranks > 1 {
+        gemma4_rank_heads(shape, rank, ranks)?;
+    }
+    tenta_tensor_parallel::residency::layered_pool_shape(shape, rank, ranks)
+        .map_err(rank_cut_refused)
+}
+
+/// A rank cut's refusal as this backend answers it: a kind whose layers differ in their key heads is refused by name,
+/// every other refusal is an invalid shape.
+fn rank_cut_refused(refusal: tenta_tensor_parallel::residency::RankCutRefusal) -> io::Error {
+    match refusal {
+        tenta_tensor_parallel::residency::RankCutRefusal::KindKeyHeadsDiffer => {
+            refused(refusal.reason())
+        }
+        _ => invalid(refusal.reason()),
+    }
+}
+
+/// **Which pool lanes are read through the tiled table** (ADR-0049 amendment of 2026-12-12, each kind by its own rule):
+/// in a group whose table holds `16 · s` positions a block, a lane whose layers are cut by key heads (every position of
+/// a block on the card, `s` tiles of sixteen rows); empty where no layer of `places` is sliced.
+///
+/// # Errors
+///
+/// A lane whose layers are cut unlike one another.
+pub(crate) fn gemma4_tiled_lanes(
+    places: &[AttentionPlace],
+    rows: &KvRows,
+    lanes: &tenta_pool_runtime::KvLanes,
+) -> io::Result<Vec<bool>> {
+    if !places.iter().any(AttentionPlace::sliced) {
+        return Ok(Vec::new());
+    }
+    let mut tiled: Vec<Option<bool>> = vec![None; lanes.lanes().len()];
+    for (layer, place) in places.iter().enumerate() {
+        let Some((lane, _)) = rows.place(layer).and_then(|row| lanes.of_row(row.row)) else {
+            continue;
+        };
+        let keys = !place.sliced();
+        match tiled.get_mut(lane) {
+            Some(slot @ None) => *slot = Some(keys),
+            Some(Some(was)) if *was == keys => {}
+            _ => {
+                return Err(invalid(
+                    "a Gemma 4 pool lane whose layers are cut unlike one another",
+                ));
+            }
+        }
+    }
+    Ok(tiled
+        .into_iter()
+        .map(|lane| lane.unwrap_or(false))
+        .collect())
+}
+
 /// **The slices most a sliced group's programs run** (the merge's sources, the slice program's shift).
 const GEMMA4_MOST_SLICES: usize = 8;
 
@@ -2221,12 +2486,9 @@ const GEMMA4_MOST_SLICES: usize = 8;
 /// [`tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED`] for layers sliced unlike one another, sliced in no
 /// power of two, or past [`GEMMA4_MOST_SLICES`].
 fn gemma4_slicing(places: &[AttentionPlace]) -> io::Result<Option<(usize, usize)>> {
-    let Some(first) = places.first().filter(|place| place.sliced()) else {
-        if places.iter().any(AttentionPlace::sliced) {
-            return Err(refused(
-                tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED,
-            ));
-        }
+    // (each kind by its own rule, ADR-0049 amendment of 2026-12-12: a layer cut by key heads beside sliced ones holds
+    // every position of the table's blocks; every sliced layer is one slice of one count)
+    let Some(first) = places.iter().find(|place| place.sliced()) else {
         return Ok(None);
     };
     let (slice, slices) = (first.slice, first.slices);
@@ -2234,6 +2496,7 @@ fn gemma4_slicing(places: &[AttentionPlace]) -> io::Result<Option<(usize, usize)
         || slices > GEMMA4_MOST_SLICES
         || places
             .iter()
+            .filter(|place| place.sliced())
             .any(|place| (place.slice, place.slices) != (slice, slices))
     {
         return Err(refused(
@@ -2292,14 +2555,7 @@ pub(crate) fn gemma4_rank_shape(
     ranks: usize,
 ) -> io::Result<ModelShape> {
     let heads = gemma4_rank_heads(shape, rank, ranks)?;
-    tenta_tensor_parallel::residency::layered_rank_shape(shape, &heads).map_err(|refusal| {
-        match refusal {
-            tenta_tensor_parallel::residency::RankCutRefusal::KindKeyHeadsDiffer => {
-                refused(refusal.reason())
-            }
-            _ => invalid(refusal.reason()),
-        }
-    })
+    tenta_tensor_parallel::residency::layered_rank_shape(shape, &heads).map_err(rank_cut_refused)
 }
 
 /// **The block a rank runs** ([`gemma4_rank_heads`]): the model's, its query heads and each layer's key heads its
@@ -2312,7 +2568,14 @@ fn rank_block(whole: &Gemma4Metadata, heads: &[AttentionShare]) -> io::Result<Ge
     if heads.len() != block.layers.len() {
         return Err(invalid("a Gemma 4 rank's heads of another count of layers"));
     }
-    block.query_heads = word(heads.first().map_or(0, |share| share.query.len()))?;
+    // (its widest: a kind cut by key heads beside a sliced one reads fewer query heads a layer, `Layer::query_heads`)
+    block.query_heads = word(
+        heads
+            .iter()
+            .map(|share| share.query.len())
+            .max()
+            .unwrap_or(0),
+    )?;
     for (layer, share) in block.layers.iter_mut().zip(heads) {
         layer.kv_heads = word(share.key.len())?;
     }
@@ -2767,9 +3030,21 @@ impl Gemma4Engine {
             ));
         }
         let all = block.layers.len();
-        let rows = KvRows::of(&rank_shape)
+        // (the pool's rows: a sliced group's the model's own, `gemma4_pool_shape`)
+        let rows = KvRows::of(&gemma4_pool_shape(&metadata.shape, rank, ranks)?)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         let lanes = gemma4_lanes(&rows);
+        // (each kind by its own rule: the lanes read through the tiled table and the pool row the programs address,
+        // as the pool cuts them, `NativePrefillEngine::with_gemma4`)
+        let tiles = slicing.map_or(1, |(_, slices)| slices);
+        let tiled_lanes = gemma4_tiled_lanes(&places, &rows, &lanes)?;
+        let lane_rows = LaneRows {
+            rows: &rows,
+            lanes: &lanes,
+            tiled: &tiled_lanes,
+            tiles,
+        };
+        let mut base_programs = Vec::with_capacity(all);
         // (a release's `BF16` vectors widened past the span, read as every other vector)
         let (held_constants, widened) = widened_constants(metadata, constants)?;
         let constants = held_constants.as_slice();
@@ -2822,11 +3097,21 @@ impl Gemma4Engine {
             } else {
                 None
             };
+            // **the layer's own query heads** (a kind cut by key heads beside a sliced one reads its share, the sliced
+            // kind every head of its key-head group)
+            let layer_query = places
+                .get(index)
+                .map_or(query_heads, |place| place.query.len());
             // the layer's program: its heads, its kind's window and the pool's row, known here rather than at a step
-            let attention = layer_attention(block, row, rows.row_elements())
+            let attention = layer_program(block, index, layer_query, &lane_rows)
                 .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;
+            base_programs.push(LayerProgram {
+                program: attention,
+                query_heads: layer_query,
+                sliced: slicing.is_some() && places[index].sliced(),
+            });
             // (a sliced layer runs its one-card program's slice program, and sends each card the runs it projects)
-            let (attention, slice_runs) = match slicing {
+            let (attention, slice_runs) = match slicing.filter(|_| places[index].sliced()) {
                 None => (attention, None),
                 Some(_) => {
                     let sliced = attention.slice_program().ok_or_else(|| {
@@ -2851,9 +3136,21 @@ impl Gemma4Engine {
                     sources.vector(&name("post_norm.weight"), hidden)?,
                 )),
             };
+            // (a layer cut by key heads in a sliced group's pool lies in `s` tiles of the model's place, `gemma4_pool_shape`:
+            // its share fits the tile's width, `1/s` of the place's, where a narrower share (the 31B's eighth beside two
+            // slices) leaves the tile's rest unread; an untiled layer's share is its place's width)
+            let tiled = slicing.is_some() && !places[index].sliced();
             let place = rows
                 .place(index)
-                .filter(|place| place.width == keys)
+                .filter(|place| {
+                    if tiled {
+                        place.width.is_multiple_of(tiles)
+                            && place.offset.is_multiple_of(tiles)
+                            && keys <= place.width / tiles
+                    } else {
+                        place.width == keys
+                    }
+                })
                 .ok_or_else(|| {
                     invalid("a Gemma 4 layer has no place of its width in the pool's rows")
                 })?;
@@ -2866,7 +3163,7 @@ impl Gemma4Engine {
                 lane,
                 slot,
                 head,
-                query_heads,
+                query_heads: layer_query,
                 kv_heads,
                 values_from_keys,
                 query: planes.query,
@@ -2994,12 +3291,15 @@ impl Gemma4Engine {
         )?;
         // (a sliced layer's records of a wave lie in the gate's buffer: every run of its heads, a wave's rows each)
         if slicing.is_some()
-            && layers.iter().any(|layer| {
-                layer.query_heads * layer.head / 256
-                    * GEMMA4_WAVE_ROWS
-                    * super::schedule::GRID_RECORD_BYTES
-                    > scratch.gate.size()
-            })
+            && layers
+                .iter()
+                .filter(|layer| layer.slice_runs.is_some())
+                .any(|layer| {
+                    layer.query_heads * layer.head / 256
+                        * GEMMA4_WAVE_ROWS
+                        * super::schedule::GRID_RECORD_BYTES
+                        > scratch.gate.size()
+                })
         {
             return Err(refused(format!(
                 "{} (a layer's records past the gate's buffer)",
@@ -3014,10 +3314,12 @@ impl Gemma4Engine {
             MemoryKind::DeviceData,
         )?;
         records.zero()?;
-        // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back)
+        // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back); a group that
+        // cuts its kinds differently gives its key-head layers the second part (`spread_parts`)
+        let (spread_bytes, spread_keys_at) = spread_parts(whole.query_heads, &base_programs);
         let mut spread = MemoryBuffer::allocate(
             context,
-            spread_region_of(whole, rows.row_elements()).next_multiple_of(4096),
+            spread_bytes.next_multiple_of(4096),
             MemoryKind::DeviceData,
         )?;
         spread.zero()?;
@@ -3099,6 +3401,7 @@ impl Gemma4Engine {
             scratch,
             records,
             spread,
+            spread_keys_at,
             segments: [Vec::new(), Vec::new()],
             lanes,
             selection,
@@ -3114,6 +3417,7 @@ impl Gemma4Engine {
                 .then(|| (context.clone(), None)),
             ranks,
             slicing,
+            tiled_lanes,
             slice_first: rank - slicing.map_or(0, |(slice, _)| slice),
             group: None,
             frame: None,
@@ -3426,6 +3730,8 @@ impl Gemma4Engine {
         if pool.keys.len() != self.lanes.width()
             || pool.values.len() != self.lanes.width()
             || pool.row_bytes != (self.rows.row_elements() * if pool.codes { 1 } else { 2 }) as u64
+            || (self.tiled_lanes.iter().any(|tiled| *tiled)
+                && pool.tiles.len() != self.tiled_lanes.len())
             || (pool.codes
                 && self
                     .layers
@@ -3447,6 +3753,12 @@ impl Gemma4Engine {
                 ));
             }
             if (0..lanes).any(|lane| {
+                // (a tiled lane's entries are sixteen positions each)
+                let table_block = if self.tiled_lanes.get(lane).copied().unwrap_or(false) {
+                    super::chunk::KV_BLOCK_POSITIONS
+                } else {
+                    table_block
+                };
                 let (start, end) = run.table_entries(lane, table_block);
                 runs[..index].iter().any(|earlier| {
                     let (earlier_start, earlier_end) = earlier.table_entries(lane, table_block);
@@ -4000,9 +4312,12 @@ impl Gemma4Engine {
         rows: &[(usize, usize)],
         half: usize,
     ) -> io::Result<Vec<Vec<TiledRows>>> {
-        let slicing = self.slicing;
         (0..self.lanes.lanes().len())
             .map(|lane| {
+                // (a lane cut by key heads writes every row of its own at its tiled entry, a sliced one its slice's)
+                let slicing = self
+                    .slicing
+                    .filter(|_| !self.tiled_lanes.get(lane).copied().unwrap_or(false));
                 let places: Vec<(u64, usize)> = rows
                     .iter()
                     .map(|(run, position)| (runs[*run].tables[lane], *position))
@@ -5469,7 +5784,7 @@ impl Gemma4Engine {
         } else {
             k + (kv_heads * head * 4) as u64
         };
-        let pool_place = pool.place(slot, place)?;
+        let pool_place = pool.place(slot, lane, place)?;
         // (the FP8 cache's program of the layer's attention, ADR-0050 amendment of 2026-12-07; `admit` holds one written)
         let attention = if pool_place.codes {
             attention
@@ -5619,16 +5934,22 @@ impl Gemma4Engine {
             };
             let slot_tiles = tiled_slot_tiles(attention, widest as u32);
             let records = self.records.va() + records_at as u64;
+            // (a key-head layer of a sliced group walks its own part of the spread region, `spread_parts`)
+            let spread_va = if slicing.is_none() {
+                self.spread.va() + self.spread_keys_at
+            } else {
+                self.spread.va()
+            };
             // (it reads its records, the normed queries (and the normed keys and values beside them), the row tables and
             // the pool through them, and the spread region; it writes the attended rows, their tile and the spread region)
             // (a slice program writes its records in the gate's buffer instead)
             self.state_next(
                 &Addresses {
-                    reads: vec![records, qn, kn, vn, piece_table, self.spread.va()],
+                    reads: vec![records, qn, kn, vn, piece_table, spread_va],
                     writes: if slicing.is_some() {
-                        vec![gate_out, self.spread.va()]
+                        vec![gate_out, spread_va]
                     } else {
-                        vec![attended, piece_tile, self.spread.va()]
+                        vec![attended, piece_tile, spread_va]
                     },
                     pool: false,
                 },
@@ -5637,11 +5958,12 @@ impl Gemma4Engine {
             // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
             // (a slice program's three words past them: the card's slice, the group's slices and the wave's rows)
             let arguments = match slicing {
-                None => tiled_attention_arguments(attention, records, self.spread.va(), slot_tiles)
-                    .to_vec(),
+                None => {
+                    tiled_attention_arguments(attention, records, spread_va, slot_tiles).to_vec()
+                }
                 Some((slice, slices)) => slice_attention_arguments(
                     attention,
-                    (records, self.spread.va()),
+                    (records, spread_va),
                     slot_tiles,
                     (slice as u32, slices as u32, count as u32),
                 )
@@ -6041,10 +6363,12 @@ mod refusal_tests {
 #[cfg(test)]
 pub(crate) mod rank_tests {
     use super::{
-        Gemma4Share, Kind, Plane, RANK_UNALIGNED_REFUSED, Sources, gemma4_facts, gemma4_rank_heads,
-        gemma4_rank_shape, gemma4_rank_window, held, held_columns, kernel_block_bytes,
-        layer_attention, layer_planes, model_planes, rank_block,
+        AttentionPlace, Gemma4Share, Kind, LaneRows, Plane, RANK_UNALIGNED_REFUSED, Sources,
+        gemma4_facts, gemma4_lanes, gemma4_rank_heads, gemma4_rank_places, gemma4_rank_shape,
+        gemma4_rank_window, gemma4_table_block, gemma4_tiled_lanes, held, held_columns,
+        kernel_block_bytes, layer_attention, layer_planes, layer_program, model_planes, rank_block,
     };
+    use crate::kernels::chunk::KV_BLOCK_POSITIONS;
     use crate::kernels::tiers::StageWindow;
     use tenta_core_types::{ContentHash, SchemaId};
     use tenta_execution_artifact::{
@@ -6061,6 +6385,98 @@ pub(crate) mod rank_tests {
     /// attention program over its rows (and its slice form where the pair is cut in sequence slices, E2B's and the
     /// 12B's: the rank's shape the model's), and every three-card group is refused by name on every rank.
     ///
+    /// **The host counts a group's lanes in the pool its backend lays** (ADR-0049 amendment of 2026-12-12, each kind by
+    /// its own rule): on every closed shape and a group of two, four and eight, a rank's pool shape is the shared rule's
+    /// (`residency::layered_pool_shape`, which `tenta_serving::slots::rank_lanes` counts by), and so are its rows and
+    /// lanes; the 12B pair, which cuts its sliding layers by key heads beside two slices, lays the model's rows.
+    ///
+    /// **Mutation caught:** a sliced group's pool laid by the rank's own shape on either side, or the two rules drifting.
+    #[test]
+    fn a_groups_pool_shape_is_the_one_the_host_counts() {
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        for (shape, _) in &closed {
+            for ranks in [2, 4, 8] {
+                for rank in 0..ranks {
+                    let shared =
+                        tenta_tensor_parallel::residency::layered_pool_shape(shape, rank, ranks);
+                    let Ok(pooled) = super::gemma4_pool_shape(shape, rank, ranks) else {
+                        continue;
+                    };
+                    let shared = shared.expect("the host's pool shape where the backend's is cut");
+                    assert_eq!(
+                        pooled, shared,
+                        "{} layers, rank {rank} of {ranks}",
+                        shape.layers
+                    );
+                    let lanes = |shape: &tenta_core_types::ModelShape| {
+                        tenta_pool_runtime::KvRows::of(shape)
+                            .map(|rows| (rows.rows(), rows.lanes()))
+                    };
+                    assert_eq!(lanes(&pooled), lanes(&shared));
+                    if tenta_tensor_parallel::residency::layered_slices(&gemma4_facts(shape), ranks)
+                        > 1
+                    {
+                        assert_eq!(
+                            pooled, *shape,
+                            "{} layers, rank {rank} of {ranks}",
+                            shape.layers
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **The placement answers no cut its load refuses** (ADR-0049 amendment of 2026-12-12): on every closed shape and a
+    /// group of two, four and eight, a rank's spread region (the placement's price, `gemma4_rank_spread_bytes`) is
+    /// answered exactly where every layer has the program its load chooses, and refused by `TILED_SHAPE_REFUSED`
+    /// otherwise: the 12B's groups of four and eight, whose sliding shares no tiled program is written for, among them.
+    ///
+    /// **Mutation caught:** a layer with no program left out of the price (`filter_map`), so a cut the load refuses is
+    /// placed.
+    #[test]
+    fn the_placement_refuses_a_cut_whose_programs_its_load_refuses() {
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        for (shape, block) in &closed {
+            for ranks in [2, 4, 8] {
+                for rank in 0..ranks {
+                    let Ok(heads) = gemma4_rank_heads(shape, rank, ranks) else {
+                        continue;
+                    };
+                    let places = gemma4_rank_places(shape, rank, ranks).expect("the places");
+                    let pooled = super::gemma4_pool_shape(shape, rank, ranks).expect("pooled");
+                    let rows = tenta_pool_runtime::KvRows::of(&pooled).expect("the rows");
+                    let lanes = gemma4_lanes(&rows);
+                    let tiled = gemma4_tiled_lanes(&places, &rows, &lanes).expect("the lanes");
+                    let lane_rows = LaneRows {
+                        rows: &rows,
+                        lanes: &lanes,
+                        tiled: &tiled,
+                        tiles: gemma4_table_block(shape, ranks) / KV_BLOCK_POSITIONS,
+                    };
+                    let mine = rank_block(block, &heads).expect("the rank's block");
+                    let written = places.iter().enumerate().all(|(index, place)| {
+                        layer_program(&mine, index, place.query.len(), &lane_rows).is_some()
+                    });
+                    let spread = super::gemma4_rank_spread_bytes(block, shape, rank, ranks);
+                    // (the 12B's sliding shares of a group of four and eight, Q4 KV2 and Q2 KV1 at a window of 1024)
+                    if shape.layers == 48 && ranks > 2 {
+                        assert!(!written, "the 12B's group of {ranks}");
+                    }
+                    match spread {
+                        Ok(_) => {
+                            assert!(written, "{} layers, rank {rank} of {ranks}", shape.layers)
+                        }
+                        Err(error) => {
+                            assert!(!written, "{} layers, rank {rank} of {ranks}", shape.layers);
+                            assert_eq!(error.to_string(), super::TILED_SHAPE_REFUSED);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// **Mutation caught:** a rank's key heads cut by the model-wide rule, a shared layer cut as another kind, a rank
     /// block keeping the model's heads, or a sliced layer's key head replicated instead of refused.
     #[test]
@@ -6109,9 +6525,11 @@ pub(crate) mod rank_tests {
                             );
                         }
                     }
-                    counts.push(Some(heads[0].query.len()));
+                    // (the rank's widest query heads: a kind cut by key heads beside a sliced one reads fewer)
+                    let widest_query = heads.iter().map(|share| share.query.len()).max();
+                    counts.push(widest_query);
                     let rank_shape = gemma4_rank_shape(shape, rank, ranks).expect("the shape");
-                    assert_eq!(rank_shape.query_heads, heads[0].query.len());
+                    assert_eq!(Some(rank_shape.query_heads), widest_query);
                     // ABI 75's agreement: the widest kind's figures beside the rank's layout
                     let (kv_heads, head_dim) =
                         rank_shape.kv_layout.expect("the rank's layout").widest();
@@ -6123,20 +6541,35 @@ pub(crate) mod rank_tests {
                         ),
                         (kv_heads, head_dim, kv_heads * head_dim)
                     );
-                    // (a pair cut in sequence slices holds every head on each card: its rank's shape is the model's)
+                    // **a pair cut in sequence slices** (each kind by its own rule, ADR-0049 amendment of 2026-12-12): a
+                    // group whose every layer is sliced holds every head on each card, its rank's shape the model's; every
+                    // layer's program, as the load chooses it (`layer_program`), is written, and a sliced layer's has its
+                    // slice form
                     if tenta_tensor_parallel::residency::layered_slices(&facts, ranks) > 1 {
-                        assert_eq!(rank_shape, *shape, "{} layers", shape.layers);
-                        // (and every layer's one-card program has its slice form)
-                        let rows = tenta_pool_runtime::KvRows::of(&rank_shape).expect("the rows");
+                        let places = gemma4_rank_places(shape, rank, ranks).expect("the places");
+                        if places.iter().all(AttentionPlace::sliced) {
+                            assert_eq!(rank_shape, *shape, "{} layers", shape.layers);
+                        }
+                        // (a sliced group's pool is laid by the model's rows, `gemma4_pool_shape`)
+                        let rows = tenta_pool_runtime::KvRows::of(shape).expect("the rows");
+                        let lanes = gemma4_lanes(&rows);
+                        let tiled = gemma4_tiled_lanes(&places, &rows, &lanes).expect("the lanes");
+                        let tiles = gemma4_table_block(shape, ranks) / KV_BLOCK_POSITIONS;
+                        let lane_rows = LaneRows {
+                            rows: &rows,
+                            lanes: &lanes,
+                            tiled: &tiled,
+                            tiles,
+                        };
                         let mine = rank_block(block, &heads).expect("the rank's block");
-                        for layer in &mine.layers {
+                        for (index, place) in places.iter().enumerate() {
+                            let program =
+                                layer_program(&mine, index, place.query.len(), &lane_rows);
                             assert!(
-                                layer_attention(&mine, layer, rows.row_elements())
-                                    .and_then(
-                                        crate::emitter::gemma4_program::Gemma4Kernel::slice_program
-                                    )
-                                    .is_some(),
-                                "{} layers, rank {rank}",
+                                program
+                                    .is_some_and(|program| !place.sliced()
+                                        || program.slice_program().is_some()),
+                                "{} layers, layer {index} rank {rank}",
                                 shape.layers
                             );
                         }
@@ -6951,5 +7384,47 @@ mod split_tests {
             q4_0_w4a8_split_bytes(5376, 84, 512),
             65_536 + 2 * 42 * 8 * 3 * 16_384
         );
+    }
+}
+
+#[cfg(test)]
+mod spread_parts_tests {
+    use super::{LayerProgram, spread_of_programs, spread_parts};
+    use crate::emitter::gemma4_program::Gemma4Kernel;
+
+    /// **A group that cuts its kinds differently walks each kind's programs in its own part of the spread region**
+    /// (ADR-0049 amendment of 2026-12-12, each kind by its own rule): the 12B pair's sliced full layers at the block's
+    /// sixteen query heads from the region's start, its key-head sliding layers at their eight from the first part's
+    /// page-rounded end; a load of one cut keeps one part at the block's heads, as before.
+    ///
+    /// **Mutation caught:** the key-head part at the region's start (the two programs' counters shared again: the 12B
+    /// pair's 129-row wave never finished on the card), or a second part priced at the block's heads or not at all.
+    #[test]
+    fn a_mixed_cut_walks_each_kind_in_its_own_spread_part() {
+        let sliced = LayerProgram {
+            program: Gemma4Kernel::AttentionTiledFullQ16Kv1,
+            query_heads: 16,
+            sliced: true,
+        };
+        let keys = LayerProgram {
+            program: Gemma4Kernel::AttentionTiledSlidingQ8Kv4,
+            query_heads: 8,
+            sliced: false,
+        };
+        assert_eq!(
+            spread_parts(16, &[sliced, sliced]),
+            (spread_of_programs(16, &[sliced.program]), 0)
+        );
+        assert_eq!(
+            spread_parts(16, &[keys, keys]),
+            (spread_of_programs(16, &[keys.program]), 0)
+        );
+        let (bytes, at) = spread_parts(16, &[keys, sliced, keys]);
+        assert_eq!(
+            at,
+            spread_of_programs(16, &[sliced.program]).next_multiple_of(4096)
+        );
+        assert!(at > 0);
+        assert_eq!(bytes, at + spread_of_programs(8, &[keys.program]));
     }
 }

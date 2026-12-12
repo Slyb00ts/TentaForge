@@ -443,6 +443,28 @@ enum SliceStep {
 ///
 /// (A seat held at the boundary for another model's give, `Seat::room_wait`, is not ready, so it is never a victim
 /// while it is held: its blocks stay with it until its hold ends, by the room landing or by its patience.)
+/// **What the lone-busy rule reads of a neighbour seat** ([`neighbour_live`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct NeighbourStanding {
+    /// Its flow still generates.
+    generating: bool,
+    /// It committed a step or a chunk within the patience.
+    progressed: bool,
+    /// Its own wait can be lifted, and it still asks within the patience.
+    liftable: bool,
+    /// Its prompt is still being written.
+    writing_prompt: bool,
+    /// It waits on a refused step itself.
+    waiting: bool,
+}
+
+/// **Whether a neighbour keeps a waiting seat's room liftable** (the lone-busy rule of `wait_after_busy`): a generating
+/// seat that progressed within the patience, whose own liftable wait still asks, or whose prompt is still being written
+/// while it does not wait itself (a prompt pass in flight, which commits nothing until it lands).
+const fn neighbour_live(seat: NeighbourStanding) -> bool {
+    seat.generating && (seat.progressed || seat.liftable || (seat.writing_prompt && !seat.waiting))
+}
+
 pub(crate) fn victim_order(ready: &[bool], from: usize) -> Vec<usize> {
     (from..ready.len())
         .rev()
@@ -2133,15 +2155,24 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // keeps its last answer for as long as it is out, nothing asking it again; a prompt seat beside it, which
         // no swap takes, would have waited the drain's hard bound for it instead of the patience): its next retry
         // not overdue by the patience, which a seat swapped out or held off its retries soon is.
+        // **And a seat is live while its prompt is still being written and it does not wait itself** (the coordinator's
+        // rule of 2026-12-12, CLAUDE.md's "a seated prompt still being written is a drain"): one wide prompt pass
+        // commits nothing for longer than the patience (an 8K prompt's chunk run on the 3090), and a seat waiting beside
+        // it for blocks was refused `429` though the pass in flight would free or publish room
         let others_live = self.seated.iter().enumerate().any(|(other, seat)| {
             other != index
-                && seat.flight.is_generating()
-                && (now.saturating_duration_since(seat.progressed) < self.lone_busy_patience
-                    || seat.step_busy.is_some_and(|busy| {
+                && neighbour_live(NeighbourStanding {
+                    generating: seat.flight.is_generating(),
+                    progressed: now.saturating_duration_since(seat.progressed)
+                        < self.lone_busy_patience,
+                    liftable: seat.step_busy.is_some_and(|busy| {
                         busy.liftable
                             && now.saturating_duration_since(busy.retry_at)
                                 < self.lone_busy_patience
-                    }))
+                    }),
+                    writing_prompt: seat.flight.prefill_remaining() > 0,
+                    waiting: seat.step_busy.is_some(),
+                })
         });
         let youngest_waiting = !self
             .seated
@@ -4947,4 +4978,53 @@ impl OutputTransport for TimedTransport<'_> {
 /// for a seat its batch did not carry; a round of more ran its seats' passes one after another.
 const fn round_was_walked(passes: u64) -> bool {
     passes > 2
+}
+
+#[cfg(test)]
+mod neighbour_tests {
+    use super::{NeighbourStanding, neighbour_live};
+
+    /// **A neighbour whose prompt pass is in flight keeps a waiting seat from the lone refusal** (the coordinator's rule
+    /// of 2026-12-12): a prompt still being written by a seat that does not wait itself is live though it committed
+    /// nothing within the patience; the same prompt seat waiting on its own refusal is not, nor is a seat that
+    /// generates no more; a seat that progressed or whose wait is liftable is live as before.
+    ///
+    /// **Mutation.** Drop the prompt clause, or let a waiting prompt seat count: this fails.
+    #[test]
+    fn a_neighbours_prompt_pass_in_flight_keeps_a_waiting_seat_live() {
+        let writing = NeighbourStanding {
+            generating: true,
+            writing_prompt: true,
+            ..NeighbourStanding::default()
+        };
+        assert!(neighbour_live(writing), "a prompt pass in flight");
+        assert!(
+            !neighbour_live(NeighbourStanding {
+                waiting: true,
+                ..writing
+            }),
+            "a prompt seat that waits itself frees nothing"
+        );
+        assert!(!neighbour_live(NeighbourStanding {
+            generating: false,
+            ..writing
+        }));
+        let decoding = NeighbourStanding {
+            generating: true,
+            ..NeighbourStanding::default()
+        };
+        assert!(
+            !neighbour_live(decoding),
+            "a quiet decoder past the patience"
+        );
+        assert!(neighbour_live(NeighbourStanding {
+            progressed: true,
+            ..decoding
+        }));
+        assert!(neighbour_live(NeighbourStanding {
+            liftable: true,
+            waiting: true,
+            ..decoding
+        }));
+    }
 }

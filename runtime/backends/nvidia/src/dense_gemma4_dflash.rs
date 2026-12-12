@@ -353,6 +353,10 @@ struct DrafterKernels {
     q8_small: Function,
     /// `q8_step_gemm_f16` and `f32_to_f16_rows`: the products past [`SMALL_PRODUCT_ROWS`] rows.
     q8_half: Function,
+    /// `q8_step_gemm_f16_wide`: those of them whose grid fills the card ([`q8_gemm_f16::step_wide`]), the same bits.
+    q8_half_wide: Function,
+    /// The card's multiprocessors, which [`q8_gemm_f16::step_wide`] reads.
+    multiprocessors: u32,
     to_half: Function,
     append: Function,
     attention: Function,
@@ -389,6 +393,8 @@ impl DrafterKernels {
             top,
             q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t))?, &mut keep)?,
             q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
+            q8_half_wide: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16_wide(t))?, &mut keep)?,
+            multiprocessors: card.info().multiprocessors,
             to_half: load_kernel(card, e(encoder_flash::f32_to_f16_rows(t))?, &mut keep)?,
             append: load_kernel(card, e(dk::dflash_append_many_f16(t))?, &mut keep)?,
             attention: load_kernel(card, e(dk::dflash_paged_attention_f16(t))?, &mut keep)?,
@@ -1348,6 +1354,41 @@ impl Gemma4Drafter {
         Ok(())
     }
 
+    /// **The products of `matrices` over the same `rows` rows of `input`** (`f32`), each into its output: past
+    /// [`SMALL_PRODUCT_ROWS`] rows the input is rounded to half once for all of them, the same values each product rounded
+    /// before, so the same bits. Matrices of different input widths cannot share an input on either road: refused before
+    /// anything is queued.
+    fn products(
+        &self,
+        stream: &Stream,
+        input: Arg<'_>,
+        matrices: &[((DFlashMatrix, usize), Arg<'_>)],
+        rows: u32,
+    ) -> R<()> {
+        let Some(&((kind, index), _)) = matrices.first() else {
+            return Ok(());
+        };
+        let (_, _, k) = self.matrix(kind, index)?;
+        for &((kind, index), _) in matrices {
+            if self.matrix(kind, index)?.2 != k {
+                return Err(refused(
+                    "products of one input over matrices of different widths",
+                ));
+            }
+        }
+        if rows > SMALL_PRODUCT_ROWS {
+            self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
+            for &(matrix, out) in matrices {
+                self.half_product(stream, matrix, Arg::Ptr(&self.work.half), out, rows)?;
+            }
+            return Ok(());
+        }
+        for &(matrix, out) in matrices {
+            self.product(stream, matrix, input, out, rows)?;
+        }
+        Ok(())
+    }
+
     /// `count` values of `input`, `f32`, into `out` in half precision (round to nearest even).
     fn to_half(&self, stream: &Stream, input: Arg<'_>, out: Arg<'_>, count: u32) -> R<()> {
         let c =
@@ -1373,12 +1414,22 @@ impl Gemma4Drafter {
         rows: u32,
     ) -> R<()> {
         let (matrix, n, k) = self.matrix(kind, index)?;
-        let g = q8_gemm_f16::f16_launch_config(k, n, rows)
-            .ok_or("the drafter's half product launch")?;
-        self.kernels.q8_half.launch(
+        let (kernel, g) = if q8_gemm_f16::step_wide(n, rows, self.kernels.multiprocessors) {
+            (
+                &self.kernels.q8_half_wide,
+                q8_gemm_f16::f16_step_wide_launch_config(k, n, rows),
+            )
+        } else {
+            (
+                &self.kernels.q8_half,
+                q8_gemm_f16::f16_launch_config(k, n, rows),
+            )
+        };
+        let g = g.ok_or("the drafter's half product launch")?;
+        kernel.launch(
             g.grid,
             g.block,
-            0,
+            g.dynamic_shared_bytes,
             &[
                 Arg::View(&matrix),
                 input,
@@ -2168,21 +2219,23 @@ impl Gemma4Drafter {
         let context_norm = self.vector(DFlashVector::ContextNorm, 0)?;
         self.rms(stream, (&w.accumulated, &w.normed), &context_norm, d, m)?;
         let kv_heads = self.shape.kv_heads as u32;
+        // every layer's context key and value read the same normed rows: past the small kernel's rows they are rounded to
+        // half once (nothing else writes the half rows before the last layer's products)
+        let halved = m > SMALL_PRODUCT_ROWS;
+        if halved {
+            self.to_half(stream, Arg::Ptr(&w.normed), Arg::Ptr(&w.half), m * d as u32)?;
+        }
         for layer in 0..self.shape.layers {
-            self.product(
-                stream,
-                (DFlashMatrix::ContextKey, layer),
-                Arg::Ptr(&w.normed),
-                Arg::Ptr(&w.key),
-                m,
-            )?;
-            self.product(
-                stream,
-                (DFlashMatrix::ContextValue, layer),
-                Arg::Ptr(&w.normed),
-                Arg::Ptr(&w.value),
-                m,
-            )?;
+            for (kind, out) in [
+                (DFlashMatrix::ContextKey, &w.key),
+                (DFlashMatrix::ContextValue, &w.value),
+            ] {
+                if halved {
+                    self.half_product(stream, (kind, layer), Arg::Ptr(&w.half), Arg::Ptr(out), m)?;
+                } else {
+                    self.product(stream, (kind, layer), Arg::Ptr(&w.normed), Arg::Ptr(out), m)?;
+                }
+            }
             let key_norm = self.vector(DFlashVector::KeyNorm, layer)?;
             self.rms(
                 stream,
@@ -2532,19 +2585,16 @@ impl Gemma4Drafter {
                 }
                 None => &w.normed,
             };
-            for (kind, out) in [
-                (DFlashMatrix::Query, &w.query),
-                (DFlashMatrix::Key, &w.key),
-                (DFlashMatrix::Value, &w.value),
-            ] {
-                self.product(
-                    stream,
-                    (kind, layer),
-                    Arg::Ptr(mixer_in),
-                    Arg::Ptr(out),
-                    rows32,
-                )?;
-            }
+            self.products(
+                stream,
+                Arg::Ptr(mixer_in),
+                &[
+                    ((DFlashMatrix::Query, layer), Arg::Ptr(&w.query)),
+                    ((DFlashMatrix::Key, layer), Arg::Ptr(&w.key)),
+                    ((DFlashMatrix::Value, layer), Arg::Ptr(&w.value)),
+                ],
+                rows32,
+            )?;
             self.rms(
                 stream,
                 (&w.query, &w.query_normed),
@@ -2637,18 +2687,13 @@ impl Gemma4Drafter {
                 }
                 None => &w.normed,
             };
-            self.product(
+            self.products(
                 stream,
-                (DFlashMatrix::Gate, layer),
                 Arg::Ptr(mlp_in),
-                Arg::Ptr(&w.gate),
-                rows32,
-            )?;
-            self.product(
-                stream,
-                (DFlashMatrix::Up, layer),
-                Arg::Ptr(mlp_in),
-                Arg::Ptr(&w.up),
+                &[
+                    ((DFlashMatrix::Gate, layer), Arg::Ptr(&w.gate)),
+                    ((DFlashMatrix::Up, layer), Arg::Ptr(&w.up)),
+                ],
                 rows32,
             )?;
             let n = rows32 * shape.hidden_dim as u32;
@@ -3523,7 +3568,8 @@ mod tests {
     /// `q8_gemm_f16_tiled` over [`tile_major_plane`], the copy the drafter held before): a drafter's feed-forward shape and
     /// a small odd one (row groups, steps and token tiles cut part way, scales over the half's range with subnormals), the
     /// same half activations; every output equal bit for bit, and a product of 130 rows equal to the first 130 rows of one
-    /// of 200 (a row's bits are the same beside other rows).
+    /// of 200 (a row's bits are the same beside other rows). `q8_step_gemm_f16_wide` answers the same bits, so
+    /// [`q8_gemm_f16::step_wide`]'s choice by a product's rows moves none.
     ///
     /// **Mutation caught:** a word of another row or column, a step's scale of the neighbouring block, the codes' bias
     /// taken twice, a step stride of another row group.
@@ -3543,6 +3589,12 @@ mod tests {
         let tiled = load_kernel(
             &card,
             e(q8_gemm_f16::q8_gemm_f16_tiled(t)).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        let wide_kernel = load_kernel(
+            &card,
+            e(q8_gemm_f16::q8_step_gemm_f16_wide(t)).unwrap(),
             &mut keep,
         )
         .unwrap();
@@ -3585,8 +3637,15 @@ mod tests {
             let (image_buffer, codes_buffer, scales_buffer, x_buffer) =
                 (upload(&image), upload(&codes), upload(&scales), upload(&x));
             let out = card.alloc(200 * n * 4).unwrap();
-            let run = |steps_layout: bool, rows: usize| -> Vec<u8> {
-                let c = q8_gemm_f16::f16_launch_config(k as u32, n as u32, rows as u32).unwrap();
+            // 0 the tile-major copy, 1 the steps, 2 the steps on the wide tile
+            let run = |road: u8, rows: usize| -> Vec<u8> {
+                let steps_layout = road > 0;
+                let c = if road == 2 {
+                    q8_gemm_f16::f16_step_wide_launch_config(k as u32, n as u32, rows as u32)
+                } else {
+                    q8_gemm_f16::f16_launch_config(k as u32, n as u32, rows as u32)
+                }
+                .unwrap();
                 let mut args = if steps_layout {
                     vec![Arg::Ptr(&image_buffer)]
                 } else {
@@ -3599,33 +3658,48 @@ mod tests {
                     Arg::U32(n as u32),
                     Arg::U32(rows as u32),
                 ]);
-                let kernel = if steps_layout { &steps_kernel } else { &tiled };
-                kernel.launch(c.grid, c.block, 0, &args, None).unwrap();
+                // a launch that leaves an output unwritten must not pass on another road's bits
+                out.write(&vec![0xff_u8; rows * n * 4]).unwrap();
+                let kernel = match road {
+                    0 => &tiled,
+                    1 => &steps_kernel,
+                    _ => &wide_kernel,
+                };
+                kernel
+                    .launch(c.grid, c.block, c.dynamic_shared_bytes, &args, None)
+                    .unwrap();
                 card.synchronize().unwrap();
                 let mut bytes = vec![0_u8; rows * n * 4];
                 out.view(0, bytes.len()).unwrap().read(&mut bytes).unwrap();
                 bytes
             };
-            let want = run(false, m);
-            let got = run(true, m);
-            let differing = want
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(got.as_chunks::<4>().0)
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(differing, 0, "n {n} k {k} m {m}: outputs whose bits differ");
+            let want = run(0, m);
+            let got = run(1, m);
+            for (road, answer) in [(1, &got), (2, &run(2, m))] {
+                let differing = want
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(answer.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    differing, 0,
+                    "n {n} k {k} m {m} road {road}: outputs whose bits differ"
+                );
+            }
             assert!(
                 want.as_chunks::<4>().0.iter().any(|w| *w != [0; 4]),
                 "a product of zeros proves nothing"
             );
-            let wide = run(true, 200);
-            assert_eq!(
-                &wide[..m * n * 4],
-                &got[..],
-                "a row's bits beside other rows"
-            );
+            for road in [1, 2] {
+                let wide = run(road, 200);
+                assert_eq!(
+                    &wide[..m * n * 4],
+                    &got[..],
+                    "road {road}: a row's bits beside other rows"
+                );
+            }
         }
     }
 

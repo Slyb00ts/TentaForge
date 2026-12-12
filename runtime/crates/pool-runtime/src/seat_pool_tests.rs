@@ -50,6 +50,8 @@ pub(crate) struct Host {
     gave_back: usize,
     /// What `records_still_wanted` answers.
     wanted: u64,
+    /// What `verify_records_of` answers.
+    verify: u64,
     /// The give-back fails (a device refusing its unmap).
     give_back_fails: bool,
 }
@@ -291,6 +293,10 @@ impl RecordDemand for Host {
         RecordCharges::default()
     }
 
+    fn verify_records_of(&self, _seat: usize) -> u64 {
+        self.verify
+    }
+
     fn give_back_spare_records(&mut self) -> Result<(), String> {
         if self.give_back_fails {
             return Err("an unmap the device refused".to_owned());
@@ -381,6 +387,7 @@ pub(crate) fn host(device: Device) -> Host {
         frees: Vec::new(),
         gave_back: 0,
         wanted: 0,
+        verify: 0,
         give_back_fails: false,
     }
 }
@@ -904,4 +911,119 @@ fn seat_pool_a_device_error_mid_backing_keeps_the_extents_it_mapped() {
     );
     assert_eq!(backed(&host), 2);
     assert_eq!(host.pool.table.block_limit(), 2 * EXTENT_BLOCKS - 1);
+}
+
+/// **A new seat is promised drafting where the budget holds its verify records, undrafted where only
+/// their bytes are short, and refused where it is short without them too**
+/// ([`SeatPool::store_promise_drafts`]): a pool of six four-block extents and a host store, nothing
+/// backed, seat 0 promised four blocks under a keep tail of two; the records wanted leave the budget
+/// one byte short of the first extent, so the keep tail has no room.
+///
+/// **Mutation caught:** the verify records not taken off, the undrafted answer given where the
+/// promise fits drafting, or a promise granted where it is short without them too.
+#[test]
+fn seat_pool_a_promise_short_by_its_verify_records_is_undrafted() {
+    let ledger = DeviceLedger::new();
+    let account = ledger.account(1 << 20, 100).expect("an account");
+    let extents = KvExtents {
+        extent_blocks: EXTENT_BLOCKS,
+        slack_blocks: 1,
+        extents: EXTENTS,
+        pool_blocks: EXTENTS * EXTENT_BLOCKS - 1,
+        backed: 0,
+        host_extents: 0,
+    };
+    let mut table = BlockTable::pooled(
+        CacheGeometry::new(1024, 4, 64, 16).expect("a geometry"),
+        extents.pool_blocks,
+    )
+    .expect("a table");
+    table.add_store(64).expect("a store");
+    let mut table = KvTable::Whole(table);
+    table.limit_blocks(0).expect("nothing backed");
+    table.reserve(0, 64).expect("a promise");
+    let pool = SeatPool::cut(table, Some(extents), 4, None, &geometry([1_000, 250], None));
+    let charge = pool.extent_charge(Some(&account));
+    let free = budget_free(Some(&account));
+    let mut records = Host {
+        wanted: free - charge + 1,
+        verify: 1,
+        ..host(Device::default())
+    };
+    let ask =
+        |records: &Host| pool.store_promise_drafts(0, Some(&account), (2, 1), records, &NoMoves);
+    assert!(
+        pool.store_promise_shortfall(0, Some(&account), (2, 1), &records, &NoMoves)
+            .is_some(),
+        "short with the verify records"
+    );
+    assert_eq!(ask(&records), Ok(false), "promised undrafted");
+    records.verify = 0;
+    assert!(ask(&records).is_err(), "short without them too");
+    records.wanted = free - charge;
+    assert_eq!(ask(&records), Ok(true), "the budget holds them: drafting");
+    // a lone request whose records (its state and the streaming rings priced for its promise) leave less than one
+    // extent waits: short, whatever it would leave undrafted (the 3090's lone 8K prompt, 75 MB past its records)
+    records.wanted = free - charge + 1;
+    records.verify = 0;
+    assert_eq!(
+        ask(&records).map_err(|(wanted, _)| wanted),
+        Err(2),
+        "the lone seat's keep tail, never seated"
+    );
+}
+
+/// **An extent already backed never hides a verify record the budget lacks** (the series review's
+/// H1): the seat's keep tail fits the free blocks of an extent an earlier request left mapped, so the
+/// keep-tail rule is short of nothing whatever the records want; the records are weighed apart, so
+/// a seat whose verify records alone pass the budget's free bytes is promised undrafted, never
+/// answered drafting for the ledger's hold to refuse it whole.
+/// **Mutation caught:** a draft decision read from the keep tails alone (`Ok(true)` past the budget).
+#[test]
+fn seat_pool_an_extent_already_backed_never_hides_a_short_verify_record() {
+    let ledger = DeviceLedger::new();
+    let account = ledger.account(1 << 20, 100).expect("an account");
+    let extents = KvExtents {
+        extent_blocks: EXTENT_BLOCKS,
+        slack_blocks: 1,
+        extents: EXTENTS,
+        pool_blocks: EXTENTS * EXTENT_BLOCKS - 1,
+        backed: 1,
+        host_extents: 0,
+    };
+    let mut table = BlockTable::pooled(
+        CacheGeometry::new(1024, 4, 64, 16).expect("a geometry"),
+        extents.pool_blocks,
+    )
+    .expect("a table");
+    table.add_store(64).expect("a store");
+    let mut table = KvTable::Whole(table);
+    table
+        .limit_blocks(extents.limit(1))
+        .expect("one extent backed");
+    table.reserve(0, 64).expect("a promise");
+    let pool = SeatPool::cut(table, Some(extents), 4, None, &geometry([1_000, 250], None));
+    let free = budget_free(Some(&account));
+    let mut records = Host {
+        wanted: free + 1,
+        verify: 200,
+        ..host(Device::default())
+    };
+    let ask =
+        |records: &Host| pool.store_promise_drafts(0, Some(&account), (2, 1), records, &NoMoves);
+    assert!(
+        pool.store_promise_shortfall(0, Some(&account), (2, 1), &records, &NoMoves)
+            .is_none(),
+        "the backed extent holds the keep tail"
+    );
+    assert_eq!(ask(&records), Ok(false), "promised undrafted");
+    records.wanted = free / 100 * 100;
+    assert_eq!(ask(&records), Ok(true), "the budget holds them: drafting");
+    records.wanted = free + 1;
+    records.verify = 0;
+    assert_eq!(
+        ask(&records),
+        Ok(true),
+        "no verify record: the hold answers"
+    );
 }

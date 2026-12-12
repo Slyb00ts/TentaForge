@@ -78,6 +78,26 @@ pub trait PositionalRead: Send + Sync {
     ///
     /// A read past the end, or the read's own error.
     fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()>;
+
+    /// **Before a batch of reads** ([`TableFile`]'s rows of a pass): a reader that checks its source once a batch rather
+    /// than once a read (a mapped file's length) checks it here. Nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// A source that changed since it was opened.
+    fn before_batch(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<T: PositionalRead + ?Sized> PositionalRead for std::sync::Arc<T> {
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        (**self).read_exact_at(into, at)
+    }
+
+    fn before_batch(&self) -> io::Result<()> {
+        (**self).before_batch()
+    }
 }
 
 impl PositionalRead for std::fs::File {
@@ -201,6 +221,7 @@ impl TableRows for TableFile {
         }
         let pieces_a_row = self.parts.len();
         let file = &*self.file;
+        file.before_batch()?;
         let readers = readers_of(indices.len(), self.threads);
         if readers == 1 {
             for (slot, pieces) in into.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row)) {
