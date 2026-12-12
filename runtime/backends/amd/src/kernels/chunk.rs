@@ -3685,6 +3685,36 @@ pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> 
     })
 }
 
+/// **A sliced group's pool geometry** (ADR-0049 amendment of 2026-12-12, decision 6): `regions` regions of the served
+/// window's `positions` in whole table blocks of `table_block` positions, a position `1/s` of a pool row of
+/// `row_elements`, so a block's bytes are the sixteen rows the card holds of it and the table counts the table's blocks.
+///
+/// # Errors
+///
+/// A row the slices do not divide, or a geometry the cache refuses.
+pub(crate) fn gemma4_sliced_geometry(
+    regions: usize,
+    positions: usize,
+    row_elements: usize,
+    table_block: usize,
+) -> io::Result<tenta_cache::CacheGeometry> {
+    let slices = table_block / KV_BLOCK_POSITIONS;
+    if slices == 0 || !row_elements.is_multiple_of(slices) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a sliced Gemma 4 row its slices do not divide",
+        ));
+    }
+    let blocks = positions.div_ceil(table_block).max(1);
+    tenta_cache::CacheGeometry::new(
+        blocks * table_block,
+        regions.max(1),
+        row_elements / slices,
+        table_block,
+    )
+    .map_err(io::Error::other)
+}
+
 /// [`dense_geometry`] over a cache row of `row_elements`: the whole model's, or a card's share of
 /// the key heads on a tensor-parallel group (ADR-0049 S24-7b). Positions, regions and blocks are
 /// the same; a block holds the row the card caches.
@@ -12852,8 +12882,7 @@ pub(crate) mod tests {
         let whole = floor(dense_geometry_of(1, 65_536, row).expect("one card"));
         for slices in [2_usize, 4] {
             let sliced =
-                crate::kernels::gemma4::gemma4_sliced_geometry(1, 65_536, row, 16 * slices)
-                    .expect("a sliced geometry");
+                gemma4_sliced_geometry(1, 65_536, row, 16 * slices).expect("a sliced geometry");
             let share = floor(sliced);
             // (each layer's keys and values are charged whole granules)
             let granules = 2 * 10 * CHARGE.granule();

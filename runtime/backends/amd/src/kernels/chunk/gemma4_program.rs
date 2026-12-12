@@ -205,7 +205,7 @@ impl NativePrefillEngine {
         let geometry = if table_block == KV_BLOCK_POSITIONS {
             dense_geometry_of(regions, positions, rows.row_elements())?
         } else {
-            crate::kernels::gemma4::gemma4_sliced_geometry(
+            crate::kernels::chunk::gemma4_sliced_geometry(
                 regions,
                 positions,
                 rows.row_elements(),

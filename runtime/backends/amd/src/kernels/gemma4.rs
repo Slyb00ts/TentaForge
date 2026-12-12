@@ -2117,33 +2117,6 @@ pub(crate) fn gemma4_table_block(shape: &ModelShape, ranks: usize) -> usize {
     tenta_tensor_parallel::residency::layered_block_positions(&gemma4_facts(shape), ranks)
 }
 
-/// **A sliced group's pool geometry** (ADR-0049 amendment of 2026-12-12, decision 6): `regions` regions of the served
-/// window's `positions` in whole table blocks of `table_block` positions, a position `1/s` of a pool row of
-/// `row_elements`, so a block's bytes are the sixteen rows the card holds of it and the table counts the table's blocks.
-///
-/// # Errors
-///
-/// A row the slices do not divide, or a geometry the cache refuses.
-pub(crate) fn gemma4_sliced_geometry(
-    regions: usize,
-    positions: usize,
-    row_elements: usize,
-    table_block: usize,
-) -> io::Result<tenta_cache::CacheGeometry> {
-    let slices = table_block / super::chunk::KV_BLOCK_POSITIONS;
-    if slices == 0 || !row_elements.is_multiple_of(slices) {
-        return Err(invalid("a sliced Gemma 4 row its slices do not divide"));
-    }
-    let blocks = positions.div_ceil(table_block).max(1);
-    tenta_cache::CacheGeometry::new(
-        blocks * table_block,
-        regions.max(1),
-        row_elements / slices,
-        table_block,
-    )
-    .map_err(io::Error::other)
-}
-
 /// **The slices most a sliced group's programs run** (the merge's sources, the slice program's shift).
 const GEMMA4_MOST_SLICES: usize = 8;
 
