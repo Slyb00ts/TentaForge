@@ -1722,12 +1722,45 @@ impl HybridEngine {
                     read_serves(layer.attn, read_shape) && read_serves(layer.ffn, read_shape)
                 })
                 && read_serves(parts.final_mix, final_shape);
+            // **Every read folded over the stream** (a whole prompt pass whose reads all fold into their `up` products,
+            // `mix_read_fuses`): the norms keep each (row, branch)'s inverse in `LOW` beside the half copy, no `f32`
+            // normed rows, and each read makes its normed values again from the stream (`gemm_affine_mix_read_stream`,
+            // the same words). A pass cut at its layers keeps the normed rows its segments hand on, and folds each read
+            // over them.
+            let fold_stream = {
+                let mut folds = !two_launch_reads && norm_half && segment.is_none();
+                for layer in &parts.layers {
+                    for read in [layer.attn, layer.ffn] {
+                        folds = folds
+                            && this
+                                .mix_read_fuses(lone, read.up, width, rows, read_shape)?
+                                .is_some();
+                    }
+                }
+                folds
+                    && this
+                        .mix_read_fuses(lone, parts.final_mix.up, width, rows, final_shape)?
+                        .is_some()
+            };
+            let inverses_slot = slot(LOW);
             // the block's write not yet taken by a read, and the place of the last read's scalars
             let mut pending_write = false;
             let mut scalars_at = slot(SCALARS);
             // (a cut pass that goes on starts from the stream and its next norm its segment before kept)
             if !goes_on && !two_launch_reads {
-                if norm_half {
+                if fold_stream {
+                    batch.encode(move |set| {
+                        let ([stream], [inverses, half]) =
+                            set.slots([stream_slot], [inverses_slot, half_slot])?;
+                        sk.stream_norm_inverse(
+                            read_shape,
+                            stream,
+                            gain(first_gain)?,
+                            (inverses, half),
+                        )
+                    })?;
+                    this.half_given.set(true);
+                } else if norm_half {
                     batch.encode(move |set| {
                         let ([stream], [normed, half]) =
                             set.slots([stream_slot], [normed_slot, half_slot])?;
@@ -1749,12 +1782,21 @@ impl HybridEngine {
             }
             // **A read**: the `[down | inject]` product of the normed stream, the mix's activations and scalars, the
             // `up` product and the block input `BLOCK_INPUT`.
+            // **Where the `up` product takes the affine prompt product** (a prompt chunk's pass), the block input is its
+            // epilogue (`gemm_affine_mix_read`, the plain read's words): the mix's activations are written only as their
+            // half copy, in `UP`, which the folded read reads in place of its rows, and the block input's half copy is
+            // written to `HALF` beside it; that copy stands for the next product where `gives` (every layer's read, and
+            // the final one where the head reads the block input's every row).
             macro_rules! read {
-                ($read:expr, $shape:expr, $injects:expr) => {{ read!($read, $shape, $injects, None) }};
+                ($read:expr, $shape:expr, $injects:expr) => {{ read!($read, $shape, $injects, None, true) }};
                 ($read:expr, $shape:expr, $injects:expr, $copy:expr) => {{
+                    read!($read, $shape, $injects, $copy, true)
+                }};
+                ($read:expr, $shape:expr, $injects:expr, $copy:expr, $gives:expr) => {{
                     let read: StreamRead = $read;
                     let copy: Option<usize> = $copy;
                     let shape: StreamReadShape = $shape;
+                    let gives: bool = $gives;
                     if two_launch_reads {
                         // a lone row's pass: no prompt expert tiles read a copy
                         let _ = copy;
@@ -1814,7 +1856,73 @@ impl HybridEngine {
                         this.half_ready.set(false);
                         this.half_given.set(false);
                         this.qdq_pending.set(false);
+                        let _ = gives;
+                    } else if let Some(up_shape) = this.mix_read_fuses(lone, read.up, width, rows, shape)? {
+                    this.stream_product(
+                        &mut batch,
+                        lone,
+                        arena,
+                        read.down_inject,
+                        rank + $injects,
+                        rows,
+                        slot(NORMED),
+                        slot(DI),
+                        slot(HALF),
+                        true,
+                    )?;
+                    let (di, low, scalars) = (slot(DI), slot(UP), slot(SCALARS));
+                    batch.encode(move |set| {
+                        let ([di], [low, scalars]) = set.slots([di], [low, scalars])?;
+                        sk.stream_mix_scalars(shape, di, (low, true), scalars)
+                    })?;
+                    let up_weights = this.weights(arena, read.up)?;
+                    let (low, normed, mixed, half, copy_at) = (
+                        slot(UP),
+                        slot(NORMED),
+                        slot(BLOCK_INPUT),
+                        slot(HALF),
+                        copy.unwrap_or(slot(BLOCK_INPUT_BF16)),
+                    );
+                    let write_copy = copy.is_some();
+                    if fold_stream {
+                        let (stream, norm) = (slot(STREAM), read.norm);
+                        batch.encode(move |set| {
+                            let ([low, stream, inverses], [mixed, half, copy]) =
+                                set.slots([low, stream, inverses_slot], [mixed, half, copy_at])?;
+                            kernels.gemm_affine_mix_read_stream(
+                                up_shape,
+                                shape,
+                                up_weights,
+                                low,
+                                (stream, gain(norm)?, inverses),
+                                (mixed, half, copy),
+                                write_copy,
+                            )
+                        })?;
                     } else {
+                        let _ = normed;
+                        batch.encode(move |set| {
+                            let ([low, normed], [mixed, half, copy]) =
+                                set.slots([low, normed], [mixed, half, copy_at])?;
+                            kernels.gemm_affine_mix_read(
+                                up_shape,
+                                shape,
+                                up_weights,
+                                low,
+                                normed,
+                                (mixed, half, copy),
+                                write_copy,
+                            )
+                        })?;
+                    }
+                    // as the `up` product leaves them as a group's first product (`encode_product_at`), then the block
+                    // input's half copy standing for the next group's first product where the read gives it
+                    this.half_ready.set(false);
+                    this.half_given.set(gives);
+                    this.qdq_pending.set(false);
+                    this.i8_ready.set(false);
+                    } else {
+                    let _ = gives;
                     this.stream_product(
                         &mut batch,
                         lone,
@@ -1830,7 +1938,7 @@ impl HybridEngine {
                     let (di, low, scalars) = (slot(DI), slot(LOW), slot(SCALARS));
                     batch.encode(move |set| {
                         let ([di], [low, scalars]) = set.slots([di], [low, scalars])?;
-                        sk.stream_mix_scalars(shape, di, low, scalars)
+                        sk.stream_mix_scalars(shape, di, (low, false), scalars)
                     })?;
                     this.stream_product(
                         &mut batch,
@@ -1873,6 +1981,20 @@ impl HybridEngine {
                         // the next read takes the write (`stream_read_down_by_branch_affine`)
                         let _ = (next, stream, output, scalars, normed);
                         pending_write = true;
+                    } else if fold_stream {
+                        batch.encode(move |set| {
+                            let ([output, scalars], [stream, inverses, half]) =
+                                set.slots([output, scalars], [stream, inverses_slot, half_slot])?;
+                            sk.stream_write_norm_inverse(
+                                read_shape,
+                                stream,
+                                output,
+                                scalars,
+                                gain(next)?,
+                                (inverses, half),
+                            )
+                        })?;
+                        this.half_given.set(true);
                     } else if norm_half {
                         batch.encode(move |set| {
                             let ([output, scalars], [stream, normed, half]) =
@@ -2053,6 +2175,18 @@ impl HybridEngine {
                     let norm = stream_layer.attn.norm;
                     if two_launch_reads {
                         // the read norms the stream itself
+                    } else if fold_stream {
+                        batch.encode(move |set| {
+                            let ([stream], [inverses, half]) =
+                                set.slots([stream_slot], [inverses_slot, half_slot])?;
+                            sk.stream_norm_inverse(
+                                read_shape,
+                                stream,
+                                gain(norm)?,
+                                (inverses, half),
+                            )
+                        })?;
+                        this.half_given.set(true);
                     } else if norm_half {
                         batch.encode(move |set| {
                             let ([stream], [normed, half]) =
@@ -2323,17 +2457,35 @@ impl HybridEngine {
                             }
                             recurrent_ordinal += 1;
                             // the output norm and its sigmoid gate in one launch (`stream_norm_gate_f32`, the two kernels'
-                            // words)
-                            batch.encode(move |set| {
-                                let ([input, gate], [output]) =
-                                    set.slots([delta_out, z], [attended])?;
-                                sk.norm_gate(
-                                    delta_norm,
-                                    delta_gate,
-                                    (input, vector_view(vectors, ssm_norm, state)?, gate),
-                                    output,
-                                )
-                            })?;
+                            // words), with the half copy the output product reads where it reads one
+                            // (`stream_norm_gate_f16`, `f32_to_f16`'s bits)
+                            if this.product_reads_half(lone, out_plane, hidden, rows) {
+                                let half = slot(HALF);
+                                batch.encode(move |set| {
+                                    let ([input, gate], [output, half]) =
+                                        set.slots([delta_out, z], [attended, half])?;
+                                    sk.norm_gate(
+                                        delta_norm,
+                                        delta_gate,
+                                        (input, vector_view(vectors, ssm_norm, state)?, gate),
+                                        output,
+                                        Some(half),
+                                    )
+                                })?;
+                                this.half_given.set(true);
+                            } else {
+                                batch.encode(move |set| {
+                                    let ([input, gate], [output]) =
+                                        set.slots([delta_out, z], [attended])?;
+                                    sk.norm_gate(
+                                        delta_norm,
+                                        delta_gate,
+                                        (input, vector_view(vectors, ssm_norm, state)?, gate),
+                                        output,
+                                        None::<&mut MetalBuffer>,
+                                    )
+                                })?;
+                            }
                         }
                         this.stream_product(
                             &mut batch,
@@ -2668,15 +2820,33 @@ impl HybridEngine {
                             })?;
                         }
                         let gate_offset = head_dim * 4;
-                        batch.encode(move |set| {
-                            let ([projection], [values]) = set.slots([projection], [attended])?;
-                            let gates = MetalView::new(
-                                projection,
-                                gate_offset,
-                                attention_gate.gate_bytes(),
-                            )?;
-                            kernels.sigmoid_gate_f32(attention_gate, gates, values)
-                        })?;
+                        // with the half copy the output product reads where it reads one (`sigmoid_gate_f16`,
+                        // `f32_to_f16`'s bits)
+                        if this.product_reads_half(lone, output_plane, hidden, rows) {
+                            let half = slot(HALF);
+                            batch.encode(move |set| {
+                                let ([projection], [values, half]) =
+                                    set.slots([projection], [attended, half])?;
+                                let gates = MetalView::new(
+                                    projection,
+                                    gate_offset,
+                                    attention_gate.gate_bytes(),
+                                )?;
+                                kernels.sigmoid_gate_f16(attention_gate, gates, values, half)
+                            })?;
+                            this.half_given.set(true);
+                        } else {
+                            batch.encode(move |set| {
+                                let ([projection], [values]) =
+                                    set.slots([projection], [attended])?;
+                                let gates = MetalView::new(
+                                    projection,
+                                    gate_offset,
+                                    attention_gate.gate_bytes(),
+                                )?;
+                                kernels.sigmoid_gate_f32(attention_gate, gates, values)
+                            })?;
+                        }
                         this.stream_product(
                             &mut batch,
                             lone,
@@ -2888,7 +3058,17 @@ impl HybridEngine {
                 let routed_fused = one_row
                     && !prompt_pass
                     && sk.routed_one_row_serves(routed_shape, (gate_stack, up_stack, down_stack));
-                if !shared_fused {
+                // with the half copy the shared down product reads where it reads one (`gated_silu_f16`,
+                // `f32_to_f16`'s bits); no dispatch between them makes or reads another copy
+                let shared_half =
+                    !shared_fused && this.product_reads_half(lone, shared_down_plane, hidden, rows);
+                if shared_half {
+                    let half = slot(HALF);
+                    batch.encode(move |set| {
+                        let ([gate, up], [output, half]) = set.slots([sgate, sup], [sact, half])?;
+                        kernels.gated_silu_convert_f16(shared_activation, gate, up, output, half)
+                    })?;
+                } else if !shared_fused {
                     batch.encode(move |set| {
                         let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
                         kernels.gated_silu_f32(shared_activation, gate, up, output)
@@ -2979,6 +3159,9 @@ impl HybridEngine {
                             set.slots([route_logits], [ids, weights, gates])?;
                         sk.route(routed_shape, logits, ids, weights, gates)
                     })?;
+                }
+                if shared_half {
+                    this.half_given.set(true);
                 }
                 this.stream_product(
                     &mut batch,
@@ -3149,7 +3332,7 @@ impl HybridEngine {
             }
             // the final mixer's read: the model's last norm (there is no other), then the head
             if !cutting {
-                read!(parts.final_mix, final_shape, 0);
+                read!(parts.final_mix, final_shape, 0, None, all_rows);
             }
             let (x, last, logits) = (slot(BLOCK_INPUT), slot(LAST), slot(LOGITS));
             if !headless && !cutting {
@@ -3458,6 +3641,73 @@ impl HybridEngine {
             half,
             convert,
         )
+    }
+
+    /// **The `up` product's shape where a read folds the block input into it** ([`crate::kernels::KernelSet::gemm_affine_mix_read`]):
+    /// where [`Self::stream_product`] would run `plane` on this pass as the affine prompt product (no lone road, no int8
+    /// product, no decode tile, no tensor scale) and the folded product takes the read `read`; `None` elsewhere.
+    pub(super) fn mix_read_fuses(
+        &self,
+        lone: bool,
+        plane: Plane,
+        rows: usize,
+        tokens: u32,
+        read: StreamReadShape,
+    ) -> AppleResult<Option<crate::shape::GemmShape>> {
+        let format = format_of(plane.kind)?;
+        let columns = narrow(plane.columns, "plane columns")?;
+        if self.lone_plane(lone, tokens, plane, rows).is_some()
+            || self.int8_takes(plane, rows, tokens)
+            || self.decode_tile_takes(format, columns, tokens)
+            || plane.kind == tenta_schedule::plane::Kind::Mxfp4
+            || plane.tensor_scale.to_bits() != 1.0_f32.to_bits()
+            || !self.kernels.mpp_gemm_serves(format, tokens, columns)
+        {
+            return Ok(None);
+        }
+        let shape =
+            crate::shape::GemmShape::new(format, tokens, narrow(rows, "plane rows")?, columns)?
+                .with_group_shift(plane.group_shift)?;
+        Ok(self
+            .kernels
+            .mix_read_product_serves(shape, read)
+            .then_some(shape))
+    }
+
+    /// Whether the int8 product runs `plane` on this pass ([`Self::encode_i8_product`]'s rule).
+    fn int8_takes(&self, plane: Plane, rows: usize, tokens: u32) -> bool {
+        self.i8.as_ref().is_some_and(|i8| {
+            !(self.rows_mode.get()
+                || (tokens < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows))
+                && i8.rows_of(plane.offset) == Some(rows)
+        })
+    }
+
+    /// Whether the decode tile runs a product of `format` on this pass ([`Self::encode_product_at`]'s rule).
+    fn decode_tile_takes(&self, format: BlockFormat, columns: u32, tokens: u32) -> bool {
+        self.kernels.nax_decode_serves(format, columns)
+            && (self.rows_mode.get() || tokens < crate::kernels::MPP_MIN_TOKENS)
+    }
+
+    /// **Whether [`Self::stream_product`] reads `plane`'s input as a half copy on this pass** (the decode tile or the
+    /// prompt product on the matrix units; not the lone road, the int8 product or an MXFP4 plane's quantized copy): the
+    /// kernel before it then writes that copy itself and gives it (`half_given`), the bits `f32_to_f16` gives.
+    pub(super) fn product_reads_half(
+        &self,
+        lone: bool,
+        plane: Plane,
+        rows: usize,
+        tokens: u32,
+    ) -> bool {
+        let (Ok(format), Ok(columns)) = (format_of(plane.kind), u32::try_from(plane.columns))
+        else {
+            return false;
+        };
+        self.lone_plane(lone, tokens, plane, rows).is_none()
+            && !self.int8_takes(plane, rows, tokens)
+            && plane.kind != tenta_schedule::plane::Kind::Mxfp4
+            && (self.decode_tile_takes(format, columns, tokens)
+                || self.kernels.mpp_gemm_serves(format, tokens, columns))
     }
 
     /// **The lone plane of a product** where [`Self::stream_product`] would run it as a lone decode row's

@@ -3125,6 +3125,23 @@ kernel void sigmoid_gate_f32(device const float *gate [[buffer(0)]],
     }
 }
 
+// `sigmoid_gate_f32` and `f32_to_f16` in one pass: each gated value written in place and rounded to half at its place of
+// `copy`, the half copy the output product on the matrix units reads, the same bits the two kernels give in turn.
+kernel void sigmoid_gate_f16(device const float *gate [[buffer(0)]],
+                             device float *values [[buffer(1)]],
+                             device half *copy [[buffer(2)]],
+                             constant GateParams &params [[buffer(3)]],
+                             uint index [[thread_position_in_grid]]) {
+    if (index < params.count) {
+        uint row = index / params.width;
+        uint element = index % params.width;
+        float g = gate[ulong(row) * params.gate_stride + element];
+        float value = values[index] * (1.0f / (1.0f + exp(-g)));
+        values[index] = value;
+        copy[index] = half(value);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // l2_norm_f32: every row of `width` divided by max(sqrt(sum of squares), epsilon), in place.
 // Rows sit group_rows at a time, groups group_stride elements apart. One SIMD group per row.

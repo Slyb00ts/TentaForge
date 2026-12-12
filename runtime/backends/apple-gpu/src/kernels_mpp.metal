@@ -4522,18 +4522,22 @@ inline NaxaMap naxa_map() {
 }
 #endif
 
+// **The walk of the affine prompt product** (`nax_affine_gemm_t`'s, shared with the block input's product
+// `nax_affine_mix_read_t`): the sums of the tile's 64 tokens from `first_token` over 64 weight rows, the thread staging
+// weight row `loader_row` as the tile's row `thread_index / 2`, left in `sum` (`sum[j][e]`: operation column j's
+// destination, element e in the device's order). Which weight rows a tile holds moves no sum: each is its own row's K
+// walk in the same order. Answers whether the SIMD group holds tokens of the tile.
 template <uint BITS, uint GROUP, bool ONE>
-kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
-                              device const half *input [[buffer(1)]],
-                              device float *output [[buffer(2)]],
-                              constant AffineGemmParams &params [[buffer(3)]],
-                              uint2 tile [[threadgroup_position_in_grid]],
-                              uint thread_index [[thread_index_in_threadgroup]],
-                              uint simd_gid [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half staged[2 * NAXA_TILE];
-    const int first_row = int(tile.x * NAX_BN);
-    const int first_token = int(tile.y * NAXA_BM);
+inline bool naxa_walk(device const uchar *weights,
+                      device const half *input,
+                      constant AffineGemmParams &params,
+                      threadgroup half *staged,
+                      const int first_token,
+                      const int loader_row,
+                      uint thread_index,
+                      uint simd_gid,
+                      uint lane,
+                      thread float (&sum)[4][8]) {
     const int columns = int(params.columns);
     const int rows = int(params.rows);
     const int steps = columns / 128;
@@ -4541,8 +4545,7 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
     const int tile_tokens = min(int(NAXA_BM), int(params.tokens) - first_token);
     const int sm = 16 * int(simd_gid);
     const bool busy = sm < tile_tokens;
-    NaxaLoader<BITS, GROUP> loader(weights, first_row + int(thread_index / 2), rows, int(thread_index % 2), steps,
-                                   params.header);
+    NaxaLoader<BITS, GROUP> loader(weights, loader_row, rows, int(thread_index % 2), steps, params.header);
     threadgroup half *own = staged + (thread_index / 2) * NAXA_LD + 8 * (thread_index % 2);
 #if MATRIX_HAND_LAYOUT
     const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
@@ -4687,11 +4690,39 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
         b = nb;
         h = nh;
     }
-    if (!busy) {
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; ++j) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 8; ++e) {
+            sum[j][e] = ONE ? acc[j][e] : total[j][e];
+        }
+    }
+    return busy;
+}
+
+template <uint BITS, uint GROUP, bool ONE>
+kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
+                              device const half *input [[buffer(1)]],
+                              device float *output [[buffer(2)]],
+                              constant AffineGemmParams &params [[buffer(3)]],
+                              uint2 tile [[threadgroup_position_in_grid]],
+                              uint thread_index [[thread_index_in_threadgroup]],
+                              uint simd_gid [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half staged[2 * NAXA_TILE];
+    const int first_row = int(tile.x * NAX_BN);
+    const int first_token = int(tile.y * NAXA_BM);
+    const int rows = int(params.rows);
+    const int tile_tokens = min(int(NAXA_BM), int(params.tokens) - first_token);
+    const int sm = 16 * int(simd_gid);
+    float sum[4][8];
+    if (!naxa_walk<BITS, GROUP, ONE>(weights, input, params, staged, first_token, first_row + int(thread_index / 2),
+                                     thread_index, simd_gid, lane, sum)) {
         return;
     }
-    thread const float(&sum)[4][8] = ONE ? acc : total;
 #if MATRIX_HAND_LAYOUT
+    const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
+    const int fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < 4; ++j) {
         _Pragma("clang loop unroll(full)")
@@ -4715,6 +4746,7 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
         }
     }
 #else
+    const NaxaMap map = naxa_map();
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < 4; j += 2) {
         _Pragma("clang loop unroll(full)")
@@ -4763,6 +4795,240 @@ NAXA_ONE_INSTANCE(4, 128)
 NAXA_ONE_INSTANCE(8, 32)
 NAXA_ONE_INSTANCE(8, 64)
 NAXA_ONE_INSTANCE(8, 128)
+
+// ---------------------------------------------------------------------------------------------
+// **The gated residual's `up` product with the block input in its epilogue** (the Stream program's prompt read;
+// `stream_mix_read_f32` and `f32_to_f16` folded in): a threadgroup owns 64 tokens and 16 hidden columns `c` of every
+// one of the four branches, its weight rows `b · hidden + c` as the four 16-row columns of the operations, so each lane
+// holds `u_b` of its own (token, column) for every branch b. Every `u_b` is the sum `nax_affine_gemm_t` writes for it
+// (`naxa_walk`, the same K walk a row). The epilogue is the mixed read's `f32` expression, word for word
+// (`stream_mix_read_value`: `x = (sum_b sigmoid(u_b) · n_b) / branches`, branch 0 first, each product and sum rounded
+// on its own), written as the block input, its half copy (the bits `f32_to_f16` gives it, the operand of the products
+// that read the block input on the matrix units) and, where `copy` is set, its bf16 copy (`stream_mix_read_bf16`'s, the
+// prompt expert tiles' operand). The `up` rows themselves are never written. Off the hand layout the sums meet in
+// threadgroup memory first. `nax_affine_mix_read_stream_*` reads `n_b` from the stream itself, `(x · inverse) · gain`
+// with the inverse `stream_norm_inverse_f16`/`stream_write_norm_inverse_f16` kept for its (row, branch): the words of
+// the normed rows the `f32` norms write, which a pass that folds every read never writes.
+// ---------------------------------------------------------------------------------------------
+constant uint NAXA_MIX_BRANCHES = 4;
+
+struct NaxaMixParams {
+    uint hidden;
+    // nonzero: the bf16 copy is written too
+    uint copy;
+};
+
+inline float naxa_mix_sigmoid(float x) {
+    #pragma clang fp contract(off)
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// `stream_mix_read_value` of one (token, column): `u` the branches' `up` sums, `n` the token's normed value of the
+// column in branch 0, the other branches `hidden` apart. FROM_STREAM: `n` is the stream's value instead, and each normed
+// value is made again as the norm made it, `(x · inverse_b) · g_b` (`stream_norm_body`), `g` the gain at the column in
+// branch 0.
+template <bool FROM_STREAM>
+inline float naxa_mix_value(thread const float (&u)[NAXA_MIX_BRANCHES], device const float *n, device const float *g,
+                            thread const float (&inverse)[NAXA_MIX_BRANCHES], int hidden) {
+    #pragma clang fp contract(off)
+    float sum = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int b = 0; b < int(NAXA_MIX_BRANCHES); ++b) {
+        const float normed = FROM_STREAM ? (n[b * hidden] * inverse[b]) * g[b * hidden] : n[b * hidden];
+        float term = naxa_mix_sigmoid(u[b]) * normed;
+        sum = b == 0 ? term : sum + term;
+    }
+    return sum / float(NAXA_MIX_BRANCHES);
+}
+
+// The folded read's body: `rows` the normed stream, or under FROM_STREAM the stream with `gain` (branch-major) and
+// `inverses` (`branches` a token) beside it.
+template <uint BITS, uint GROUP, bool FROM_STREAM>
+inline void naxa_mix_read_body(device const uchar *weights,
+                               device const half *input,
+                               device const float *rows,
+                               device const float *gain,
+                               device const float *inverses,
+                               constant AffineGemmParams &params,
+                               device float *mixed,
+                               device half *half_mixed,
+                               device bfloat *copy,
+                               constant NaxaMixParams &mix,
+                               threadgroup half *staged,
+                               uint2 tile,
+                               uint thread_index,
+                               uint simd_gid,
+                               uint lane) {
+    const int hidden = int(mix.hidden);
+    const int first_column = int(tile.x) * 16;
+    const int first_token = int(tile.y * NAXA_BM);
+    const int tile_tokens = min(int(NAXA_BM), int(params.tokens) - first_token);
+    const int sm = 16 * int(simd_gid);
+    const int own = int(thread_index / 2);
+    float sum[4][8];
+    const bool busy = naxa_walk<BITS, GROUP, false>(weights, input, params, staged, first_token,
+                                                    (own / 16) * hidden + first_column + own % 16, thread_index,
+                                                    simd_gid, lane, sum);
+#if MATRIX_HAND_LAYOUT
+    if (!busy) {
+        return;
+    }
+    const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
+    const int fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 2; ++r) {
+        const int token = sm + fm + 8 * r;
+        if (token < tile_tokens) {
+            const ulong row = ulong(first_token + token);
+            const int column = first_column + fn;
+            device const float *n = rows + row * NAXA_MIX_BRANCHES * ulong(hidden) + column;
+            float inverse[NAXA_MIX_BRANCHES] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (FROM_STREAM) {
+                const float4 held = *(device const float4 *)(inverses + row * NAXA_MIX_BRANCHES);
+                _Pragma("clang loop unroll(full)")
+                for (int b = 0; b < int(NAXA_MIX_BRANCHES); ++b) {
+                    inverse[b] = held[b];
+                }
+            }
+            float4 x;
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 4; ++c) {
+                const float u[NAXA_MIX_BRANCHES] = {sum[0][4 * r + c], sum[1][4 * r + c], sum[2][4 * r + c],
+                                                    sum[3][4 * r + c]};
+                x[c] = naxa_mix_value<FROM_STREAM>(u, n + c, gain + column + c, inverse, hidden);
+            }
+            const ulong at = row * ulong(hidden) + column;
+            *(device float4 *)(mixed + at) = x;
+            *(device half4 *)(half_mixed + at) = half4(x);
+            if (mix.copy != 0) {
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    copy[at + c] = bfloat(x[c]);
+                }
+            }
+        }
+    }
+#else
+    // the staged weights' place, free after the walk's last barrier: 64 tokens by the tile's 64 weight rows
+    threadgroup float *sums = (threadgroup float *)staged;
+    if (busy) {
+        const NaxaMap map = naxa_map();
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; j += 2) {
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 16; ++e) {
+                if (map.c_valid[e]) {
+                    sums[(sm + map.c_row[e]) * int(NAX_BN) + 16 * j + map.c_col[e]] =
+                        e < 8 ? sum[j][e] : sum[j + 1][e - 8];
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(thread_index); i < int(NAXA_BM) * 16; i += 128) {
+        const int token = i / 16;
+        const int c = i % 16;
+        if (token < tile_tokens) {
+            const ulong row = ulong(first_token + token);
+            const float u[NAXA_MIX_BRANCHES] = {sums[token * int(NAX_BN) + c], sums[token * int(NAX_BN) + 16 + c],
+                                                sums[token * int(NAX_BN) + 32 + c], sums[token * int(NAX_BN) + 48 + c]};
+            float inverse[NAXA_MIX_BRANCHES] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (FROM_STREAM) {
+                _Pragma("clang loop unroll(full)")
+                for (int b = 0; b < int(NAXA_MIX_BRANCHES); ++b) {
+                    inverse[b] = inverses[row * NAXA_MIX_BRANCHES + b];
+                }
+            }
+            const float value = naxa_mix_value<FROM_STREAM>(
+                u, rows + row * NAXA_MIX_BRANCHES * ulong(hidden) + first_column + c, gain + first_column + c, inverse,
+                hidden);
+            const ulong at = row * ulong(hidden) + first_column + c;
+            mixed[at] = value;
+            half_mixed[at] = half(value);
+            if (mix.copy != 0) {
+                copy[at] = bfloat(value);
+            }
+        }
+    }
+#endif
+}
+
+// Over the normed stream (a pass cut at its layers, whose segments keep the normed rows).
+template <uint BITS, uint GROUP>
+kernel void nax_affine_mix_read_t(device const uchar *weights [[buffer(0)]],
+                                  device const half *input [[buffer(1)]],
+                                  device const float *normed [[buffer(2)]],
+                                  constant AffineGemmParams &params [[buffer(3)]],
+                                  device float *mixed [[buffer(4)]],
+                                  device half *half_mixed [[buffer(5)]],
+                                  device bfloat *copy [[buffer(6)]],
+                                  constant NaxaMixParams &mix [[buffer(7)]],
+                                  uint2 tile [[threadgroup_position_in_grid]],
+                                  uint thread_index [[thread_index_in_threadgroup]],
+                                  uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half staged[2 * NAXA_TILE];
+    naxa_mix_read_body<BITS, GROUP, false>(weights, input, normed, nullptr, nullptr, params, mixed, half_mixed, copy, mix,
+                                           staged, tile, thread_index, simd_gid, lane);
+}
+
+// Over the stream, its norm's gain and inverses (`stream_norm_inverse_f16`, `stream_write_norm_inverse_f16`).
+template <uint BITS, uint GROUP>
+kernel void nax_affine_mix_read_stream_t(device const uchar *weights [[buffer(0)]],
+                                         device const half *input [[buffer(1)]],
+                                         device const float *stream [[buffer(2)]],
+                                         constant AffineGemmParams &params [[buffer(3)]],
+                                         device float *mixed [[buffer(4)]],
+                                         device half *half_mixed [[buffer(5)]],
+                                         device bfloat *copy [[buffer(6)]],
+                                         constant NaxaMixParams &mix [[buffer(7)]],
+                                         device const float *gain [[buffer(8)]],
+                                         device const float *inverses [[buffer(9)]],
+                                         uint2 tile [[threadgroup_position_in_grid]],
+                                         uint thread_index [[thread_index_in_threadgroup]],
+                                         uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half staged[2 * NAXA_TILE];
+    naxa_mix_read_body<BITS, GROUP, true>(weights, input, stream, gain, inverses, params, mixed, half_mixed, copy, mix,
+                                          staged, tile, thread_index, simd_gid, lane);
+}
+
+#define NAXA_MIX_INSTANCE(bits, group)                                                                    \
+    template [[host_name("nax_affine_mix_read_b" #bits "_g" #group)]] kernel void                         \
+    nax_affine_mix_read_t<bits, group>(                                                                   \
+        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],                \
+        device const float *normed [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],        \
+        device float *mixed [[buffer(4)]], device half *half_mixed [[buffer(5)]],                         \
+        device bfloat *copy [[buffer(6)]], constant NaxaMixParams &mix [[buffer(7)]],                     \
+        uint2 tile [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],   \
+        uint simd_gid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);         \
+    template [[host_name("nax_affine_mix_read_stream_b" #bits "_g" #group)]] kernel void                  \
+    nax_affine_mix_read_stream_t<bits, group>(                                                            \
+        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],                \
+        device const float *stream [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],        \
+        device float *mixed [[buffer(4)]], device half *half_mixed [[buffer(5)]],                         \
+        device bfloat *copy [[buffer(6)]], constant NaxaMixParams &mix [[buffer(7)]],                     \
+        device const float *gain [[buffer(8)]], device const float *inverses [[buffer(9)]],               \
+        uint2 tile [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],   \
+        uint simd_gid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);
+NAXA_MIX_INSTANCE(2, 32)
+NAXA_MIX_INSTANCE(2, 64)
+NAXA_MIX_INSTANCE(2, 128)
+NAXA_MIX_INSTANCE(3, 32)
+NAXA_MIX_INSTANCE(3, 64)
+NAXA_MIX_INSTANCE(3, 128)
+NAXA_MIX_INSTANCE(4, 32)
+NAXA_MIX_INSTANCE(4, 64)
+NAXA_MIX_INSTANCE(4, 128)
+NAXA_MIX_INSTANCE(5, 32)
+NAXA_MIX_INSTANCE(5, 64)
+NAXA_MIX_INSTANCE(5, 128)
+NAXA_MIX_INSTANCE(6, 32)
+NAXA_MIX_INSTANCE(6, 64)
+NAXA_MIX_INSTANCE(6, 128)
+NAXA_MIX_INSTANCE(8, 32)
+NAXA_MIX_INSTANCE(8, 64)
+NAXA_MIX_INSTANCE(8, 128)
 
 // ---------------------------------------------------------------------------------------------
 // **A prompt chunk's grouped MLX affine expert products on the matrix units** (the Stream program's routed block; the

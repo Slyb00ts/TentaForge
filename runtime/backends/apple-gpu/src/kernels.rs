@@ -428,6 +428,37 @@ impl ByHeader {
     }
 }
 
+/// **The entry of an affine prompt family** (`nax_affine_gemm_b*`, `nax_affine_mix_read_b*`): the setting, and its
+/// width's and group's places in [`tenta_execution_artifact::AFFINE_BITS`] and
+/// [`tenta_execution_artifact::AFFINE_GROUPS`].
+fn affine_gemm_entry(
+    format: BlockFormat,
+    kernel: &'static str,
+) -> Result<(tenta_execution_artifact::AffineResident, usize, usize), MetalError> {
+    let [bits, group, _] = affine_setting(format);
+    let BlockFormat::Affine(setting) = format else {
+        return Err(MetalError::InvalidShape {
+            kernel,
+            reason: format!("{format:?} is no affine format"),
+        });
+    };
+    let width = tenta_execution_artifact::AFFINE_BITS
+        .iter()
+        .position(|known| *known == bits)
+        .ok_or_else(|| MetalError::InvalidShape {
+            kernel,
+            reason: format!("an affine width of {bits} bits has no prompt product"),
+        })?;
+    let grouping = tenta_execution_artifact::AFFINE_GROUPS
+        .iter()
+        .position(|known| *known == group as usize)
+        .ok_or_else(|| MetalError::InvalidShape {
+            kernel,
+            reason: format!("an affine group of {group} columns has no prompt product"),
+        })?;
+    Ok((setting, width, grouping))
+}
+
 /// The widths with a one-accumulator prompt product and decode tile (`nax_affine_gemm_one_b*`,
 /// `nax_decode_affine_one_b*`), in their order: the widths of [`AFFINE_ONE_ACCUMULATOR`].
 const AFFINE_ONE_BITS: [u32; 2] = [4, 8];
@@ -887,6 +918,12 @@ struct MppKernels {
     nax_affine_gemm: ByHeader,
     /// The one-accumulator affine prompt product, laid out as [`Self::nax_decode_affine_one`].
     nax_affine_gemm_one: ByHeader,
+    /// The gated residual's `up` product with the block input in its epilogue (`nax_affine_mix_read_t`), laid out as
+    /// [`Self::nax_affine_gemm`] ([`KernelSet::gemm_affine_mix_read`]).
+    nax_affine_mix_read: ByHeader,
+    /// The same over the stream, its norm's gain and inverses (`nax_affine_mix_read_stream_t`,
+    /// [`KernelSet::gemm_affine_mix_read_stream`]).
+    nax_affine_mix_read_stream: ByHeader,
     /// A prompt chunk's grouped MLX affine expert products of the Stream program (`nax_expert_*_affine_prompt_*`), one
     /// pipeline a width and group in `crate::stream_shape::affine_expert_index`'s order.
     nax_expert_gate_up_prompt: ByHeader,
@@ -962,6 +999,7 @@ pub struct KernelSet {
     /// The narrow cache's twins of the half-precision cache kernels above (ADR-0050).
     fp8: CacheKernels,
     sigmoid_gate_f32: MetalPipeline,
+    sigmoid_gate_f16: MetalPipeline,
     kv_append_f32: MetalPipeline,
     l2_norm_f32: MetalPipeline,
     causal_conv_silu_f32: MetalPipeline,
@@ -1446,6 +1484,14 @@ impl KernelSet {
                         "nax_affine_gemm",
                     )?,
                     nax_affine_gemm_one: by_header(&AFFINE_ONE_BITS, "nax_affine_gemm_one")?,
+                    nax_affine_mix_read: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_affine_mix_read",
+                    )?,
+                    nax_affine_mix_read_stream: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_affine_mix_read_stream",
+                    )?,
                     nax_expert_gate_up_prompt: by_header(
                         &tenta_execution_artifact::AFFINE_BITS,
                         "nax_expert_gate_up_affine_prompt_bf16",
@@ -1546,6 +1592,7 @@ impl KernelSet {
                 kv_append: pipeline("kv_append_paged_fp8")?,
             },
             sigmoid_gate_f32: pipeline("sigmoid_gate_f32")?,
+            sigmoid_gate_f16: pipeline("sigmoid_gate_f16")?,
             kv_append_f32: pipeline("kv_append_f32")?,
             l2_norm_f32: pipeline("l2_norm_f32")?,
             causal_conv_silu_f32: pipeline("causal_conv_silu_f32")?,
@@ -5733,27 +5780,8 @@ impl KernelSet {
             kernel: "nax_affine_gemm",
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
+        let (setting, width, grouping) = affine_gemm_entry(matrix.format(), "nax_affine_gemm")?;
         let [bits, group, header] = affine_setting(matrix.format());
-        let BlockFormat::Affine(setting) = matrix.format() else {
-            return Err(MetalError::InvalidShape {
-                kernel: "nax_affine_gemm",
-                reason: format!("{:?} is no affine format", matrix.format()),
-            });
-        };
-        let width = tenta_execution_artifact::AFFINE_BITS
-            .iter()
-            .position(|known| *known == bits)
-            .ok_or_else(|| MetalError::InvalidShape {
-                kernel: "nax_affine_gemm",
-                reason: format!("an affine width of {bits} bits has no prompt product"),
-            })?;
-        let grouping = tenta_execution_artifact::AFFINE_GROUPS
-            .iter()
-            .position(|known| *known == group as usize)
-            .ok_or_else(|| MetalError::InvalidShape {
-                kernel: "nax_affine_gemm",
-                reason: format!("an affine group of {group} columns has no prompt product"),
-            })?;
         let split = self.product_split_of(matrix);
         let pipeline = if split == 1 {
             let one = AFFINE_ONE_BITS
@@ -5810,6 +5838,211 @@ impl KernelSet {
         ))
     }
 
+    /// **The gated residual's `up` product with the block input in its epilogue** (`nax_affine_mix_read_*`, the Stream
+    /// program's prompt read): the `up` product of `shape` (its rows `branches · hidden` of
+    /// [`crate::stream_shape::StreamReadShape`] `read`, four branches) over the half copy `input` of the mix's
+    /// activations, each sum [`Self::gemm_mpp_f16`]'s affine product word, and in its epilogue the block input as
+    /// `stream_mix_read_f32` writes it from those sums and the normed stream `normed`, written to `mixed`, its rounding
+    /// to half to `half` (the bits `f32_to_f16` gives it) and, under `write_copy`, its bf16 rounding to `copy`
+    /// (`stream_mix_read_bf16`'s). The `up` rows themselves are written nowhere. A threadgroup holds 64 tokens and 16
+    /// columns of every branch.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] where [`Self::mix_read_product_serves`] answers false; [`MetalError::BufferTooSmall`]
+    /// for a short buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_affine_mix_read<'a>(
+        &'a self,
+        shape: GemmShape,
+        read: crate::stream_shape::StreamReadShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        outputs: (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        write_copy: bool,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("weights", weights.byte_len(), shape.matrix().weight_bytes())?;
+        at_least("normed", normed.byte_len(), read.stream_bytes())?;
+        self.mix_read_dispatch(
+            false,
+            (shape, read),
+            (
+                weights.bind(),
+                input.byte_len(),
+                input.bind(),
+                normed.bind(),
+            ),
+            outputs,
+            write_copy,
+            Vec::new(),
+        )
+    }
+
+    /// [`Self::gemm_affine_mix_read`] over the stream itself (`nax_affine_mix_read_stream_*`): each normed value made
+    /// again from `stream` as the norm before it made it, `(x · inverse_b) · g_b`, `gain` the norm's gain (branch-major)
+    /// and `inverses` each (token, branch)'s inverse (`branches` a token) as
+    /// [`crate::stream_kernels::StreamKernels::stream_norm_inverse`] wrote them: the same words, with no `f32` normed
+    /// stream written or read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::gemm_affine_mix_read`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_affine_mix_read_stream<'a>(
+        &'a self,
+        shape: GemmShape,
+        read: crate::stream_shape::StreamReadShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        (stream, gain, inverses): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        outputs: (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        write_copy: bool,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("weights", weights.byte_len(), shape.matrix().weight_bytes())?;
+        at_least("stream", stream.byte_len(), read.stream_bytes())?;
+        at_least("gain", gain.byte_len(), read.gain_bytes())?;
+        at_least(
+            "inverses",
+            inverses.byte_len(),
+            read.rows() * read.branches() * 4,
+        )?;
+        self.mix_read_dispatch(
+            true,
+            (shape, read),
+            (
+                weights.bind(),
+                input.byte_len(),
+                input.bind(),
+                stream.bind(),
+            ),
+            outputs,
+            write_copy,
+            vec![gain.bind(), inverses.bind()],
+        )
+    }
+
+    /// The dispatch of either folded read: `rows` the normed stream's binding or the stream's, `extra` what the
+    /// stream's kernel reads past its eight arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_read_dispatch<'a>(
+        &'a self,
+        from_stream: bool,
+        (shape, read): (GemmShape, crate::stream_shape::StreamReadShape),
+        (weights, input_bytes, input, rows): (
+            MetalBinding<'a>,
+            usize,
+            MetalBinding<'a>,
+            MetalBinding<'a>,
+        ),
+        (mixed, half, copy): (
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+            impl KernelOutput<'a>,
+        ),
+        write_copy: bool,
+        extra: Vec<MetalBinding<'a>>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let matrix = shape.matrix();
+        if !self.mix_read_product_serves(shape, read) {
+            return Err(MetalError::InvalidShape {
+                kernel: "nax_affine_mix_read",
+                reason: format!(
+                    "{:?} of {} rows by {} columns over {} tokens is no four-branch `up` product of a split K",
+                    matrix.format(),
+                    matrix.rows(),
+                    matrix.columns(),
+                    shape.tokens()
+                ),
+            });
+        }
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "nax_affine_mix_read",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let (setting, width, grouping) = affine_gemm_entry(matrix.format(), "nax_affine_mix_read")?;
+        let [bits, group, header] = affine_setting(matrix.format());
+        let family = if from_stream {
+            &mpp.nax_affine_mix_read_stream
+        } else {
+            &mpp.nax_affine_mix_read
+        };
+        let pipeline = family.at(
+            "nax_affine_mix_read",
+            width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
+            setting,
+        )?;
+        let tokens = shape.tokens() as usize;
+        let hidden = u32::try_from(read.hidden()).map_err(|_| MetalError::InvalidShape {
+            kernel: "nax_affine_mix_read",
+            reason: "a hidden size past 32 bits".to_owned(),
+        })?;
+        at_least("input", input_bytes, tokens * matrix.columns() as usize * 2)?;
+        at_least("mixed", mixed.byte_len(), read.hidden_bytes())?;
+        at_least("half", half.byte_len(), read.hidden_bytes() / 2)?;
+        if write_copy {
+            at_least("copy", copy.byte_len(), read.hidden_bytes() / 2)?;
+        }
+        let mut bindings = vec![
+            weights,
+            input,
+            rows,
+            MetalBinding::Inline(words(&[
+                shape.tokens(),
+                matrix.rows(),
+                matrix.columns(),
+                matrix.group_shift(),
+                bits,
+                group,
+                self.product_split_of(matrix) as u32,
+                header,
+            ])),
+            mixed.bind(),
+            half.bind(),
+            copy.bind(),
+            MetalBinding::Inline(words(&[hidden, u32::from(write_copy)])),
+        ];
+        bindings.extend(extra);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [read.hidden() / 16, tokens.div_ceil(64), 1],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// Whether [`Self::gemm_affine_mix_read`] runs the `up` product `shape` of the read `read`: an MLX affine matrix the
+    /// prompt product runs ([`Self::mpp_gemm_serves`]) in K groups (a split past one: `nax_affine_gemm_b*`, never the
+    /// one-accumulator product), of `branches · hidden` rows over the read's `rows` tokens, four branches of whole
+    /// 16-column tiles.
+    #[must_use]
+    pub(crate) fn mix_read_product_serves(
+        &self,
+        shape: GemmShape,
+        read: crate::stream_shape::StreamReadShape,
+    ) -> bool {
+        let matrix = shape.matrix();
+        matches!(matrix.format(), BlockFormat::Affine(_))
+            && self.mpp_gemm_serves(matrix.format(), shape.tokens(), matrix.columns())
+            && self.product_split_of(matrix) != 1
+            && read.branches() == 4
+            && read.hidden().is_multiple_of(16)
+            && matrix.rows() as usize == read.branches() * read.hidden()
+            && shape.tokens() as usize == read.rows()
+    }
+
     /// Copies `source` into `cache` at the shape's rows.
     pub fn kv_append_f32<'a>(
         &'a self,
@@ -5847,6 +6080,32 @@ impl KernelSet {
             vec![
                 gate.bind(),
                 values.bind(),
+                MetalBinding::Inline(words(&[shape.count(), shape.width(), shape.gate_stride()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::sigmoid_gate_f32`] with each gated value's rounding to half written to `copy` too (`sigmoid_gate_f16`, the
+    /// bits `f32_to_f16` gives it: the operand of the product after it on the matrix units).
+    pub(crate) fn sigmoid_gate_f16<'a>(
+        &'a self,
+        shape: GateShape,
+        gate: impl KernelInput<'a>,
+        values: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("gate", gate.byte_len(), shape.gate_bytes())?;
+        at_least("values", values.byte_len(), shape.value_bytes())?;
+        at_least("copy", copy.byte_len(), shape.value_bytes() / 2)?;
+        let threads = ELEMENTWISE_THREADS.min(self.sigmoid_gate_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.sigmoid_gate_f16,
+            vec![
+                gate.bind(),
+                values.bind(),
+                copy.bind(),
                 MetalBinding::Inline(words(&[shape.count(), shape.width(), shape.gate_stride()])),
             ],
             [(shape.count() as usize).div_ceil(threads), 1, 1],

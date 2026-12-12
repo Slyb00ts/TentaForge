@@ -59,7 +59,11 @@ inline float stream_block_total(float partial, threadgroup float *sums, uint lan
 // elements t, t + 256, ... in ascending order from +0, then `stream_block_total`; `inverse = 1 / sqrt(total / hidden +
 // eps)` and `n = (x * inverse) * g`. Under HALF each normed value is also written rounded to half at its element of
 // `half_normed`: the half copy the next matrix-unit product reads, the bits `f32_to_f16` gives the same float.
-template <bool HALF>
+//
+// Under INVERSE (`stream_norm_inverse_f16`, with HALF) the normed values are written only as their half copy, and the
+// branch's `inverse` at `(row, branch)` of `normed` (`branches` a row): the folded read
+// (`nax_affine_mix_read_stream_*`) makes each normed value again from the stream, `(x * inverse) * g`, the same word.
+template <bool HALF, bool INVERSE>
 inline void stream_norm_body(device const float *stream,
                              device const float *gain,
                              device float *normed,
@@ -79,10 +83,15 @@ inline void stream_norm_body(device const float *stream,
     }
     float total = stream_block_total(partial, sums, lane, simd_group);
     float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
+    if (INVERSE && tid == 0) {
+        normed[ulong(group.y) * params.branches + group.x] = inverse;
+    }
     device const float *g = gain + ulong(group.x) * params.hidden;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
         float value = (x[i] * inverse) * g[i];
-        normed[at + i] = value;
+        if (!INVERSE) {
+            normed[at + i] = value;
+        }
         if (HALF) {
             half_normed[at + i] = half(value);
         }
@@ -98,7 +107,7 @@ kernel void stream_norm_f32(device const float *stream [[buffer(0)]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[STREAM_NORM_THREADS / 32];
-    stream_norm_body<false>(stream, gain, normed, nullptr, params, group, tid, lane, simd_group, sums);
+    stream_norm_body<false, false>(stream, gain, normed, nullptr, params, group, tid, lane, simd_group, sums);
 }
 
 kernel void stream_norm_f16(device const float *stream [[buffer(0)]],
@@ -111,13 +120,13 @@ kernel void stream_norm_f16(device const float *stream [[buffer(0)]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[STREAM_NORM_THREADS / 32];
-    stream_norm_body<true>(stream, gain, normed, half_normed, params, group, tid, lane, simd_group, sums);
+    stream_norm_body<true, false>(stream, gain, normed, half_normed, params, group, tid, lane, simd_group, sums);
 }
 
 // **The write, then the next read's norm** (threadgroup (branch, row)): `R_b = R_b + y * s_b` for each element the
 // thread owns, written back, and the norm of the written values as `stream_norm_f32` takes it (under HALF its half
 // copy too, as `stream_norm_f16` writes it).
-template <bool HALF>
+template <bool HALF, bool INVERSE>
 inline void stream_write_norm_body(device float *stream,
                                    device const float *output,
                                    device const float *scalars,
@@ -144,10 +153,15 @@ inline void stream_write_norm_body(device float *stream,
     }
     float total = stream_block_total(partial, sums, lane, simd_group);
     float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
+    if (INVERSE && tid == 0) {
+        normed[ulong(group.y) * params.branches + group.x] = inverse;
+    }
     device const float *g = gain + ulong(group.x) * params.hidden;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
         float value = (x[i] * inverse) * g[i];
-        normed[at + i] = value;
+        if (!INVERSE) {
+            normed[at + i] = value;
+        }
         if (HALF) {
             half_normed[at + i] = half(value);
         }
@@ -165,8 +179,8 @@ kernel void stream_write_norm_f32(device float *stream [[buffer(0)]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[STREAM_NORM_THREADS / 32];
-    stream_write_norm_body<false>(stream, output, scalars, gain, normed, nullptr, params, group, tid, lane, simd_group,
-                                  sums);
+    stream_write_norm_body<false, false>(stream, output, scalars, gain, normed, nullptr, params, group, tid, lane,
+                                         simd_group, sums);
 }
 
 kernel void stream_write_norm_f16(device float *stream [[buffer(0)]],
@@ -181,8 +195,39 @@ kernel void stream_write_norm_f16(device float *stream [[buffer(0)]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sums[STREAM_NORM_THREADS / 32];
-    stream_write_norm_body<true>(stream, output, scalars, gain, normed, half_normed, params, group, tid, lane,
-                                 simd_group, sums);
+    stream_write_norm_body<true, false>(stream, output, scalars, gain, normed, half_normed, params, group, tid, lane,
+                                        simd_group, sums);
+}
+
+// The norms of a pass whose reads are folded into their `up` products from the stream: the half copy and each branch's
+// inverse (`inverses`, `branches` a row), no `f32` normed rows.
+kernel void stream_norm_inverse_f16(device const float *stream [[buffer(0)]],
+                                    device const float *gain [[buffer(1)]],
+                                    device float *inverses [[buffer(2)]],
+                                    device half *half_normed [[buffer(3)]],
+                                    constant StreamNormParams &params [[buffer(4)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_norm_body<true, true>(stream, gain, inverses, half_normed, params, group, tid, lane, simd_group, sums);
+}
+
+kernel void stream_write_norm_inverse_f16(device float *stream [[buffer(0)]],
+                                          device const float *output [[buffer(1)]],
+                                          device const float *scalars [[buffer(2)]],
+                                          device const float *gain [[buffer(3)]],
+                                          device float *inverses [[buffer(4)]],
+                                          device half *half_normed [[buffer(5)]],
+                                          constant StreamNormParams &params [[buffer(6)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_write_norm_body<true, true>(stream, output, scalars, gain, inverses, half_normed, params, group, tid, lane,
+                                       simd_group, sums);
 }
 
 struct MixScalarsParams {
@@ -200,12 +245,12 @@ inline float stream_sigmoid(float x) {
 }
 
 // **The low-rank mix's activations and the write scalars** (a thread an output): `low[r] = v * sigmoid(v)` with
-// `v = d[r] / branches`, and `s[b] = 2 * sigmoid(i[b] / branches)`.
-kernel void stream_mix_scalars_f32(device const float *di [[buffer(0)]],
-                                   device float *low [[buffer(1)]],
-                                   device float *scalars [[buffer(2)]],
-                                   constant MixScalarsParams &params [[buffer(3)]],
-                                   uint index [[thread_position_in_grid]]) {
+// `v = d[r] / branches`, and `s[b] = 2 * sigmoid(i[b] / branches)`. `Low` is `float`, or `half` (`stream_mix_scalars_f16`):
+// each activation written only as its rounding to half, the bits `f32_to_f16` gives the `float` one, the copy the `up`
+// product on the matrix units reads.
+template <typename Low>
+inline void stream_mix_scalars_body(device const float *di, device Low *low, device float *scalars,
+                                    constant MixScalarsParams &params, uint index) {
     #pragma clang fp contract(off)
     uint per_row = params.rank + params.injects;
     if (index >= params.rows * per_row) {
@@ -216,10 +261,27 @@ kernel void stream_mix_scalars_f32(device const float *di [[buffer(0)]],
     float v = di[ulong(row) * params.di_stride + i] / params.branches;
     float sigmoid = stream_sigmoid(v);
     if (i < params.rank) {
-        low[ulong(row) * params.rank + i] = v * sigmoid;
+        const float activation = v * sigmoid;
+        low[ulong(row) * params.rank + i] = Low(activation);
     } else {
         scalars[ulong(row) * params.injects + (i - params.rank)] = 2.0f * sigmoid;
     }
+}
+
+kernel void stream_mix_scalars_f32(device const float *di [[buffer(0)]],
+                                   device float *low [[buffer(1)]],
+                                   device float *scalars [[buffer(2)]],
+                                   constant MixScalarsParams &params [[buffer(3)]],
+                                   uint index [[thread_position_in_grid]]) {
+    stream_mix_scalars_body<float>(di, low, scalars, params, index);
+}
+
+kernel void stream_mix_scalars_f16(device const float *di [[buffer(0)]],
+                                   device half *low [[buffer(1)]],
+                                   device float *scalars [[buffer(2)]],
+                                   constant MixScalarsParams &params [[buffer(3)]],
+                                   uint index [[thread_position_in_grid]]) {
+    stream_mix_scalars_body<half>(di, low, scalars, params, index);
 }
 
 struct MixReadParams {
@@ -1416,18 +1478,22 @@ STREAM_EXPERT_AFFINE_WIDTH(8)
 // that kernel), each normed value then gated as `sigmoid_gate_f32` gates it, `y * (1 / (1 + exp(-g)))`, with `g` the
 // gate's word at the value's own place. Every word is the two kernels' (a device test holds them so).
 // ---------------------------------------------------------------------------------------------
-kernel void stream_norm_gate_f32(device const float *input [[buffer(0)]],
-                                 device const float *weight [[buffer(1)]],
-                                 device const float *gate [[buffer(2)]],
-                                 device float *output [[buffer(3)]],
-                                 constant RmsNormParams &params [[buffer(4)]],
-                                 uint row [[threadgroup_position_in_grid]],
-                                 uint thread_index [[thread_index_in_threadgroup]],
-                                 uint threads [[threads_per_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]],
-                                 uint simd_group [[simdgroup_index_in_threadgroup]],
-                                 uint simd_groups [[simdgroups_per_threadgroup]]) {
-    threadgroup float partial[32];
+// Under HALF each gated value is also written rounded to half at its place of `half_output` (`stream_norm_gate_f16`): the
+// half copy the output product on the matrix units reads, the bits `f32_to_f16` gives the same float.
+template <bool HALF>
+inline void stream_norm_gate_body(device const float *input,
+                                  device const float *weight,
+                                  device const float *gate,
+                                  device float *output,
+                                  device half *half_output,
+                                  constant RmsNormParams &params,
+                                  uint row,
+                                  uint thread_index,
+                                  uint threads,
+                                  uint lane,
+                                  uint simd_group,
+                                  uint simd_groups,
+                                  threadgroup float *partial) {
     device const float *x = input + ulong(row) * params.input_stride;
     device float *y = output + ulong(row) * params.columns;
     device const float *g = gate + ulong(row) * params.columns;
@@ -1454,8 +1520,45 @@ kernel void stream_norm_gate_f32(device const float *input [[buffer(0)]],
     float inverse = 1.0f / sqrt(partial[0] / float(params.columns) + params.epsilon);
     for (uint column = thread_index; column < params.columns; column += threads) {
         float normed = x[column] * inverse * weight[column];
-        y[column] = normed * (1.0f / (1.0f + exp(-g[column])));
+        float value = normed * (1.0f / (1.0f + exp(-g[column])));
+        y[column] = value;
+        if (HALF) {
+            half_output[ulong(row) * params.columns + column] = half(value);
+        }
     }
+}
+
+kernel void stream_norm_gate_f32(device const float *input [[buffer(0)]],
+                                 device const float *weight [[buffer(1)]],
+                                 device const float *gate [[buffer(2)]],
+                                 device float *output [[buffer(3)]],
+                                 constant RmsNormParams &params [[buffer(4)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint thread_index [[thread_index_in_threadgroup]],
+                                 uint threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd_group [[simdgroup_index_in_threadgroup]],
+                                 uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    stream_norm_gate_body<false>(input, weight, gate, output, nullptr, params, row, thread_index, threads, lane,
+                                 simd_group, simd_groups, partial);
+}
+
+kernel void stream_norm_gate_f16(device const float *input [[buffer(0)]],
+                                 device const float *weight [[buffer(1)]],
+                                 device const float *gate [[buffer(2)]],
+                                 device float *output [[buffer(3)]],
+                                 device half *half_output [[buffer(4)]],
+                                 constant RmsNormParams &params [[buffer(5)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint thread_index [[thread_index_in_threadgroup]],
+                                 uint threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd_group [[simdgroup_index_in_threadgroup]],
+                                 uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    stream_norm_gate_body<true>(input, weight, gate, output, half_output, params, row, thread_index, threads, lane,
+                                simd_group, simd_groups, partial);
 }
 
 // ---------------------------------------------------------------------------------------------

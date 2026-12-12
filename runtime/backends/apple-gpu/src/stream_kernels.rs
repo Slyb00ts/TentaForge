@@ -51,7 +51,10 @@ pub(crate) struct StreamKernels {
     norm_half: MetalPipeline,
     write_norm: MetalPipeline,
     write_norm_half: MetalPipeline,
+    norm_inverse: MetalPipeline,
+    write_norm_inverse: MetalPipeline,
     mix_scalars: MetalPipeline,
+    mix_scalars_half: MetalPipeline,
     mix_read: MetalPipeline,
     mix_read_bf16: MetalPipeline,
     route_logits: MetalPipeline,
@@ -84,6 +87,7 @@ pub(crate) struct StreamKernels {
     ngram_keep: MetalPipeline,
     /// The Gated DeltaNet's output norm and sigmoid gate in one launch.
     norm_gate: MetalPipeline,
+    norm_gate_half: MetalPipeline,
     /// A lone decode row's dense products, one an MLX affine width and group in [`affine_expert_index`]'s order: up to
     /// four planes over one input in one launch, and the shared expert's gate and up with its activation; `None` where
     /// the pipeline cannot run its [`LONE_ROWS_THREADS`] or [`LONE_GATED_THREADS`] (each product runs alone).
@@ -453,7 +457,10 @@ impl StreamKernels {
             norm_half: pipeline("stream_norm_f16")?,
             write_norm: pipeline("stream_write_norm_f32")?,
             write_norm_half: pipeline("stream_write_norm_f16")?,
+            norm_inverse: pipeline("stream_norm_inverse_f16")?,
+            write_norm_inverse: pipeline("stream_write_norm_inverse_f16")?,
             mix_scalars: pipeline("stream_mix_scalars_f32")?,
+            mix_scalars_half: pipeline("stream_mix_scalars_f16")?,
             mix_read: pipeline("stream_mix_read_f32")?,
             mix_read_bf16: pipeline("stream_mix_read_bf16")?,
             route_logits: pipeline("stream_route_logits_f32")?,
@@ -477,6 +484,7 @@ impl StreamKernels {
             ngram_conv: pipeline("stream_ngram_conv_f32")?,
             ngram_keep: pipeline("stream_ngram_keep_f32")?,
             norm_gate: pipeline("stream_norm_gate_f32")?,
+            norm_gate_half: pipeline("stream_norm_gate_f16")?,
             lone_rows,
             lone_gated,
             lone_rows_conv,
@@ -493,7 +501,9 @@ impl StreamKernels {
 
     /// **The Gated DeltaNet's output norm and gate in one launch** (`stream_norm_gate_f32`): `output` the words
     /// [`crate::kernels::KernelSet::rms_norm_f32`] of `input` then [`crate::kernels::KernelSet::sigmoid_gate_f32`] of
-    /// `gate` give it, for a gate whose rows lie at the values' own places (`gate_stride` the row's width).
+    /// `gate` give it, for a gate whose rows lie at the values' own places (`gate_stride` the row's width). With `half`,
+    /// each value's rounding to half written there too (`stream_norm_gate_f16`, the bits `f32_to_f16` gives it: the
+    /// operand of the output product on the matrix units).
     pub(crate) fn norm_gate<'a>(
         &'a self,
         norm: crate::shape::RmsNormShape,
@@ -504,6 +514,7 @@ impl StreamKernels {
             impl KernelInput<'a>,
         ),
         output: impl KernelOutput<'a>,
+        half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         if gated.gate_stride() != gated.width()
             || norm.input_stride() != norm.columns()
@@ -519,22 +530,27 @@ impl StreamKernels {
         at_least("weight", weight.byte_len(), norm.weight_bytes())?;
         at_least("gate", gate.byte_len(), gated.gate_bytes())?;
         at_least("output", output.byte_len(), norm.matrix_bytes())?;
+        let pipeline = if half.is_some() {
+            &self.norm_gate_half
+        } else {
+            &self.norm_gate
+        };
+        let mut bindings = vec![input.bind(), weight.bind(), gate.bind(), output.bind()];
+        if let Some(half) = half {
+            at_least("half", half.byte_len(), norm.matrix_bytes() / 2)?;
+            bindings.push(half.bind());
+        }
+        bindings.push(MetalBinding::Inline(crate::stream_shape::words(&[
+            norm.columns(),
+            norm.epsilon().to_bits(),
+            norm.input_stride(),
+        ])));
         Ok(MetalDispatch::checked(
-            &self.norm_gate,
-            vec![
-                input.bind(),
-                weight.bind(),
-                gate.bind(),
-                output.bind(),
-                MetalBinding::Inline(crate::stream_shape::words(&[
-                    norm.columns(),
-                    norm.epsilon().to_bits(),
-                    norm.input_stride(),
-                ])),
-            ],
+            pipeline,
+            bindings,
             [norm.rows() as usize, 1, 1],
             [
-                fixed_threads(&self.norm_gate, crate::kernels::RMS_NORM_THREADS)?,
+                fixed_threads(pipeline, crate::kernels::RMS_NORM_THREADS)?,
                 1,
                 1,
             ],
@@ -1048,20 +1064,100 @@ impl StreamKernels {
         ))
     }
 
-    /// **The low-rank mix's activations and the write scalars** from the `[down | inject]` product's rows.
+    /// **[`Self::stream_norm`] for a read folded over the stream** (`stream_norm_inverse_f16`): the normed values only
+    /// as their half copy `half`, and each (row, branch)'s inverse to `inverses` (`branches` a row), from which
+    /// [`crate::kernels::KernelSet::gemm_affine_mix_read_stream`] makes each normed value again; no `f32` normed rows.
+    pub(crate) fn stream_norm_inverse<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        stream: impl KernelInput<'a>,
+        gain: impl KernelInput<'a>,
+        (inverses, half): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("stream", stream.byte_len(), shape.stream_bytes())?;
+        at_least("gain", gain.byte_len(), shape.gain_bytes())?;
+        at_least(
+            "inverses",
+            inverses.byte_len(),
+            shape.rows() * shape.branches() * 4,
+        )?;
+        at_least("half", half.byte_len(), shape.stream_bytes() / 2)?;
+        let threads = fixed_threads(&self.norm_inverse, STREAM_NORM_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.norm_inverse,
+            vec![
+                stream.bind(),
+                gain.bind(),
+                inverses.bind(),
+                half.bind(),
+                MetalBinding::Inline(shape.norm_words()),
+            ],
+            shape.norm_groups(),
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **[`Self::stream_write_norm`] for a read folded over the stream** (`stream_write_norm_inverse_f16`): the write,
+    /// then the norm as [`Self::stream_norm_inverse`] writes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_write_norm_inverse<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        stream: impl KernelOutput<'a>,
+        output: impl KernelInput<'a>,
+        scalars: impl KernelInput<'a>,
+        gain: impl KernelInput<'a>,
+        (inverses, half): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("stream", stream.byte_len(), shape.stream_bytes())?;
+        at_least("output", output.byte_len(), shape.hidden_bytes())?;
+        at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
+        at_least("gain", gain.byte_len(), shape.gain_bytes())?;
+        at_least(
+            "inverses",
+            inverses.byte_len(),
+            shape.rows() * shape.branches() * 4,
+        )?;
+        at_least("half", half.byte_len(), shape.stream_bytes() / 2)?;
+        let threads = fixed_threads(&self.write_norm_inverse, STREAM_NORM_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.write_norm_inverse,
+            vec![
+                stream.bind(),
+                output.bind(),
+                scalars.bind(),
+                gain.bind(),
+                inverses.bind(),
+                half.bind(),
+                MetalBinding::Inline(shape.norm_words()),
+            ],
+            shape.norm_groups(),
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The low-rank mix's activations and the write scalars** from the `[down | inject]` product's rows. Under `half`
+    /// the activations are written only as their rounding to half (`stream_mix_scalars_f16`, the bits `f32_to_f16` gives
+    /// the `float` ones: the copy [`crate::kernels::KernelSet::gemm_affine_mix_read`] reads), two bytes each.
     pub(crate) fn stream_mix_scalars<'a>(
         &'a self,
         shape: StreamReadShape,
         di: impl KernelInput<'a>,
-        low: impl KernelOutput<'a>,
+        (low, half): (impl KernelOutput<'a>, bool),
         scalars: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("di", di.byte_len(), shape.di_bytes())?;
-        at_least("low", low.byte_len(), shape.low_bytes())?;
+        let pipeline = if half {
+            at_least("low", low.byte_len(), shape.low_bytes() / 2)?;
+            &self.mix_scalars_half
+        } else {
+            at_least("low", low.byte_len(), shape.low_bytes())?;
+            &self.mix_scalars
+        };
         at_least("scalars", scalars.byte_len(), shape.scalar_bytes())?;
-        let threads = STREAM_ELEMENT_THREADS.min(self.mix_scalars.max_threads_per_threadgroup());
+        let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
         Ok(MetalDispatch::checked(
-            &self.mix_scalars,
+            pipeline,
             vec![
                 di.bind(),
                 low.bind(),

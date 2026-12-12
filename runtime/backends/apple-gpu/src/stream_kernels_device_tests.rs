@@ -238,7 +238,7 @@ fn read_on_device(
     let mut scalars = zeroed(device, shape.scalar_bytes());
     device
         .run(&[stream_kernels
-            .stream_mix_scalars(shape, &di_buffer, &mut low, &mut scalars)
+            .stream_mix_scalars(shape, &di_buffer, (&mut low, false), &mut scalars)
             .expect("the mix scalars")])
         .expect("ran");
     let low_values = floats(&low, rows * rank);
@@ -1331,7 +1331,13 @@ fn the_output_norm_and_gate_in_one_launch_are_the_two_kernels_words() {
                 let mut one = zeroed(device, rows * inner * 4);
                 device
                     .run(&[stream
-                        .norm_gate(norm_shape, gate_shape, (&attended, &weight, &z), &mut one)
+                        .norm_gate(
+                            norm_shape,
+                            gate_shape,
+                            (&attended, &weight, &z),
+                            &mut one,
+                            None::<&mut MetalBuffer>,
+                        )
                         .expect("the norm and gate")])
                     .expect("ran");
                 assert_eq!(
@@ -1830,7 +1836,12 @@ fn a_lone_rows_read_split_by_branch_is_its_definition_bit_for_bit() {
                     let mut want_scalars = upload(device, &vec![0xee_u8; shape.scalar_bytes()]);
                     device
                         .run(&[stream
-                            .stream_mix_scalars(shape, &di_buffer, &mut low, &mut want_scalars)
+                            .stream_mix_scalars(
+                                shape,
+                                &di_buffer,
+                                (&mut low, false),
+                                &mut want_scalars,
+                            )
                             .expect("the mix scalars")])
                         .expect("ran");
                     let low_row = floats(&low, rank);
@@ -2136,6 +2147,7 @@ fn a_lone_rows_recurrent_mixer_in_two_launches_is_its_launches_words() {
                         GateShape::new(1, inner as u32, inner as u32).expect("a gate"),
                         (&delta_out, &norm_weight, &apart[1]),
                         &mut apart_attended,
+                        None::<&mut MetalBuffer>,
                     )
                     .expect("the norm and gate")])
                 .expect("ran");
@@ -2730,7 +2742,7 @@ fn a_lone_rows_routed_block_in_mlx_qmv_order_is_its_definition_bit_for_bit() {
                 let mut unused = zeroed(device, silu_shape.scalar_bytes());
                 device
                     .run(&[stream
-                        .stream_mix_scalars(silu_shape, &g_buffer, &mut silu, &mut unused)
+                        .stream_mix_scalars(silu_shape, &g_buffer, (&mut silu, false), &mut unused)
                         .expect("g · sigmoid(g)")])
                     .expect("ran");
                 let want_activated: Vec<f32> = floats(&silu, top_k * width)
@@ -3565,5 +3577,593 @@ fn the_prompt_expert_tiles_over_the_block_inputs_bf16_copy_are_the_f32_rows_word
     assert_eq!(
         answers[0].1, answers[1].1,
         "the down tiles write the same output words"
+    );
+}
+
+/// **The read folded into its `up` product writes today's launches' words** (`gemm_affine_mix_read`, the Stream
+/// program's prompt read): at Qwen4-35B-A3B's read (hidden 2,048, four branches, a rank of 256) over 523 rows (the last
+/// token tile cut short), for an 8-bit and a 4-bit affine `up` of groups 64 and 32, the mix scalars writing the
+/// activations' half copy write `f32_to_f16`'s words of the `f32` activations and the same write scalars, and the folded
+/// product writes the block input, its half copy and its bf16 copy word for word as the `f32` mix scalars,
+/// `f32_to_f16`, the affine prompt product (`nax_affine_gemm_*`) and `stream_mix_read_bf16` then `f32_to_f16` of the block
+/// input write them (and, with no copy asked, leaves the copy's place untouched). The `[down | inject]` rows hold values
+/// that saturate the sigmoid, ±∞ and NaN in some rows; the normed stream holds bf16 ties, values near `f32`'s largest,
+/// ±∞ and NaN in one row in seven.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn the_read_folded_into_its_up_product_writes_todays_launches_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let kernels = &opened.kernels;
+    let sk = compile(&opened);
+    let (hidden, branches, rank, rows) = (2048, 4, 256, 523);
+    let width = branches * hidden;
+    let read = StreamReadShape::new(rows, hidden, branches, rank, branches, 1e-6).expect("a read");
+    let mut numbers = Numbers(0xf01d_2ead);
+    let special = [
+        f32::from_bits(0x3F80_8000),
+        f32::from_bits(0x3F81_8000),
+        -f32::from_bits(0x3F80_8000),
+        3.0e38,
+        -3.0e38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.0,
+        -0.0,
+        1.0e-40,
+    ];
+    let di: Vec<f32> = (0..rows * (rank + branches))
+        .map(|at| {
+            let row = at / (rank + branches);
+            if row % 11 == 5 && at % 13 == 0 {
+                [90.0, -90.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN][(at / 13) % 5]
+            } else {
+                numbers.value(6.0)
+            }
+        })
+        .collect();
+    let normed: Vec<f32> = (0..rows * width)
+        .map(|at| {
+            if (at / width) % 7 == 3 && at % 101 == 0 {
+                special[(at / 101) % special.len()]
+            } else {
+                numbers.value(3.0)
+            }
+        })
+        .collect();
+    let di = upload(device, &bytes(&di));
+    let normed = upload(device, &bytes(&normed));
+    for (bits_, group) in [(8, 64), (4, 32)] {
+        let setting = AffineResident::new(bits_, group).expect("an affine setting");
+        let format = BlockFormat::Affine(setting);
+        let step_bytes = setting.step_bytes();
+        let mut resident: Vec<u8> = (0..width * (rank / 128) * step_bytes / 8)
+            .flat_map(|_| numbers.next().to_le_bytes())
+            .collect();
+        for block in resident.chunks_mut(step_bytes) {
+            for g in 0..128 / group {
+                let pair = (0.004 + numbers.value(0.002).abs(), numbers.value(0.03));
+                crate::test_support::write_affine_pair(setting, block, g, pair);
+            }
+        }
+        let weights = upload(device, &resident);
+        let shape = crate::shape::GemmShape::new(format, rows as u32, width as u32, rank as u32)
+            .expect("the up product")
+            .with_group_shift(INTERLEAVE_SHIFT)
+            .expect("interleaved");
+        assert!(
+            kernels.mix_read_product_serves(shape, read),
+            "{bits_}/{group}"
+        );
+        // today's launches
+        let mut low = zeroed(device, read.low_bytes());
+        let mut low_half = zeroed(device, read.low_bytes() / 2);
+        let mut scalars = zeroed(device, read.scalar_bytes());
+        let mut up = zeroed(device, rows * width * 4);
+        let mut plain = zeroed(device, read.hidden_bytes());
+        let mut plain_copy = zeroed(device, read.hidden_bytes() / 2);
+        let mut plain_half = zeroed(device, read.hidden_bytes() / 2);
+        device
+            .run(&[sk
+                .stream_mix_scalars(read, &di, (&mut low, false), &mut scalars)
+                .expect("the scalars")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .convert_f16((rows * rank) as u32, &low, &mut low_half)
+                .expect("the activations' half copy")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .gemm_mpp_f16(shape, &weights, &low_half, &mut up)
+                .expect("the up product")])
+            .expect("ran");
+        device
+            .run(&[sk
+                .stream_mix_read(read, &up, &normed, &mut plain, Some(&mut plain_copy))
+                .expect("the read")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .convert_f16((rows * hidden) as u32, &plain, &mut plain_half)
+                .expect("the block input's half copy")])
+            .expect("ran");
+        // the fold
+        let mut folded_low = zeroed(device, read.low_bytes() / 2);
+        let mut folded_scalars = zeroed(device, read.scalar_bytes());
+        device
+            .run(&[sk
+                .stream_mix_scalars(read, &di, (&mut folded_low, true), &mut folded_scalars)
+                .expect("the scalars over a half copy")])
+            .expect("ran");
+        let halves = |buffer: &MetalBuffer, count: usize| buffer.as_bytes()[..count * 2].to_vec();
+        assert_eq!(
+            halves(&folded_low, rows * rank),
+            halves(&low_half, rows * rank),
+            "{bits_}/{group}: the activations' half copy"
+        );
+        assert_eq!(
+            words(&folded_scalars, rows * branches),
+            words(&scalars, rows * branches),
+            "{bits_}/{group}: the write scalars"
+        );
+        for write_copy in [true, false] {
+            let mut mixed = zeroed(device, read.hidden_bytes());
+            let mut half = zeroed(device, read.hidden_bytes() / 2);
+            let mut copy = upload(device, &vec![0xA5_u8; read.hidden_bytes() / 2]);
+            device
+                .run(&[kernels
+                    .gemm_affine_mix_read(
+                        shape,
+                        read,
+                        &weights,
+                        &folded_low,
+                        &normed,
+                        (&mut mixed, &mut half, &mut copy),
+                        write_copy,
+                    )
+                    .expect("the folded read")])
+                .expect("ran");
+            let block_input = words(&mixed, rows * hidden);
+            assert_eq!(
+                block_input,
+                words(&plain, rows * hidden),
+                "{bits_}/{group}, copy {write_copy}: the block input"
+            );
+            assert_eq!(
+                halves(&half, rows * hidden),
+                halves(&plain_half, rows * hidden),
+                "{bits_}/{group}, copy {write_copy}: its half copy"
+            );
+            if write_copy {
+                assert_eq!(
+                    halves(&copy, rows * hidden),
+                    halves(&plain_copy, rows * hidden),
+                    "{bits_}/{group}: its bf16 copy"
+                );
+            } else {
+                assert!(
+                    copy.as_bytes()[..rows * hidden * 2]
+                        .iter()
+                        .all(|byte| *byte == 0xA5),
+                    "{bits_}/{group}: no copy asked, none written"
+                );
+            }
+            let nan = block_input
+                .iter()
+                .filter(|word| f32::from_bits(**word).is_nan())
+                .count();
+            let infinite = block_input
+                .iter()
+                .filter(|word| f32::from_bits(**word).is_infinite())
+                .count();
+            eprintln!(
+                "{bits_}/{group}, copy {write_copy}: {} words equal ({nan} NaN, {infinite} infinite)",
+                block_input.len()
+            );
+            assert!(
+                nan > 0 && infinite > 0,
+                "the fixture reaches NaN and infinities"
+            );
+        }
+    }
+}
+
+/// **The read folded over the stream writes today's launches' words** (`stream_write_norm_inverse_f16`,
+/// `stream_norm_inverse_f16`, `gemm_affine_mix_read_stream`): at Qwen4-35B-A3B's read over 523 rows, for an 8-bit and a
+/// 4-bit affine `up`, the write and the next read's norm that keep each branch's inverse in place of the `f32` normed rows
+/// write the stream and the half copy word for word as `stream_write_norm_f16` does (the norm alone as
+/// `stream_norm_f16` does), and the read folded over that stream, its gain and inverses writes the block input, its half
+/// copy and its bf16 copy as the `f32` road (`stream_mix_read_bf16` over `stream_write_norm_f16`'s normed rows, then
+/// `f32_to_f16`) writes them. The stream holds bf16 ties, values near `f32`'s largest, ±∞ and NaN in one row in seven, and
+/// a branch of zeros (its inverse `1 / sqrt(eps)`).
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn the_read_folded_over_the_stream_writes_todays_launches_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let kernels = &opened.kernels;
+    let sk = compile(&opened);
+    let (hidden, branches, rank, rows) = (2048, 4, 256, 523);
+    let width = branches * hidden;
+    let read = StreamReadShape::new(rows, hidden, branches, rank, branches, 1e-6).expect("a read");
+    let mut numbers = Numbers(0x5eed_1ee5);
+    let special = [
+        f32::from_bits(0x3F80_8000),
+        -f32::from_bits(0x3F81_8000),
+        1.0e19,
+        -3.0e38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -0.0,
+    ];
+    let stream: Vec<f32> = (0..rows * width)
+        .map(|at| {
+            let (row, branch) = (at / width, (at % width) / hidden);
+            if row % 9 == 4 && branch == 2 {
+                0.0
+            } else if row % 7 == 3 && at % 251 == 0 {
+                special[(at / 251) % special.len()]
+            } else {
+                numbers.value(5.0)
+            }
+        })
+        .collect();
+    let y = upload(device, &bytes(&numbers.values(rows * hidden, 4.0)));
+    let write_scalars = upload(device, &bytes(&numbers.values(rows * branches, 2.0)));
+    let gain = upload(device, &bytes(&numbers.values(width, 1.5)));
+    let di = upload(
+        device,
+        &bytes(&numbers.values(rows * (rank + branches), 6.0)),
+    );
+    let halves = |buffer: &MetalBuffer, count: usize| buffer.as_bytes()[..count * 2].to_vec();
+    // the norm alone, and the write with the norm: today's and the inverses'
+    for write in [false, true] {
+        let mut plain_stream = upload(device, &bytes(&stream));
+        let mut normed = zeroed(device, rows * width * 4);
+        let mut plain_half = zeroed(device, rows * width * 2);
+        let mut kept_stream = upload(device, &bytes(&stream));
+        let mut inverses = zeroed(device, rows * branches * 4);
+        let mut kept_half = zeroed(device, rows * width * 2);
+        if write {
+            device
+                .run(&[sk
+                    .stream_write_norm(
+                        read,
+                        &mut plain_stream,
+                        &y,
+                        &write_scalars,
+                        &gain,
+                        &mut normed,
+                        Some(&mut plain_half),
+                    )
+                    .expect("the write and norm")])
+                .expect("ran");
+            device
+                .run(&[sk
+                    .stream_write_norm_inverse(
+                        read,
+                        &mut kept_stream,
+                        &y,
+                        &write_scalars,
+                        &gain,
+                        (&mut inverses, &mut kept_half),
+                    )
+                    .expect("the write and norm by inverses")])
+                .expect("ran");
+        } else {
+            device
+                .run(&[sk
+                    .stream_norm(
+                        read,
+                        &plain_stream,
+                        &gain,
+                        &mut normed,
+                        Some(&mut plain_half),
+                    )
+                    .expect("the norm")])
+                .expect("ran");
+            device
+                .run(&[sk
+                    .stream_norm_inverse(read, &kept_stream, &gain, (&mut inverses, &mut kept_half))
+                    .expect("the norm by inverses")])
+                .expect("ran");
+        }
+        assert_eq!(
+            words(&kept_stream, rows * width),
+            words(&plain_stream, rows * width),
+            "write {write}: the stream"
+        );
+        assert_eq!(
+            halves(&kept_half, rows * width),
+            halves(&plain_half, rows * width),
+            "write {write}: the normed values' half copy"
+        );
+        for (bits_, group) in [(8, 64), (4, 32)] {
+            let setting = AffineResident::new(bits_, group).expect("an affine setting");
+            let format = BlockFormat::Affine(setting);
+            let step_bytes = setting.step_bytes();
+            let mut resident: Vec<u8> = (0..width * (rank / 128) * step_bytes / 8)
+                .flat_map(|_| numbers.next().to_le_bytes())
+                .collect();
+            for block in resident.chunks_mut(step_bytes) {
+                for g in 0..128 / group {
+                    let pair = (0.004 + numbers.value(0.002).abs(), numbers.value(0.03));
+                    crate::test_support::write_affine_pair(setting, block, g, pair);
+                }
+            }
+            let weights = upload(device, &resident);
+            let shape =
+                crate::shape::GemmShape::new(format, rows as u32, width as u32, rank as u32)
+                    .expect("the up product")
+                    .with_group_shift(INTERLEAVE_SHIFT)
+                    .expect("interleaved");
+            let mut low = zeroed(device, read.low_bytes() / 2);
+            let mut scalars = zeroed(device, read.scalar_bytes());
+            device
+                .run(&[sk
+                    .stream_mix_scalars(read, &di, (&mut low, true), &mut scalars)
+                    .expect("the scalars")])
+                .expect("ran");
+            // today's: the `up` rows, the read over the normed rows, the block input's half copy
+            let mut up = zeroed(device, rows * width * 4);
+            let mut plain = zeroed(device, read.hidden_bytes());
+            let mut plain_copy = zeroed(device, read.hidden_bytes() / 2);
+            let mut plain_block_half = zeroed(device, read.hidden_bytes() / 2);
+            device
+                .run(&[kernels
+                    .gemm_mpp_f16(shape, &weights, &low, &mut up)
+                    .expect("the up product")])
+                .expect("ran");
+            device
+                .run(&[sk
+                    .stream_mix_read(read, &up, &normed, &mut plain, Some(&mut plain_copy))
+                    .expect("the read")])
+                .expect("ran");
+            device
+                .run(&[kernels
+                    .convert_f16((rows * hidden) as u32, &plain, &mut plain_block_half)
+                    .expect("the half copy")])
+                .expect("ran");
+            let mut mixed = zeroed(device, read.hidden_bytes());
+            let mut half = zeroed(device, read.hidden_bytes() / 2);
+            let mut copy = zeroed(device, read.hidden_bytes() / 2);
+            device
+                .run(&[kernels
+                    .gemm_affine_mix_read_stream(
+                        shape,
+                        read,
+                        &weights,
+                        &low,
+                        (&kept_stream, &gain, &inverses),
+                        (&mut mixed, &mut half, &mut copy),
+                        true,
+                    )
+                    .expect("the read folded over the stream")])
+                .expect("ran");
+            let block_input = words(&mixed, rows * hidden);
+            assert_eq!(
+                block_input,
+                words(&plain, rows * hidden),
+                "write {write}, {bits_}/{group}: the block input"
+            );
+            assert_eq!(
+                halves(&half, rows * hidden),
+                halves(&plain_block_half, rows * hidden),
+                "write {write}, {bits_}/{group}: its half copy"
+            );
+            assert_eq!(
+                halves(&copy, rows * hidden),
+                halves(&plain_copy, rows * hidden),
+                "write {write}, {bits_}/{group}: its bf16 copy"
+            );
+            let nan = block_input
+                .iter()
+                .filter(|word| f32::from_bits(**word).is_nan())
+                .count();
+            eprintln!(
+                "write {write}, {bits_}/{group}: {} words equal ({nan} NaN)",
+                block_input.len()
+            );
+            assert!(
+                nan > 0 && nan < block_input.len() / 2,
+                "the fixture reaches NaN in some rows"
+            );
+        }
+    }
+}
+
+/// **The gates that write their product's half copy write today's launches' words**: at Qwen4-35B-A3B's 2,048-row
+/// prompt pass, the Gated DeltaNet's output norm and gate with its half copy (`stream_norm_gate_f16`, 32 heads of 128) and
+/// the attention's sigmoid gate with its half copy (`sigmoid_gate_f16`, 16 heads of 256, the gate beside the query in
+/// the projection's rows) and the shared expert's activation with its half copy (`gated_silu_f16`, a width of 512) write
+/// the `f32` words `stream_norm_gate_f32`, `sigmoid_gate_f32` and `gated_silu_f32` write, and the half words
+/// `f32_to_f16` then writes of them, under values that overflow half (±65,520 and past), ties to even, ±∞ and NaN.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_gates_with_their_half_copies_write_todays_launches_words() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x5eed_0f16);
+    let rows = 2_048_usize;
+    let special = [
+        65_520.0_f32,
+        -65_504.0,
+        1.0e6,
+        f32::from_bits(0x3F80_1000),
+        f32::from_bits(0x3F80_3000),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -0.0,
+        3.0e-8,
+    ];
+    let mut values = |count: usize, size: f32| -> Vec<f32> {
+        (0..count)
+            .map(|at| {
+                if at % 211 == 0 {
+                    special[(at / 211) % special.len()]
+                } else {
+                    numbers.value(size)
+                }
+            })
+            .collect()
+    };
+    let halves = |buffer: &MetalBuffer, count: usize| buffer.as_bytes()[..count * 2].to_vec();
+    // the Gated DeltaNet's output norm and gate
+    let (heads, width) = (32_usize, 128_usize);
+    let inner = heads * width;
+    let attended = upload(device, &bytes(&values(rows * inner, 30.0)));
+    let z = upload(device, &bytes(&values(rows * inner, 8.0)));
+    let weight = upload(device, &bytes(&values(width, 40.0)));
+    let norm_shape = RmsNormShape::new((rows * heads) as u32, width as u32, 1e-6).expect("a norm");
+    let gate_shape = GateShape::new(rows as u32, inner as u32, inner as u32).expect("a gate");
+    let mut plain = zeroed(device, rows * inner * 4);
+    let mut plain_half = zeroed(device, rows * inner * 2);
+    device
+        .run(&[stream
+            .norm_gate(
+                norm_shape,
+                gate_shape,
+                (&attended, &weight, &z),
+                &mut plain,
+                None::<&mut MetalBuffer>,
+            )
+            .expect("the norm and gate")])
+        .expect("ran");
+    device
+        .run(&[kernels
+            .convert_f16((rows * inner) as u32, &plain, &mut plain_half)
+            .expect("the half copy")])
+        .expect("ran");
+    let mut with = zeroed(device, rows * inner * 4);
+    let mut with_half = zeroed(device, rows * inner * 2);
+    device
+        .run(&[stream
+            .norm_gate(
+                norm_shape,
+                gate_shape,
+                (&attended, &weight, &z),
+                &mut with,
+                Some(&mut with_half),
+            )
+            .expect("the norm and gate with its copy")])
+        .expect("ran");
+    assert_eq!(
+        words(&with, rows * inner),
+        words(&plain, rows * inner),
+        "the gated norm"
+    );
+    assert_eq!(
+        halves(&with_half, rows * inner),
+        halves(&plain_half, rows * inner),
+        "the gated norm's half copy"
+    );
+    let overflow = floats(&plain, rows * inner)
+        .iter()
+        .filter(|value| value.is_finite() && value.abs() > 65_520.0)
+        .count();
+    // the attention's output gate: the values in place, the gate the second half of each query head's projection
+    let (heads, width) = (16_usize, 256_usize);
+    let attended_width = heads * width;
+    let gate_shape = GateShape::new(
+        rows as u32,
+        attended_width as u32,
+        (2 * attended_width) as u32,
+    )
+    .expect("a gate");
+    let start = values(rows * attended_width, 40_000.0);
+    let projection = upload(device, &bytes(&values(rows * 2 * attended_width, 8.0)));
+    let mut plain = upload(device, &bytes(&start));
+    let mut plain_half = zeroed(device, rows * attended_width * 2);
+    device
+        .run(&[kernels
+            .sigmoid_gate_f32(gate_shape, &projection, &mut plain)
+            .expect("the gate")])
+        .expect("ran");
+    device
+        .run(&[kernels
+            .convert_f16((rows * attended_width) as u32, &plain, &mut plain_half)
+            .expect("the half copy")])
+        .expect("ran");
+    let mut with = upload(device, &bytes(&start));
+    let mut with_half = zeroed(device, rows * attended_width * 2);
+    device
+        .run(&[kernels
+            .sigmoid_gate_f16(gate_shape, &projection, &mut with, &mut with_half)
+            .expect("the gate with its copy")])
+        .expect("ran");
+    assert_eq!(
+        words(&with, rows * attended_width),
+        words(&plain, rows * attended_width),
+        "the sigmoid gate"
+    );
+    assert_eq!(
+        halves(&with_half, rows * attended_width),
+        halves(&plain_half, rows * attended_width),
+        "the sigmoid gate's half copy"
+    );
+    let gate_overflow = floats(&plain, rows * attended_width)
+        .iter()
+        .filter(|value| value.is_finite() && value.abs() > 65_520.0)
+        .count();
+    // the shared expert's activation (a width of 512): `gated_silu_f16` against `gated_silu_f32` then `f32_to_f16`
+    let shared = 512_usize;
+    let activation = crate::shape::ElementwiseShape::new((rows * shared) as u32).expect("a shape");
+    let gate = upload(device, &bytes(&values(rows * shared, 12.0)));
+    let up = upload(device, &bytes(&values(rows * shared, 3_000.0)));
+    let mut plain = zeroed(device, rows * shared * 4);
+    let mut plain_half = zeroed(device, rows * shared * 2);
+    device
+        .run(&[kernels
+            .gated_silu_f32(activation, &gate, &up, &mut plain)
+            .expect("the activation")])
+        .expect("ran");
+    device
+        .run(&[kernels
+            .convert_f16((rows * shared) as u32, &plain, &mut plain_half)
+            .expect("the half copy")])
+        .expect("ran");
+    let mut with = zeroed(device, rows * shared * 4);
+    let mut with_half = zeroed(device, rows * shared * 2);
+    device
+        .run(&[kernels
+            .gated_silu_convert_f16(activation, &gate, &up, &mut with, &mut with_half)
+            .expect("the activation with its copy")])
+        .expect("ran");
+    assert_eq!(
+        words(&with, rows * shared),
+        words(&plain, rows * shared),
+        "the activation"
+    );
+    assert_eq!(
+        halves(&with_half, rows * shared),
+        halves(&plain_half, rows * shared),
+        "the activation's half copy"
+    );
+    eprintln!(
+        "words equal: {} gated norm values ({overflow} finite past half's range), {} gated attention values \
+         ({gate_overflow} past it), {} shared activations",
+        rows * inner,
+        rows * attended_width,
+        rows * shared
+    );
+    assert!(
+        overflow > 0 && gate_overflow > 0,
+        "the fixture reaches half's overflow"
     );
 }
