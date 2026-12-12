@@ -355,6 +355,26 @@ pub(crate) fn grid_working_bytes(
     Ok(busiest)
 }
 
+/// **Whether a group of `ranks` cuts its cache in sequence slices** (a grid, ADR-0049 S24-8): any rank's place is
+/// sliced, as [`grid_working_bytes`] reads it. One card is no grid.
+pub(crate) fn group_is_grid(
+    shape: &ModelShape,
+    streams: crate::kernels::catalogue::CacheStreams,
+    ranks: usize,
+) -> io::Result<bool> {
+    if ranks < 2 {
+        return Ok(false);
+    }
+    let split = tensor_cache_split(shape, AttentionForm::CAUSAL, streams, ranks)?;
+    for rank in 0..ranks {
+        let group = crate::kernels::group::TensorRank::new(rank, ranks)?;
+        if cached_place(shape, Some(group), split)?.is_some_and(|place| place.sliced()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// **A grid card's share of a pool ask** (ADR-0049 S24-8): a declared pool of positions is the
 /// group's, so a slice cuts every one of the `seats` seats' share of its blocks at the slice's
 /// ceiling (`SlicedTable::slice_pool_blocks`, review M1: the `floor(blocks / slices)` cut left a
@@ -11692,6 +11712,7 @@ impl ScheduleEngine {
                 stream_layer::CutLoad {
                     every_layer: range == (0..shape.layers),
                     group: sharded,
+                    grid: attention_place.as_ref().is_some_and(|place| place.sliced()),
                     fp8_cache: cache == RecurrentCache::Fp8,
                     disk_tier: disk_tier_asked,
                 },
@@ -16227,6 +16248,18 @@ impl ScheduleEngine {
         let records = self.record_layout();
         (records.history(0) + 4 * stream_layer::shape_history_elements(&self.shape) as u64)
             .next_multiple_of(COPY_GRANULE as u64)
+    }
+
+    /// **Whether this card holds the regions a cut prompt pass keeps** (ABI 80, [`stream_layer::CutLayout::of`]): a load
+    /// without them never cuts, whatever its budget.
+    pub(crate) fn keeps_cut_regions(&self) -> bool {
+        self.cut_scratch.is_some()
+    }
+
+    /// **Whether the prompt word about to run on this card carries a cut budget it can use** (ABI 80): a budget offered
+    /// and the regions a cut keeps.
+    pub(crate) fn offers_prompt_cut(&self) -> bool {
+        self.prompt_cut.is_some() && self.keeps_cut_regions()
     }
 
     /// **Where a lone prompt pass of `tokens` from `base` on the selected seat would start its cut on this rank** (ABI 80

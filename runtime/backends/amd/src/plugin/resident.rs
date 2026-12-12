@@ -7610,7 +7610,7 @@ impl LoadedModel {
         let in_process_group = self.tensor
             && self.member.is_none()
             && self.member_link.is_none()
-            && matches!(self.engine, ResidentEngine::Mixed(_));
+            && matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.keeps_cut_regions());
         let cut = match chunks {
             [chunk] if chunk.cut_ms > 0 && (whole_card || in_process_group) => {
                 Some(std::time::Duration::from_millis(u64::from(chunk.cut_ms)))

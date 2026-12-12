@@ -1410,6 +1410,15 @@ fn card_working_parts(
                     crate::kernels::schedule::CutLoad {
                         every_layer: stage.is_none(),
                         group: group.is_some(),
+                        grid: match ranks {
+                            Some(ranks) => crate::kernels::schedule::group_is_grid(
+                                &shape,
+                                precision.cache,
+                                ranks,
+                            )
+                            .map_err(|error| unanswered(error.to_string()))?,
+                            None => false,
+                        },
                         fp8_cache: fp8_cache_selected(&shape, precision.cache),
                         disk_tier,
                     },

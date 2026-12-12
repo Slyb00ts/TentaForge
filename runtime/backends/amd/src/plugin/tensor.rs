@@ -1963,6 +1963,10 @@ impl LoadedModel {
         base: usize,
         decide: bool,
     ) -> io::Result<()> {
+        // (nothing to order where rank 0 holds no budget it can use: a word with no budget, a group that cuts nothing)
+        if !matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.offers_prompt_cut()) {
+            return Ok(());
+        }
         let mut starts = Vec::with_capacity(1 + self.stages.len());
         for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             let ResidentEngine::Mixed(engine) = card else {

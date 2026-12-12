@@ -139,8 +139,11 @@ pub(crate) struct CutLoad {
     /// The load runs every layer: no stage of a span (one card, or a rank of a tensor group).
     pub(crate) every_layer: bool,
     /// The load is a rank of a tensor group, whose lone prompt pass a cut walks one record (a group cuts no packed
-    /// pass), every rank at the layer its rank 0 chose.
+    /// pass), every rank at the layer its rank 0 chose. (A member across processes never loads a routed stream: it is
+    /// refused by name, `placement::STREAM_SPAN_REFUSAL`, before anything is cut.)
     pub(crate) group: bool,
+    /// The load is a grid card (its cache cut in sequence slices, ADR-0049 S24-8), whose passes are never cut.
+    pub(crate) grid: bool,
     /// Its key/value cache is the FP8 one (it reads the store through a ring, `kv_stream`).
     pub(crate) fp8_cache: bool,
     /// Its plan names a key/value disk tier (role 21): a staged request's passes read through the stage.
@@ -170,6 +173,7 @@ impl CutLayout {
         if !(shape.stream.is_some()
             && recurrent
             && load.every_layer
+            && !load.grid
             && !load.fp8_cache
             && !load.disk_tier
             && whole(stream.width * 4)
@@ -1143,7 +1147,7 @@ pub(crate) mod tests {
 
     /// **The regions a cut prompt pass keeps are cut and priced only for a load that can cut** (ABI 80): a load of every
     /// layer (one card or a group's rank), a half-precision cache and no disk tier answer them, apart and inside their
-    /// allocation, a rank one record; a stage, the FP8 cache, a disk tier and a shape without a
+    /// allocation, a rank one record; a stage, a grid card, the FP8 cache, a disk tier and a shape without a
     /// stream answer none, and the price is the cut's.
     ///
     /// **Mutation caught.** The predicate answering a region for a load of any one of those kinds (81.8 MB priced and
@@ -1155,6 +1159,7 @@ pub(crate) mod tests {
         let cuts = CutLoad {
             every_layer: true,
             group: false,
+            grid: false,
             fp8_cache: false,
             disk_tier: false,
         };
@@ -1201,6 +1206,11 @@ pub(crate) mod tests {
         for load in [
             CutLoad {
                 every_layer: false,
+                ..cuts
+            },
+            CutLoad {
+                group: true,
+                grid: true,
                 ..cuts
             },
             CutLoad {
