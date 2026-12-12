@@ -192,13 +192,16 @@ pub fn stage_pool(
 /// (class 1, slice S24-6) and the hybrid engine's routed schedule (class 4, the ADR-0049 amendment
 /// of 2026-12-07) sum any group by the rank tree, up to the span's
 /// [`DEVICE_SPAN_MAX_STAGES`] (unverified on hardware past the pair). The model's own units bound a
-/// group further (`ModelSpec::max_degree`, and the residency rule's refusal at the cut).
+/// group further (`ModelSpec::max_degree`, and the residency rule's refusal at the cut). A routed stream (class 5,
+/// ADR-0049 amendment of 2026-12-11) is a pair at most: its attention splits by its two key heads and its engine runs no
+/// grid past them.
 ///
 /// [`DEVICE_SPAN_MAX_STAGES`]: tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES
 #[must_use]
 pub const fn served_tensor_degree(schedule_class: u32) -> usize {
     match schedule_class {
         0 | 1 | 4 => tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES,
+        5 => 2,
         // a schedule class no engine runs is never a tensor group
         _ => 1,
     }
@@ -678,7 +681,7 @@ pub fn span_model(
             weights: groups.iter().map(|group| group.weights).collect(),
             layouts: groups.iter().map(|group| group.layout).collect(),
             // both engines' ranks hold their shards (the dense engine's since S24-5)
-            sharded: matches!(decoded.schedule_class, 0 | 1),
+            sharded: matches!(decoded.schedule_class, 0 | 1 | 5),
         },
     );
     model.served_degree = served;
@@ -2433,6 +2436,7 @@ mod tests {
         assert_eq!(served_tensor_degree(0), 32);
         assert_eq!(served_tensor_degree(1), 32);
         assert_eq!(served_tensor_degree(4), 32);
+        assert_eq!(served_tensor_degree(5), 2);
         // a class no engine runs is never a group (the manifest codec refuses one before here)
         assert_eq!(served_tensor_degree(7), 1);
     }

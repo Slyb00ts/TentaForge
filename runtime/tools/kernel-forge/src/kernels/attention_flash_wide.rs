@@ -80,7 +80,7 @@ struct Geometry {
     /// then reads the tile without a `PrefillHalf` pass of its own, bit for bit.
     tile_out: bool,
     /// **The qwen4exp sparse attention's cache** (ADR-0068 §9): a pool block's key rows are its sixteen positions' and
-    /// then one row of its block keys (the key block `17 · KV_ROW` halves, the value block `16 · KV_ROW`), and a query
+    /// then its block keys' rows (the key block `16 · KV_ROW + 512` halves, the value block `16 · KV_ROW`), and a query
     /// sees a key only where its row of the mask (`0x40`, a row's words at `0x48`; one row a token of the chunk) selects
     /// the key's block of four. A null mask selects every block: the program's bits are then the dense walk's.
     /// **A tile no row of the wave's sixteen sees is skipped whole** (its loads, products and softmax update): each
@@ -278,6 +278,24 @@ const QWEN4_Q16_KV2: Geometry = Geometry {
 const QWEN4_Q16_KV2_HEAD_ROWS: Geometry = Geometry {
     grouped: false,
     ..QWEN4_Q16_KV2
+};
+
+/// **One rank's key head of Qwen4-35B-A3B's prompt attention on a tensor group** (ADR-0049 amendment of 2026-12-11):
+/// [`QWEN4_Q16_KV2`] at the eight query heads of one key head over a cache row of that key head alone, a key block's
+/// sixteen rows then the two rows of 256 its four block keys of 128 take (every card holds every block key: the
+/// indexer is replicated). Every head's arithmetic in a tile is the whole program's, so a head answers the bits it
+/// answers on one card.
+const QWEN4_Q8_KV1: Geometry = Geometry {
+    query_stride: 8 * 256,
+    heads: 8,
+    kv_stride: 256,
+    ..QWEN4_Q16_KV2
+};
+
+/// [`QWEN4_Q16_KV2_HEAD_ROWS`] over one rank's key head ([`QWEN4_Q8_KV1`]).
+const QWEN4_Q8_KV1_HEAD_ROWS: Geometry = Geometry {
+    grouped: false,
+    ..QWEN4_Q8_KV1
 };
 
 /// **One sequence slice of a tensor-parallel grid over `qwen35`'s heads** (ADR-0049 slice S24-8):
@@ -1659,6 +1677,35 @@ pub const QWEN4_HEAD_ROWS_ATTENTION: (&str, &str) = (
     "attention_head_rows_q16_kv2_gfx1201_v1.s",
 );
 
+/// **One rank's key head of Qwen4-35B-A3B's prompt attention on a tensor group** (ADR-0049 amendment of 2026-12-11):
+/// [`write_qwen4_q16_kv2`]'s body at eight query heads over one key head, a cache row of 256 whose key blocks end in
+/// two rows of block keys, the same arguments. Every head answers the whole program's bits for that head (the AMD
+/// backend's card test holds them).
+pub fn write_qwen4_q8_kv1() -> String {
+    emit(QWEN4_Q8_KV1, false)
+}
+
+/// [`write_qwen4_head_rows_q16_kv2`] over one rank's key head: a workgroup is one wave, workgroup `g` the token pair
+/// `g` of the chunk, so a chunk of `n` rows is `ceil(n / 2)` workgroups. Every row answers [`write_qwen4_q8_kv1`]'s
+/// bits, and so the whole program's for its head.
+pub fn write_qwen4_head_rows_q8_kv1() -> String {
+    emit_body(
+        QWEN4_Q8_KV1_HEAD_ROWS,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+    )
+}
+
+/// The kernel-forge name and source file of [`write_qwen4_head_rows_q8_kv1`].
+pub const QWEN4_SHARE_HEAD_ROWS_ATTENTION: (&str, &str) = (
+    "attention-head-rows-q8-kv1",
+    "attention_head_rows_q8_kv1_gfx1201_v1.s",
+);
+
 /// **One sequence slice of a tensor-parallel grid's prompt attention over `key_heads` of `qwen35`'s
 /// key heads** (ADR-0049 slice S24-8): four, two or one key heads, the slice's blocks, records of
 /// the partial softmax instead of the attended rows.
@@ -1993,7 +2040,11 @@ fn emit_body(
         )
     } else if indexed_head_rows {
         Source::new(
-            QWEN4_HEAD_ROWS_ATTENTION.1,
+            if HEADS == 8 {
+                QWEN4_SHARE_HEAD_ROWS_ATTENTION.1
+            } else {
+                QWEN4_HEAD_ROWS_ATTENTION.1
+            },
             &format!(
                 "Project-owned gfx1201 causal prompt attention of Qwen4-35B-A3B's full-attention layers under the sparse attention's masks (ADR-0068 §9): {HEADS} heads of {HEAD_DIM} elements over {} key heads, a cache row of {KV_ROW} whose key blocks carry a row of block keys, on half-precision matrix instructions. A workgroup is one wave whose sixteen rows are a key head's {GROUP} query heads over two consecutive tokens, so a key tile is skipped unless one of the two tokens selects one of its blocks; every row walks the tiles it sees in the grouped program's order with its products, softmax and epilogue, so a row answers that program's bits.",
                 HEADS / GROUP
@@ -2122,6 +2173,11 @@ fn emit_body(
         Source::new(
             "attention_flash_wide_q16_gfx1201_v1.s",
             "Project-owned gfx1201 causal grouped-query prompt attention at Qwen3.5 4B's full-attention geometry: sixteen heads of two hundred and fifty-six elements over four key heads, four query heads to a key head, a cache row of one thousand and twenty-four, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 256 && HEADS == 8 && GROUP == 8 {
+        Source::new(
+            "attention_flash_wide_q8_kv1_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention over one rank's key head of Qwen4-35B-A3B's full-attention layers on a tensor group (ADR-0049 amendment of 2026-12-11): eight heads of two hundred and fifty-six elements over one key head, a cache row of two hundred and fifty-six whose key blocks end in two rows of block keys, on half-precision matrix instructions. The sixteen-head program's body emitted at this geometry, so every head answers what it answers on one card: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
         )
     } else if HEAD_DIM == 256 && HEADS == 16 && GROUP == 8 {
         Source::new(
@@ -3121,10 +3177,10 @@ fn emit_body(
             out.line(&format!("v_mov_b32 v{kaddr}, v{kbase}"));
             out.line(&format!("v_mov_b32 v{vaddr}, v{vbase}"));
         } else if indexed {
-            out.comment("the key block is its sixteen rows and its block keys' row; the value block its sixteen");
+            out.comment("the key block is its sixteen rows and its block keys' rows; the value block its sixteen");
             out.line(&format!(
                 "s_mul_i32 s45, s43, {}",
-                (BLOCK_POSITIONS as usize + 1) * KV_ROW * 2
+                (BLOCK_POSITIONS as usize * KV_ROW + super::qsa::BLOCK_KEY_ELEMENTS) * 2
             ));
             out.line(&format!("s_lshl_b32 s43, s43, {shift}"));
             out.line(&format!("v_add_u32 v{kaddr}, s45, v{kbase}"));

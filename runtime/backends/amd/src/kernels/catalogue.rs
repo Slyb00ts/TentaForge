@@ -102,6 +102,10 @@ pub enum CacheRow {
     /// and then one more row holding its four blocks' keys of the indexer (128 halves each), so the block is
     /// seventeen rows: `elements / 16` more halves.
     HalfIndexed,
+    /// **The same key row on a tensor group's card of one key head** (ADR-0049 amendment of 2026-12-11): a row of
+    /// 256, a pool block's sixteen positions then the two rows its four block keys take (every card holds every block
+    /// key: the indexer is replicated), so the block is eighteen rows: `elements / 8` more halves.
+    HalfIndexedKv1,
 }
 
 impl CacheRow {
@@ -115,6 +119,7 @@ impl CacheRow {
             Self::Fp8Scaled => elements + elements / 64,
             Self::Fp8Keys128 => elements + elements / 32,
             Self::HalfIndexed => elements * 2 + elements / 8,
+            Self::HalfIndexedKv1 => elements * 2 + elements / 4,
         }
     }
 }

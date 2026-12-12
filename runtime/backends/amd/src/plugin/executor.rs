@@ -3099,8 +3099,8 @@ impl AmdBackend {
         &mut self,
         device: DeviceHandle,
         shape: &tenta_device::plugin::repr::ModelShapeRepr,
-        manifest: &[u8],
-        manifest_hash: ContentHashRepr,
+        (manifest, manifest_hash): (&[u8], ContentHashRepr),
+        metadata: Option<&tenta_execution_artifact::ResidentMetadata>,
         query: &tenta_device::plugin::repr::TensorPlacementQueryRepr,
         plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
     ) -> AmdPluginResult<Result<Vec<tenta_device::plugin::repr::TensorPlacementRepr>, String>> {
@@ -3134,8 +3134,8 @@ impl AmdBackend {
         let card_total = context.memory_totals().device_total;
         crate::plugin::placement::tensor_placement(
             shape,
-            manifest,
-            manifest_hash,
+            (manifest, manifest_hash),
+            metadata,
             query,
             (plan, &precision),
             cwsr_size,

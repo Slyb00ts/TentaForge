@@ -203,7 +203,15 @@ fn ask(
             tenta_backend_amd::kernels::working::CHUNK_TOKENS as u64,
         );
         let answer = adapter
-            .tensor_placement(device, &snapshot.shape, &manifest, address, &query, &[])
+            .tensor_placement(
+                device,
+                &snapshot.shape,
+                &manifest,
+                address,
+                None,
+                &query,
+                &[],
+            )
             .map_err(|refusal| refusal.status());
         match &answer {
             Ok(answer) => println!(

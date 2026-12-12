@@ -37,6 +37,10 @@ use crate::asm::Source;
 /// The indexer's query heads and the width of a head and of the raw key.
 pub const INDEX_HEADS: usize = 4;
 pub const INDEX_WIDTH: usize = 128;
+/// **The halves a pool block's block keys take past its sixteen key rows**: its four blocks of four positions, a key of
+/// [`INDEX_WIDTH`] each. One row of a whole card's 512 (two key heads), two of a tensor group's card's 256 (one key
+/// head, ADR-0049 amendment of 2026-12-11): every card holds every block key, as the indexer is replicated.
+pub const BLOCK_KEY_ELEMENTS: usize = 4 * INDEX_WIDTH;
 /// Threads of `qsa_index_prep`: one element of a head.
 pub const PREP_THREADS: usize = INDEX_WIDTH;
 /// Local memory of `qsa_index_prep`: the waves' sums of five norms, the four heads' normed rows and the block key's.

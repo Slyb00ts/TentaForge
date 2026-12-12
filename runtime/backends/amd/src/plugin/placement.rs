@@ -425,10 +425,15 @@ fn gemma4_block_bytes(
 }
 
 /// Why no span answers for a routed shape (ADR-0066 §7).
-/// **Why a routed-stream model is refused a span** (schedule class 5): it is served whole on one card; no span by
-/// layers, tensor group or member across instances of it yet.
-pub(crate) const STREAM_SPAN_REFUSAL: &str = "a routed-stream model (schedule class 5) is served whole on one card: \
-     no span by layers, tensor group or member of it yet";
+/// **Why a routed stream's group is refused a placement asked without its resident metadata** (ABI 83): its ranks hold
+/// the arena its plan re-lays, which the manifest alone does not name.
+pub(crate) const STREAM_GROUP_WITHOUT_METADATA: &str = "a routed-stream model's tensor group is placed from its \
+     resident metadata (ABI 83), which this question does not carry: the manifest's arena is not the one its ranks hold";
+
+/// **Why a routed-stream model is refused a span** (schedule class 5): it is served whole on one card or as a tensor
+/// group in one process; no span by layers or member across instances of it yet.
+pub(crate) const STREAM_SPAN_REFUSAL: &str = "a routed-stream model (schedule class 5) is served whole on one card \
+     or as a tensor group in one process: no span by layers or member of it yet";
 
 pub(crate) const ROUTED_SPAN_REFUSAL: &str = "a mixture-of-experts model is served whole on one card: no expert- or tensor-parallel span \
      answers for it until a span ADR exists (ADR-0066 section 7)";
@@ -723,8 +728,8 @@ pub(crate) fn kv_block_bytes(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tensor_placement(
     repr: &ModelShapeRepr,
-    manifest_bytes: &[u8],
-    manifest_hash: tenta_device::plugin::repr::ContentHashRepr,
+    (manifest_bytes, manifest_hash): (&[u8], tenta_device::plugin::repr::ContentHashRepr),
+    metadata: Option<&tenta_execution_artifact::ResidentMetadata>,
     query: &tenta_device::plugin::repr::TensorPlacementQueryRepr,
     (plan, precision): (
         &[tenta_device::plugin::repr::PrecisionRoleRepr],
@@ -756,9 +761,15 @@ pub(crate) fn tensor_placement(
     // 2026-12-07, every expert split by its width): the shape the routed engine runs, or no group
     let routed = repr.moe.shape().is_some();
     if routed {
+        // (a routed stream's shape is class 5's, ADR-0068, as a tensor group of the hybrid engine as well)
+        let shape = shape_of(repr)?;
         admit_shape(
-            tenta_execution_artifact::MOE_SCHEDULE_CLASS,
-            &shape_of(repr)?,
+            if shape.stream.is_some() {
+                tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS
+            } else {
+                tenta_execution_artifact::MOE_SCHEDULE_CLASS
+            },
+            &shape,
         )?;
     }
     // **A post-norm encoder runs whole on one card** (its load refuses a group by name): no group is planned for it
@@ -808,10 +819,51 @@ pub(crate) fn tensor_placement(
     let engine = facts.engine;
     let block = kv_block_bytes(repr, query.key_encoding, query.value_encoding)?;
     let split = tenta_tensor_parallel::residency::attention_split(&facts, ranks, inputs);
+    // **a routed stream's group splits its cache by key head, or is refused** (the owner's rule of 2026-12-11, as its
+    // engine refuses it at the cut): no card holds every key head's cache
+    if shape_of(repr)?.stream.is_some()
+        && !matches!(
+            split,
+            tenta_tensor_parallel::residency::AttentionSplit::KeyHeads(_)
+        )
+    {
+        return Err(refused(
+            crate::kernels::schedule::STREAM_WHOLE_ATTENTION_REFUSAL.to_owned(),
+        ));
+    }
     let keys = tenta_tensor_parallel::residency::cache_key_heads(&facts, ranks, inputs);
     let slices = tenta_tensor_parallel::residency::cache_slices(&facts, ranks, inputs);
-    let model =
-        ShardModel::of_manifest(&manifest, &facts).map_err(|error| refused(error.to_string()))?;
+    // **A routed stream's ranks hold the arena its plan re-lays** (ABI 83): each rank's shards and replicated tensors cut
+    // from the plan its resident metadata names, as the rank's engine cuts its window
+    // (`kernels::schedule::shard_model`), not from the manifest's arena, which the engine re-lays as its tensors land
+    let stream_plan = if shape_of(repr)?.stream.is_some() {
+        let Some(metadata) = metadata else {
+            return Err(refused(STREAM_GROUP_WITHOUT_METADATA.to_owned()));
+        };
+        Some(
+            crate::kernels::plan::stream_plan(metadata)
+                .map_err(|error| unanswered(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let model = match &stream_plan {
+        Some(plan) => crate::kernels::schedule::shard_model(
+            &plan.layers,
+            &plan.shape,
+            &plan.recurrence,
+            plan.arena_bytes,
+            plan.stream.as_deref(),
+        )
+        .map_err(|error| refused(error.to_string()))?,
+        None => ShardModel::of_manifest(&manifest, &facts)
+            .map_err(|error| refused(error.to_string()))?,
+    };
+    // **whether the group splits the head**, read off the plan where the placement has one (a routed stream's head does
+    // not split, so its rank holds no buffer of logits rows); elsewhere the buffer is priced as an upper bound
+    let splits_head = stream_plan.as_ref().is_none_or(|plan| {
+        crate::kernels::schedule::head_splits(&plan.head, plan.vocabulary, ranks)
+    });
     // **The exchange a rank holds**: the hybrid engine's own buffers, as its `tensor_prepare` cuts
     // them (the memory contract's C1: what the card holds, not the 256 MiB the pair's figure had
     // "with room to spare"); the dense engine keeps the residency's figure
@@ -826,6 +878,7 @@ pub(crate) fn tensor_placement(
                 word(repr.vocabulary)?,
                 ranks,
                 CHARGE.granule(),
+                splits_head,
             )
             // a routed group's slot of zeros its combine reads (ADR-0049 amendment of 2026-12-07)
             .saturating_add(if routed {
@@ -881,6 +934,15 @@ pub(crate) fn tensor_placement(
         }
     };
     let whole_block = block.key_bytes_per_block + block.value_bytes_per_block;
+    // **the sparse attention's block keys are on every card** (ADR-0049 amendment of 2026-12-11): the indexer is
+    // replicated, so a key block's rows of block keys are not cut with its key heads
+    let block_keys = match shape_of(repr)?.stream {
+        Some(stream) if stream.index_heads > 0 => {
+            let row = KV_BLOCK_POSITIONS * facts.kv_heads * facts.head_dim;
+            (CacheRow::HalfIndexed.bytes(row) - CacheRow::Half.bytes(row)) as u64
+        }
+        _ => 0,
+    };
     let word = |value: usize| u32::try_from(value).map_err(|_| unanswered("a figure past u32"));
     let mut answer = Vec::with_capacity(ranks);
     for rank in 0..ranks {
@@ -888,11 +950,11 @@ pub(crate) fn tensor_placement(
         let slice = slices.get(rank).copied().unwrap_or(1).max(1);
         // the block over the key heads the rank does not cache and the slices it does not hold
         let cache_bytes_per_block = tenta_tensor_parallel::residency::rank_block_bytes(
-            whole_block,
+            whole_block - block_keys,
             facts.kv_heads,
             held,
             slice,
-        );
+        ) + block_keys;
         let weight_bytes = model
             .rank_weight_bytes(rank, ranks, split.cut())
             .map_err(|error| refused(error.to_string()))?;
@@ -1275,8 +1337,9 @@ fn card_working_parts(
     // the ids the schedule's step buffers are cut for
     let row_seats = crate::kernels::schedule::step_seats(mode, seats);
     let kind = engine_of(&shape)?;
-    // **A routed-stream model is whole on one card** (ADR-0068): no stage or rank of it is priced
-    if shape.stream.is_some() && (group.is_some() || stage.is_some()) {
+    // **A routed-stream model is whole on one card or a tensor group in one process** (ADR-0068 beside ADR-0049): no
+    // stage of a span by layers is priced
+    if shape.stream.is_some() && stage.is_some() {
         return Err(unanswered(STREAM_SPAN_REFUSAL));
     }
     // **A stage's own recurrent layers** (ABI 56): the per-layer state, window and saved-input
@@ -2051,6 +2114,71 @@ mod tests {
         assert_eq!(
             weights_uploaded(produced.resident_metadata(), R9700_CWSR_SIZE).expect("priced"),
             21_423_587_328
+        );
+    }
+
+    /// **A routed stream's pair is placed from the arena its plan re-lays** (ABI 83): Qwen4-35B-A3B `Q4_K_M`'s ranks hold
+    /// 11,795,693,568 bytes each beside its resident metadata, the figure a rank's ledger held at a served pair's start
+    /// (2026-12-12), where the manifest's cut answered 12,140,322,816 and the host refused the start; its exchange is the
+    /// buffers its rank allocates, no logits rows; asked without the metadata, the group is refused by name. A file that is
+    /// absent is skipped.
+    ///
+    /// **Mutation.** Price the ranks from the manifest whatever the metadata, or the logits rows whatever the head: the
+    /// figure is not the rank's.
+    #[test]
+    fn a_routed_streams_pair_is_placed_from_its_re_laid_arena() {
+        let file = tenta_test_models::path("qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf");
+        let Some(produced) = produced(file) else {
+            return;
+        };
+        let metadata = produced.resident_metadata();
+        let wire = repr(&metadata.shape);
+        let bytes = produced.manifest().encode().expect("the manifest's bytes");
+        let hash = tenta_device::plugin::repr::ContentHashRepr::of(
+            &produced.manifest().content_address().expect("an address"),
+        )
+        .expect("a hash");
+        let query = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(
+            2,
+            (
+                KvBlockBytesRepr::ENCODING_FP16,
+                KvBlockBytesRepr::ENCODING_FP16,
+            ),
+            4,
+            4096,
+            0,
+        );
+        let place = |metadata| {
+            tensor_placement(
+                &wire,
+                (&bytes, hash),
+                metadata,
+                &query,
+                (&[], &crate::kernels::precision::ModelPrecision::EXACT),
+                0,
+                None,
+            )
+        };
+        let answer = place(Some(metadata)).expect("the pair's placement");
+        assert_eq!(
+            answer
+                .iter()
+                .map(|rank| rank.weight_bytes)
+                .collect::<Vec<_>>(),
+            [11_795_693_568, 11_795_693_568]
+        );
+        // **its exchange holds no buffer of logits rows**, since its head does not split: the partial, a peer's two receive
+        // slots and the routed combine's slot of zeros, 256 rows of 2,048 `f32` each, where the upper bound charged the
+        // 64 rows of the vocabulary too and the served pair's `vram_parts` line was 64,225,280 bytes over what a card held
+        assert_eq!(
+            answer
+                .iter()
+                .map(|rank| rank.exchange_bytes)
+                .collect::<Vec<_>>(),
+            [8_388_608, 8_388_608]
+        );
+        assert!(
+            matches!(place(None), Err(AmdPluginRefusal::SpanRefused(why)) if why == STREAM_GROUP_WITHOUT_METADATA)
         );
     }
 
@@ -2911,8 +3039,9 @@ mod tests {
         // the prompt's delta rule over split bfloat16 halves, ADR-0050 amendment of 2026-12-10, and 64 KiB more for the
         // qwen4exp prompt attention's head-rows program, 2026-12-11, and 64 KiB more for the MLX affine column forms,
         // 2026-12-11, and 256 KiB more for the routed engine's share programs and the column copy, OLMoE's split cache)
-        assert_eq!((card.bytes, card.allocations), (1_884_332_032, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_896_996_864, 54));
+        // and 192 KiB more for Qwen4's tensor group's share programs, ADR-0049 amendment of 2026-12-11
+        assert_eq!((card.bytes, card.allocations), (1_884_528_640, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_897_193_472, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -2929,7 +3058,8 @@ mod tests {
                 shape.hidden,
                 shape.vocabulary,
                 2,
-                CHARGE.granule()
+                CHARGE.granule(),
+                true
             ),
             3 * 41_943_040 + 65_011_712,
             "189,399,040 bytes allocated, the logits rows charged in 31 granules"
@@ -3348,8 +3478,8 @@ mod tests {
             .expect("a hash");
             let answer = tensor_placement(
                 &wire,
-                &manifest.encode().expect("the manifest's bytes"),
-                hash,
+                (&manifest.encode().expect("the manifest's bytes"), hash),
+                None,
                 &query,
                 (&[], &crate::kernels::precision::ModelPrecision::EXACT),
                 0,
@@ -3383,8 +3513,8 @@ mod tests {
             if crate::kernels::gemma4::gemma4_fp8_cache_runs(shape) {
                 let asked_fp8 = tensor_placement(
                     &wire,
-                    &manifest.encode().expect("the manifest's bytes"),
-                    hash,
+                    (&manifest.encode().expect("the manifest's bytes"), hash),
+                    None,
                     &fp8,
                     (&[], &crate::kernels::precision::ModelPrecision::EXACT),
                     0,
@@ -4143,7 +4273,8 @@ mod tests {
         // hundred and fifty-six since the qwen4exp prompt attention's head-rows program (2026-12-11), a hundred and
         // fifty-seven since the MLX affine column forms (2026-12-11), a hundred and sixty-one since the routed engine's
         // share programs and the column copy (OLMoE's split cache).
-        assert_eq!(qwen.bytes, 992_780_288);
+        // And a hundred and sixty-four since Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11).
+        assert_eq!(qwen.bytes, 992_976_896);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4159,7 +4290,8 @@ mod tests {
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products, and 64 KiB more for the qwen4exp prompt
         // attention's head-rows program, and 64 KiB more for the MLX affine column forms)
-        assert_eq!(one.bytes, 678_985_728);
+        // (and 192 KiB more for Qwen4's tensor group's share programs)
+        assert_eq!(one.bytes, 679_182_336);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4209,7 +4341,8 @@ mod tests {
         // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
         // group 41), and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11), and 64 KiB
         // more for the MLX affine column forms (2026-12-11).
-        assert_eq!(bielik.bytes, 155_758_592);
+        // and 192 KiB more for Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11)
+        assert_eq!(bielik.bytes, 155_955_200);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4347,7 +4480,8 @@ mod tests {
         // , and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11)
         // , and 64 KiB more for the MLX affine column forms (2026-12-11)
         // , and 256 KiB more for the routed engine's share programs and the column copy (OLMoE's split cache)
-        assert_eq!(one_chunk, 86_036_480);
+        // , and 192 KiB more for Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11)
+        assert_eq!(one_chunk, 86_233_088);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4403,7 +4537,8 @@ mod tests {
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
         // chunk (64 KiB more since the qwen4exp prompt attention's head-rows program, and 64 KiB more since the MLX
         // affine column forms).
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 590_827_520);
+        // (and 192 KiB more since Qwen4's tensor group's share programs)
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_024_128);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

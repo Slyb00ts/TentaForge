@@ -2134,14 +2134,17 @@ impl ExecutionFront {
 
     /// **What every rank of a tensor group of `query.ranks` devices holds of a model of `shape`**
     /// whose manifest `manifest` names, before anything is loaded: the admitted rank answers, in
-    /// rank order, or the refusal. The working set is ABI 14's at the query's pass beside an empty
+    /// rank order, or the refusal, beside the resident metadata the manifest's section names (ABI 83,
+    /// `None` for none). The working set is ABI 14's at the query's pass beside an empty
     /// `plan`, ABI 22's under a nonempty one.
+    #[allow(clippy::too_many_arguments)]
     pub fn tensor_placement(
         &self,
         device: &DeviceFront,
         shape: &crate::plugin::repr::ModelShapeRepr,
         manifest: &[u8],
         manifest_hash: crate::plugin::repr::ContentHashRepr,
+        metadata: Option<(&[u8], crate::plugin::repr::ContentHashRepr)>,
         query: &crate::plugin::repr::TensorPlacementQueryRepr,
         plan: &[crate::plugin::repr::PrecisionRoleRepr],
     ) -> PluginResult<Vec<crate::plugin::repr::TensorPlacementRepr>> {
@@ -2149,7 +2152,15 @@ impl ExecutionFront {
         same_session(&self.session, &device.session, function)?;
         device.check(function)?;
         self.session.call(function, |adapter| {
-            adapter.tensor_placement(device.handle, shape, manifest, manifest_hash, query, plan)
+            adapter.tensor_placement(
+                device.handle,
+                shape,
+                manifest,
+                manifest_hash,
+                metadata,
+                query,
+                plan,
+            )
         })
     }
 

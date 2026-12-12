@@ -2436,13 +2436,21 @@ fn qsa_prompt_attention(rows: QsaPromptRows) -> Vec<Dispatch> {
         .saturating_sub(rows.first)
         .min(rows.count);
     let mut plan = Vec::with_capacity(2);
-    for (program, from, count) in [
-        (Program::AttentionFlashWideQ16Kv2, 0, shallow),
+    // a routed stream's pair reads one key head a card (ADR-0049 amendment of 2026-12-11)
+    let (grouped, head_rows) = if rows.heads_kv == 1 {
         (
+            Program::AttentionFlashWideQ8Kv1,
+            Program::AttentionHeadRowsQ8Kv1,
+        )
+    } else {
+        (
+            Program::AttentionFlashWideQ16Kv2,
             Program::AttentionHeadRowsQ16Kv2,
-            shallow,
-            rows.count - shallow,
-        ),
+        )
+    };
+    for (program, from, count) in [
+        (grouped, 0, shallow),
+        (head_rows, shallow, rows.count - shallow),
     ] {
         if count == 0 {
             continue;
@@ -2463,7 +2471,7 @@ fn qsa_prompt_attention(rows: QsaPromptRows) -> Vec<Dispatch> {
             rows.masks + at * (rows.words * 4) as u64,
         ));
         arguments.push((FLASH_MASK_ARGUMENT + 8, rows.words as u64));
-        let workgroups = if program == Program::AttentionHeadRowsQ16Kv2 {
+        let workgroups = if program == head_rows {
             count.div_ceil(program.query_tile()) * rows.heads_kv
         } else {
             count.div_ceil(16) * rows.heads_q / program.heads_per_workgroup()
@@ -2571,7 +2579,9 @@ fn packed_attention(
         let query = addresses.query;
         let attended = packed.attended + start * query_stride;
         match packed.road {
-            PackedRoad::Flash(Program::AttentionFlashWideQ16Kv2) if packed.masks.is_some() => {
+            PackedRoad::Flash(
+                Program::AttentionFlashWideQ16Kv2 | Program::AttentionFlashWideQ8Kv1,
+            ) if packed.masks.is_some() => {
                 let (masks, words) = packed.masks.unwrap_or_default();
                 plan.extend(qsa_prompt_attention(QsaPromptRows {
                     output: attended,
@@ -5668,12 +5678,19 @@ fn indexed_keys(stream: Option<&tenta_schedule::stream::StreamParts>) -> bool {
     stream.is_some_and(|stream| stream.layers.iter().any(|layer| layer.index.is_some()))
 }
 
-/// The key pool's row of `cache`, the indexed row where the layers carry an indexer.
-const fn key_row_of(cache: RecurrentCache, indexed: bool) -> CacheRow {
-    if indexed {
-        CacheRow::HalfIndexed
-    } else {
-        cache.key_row()
+/// **Why a routed stream's group is refused where its attention would stay whole** (the owner's rule of 2026-12-11,
+/// ADR-0049 amendment of 2026-12-11): the cut's sentence, which the placement and the group's admission give too, so
+/// the host never plans a group the cut refuses.
+pub(crate) const STREAM_WHOLE_ATTENTION_REFUSAL: &str = "a routed stream's tensor group caches one key head a card: \
+     this group, cache or diagnostic keeps the attention whole, which no card of a group holds";
+
+/// The key pool's row of `cache`, the indexed row where the layers carry an indexer: a whole card's row of two key
+/// heads, or a tensor group's card's row of one (`row`, the elements a position of the card's cache holds).
+const fn key_row_of(cache: RecurrentCache, indexed: bool, row: usize) -> CacheRow {
+    match (indexed, row) {
+        (true, 256) => CacheRow::HalfIndexedKv1,
+        (true, _) => CacheRow::HalfIndexed,
+        (false, _) => cache.key_row(),
     }
 }
 
@@ -5719,6 +5736,12 @@ struct StreamFeedPlanes<'a> {
     layer: [&'a Plane; 3],
     experts: [u64; 3],
     shared: [u64; 3],
+    /// Where the combine writes `shared + routed`: the stream's `hidden` on one card, a tensor group's partial on
+    /// a rank (summed into `hidden` by the group's all-reduce, `TensorStep::stream_sum`).
+    combine: u64,
+    /// Whether a step of a few rows reads each pair's planes with the one-row walk (one card); a rank's shares run
+    /// the tile, as a routed group's do.
+    pair_tiles: bool,
 }
 
 /// **What [`ScheduleEngine::take_state_page`] answered**: the seat holds its slot, or why it was
@@ -5759,7 +5782,8 @@ pub(crate) use state_pages::SharedRecords;
 pub(crate) use state_records::{ZERO_SEED_BYTES, zero_fill};
 pub(crate) use stream_layer::{CutLoad, cut_working_bytes, stream_rows, stream_working_bytes};
 pub(crate) use tensor::draft_split_fits;
-pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes};
+pub(crate) use tensor::shard_model;
+pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes, head_splits};
 mod export_phases;
 mod kv_budget;
 pub(crate) mod kv_stage;
@@ -6619,6 +6643,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::QsaIndexPrep
         | Program::AttentionWideIndexed
         | Program::KvAppendBatched512Indexed
+        | Program::AttentionWideIndexedKv1
+        | Program::KvAppendBatched256Indexed
         | Program::QsaIndexScores
         | Program::QsaIndexSelect
         | Program::MoeGatherHalf
@@ -6628,6 +6654,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::StreamPleConv
         | Program::AttentionFlashWideQ16Kv2
         | Program::AttentionHeadRowsQ16Kv2
+        | Program::AttentionFlashWideQ8Kv1
+        | Program::AttentionHeadRowsQ8Kv1
         | Program::MoeCombine
         | Program::AttentionFlashWideH12
         | Program::AttentionFlashWideQ8
@@ -7547,7 +7575,8 @@ fn grid_prompt(query_heads: usize) -> io::Result<Program> {
 
 /// **The prompt attention program over one card's share of the query heads** (TF-P02-095 S13 for
 /// the pair, ADR-0049 slice S24-7): the twenty-four-head program's body emitted at the share's
-/// geometry — twelve heads over two key heads, or six over one. A share no program is emitted for
+/// geometry — twelve heads over two key heads, or six over one, and Qwen4-35B-A3B's eight over one. A share no
+/// program is emitted for
 /// is refused by name (the residency rule admits none, so a defect).
 ///
 /// The routed engine's (OLMoE's split cache) are its own heads of 128 at four or eight key heads.
@@ -7555,13 +7584,15 @@ fn share_prompt(attention: AttentionGeometry, query_heads: usize) -> io::Result<
     match (attention.routed(), query_heads) {
         (false, 12) => Ok(Program::AttentionFlashWideH12),
         (false, 6) => Ok(Program::AttentionFlashWideH6),
+        // a Qwen4-35B-A3B card's key head (ADR-0049 amendment of 2026-12-11)
+        (false, 8) => Ok(Program::AttentionFlashWideQ8Kv1),
         (true, 8) => Ok(Program::AttentionFlashMha128H8),
         (true, 4) => Ok(Program::AttentionFlashMha128H4),
         (routed, other) => Err(refused(
             io::ErrorKind::Unsupported,
             format!(
                 "a card attends {other} query heads of a split attention and the split prompt \
-                 programs are emitted for six and twelve (four and eight routed; routed: {routed})"
+                 programs are emitted for six, eight and twelve (four and eight routed; routed: {routed})"
             ),
         )),
     }
@@ -7605,11 +7636,15 @@ fn attention_places_of(
     one_kv_head: bool,
     ranks: usize,
 ) -> io::Result<Option<Vec<tenta_tensor_parallel::partition::AttentionPlace>>> {
-    // the gated heads of 256 (Qwen 3.5 and 3.8), or the routed engine's heads of 128 over a half-precision cache (OLMoE:
-    // its query and key normed over the whole projection, then each card's own heads compact)
+    // the hybrid's gated heads of 256 at six query heads a key head, or Qwen4-35B-A3B's at eight (ADR-0049 amendment of
+    // 2026-12-11), or the routed engine's heads of 128 over a half-precision cache (OLMoE: its query and key normed over
+    // the whole projection, then each card's own heads compact)
     let runs = (attention.gated()
         && form.head_norms
-        && attention.prompt(RecurrentCache::Half) == Program::AttentionFlashWide)
+        && matches!(
+            attention.prompt(RecurrentCache::Half),
+            Program::AttentionFlashWide | Program::AttentionFlashWideQ16Kv2
+        ))
         || (attention.routed() && cache == RecurrentCache::Half);
     if !runs {
         return Ok(None);
@@ -10803,7 +10838,6 @@ impl ScheduleEngine {
                 "the sparse attention's cache is half precision, its keys' blocks a row of block keys longer",
             ));
         }
-        let key_row = key_row_of(cache, indexed);
         if indexed && stream_layer::IndexLayout::words(context).is_none() {
             return Err(refused(
                 io::ErrorKind::Unsupported,
@@ -10914,11 +10948,13 @@ impl ScheduleEngine {
                         })
                     })
             });
-            if !all_routed || attention.routed() || stage.is_some() || !shared_fits || !gates_follow
-            {
+            // a stage of it is a tensor group's rank, every layer (ADR-0049 amendment of 2026-12-11), never a span's
+            let span_stage = stage.as_ref().is_some_and(|cut| cut.tensor.is_none());
+            if !all_routed || attention.routed() || span_stage || !shared_fits || !gates_follow {
                 return Err(refused(
                     io::ErrorKind::InvalidData,
-                    "a routed-stream model's layers are all routed, beside the hybrid's attention, on one card",
+                    "a routed-stream model's layers are all routed, beside the hybrid's attention, on one card or \
+                     every card of a tensor group",
                 ));
             }
         } else if attention.routed() != all_routed
@@ -11090,6 +11126,14 @@ impl ScheduleEngine {
             .and_then(|places| places.into_iter().nth(group.rank())),
             None => None,
         };
+        // **a routed stream's group splits its cache by key heads, or does not serve** (the owner's rule of 2026-12-11,
+        // ADR-0049 amendment of 2026-12-11): no card holds every key head's cache
+        if group.is_some() && indexed && attention_place.is_none() {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                STREAM_WHOLE_ATTENTION_REFUSAL,
+            ));
+        }
         let cache_split = attention_place.is_some();
         let held_key_heads = attention_place
             .as_ref()
@@ -11108,6 +11152,8 @@ impl ScheduleEngine {
             )?;
         }
         let held_row = held_key_heads * shape.head_dim;
+        // a tensor group's card of the sparse attention holds its key head's row and every block key
+        let key_row = key_row_of(cache, indexed, held_row);
         // **A region is a seat, and a layer is a buffer.** It was the other way round until
         // `TF-P02-055` step four: one allocation held every attention layer and the region
         // dimension was spent on layers, which is why this engine could hold exactly one request —
@@ -11300,6 +11346,7 @@ impl ScheduleEngine {
                 &recurrence,
                 group,
                 residency_cut(attention_place.as_ref()),
+                stream.as_deref(),
             )?),
             (window, _) => window,
         };
@@ -11351,7 +11398,10 @@ impl ScheduleEngine {
             // S13; ADR-0049 S24-7): two key heads of 256 on a pair's card, one or two on a larger
             // group's
             match held_row {
+                // a Qwen4-35B-A3B card's key head beside every block key (ADR-0049 amendment of 2026-12-11)
+                256 if indexed_keys(stream.as_deref()) => Program::KvAppendBatched256Indexed,
                 256 => Program::KvAppendBatched256,
+                512 if indexed_keys(stream.as_deref()) => Program::KvAppendBatched512Indexed,
                 512 => Program::KvAppendBatched512,
                 // a grid card of a key-head group of every key head (ADR-0049 S24-8)
                 1024 => Program::KvAppendBatched,
@@ -11613,16 +11663,25 @@ impl ScheduleEngine {
                     budget,
                     range_layers(attention_layers, budget_range_layers),
                     [
-                        key_row_of(cache, indexed_keys(stream.as_deref())).bytes(a_block) as u64,
+                        key_row_of(
+                            cache,
+                            indexed_keys(stream.as_deref()),
+                            geometry.row_elements(),
+                        )
+                        .bytes(a_block) as u64,
                         cache.value_row().bytes(a_block) as u64,
                     ],
-                    whole_blocks.min(tenta_pool_runtime::BlockOffset::Bits32.addressable_blocks(
-                        &[
-                            key_row_of(cache, indexed_keys(stream.as_deref())).bytes(a_block)
-                                as u64,
+                    whole_blocks.min(
+                        tenta_pool_runtime::BlockOffset::Bits32.addressable_blocks(&[
+                            key_row_of(
+                                cache,
+                                indexed_keys(stream.as_deref()),
+                                geometry.row_elements(),
+                            )
+                            .bytes(a_block) as u64,
                             cache.value_row().bytes(a_block) as u64,
-                        ],
-                    )),
+                        ]),
+                    ),
                 );
                 crate::kernels::chunk::KvPoolSize::Positions(
                     blocks * crate::kernels::chunk::KV_BLOCK_POSITIONS,
@@ -11650,7 +11709,11 @@ impl ScheduleEngine {
         // eight-bit value block is 16 384. These were spelled inline at the two `allocate_cache`
         // calls and nowhere else, so the split had no way to know the pair it was splitting.
         let (key_row, value_row) = (
-            key_row_of(cache, indexed_keys(stream.as_deref())),
+            key_row_of(
+                cache,
+                indexed_keys(stream.as_deref()),
+                geometry.row_elements(),
+            ),
             cache.value_row(),
         );
         // **A grid card cuts its own slice's pool** (ADR-0049 S24-8): it holds every `s`-th block of
@@ -13518,6 +13581,21 @@ impl ScheduleEngine {
         &mut self,
         rows: tenta_device::plugin::repr::StepSideRows,
     ) -> io::Result<()> {
+        self.admit_side_rows(&rows)?;
+        self.side_rows = Some(rows);
+        Ok(())
+    }
+
+    /// **Whether [`Self::stage_side_rows`] takes `rows`**, nothing staged: a tensor group admits them on every rank
+    /// before it stages them on any.
+    ///
+    /// # Errors
+    ///
+    /// An engine without a routed stream, or rows of another count or size than the table's.
+    pub fn admit_side_rows(
+        &self,
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> io::Result<()> {
         let Some(stream) = self.stream.as_deref() else {
             return Err(refused(
                 io::ErrorKind::Unsupported,
@@ -13539,7 +13617,6 @@ impl ScheduleEngine {
                 ),
             ));
         }
-        self.side_rows = Some(rows);
         Ok(())
     }
 
@@ -13964,13 +14041,13 @@ impl ScheduleEngine {
                     partials: scratch.at(scratch.layout.route_partials),
                 }),
                 normed: self.working.core.normed.va(),
-                hidden: self.working.core.hidden.va(),
+                hidden: at.combine,
                 // `gated + routed` into `hidden`: `(+0 + routed) + gated` bit for bit (`stream_layer::shared_gate`)
                 residual: Some(self.working.core.projected.va()),
                 // the read's mix wrote one row's flat half beside its `f32` row
                 flat_half: (count == 1).then(|| self.working.core.half_hidden.va()),
                 // a step of a few rows reads each pair's planes with the one-row walk
-                pair_tiles: true,
+                pair_tiles: at.pair_tiles,
                 router: self.vector_va + routed.router * 4,
                 planes: at.experts,
             },
@@ -15110,7 +15187,11 @@ impl ScheduleEngine {
 
     /// **The key pool's row**: the cache's, or the sparse attention's indexed row (ADR-0068 §9).
     fn key_row(&self) -> CacheRow {
-        key_row_of(self.cache, indexed_keys(self.stream.as_deref()))
+        key_row_of(
+            self.cache,
+            indexed_keys(self.stream.as_deref()),
+            self.geometry.row_elements(),
+        )
     }
 
     /// How many seats this session's cache was cut for.
@@ -17147,6 +17228,13 @@ impl ScheduleEngine {
         let rows = streams.len();
         // a tensor group chains on a connected pair in one process alone, over the exact exchange
         if self.tensor.is_some() {
+            // **a routed stream's group steps unchained** (ADR-0068 beside ADR-0049): its chained round would read its
+            // picks on the card and its side rows staged behind it on every rank, which no rank's pass waits for yet
+            if self.stream.is_some() {
+                return Some(
+                    "a routed stream's tensor group chains no greedy step in this version",
+                );
+            }
             if let Some(reason) = self.tensor_chain_refusal() {
                 return Some(reason);
             }
@@ -21320,7 +21408,7 @@ impl ScheduleEngine {
                                 shape.hidden,
                                 attention_index,
                             ),
-                            block_bytes: CacheRow::HalfIndexed.bytes(KV_BLOCK_POSITIONS * cache_row)
+                            block_bytes: self.key_row().bytes(KV_BLOCK_POSITIONS * cache_row)
                                 as u32,
                             block_keys_at: (KV_BLOCK_POSITIONS * cache_row * 2) as u32,
                         },
@@ -21352,7 +21440,7 @@ impl ScheduleEngine {
                     .filter(|_| indexed);
                 // the masks are read by the whole card's half-precision readers alone
                 if masks.is_some()
-                    && (split_attention.is_some()
+                    && ((split_attention.is_some() && !(heads_kv == 1 && heads_q == 8))
                         || self.vector_attention
                         || self.attention.prompt(self.cache) != Program::AttentionFlashWideQ16Kv2)
                 {
@@ -21803,8 +21891,11 @@ impl ScheduleEngine {
                             };
                             // **a sparse prompt's deep rows walk their own selections** (ADR-0068 §9): the
                             // chunk cut at the head-rows program's first position, the same bits
-                            if program == Program::AttentionFlashWideQ16Kv2
-                                && grid_heads.is_none()
+                            if matches!(
+                                program,
+                                Program::AttentionFlashWideQ16Kv2
+                                    | Program::AttentionFlashWideQ8Kv1
+                            ) && grid_heads.is_none()
                                 && let Some((masks, words)) = masks
                             {
                                 plan.extend(qsa_prompt_attention(QsaPromptRows {
@@ -21944,6 +22035,9 @@ impl ScheduleEngine {
                             let mut attention = Dispatch {
                                 program: if grid_heads.is_some() {
                                     Program::AttentionWideGrid
+                                } else if indexed && heads_kv == 1 {
+                                    // a tensor group's card of one key head (ADR-0049 amendment of 2026-12-11)
+                                    Program::AttentionWideIndexedKv1
                                 } else if indexed {
                                     Program::AttentionWideIndexed
                                 } else {
@@ -22946,9 +23040,22 @@ impl ScheduleEngine {
                 }
                 fused = fuses_residual(&plane, count);
                 match (tensor.as_mut(), split) {
-                    (Some(step), Some(shard)) if !fused => {
+                    (Some(step), Some(shard)) if !fused || streamed.is_some() => {
                         // this card's heads' columns of the contraction, all-reduced
                         reached_card = true;
+                        // **a stream layer's mixer output stands alone in `hidden`** (the stream write reads it): the
+                        // row the last block's output stood in is cleared, the residual the group's partials add to
+                        if streamed.is_some() {
+                            if let Err(error) = step.clear_from_zeros(
+                                &mut plan,
+                                work.core.hidden.va(),
+                                count * shape.hidden * 4,
+                            ) {
+                                settle_folds(&mut self.state_positions, &folds, false);
+                                return Err(error);
+                            }
+                            mixer_y = (work.core.hidden.va(), 1);
+                        }
                         if let Err(error) = step.mixer_out(
                             &mut self.runner,
                             &mut plan,
@@ -23035,26 +23142,64 @@ impl ScheduleEngine {
                 layer.routed.as_ref(),
                 work.routed.as_ref(),
             ) {
-                let shared_planes = parts.shared;
-                let mut bases = [0_u64; 3];
-                for (base, plane) in bases.iter_mut().zip(&shared_planes) {
-                    *base = base_of!(plane);
-                }
-                let planes = [
-                    base_of!(&layer.ffn_gate) + layer.ffn_gate.offset,
-                    base_of!(&layer.ffn_up) + layer.ffn_up.offset,
-                    base_of!(&layer.ffn_down) + layer.ffn_down.offset,
-                ];
+                // **a tensor group's rank runs its shares** (ADR-0068 beside ADR-0049): its width of every expert and
+                // of the shared expert, each an address of its own read from a base of zero, its combine writing its
+                // partial, which the group sums into `hidden` below
+                let shares = match tensor.as_ref() {
+                    Some(step) => match step.stream_shares(index) {
+                        Some((experts, route, shared)) => {
+                            Some((experts, route, shared, step.stream_partial()))
+                        }
+                        None => {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "a routed stream layer whose group shard holds no routed or shared share",
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                let (ffn, routed, parts, bases, planes, combine) = match shares {
+                    Some((experts, route, shared, partial)) => (
+                        experts,
+                        route,
+                        tenta_schedule::stream::StreamLayerParts { shared, ..*parts },
+                        [0_u64; 3],
+                        [experts[0].offset, experts[1].offset, experts[2].offset],
+                        partial,
+                    ),
+                    None => {
+                        let mut bases = [0_u64; 3];
+                        for (base, plane) in bases.iter_mut().zip(&parts.shared) {
+                            *base = base_of!(plane);
+                        }
+                        (
+                            [layer.ffn_gate, layer.ffn_up, layer.ffn_down],
+                            *routed,
+                            *parts,
+                            bases,
+                            [
+                                base_of!(&layer.ffn_gate) + layer.ffn_gate.offset,
+                                base_of!(&layer.ffn_up) + layer.ffn_up.offset,
+                                base_of!(&layer.ffn_down) + layer.ffn_down.offset,
+                            ],
+                            work.core.hidden.va(),
+                        )
+                    }
+                };
                 let feed = self.stream_feed_plan(
                     index,
-                    parts,
+                    &parts,
                     mixer_y,
-                    routed,
+                    &routed,
                     buffers.addresses(),
                     StreamFeedPlanes {
-                        layer: [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down],
+                        layer: [&ffn[0], &ffn[1], &ffn[2]],
                         experts: planes,
                         shared: bases,
+                        combine,
+                        pair_tiles: tensor.is_none(),
                     },
                     count,
                     // **A batched step of up to eight requests routes its real rows alone**: the pass is padded to
@@ -23062,8 +23207,9 @@ impl ScheduleEngine {
                     // took the sixteen-row tile road; its real rows run a pair a tile over the one-row products,
                     // whose bits are the tile's. The padding's rows keep the stream read's mix, which no seat's
                     // state, cache or answer reads (a step's stateful stages walk its seats alone).
+                    // (a rank's shares run the pass's tile, as a routed group's do)
                     match pass.steps() {
-                        Some(_) if real <= routed::PAIR_ROWS => real,
+                        Some(_) if real <= routed::PAIR_ROWS && tensor.is_none() => real,
                         _ => count,
                     },
                 );
@@ -23071,6 +23217,20 @@ impl ScheduleEngine {
                     Ok((feed, write)) => {
                         plan.extend(feed);
                         pending_write = Some(write);
+                        if let Some(step) = tensor.as_mut() {
+                            reached_card = true;
+                            if let Err(error) = step.stream_sum(
+                                &mut self.runner,
+                                &mut plan,
+                                index,
+                                (work.core.hidden.va(), shape.hidden),
+                                count,
+                                real,
+                            ) {
+                                settle_folds(&mut self.state_positions, &folds, false);
+                                return Err(error);
+                            }
+                        }
                     }
                     Err(error) => {
                         if reached_card {
@@ -23888,8 +24048,14 @@ impl ScheduleEngine {
             self.pass_cut = None;
         }
         // (the shared drafter's seats count their idle passes as the hybrid drafter's do, a cut pass at its last segment)
-        if self.shared_drafter.is_some() && submitted.is_ok() && !cutting && encode.is_none() {
-            self.shared_drafter_note_pass(pass, real);
+        if !cutting && encode.is_none() {
+            // its append's contexts move only now that the pass ran (`Gemma4Drafter::settle_pass_append`)
+            if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+                drafter.settle_pass_append(submitted.is_ok());
+            }
+            if self.shared_drafter.is_some() && submitted.is_ok() {
+                self.shared_drafter_note_pass(pass, real);
+            }
         }
         if let Some(drafter) = self.drafter.as_deref_mut() {
             if submitted.is_ok() {
@@ -28307,12 +28473,13 @@ pub(crate) mod tests {
         // gather writes it sends a remote rank and the three the gate that stores both gathers makes,
         // one token's row, a flat pass's rows and a batched step's tile (ABI 25, S24-13a; TF-P02-104
         // dispatch lever E and the flat rows), and an FP8 product of a flushed segment no scratch region
-        // holds (TF-P02-139), and a routed group's feed-forward exchange (ADR-0049 amendment of 2026-12-07).
+        // holds (TF-P02-139), and a routed group's feed-forward exchange (ADR-0049 amendment of 2026-12-07), and a
+        // routed stream group's cleared mixer row and its feed-forward's sum (ADR-0068 beside ADR-0049).
         assert_eq!(
             squeezed
                 .matches(&format!("{settle}returnErr(error);"))
                 .count(),
-            13,
+            15,
             "the failed flush and the failed exchanges settle unconditionally"
         );
         // and a grid slice with no buffers or gate rows (S24-8), refused by name under the guard, and a
@@ -28324,14 +28491,15 @@ pub(crate) mod tests {
         // amendment of 2026-12-07), and a routed stream's three guarded refusals above (ADR-0068), and the
         // sparse attention's four (no indexer buffers, masks off the whole card's readers, an image's packed
         // inputs under masks, a staged seat past the dense rows; ADR-0068 §9), and a step planned ahead on a
-        // road it cannot be kept for (`prebuild_chained`)
-        assert_eq!(squeezed.matches(settle).count(), 44);
+        // road it cannot be kept for (`prebuild_chained`), and a routed stream group's layer with no share
+        // (ADR-0068 beside ADR-0049)
+        assert_eq!(squeezed.matches(settle).count(), 47);
         // And the flag the guarded refusals read is raised before the flush is handed to the queue.
         assert!(
             squeezed.contains("ifself.weights.needs_flush(index){reached_card=true;"),
             "a flush reaches the card without raising `reached_card`"
         );
-        assert_eq!(squeezed.matches("returnErr(").count(), 44);
+        assert_eq!(squeezed.matches("returnErr(").count(), 47);
     }
 
     /// **The folded figures move at the submission and nowhere before it.**
@@ -36263,5 +36431,33 @@ mod qsa_prompt_attention_tests {
             past[0].arguments,
             grouped(rows(QSA_HEAD_ROWS_FROM, 256), 0, 256)
         );
+    }
+
+    /// **A routed stream's pair cuts its chunk at the same row onto the share programs** (ADR-0049 amendment of
+    /// 2026-12-11): a card's eight query heads over its one key head run `AttentionFlashWideQ8Kv1` before the cut (a
+    /// tile of sixteen rows one workgroup of its eight heads) and `AttentionHeadRowsQ8Kv1` from it (a token pair one
+    /// workgroup), with the arguments the whole programs read, the query and output rows a card's eight heads wide.
+    ///
+    /// **Mutation caught:** the whole programs chosen for one key head, or the head rows' workgroups counted by the
+    /// whole programs' two key heads.
+    #[test]
+    fn a_pairs_chunk_straddling_the_cut_runs_the_share_programs() {
+        let share = |first: usize| QsaPromptRows {
+            row_bytes: (8 * 256 * 4) as u64,
+            heads_q: 8,
+            heads_kv: 1,
+            keys: 0x60_0000 + 512,
+            values: 0x70_0000 + 512,
+            ..rows(first, 256)
+        };
+        let chunk = share(QSA_HEAD_ROWS_FROM - 96);
+        let plan = qsa_prompt_attention(chunk);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].program, Program::AttentionFlashWideQ8Kv1);
+        assert_eq!(plan[0].arguments, grouped(chunk, 0, 96));
+        assert_eq!(plan[0].workgroups, 96_u32.div_ceil(16));
+        assert_eq!(plan[1].program, Program::AttentionHeadRowsQ8Kv1);
+        assert_eq!(plan[1].arguments, grouped(chunk, 96, 160));
+        assert_eq!(plan[1].workgroups, 160 / 2);
     }
 }

@@ -1213,7 +1213,9 @@ api_table! {
     /// Group 23's `get_stage_ledger` answers rank `r`'s ledger as stage `r`.
     ///
     /// `get_tensor_placement` answers, before any load, what every rank of a group of
-    /// `query.ranks` cards holds of a model of `shape` whose manifest `manifest` names: one
+    /// `query.ranks` cards holds of a model of `shape` whose manifest `manifest` names, beside the
+    /// resident metadata that manifest's section names (ABI 83, [`ArtifactRepr::NULL`] for none, held
+    /// as the working-set words hold it, ABI 58): one
     /// [`TensorPlacementRepr`] a rank, in rank order, and the count. Beside an empty plan the
     /// working set is ABI 14's at the query's pass; beside a nonempty one it is ABI 22's under the
     /// plan, and the query's pass is zero (a backend without group 24 refuses a plan `UNSUPPORTED`).
@@ -1224,7 +1226,7 @@ api_table! {
     /// them, and the count: nothing for a model that is not a tensor group.
     TensorSpanApi, "TensorSpanApi", FunctionGroup::TensorSpan, {
         span_tensor: extern "C" fn(ModelLoadHandle, *const ModelLoadContextRepr, SliceRepr<TensorRankRepr>) -> Status => GroupFunction::SpanTensor,
-        get_tensor_placement: extern "C" fn(DeviceHandle, *const ModelShapeRepr, *const ArtifactRepr, *const TensorPlacementQueryRepr, SliceRepr<PrecisionRoleRepr>, MutSliceRepr<TensorPlacementRepr>, *mut u64) -> Status => GroupFunction::GetTensorPlacement,
+        get_tensor_placement: extern "C" fn(DeviceHandle, *const ModelShapeRepr, *const ArtifactRepr, *const ArtifactRepr, *const TensorPlacementQueryRepr, SliceRepr<PrecisionRoleRepr>, MutSliceRepr<TensorPlacementRepr>, *mut u64) -> Status => GroupFunction::GetTensorPlacement,
         get_tensor_links: extern "C" fn(*const SeatContextRepr, MutSliceRepr<TensorLinkRepr>, *mut u64) -> Status => GroupFunction::GetTensorLinks,
     }
 }

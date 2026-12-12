@@ -7480,11 +7480,14 @@ extern "C" fn join_tensor_group(
 
 /// **ABI 23 `get_tensor_placement`**: [`fixture_tensor_placement`] for every rank of the asked
 /// group, its working set the fixture's own working-set word's answer (group 18's beside an empty
-/// plan, group 24's under a nonempty one).
+/// plan, group 24's under a nonempty one). The resident metadata beside the manifest (ABI 83) is held to its address and
+/// the manifest's section as the working-set words hold it, and passed to the working-set word it asks.
+#[allow(clippy::too_many_arguments)]
 extern "C" fn get_tensor_placement(
     device: DeviceHandle,
     shape: *const crate::plugin::repr::ModelShapeRepr,
     manifest: *const ArtifactRepr,
+    metadata: *const ArtifactRepr,
     query: *const crate::plugin::repr::TensorPlacementQueryRepr,
     plan: SliceRepr<crate::plugin::repr::PrecisionRoleRepr>,
     out: MutSliceRepr<crate::plugin::repr::TensorPlacementRepr>,
@@ -7507,8 +7510,21 @@ extern "C" fn get_tensor_placement(
         let Ok(artifact) = ffi::read_in_within_call(function, manifest) else {
             return Status::INVALID;
         };
-        if ffi::read_artifact_bytes(function, &artifact).map_or(true, <[u8]>::is_empty) {
+        let Ok(resident) = ffi::read_in_within_call(function, metadata) else {
             return Status::INVALID;
+        };
+        match ffi::read_working_set_artifacts(function, &artifact, &resident) {
+            Ok(Some((manifest, named))) => {
+                if manifest.is_empty()
+                    || named.is_some_and(|(metadata, address)| {
+                        tenta_execution_artifact::metadata_named_by(manifest, (metadata, &address))
+                            .is_err()
+                    })
+                {
+                    return Status::INVALID;
+                }
+            }
+            _ => return Status::INVALID,
         }
         if admitted.admit_for(function).is_err() || asked.admit(plan.len != 0).is_err() {
             return Status::INVALID;
@@ -7528,7 +7544,7 @@ extern "C" fn get_tensor_placement(
                 device,
                 shape,
                 manifest,
-                &ArtifactRepr::NULL,
+                metadata,
                 asked.seats,
                 asked.positions,
                 plan,

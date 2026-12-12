@@ -5,7 +5,10 @@
 //              over two key heads, eight to a key head, at a compact cache row of 512 whose key blocks carry a row of
 //              block keys, dense and under the sparse attention's masks, against a binary64 host softmax over random
 //              data, each row's bits alone against the same row inside a pass of 2, 8 and 32 rows, and the head-rows
-//              program's every row against the grouped program's bits.
+//              program's every row against the grouped program's bits; and the twins over one rank's key head of a
+//              tensor group (`AttentionFlashWideQ8Kv1`, `AttentionHeadRowsQ8Kv1`, `AttentionWideIndexedKv1`,
+//              `KvAppendBatched256Indexed`) over that key head's own cache of 256-wide rows and 18-row key blocks
+//              against the whole programs, head for head.
 // Example: cargo test -p tenta-backend-amd --features amd --lib qwen4_attention -- --ignored --nocapture
 // =============================================================================
 
@@ -979,4 +982,439 @@ fn the_qwen4_head_rows_prompt_attention_answers_the_grouped_programs_bits_under_
             "chunk {first}+{count}: the head rows differ from the grouped program"
         );
     }
+}
+
+/// A tensor group's card's key block (ADR-0049 amendment of 2026-12-11): sixteen rows of one key head's 256, then the two
+/// rows its four block keys of 128 take.
+const SHARE_KEY_BLOCK_ROWS: usize = 18;
+
+/// **Key head `key_head`'s share of [`paged`]'s cache**: the same positions behind the same table, a row of that key
+/// head's 256 elements, a block `rows` rows of which every row past its sixteen is the NaN of the block keys' rows.
+fn share_paged(
+    table: &[u32],
+    positions: usize,
+    rows: usize,
+    key_head: usize,
+    value: impl Fn(usize, usize) -> f32,
+) -> Vec<u8> {
+    let mut cache = vec![0_u16; table.len() * rows * HEAD];
+    for block in 0..table.len() {
+        for row in BLOCK..rows {
+            let at = (block * rows + row) * HEAD;
+            cache[at..at + HEAD].fill(BLOCK_KEY_ROW_BITS);
+        }
+    }
+    for position in 0..positions {
+        let at = (table[position / BLOCK] as usize * rows + position % BLOCK) * HEAD;
+        for element in 0..HEAD {
+            cache[at + element] = half_bits(value(position, key_head * HEAD + element));
+        }
+    }
+    cache.iter().flat_map(|half| half.to_le_bytes()).collect()
+}
+
+/// [`cache_in`]'s cache as key head `key_head`'s card of a pair caches it: the same table, a row of 256, key blocks of
+/// eighteen rows.
+fn share_cache_in(
+    runner: &DispatchRunner,
+    positions: usize,
+    blocks: usize,
+    key_head: usize,
+) -> Cache {
+    let table = reversed_table(blocks);
+    Cache {
+        keys: upload(
+            runner,
+            &share_paged(&table, positions, SHARE_KEY_BLOCK_ROWS, key_head, key),
+        ),
+        values: upload(
+            runner,
+            &share_paged(&table, positions, BLOCK, key_head, value),
+        ),
+        table: upload(runner, &table_bytes(&table)),
+    }
+}
+
+/// The eight query heads of key head `key_head` of the query at `position`, element `element` of them.
+fn share_query(key_head: usize, position: usize, element: usize) -> f32 {
+    query(position, key_head * GROUP * HEAD + element)
+}
+
+/// `program`, one of the two share programs, over the chunk of `count` queries from `first` of key head `key_head`'s
+/// eight query heads over that key head's card's cache `cache`, its answer row-major (`count x 2,048`).
+fn attend_share(
+    runner: &mut DispatchRunner,
+    program: Program,
+    cache: &Cache,
+    key_head: usize,
+    first: usize,
+    count: usize,
+    mask: Option<MaskRows>,
+) -> Vec<f32> {
+    const SHARE_ROW: usize = GROUP * HEAD;
+    let queries: Vec<f32> = (0..count * SHARE_ROW)
+        .map(|index| share_query(key_head, first + index / SHARE_ROW, index % SHARE_ROW))
+        .collect();
+    let input = upload(runner, &floats(&queries));
+    let output = upload(runner, &vec![0xff; count * SHARE_ROW * 4]);
+    let masks: Vec<u32> = mask.map_or_else(Vec::new, |(words, row_of)| {
+        (0..count)
+            .flat_map(|row| row_of(first + row, words))
+            .collect()
+    });
+    let masks_buffer = upload(runner, &words_bytes(&masks));
+    let mut dispatch = prompt_dispatch(
+        program,
+        output.va(),
+        input.va(),
+        cache,
+        first,
+        count,
+        mask.map(|(words, _)| (masks_buffer.va(), words)),
+        false,
+    );
+    // one key head: the head-rows program a token pair a workgroup, the grouped program one tile of its eight heads
+    dispatch.workgroups = if program == Program::AttentionHeadRowsQ8Kv1 {
+        count.div_ceil(program.query_tile())
+    } else {
+        count.div_ceil(16) * GROUP / program.heads_per_workgroup()
+    } as u32;
+    runner
+        .submit(&[dispatch])
+        .expect("the share's prompt attention runs");
+    output.read_f32(0, count * SHARE_ROW).expect("read")
+}
+
+/// **A card's key head answers the whole programs' bits, head for head** (ADR-0049 amendment of 2026-12-11): over 5,000
+/// positions behind a reversed table, chunks of one row at 4,100, of 37 from 4,000, of 64 from 0, of 100 from 300 and of
+/// 256 from 4,700, with no mask and under [`sparse_row`]'s, [`mask_row`]'s and [`drifting_row`]'s masks, each key head's
+/// `AttentionFlashWideQ8Kv1` and `AttentionHeadRowsQ8Kv1` over that key head's own cache (a row of 256, key blocks of
+/// eighteen rows whose two rows of block keys are NaN) and its eight query heads answer every row's 2,048 bits of
+/// `AttentionFlashWideQ16Kv2` and `AttentionHeadRowsQ16Kv2` over the whole cache for those heads.
+///
+/// **Mutation caught:** the head-rows share's wave placed by the whole program's two key heads (token pair `g / 2`):
+/// 69,632 values of the 37-row chunk from 4,000 differ; and the share's key block strided as one card's seventeen rows
+/// of 512.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_share_prompt_attention_answers_the_whole_programs_bits_head_for_head() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let positions: usize = 5_000;
+    let blocks = positions.div_ceil(BLOCK) + 1;
+    let whole = cache_in(&runner, positions, blocks);
+    let shares: Vec<Cache> = (0..KV_HEADS)
+        .map(|key_head| share_cache_in(&runner, positions, blocks, key_head))
+        .collect();
+    let words = (positions / 4).div_ceil(32);
+    let sparse: fn(usize, usize) -> Vec<u32> = sparse_row;
+    let random: fn(usize, usize) -> Vec<u32> = mask_row;
+    let drifting: fn(usize, usize) -> Vec<u32> = drifting_row;
+    let masks: [(&str, Option<MaskRows>); 4] = [
+        ("none", None),
+        ("sparse", Some((words, sparse))),
+        ("random", Some((words, random))),
+        ("drifting", Some((words, drifting))),
+    ];
+    for (first, count) in [(4_100, 1), (4_000, 37), (0, 64), (300, 100), (4_700, 256)] {
+        for (name, mask) in masks {
+            for (whole_program, share_program) in [
+                (
+                    Program::AttentionFlashWideQ16Kv2,
+                    Program::AttentionFlashWideQ8Kv1,
+                ),
+                (
+                    Program::AttentionHeadRowsQ16Kv2,
+                    Program::AttentionHeadRowsQ8Kv1,
+                ),
+            ] {
+                let answer = attend_with(
+                    &mut runner,
+                    whole_program,
+                    &whole,
+                    first,
+                    count,
+                    mask,
+                    false,
+                );
+                assert!(
+                    answer.iter().all(|value| value.is_finite()),
+                    "the whole program's answer is finite"
+                );
+                let mut differing = 0;
+                for (key_head, share) in shares.iter().enumerate() {
+                    let part = attend_share(
+                        &mut runner,
+                        share_program,
+                        share,
+                        key_head,
+                        first,
+                        count,
+                        mask,
+                    );
+                    differing += (0..count * GROUP * HEAD)
+                        .filter(|at| {
+                            let (row, element) = (at / (GROUP * HEAD), at % (GROUP * HEAD));
+                            part[*at].to_bits()
+                                != answer[row * ROW + key_head * GROUP * HEAD + element].to_bits()
+                        })
+                        .count();
+                }
+                println!(
+                    "qwen4-attention share first={first} count={count} mask={name} program={share_program:?} differing={differing}"
+                );
+                assert_eq!(
+                    differing, 0,
+                    "{name} masks, chunk {first}+{count}: {share_program:?} differs from {whole_program:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The decode reader `program` over `cache` for the query at `positions - 1`: `heads` query heads of which `group`
+/// read a key head, a cache row of `row`, the row's mask where given; its answer (`heads x 256`).
+#[allow(clippy::too_many_arguments)]
+fn decode_with(
+    runner: &mut DispatchRunner,
+    program: Program,
+    cache: &Cache,
+    positions: usize,
+    (heads, row): (usize, usize),
+    query_of: impl Fn(usize) -> f32,
+    mask: Option<&[u32]>,
+) -> Vec<f32> {
+    let queries: Vec<f32> = (0..heads * HEAD).map(query_of).collect();
+    let input = upload(runner, &floats(&queries));
+    let output = upload(runner, &vec![0xff; heads * HEAD * 4]);
+    let mask_buffer = upload(runner, &words_bytes(mask.unwrap_or(&[])));
+    let mut arguments = attention_arguments(
+        output.va(),
+        input.va(),
+        cache.keys.va(),
+        cache.values.va(),
+        positions,
+        heads,
+        GROUP,
+        row,
+        1.0 / (HEAD as f32).sqrt(),
+        0,
+        false,
+        RowVa::flat(cache.table.va()),
+    );
+    if let Some(mask) = mask {
+        arguments.push((0x80, mask_buffer.va()));
+        arguments.push((0x88, mask.len() as u64));
+    }
+    runner
+        .submit(&[Dispatch {
+            program,
+            barrier: true,
+            workgroups: heads as u32,
+            arguments,
+        }])
+        .expect("the decode reader runs");
+    output.read_f32(0, heads * HEAD).expect("read")
+}
+
+/// **A card's key head reads a decode row as the whole reader does, head for head** (ADR-0049 amendment of
+/// 2026-12-11): over 5,000 positions behind a reversed table, a row at 1, 17, 38, 205, 4,100 and 5,000 positions, with no
+/// mask and under [`mask_row`]'s, each key head's `AttentionWideIndexedKv1` over its own cache (a row of 256, key blocks
+/// of eighteen rows whose two rows of block keys are NaN) and its eight query heads answers the 2,048 bits of
+/// `AttentionWideIndexed` over the whole cache for those heads.
+///
+/// **Mutation caught:** the share reader's key row `p + p / 16` (one row of block keys a block): a NaN read from 17
+/// positions on.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_share_decode_reader_answers_the_whole_readers_bits_head_for_head() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let positions_held: usize = 5_000;
+    let blocks = positions_held.div_ceil(BLOCK) + 1;
+    let whole = cache_in(&runner, positions_held, blocks);
+    let shares: Vec<Cache> = (0..KV_HEADS)
+        .map(|key_head| share_cache_in(&runner, positions_held, blocks, key_head))
+        .collect();
+    for positions in [1_usize, 17, 38, 205, 4_100, 5_000] {
+        let position = positions - 1;
+        let words = (positions / 4).div_ceil(32).max(1);
+        for mask in [None, Some(mask_row(position, words))] {
+            let answer = decode_with(
+                &mut runner,
+                Program::AttentionWideIndexed,
+                &whole,
+                positions,
+                (HEADS, KV_ROW),
+                |element| query(position, element),
+                mask.as_deref(),
+            );
+            assert!(answer.iter().all(|value| value.is_finite()));
+            let mut differing = 0;
+            for (key_head, share) in shares.iter().enumerate() {
+                let part = decode_with(
+                    &mut runner,
+                    Program::AttentionWideIndexedKv1,
+                    share,
+                    positions,
+                    (GROUP, HEAD),
+                    |element| share_query(key_head, position, element),
+                    mask.as_deref(),
+                );
+                differing += part
+                    .iter()
+                    .zip(&answer[key_head * GROUP * HEAD..(key_head + 1) * GROUP * HEAD])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+            }
+            println!(
+                "qwen4-attention share decode positions={positions} masked={} differing={differing}",
+                mask.is_some()
+            );
+            assert_eq!(
+                differing,
+                0,
+                "{positions} positions, masked {}: the share reader differs",
+                mask.is_some()
+            );
+        }
+    }
+}
+
+/// **A card's append writes its key head's rows where the whole append writes them, and no block key's row**
+/// (ADR-0049 amendment of 2026-12-11): 70 positions from 5 and 1 from 95 appended behind a reversed table into one
+/// card's cache by `KvAppendBatched512Indexed` and into each key head's by `KvAppendBatched256Indexed` from that key
+/// head's half of every source row; every key and value row of a share is the whole cache's half, byte for byte, and
+/// every block key's row (the whole cache's one, the share's two) still holds what it held.
+///
+/// **Mutation caught:** the share's append past one row of block keys a block (`p + p / 16`), or its block keys'
+/// elements counted at a row of the share's 256.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_share_append_writes_the_whole_appends_rows_head_for_head() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let blocks = 8;
+    let table = reversed_table(blocks);
+    let table_buffer = upload(&runner, &table_bytes(&table));
+    let unwritten = |rows: usize, row: usize| -> Vec<u8> {
+        let mut cache = vec![0_u16; blocks * rows * row];
+        for block in 0..blocks {
+            for at in BLOCK..rows {
+                cache[(block * rows + at) * row..(block * rows + at + 1) * row]
+                    .fill(BLOCK_KEY_ROW_BITS);
+            }
+        }
+        cache.iter().flat_map(|half| half.to_le_bytes()).collect()
+    };
+    let whole_keys = upload(&runner, &unwritten(KEY_BLOCK_ROWS, KV_ROW));
+    let whole_values = upload(&runner, &unwritten(BLOCK, KV_ROW));
+    let share_keys: Vec<MemoryBuffer> = (0..KV_HEADS)
+        .map(|_| upload(&runner, &unwritten(SHARE_KEY_BLOCK_ROWS, HEAD)))
+        .collect();
+    let share_values: Vec<MemoryBuffer> = (0..KV_HEADS)
+        .map(|_| upload(&runner, &unwritten(BLOCK, HEAD)))
+        .collect();
+    let append = |runner: &mut DispatchRunner,
+                  program: Program,
+                  (keys, values): (&MemoryBuffer, &MemoryBuffer),
+                  first: usize,
+                  count: usize,
+                  (row, key_head): (usize, Option<usize>)| {
+        let source = |seed: u64| -> Vec<f32> {
+            (0..count * row)
+                .map(|at| {
+                    let element = key_head.map_or(0, |head| head * HEAD) + at % row;
+                    pseudo_random(seed, (first + at / row) * KV_ROW + element)
+                })
+                .collect()
+        };
+        let key_source = upload(runner, &floats(&source(0x5e8)));
+        let value_source = upload(runner, &floats(&source(0x5e9)));
+        runner
+            .submit(&[Dispatch {
+                program,
+                barrier: true,
+                workgroups: (count * row / 256) as u32,
+                arguments: super::qwen::kv_append_arguments(
+                    keys.va(),
+                    values.va(),
+                    key_source.va(),
+                    value_source.va(),
+                    first,
+                    0,
+                    RowVa::flat(table_buffer.va()),
+                ),
+            }])
+            .expect("the append runs");
+    };
+    for (first, count) in [(5, 70), (95, 1)] {
+        append(
+            &mut runner,
+            Program::KvAppendBatched512Indexed,
+            (&whole_keys, &whole_values),
+            first,
+            count,
+            (KV_ROW, None),
+        );
+        for key_head in 0..KV_HEADS {
+            append(
+                &mut runner,
+                Program::KvAppendBatched256Indexed,
+                (&share_keys[key_head], &share_values[key_head]),
+                first,
+                count,
+                (HEAD, Some(key_head)),
+            );
+        }
+    }
+    let read = |buffer: &MemoryBuffer, halves: usize| -> Vec<u16> {
+        let mut bytes = vec![0_u8; halves * 2];
+        buffer.read(0, &mut bytes).expect("read");
+        bytes
+            .chunks(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    };
+    let whole = (
+        read(&whole_keys, blocks * KEY_BLOCK_ROWS * KV_ROW),
+        read(&whole_values, blocks * BLOCK * KV_ROW),
+    );
+    let written = whole.0.iter().filter(|half| **half != 0).count();
+    for key_head in 0..KV_HEADS {
+        let share = (
+            read(&share_keys[key_head], blocks * SHARE_KEY_BLOCK_ROWS * HEAD),
+            read(&share_values[key_head], blocks * BLOCK * HEAD),
+        );
+        let mut want = (
+            vec![BLOCK_KEY_ROW_BITS; blocks * SHARE_KEY_BLOCK_ROWS * HEAD],
+            vec![0_u16; blocks * BLOCK * HEAD],
+        );
+        for block in 0..blocks {
+            for row in 0..BLOCK {
+                let from = (block * KEY_BLOCK_ROWS + row) * KV_ROW + key_head * HEAD;
+                let to = (block * SHARE_KEY_BLOCK_ROWS + row) * HEAD;
+                want.0[to..to + HEAD].copy_from_slice(&whole.0[from..from + HEAD]);
+                let from = (block * BLOCK + row) * KV_ROW + key_head * HEAD;
+                let to = (block * BLOCK + row) * HEAD;
+                want.1[to..to + HEAD].copy_from_slice(&whole.1[from..from + HEAD]);
+            }
+        }
+        let differing = (
+            share.0.iter().zip(&want.0).filter(|(a, b)| a != b).count(),
+            share.1.iter().zip(&want.1).filter(|(a, b)| a != b).count(),
+        );
+        println!(
+            "qwen4-attention share append key_head={key_head} differing_keys={} differing_values={} whole_written={written}",
+            differing.0, differing.1
+        );
+        assert_eq!(differing, (0, 0), "key head {key_head}'s share");
+    }
+    // the whole append's own block keys' rows are untouched, so the comparison above held every one of them
+    for block in 0..blocks {
+        let at = (block * KEY_BLOCK_ROWS + BLOCK) * KV_ROW;
+        assert!(
+            whole.0[at..at + KV_ROW]
+                .iter()
+                .all(|half| *half == BLOCK_KEY_ROW_BITS)
+        );
+    }
+    assert!(written >= 71 * KV_ROW - 4);
 }

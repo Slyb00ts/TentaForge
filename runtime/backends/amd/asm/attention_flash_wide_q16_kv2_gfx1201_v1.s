@@ -519,7 +519,7 @@
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        // the key block is its sixteen rows and its block keys' row; the value block its sixteen
+        // the key block is its sixteen rows and its block keys' rows; the value block its sixteen
         s_mul_i32 s45, s43, 17408
         s_lshl_b32 s43, s43, 14
         v_add_u32 v242, s45, v254

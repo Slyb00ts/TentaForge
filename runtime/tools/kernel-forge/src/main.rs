@@ -353,6 +353,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::small::kv_append_batched_512_indexed(),
             "kv_append_batched_512_indexed_gfx1201_v1.s",
         ),
+        "kv-append-batched-256-indexed" => (
+            kernels::small::kv_append_batched_256_indexed(),
+            "kv_append_batched_256_indexed_gfx1201_v1.s",
+        ),
         // **A card of a tensor-parallel group that caches one key head of 256** (ADR-0049 S24-7).
         "kv-append-batched-256" => (
             kernels::small::kv_append_batched_256(),
@@ -662,6 +666,16 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "attention-head-rows-q16-kv2" => (
             kernels::attention_flash_wide::write_qwen4_head_rows_q16_kv2(),
             kernels::attention_flash_wide::QWEN4_HEAD_ROWS_ATTENTION.1,
+        ),
+        // **One rank's key head of Qwen4-35B-A3B's prompt attention on a tensor group** (ADR-0049 amendment of
+        // 2026-12-11): the two programs above at eight heads over one key head.
+        "attention-flash-wide-q8-kv1" => (
+            kernels::attention_flash_wide::write_qwen4_q8_kv1(),
+            "attention_flash_wide_q8_kv1_gfx1201_v1.s",
+        ),
+        "attention-head-rows-q8-kv1" => (
+            kernels::attention_flash_wide::write_qwen4_head_rows_q8_kv1(),
+            kernels::attention_flash_wide::QWEN4_SHARE_HEAD_ROWS_ATTENTION.1,
         ),
         "attention-flash-wide-h6" => (
             kernels::attention_flash_wide::write_qwen35_share_h6(),
@@ -1290,6 +1304,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::recurrence::attention_wide_indexed(),
             "attention_wide_indexed_gfx1201_v1.s",
         ),
+        "attention-wide-indexed-kv1" => (
+            kernels::recurrence::attention_wide_indexed_kv1(),
+            "attention_wide_indexed_kv1_gfx1201_v1.s",
+        ),
         // **One sequence slice of a tensor-parallel grid** (ADR-0049 slice S24-8): the decode and
         // verify scan, the prompt attention at a key-head group of four, two or one key heads, and
         // the merge of the slices' records.
@@ -1369,6 +1387,10 @@ const EVERY: &[(&str, &str)] = &[
         "kv-append-batched-512-indexed",
         "kv_append_batched_512_indexed",
     ),
+    (
+        "kv-append-batched-256-indexed",
+        "kv_append_batched_256_indexed",
+    ),
     ("kv-append-batched-2048", "kv_append_batched_2048"),
     ("kv-append-batched-256", "kv_append_batched_256"),
     (
@@ -1420,6 +1442,7 @@ const EVERY: &[(&str, &str)] = &[
     ("delta-rule-f16", "delta_rule_f16"),
     ("attention-wide", "attention_wide"),
     ("attention-wide-indexed", "attention_wide_indexed"),
+    ("attention-wide-indexed-kv1", "attention_wide_indexed_kv1"),
     ("attention-wide-grid", "attention_wide_grid"),
     ("attention-flash-wide-grid", "attention_flash_wide_grid"),
     (
@@ -1478,6 +1501,8 @@ const EVERY: &[(&str, &str)] = &[
         "attention_flash_wide_q16_kv2",
     ),
     ("attention-head-rows-q16-kv2", "attention_head_rows_q16_kv2"),
+    ("attention-flash-wide-q8-kv1", "attention_flash_wide_q8_kv1"),
+    ("attention-head-rows-q8-kv1", "attention_head_rows_q8_kv1"),
     ("attention-flash-fp8", "attention_flash_fp8"),
     ("attention-flash-fp8-h12", "attention_flash_fp8_h12"),
     ("attention-flash-fp8-h6", "attention_flash_fp8_h6"),

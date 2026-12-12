@@ -5308,7 +5308,8 @@ impl PluginHost {
 
     /// **What every rank of a tensor-parallel group holds, for each group size in `degrees`**
     /// (ABI 23 group 25 `get_tensor_placement`), asked of the device `ordinal` names before anything
-    /// is loaded: the model's shape and manifest, the cache pair this run declared, its seats and
+    /// is loaded: the model's shape and manifest beside its resident metadata (ABI 83, `None` where the
+    /// production holds none), the cache pair this run declared, its seats and
     /// positions, and the working set's pass — the process's load plan where the backend offers
     /// one (ABI 22), the composition's pass otherwise. The device and the backend are given back
     /// before it answers. Each size is answered or refused on its own (a size the model's units
@@ -5321,6 +5322,7 @@ impl PluginHost {
         shape: &tenta_serving::plugin::ModelShapeRepr,
         manifest: &[u8],
         manifest_hash: ContentHashRepr,
+        metadata: Option<(&[u8], ContentHashRepr)>,
         encodings: (u32, u32),
         (seats, positions): (u64, u64),
         degrees: &[usize],
@@ -5369,6 +5371,7 @@ impl PluginHost {
                                     shape,
                                     manifest,
                                     manifest_hash,
+                                    metadata,
                                     &query,
                                     plan,
                                 )

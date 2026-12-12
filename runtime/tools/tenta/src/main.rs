@@ -10379,6 +10379,7 @@ fn span_cards(
             &shape,
             manifest,
             manifest_hash,
+            artifact.metadata(),
             encodings,
             (seats as u64, context as u64),
             &degrees,
@@ -11379,6 +11380,7 @@ fn member_span_plan(
         &shape,
         manifest,
         manifest_hash,
+        artifact.metadata(),
         encodings,
         (seats as u64, context as u64),
         // the group's own size first, then every size below it for the planner (S24-13b)
@@ -12848,6 +12850,7 @@ fn counted_slots(
                         &artifact.shape(),
                         manifest,
                         manifest_hash,
+                        artifact.metadata(),
                         encodings,
                         (slots as u64, context as u64),
                         &[ranks],

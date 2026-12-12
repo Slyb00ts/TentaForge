@@ -507,13 +507,16 @@ pub trait BackendAdapter {
     /// not one, a manifest the load could not begin with or a plan
     /// [`crate::plugin::repr::admit_precision_plan`] refuses is refused before the backend is
     /// reached, with no effect; an answer [`crate::plugin::repr::admit_tensor_placement`] refuses
-    /// fences.
+    /// fences. `metadata` is the resident metadata the manifest's section names (ABI 83), held to
+    /// [`admit_metadata_for`]'s rule before the backend is reached; `None` asks as ABI 82 did.
+    #[allow(clippy::too_many_arguments)]
     fn tensor_placement(
         &mut self,
         device: DeviceHandle,
         shape: &crate::plugin::repr::ModelShapeRepr,
         manifest: &[u8],
         manifest_hash: ContentHashRepr,
+        metadata: Option<(&[u8], ContentHashRepr)>,
         query: &crate::plugin::repr::TensorPlacementQueryRepr,
         plan: &[crate::plugin::repr::PrecisionRoleRepr],
     ) -> PluginResult<Vec<crate::plugin::repr::TensorPlacementRepr>>;
@@ -4950,6 +4953,7 @@ impl BackendAdapter for InProcessAdapter {
         shape: &crate::plugin::repr::ModelShapeRepr,
         manifest: &[u8],
         manifest_hash: ContentHashRepr,
+        metadata: Option<(&[u8], ContentHashRepr)>,
         query: &crate::plugin::repr::TensorPlacementQueryRepr,
         plan: &[crate::plugin::repr::PrecisionRoleRepr],
     ) -> PluginResult<Vec<crate::plugin::repr::TensorPlacementRepr>> {
@@ -4967,8 +4971,9 @@ impl BackendAdapter for InProcessAdapter {
             .tensor_span_table()?
             .get_tensor_placement
             .ok_or(PluginRefusal::MissingOutput { function })?;
-        admit_tensor_placement_question(shape, manifest, manifest_hash, query, plan)?;
+        admit_tensor_placement_question(shape, manifest, manifest_hash, metadata, query, plan)?;
         let artifact = ArtifactRepr::of(manifest_hash, manifest);
+        let metadata = working_set_artifact(metadata);
         let request = SliceRepr::of(plan);
         let mut ranks = [TensorPlacementRepr::UNWRITTEN; TENSOR_SPAN_MAX_RANKS];
         let destination = MutSliceRepr::of(&mut ranks);
@@ -4977,6 +4982,7 @@ impl BackendAdapter for InProcessAdapter {
                 device,
                 shape,
                 &artifact,
+                &metadata,
                 query,
                 request,
                 destination,
@@ -11969,19 +11975,23 @@ pub(crate) fn admit_unit_plan_question(
 
 /// **A `get_tensor_placement` question, refused before any backend is reached** (ABI 23), by this
 /// one function in both hosting modes: a shape that is not one, a manifest
-/// [`admit_window_manifest`]'s rule refuses, a query
+/// [`admit_window_manifest`]'s rule refuses, metadata [`admit_metadata_for`] refuses (ABI 83), a query
 /// [`crate::plugin::repr::TensorPlacementQueryRepr::admit`] refuses beside the plan's presence,
 /// or a nonempty plan [`crate::plugin::repr::admit_precision_plan`] refuses.
 pub(crate) fn admit_tensor_placement_question(
     shape: &crate::plugin::repr::ModelShapeRepr,
     manifest: &[u8],
     manifest_hash: ContentHashRepr,
+    metadata: Option<(&[u8], ContentHashRepr)>,
     query: &crate::plugin::repr::TensorPlacementQueryRepr,
     plan: &[crate::plugin::repr::PrecisionRoleRepr],
 ) -> PluginResult<()> {
     let function = GroupFunction::GetTensorPlacement;
     shape.admit_for(function)?;
     admit_manifest_for(manifest, manifest_hash, function)?;
+    if let Some((bytes, hash)) = metadata {
+        admit_metadata_for(bytes, hash, function)?;
+    }
     query.admit(!plan.is_empty())?;
     if !plan.is_empty() {
         crate::plugin::repr::admit_precision_plan(plan, function)?;

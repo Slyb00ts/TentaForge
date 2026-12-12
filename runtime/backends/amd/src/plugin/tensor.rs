@@ -60,11 +60,18 @@ pub(super) fn admit_group_cards(
     cards: usize,
     schedule_class: u32,
 ) -> AmdPluginResult<()> {
-    if requested && cards > 2 && !matches!(schedule_class, 0 | 1 | 4) {
+    if requested && cards > 2 && !matches!(schedule_class, 0 | 1 | 4 | 5) {
         return Err(AmdPluginRefusal::SpanRefused(format!(
             "a tensor-parallel group of {cards} cards of schedule class {schedule_class}: no \
              engine of this backend runs that class"
         )));
+    }
+    // a routed stream's attention splits by its two key heads: past a pair it would stay whole (ADR-0049 amendment of
+    // 2026-12-11), refused as its cut refuses it
+    if requested && cards > 2 && schedule_class == 5 {
+        return Err(AmdPluginRefusal::SpanRefused(
+            crate::kernels::schedule::STREAM_WHOLE_ATTENTION_REFUSAL.to_owned(),
+        ));
     }
     Ok(())
 }
@@ -3773,7 +3780,17 @@ mod group_tests {
         for cards in 3..=8 {
             let refusal = admit_group_cards(true, cards, 7).unwrap_err().to_string();
             assert!(refusal.contains("schedule class 7"), "{refusal}");
+            // a routed stream is a pair at most, refused in its cut's sentence (ADR-0049 amendment of 2026-12-11)
+            let refusal = admit_group_cards(true, cards, 5).unwrap_err().to_string();
+            assert!(
+                refusal.contains(crate::kernels::schedule::STREAM_WHOLE_ATTENTION_REFUSAL),
+                "{refusal}"
+            );
         }
+        assert!(
+            admit_group_cards(true, 2, 5).is_ok(),
+            "a routed stream's pair"
+        );
     }
 
     fn refused(message: &str) -> io::Error {

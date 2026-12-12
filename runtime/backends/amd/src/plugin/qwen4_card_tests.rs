@@ -1241,7 +1241,7 @@ fn packed_cut_bits(drafted: bool) {
     let decodes: Vec<u32> = loaded.prompts[2]
         .iter()
         .cycle()
-        .take(CUT_DECODES)
+        .take(CUT_DECODES + VERIFY_RUN)
         .copied()
         .collect();
     let run = |loaded: &mut Loaded,
@@ -1269,7 +1269,19 @@ fn packed_cut_bits(drafted: bool) {
         let mut rows = Vec::with_capacity(CUT_DECODES);
         let mut next = 0;
         let mut segments = 0;
-        let decode = |loaded: &mut Loaded, rows: &mut Vec<Vec<f32>>, next: &mut usize| {
+        // **a drafted decoder drafts and verifies between two segments** (the default start's interleaving): at its
+        // second step it drafts from the token it feeds and verifies its next run, every token kept, the same steps
+        // whole or cut, so its rows and its draft are the same calls' in every run
+        let mut decoder_drafts = Vec::new();
+        let mut decode = |loaded: &mut Loaded, rows: &mut Vec<Vec<f32>>, next: &mut usize| {
+            if drafted && *next == DRAFTED_DECODE_AT {
+                decoder_drafts.push(loaded.draft(4, decodes[*next]));
+                let run = decodes[*next..*next + VERIFY_RUN].to_vec();
+                rows.extend(loaded.verify(&[(4, (decoder + *next) as u64, run)]));
+                loaded.commit(&[(4, VERIFY_RUN)]);
+                *next += VERIFY_RUN;
+                return;
+            }
             let row = loaded
                 .steps(&[(4, decodes[*next], (decoder + *next) as u64)])
                 .pop()
@@ -1299,6 +1311,7 @@ fn packed_cut_bits(drafted: bool) {
             call.iter()
                 .zip(&answered)
                 .map(|((seat, ..), row)| loaded.draft(*seat, argmax(row)))
+                .chain(decoder_drafts)
                 .collect()
         } else {
             Vec::new()
@@ -1325,6 +1338,11 @@ fn packed_cut_bits(drafted: bool) {
         assert!(
             whole_drafts.iter().any(|draft| !draft.is_empty()),
             "the drafter proposes"
+        );
+        assert_eq!(
+            whole_drafts.len(),
+            PACKED_CUT_CHUNKS.len() + 1,
+            "the decoder drafted once"
         );
         assert_eq!(cut_drafts, whole_drafts);
         assert_eq!(abandoned_drafts, whole_drafts);
@@ -1367,6 +1385,10 @@ fn packed_cut_bits(drafted: bool) {
 /// The packed cut call's chunks ([`qwen4_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`]), a seat each:
 /// (the prefix written before it, the chunk's tokens).
 const PACKED_CUT_CHUNKS: [(usize, usize); 4] = [(512, 256), (256, 256), (0, 256), (768, 144)];
+
+/// The decode step at which a drafted packed cut test's decoder drafts and verifies instead (its second: between the
+/// cut call's first segments).
+const DRAFTED_DECODE_AT: usize = 1;
 
 /// The steps each seat of the packed cut call runs after it.
 const AFTER_CUT_STEPS: usize = 4;

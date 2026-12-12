@@ -35,8 +35,8 @@ use crate::kernels::program::Dispatch;
 impl ScheduleEngine {
     /// **Why the shared drafter `drafter` cannot attach to this engine now**, `None` where it can: a routed stream whole
     /// on one card that verifies, the drafter's width, vocabulary and taps this model's (each tap's next layer read
-    /// inside the pass), its capture as wide as this engine's passes, no other drafter attached and no seat holding
-    /// positions. Asked before anything moves (ABI 20).
+    /// inside the pass), its capture as wide as this engine's passes, no other drafter attached, no seat holding
+    /// positions and no prompt pass cut. Asked before anything moves (ABI 20).
     pub(crate) fn shared_drafter_refusal(&self, drafter: &Gemma4Drafter) -> Option<io::Error> {
         let shape = drafter.shape();
         if self.attention.require_vocabulary_head().is_err() || self.verify_rows == 0 {
@@ -70,10 +70,12 @@ impl ScheduleEngine {
                 "a drafter is attached already",
             ));
         }
-        if self.state_positions.iter().any(|held| *held != 0) {
+        // (a held cut of first chunks holds no positions yet, and its last segment would append a drafter that never
+        // saw its first)
+        if self.state_positions.iter().any(|held| *held != 0) || self.pass_cut.is_some() {
             return Some(refused(
                 io::ErrorKind::ResourceBusy,
-                "a drafter attaches while every seat holds no positions",
+                "a drafter attaches while every seat holds no positions and no prompt pass is cut",
             ));
         }
         None
@@ -162,6 +164,8 @@ impl ScheduleEngine {
         let Some(drafter) = self.shared_drafter.as_deref_mut() else {
             return Vec::new();
         };
+        // (an append planned for a pass that never ran moves nothing)
+        drafter.settle_pass_append(false);
         for (seat, ..) in unfed {
             if drafter.held(seat).is_some() {
                 drafter.release(seat);

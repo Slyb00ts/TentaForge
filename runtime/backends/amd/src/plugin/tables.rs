@@ -3992,11 +3992,16 @@ extern "C" fn span_tensor(
 
 /// **ABI 23 group 25 `get_tensor_placement`**: every rank of a group's placement, written into the
 /// caller's destination, and their count. A required plan entry this backend does not compute is
-/// `UNSUPPORTED`; a group its engines cannot split the model over is the refusal by name.
+/// `UNSUPPORTED`; a group its engines cannot split the model over is the refusal by name. The resident metadata beside
+/// the manifest (ABI 83) is held to its address and the manifest's section as the working-set words hold it, and decoded
+/// for pricing alone: a routed stream's ranks are priced from the arena its plan re-lays
+/// ([`crate::plugin::placement::tensor_placement`]).
+#[allow(clippy::too_many_arguments)]
 extern "C" fn get_tensor_placement(
     device: DeviceHandle,
     shape: *const tenta_device::plugin::repr::ModelShapeRepr,
     manifest: *const ArtifactRepr,
+    metadata: *const ArtifactRepr,
     query: *const tenta_device::plugin::repr::TensorPlacementQueryRepr,
     plan: SliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
     out: MutSliceRepr<tenta_device::plugin::repr::TensorPlacementRepr>,
@@ -4016,8 +4021,33 @@ extern "C" fn get_tensor_placement(
             Ok(value) => value,
             Err(status) => return status,
         };
-        let Ok(bytes) = core_ffi::read_artifact_bytes(function, &artifact) else {
+        let resident = match model_in(metadata) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Ok(Some((bytes, named))) =
+            core_ffi::read_working_set_artifacts(function, &artifact, &resident)
+        else {
             return Status::INVALID;
+        };
+        // the resident metadata the manifest names, decoded for pricing (it grants nothing)
+        let metadata = match named {
+            Some((metadata, address)) => {
+                if tenta_execution_artifact::metadata_named_by(bytes, (metadata, &address)).is_err()
+                {
+                    return Status::INVALID;
+                }
+                let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(bytes)
+                else {
+                    return Status::INVALID;
+                };
+                match tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
+                {
+                    Ok(metadata) => Some(metadata),
+                    Err(_) => return Status::INVALID,
+                }
+            }
+            None => None,
         };
         let Ok(plan) = core_ffi::with_slice_bounded(
             function,
@@ -4038,21 +4068,26 @@ extern "C" fn get_tensor_placement(
         }
         let mut backend = executor::backend();
         let raw = backend.open_device_raw(device);
-        let answered =
-            match backend.get_tensor_placement(device, &shape, bytes, artifact.hash, &query, &plan)
-            {
-                Ok(Ok(answered)) => answered,
-                Ok(Err(why)) => {
-                    eprintln!("tenta-backend-amd tensor placement refused: {why}");
-                    backend.note_unsupported(raw, RefusalReasonRepr::UNSUPPORTED_ENCODING, &why);
-                    return Status::UNSUPPORTED;
-                }
-                Err(refusal) => {
-                    eprintln!("tenta-backend-amd tensor placement refused: {refusal}");
-                    backend.note_refusal(raw, &refusal);
-                    return refusal.status();
-                }
-            };
+        let answered = match backend.get_tensor_placement(
+            device,
+            &shape,
+            (bytes, artifact.hash),
+            metadata.as_ref(),
+            &query,
+            &plan,
+        ) {
+            Ok(Ok(answered)) => answered,
+            Ok(Err(why)) => {
+                eprintln!("tenta-backend-amd tensor placement refused: {why}");
+                backend.note_unsupported(raw, RefusalReasonRepr::UNSUPPORTED_ENCODING, &why);
+                return Status::UNSUPPORTED;
+            }
+            Err(refusal) => {
+                eprintln!("tenta-backend-amd tensor placement refused: {refusal}");
+                backend.note_refusal(raw, &refusal);
+                return refusal.status();
+            }
+        };
         drop(backend);
         ffi::with_out_values(out, |into| {
             let Some(destination) = into.get_mut(..answered.len()) else {

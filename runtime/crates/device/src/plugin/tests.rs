@@ -3292,7 +3292,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(82),
+        supported: AbiVersion(83),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3454,15 +3454,18 @@ fn abi33_refuses_other_versions() {
         // budget) changes no table size: an ABI 79 table of 2448 bytes is refused by its version, an ABI 80 table of 2440
         // by its size. ABI 81 (a handle's weight beside a live ring) changes no table: an ABI 80 table of 2448 bytes is
         // refused by its version, an ABI 81 table of 2440 by its size. ABI 82 (a packed call's cut) changes no table: an
-        // ABI 81 table of 2448 bytes is refused by its version, an ABI 82 table of 2440 by its size.
+        // ABI 81 table of 2448 bytes is refused by its version, an ABI 82 table of 2440 by its size. ABI 83 (a group's
+        // placement beside its metadata) changes no table: an ABI 82 table of 2448 bytes is refused by its version, an ABI
+        // 83 table of 2440 by its size.
         ("v79, 2448 bytes", with(79, 2448), mismatch(79)),
         ("v80, 2448 bytes", with(80, 2448), mismatch(80)),
         ("v81, 2448 bytes", with(81, 2448), mismatch(81)),
+        ("v82, 2448 bytes", with(82, 2448), mismatch(82)),
         ("v71, 2368 bytes", with(71, 2368), mismatch(71)),
         ("v75, 2392 bytes", with(75, 2392), mismatch(75)),
         ("v77, 2416 bytes", with(77, 2416), mismatch(77)),
         ("v78, 2440 bytes", with(78, 2440), mismatch(78)),
-        ("v82, 2440 bytes", with(82, 2440), size_mismatch(2440)),
+        ("v83, 2440 bytes", with(83, 2440), size_mismatch(2440)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3498,7 +3501,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(82, 2448).admit(), Ok(()));
+    assert_eq!(with(83, 2448).admit(), Ok(()));
 }
 
 #[test]
@@ -4874,8 +4877,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 82);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(82));
+    assert_eq!(PLUGIN_ABI_VERSION, 83);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(83));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -15536,11 +15539,19 @@ impl BackendAdapter for OwnerScriptedAdapter {
         shape: &crate::plugin::repr::ModelShapeRepr,
         manifest: &[u8],
         manifest_hash: ContentHashRepr,
+        metadata: Option<(&[u8], ContentHashRepr)>,
         query: &crate::plugin::repr::TensorPlacementQueryRepr,
         plan: &[crate::plugin::repr::PrecisionRoleRepr],
     ) -> Result<Vec<crate::plugin::repr::TensorPlacementRepr>, PluginRefusal> {
-        self.inner
-            .tensor_placement(device, shape, manifest, manifest_hash, query, plan)
+        self.inner.tensor_placement(
+            device,
+            shape,
+            manifest,
+            manifest_hash,
+            metadata,
+            query,
+            plan,
+        )
     }
 
     fn kv_block_bytes(
@@ -31369,6 +31380,7 @@ fn fixture_tensor_model(
         shape,
         manifest,
         manifest_hash: fixture::canonical_fixture_hash(manifest),
+        metadata: None,
         encodings: (
             super::repr::KvBlockBytesRepr::ENCODING_FP16,
             super::repr::KvBlockBytesRepr::ENCODING_FP16,
@@ -31764,12 +31776,35 @@ fn the_tensor_span_words_answer_alike_in_both_hosting_modes() {
                         &snapshot.shape,
                         &manifest,
                         hash,
+                        None,
                         &query,
                         &[],
                     )
                     .map_err(|refusal| (refusal.code(), refusal.status()))
             })
             .collect();
+        // ABI 83: a pair asked beside a manifest and the resident metadata its section names is answered
+        let (named, named_address) =
+            conformance::conformance_metadata_manifest().expect("the metadata manifest");
+        let beside = adapter.tensor_placement(
+            subject.loading,
+            &snapshot.shape,
+            &named,
+            named_address,
+            Some((
+                conformance::CONFORMANCE_METADATA,
+                conformance::conformance_metadata_hash(),
+            )),
+            &Query::new(
+                2,
+                (Kv::ENCODING_FP16, Kv::ENCODING_FP16),
+                2,
+                512,
+                fixture::FIXTURE_PREFILL_CHUNK_POSITIONS,
+            ),
+            &[],
+        );
+        assert!(beside.is_ok(), "{beside:?}");
         // the refusals, by code: the host's (one rank, a pass beside a plan, a load nobody
         // began) and the backend's (rank zero not the loading device)
         let code = |refusal: PluginRefusal| refusal.code();
@@ -31790,7 +31825,15 @@ fn the_tensor_span_words_answer_alike_in_both_hosting_modes() {
         let mut refusals = vec![
             code(
                 adapter
-                    .tensor_placement(subject.loading, &snapshot.shape, &manifest, hash, &one, &[])
+                    .tensor_placement(
+                        subject.loading,
+                        &snapshot.shape,
+                        &manifest,
+                        hash,
+                        None,
+                        &one,
+                        &[],
+                    )
                     .expect_err("one rank"),
             ),
             code(
@@ -31800,6 +31843,7 @@ fn the_tensor_span_words_answer_alike_in_both_hosting_modes() {
                         &snapshot.shape,
                         &manifest,
                         hash,
+                        None,
                         &two,
                         &plan,
                     )

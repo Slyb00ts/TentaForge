@@ -6960,6 +6960,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         shape: &ModelShapeRepr,
         manifest: &[u8],
         manifest_hash: ContentHashRepr,
+        metadata: Option<(&[u8], ContentHashRepr)>,
         query: &crate::plugin::repr::TensorPlacementQueryRepr,
         plan: &[PrecisionRoleRepr],
     ) -> PluginResult<Vec<crate::plugin::repr::TensorPlacementRepr>> {
@@ -6969,6 +6970,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
             shape,
             manifest,
             manifest_hash,
+            metadata,
             query,
             plan,
         )?;
@@ -6977,6 +6979,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         shape.encode(&mut encoder);
         manifest_hash.encode(&mut encoder);
         encoder.slice_u8(manifest);
+        encode_working_set_artifact(&mut encoder, metadata);
         query.encode(&mut encoder);
         encode_precision_list(&mut encoder, plan);
         let kv_heads = shape.kv_heads;
@@ -12499,6 +12502,10 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
             ModelShapeRepr::decode(decoder)?;
             ContentHashRepr::decode(decoder)?;
             decoder.borrowed_slice_u8(64 * 1024 * 1024)?;
+            decode_working_set_artifact(
+                decoder,
+                crate::plugin::hosting::WORKING_SET_METADATA_BYTES,
+            )?;
             crate::plugin::repr::TensorPlacementQueryRepr::decode(decoder)?;
             decode_precision_list::<PrecisionRoleRepr>(
                 decoder,
@@ -13546,6 +13553,10 @@ fn dispatch(
             let shape = ModelShapeRepr::decode(decoder)?;
             let hash = ContentHashRepr::decode(decoder)?;
             let manifest = decoder.borrowed_slice_u8(64 * 1024 * 1024)?;
+            let metadata = decode_working_set_artifact(
+                decoder,
+                crate::plugin::hosting::WORKING_SET_METADATA_BYTES,
+            )?;
             let query = crate::plugin::repr::TensorPlacementQueryRepr::decode(decoder)?;
             let plan = decode_precision_list::<PrecisionRoleRepr>(
                 decoder,
@@ -13554,7 +13565,7 @@ fn dispatch(
             )?;
             decoder.expect_end()?;
             adapter
-                .tensor_placement(device, &shape, manifest, hash, &query, &plan)
+                .tensor_placement(device, &shape, manifest, hash, metadata, &query, &plan)
                 .and_then(|ranks| encode_reply_into(reply, &TensorPlacementMessage(ranks)))
         }
         Opcode::GetTensorLinks => {

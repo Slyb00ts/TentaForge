@@ -2093,7 +2093,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
     GroupEntry {
         group: FunctionGroup::TensorSpan,
         name: "tensor-span",
-        scope: "span_tensor: between begin_model_load and the first chunk, run the model being loaded as a tensor-parallel group of 2 to 32 distinct open devices of this backend instance (8 before ABI 24), ranks in list order, rank zero the loading device, every rank over every layer; get_tensor_placement: before any load, what each rank of a group of a given size holds (attention layout, cached key heads and slices, a pool block's cost, weights, exchange, working set); get_tensor_links: the links between the ranks of a sealed group, as measured at load",
+        scope: "span_tensor: between begin_model_load and the first chunk, run the model being loaded as a tensor-parallel group of 2 to 32 distinct open devices of this backend instance (8 before ABI 24), ranks in list order, rank zero the loading device, every rank over every layer; get_tensor_placement: before any load, what each rank of a group of a given size holds (attention layout, cached key heads and slices, a pool block's cost, weights, exchange, working set), asked beside the resident metadata the manifest names since ABI 83; get_tensor_links: the links between the ranks of a sealed group, as measured at load",
         // **All four predicates**: `span_tensor` names a loading handle, which group 13 mints;
         // `get_tensor_links` names a seat context, which group 15 defines; a group's ranks are the
         // stages group 23's `get_stage_ledger` answers one ledger each.

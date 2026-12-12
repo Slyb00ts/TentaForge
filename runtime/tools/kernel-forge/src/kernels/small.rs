@@ -1393,6 +1393,20 @@ pub fn kv_append_batched_512_indexed() -> String {
     )
 }
 
+/// **The same indexed append over a cache row of two hundred and fifty-six elements** (ADR-0049 amendment of
+/// 2026-12-11: a card of Qwen4-35B-A3B's tensor group caches its one key head): a pool block's key rows its sixteen
+/// positions' then the two rows its four block keys of 128 take, so a key lands two rows further a block before it.
+pub fn kv_append_batched_256_indexed() -> String {
+    append_batched(
+        256,
+        true,
+        Source::new(
+            "kv_append_batched_256_indexed_gfx1201_v1.s",
+            "Project-owned gfx1201 batched key and value cache append over a cache row of two hundred and fifty-six elements into the qwen4exp sparse attention's cache on a tensor group's card (one key head): a pool block's key rows are its sixteen positions' and then the two rows of its block keys, so a key lands two rows further a block before it; the value is the row of two hundred and fifty-six's.",
+        ),
+    )
+}
+
 /// **The same append over a cache row of two hundred and fifty-six elements** (ADR-0049 slice
 /// S24-7: a card of a tensor-parallel group that caches one key head of 256): a workgroup writes a
 /// whole position, and every shift that was the thousand-and-twenty-four-element row's is this
@@ -1589,10 +1603,12 @@ fn append_batched(position_elements: u32, indexed: bool, mut out: Source) -> Str
     ));
     out.line("s_waitcnt lgkmcnt(0)");
     if indexed {
-        out.comment("the block keys' rows of the blocks before this one, one a block, in the key's elements");
+        out.comment(
+            "the block keys' elements of the blocks before this one, in the key's elements",
+        );
         out.line(&format!(
             "s_lshl_b32 s23, s18, {}",
-            position_elements.trailing_zeros()
+            super::qsa::BLOCK_KEY_ELEMENTS.trailing_zeros()
         ));
     }
     out.line(&format!(

@@ -211,7 +211,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22
@@ -249,7 +249,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22
@@ -287,7 +287,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22
@@ -325,7 +325,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22
@@ -363,7 +363,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22
@@ -401,7 +401,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22
@@ -747,7 +747,7 @@
         s_lshl_b32 s52, s52, 4
         s_add_u32 s52, s52, s53
         v_mov_b32 v21, s52
-        // the key's row past the block keys' rows of the blocks before it: p + p / 16
+        // the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)
         s_lshr_b32 s22, s52, 4
         s_add_u32 s22, s52, s22
         v_mov_b32 v23, s22

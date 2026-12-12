@@ -1093,7 +1093,7 @@ const WIDE: usize = 6;
 const POSITION_BANK: u32 = 40;
 
 pub fn attention_wide() -> String {
-    emit_wide(false, false, false)
+    emit_wide(false, false, 0)
 }
 
 /// **The wide attention over the qwen4exp sparse attention's cache** (ADR-0068 §9): a pool block's key rows are its
@@ -1101,7 +1101,15 @@ pub fn attention_wide() -> String {
 /// `p`), and a row reads only the blocks of four its mask selects (`0x80` the step's first mask row, `0x88` a row's
 /// words, the fold's slot 11 a row's own); a null mask reads every position, the wide attention's bits.
 pub fn attention_wide_indexed() -> String {
-    emit_wide(false, false, true)
+    emit_wide(false, false, 1)
+}
+
+/// **The same reader over a tensor group's card of Qwen4-35B-A3B** (ADR-0049 amendment of 2026-12-11): a cache row of
+/// one key head of 256 (its heads and group from the arguments, as ever), a pool block's key rows its sixteen positions'
+/// then the two rows its four block keys take (a key's row `p + 2 · (p / 16)`). Every row answers the whole reader's bits
+/// for its heads (the AMD backend's card test holds them).
+pub fn attention_wide_indexed_kv1() -> String {
+    emit_wide(false, false, 2)
 }
 
 /// **One sequence slice of a tensor-parallel grid's decode and verify attention** (ADR-0049 slice
@@ -1110,15 +1118,18 @@ pub fn attention_wide_indexed() -> String {
 /// scan folds them — and nothing normalized: each row and head's record is its accumulator, then its
 /// maximum and total, head-major (`[head][row][260]`, the head stride the argument at 0x78).
 pub fn attention_wide_grid() -> String {
-    emit_wide(false, true, false)
+    emit_wide(false, true, 0)
 }
 
 /// The same scan over a four-bit key cache and an eight-bit float value cache.
 pub fn attention_wide_narrow() -> String {
-    emit_wide(true, false, false)
+    emit_wide(true, false, 0)
 }
 
-fn emit_wide(narrow: bool, grid: bool, indexed: bool) -> String {
+/// `block_key_rows`: the rows of block keys past a pool block's sixteen key rows of the indexed cache, zero for any
+/// other cache.
+fn emit_wide(narrow: bool, grid: bool, block_key_rows: u32) -> String {
+    let indexed = block_key_rows > 0;
     assert!(
         !(narrow && grid),
         "a grid slice reads the half-precision cache"
@@ -1127,7 +1138,12 @@ fn emit_wide(narrow: bool, grid: bool, indexed: bool) -> String {
         !(indexed && (narrow || grid)),
         "the indexed cache is the half-precision one of a whole card"
     );
-    let mut out = if indexed {
+    let mut out = if block_key_rows == 2 {
+        Source::new(
+            "attention_wide_indexed_kv1_gfx1201_v1.s",
+            "Project-owned gfx1201 attention over a head of two hundred and fifty-six elements with grouped keys over the qwen4exp sparse attention's cache on a tensor group's card (ADR-0049 amendment of 2026-12-11): the indexed reader's scan over a cache row of one key head, a pool block's key rows its sixteen positions' and then its two block keys' rows, and a position read only where the row's mask selects its block of four; a null mask reads every position.",
+        )
+    } else if indexed {
         Source::new(
             "attention_wide_indexed_gfx1201_v1.s",
             "Project-owned gfx1201 attention over a head of two hundred and fifty-six elements with grouped keys over the qwen4exp sparse attention's cache (ADR-0068): the wide attention's scan, a pool block's key rows its sixteen positions' and then its block keys' row, and a position read only where the row's mask selects its block of four; a null mask reads every position.",
@@ -1510,9 +1526,12 @@ fn emit_wide(narrow: bool, grid: bool, indexed: bool) -> String {
             ));
         } else if indexed {
             out.comment(
-                "the key's row past the block keys' rows of the blocks before it: p + p / 16",
+                "the key's row past the block keys' rows of the blocks before it: p + rows · (p / 16)",
             );
             out.line("s_lshr_b32 s22, s52, 4");
+            if block_key_rows > 1 {
+                out.line(&format!("s_mul_i32 s22, s22, {block_key_rows}"));
+            }
             out.line("s_add_u32 s22, s52, s22");
             out.line("v_mov_b32 v23, s22");
             out.line("v_mul_lo_u32 v22, s15, v23");

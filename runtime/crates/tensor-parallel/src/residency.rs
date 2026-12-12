@@ -113,7 +113,8 @@ impl ShardEngine {
     pub fn of_schedule_class(class: u32) -> TensorParallelResult<Self> {
         match class {
             0 => Ok(Self::Dense),
-            1 | 4 => Ok(Self::Hybrid),
+            // the hybrid engine's routed schedule (4) and its routed stream (5, ADR-0068)
+            1 | 4 | 5 => Ok(Self::Hybrid),
             other => Err(refused(format!("schedule class {other} has no engine"))),
         }
     }
@@ -139,13 +140,14 @@ pub enum PlaneClass {
 
 impl PlaneClass {
     /// The class of an ADR-0016 destination encoding code (`tenta_schedule::dense::plane_of`'s
-    /// table): `Q4_K` 3 and 7, `Q6_K` 4 and 8, `Q8_0` 6, MXFP4 and BF16 at their registry codes.
+    /// table): `Q4_K` 3 and 7, `Q6_K` 4 and 8, `Q8_0` 6 and its row-major 9 (a GGUF `Q8_0` tensor kept as stored, the
+    /// routed stream's and Gemma 4's), MXFP4 and BF16 at their registry codes.
     #[must_use]
     pub const fn of_encoding(code: u32) -> Self {
         match code {
             3 | 7 => Self::Q4,
             4 | 8 => Self::Q6,
-            6 => Self::Q8,
+            6 | 9 => Self::Q8,
             tenta_core_types::encoding_code::MXFP4_RESIDENT => Self::Mxfp4,
             tenta_core_types::encoding_code::BF16_RESIDENT => Self::Bf16,
             5 => Self::Nvfp4,
@@ -155,14 +157,15 @@ impl PlaneClass {
     }
 
     /// **Whether a destination encoding is resident interleaved** in 32-row groups: every code
-    /// but the F32 copy (0), the row-major `Q4_K` and `Q6_K` of the dense profile (3, 4) and
+    /// but the F32 copy (0), the row-major `Q4_K` and `Q6_K` of the dense profile (3, 4), `Q8_0` as
+    /// GGUF stores it (9, row-major in the arena, interleaved by an engine that re-lays it as it lands) and
     /// `Q4_0` as GGUF stores it (`Q4_0_SOURCE`, Gemma 4's matrices: row-major in the arena a rank's
     /// runs are cut from, laid out interleaved on the card only once its engine is made).
     #[must_use]
     pub const fn interleaves(code: u32) -> bool {
         !matches!(
             code,
-            0 | 3 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE
+            0 | 3 | 4 | 9 | tenta_core_types::encoding_code::Q4_0_SOURCE
         )
     }
 }
@@ -456,6 +459,10 @@ pub struct ShardLayer {
     pub mixer: Option<ShardMixer>,
     pub partial_mixer: bool,
     pub attention: Option<ShardAttention>,
+    /// **A routed stream's shared expert** (`ffn_{gate,up,down}_shexp`, ADR-0068 beside ADR-0049): split by its width
+    /// as a dense feed-forward is ([`ShardModel::shared_rows`]), its partial summed with the routed experts' in the
+    /// layer's one exchange; `None` for every other layer.
+    pub shared: Option<[ShardTensor; 3]>,
 }
 
 /// The recurrence's heads and state, as a split reads them.
@@ -620,6 +627,15 @@ pub const ROUTED_SHARE_KEY_HEADS: [usize; 2] = [4, 8];
 
 /// The head width of every share shape the routed engine's split programs are emitted for.
 pub const ROUTED_SHARE_HEAD_DIM: usize = 128;
+
+/// **The share shape of a routed stream's split attention** (ADR-0049 amendment of 2026-12-11): Qwen4-35B-A3B's card
+/// of a pair holds one key head of [`ATTENTION_SHARE_HEAD_DIM`] read by [`STREAM_SHARE_GROUP`] gated query heads (the
+/// AMD backend's `AttentionFlashWideQ8Kv1` and `AttentionHeadRowsQ8Kv1`, its indexed reader and append over a row of
+/// 256), every block key of the replicated indexer beside it.
+pub const STREAM_SHARE_KEY_HEADS: [usize; 1] = [1];
+
+/// The query heads a key head of the routed stream's share shape.
+pub const STREAM_SHARE_GROUP: usize = 8;
 
 /// **The share shapes the dense engine's split attention programs are emitted for** (ADR-0049 slice
 /// S24-7b): a card holds one to four key heads of [`DENSE_SHARE_HEAD_DIM`] elements, each read by
@@ -919,6 +935,17 @@ pub fn attention_split(
             DENSE_SHARE_GROUP,
             &DENSE_SHARE_KEY_HEADS,
         ),
+        ShardEngine::Hybrid
+            if shape.recurrence.is_some()
+                && shape.kv_heads > 0
+                && shape.query_heads == shape.kv_heads * STREAM_SHARE_GROUP =>
+        {
+            (
+                ATTENTION_SHARE_HEAD_DIM,
+                STREAM_SHARE_GROUP,
+                &STREAM_SHARE_KEY_HEADS,
+            )
+        }
         ShardEngine::Hybrid if shape.recurrence.is_some() => (
             ATTENTION_SHARE_HEAD_DIM,
             ATTENTION_SHARE_GROUP,
@@ -961,7 +988,8 @@ pub fn attention_split(
         };
     }
     // **The grid** (slice S24-8): past the key heads, or asked by the diagnostic
-    if shape.engine == ShardEngine::Dense || shape.routed() {
+    // the routed stream's engine runs no grid either
+    if shape.engine == ShardEngine::Dense || shape.routed() || group == STREAM_SHARE_GROUP {
         return whole(WholeAttention::GridEngine);
     }
     if inputs.fp8_cache {
@@ -1475,6 +1503,45 @@ fn affine_columns(
     }
 }
 
+/// **A routed stream's joined recurrent projection `[q k v | z]` cut into its two planes** (ADR-0068): the
+/// projection's rows (two key-head groups and the value heads, each of the state's width) and the gate's (the value
+/// heads'), each a run of the plane's rows, as the engine reads them apart.
+///
+/// # Errors
+///
+/// A shape with no recurrence, or a plane whose rows are not the two together.
+fn joined_qkv_gate(
+    joined: &ShardTensor,
+    shape: &ShapeFacts,
+) -> TensorParallelResult<(ShardTensor, ShardTensor)> {
+    let Some(facts) = shape.recurrence else {
+        return Err(refused(
+            "a joined recurrent projection in a shape with no recurrence".to_owned(),
+        ));
+    };
+    let qkv_rows = (2 * facts.key_heads + facts.value_heads) * facts.state;
+    let gate_rows = facts.value_heads * facts.state;
+    if joined.rows != qkv_rows + gate_rows || !joined.length.is_multiple_of(joined.rows as u64) {
+        return Err(refused(format!(
+            "a joined recurrent projection of {} rows is not {qkv_rows} projection rows and {gate_rows} gate rows",
+            joined.rows
+        )));
+    }
+    let row_bytes = joined.length / joined.rows as u64;
+    let qkv = ShardTensor {
+        length: row_bytes * qkv_rows as u64,
+        rows: qkv_rows,
+        ..*joined
+    };
+    let gate = ShardTensor {
+        offset: joined.offset + qkv.length,
+        length: row_bytes * gate_rows as u64,
+        rows: gate_rows,
+        ..*joined
+    };
+    Ok((qkv, gate))
+}
+
 impl ShardModel {
     /// **The model a manifest describes**: per layer, the `blk.N.` tensors a split cuts, by their
     /// GGUF names, at their arena offsets and lengths, with their stored rows and columns
@@ -1605,11 +1672,33 @@ impl ShardModel {
                     affine_columns(ffn_up, affine("ffn_up"), hidden)?,
                     affine_columns(ffn_down, affine("ffn_down"), ffn_gate.rows)?,
                 );
-                let (mixer, partial_mixer) = match (
+                let (qkv, gate) = match (
                     tensor(layer, "attn_qkv")?,
                     tensor(layer, "attn_gate")?,
-                    tensor(layer, "ssm_out")?,
+                    tensor(layer, "attn_qkv_gate")?,
                 ) {
+                    // **a routed stream's recurrence joins its projection and gate in one plane** (`[q k v | z]`,
+                    // ADR-0068): its two row ranges, as the engine reads them apart
+                    (None, None, Some(joined)) => {
+                        let (qkv, gate) = joined_qkv_gate(&joined, shape)?;
+                        (Some(qkv), Some(gate))
+                    }
+                    (qkv, gate, _) => (qkv, gate),
+                };
+                let shared = match (
+                    tensor(layer, "ffn_gate_shexp")?,
+                    tensor(layer, "ffn_up_shexp")?,
+                    tensor(layer, "ffn_down_shexp")?,
+                ) {
+                    (Some(gate), Some(up), Some(down)) => Some([gate, up, down]),
+                    (None, None, None) => None,
+                    _ => {
+                        return Err(refused(format!(
+                            "layer {layer} names some of its shared expert's planes but not all three"
+                        )));
+                    }
+                };
+                let (mixer, partial_mixer) = match (qkv, gate, tensor(layer, "ssm_out")?) {
                     (Some(qkv), Some(gate), Some(out)) => {
                         (Some(ShardMixer { qkv, gate, out }), false)
                     }
@@ -1660,6 +1749,7 @@ impl ShardModel {
                     mixer,
                     partial_mixer,
                     attention,
+                    shared,
                 })
             })
             .collect::<TensorParallelResult<Vec<_>>>()?;
@@ -1669,6 +1759,41 @@ impl ShardModel {
             layers,
             shape: ShapeFacts { engine, ..*shape },
         })
+    }
+
+    /// **The rows of `layer`'s shared expert rank `rank` of `ranks` computes** (a routed stream's, ADR-0068): its gate
+    /// and up rows and, divided by 256, its contraction steps of the down product, in units of `lcm(row tile, 256)`
+    /// rows as a feed-forward's. The shared expert's planes are the engine's `Q8_0` products as well as the routed
+    /// experts' classes.
+    ///
+    /// # Errors
+    ///
+    /// A layer with no shared expert, planes whose widths disagree or whose units do not divide between the cards.
+    pub fn shared_rows(
+        &self,
+        layer: &ShardLayer,
+        rank: usize,
+        ranks: usize,
+    ) -> TensorParallelResult<Range<usize>> {
+        let Some([gate, up, down]) = layer.shared.as_ref() else {
+            return Err(refused("a layer with no shared expert".to_owned()));
+        };
+        if down.columns != gate.rows || up.rows != gate.rows {
+            return Err(refused(
+                "a shared expert whose down contraction is not its gate's width".to_owned(),
+            ));
+        }
+        let shares = feed_forward_shares(gate.rows, gate.class.row_tile(), ranks)?;
+        if !pair_runs_today(&shares) {
+            return Err(refused(format!(
+                "{} shared expert contraction blocks do not divide between {ranks} cards",
+                gate.rows / STEP_COLUMNS
+            )));
+        }
+        shares
+            .get(rank)
+            .cloned()
+            .ok_or(TensorParallelError::RankOutsideGroup { rank, ranks })
     }
 
     /// **The rows of `layer`'s feed-forward rank `rank` of `ranks` computes**: its gate and up rows
@@ -1945,6 +2070,23 @@ impl ShardModel {
                     (tensor.rows, steps.len() * STEP_COLUMNS)
                 };
                 runs.push(split(tensor, kept, piece)?);
+            }
+            // a routed stream's shared expert, by its own width
+            if let Some([gate, up, down]) = layer.shared.as_ref() {
+                let rows = self.shared_rows(layer, rank, ranks)?;
+                let steps = rows.start / STEP_COLUMNS..rows.end / STEP_COLUMNS;
+                for tensor in [gate, up] {
+                    runs.push(split(
+                        tensor,
+                        tensor.row_runs(std::slice::from_ref(&rows))?,
+                        (rows.len(), tensor.columns),
+                    )?);
+                }
+                runs.push(split(
+                    down,
+                    down.step_runs(&steps)?,
+                    (down.rows, steps.len() * STEP_COLUMNS),
+                )?);
             }
             if let (Some(share), Some(mixer), Some(facts)) = (
                 recurrence.as_ref(),
@@ -2592,6 +2734,7 @@ mod tests {
                 experts: 1,
                 mixer,
                 partial_mixer: false,
+                shared: None,
                 attention,
             });
         }
@@ -3311,6 +3454,7 @@ mod tests {
                 experts: 64,
                 mixer: None,
                 partial_mixer: false,
+                shared: None,
             })
             .collect();
         ShardModel {
@@ -3327,6 +3471,142 @@ mod tests {
                 recurrence: None,
             },
         }
+    }
+
+    /// **A routed stream's rank holds its share of the shared expert's width beside every expert's** (ADR-0068 beside
+    /// ADR-0049; numbers written out): Qwen4-35B-A3B's 512-wide shared expert of a 2,048-wide model, a pair's rank
+    /// keeping 256 of its gate's and up's rows and one of its down plane's two steps, so the shared expert's bytes
+    /// halve with the experts'.
+    ///
+    /// **Mutation caught:** the shared expert kept whole on every card (its bytes not halved), or its down plane cut
+    /// by rows.
+    #[test]
+    fn a_routed_streams_rank_holds_its_share_of_the_shared_expert() {
+        let mut model = olmoe();
+        let mut at = model.arena_bytes;
+        let mut next = |rows: usize, columns: usize| {
+            let tensor = q4_row_major(at, rows, columns);
+            at += tensor.length;
+            tensor
+        };
+        let shared_bytes = 3 * 512 * 8 * 144_u64;
+        for layer in &mut model.layers {
+            layer.shared = Some([next(512, 2_048), next(512, 2_048), next(2_048, 512)]);
+        }
+        model.arena_bytes = at;
+        let without = olmoe()
+            .rank_weight_bytes(0, 2, AttentionCut::Whole)
+            .expect("a routed rank");
+        for rank in 0..2 {
+            assert_eq!(
+                model
+                    .rank_weight_bytes(rank, 2, AttentionCut::Whole)
+                    .expect("a stream's rank"),
+                without + 16 * shared_bytes / 2,
+                "rank {rank}"
+            );
+            assert_eq!(
+                model
+                    .shared_rows(&model.layers[0], rank, 2)
+                    .expect("its rows"),
+                rank * 256..(rank + 1) * 256
+            );
+        }
+    }
+
+    /// **A routed stream's pair splits its attention and cache by key head** (ADR-0049 amendment of 2026-12-11; numbers
+    /// written out): Qwen4-35B-A3B's 16 query heads over 2 key heads of 256 give each card of a pair one key head and its
+    /// eight query heads; four cards, which would need a grid the routed stream's engine does not run, and the narrow
+    /// cache keep it whole (the engine then refuses the group by name).
+    ///
+    /// **Mutation caught:** the stream's share group read as the hybrid's six (its attention kept whole on a pair), or a
+    /// grid placed past the key heads.
+    #[test]
+    fn a_routed_streams_pair_splits_its_attention_by_key_head() {
+        let shape = ShapeFacts {
+            layer_kinds: None,
+            engine: ShardEngine::Hybrid,
+            layers: 40,
+            query_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            recurrence: Some(RecurrenceFacts {
+                value_heads: 32,
+                key_heads: 16,
+                state: 128,
+            }),
+        };
+        let inputs = AttentionInputs::default();
+        let AttentionSplit::KeyHeads(shares) = attention_split(&shape, 2, inputs) else {
+            panic!("a pair splits by key head");
+        };
+        assert_eq!(
+            shares
+                .iter()
+                .map(|share| (share.query.clone(), share.key.clone()))
+                .collect::<Vec<_>>(),
+            vec![(0..8, 0..1), (8..16, 1..2)]
+        );
+        assert_eq!(cache_key_heads(&shape, 2, inputs), vec![1, 1]);
+        assert_eq!(
+            attention_split(&shape, 4, inputs),
+            AttentionSplit::Whole(WholeAttention::GridEngine)
+        );
+        assert_eq!(
+            attention_split(&shape, 2, AttentionInputs::of_cache(true, false)),
+            AttentionSplit::Whole(WholeAttention::NarrowCache)
+        );
+    }
+
+    /// **A routed stream's joined recurrent projection is its two planes** (`[q k v | z]`, ADR-0068): Qwen4-35B-A3B's
+    /// 16 key heads and 32 value heads of 128, 8,192 projection rows then 4,096 gate rows of one `Q8_0` plane.
+    ///
+    /// **Mutation caught:** the gate read from the plane's start, or the projection's rows counted without the
+    /// key heads' two groups.
+    #[test]
+    fn a_joined_recurrent_projection_is_its_two_planes() {
+        let shape = ShapeFacts {
+            layer_kinds: None,
+            engine: ShardEngine::Hybrid,
+            layers: 40,
+            query_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            recurrence: Some(RecurrenceFacts {
+                value_heads: 32,
+                key_heads: 16,
+                state: 128,
+            }),
+        };
+        let row = 2_048 / 32 * 34;
+        let joined = ShardTensor {
+            offset: 4_096,
+            length: 12_288 * row,
+            rows: 12_288,
+            columns: 2_048,
+            class: PlaneClass::Q8,
+            interleaved: false,
+        };
+        let (qkv, gate) = joined_qkv_gate(&joined, &shape).expect("the two planes");
+        assert_eq!(
+            (qkv.offset, qkv.rows, qkv.length),
+            (4_096, 8_192, 8_192 * row)
+        );
+        assert_eq!(
+            (gate.offset, gate.rows, gate.length),
+            (4_096 + 8_192 * row, 4_096, 4_096 * row)
+        );
+        assert!(
+            joined_qkv_gate(
+                &ShardTensor {
+                    rows: 12_000,
+                    ..joined
+                },
+                &shape
+            )
+            .is_err(),
+            "a plane of other rows"
+        );
     }
 
     /// **A routed rank holds its share of every expert's width and the attention whole**
@@ -3403,6 +3683,7 @@ mod tests {
                 experts: 1,
                 mixer: None,
                 partial_mixer: false,
+                shared: None,
             })
             .collect();
         ShardModel {
@@ -4094,6 +4375,9 @@ mod tests {
         assert!(short.row_runs(std::slice::from_ref(&(0..128))).is_err());
         assert!(short.step_runs(&(0..2)).is_err());
         assert_eq!(PlaneClass::of_encoding(5), PlaneClass::Nvfp4);
+        // a GGUF `Q8_0` tensor kept as stored is a `Q8_0` plane, row-major (the routed stream's, ABI 83's series)
+        assert_eq!(PlaneClass::of_encoding(9), PlaneClass::Q8);
+        assert!(!PlaneClass::interleaves(9));
         assert_eq!(PlaneClass::Fp8.row_tile(), 128);
         assert_eq!(PlaneClass::Nvfp4.row_tile(), 128);
     }
@@ -4486,6 +4770,7 @@ mod tests {
                     experts: 1,
                     mixer: None,
                     partial_mixer: false,
+                    shared: None,
                 }
             })
             .collect();

@@ -133,9 +133,9 @@ pub(crate) const fn head_logits_bytes(vocabulary: usize) -> u64 {
 /// it, each buffer in whole `granule`s as the driver charges it: its partial, two receive slots a
 /// sender ([`crate::kernels::group::ReceiveSlots`]), the rank tree's `ranks − 2` intermediate sums
 /// (one allocation), all [`exchange_slot_bytes`] wide, and the split head's buffer of whole logits
-/// rows ([`head_logits_bytes`]). The head's buffer is counted whatever the head's encoding: a head
-/// that does not split (an MXFP4 or `Q8_0` one) leaves it unallocated, an upper bound of
-/// [`head_logits_bytes`]; the signal banks are host memory and a sender whose peer mapping is
+/// rows ([`head_logits_bytes`]) where `splits_head` ([`head_splits`]): a head that does not split (an
+/// MXFP4 or `Q8_0` one, the routed stream's) leaves it unallocated. A caller that cannot read the head
+/// passes `true`, an upper bound of [`head_logits_bytes`]; the signal banks are host memory and a sender whose peer mapping is
 /// refused gets host slots, so neither is the card's. It replaced the fixed
 /// `residency::PAIR_EXCHANGE_BYTES` (256 MiB, "with room to spare") for this engine: the 27B's pair
 /// holds 189,399,040 bytes (2026-11-16, `--diagnostics memory-trace`).
@@ -145,6 +145,7 @@ pub(crate) fn exchange_device_bytes(
     vocabulary: usize,
     ranks: usize,
     granule: u64,
+    splits_head: bool,
 ) -> u64 {
     let charged = |bytes: u64| bytes.next_multiple_of(granule.max(1));
     let slot = charged(exchange_slot_bytes(chunk, hidden));
@@ -155,7 +156,29 @@ pub(crate) fn exchange_device_bytes(
     };
     slot.saturating_mul(1 + 2 * senders)
         .saturating_add(tree)
-        .saturating_add(charged(head_logits_bytes(vocabulary)))
+        .saturating_add(if splits_head {
+            charged(head_logits_bytes(vocabulary))
+        } else {
+            0
+        })
+}
+
+/// **Whether a group of `ranks` splits the head `head` by its rows** (ADR-0049 rule 1 over the head's tiles): a tiled
+/// `Q4_K`, `Q6_K`, BF16 or FP8 plane of every row of the vocabulary whose shares are whole tiles on every rank. The
+/// cut and the placement's price of the logits rows' buffer ([`exchange_device_bytes`]) read this one rule.
+pub(crate) fn head_splits(head: &Plane, vocabulary: usize, ranks: usize) -> bool {
+    head.rows == vocabulary
+        && head.group_shift != 0
+        // a row of the head depends on its own weights alone, BF16's included
+        && matches!(head.kind, Kind::Q4 | Kind::Q6 | Kind::Bf16 | Kind::Fp8)
+        // every rank cuts its share whole, or no rank splits the head: decided before anything
+        // is allocated, the same on every card
+        && (0..ranks).all(|rank| {
+            TensorRank::new(rank, ranks)
+                .and_then(|other| head_share(head, other))
+                .and_then(|rows| rows_share(head, rows))
+                .is_ok()
+        })
 }
 
 /// Bytes of one copy workgroup.
@@ -176,6 +199,10 @@ pub(super) struct FfnShard {
     /// over this card's width of every expert, `gate`, `up` and `down` its expert tensors (one share
     /// plane each, the planes `*_plane_bytes` apart); `None` for a dense feed-forward.
     routed: Option<tenta_schedule::mixed::RoutedLayer>,
+    /// **A routed stream's shared expert share** (ADR-0068 beside ADR-0049): this card's rows of its gate and up
+    /// planes and the same steps of its down plane's contraction (`ShardModel::shared_rows`), its gated output a
+    /// partial the layer's one exchange sums with the routed experts'; `None` for a layer with no shared expert.
+    pub(super) shared: Option<[Plane; 3]>,
 }
 
 /// **One run of this card's value heads that the delta rule walks in a single dispatch.**
@@ -1161,6 +1188,7 @@ pub(crate) fn shard_model(
     shape: &ModelShape,
     recurrence: &RecurrenceShape,
     arena_bytes: u64,
+    stream: Option<&tenta_schedule::stream::StreamParts>,
 ) -> io::Result<ShardModel> {
     Ok(ShardModel {
         engine: tenta_tensor_parallel::residency::ShardEngine::Hybrid,
@@ -1215,6 +1243,10 @@ pub(crate) fn shard_model(
                     mixer,
                     partial_mixer,
                     attention,
+                    // a routed stream's shared expert, split by its width (`ShardModel::shared_rows`)
+                    shared: stream
+                        .and_then(|parts| parts.layers.get(index))
+                        .map(|parts| parts.shared.each_ref().map(shard_tensor)),
                 })
             })
             .collect::<io::Result<_>>()?,
@@ -1238,7 +1270,7 @@ pub(super) fn cut_state_heads(
     recurrence: &RecurrenceShape,
     group: TensorRank,
 ) -> io::Result<Option<(usize, usize)>> {
-    Ok(shard_model(layers, shape, recurrence, 0)?
+    Ok(shard_model(layers, shape, recurrence, 0, None)?
         .recurrence_share(group.rank(), group.ranks())
         .and_then(|_| HeadSplit::of(group.rank(), group.ranks(), recurrence))
         .filter(|split| split.heads < recurrence.value_heads)
@@ -1297,9 +1329,10 @@ pub(crate) fn shard_window(
     recurrence: &RecurrenceShape,
     group: TensorRank,
     attention: impl Into<tenta_tensor_parallel::residency::AttentionCut>,
+    stream: Option<&tenta_schedule::stream::StreamParts>,
 ) -> io::Result<crate::kernels::tiers::StageWindow> {
     let base: Vec<(u64, u64)> = window.ranges().collect();
-    let ranges = shard_model(layers, shape, recurrence, window.arena)?
+    let ranges = shard_model(layers, shape, recurrence, window.arena, stream)?
         .rank_ranges(&base, group.rank(), group.ranks(), attention)
         .map_err(|error| refused_input(error.to_string()))?;
     window.narrowed(&ranges)
@@ -1526,6 +1559,7 @@ impl ScheduleEngine {
             &self.shape,
             &self.recurrence,
             self.weights.window().map_or(0, |window| window.arena),
+            self.stream.as_deref(),
         )?;
         let residency =
             |error: tenta_tensor_parallel::TensorParallelError| refused_input(error.to_string());
@@ -1660,7 +1694,27 @@ impl ScheduleEngine {
                 head.bytes,
             ))
         };
-        for (layer, rows) in self.layers.iter().zip(&shares) {
+        for (index, (layer, rows)) in self.layers.iter().zip(&shares).enumerate() {
+            // a routed stream's shared expert, by its own width (`ShardModel::shared_rows`)
+            let shared = match (
+                self.stream
+                    .as_deref()
+                    .and_then(|parts| parts.layers.get(index)),
+                model.layers.get(index),
+            ) {
+                (Some(parts), Some(facts)) => {
+                    let rows = model
+                        .shared_rows(facts, group.rank(), group.ranks())
+                        .map_err(residency)?;
+                    let [gate, up, down] = parts.shared;
+                    Some([
+                        absolute(rows_share(&gate, rows.clone())?)?,
+                        absolute(rows_share(&up, rows.clone())?)?,
+                        contraction(&down, steps_of(&rows))?,
+                    ])
+                }
+                _ => None,
+            };
             let (gate, up, down, routed) = match layer.routed {
                 Some(routed) => {
                     let experts = routed.experts;
@@ -1700,6 +1754,7 @@ impl ScheduleEngine {
                 down,
                 down_cut,
                 routed,
+                shared,
             });
             mixers.push(
                 match (heads.as_ref(), layer.qkv, layer.gate, layer.ssm_out) {
@@ -1914,18 +1969,7 @@ impl ScheduleEngine {
         // and every other card's, and the argmax and the host copy read the whole row as they
         // always did. A row of the head depends on its own weights alone, so every logit is the
         // one a card computing the whole head writes, whatever the group's size.
-        let splits_head = self.head.rows == self.vocabulary
-            && self.head.group_shift != 0
-            // a row of the head depends on its own weights alone, BF16's included
-            && matches!(self.head.kind, Kind::Q4 | Kind::Q6 | Kind::Bf16 | Kind::Fp8)
-            // every rank cuts its share whole, or no rank splits the head: decided before anything
-            // is allocated, the same on every card
-            && (0..group.ranks()).all(|rank| {
-                TensorRank::new(rank, group.ranks())
-                    .and_then(|other| head_share(&self.head, other))
-                    .and_then(|rows| rows_share(&self.head, rows))
-                    .is_ok()
-            });
+        let splits_head = head_splits(&self.head, self.vocabulary, group.ranks());
         let logits_bytes = head_logits_bytes(self.vocabulary);
         let head = splits_head
             .then(|| -> io::Result<_> {
@@ -2747,9 +2791,8 @@ impl ScheduleEngine {
         self.tensor
             .as_ref()
             .filter(|state| state.map.is_some() && state.meeting.is_some())
-            .filter(|state| state.attention.iter().any(Option::is_some))
-            .and(self.attention_place.as_ref())
-            .map(|place| (place.query.len(), place.key.len()))
+            .and_then(|state| state.attention.iter().flatten().next())
+            .map(|shard| (shard.heads.query, shard.heads.key))
     }
 
     /// **The value heads this card owns of the state, whether or not a pass is armed** (ADR-0053):
@@ -3392,6 +3435,70 @@ impl TensorStep {
             real,
         )?;
         Ok(true)
+    }
+
+    /// **A routed stream layer's shares** (ADR-0068 beside ADR-0049): this card's share of every expert's width
+    /// (`gate`, `up`, `down` and the route over them) and of its shared expert, each an address of its own read from a
+    /// base of zero; `None` for a layer whose shard holds no routed share or no shared expert.
+    pub(super) fn stream_shares(
+        &self,
+        index: usize,
+    ) -> Option<([Plane; 3], tenta_schedule::mixed::RoutedLayer, [Plane; 3])> {
+        let shard = self.layers.get(index)?;
+        Some((
+            [shard.gate, shard.up, shard.down],
+            shard.routed?,
+            shard.shared?,
+        ))
+    }
+
+    /// **Where a routed stream layer's combine writes this card's partial**: the exchange's own partial, which
+    /// [`Self::stream_sum`] all-reduces into the stream's `hidden`.
+    pub(super) const fn stream_partial(&self) -> u64 {
+        self.partial
+    }
+
+    /// **The stream's `hidden` cleared from the exchange slot of zeros**, the residual an all-reduce then adds the
+    /// group's partials to (a routed stream's block writes its output alone into `hidden`, `stream_layer`, so the
+    /// row held the last block's output, already read).
+    ///
+    /// # Errors
+    ///
+    /// A group cut with no slot of zeros.
+    pub(super) fn clear_from_zeros(
+        &self,
+        plan: &mut Vec<Dispatch>,
+        hidden: u64,
+        bytes: usize,
+    ) -> io::Result<()> {
+        if self.zeros == 0 {
+            return Err(refused_input(
+                "a routed stream on a group cut with no zeros",
+            ));
+        }
+        plan.push(copy_dispatch(hidden, self.zeros, bytes, true));
+        Ok(())
+    }
+
+    /// **A routed stream layer's feed-forward summed over the group** (ADR-0068 beside ADR-0049): the combine wrote
+    /// this card's shared expert and experts into [`Self::stream_partial`]; `hidden` is cleared and the group's
+    /// partials all-reduced into it, the layer's one feed-forward exchange, so `hidden` holds the block's output alone
+    /// as on one card.
+    ///
+    /// # Errors
+    ///
+    /// What the clear and the all-reduce refuse.
+    pub(super) fn stream_sum(
+        &mut self,
+        runner: &mut DispatchRunner,
+        plan: &mut Vec<Dispatch>,
+        index: usize,
+        (hidden, width): (u64, usize),
+        count: usize,
+        real: usize,
+    ) -> io::Result<()> {
+        self.clear_from_zeros(plan, hidden, count * width * 4)?;
+        self.all_reduce(runner, plan, index * EXCHANGES + 1, hidden, width, real)
     }
 
     /// **The token maxima of a row-parallel FP8 product's input, gathered on every card**
@@ -7220,7 +7327,7 @@ mod residency_tests {
             .expect("an attention layer");
         let mut short = layers.clone();
         short[index].value = None;
-        let refusal = shard_model(&short, &shape, &recurrence, arena).expect_err("refused");
+        let refusal = shard_model(&short, &shape, &recurrence, arena, None).expect_err("refused");
         assert!(
             refusal.to_string().contains(&format!("layer {index} "))
                 && refusal.to_string().contains("attn_v"),
@@ -7231,7 +7338,7 @@ mod residency_tests {
         none[index].key = None;
         none[index].value = None;
         none[index].output = None;
-        let model = shard_model(&none, &shape, &recurrence, arena).expect("no attention");
+        let model = shard_model(&none, &shape, &recurrence, arena, None).expect("no attention");
         assert!(model.layers[index].attention.is_none());
     }
 
@@ -7244,7 +7351,7 @@ mod residency_tests {
         // head on every rank. **Mutation caught:** a cut that holds its share while the rule or the
         // walk names another, or one that compacts a recurrence the walk keeps whole.
         let (layers, shape, recurrence, _, arena) = qwen38();
-        let model = shard_model(&layers, &shape, &recurrence, arena).expect("the model");
+        let model = shard_model(&layers, &shape, &recurrence, arena, None).expect("the model");
         for ranks in 2..=8 {
             let mut busiest = 0;
             for rank in 0..ranks {
@@ -7280,10 +7387,10 @@ mod residency_tests {
     fn a_pair_rank_holds_its_shards_packed() {
         let (layers, shape, recurrence, starts, arena) = qwen38();
         let stage = StageWindow::of(&starts, 0..64, arena).expect("every layer");
-        let model = shard_model(&layers, &shape, &recurrence, arena).expect("the model");
+        let model = shard_model(&layers, &shape, &recurrence, arena, None).expect("the model");
         for rank in 0..2 {
             let group = TensorRank::new(rank, 2).unwrap();
-            let window = shard_window(&stage, &layers, &shape, &recurrence, group, true)
+            let window = shard_window(&stage, &layers, &shape, &recurrence, group, true, None)
                 .expect("the rank's window");
             assert_eq!(
                 window.bytes(),

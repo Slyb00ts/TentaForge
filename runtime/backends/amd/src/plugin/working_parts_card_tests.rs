@@ -133,6 +133,7 @@ fn parts_are_the_allocations(pair: bool) {
             model_shape.vocabulary,
             2,
             granule,
+            true,
         )
     } else {
         0
@@ -416,6 +417,7 @@ fn start_parts_are_the_fall(pair: bool) {
                 model_shape.vocabulary,
                 2,
                 granule,
+                true,
             ),
         )
     } else {

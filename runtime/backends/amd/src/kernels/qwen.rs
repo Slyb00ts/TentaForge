@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 218] = [
+pub const COMPARED_ELSEWHERE: [&str; 222] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -55,6 +55,12 @@ pub const COMPARED_ELSEWHERE: [&str; 218] = [
     // its head-rows twin for the sparse attention's deep rows, held to its bits row by row by
     // `kernels::qwen4_attention_device_tests`
     "AttentionHeadRowsQ16Kv2",
+    // their twins, the decode reader's and the append's over one rank's key head of a tensor group (ADR-0049 amendment of
+    // 2026-12-11), held head by head to the whole programs' bits by `kernels::qwen4_attention_device_tests`
+    "AttentionFlashWideQ8Kv1",
+    "AttentionHeadRowsQ8Kv1",
+    "AttentionWideIndexedKv1",
+    "KvAppendBatched256Indexed",
     // the stream programs, held by `kernels::stream::device_tests` against the Flash-Next oracle where the class-5
     // engine dispatches them (ADR-0068, TF-P02-138)
     "StreamNorm",

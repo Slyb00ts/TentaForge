@@ -5370,6 +5370,8 @@ pub struct TensorSpanModel<'a> {
     pub shape: &'a crate::plugin::repr::ModelShapeRepr,
     pub manifest: &'a [u8],
     pub manifest_hash: crate::plugin::repr::ContentHashRepr,
+    /// The resident metadata the manifest's section names (ABI 83), asked beside it; `None` for a model that has none.
+    pub metadata: Option<(&'a [u8], crate::plugin::repr::ContentHashRepr)>,
     /// The cache encoding pair the placement word is asked in.
     pub encodings: (u32, u32),
     /// The prompt pass the placement word's working set is asked at (beside an empty plan).
@@ -5384,7 +5386,9 @@ pub struct TensorSpanModel<'a> {
 /// holds the backend to the group's contract:
 ///
 /// - `get_tensor_placement` answers a group of two (the host admits the answer: one rank each,
-///   in order), and a group of one is refused;
+///   in order), and a group of one is refused; since ABI 83 it is asked beside the model's resident
+///   metadata, and the pair beside metadata under a forged address and beside metadata (under its own
+///   address) the manifest's section does not name must both be refused;
 /// - on a fresh load, `span_tensor` is refused for a load nobody began and for a rank zero on
 ///   `other`; the legal group `[loading, other]` is taken, and a second `span_tensor` and a
 ///   `span_model` after it are refused;
@@ -5494,6 +5498,7 @@ where
         model.shape,
         model.manifest,
         model.manifest_hash,
+        model.metadata,
         &query(2),
         &[],
     ) {
@@ -5506,12 +5511,37 @@ where
             model.shape,
             model.manifest,
             model.manifest_hash,
+            model.metadata,
             &query(1),
             &[],
         )
         .is_ok()
     {
         return CheckOutcome::Unrefused;
+    }
+    // ABI 83: metadata under an address whose digest is not its bytes', and metadata the manifest's section does not
+    // name, both admitted by the host (every address is canonical) and refused by the callee
+    let mut forged_metadata = conformance_metadata_hash();
+    forged_metadata.digest[0] ^= 1;
+    let unnamed: &[u8] = b"atem";
+    for metadata in [
+        (CONFORMANCE_METADATA, forged_metadata),
+        (unnamed, named_hash(unnamed, b"tentaforge-model-section")),
+    ] {
+        if adapter
+            .tensor_placement(
+                loading,
+                model.shape,
+                model.manifest,
+                model.manifest_hash,
+                Some(metadata),
+                &query(2),
+                &[],
+            )
+            .is_ok()
+        {
+            return CheckOutcome::Unrefused;
+        }
     }
     let legal = [Rank::new(loading), Rank::new(other)];
 

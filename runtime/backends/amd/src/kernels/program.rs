@@ -156,11 +156,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// release's FP8 prompt product (Gemma 4 31B, 2026-12-11) 277 in the same, and the 4- and 8-bit affine column forms
 /// (2026-12-11) 279 in a hundred and fifty-seven, and the routed engine's share programs of four and eight key heads
 /// (prompt, decode and verify readers) and the column copy (OLMoE's split cache on a tensor group) 286 in a hundred
-/// and sixty-one.
+/// and sixty-one, and both prompt attentions, its decode reader and its append over one rank's key head of a routed
+/// stream's tensor group (ADR-0049 amendment of 2026-12-11) 290 in a hundred and sixty-four.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 161 * 65_536;
+pub const CODE_BYTES: u64 = 164 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -421,6 +422,9 @@ pub enum Program {
     /// The batched cache append over a row of 512 elements (TF-P02-079, Nemotron).
     KvAppendBatched512,
     KvAppendBatched512Indexed,
+    /// **The sparse attention's append over a tensor group's card of Qwen4-35B-A3B** (ADR-0049 amendment of
+    /// 2026-12-11): a row of one key head of 256, a key block's sixteen rows then two rows of block keys.
+    KvAppendBatched256Indexed,
     /// The batched cache append over a row of 256 elements: one card's key head of a
     /// tensor-parallel group (ADR-0049 S24-7).
     KvAppendBatched256,
@@ -520,6 +524,10 @@ pub enum Program {
     /// The attention of a model whose head is twice the width the narrow programs are built for.
     AttentionWide,
     AttentionWideIndexed,
+    /// **`AttentionWideIndexed` over a tensor group's card of Qwen4-35B-A3B** (ADR-0049 amendment of 2026-12-11): a
+    /// row of one key head of 256, a key block's sixteen rows then two rows of block keys. Every row answers the whole
+    /// reader's bits for its heads (`kernels::qwen4_attention_device_tests`).
+    AttentionWideIndexedKv1,
     /// The same wide-head scan over a four-bit key cache and eight-bit float values.
     AttentionWideInt4KeysFp8Values,
     /// The same, one workgroup to a tile of consecutive prompt tokens rather than to a token.
@@ -678,6 +686,13 @@ pub enum Program {
     /// so a tile is skipped unless one of two tokens selects a block of it. Every row answers `AttentionFlashWideQ16Kv2`'s
     /// bits (`kernels::qwen4_attention_device_tests`).
     AttentionHeadRowsQ16Kv2,
+    /// **One rank's key head of Qwen4-35B-A3B's prompt attention on a tensor group** (ADR-0049 amendment of
+    /// 2026-12-11): `AttentionFlashWideQ16Kv2`'s body and arguments at eight query heads over one key head, a cache
+    /// row of 256. Every head answers the whole program's bits (`kernels::qwen4_attention_device_tests`).
+    AttentionFlashWideQ8Kv1,
+    /// `AttentionHeadRowsQ16Kv2` over one rank's key head (ADR-0049 amendment of 2026-12-11): workgroup `g` the token
+    /// pair `g`. Every row answers `AttentionFlashWideQ8Kv1`'s bits, and so the whole program's.
+    AttentionHeadRowsQ8Kv1,
     /// **One sequence slice of a tensor-parallel grid's decode and verify attention** (ADR-0049
     /// S24-8): `AttentionWide`'s scan and fold over the slice's compacted cache, a partial softmax
     /// record of every row and head in place of the attended row.
@@ -961,7 +976,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 286;
+    pub const COUNT: usize = 290;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1028,6 +1043,7 @@ impl Program {
         Self::RowMean,
         Self::KvAppendBatched512,
         Self::KvAppendBatched512Indexed,
+        Self::KvAppendBatched256Indexed,
         Self::KvAppendBatched256,
         Self::AttentionFlashH64x32Bidirectional,
         Self::AttentionFlashDflash,
@@ -1069,6 +1085,7 @@ impl Program {
         Self::DeltaSplit,
         Self::AttentionWide,
         Self::AttentionWideIndexed,
+        Self::AttentionWideIndexedKv1,
         Self::AttentionWideInt4KeysFp8Values,
         Self::AttentionWideTiled,
         Self::AttentionFlashWide,
@@ -1132,6 +1149,8 @@ impl Program {
         Self::AttentionFlashWideQ16,
         Self::AttentionFlashWideQ16Kv2,
         Self::AttentionHeadRowsQ16Kv2,
+        Self::AttentionFlashWideQ8Kv1,
+        Self::AttentionHeadRowsQ8Kv1,
         Self::AttentionFlashH4,
         Self::AttentionFlashH8,
         Self::AttentionFlashH12,
@@ -1347,6 +1366,7 @@ impl Program {
             Self::RowMean => "emit_row_mean",
             Self::KvAppendBatched512 => "emit_kv_append_batched512",
             Self::KvAppendBatched512Indexed => "emit_kv_append_batched512_indexed",
+            Self::KvAppendBatched256Indexed => "emit_kv_append_batched256_indexed",
             Self::KvAppendBatched256 => "emit_kv_append_batched256",
             Self::AttentionFlashH64x32Bidirectional => "emit_attention_flash_h64x32_bidirectional",
             Self::AttentionFlashDflash => "emit_attention_flash_dflash",
@@ -1400,6 +1420,7 @@ impl Program {
             Self::DeltaSplit => "emit_delta_split",
             Self::AttentionWide => "emit_attention_wide",
             Self::AttentionWideIndexed => "emit_attention_wide_indexed",
+            Self::AttentionWideIndexedKv1 => "emit_attention_wide_indexed_kv1",
             Self::AttentionWideInt4KeysFp8Values => "emit_attention_wide_int4_keys_fp8_values",
             Self::AttentionWideTiled => "emit_attention_wide_tiled",
             Self::AttentionFlashWide => "emit_attention_flash_wide",
@@ -1489,6 +1510,8 @@ impl Program {
             Self::AttentionFlashWideQ16 => "emit_attention_flash_wide_q16",
             Self::AttentionFlashWideQ16Kv2 => "emit_attention_flash_wide_q16_kv2",
             Self::AttentionHeadRowsQ16Kv2 => "emit_attention_head_rows_q16_kv2",
+            Self::AttentionFlashWideQ8Kv1 => "emit_attention_flash_wide_q8_kv1",
+            Self::AttentionHeadRowsQ8Kv1 => "emit_attention_head_rows_q8_kv1",
             Self::AttentionFlashWideH6 => "emit_attention_flash_wide_h6",
             Self::AttentionWideGrid => "emit_attention_wide_grid",
             Self::AttentionFlashWideGrid => "emit_attention_flash_wide_grid",
@@ -1667,6 +1690,7 @@ impl Program {
             Self::RowMean => emitter.emit_row_mean(),
             Self::KvAppendBatched512 => emitter.emit_kv_append_batched512(),
             Self::KvAppendBatched512Indexed => emitter.emit_kv_append_batched512_indexed(),
+            Self::KvAppendBatched256Indexed => emitter.emit_kv_append_batched256_indexed(),
             Self::KvAppendBatched256 => emitter.emit_kv_append_batched256(),
             Self::AttentionFlashH64x32Bidirectional => {
                 emitter.emit_attention_flash_h64x32_bidirectional()
@@ -1722,6 +1746,7 @@ impl Program {
             Self::DeltaSplit => emitter.emit_delta_split(),
             Self::AttentionWide => emitter.emit_attention_wide(),
             Self::AttentionWideIndexed => emitter.emit_attention_wide_indexed(),
+            Self::AttentionWideIndexedKv1 => emitter.emit_attention_wide_indexed_kv1(),
             Self::AttentionWideInt4KeysFp8Values => {
                 emitter.emit_attention_wide_int4_keys_fp8_values()
             }
@@ -1813,6 +1838,8 @@ impl Program {
             Self::AttentionFlashWideQ16 => emitter.emit_attention_flash_wide_q16(),
             Self::AttentionFlashWideQ16Kv2 => emitter.emit_attention_flash_wide_q16_kv2(),
             Self::AttentionHeadRowsQ16Kv2 => emitter.emit_attention_head_rows_q16_kv2(),
+            Self::AttentionFlashWideQ8Kv1 => emitter.emit_attention_flash_wide_q8_kv1(),
+            Self::AttentionHeadRowsQ8Kv1 => emitter.emit_attention_head_rows_q8_kv1(),
             Self::AttentionFlashWideH6 => emitter.emit_attention_flash_wide_h6(),
             Self::AttentionWideGrid => emitter.emit_attention_wide_grid(),
             Self::AttentionFlashWideGrid => emitter.emit_attention_flash_wide_grid(),
@@ -1993,6 +2020,7 @@ impl Program {
             Self::RowMean => Some("row_mean_gfx1201_v1.s"),
             Self::KvAppendBatched512 => Some("kv_append_batched_512_gfx1201_v1.s"),
             Self::KvAppendBatched512Indexed => Some("kv_append_batched_512_indexed_gfx1201_v1.s"),
+            Self::KvAppendBatched256Indexed => Some("kv_append_batched_256_indexed_gfx1201_v1.s"),
             Self::KvAppendBatched256 => Some("kv_append_batched_256_gfx1201_v1.s"),
             Self::AttentionFlashH64x32Bidirectional => {
                 Some("attention_flash_h64x32_bidirectional_gfx1201_v1.s")
@@ -2052,6 +2080,7 @@ impl Program {
             Self::DeltaSplit => Some("delta_split_gfx1201_v1.s"),
             Self::AttentionWide => Some("attention_wide_gfx1201_v1.s"),
             Self::AttentionWideIndexed => Some("attention_wide_indexed_gfx1201_v1.s"),
+            Self::AttentionWideIndexedKv1 => Some("attention_wide_indexed_kv1_gfx1201_v1.s"),
             Self::AttentionWideInt4KeysFp8Values => Some("attention_wide_int4k_fp8v_gfx1201_v1.s"),
             Self::AttentionWideTiled => Some("attention_wide_tiled_gfx1201_v1.s"),
             Self::AttentionFlashWide => Some("attention_flash_wide_gfx1201_v1.s"),
@@ -2145,6 +2174,8 @@ impl Program {
             Self::AttentionFlashWideQ16 => Some("attention_flash_wide_q16_gfx1201_v1.s"),
             Self::AttentionFlashWideQ16Kv2 => Some("attention_flash_wide_q16_kv2_gfx1201_v1.s"),
             Self::AttentionHeadRowsQ16Kv2 => Some("attention_head_rows_q16_kv2_gfx1201_v1.s"),
+            Self::AttentionFlashWideQ8Kv1 => Some("attention_flash_wide_q8_kv1_gfx1201_v1.s"),
+            Self::AttentionHeadRowsQ8Kv1 => Some("attention_head_rows_q8_kv1_gfx1201_v1.s"),
             Self::AttentionFlashWideH6 => Some("attention_flash_wide_h6_gfx1201_v1.s"),
             Self::AttentionWideGrid => Some("attention_wide_grid_gfx1201_v1.s"),
             Self::AttentionFlashWideGrid => Some("attention_flash_wide_grid_gfx1201_v1.s"),
@@ -2262,7 +2293,7 @@ impl Program {
             // Qwen3.5's small hybrids: four query heads to a key head
             Self::AttentionFlashWideQ8 | Self::AttentionFlashWideQ16 => 4,
             // Qwen4-35B-A3B: eight query heads to a key head
-            Self::AttentionFlashWideQ16Kv2 => 8,
+            Self::AttentionFlashWideQ16Kv2 | Self::AttentionFlashWideQ8Kv1 => 8,
             _ => 1,
         }
     }
@@ -2278,7 +2309,7 @@ impl Program {
             | Self::AttentionFlashFp8CacheH6
             | Self::AttentionFlashFp8CacheH12 => 32,
             // Qwen4's sparse head rows: a wave is two tokens of a key head's eight query heads
-            Self::AttentionHeadRowsQ16Kv2 => 2,
+            Self::AttentionHeadRowsQ16Kv2 | Self::AttentionHeadRowsQ8Kv1 => 2,
             _ => 16,
         }
     }
@@ -2348,6 +2379,7 @@ impl Program {
             Self::RowMean => 256,
             Self::KvAppendBatched512 => 256,
             Self::KvAppendBatched512Indexed => 256,
+            Self::KvAppendBatched256Indexed => 256,
             Self::KvAppendBatched256 => 256,
             Self::AttentionFlashH64x32Bidirectional => 32,
             Self::AttentionFlashDflash => 32,
@@ -2395,6 +2427,7 @@ impl Program {
             Self::DeltaSplit => 256,
             Self::AttentionWide => 256,
             Self::AttentionWideIndexed => 256,
+            Self::AttentionWideIndexedKv1 => 256,
             Self::AttentionWideInt4KeysFp8Values => 256,
             Self::AttentionWideTiled => 256,
             // kernel-forge's attention_flash_wide grouped geometry: the six heads of a key head
@@ -2484,6 +2517,8 @@ impl Program {
             Self::AttentionFlashWideQ16 => 128,
             Self::AttentionFlashWideQ16Kv2 => 256,
             Self::AttentionHeadRowsQ16Kv2 => 32,
+            Self::AttentionFlashWideQ8Kv1 => 256,
+            Self::AttentionHeadRowsQ8Kv1 => 32,
             Self::AttentionFlashWideH6 => 192,
             Self::AttentionWideGrid => 256,
             Self::AttentionFlashWideGrid => 192,
@@ -2648,6 +2683,7 @@ impl Program {
             Self::RowMean => 0,
             Self::KvAppendBatched512 => 0,
             Self::KvAppendBatched512Indexed => 0,
+            Self::KvAppendBatched256Indexed => 0,
             Self::KvAppendBatched256 => 0,
             Self::AttentionFlashH64x32Bidirectional => 0,
             Self::AttentionFlashDflash => 0,
@@ -2699,6 +2735,7 @@ impl Program {
             Self::DeltaSplit => 65_280,
             Self::AttentionWide => 8_320,
             Self::AttentionWideIndexed => 8_320,
+            Self::AttentionWideIndexedKv1 => 8_320,
             Self::AttentionWideInt4KeysFp8Values => 8_320,
             Self::AttentionWideTiled => 8_320,
             // two buffers of a key tile's sixteen key and sixteen value operands
@@ -2790,6 +2827,8 @@ impl Program {
             Self::AttentionFlashWideQ16 => 32_768,
             Self::AttentionFlashWideQ16Kv2 => 32_768,
             Self::AttentionHeadRowsQ16Kv2 => 0,
+            Self::AttentionFlashWideQ8Kv1 => 32_768,
+            Self::AttentionHeadRowsQ8Kv1 => 0,
             Self::AttentionFlashWideH6 => 32_768,
             Self::AttentionWideGrid => 8_320,
             Self::AttentionFlashWideGrid => 32_768,
@@ -3256,7 +3295,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 101] = [
+        const MIXED_ONLY: [(&str, &str); 105] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3424,8 +3463,24 @@ mod tests {
                 "the sparse attention's decode reader under a row's mask (ADR-0068 §9)",
             ),
             (
+                "KvAppendBatched256Indexed",
+                "the sparse attention's cache append on a tensor group's card (ADR-0049 amendment of 2026-12-11)",
+            ),
+            (
+                "AttentionWideIndexedKv1",
+                "the sparse attention's decode reader on a tensor group's card (ADR-0049 amendment of 2026-12-11)",
+            ),
+            (
                 "AttentionHeadRowsQ16Kv2",
                 "the sparse attention's deep prompt rows, a wave a key head's query heads over two tokens (ADR-0068 §9)",
+            ),
+            (
+                "AttentionFlashWideQ8Kv1",
+                "one rank's key head of Qwen4-35B-A3B's prompt attention on a tensor group (ADR-0049 amendment of 2026-12-11)",
+            ),
+            (
+                "AttentionHeadRowsQ8Kv1",
+                "one rank's key head of the sparse attention's deep prompt rows on a tensor group (ADR-0049 amendment of 2026-12-11)",
             ),
             (
                 "AttentionFlashFp8",

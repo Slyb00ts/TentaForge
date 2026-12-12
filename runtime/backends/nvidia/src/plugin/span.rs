@@ -3841,11 +3841,15 @@ pub(crate) fn tensor_placement_planned(
 
 /// `get_tensor_placement` (group 25): every rank's placement of a group, before any load, into the caller's
 /// destination, and their count. A plan is resolved as `set_precision_plan` resolves it (a refused plan or a
-/// recurrent state other than exact is `UNSUPPORTED`, by name), as is a group the engine does not run.
+/// recurrent state other than exact is `UNSUPPORTED`, by name), as is a group the engine does not run. The resident
+/// metadata beside the manifest (ABI 83) is held to its address and the manifest's section as the working-set words
+/// hold it, and otherwise unread: this backend's ranks are its manifest's cut.
+#[allow(clippy::too_many_arguments)]
 extern "C" fn get_tensor_placement(
     device: tenta_device::plugin::repr::DeviceHandle,
     shape: *const ModelShapeRepr,
     manifest: *const ArtifactRepr,
+    metadata: *const ArtifactRepr,
     query: *const TensorPlacementQueryRepr,
     plan: SliceRepr<PrecisionRoleRepr>,
     out: MutSliceRepr<TensorPlacementRepr>,
@@ -3853,16 +3857,24 @@ extern "C" fn get_tensor_placement(
 ) -> Status {
     crate::plugin::reason::word(|| {
         let function = GroupFunction::GetTensorPlacement;
-        let (Some(shape), Some(query), Some(artifact)) = (
+        let (Some(shape), Some(query), Some(artifact), Some(resident)) = (
             ffi::read_in(shape),
             ffi::read_in(query),
             ffi::read_in(manifest),
+            ffi::read_in(metadata),
         ) else {
             return Status::INVALID;
         };
-        let Ok(bytes) = core_ffi::read_artifact_bytes(function, &artifact) else {
+        let Ok(Some((bytes, named))) =
+            core_ffi::read_working_set_artifacts(function, &artifact, &resident)
+        else {
             return Status::INVALID;
         };
+        if named.is_some_and(|(metadata, address)| {
+            tenta_execution_artifact::metadata_named_by(bytes, (metadata, &address)).is_err()
+        }) {
+            return Status::INVALID;
+        }
         let planned = plan.len != 0;
         if bytes.is_empty()
             || shape.admit_for(function).is_err()

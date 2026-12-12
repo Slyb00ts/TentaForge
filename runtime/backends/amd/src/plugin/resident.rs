@@ -2701,6 +2701,35 @@ impl LoadedModel {
         &mut self,
         rows: tenta_device::plugin::repr::StepSideRows,
     ) -> AmdPluginResult<()> {
+        // **every rank of a tensor group reads the same rows** (its n-gram layer is whole on every card): admitted on
+        // every rank before any is staged, then each staged the same, the first card's last
+        let ResidentEngine::Mixed(first) = &self.engine else {
+            return Err(AmdPluginRefusal::StepRefused(
+                "side rows staged on a model whose step reads none".to_owned(),
+            ));
+        };
+        first
+            .admit_side_rows(&rows)
+            .map_err(|error| device_refusal(&error))?;
+        if self.tensor {
+            for stage in &self.stages {
+                let ResidentEngine::Mixed(engine) = stage else {
+                    return Err(AmdPluginRefusal::StepRefused(
+                        "side rows staged on a group rank whose step reads none".to_owned(),
+                    ));
+                };
+                engine
+                    .admit_side_rows(&rows)
+                    .map_err(|error| device_refusal(&error))?;
+            }
+            for stage in &mut self.stages {
+                if let ResidentEngine::Mixed(engine) = stage {
+                    engine
+                        .stage_side_rows(rows.clone())
+                        .map_err(|error| device_refusal(&error))?;
+                }
+            }
+        }
         let ResidentEngine::Mixed(engine) = &mut self.engine else {
             return Err(AmdPluginRefusal::StepRefused(
                 "side rows staged on a model whose step reads none".to_owned(),
@@ -9273,6 +9302,10 @@ enum WeightsDestination {
     MixedStages {
         plan: Box<MixedPlan>,
         cuts: Vec<(Box<ScheduleCut>, crate::kernels::tiers::StageWindow)>,
+        /// **A routed stream's landing** (schedule class 5 as a tensor group): the file's tensors re-laid as they
+        /// land, each arena write placed in every rank that holds it and each vector in every rank; `None` for a
+        /// model whose file is its arena.
+        landing: Option<Box<tenta_schedule::stream::StreamLanding>>,
     },
     /// **A Whisper model's weights span** (TF-P02-129, schedule class 2): one arena on the card,
     /// written straight into as the weights arrive; the seal reorders the convolutions and builds
@@ -10954,7 +10987,7 @@ impl PendingLoad {
                 })?;
                 let stages = self.stage_ranges(plan.shape.layers)?;
                 if !stages.is_empty() {
-                    return self.cut_mixed_stages(plan, stages);
+                    return self.cut_mixed_stages(plan, stages, None);
                 }
                 let extent = self.extent()?;
                 let streaming = self.stream_setup(
@@ -10996,21 +11029,24 @@ impl PendingLoad {
                     tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS,
                     &metadata.shape,
                 )?;
-                if !self.span.is_empty()
-                    || self.member.is_some()
-                    || self.emulated.is_some()
-                    || self.tensor_group()
-                {
-                    return Err(AmdPluginRefusal::SpanRefused(
-                        crate::plugin::placement::STREAM_SPAN_REFUSAL.to_owned(),
-                    ));
-                }
                 let parts = plan
                     .stream
                     .as_deref()
                     .ok_or_else(|| AmdPluginRefusal::ModelManifest("no stream part".to_owned()))?;
                 let landing = tenta_schedule::stream::StreamLanding::new(parts, &metadata)
                     .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+                // **A routed stream as a tensor group in one process** (ADR-0068 beside ADR-0049): every rank holds its
+                // share of every expert's and the shared expert's width and of the recurrence's value heads, the
+                // attention whole on every card; no span by layers and no member across instances
+                if self.member.is_none() && self.tensor_group() {
+                    let stages = self.stage_ranges(plan.shape.layers)?;
+                    return self.cut_mixed_stages(plan, stages, Some(Box::new(landing)));
+                }
+                if !self.span.is_empty() || self.member.is_some() || self.emulated.is_some() {
+                    return Err(AmdPluginRefusal::SpanRefused(
+                        crate::plugin::placement::STREAM_SPAN_REFUSAL.to_owned(),
+                    ));
+                }
                 let extent = self.extent()?;
                 let mut cut = plan::mixed_cut(
                     &plan,
@@ -11046,7 +11082,7 @@ impl PendingLoad {
                 )?;
                 if self.member.is_none() && self.tensor_group() {
                     let stages = self.stage_ranges(plan.shape.layers)?;
-                    return self.cut_mixed_stages(plan, stages);
+                    return self.cut_mixed_stages(plan, stages, None);
                 }
                 if !self.span.is_empty() || self.member.is_some() || self.emulated.is_some() {
                     return Err(AmdPluginRefusal::SpanRefused(
@@ -12125,6 +12161,36 @@ impl PendingLoad {
                 }
                 outcome
             }
+            WeightsDestination::MixedStages {
+                cuts,
+                landing: Some(landing),
+                ..
+            } => {
+                // **a routed stream's ranks**: each tensor re-laid once its last byte is in, its arena rows placed in
+                // every rank that holds them and its vector values in every rank
+                let landed = landing
+                    .land(offset, bytes)
+                    .map_err(|error| load_refusal(&error))?;
+                let mut outcome = Ok(());
+                for landed in landed {
+                    for (cut, window) in cuts.iter_mut() {
+                        outcome = outcome.and_then(|()| match &landed {
+                            tenta_schedule::stream::StreamLanded::Arena { offset, bytes } => {
+                                if window.touches(*offset, bytes.len() as u64) {
+                                    cut.write_weights(*offset, bytes)
+                                        .map_err(|error| load_refusal(&error))
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            tenta_schedule::stream::StreamLanded::Vector { offset, values } => cut
+                                .write_vectors(*offset, values)
+                                .map_err(|error| load_refusal(&error)),
+                        });
+                    }
+                }
+                outcome
+            }
             WeightsDestination::MixedStages { cuts, .. } => {
                 let mut outcome = Ok(());
                 for (cut, window) in cuts.iter_mut() {
@@ -12447,8 +12513,18 @@ impl PendingLoad {
                     Ok(model.with_peer_road())
                 }
             }
-            WeightsDestination::MixedStages { plan, cuts } => {
+            WeightsDestination::MixedStages {
+                plan,
+                cuts,
+                landing,
+            } => {
                 covered(&plan.arena_sources)?;
+                if landing.as_ref().is_some_and(|landing| !landing.whole()) {
+                    return Err(load_refusal(&io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a routed-stream load sealed before every tensor landed",
+                    )));
+                }
                 // **every rank of an in-process group reserves one store size** (a store is
                 // reserved whole at load under KFD's one system bound for the process): each rank's
                 // share of what the bound still registers past what is kept back, then every rank
@@ -12785,13 +12861,22 @@ impl PendingLoad {
         &mut self,
         plan: MixedPlan,
         stages: Vec<(crate::submit::NativeContext, std::ops::Range<usize>)>,
+        landing: Option<Box<tenta_schedule::stream::StreamLanding>>,
     ) -> AmdPluginResult<()> {
-        let starts =
-            plan::streaming_unit_starts(&plan::mixed_layer_planes(&plan), &plan.arena_sources)
-                .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))?;
         let cards: Vec<&crate::submit::NativeContext> =
             stages.iter().map(|(card, _)| card).collect();
         let group = self.tensor_group();
+        // **a tensor group's rank holds every layer**, so its stage window is the whole arena, narrowed to its shards
+        // below: a routed stream's arena keeps its stream records before its layers (ADR-0068), which no span by layers
+        // can stream and a group never needs to
+        let starts = if group {
+            let mut whole = vec![0; plan.shape.layers];
+            whole.push(plan.arena_bytes);
+            whole
+        } else {
+            plan::streaming_unit_starts(&plan::mixed_layer_planes(&plan), &plan.arena_sources)
+                .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))?
+        };
         self.admit_emulated_pool()?;
         // the group's ranks, and the rank this load's first card runs (a member's, ABI 25)
         let ranks = if group {
@@ -12890,7 +12975,10 @@ impl PendingLoad {
             let held = cut.window().cloned().ok_or_else(|| {
                 AmdPluginRefusal::SpanRefused("a stage cut that holds no window".to_owned())
             })?;
-            if let Some(group) = tensor {
+            // (a routed stream's file is not its arena: a rank's window is the engine's own rule over the planes it
+            // re-lays, which the manifest's offsets do not name; the host's placement prices the same shares off the
+            // manifest's tensors)
+            if let Some(group) = tensor.filter(|_| landing.is_none()) {
                 admit_shards(
                     &self.manifest,
                     shard_facts(&plan),
@@ -12918,6 +13006,7 @@ impl PendingLoad {
         self.weights = WeightsDestination::MixedStages {
             plan: Box::new(plan),
             cuts,
+            landing,
         };
         Ok(())
     }

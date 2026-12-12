@@ -343,6 +343,9 @@ pub(crate) struct Gemma4Drafter {
     /// **Whether lane zero's next wave captures into its second capture**: turned at every append left in flight, so
     /// the wave behind it writes the capture the append does not read.
     second_capture: bool,
+    /// **A mixed engine's pass append planned and not yet run** ([`Self::pass_append`]): its seats' contexts move only
+    /// once the pass ran ([`Self::settle_pass_append`]), never at the plan, which the target may still refuse.
+    pass_appended: Vec<draft_contexts::ContextAppend>,
     /// **An ordinary step's append left in flight** ([`Self::append`]): its submission, its plan and the seats it
     /// appends to. Waited for ([`Self::settle`]) before anything else writes the drafter's tables or submits.
     in_flight: Option<(SubmittedPlan, Vec<Dispatch>, Vec<usize>)>,
@@ -630,6 +633,7 @@ impl Gemma4Drafter {
             ids: host(context, draft_rows * 4)?,
             capture: device(context, sizes.capture)?,
             second_capture: false,
+            pass_appended: Vec::new(),
             in_flight: None,
             accumulated: device(context, sizes.accumulated)?,
             part: device(context, sizes.part)?,
@@ -1402,8 +1406,9 @@ impl Gemma4Drafter {
     }
 
     /// **The append of the rows a pass of the mixed engine captured** ([`Feed::Passes`]): `runs` as [`Self::append`]'s,
-    /// its dispatches answered for the target to queue behind the pass, its seats' contexts moved now (the queue runs
-    /// them in order, before any draft that reads them). Nothing for runs that continue no context.
+    /// its dispatches answered for the target to queue behind the pass, its seats' contexts moved once the pass ran
+    /// ([`Self::settle_pass_append`]; the queue runs them in order, before any draft that reads them). Nothing for runs
+    /// that continue no context. An append planned before and never settled is dropped.
     ///
     /// # Errors
     /// A product the image's planes refuse (the seats' contexts left where they stood).
@@ -1412,11 +1417,21 @@ impl Gemma4Drafter {
         runs: &[(usize, usize, usize, usize)],
         cut: bool,
     ) -> io::Result<Vec<Dispatch>> {
+        self.pass_appended.clear();
         let Some((plan, planned)) = self.append_plan(runs, usize::from(cut))? else {
             return Ok(Vec::new());
         };
-        self.contexts.appended(&planned);
+        self.pass_appended = planned;
         Ok(plan)
+    }
+
+    /// **The pass the last [`Self::pass_append`] rode ran, or did not**: its seats' contexts move where it `ran`, and
+    /// stand where they stood where the pass was refused after its plan or its submission failed.
+    pub(crate) fn settle_pass_append(&mut self, ran: bool) {
+        let planned = std::mem::take(&mut self.pass_appended);
+        if ran {
+            self.contexts.appended(&planned);
+        }
     }
 
     /// **The dispatches of an append of `runs` captured on lane `lane`**, and the shared plan's runs it carries: `None`

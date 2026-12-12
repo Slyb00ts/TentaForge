@@ -698,7 +698,14 @@ use std::fmt;
 /// gives the cut up. A backend that does not cut a packed call runs it whole and answers as before, so a host offers the
 /// budget on such a call to every backend. No layout, group, predicate, check or opcode changes; ABI 81 is refused by
 /// exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 82;
+///
+/// Version 83 (ADR-0013 amendment of 2026-12-12 on a group's placement beside its resident metadata) gives group 25's
+/// `get_tensor_placement` the model's encoded resident metadata as a second `*const ArtifactRepr`, right after the
+/// manifest's, as ABI 58 gave it to the working-set words: `ArtifactRepr::NULL` for none, held to the manifest's resident
+/// metadata section by the codec's `metadata_named_by` on the callee's side. A backend whose engine re-lays the arena it
+/// was written (AMD's routed stream) prices each rank from the plan the metadata cuts. The bridge carries the metadata
+/// after the manifest. No layout, group, predicate, check count or opcode changes; ABI 82 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 83;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

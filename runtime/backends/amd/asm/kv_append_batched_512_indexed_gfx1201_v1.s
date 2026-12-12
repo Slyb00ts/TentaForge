@@ -55,7 +55,7 @@
         s_lshl_b32 s19, s19, 9
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        // the block keys' rows of the blocks before this one, one a block, in the key's elements
+        // the block keys' elements of the blocks before this one, in the key's elements
         s_lshl_b32 s23, s18, 9
         s_lshl_b32 s18, s18, 13
         s_add_u32 s18, s18, s19

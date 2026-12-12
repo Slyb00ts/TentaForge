@@ -2,7 +2,9 @@
 // File: qwen4_qsa_device_tests.rs
 // Description: Card tests of the qwen4exp sparse attention's indexer (ADR-0068 §9): the prep's turned queries, block
 //              keys and ring against `tenta_schedule::qsa`'s host reference, the block scores bit for bit, and the
-//              selection's masks bit for bit, over unfolded seat runs and a folded batched step.
+//              selection's masks bit for bit, over unfolded seat runs and a folded batched step, each over one card's
+//              key block of seventeen rows of 512 and a tensor group's card's of eighteen rows of 256 (the same
+//              programs, the layout from their arguments: ADR-0049 amendment of 2026-12-11).
 // Example: cargo test -p tenta-backend-amd --features amd qwen4_qsa -- --ignored
 // =============================================================================
 
@@ -15,11 +17,26 @@ use crate::memory::MemoryBuffer;
 
 const WIDTH: usize = qsa::INDEX_WIDTH;
 const QUERY: usize = qsa::INDEX_HEADS * WIDTH;
-/// A pool block's key bytes: sixteen positions of a row of 512 halves, then the row of its four block keys.
-const BLOCK_BYTES: usize = 17 * 1_024;
+/// **A pool block's key bytes and where its block keys stand in them**: past its sixteen positions.
+#[derive(Clone, Copy, Debug)]
+struct KeyBlock {
+    bytes: usize,
+    keys_at: usize,
+}
+
+/// One card's key block: sixteen positions of a row of 512 halves (two key heads), then the row of its four block keys.
+const WHOLE: KeyBlock = KeyBlock {
+    bytes: 17 * 1_024,
+    keys_at: 16 * 1_024,
+};
+/// **A tensor group's card's key block** (ADR-0049 amendment of 2026-12-11): sixteen positions of one key head's row of
+/// 256, then the two rows its four block keys take. The indexer's programs read both from their arguments, so the same
+/// programs answer the same bits over it.
+const SHARE: KeyBlock = KeyBlock {
+    bytes: 18 * 512,
+    keys_at: 16 * 512,
+};
 const POOL_BLOCKS: usize = 96;
-/// Where a pool block's block keys stand in its key bytes: past its sixteen positions.
-const LAYER_OFFSET: usize = 16 * 1_024;
 const THETA: f32 = 1.0e7;
 const EPSILON: f32 = 1.0e-6;
 
@@ -90,8 +107,8 @@ fn close(got: f32, want: f32, bound: f32) -> bool {
 }
 
 /// The half-precision block key of block `block` in pool `layer`'s bytes.
-fn stored_key(index: &[u8], table: &[u32], block: usize) -> Vec<f32> {
-    let at = ((table[block / 4] as usize) * BLOCK_BYTES) + LAYER_OFFSET + (block % 4) * 256;
+fn stored_key(index: &[u8], table: &[u32], block: usize, key: KeyBlock) -> Vec<f32> {
+    let at = ((table[block / 4] as usize) * key.bytes) + key.keys_at + (block % 4) * 256;
     index[at..at + 256]
         .chunks(2)
         .map(|pair| half_value(u16::from_le_bytes([pair[0], pair[1]])))
@@ -108,6 +125,7 @@ struct Prep<'a> {
     table: &'a MemoryBuffer,
     ring: &'a MemoryBuffer,
     turns: &'a MemoryBuffer,
+    key: KeyBlock,
 }
 
 fn prep(
@@ -130,10 +148,10 @@ fn prep(
         (0x40, first as u64 | (seated as u64) << 32),
         (
             0x48,
-            u64::from(EPSILON.to_bits()) | (LAYER_OFFSET as u64) << 32,
+            u64::from(EPSILON.to_bits()) | (p.key.keys_at as u64) << 32,
         ),
         (0x50, p.turns.va()),
-        (0x58, mode | (BLOCK_BYTES as u64) << 32),
+        (0x58, mode | (p.key.bytes as u64) << 32),
     ];
     let mut workgroups = rows as u32;
     if let Some((tables, shift)) = fold {
@@ -168,6 +186,12 @@ fn turn_bytes() -> Vec<u8> {
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn qwen4_the_prep_turns_queries_and_closes_blocks() {
+    for key in [WHOLE, SHARE] {
+        prep_turns_queries_and_closes_blocks(key);
+    }
+}
+
+fn prep_turns_queries_and_closes_blocks(key: KeyBlock) {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let (first, rows) = (2_402, 37);
     let iq: Vec<f32> = (0..rows * QUERY).map(|i| value(11, i)).collect();
@@ -181,7 +205,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
         upload(&runner, &vec![0xa5; rows * QUERY * 4]),
         upload(&runner, &floats(&q_gain)),
         upload(&runner, &floats(&k_gain)),
-        upload(&runner, &vec![0; POOL_BLOCKS * BLOCK_BYTES]),
+        upload(&runner, &vec![0; POOL_BLOCKS * key.bytes]),
         upload(&runner, &words(&table)),
         upload(&runner, &floats(&ring)),
         upload(&runner, &turn_bytes()),
@@ -196,6 +220,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
         table: &buffers.6,
         ring: &buffers.7,
         turns: &buffers.8,
+        key,
     };
     runner
         .submit(&[
@@ -215,7 +240,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
             );
         }
     }
-    let index = read_bytes(p.index, POOL_BLOCKS * BLOCK_BYTES);
+    let index = read_bytes(p.index, POOL_BLOCKS * key.bytes);
     let raw = |position: usize| -> &[f32] {
         if position >= first {
             &ik[(position - first) * WIDTH..(position - first + 1) * WIDTH]
@@ -241,7 +266,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
             block,
             THETA,
         );
-        let got = stored_key(&index, &table, block);
+        let got = stored_key(&index, &table, block, key);
         for (element, (g, w)) in got.iter().zip(&want).enumerate() {
             let w = half_value(half_bits(*w));
             assert!(
@@ -260,7 +285,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
             "the ring's slot of position {position}"
         );
     }
-    eprintln!("qwen4 qsa prep: worst query error {worst:e}, {closed} blocks closed");
+    eprintln!("qwen4 qsa prep {key:?}: worst query error {worst:e}, {closed} blocks closed");
 }
 
 /// **A folded step's rows each prep at their own seat**: three seats, one row each (one closing its block from the
@@ -269,6 +294,12 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn qwen4_a_folded_step_preps_each_seat() {
+    for key in [WHOLE, SHARE] {
+        folded_step_preps_each_seat(key);
+    }
+}
+
+fn folded_step_preps_each_seat(key: KeyBlock) {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let positions = [3_003_usize, 5_000, 2_601];
     let rows = positions.len();
@@ -297,7 +328,7 @@ fn qwen4_a_folded_step_preps_each_seat() {
         upload(&runner, &vec![0xa5; rows * QUERY * 4]),
         upload(&runner, &floats(&q_gain)),
         upload(&runner, &floats(&k_gain)),
-        upload(&runner, &vec![0; POOL_BLOCKS * BLOCK_BYTES]),
+        upload(&runner, &vec![0; POOL_BLOCKS * key.bytes]),
         upload(&runner, &words(&tables)),
         upload(&runner, &floats(&rings)),
         upload(&runner, &turn_bytes()),
@@ -313,6 +344,7 @@ fn qwen4_a_folded_step_preps_each_seat() {
         table: &buffers.6,
         ring: &buffers.7,
         turns: &buffers.8,
+        key,
     };
     runner
         .submit(&[prep(
@@ -331,7 +363,7 @@ fn qwen4_a_folded_step_preps_each_seat() {
             assert!(close(*g, *w, 2e-5), "row {row}: {g} against {w}");
         }
     }
-    let index = read_bytes(p.index, POOL_BLOCKS * BLOCK_BYTES);
+    let index = read_bytes(p.index, POOL_BLOCKS * key.bytes);
     let ring =
         |row: usize, slot: usize| &rings[(row * 4 + slot) * WIDTH..(row * 4 + slot + 1) * WIDTH];
     // row 0 at 3,003 closes block 750 from its ring's three slots and its own key
@@ -343,7 +375,7 @@ fn qwen4_a_folded_step_preps_each_seat() {
         750,
         THETA,
     );
-    let got_key = stored_key(&index, &tables[..TABLE_ENTRIES], 750);
+    let got_key = stored_key(&index, &tables[..TABLE_ENTRIES], 750, key);
     for (g, w) in got_key.iter().zip(&want) {
         assert!(
             close(*g, half_value(half_bits(*w)), 2e-3),
@@ -362,12 +394,17 @@ fn qwen4_a_folded_step_preps_each_seat() {
 }
 
 /// A seat's index layer holding the keys of `blocks` blocks (seed `seed`), and its turned queries for `rows` rows.
-fn score_inputs(rows: usize, blocks: usize, seed: u64) -> (Vec<f32>, Vec<u32>, Vec<u8>) {
+fn score_inputs(
+    rows: usize,
+    blocks: usize,
+    seed: u64,
+    key: KeyBlock,
+) -> (Vec<f32>, Vec<u32>, Vec<u8>) {
     let queries: Vec<f32> = (0..rows * QUERY).map(|i| value(seed, i) / 8.0).collect();
     let table = table(1);
-    let mut index = vec![0_u8; POOL_BLOCKS * BLOCK_BYTES];
+    let mut index = vec![0_u8; POOL_BLOCKS * key.bytes];
     for block in 0..blocks {
-        let at = ((table[block / 4] as usize) * BLOCK_BYTES) + LAYER_OFFSET + (block % 4) * 256;
+        let at = ((table[block / 4] as usize) * key.bytes) + key.keys_at + (block % 4) * 256;
         for element in 0..WIDTH {
             let bits = half_bits(value(seed + 1 + block as u64, element) / 4.0);
             index[at + 2 * element..at + 2 * element + 2].copy_from_slice(&bits.to_le_bytes());
@@ -382,6 +419,7 @@ fn score_dispatch(
     first: usize,
     rows: usize,
     stride: usize,
+    key: KeyBlock,
 ) -> Dispatch {
     let [iqr, index, table, scores] = buffers;
     let chunks = ((first + rows) / 4).div_ceil(256);
@@ -395,8 +433,8 @@ fn score_dispatch(
             (0x10, table.va()),
             (0x18, scores.va()),
             (0x20, first as u64 | (rows as u64) << 32),
-            (0x28, stride as u64 | (LAYER_OFFSET as u64) << 32),
-            (0x30, chunks as u64 | (BLOCK_BYTES as u64) << 32),
+            (0x28, stride as u64 | (key.keys_at as u64) << 32),
+            (0x30, chunks as u64 | (key.bytes as u64) << 32),
         ],
     }
 }
@@ -404,9 +442,15 @@ fn score_dispatch(
 /// Every score of `rows` rows from `first` against the host's `qsa::score` bit for bit, and nothing written past the
 /// blocks a row sees.
 fn scores_answer_the_host(first: usize, rows: usize, stride: usize, seed: u64) {
+    for key in [WHOLE, SHARE] {
+        scores_answer_the_host_over(first, rows, stride, seed, key);
+    }
+}
+
+fn scores_answer_the_host_over(first: usize, rows: usize, stride: usize, seed: u64, key: KeyBlock) {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let blocks = (first + rows) / 4;
-    let (queries, table, index) = score_inputs(rows, blocks, seed);
+    let (queries, table, index) = score_inputs(rows, blocks, seed, key);
     let iqr = upload(&runner, &floats(&queries));
     let index_buffer = upload(&runner, &index);
     let table_buffer = upload(&runner, &words(&table));
@@ -417,11 +461,12 @@ fn scores_answer_the_host(first: usize, rows: usize, stride: usize, seed: u64) {
             first,
             rows,
             stride,
+            key,
         )])
         .expect("the scores run");
     let got = scores.read_f32(0, rows * stride).expect("read");
     let keys: Vec<Vec<f32>> = (0..blocks)
-        .map(|block| stored_key(&index, &table, block))
+        .map(|block| stored_key(&index, &table, block, key))
         .collect();
     for row in 0..rows {
         let seen = qsa::visible_blocks(first + row);
@@ -472,7 +517,7 @@ fn qwen4_scores_timing_diagnostic() {
         let first = depth - rows;
         let blocks = depth / 4;
         let stride = blocks.next_multiple_of(32);
-        let (queries, table, index) = score_inputs(rows, blocks, 61);
+        let (queries, table, index) = score_inputs(rows, blocks, 61, WHOLE);
         let iqr = upload(&runner, &floats(&queries));
         let index_buffer = upload(&runner, &index);
         let table_buffer = upload(&runner, &words(&table));
@@ -482,6 +527,7 @@ fn qwen4_scores_timing_diagnostic() {
             first,
             rows,
             stride,
+            WHOLE,
         );
         runner.submit(std::slice::from_ref(&one)).expect("warm");
         let runs = 20;
