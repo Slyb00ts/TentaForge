@@ -1659,10 +1659,36 @@ fn a_lone_rows_read_in_two_launches_is_its_five_launches_words() {
                     StreamReadShape::new(1, hidden, branches, rank, injects, 1e-6).expect("a read");
                 let down = plane(setting(down_bits, down_group), rank + injects, width);
                 let up = plane(setting(up_bits, up_group), width, rank);
+                let stride = super::StreamKernels::read_partial_stride(down);
+                let room = super::ReadRoom {
+                    partials: 8 * stride * 4,
+                    inverses: branches * 4,
+                    scalars: branches.max(injects) * 4,
+                };
                 assert!(
-                    stream.read_serves(shape, down, up),
+                    stream.read_serves(shape, (down, up), room),
                     "{down:?} and {up:?} serve"
                 );
+                // a place short of what the two launches write there reads in five
+                for short in [
+                    super::ReadRoom {
+                        partials: room.partials - 4,
+                        ..room
+                    },
+                    super::ReadRoom {
+                        inverses: room.inverses - 4,
+                        ..room
+                    },
+                    super::ReadRoom {
+                        scalars: room.scalars - 4,
+                        ..room
+                    },
+                ] {
+                    assert!(
+                        !stream.read_serves(shape, (down, up), short),
+                        "{short:?} is short"
+                    );
+                }
                 let down_weights = upload(device, &lone_plane(&mut numbers, down));
                 let up_weights = upload(device, &lone_plane(&mut numbers, up));
                 let mut values = numbers.values(width, size);

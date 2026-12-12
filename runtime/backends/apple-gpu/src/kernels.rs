@@ -6484,6 +6484,20 @@ mod partials_chunk_tests {
 mod selected_list_tests {
     use tenta_schedule::qsa;
 
+    /// **The host's widest convolution is the kernels' window**: `MAX_CONV_KERNEL` (the taps `ConvShape` and the lone
+    /// row's `lone_rows_conv` admit) is `CONV_MAX_KERNEL` of `kernels.metal`, the window `causal_conv_silu_f32` and
+    /// `stream_lone_rows_conv_affine` hold, so no admitted tap lies past it.
+    #[test]
+    fn the_widest_convolution_is_the_kernels_window() {
+        assert!(
+            super::KERNEL_SOURCE.contains(&format!(
+                "constant uint CONV_MAX_KERNEL = {};",
+                crate::shape::MAX_CONV_KERNEL
+            )),
+            "CONV_MAX_KERNEL is MAX_CONV_KERNEL"
+        );
+    }
+
     /// **The most blocks a deep row's list holds** (`SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`): the shared rule's
     /// budget and the open block, rounded up to a chunk's sixteen blocks. A mask that sets more writes its row NaN.
     const SELECTED_LIST_BLOCKS: usize = 528;

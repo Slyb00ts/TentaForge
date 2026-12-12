@@ -122,8 +122,10 @@ const READ_MOST_RANK: usize = 1_024;
 const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
 /// `GDN_STEP_THREADS` in `stream.metal`: a value head's four 32-column blocks of four parts.
 const GDN_STEP_THREADS: usize = 512;
-/// The most taps of a convolution (`CONV_MAX_KERNEL` in `kernels.metal`).
-const CONV_MOST_TAPS: u32 = 8;
+/// **The taps a lone decode row's convolution takes** ([`StreamKernels::lone_rows_conv`]): the rule of
+/// [`crate::shape::ConvShape`], the five launches' `causal_conv_silu_f32`, so the one launch refuses what they refuse
+/// (one tap, no history; past `CONV_MAX_KERNEL`, the kernel's window, [`crate::shape::MAX_CONV_KERNEL`]).
+const CONV_TAPS: std::ops::RangeInclusive<u32> = 2..=crate::shape::MAX_CONV_KERNEL;
 
 /// The threads of a threadgroup of `stream_lone_gated_affine`: [`LONE_SPLIT`] SIMD groups for each of the two planes.
 const LONE_GATED_THREADS: usize = 2 * LONE_SPLIT * SIMD_WIDTH;
@@ -166,6 +168,16 @@ pub(crate) struct LonePlane {
     pub(crate) setting: tenta_execution_artifact::AffineResident,
     pub(crate) rows: u32,
     pub(crate) columns: u32,
+}
+
+/// **The bytes of the places a lone decode row's two-launch read takes** ([`StreamKernels::read_serves`]): the partial
+/// sums' (`READ_SPLIT` rows of the down plane's whole 32-row groups), the inverses' (`branches` words) and the smaller of
+/// the two places the reads' scalars alternate between (a layer read's `branches` words read, `injects` words written).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadRoom {
+    pub(crate) partials: usize,
+    pub(crate) inverses: usize,
+    pub(crate) scalars: usize,
 }
 
 /// The partial sums a lone row's product meets in group order (`LONE_SPLIT` in `stream.metal`, the oracle's
@@ -517,10 +529,10 @@ impl StreamKernels {
 
     /// **Whether a lone decode row's recurrent mixer runs in two launches** ([`Self::lone_rows_conv`],
     /// [`Self::gdn_step`]) over these planes on this device: the four planes share a setting the pipeline runs, the
-    /// convolution has at most [`CONV_MOST_TAPS`] taps, the step's pipeline runs.
+    /// convolution's taps within [`CONV_TAPS`], the step's pipeline runs.
     pub(crate) fn recurrent_two_launches_serve(&self, planes: &[LonePlane; 4], taps: u32) -> bool {
         self.gdn_step.is_some()
-            && (1..=CONV_MOST_TAPS).contains(&taps)
+            && CONV_TAPS.contains(&taps)
             && planes
                 .iter()
                 .all(|plane| plane.setting == planes[0].setting)
@@ -540,10 +552,10 @@ impl StreamKernels {
         (conv_weight, taps): (impl KernelInput<'a>, u32),
         history: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        if !(1..=CONV_MOST_TAPS).contains(&taps) {
+        if !CONV_TAPS.contains(&taps) {
             return Err(MetalError::InvalidShape {
                 kernel: "stream_lone_rows_conv_affine",
-                reason: format!("{taps} taps, the most {CONV_MOST_TAPS}"),
+                reason: format!("{taps} taps, outside {CONV_TAPS:?}"),
             });
         }
         let (words, groups) = LonePlane::words(&planes)?;
@@ -684,15 +696,21 @@ impl StreamKernels {
     /// **Whether a lone decode row's read of `shape` runs in two launches** ([`Self::read_down`], [`Self::read_up`])
     /// over `down` (its `[down | inject]` plane) and `up` on this device: one row, at most four branches of whole
     /// 32-column blocks, the planes the read's (`rank + injects` rows over the stream, `branches · hidden` rows over the
-    /// rank), at most `8 · 8` steps a down row and a rank the threadgroup holds. Else the read runs its five launches.
+    /// rank), at most `8 · 8` steps a down row and a rank the threadgroup holds, and places of `room` that hold what the
+    /// two launches write and read there (the partial sums, the inverses, either place of the scalars). Else the read runs
+    /// its five launches.
     pub(crate) fn read_serves(
         &self,
         shape: StreamReadShape,
-        down: LonePlane,
-        up: LonePlane,
+        (down, up): (LonePlane, LonePlane),
+        room: ReadRoom,
     ) -> bool {
         let width = shape.branches() * shape.hidden();
-        shape.rows() == 1
+        let scalars = shape.write_scalar_bytes().max(shape.scalar_bytes());
+        room.partials >= READ_SPLIT * Self::read_partial_stride(down) * 4
+            && room.inverses >= shape.branches() * 4
+            && room.scalars >= scalars
+            && shape.rows() == 1
             && (1..=READ_MOST_BRANCHES).contains(&shape.branches())
             && shape.hidden().is_multiple_of(SIMD_WIDTH)
             && down.columns as usize == width

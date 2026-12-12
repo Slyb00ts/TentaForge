@@ -1702,9 +1702,16 @@ impl HybridEngine {
                         this.lone_plane(lone, rows, read.up, width)?,
                     ))
                 };
+            // the places the two launches take (`NORMED` the partial sums, `DI` the inverses, `SCALARS` and `LOW` the
+            // scalars in turn), as wide as this pass's scratch cuts them: a shape they do not hold reads in five launches
+            let room = crate::stream_kernels::ReadRoom {
+                partials: sizes[NORMED],
+                inverses: sizes[DI],
+                scalars: sizes[SCALARS].min(sizes[LOW]),
+            };
             let read_serves = |read: StreamRead, shape: StreamReadShape| {
                 read_planes(read, shape.injects())
-                    .is_some_and(|(down, up)| sk.read_serves(shape, down, up))
+                    .is_some_and(|planes| sk.read_serves(shape, planes, room))
             };
             let two_launch_reads = lone
                 && segment.is_none()
@@ -1712,10 +1719,6 @@ impl HybridEngine {
                     read_serves(layer.attn, read_shape) && read_serves(layer.ffn, read_shape)
                 })
                 && read_serves(parts.final_mix, final_shape);
-            // a test's layer instrument reads the stream a stopped pass leaves in the `STREAM` role, so its passes write
-            // the stream at each block's end
-            #[cfg(test)]
-            let two_launch_reads = two_launch_reads && program.cut_before.is_none();
             // the block's write not yet taken by a read, and the place of the last read's scalars
             let mut pending_write = false;
             let mut scalars_at = slot(SCALARS);
@@ -1895,8 +1898,16 @@ impl HybridEngine {
                     .layers
                     .get(layer_index)
                     .ok_or_else(|| malformed("a layer with no stream part".to_owned()))?;
+                // a test's layer instrument reads the stream a stopped pass leaves in the `STREAM` role: a write the
+                // two-launch reads left pending for the next read is written there first, as the n-gram layer writes it
+                // (so a lone decode row stopped by the instrument still runs its reads in two launches; the instrument's
+                // own check, `qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer`, stops prompt passes, which read in
+                // five)
                 #[cfg(test)]
                 if program.cut_before == Some(layer_index) {
+                    if std::mem::take(&mut pending_write) {
+                        write_stream!(stream_layer.attn.norm, true);
+                    }
                     break;
                 }
                 // **a cut pass's segment runs its own layers** (ABI 80): the ones before it ran in the segments before,
@@ -2749,7 +2760,12 @@ impl HybridEngine {
                 let one_row = routed_shape.rows() == 1;
                 // **A pass of one row's routed block in three launches** (`stream_route_gate_up_one_row_affine`,
                 // `stream_down_combine_one_row_affine`, the one-row launches' words): the route with the routed gate and
-                // up products, then the routed down products with the combine
+                // up products, then the routed down products with the combine. It runs for every pass of one row that is
+                // no prompt chunk, not only a lone decode row (role 23): a one-row verify, a one-row decode under
+                // `--decode-precision exact` and a one-row pass of a seat beside none take it too. It moves no bit on any
+                // of them: its words are those the one-row launches it replaces write on that pass
+                // (`stream_route_order_one_row`, `stream_expert_gate_up_one_row_affine`, `stream_expert_down_affine`,
+                // the combine), held word for word by `a_one_rows_routed_block_in_three_launches_is_its_launches_words`
                 let routed_fused = one_row
                     && !prompt_pass
                     && sk.routed_one_row_serves(routed_shape, (gate_stack, up_stack, down_stack));

@@ -1196,7 +1196,9 @@ kernel void stream_route_gate_up_one_row_affine_t(device const float *row_logits
     threadgroup float partial[ROUTED_ONE_ROW_GROUPS][32];
     const uint experts = route.experts;
     const uint k = stream_route_k(route);
-    // the route's threads are the first ROUTE_THREADS; the others' index lies past every expert and every rank
+    // the route's threads are the first ROUTE_THREADS; the others' index lies past every expert and every rank, so
+    // every loop of the route (`e <= experts`, `rank < k`) skips them: inert only while `experts <= ROUTE_MOST_EXPERTS`,
+    // the cap `RoutedShape::new` refuses past (`stream_shape::ROUTE_MOST_EXPERTS`, 512), and `k <= ROUTE_MOST_TOP_K`
     const uint route_tid = tid < ROUTE_THREADS ? tid : ROUTE_MOST_EXPERTS + ROUTE_THREADS;
     stream_route_chances(row_logits, route, 0, route_tid, lane, simd_group, logits, chances, sums, most);
     stream_route_top_k(chances, experts, k, route_tid, lane, simd_group, winners, picked);
@@ -1737,9 +1739,9 @@ kernel void stream_lone_rows_conv_affine_t(device const uchar *plane0 [[buffer(0
         for (uint g = 1; g < LONE_SPLIT; ++g) {
             total += partial[g][lane];
         }
-        output[row] = p == 0 ? lone_conv_silu(total, row, params.rows[0], min(taps, CONV_MAX_KERNEL), conv_weight,
-                                              history)
-                             : total;
+        // `taps` within 2 ..= CONV_MAX_KERNEL, the window: the host refuses any other (`StreamKernels::lone_rows_conv`,
+        // `ConvShape`'s rule), so no tap is cut here
+        output[row] = p == 0 ? lone_conv_silu(total, row, params.rows[0], taps, conv_weight, history) : total;
     }
 }
 
