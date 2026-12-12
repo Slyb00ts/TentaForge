@@ -384,6 +384,57 @@ mod tests {
     ///
     /// **Mutation.** Drop the `push_free` of the old slot in `adopt_shadow`: the pool leaks a
     /// slot per adopted run and the final accounting fails.
+    /// **An undrafted seat wants no verify shadow of `P`** (the shared `SeatPool::store_promise_drafts`, adopted by the
+    /// mixed engine's promise): over the engine's one records table under the one budget, a promised drafting seat's
+    /// verify records are its shadow, and once it is marked undrafted the promised seats want that shadow less, its
+    /// verify records are none and it no longer drafts; marked drafting again, the shadow is wanted again. A model that
+    /// takes no shadow answers no verify record.
+    ///
+    /// **Mutation caught:** an undrafted seat's shadow still counted in the demand or in its verify records, or a seat
+    /// marked drafting again left without its shadow.
+    #[test]
+    fn an_undrafted_seat_wants_no_verify_shadow_of_the_budget() {
+        let granule = 2_u64 << 20;
+        let rule = RecordRule {
+            granule: Some(granule),
+            state: Some(3 * granule),
+            shadow: Some(5 * granule),
+            ..RecordRule::default()
+        };
+        let pages = StatePages::under_one_budget(4, true);
+        note_housings(&mut pages.records_mut(), rule, |_| false, |_| false);
+        for seat in 0..2 {
+            pages.records_mut().promise(seat, true);
+        }
+        let drafted = pages.records().records_still_wanted(Some(1), false);
+        assert_eq!(pages.records().verify_records_of(1), 5 * granule);
+        pages.records_mut().draft(1, false);
+        assert!(!pages.records().drafts(1));
+        assert_eq!(pages.records().verify_records_of(1), 0);
+        assert_eq!(
+            pages.records().records_still_wanted(Some(1), false),
+            drafted - 5 * granule
+        );
+        pages.records_mut().draft(1, true);
+        assert_eq!(
+            pages.records().records_still_wanted(Some(1), false),
+            drafted
+        );
+        // a model that verifies with no shadow (none in its rule) answers no verify record
+        let plain = StatePages::under_one_budget(4, false);
+        note_housings(
+            &mut plain.records_mut(),
+            RecordRule {
+                shadow: None,
+                ..rule
+            },
+            |_| false,
+            |_| false,
+        );
+        plain.records_mut().promise(0, true);
+        assert_eq!(plain.records().verify_records_of(0), 0);
+    }
+
     #[test]
     fn a_shadow_is_taken_from_the_pool_and_returned_by_a_commit() {
         let mut pages = StatePages::new(4, 4, 2);

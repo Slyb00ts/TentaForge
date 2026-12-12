@@ -6811,12 +6811,13 @@ impl NativePrefillEngine {
             }
         }
         // **A promise against the host store holds every live seat's keep tail on the card** (the
-        // mixed engine's rule, `SeatPool::store_promise_shortfall`): a new live seat is promised
+        // mixed engine's rule, `SeatPool::store_promise_drafts`): a new live seat is promised
         // only while every promised seat's keep tail fits what the card can give; nothing on a
-        // pool without a store
+        // pool without a store. This engine's verify takes no record of `P` (its records demand
+        // answers no verify record), so a seat it promises always drafts
         if answer.is_none()
             && self.pool.table.promised_regions() > live
-            && let Some(shortfall) = self.pool.store_promise_shortfall(
+            && let Err(shortfall) = self.pool.store_promise_drafts(
                 region,
                 self.pool_ledger.as_deref(),
                 (Self::keep_tail_blocks(), self.sequences),

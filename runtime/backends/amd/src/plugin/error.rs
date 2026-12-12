@@ -442,6 +442,11 @@ pub enum AmdPluginRefusal {
     SeatInUse(String),
     /// A verify the engine has no room for while other seats' verifies wait for their commits.
     VerifyRoomHeld(String),
+    /// **A verify run of more than one token on a seat promised undrafted** (the shared
+    /// `SeatPool::store_promise_drafts`, NVIDIA's `VerifyUndrafted`): `P` holds no verify shadow for it. The ordinary
+    /// `BUSY`, nothing taken, recorded OTHER (no record is short, so no host gives a seat for it): the host steps the
+    /// run's tokens plain.
+    VerifyUndrafted { seat: usize },
     /// **The block table refused** (ADR-0052): a write into a shared, frozen block, a truncation
     /// keeping part of one, or a pool with no free block for a step's claim. Nothing reached the
     /// card for the refused claim; it is the caller's state that is wrong, not the device, so it
@@ -627,6 +632,7 @@ impl AmdPluginRefusal {
             | Self::SeatIdsFull
             | Self::SeatInUse(_)
             | Self::VerifyRoomHeld(_)
+            | Self::VerifyUndrafted { .. }
             | Self::SpeechSeatHeld(_)
             | Self::StepInFlight(_)
             | Self::ChainedRoundBusy(_)
@@ -706,6 +712,8 @@ impl AmdPluginRefusal {
             Self::PoolFault(_) => ReasonRule::Fixed(Reason::OTHER),
             // a pool or a range no room can grow: the host waits on it
             Self::StateSlotsHeld | Self::SeatIdsFull => ReasonRule::Fixed(Reason::OTHER),
+            // a seat promised undrafted waits its run out: no record is short, so nothing is given for it
+            Self::VerifyUndrafted { .. } => ReasonRule::Fixed(Reason::OTHER),
             // A rule of the manifest, the engine, the card or the call's content: its sentence
             // says which.
             Self::ModelManifest(_)
@@ -882,6 +890,10 @@ impl std::fmt::Display for AmdPluginRefusal {
                 write!(formatter, "the encode was refused before it ran: {reason}")
             }
             Self::VerifyRoomHeld(reason) => write!(formatter, "the verify word waits: {reason}"),
+            Self::VerifyUndrafted { seat } => write!(
+                formatter,
+                "the verify word waits: seat {seat} is promised undrafted and verifies no run"
+            ),
             Self::EncodeRoomShort(reason) => write!(formatter, "the encode word waits: {reason}"),
             Self::ImportRoomShort(reason) => write!(formatter, "the import waits: {reason}"),
             Self::ImportMissed(reason) => write!(formatter, "the import missed: {reason}"),
@@ -993,6 +1005,14 @@ pub type AmdPluginResult<T> = Result<T, AmdPluginRefusal>;
 pub fn verify_refusal(error: &std::io::Error) -> AmdPluginRefusal {
     // The kinds are the shared rule's; room another seat's waiting verify holds is the ordinary
     // `BUSY`, gone once that seat commits.
+    if let Some(undrafted) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::kernels::schedule::VerifyUndrafted>())
+    {
+        return AmdPluginRefusal::VerifyUndrafted {
+            seat: undrafted.seat,
+        };
+    }
     match verify_error_class(error) {
         Some(RefusalClass::Invalid) => AmdPluginRefusal::VerifyRefused(error.to_string()),
         Some(_) => AmdPluginRefusal::VerifyRoomHeld(error.to_string()),

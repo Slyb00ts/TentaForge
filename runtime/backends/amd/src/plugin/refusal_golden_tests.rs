@@ -91,6 +91,7 @@ fn label(refusal: &AmdPluginRefusal) -> &'static str {
         R::SeatIdsFull => "SeatIdsFull",
         R::SeatInUse(_) => "SeatInUse",
         R::VerifyRoomHeld(_) => "VerifyRoomHeld",
+        R::VerifyUndrafted { .. } => "VerifyUndrafted",
         R::CacheRefused(_) => "CacheRefused",
         R::VerifyRefused(_) => "VerifyRefused",
         R::DraftPassFailed(_) => "DraftPassFailed",
@@ -249,6 +250,7 @@ fn every_variant() -> Vec<AmdPluginRefusal> {
         R::SeatIdsFull,
         R::SeatInUse(text("slot 5 still holds 3 blocks")),
         R::VerifyRoomHeld(text("another seat's verify holds the room")),
+        R::VerifyUndrafted { seat: 3 },
         R::CacheRefused(text("a write into frozen block 56 of region 0")),
         R::CacheRefused(text(
             "the pool has no free block: 2 wanted, 0 free; its memory",
@@ -309,6 +311,14 @@ fn engine_errors() -> Vec<(&'static str, io::Error)> {
         )
     };
     let mut errors = vec![("other", io::Error::other("a queue fault"))];
+    // an undrafted seat's verify run of more than one token waits by name (the shared `SeatPool::store_promise_drafts`)
+    errors.push((
+        "verify-undrafted",
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            crate::kernels::schedule::VerifyUndrafted { seat: 3 },
+        ),
+    ));
     errors.extend([
         ("enomem", io::Error::from_raw_os_error(12)),
         ("eio", io::Error::from_raw_os_error(5)),
@@ -1000,6 +1010,7 @@ variant:StateSlotsHeld	busy	other	"state-pages: every slot of the pool is held b
 variant:SeatIdsFull	busy	other	"seat-ids: every id of the range is acquired"	"seat-ids: every id of the range is acquired"
 variant:SeatInUse	busy	-	-	"the seat is in use: slot 5 still holds 3 blocks"
 variant:VerifyRoomHeld	busy	memory	"the verify word waits: another seat's verify holds the room"	"the verify word waits: another seat's verify holds the room"
+variant:VerifyUndrafted	busy	other	"the verify word waits: seat 3 is promised undrafted and verifies no run"	"the verify word waits: seat 3 is promised undrafted and verifies no run"
 variant:CacheRefused	invalid	memory	"the block table refused: a write into frozen block 56 of region 0"	"the block table refused: a write into frozen block 56 of region 0"
 variant:CacheRefused	invalid	memory	"the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"	"the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"
 variant:VerifyRefused	invalid	unsupported-encoding	"the verify word refused: a DSpine drafter reads the target's head as BF16 or Q6_K rows and this target's head encoding is Q4"	"the verify word refused: a DSpine drafter reads the target's head as BF16 or Q6_K rows and this target's head encoding is Q4"
@@ -1024,6 +1035,12 @@ verify_refusal:other	device-lost	other	"device refused: a queue fault"	"device r
 prefix_bytes_refusal:other	device-lost	other	"device refused: a queue fault"	"device refused: a queue fault"
 allocation_refusal:other	device-lost	other	"device refused: a queue fault"	"device refused: a queue fault"
 refused_before_moving:other	false
+device_refusal:verify-undrafted	device-lost	other	"device refused: seat 3 is promised undrafted and verifies no run"	"device refused: seat 3 is promised undrafted and verifies no run"
+load_refusal:verify-undrafted	device-lost	other	"device refused: seat 3 is promised undrafted and verifies no run"	"device refused: seat 3 is promised undrafted and verifies no run"
+verify_refusal:verify-undrafted	busy	other	"the verify word waits: seat 3 is promised undrafted and verifies no run"	"the verify word waits: seat 3 is promised undrafted and verifies no run"
+prefix_bytes_refusal:verify-undrafted	device-lost	other	"device refused: seat 3 is promised undrafted and verifies no run"	"device refused: seat 3 is promised undrafted and verifies no run"
+allocation_refusal:verify-undrafted	device-lost	other	"device refused: seat 3 is promised undrafted and verifies no run"	"device refused: seat 3 is promised undrafted and verifies no run"
+refused_before_moving:verify-undrafted	true
 device_refusal:enomem	device-lost	memory	"device refused: Cannot allocate memory (os error 12)"	"device refused: Cannot allocate memory (os error 12)"
 load_refusal:enomem	invalid	memory	"the load does not fit the card: Cannot allocate memory (os error 12)"	"the load does not fit the card: Cannot allocate memory (os error 12)"
 verify_refusal:enomem	device-lost	memory	"device refused: Cannot allocate memory (os error 12)"	"device refused: Cannot allocate memory (os error 12)"
@@ -1388,6 +1405,8 @@ prefill_rows_failure:SeatInUse:false	busy	-	-	"the seat is in use: slot 5 still 
 prefill_rows_failure:SeatInUse:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the seat is in use: slot 5 still holds 3 blocks"	"a batched prefill failed after it began to run and its seats are abandoned: the seat is in use: slot 5 still holds 3 blocks"
 prefill_rows_failure:VerifyRoomHeld:false	busy	memory	"the verify word waits: another seat's verify holds the room"	"the verify word waits: another seat's verify holds the room"
 prefill_rows_failure:VerifyRoomHeld:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: another seat's verify holds the room"	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: another seat's verify holds the room"
+prefill_rows_failure:VerifyUndrafted:false	busy	other	"the verify word waits: seat 3 is promised undrafted and verifies no run"	"the verify word waits: seat 3 is promised undrafted and verifies no run"
+prefill_rows_failure:VerifyUndrafted:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: seat 3 is promised undrafted and verifies no run"	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: seat 3 is promised undrafted and verifies no run"
 prefill_rows_failure:CacheRefused:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"
 prefill_rows_failure:CacheRefused:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"
 prefill_rows_failure:CacheRefused:false	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"

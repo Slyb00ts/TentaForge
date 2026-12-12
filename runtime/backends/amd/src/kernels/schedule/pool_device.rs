@@ -1244,6 +1244,11 @@ pub(crate) trait AmdPoolEngine {
     /// [`RecordDemand::records_still_wanted`].
     fn records_still_wanted(&self, region: Option<usize>, optional: bool) -> u64;
 
+    /// [`RecordDemand::verify_records_of`]: zero for an engine whose verify takes no record of the one budget.
+    fn verify_records_of(&self, _seat: usize) -> u64 {
+        0
+    }
+
     /// [`RecordDemand::seat_record_charges`].
     fn seat_record_charges(&self) -> RecordCharges;
 
@@ -1599,6 +1604,10 @@ impl<E: AmdPoolEngine> RecordDemand for AmdPoolHost<'_, E> {
         self.0.records_still_wanted(region, optional)
     }
 
+    fn verify_records_of(&self, seat: usize) -> u64 {
+        self.0.verify_records_of(seat)
+    }
+
     fn seat_record_charges(&self) -> RecordCharges {
         self.0.seat_record_charges()
     }
@@ -1932,6 +1941,10 @@ impl AmdPoolEngine for ScheduleEngine {
         self.records().records_still_wanted(region, optional)
     }
 
+    fn verify_records_of(&self, seat: usize) -> u64 {
+        self.records().verify_records_of(seat)
+    }
+
     fn seat_record_charges(&self) -> RecordCharges {
         self.records().seat_record_charges()
     }
@@ -2028,6 +2041,10 @@ impl RecordDemand for ScheduleEngine {
 
     fn records_still_wanted(&self, region: Option<usize>, optional: bool) -> u64 {
         self.records().records_still_wanted(region, optional)
+    }
+
+    fn verify_records_of(&self, seat: usize) -> u64 {
+        self.records().verify_records_of(seat)
     }
 
     fn seat_record_charges(&self) -> RecordCharges {

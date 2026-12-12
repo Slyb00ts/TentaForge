@@ -14999,13 +14999,29 @@ impl ScheduleEngine {
         // seat's below its keep tail, so a new live seat is promised only while every promised seat's
         // keep tail fits what the card can give: its free blocks, what the budget still backs and
         // what the seats can spill below their tails
-        if answer.is_none()
-            && self.pool.table.promised_regions() > live
-            && let Some(shortfall) = self.store_promise_shortfall(region)
-        {
-            // the region held no promise before this one
-            let _ = self.pool.table.reserve(region, 0);
-            return Ok(Some(shortfall));
+        //
+        // **and its request drafts only where that room holds its verify records too** (the shared
+        // `SeatPool::store_promise_drafts`, the coordinator's rule of 2026-12-12, NVIDIA's since 2d0b8ca43): where they
+        // alone are short the seat is promised undrafted, its verify shadow and drafter ring never wanted, and a verify
+        // run of more than one token on it waits (`VerifyUndrafted`), so the host steps its tokens plain; its texts at
+        // `T = 0` are the drafted ones, the drafter's own memory stays placed
+        if answer.is_none() && self.pool.table.promised_regions() > live {
+            self.state_pages.records_mut().draft(region, true);
+            match self.store_promise_drafts(region) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.state_pages.records_mut().draft(region, false);
+                    eprintln!(
+                        "tenta-backend-amd drafter_left_out seat={region} positions={positions} \
+                         reason=its-verify-records-lack-room"
+                    );
+                }
+                Err(shortfall) => {
+                    // the region held no promise before this one
+                    let _ = self.pool.table.reserve(region, 0);
+                    return Ok(Some(shortfall));
+                }
+            }
         }
         let before = self.pool.granted.get(region).copied().unwrap_or(0);
         if answer.is_none()
@@ -18862,6 +18878,19 @@ impl ScheduleEngine {
         }
         let lengths: Vec<usize> = runs.iter().map(|run| run.tokens.len()).collect();
         let total = admit_verify_lengths(&lengths, self.verify_rows).map_err(refused)?;
+        // **an undrafted seat verifies no run** (the shared `SeatPool::store_promise_drafts`): `P` holds no verify shadow
+        // for it, so a run of more than one token (a prompt lookup's draft) waits before anything is admitted and the
+        // host steps its tokens plain; a run of one token is a step and runs
+        if let Some(run) = runs.iter().find(|run| {
+            run.tokens.len() > 1 && !self.state_pages.records().drafts(run.seat.index())
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                VerifyUndrafted {
+                    seat: run.seat.index(),
+                },
+            ));
+        }
         // The card of a tensor-parallel group that does not answer the rows takes none either.
         if self.is_last_stage()
             && self.answers_rows()
@@ -25007,6 +25036,27 @@ impl Drop for ScheduleEngine {
 pub(crate) fn staged_seat_verifies_no_run(seat: usize) -> String {
     format!("seat {seat} is staged from the disk tier and verifies no run")
 }
+
+/// **A verify run of more than one token on a seat promised undrafted** (the shared `SeatPool::store_promise_drafts`):
+/// `P` holds no verify shadow for it. The verify word's ordinary `BUSY`, nothing taken, recorded OTHER (no record is
+/// short, so no host gives a seat for it): the host steps the run's tokens plain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyUndrafted {
+    /// The seat the run names.
+    pub seat: usize,
+}
+
+impl std::fmt::Display for VerifyUndrafted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "seat {} is promised undrafted and verifies no run",
+            self.seat
+        )
+    }
+}
+
+impl std::error::Error for VerifyUndrafted {}
 
 pub(crate) fn verify_shadow_short_detail(
     seat: usize,

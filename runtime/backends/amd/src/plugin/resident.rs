@@ -8112,11 +8112,16 @@ impl LoadedModel {
                         },
                     )
                     .collect();
-                // A pass refused for room another seat's verify holds moved nothing, and leaves
-                // every seat's figure as it was; anything else leaves them unknown.
+                // A pass refused for room another seat's verify holds, or for a seat promised
+                // undrafted, moved nothing, and leaves every seat's figure as it was; anything else
+                // leaves them unknown.
                 if let Err(error) = engine.verify_answers(&planned, answers) {
                     let refusal = verify_refusal(&error);
-                    if !matches!(refusal, AmdPluginRefusal::VerifyRoomHeld(_)) {
+                    if !matches!(
+                        refusal,
+                        AmdPluginRefusal::VerifyRoomHeld(_)
+                            | AmdPluginRefusal::VerifyUndrafted { .. }
+                    ) {
                         apply_occupancy(&mut self.occupancy, &seats, None);
                     }
                     return Err(refusal);

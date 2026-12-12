@@ -1086,8 +1086,12 @@ impl ScheduleEngine {
     /// wanted, room)` where the room is short, `None` where it holds them or the pool has no store.
     /// `region` is the seat whose promise is being granted (its grant is not recorded yet); every
     /// other seat holds a promise where its last granted one named positions.
-    pub(crate) fn store_promise_shortfall(&self, region: usize) -> Option<(usize, usize)> {
-        self.pool.store_promise_shortfall(
+    ///
+    /// **And whether `region`'s request drafts** (the shared `SeatPool::store_promise_drafts`, the coordinator's rule of
+    /// 2026-12-12): `Ok(true)` where the room holds its verify records too, `Ok(false)` where they alone are short (the
+    /// seat is promised undrafted, its shadow and ring not wanted), the shortfall where even that is short.
+    pub(crate) fn store_promise_drafts(&self, region: usize) -> Result<bool, (usize, usize)> {
+        self.pool.store_promise_drafts(
             region,
             self.record_ledger.as_deref(),
             (self.keep_tail_blocks(), self.seats()),
