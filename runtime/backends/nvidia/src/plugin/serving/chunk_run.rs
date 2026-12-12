@@ -28,6 +28,11 @@ use super::{ServedModel, StepEngine, index};
 use crate::engine::StepRow;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 
+/// **The most a wide pass waits inside its run for the spills that make its room to land**: a pass's spill is at most
+/// its own blocks past the keep tail (128 blocks of 327,680 bytes for Qwen4-35B-A3B's 2,048-row word, under 2 ms at
+/// PCIe 4.0's rate), so a wait this long is a lost copy, answered as the room's refusal.
+const LANDING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The wide passes joined runs have run (the card test's proof that its run took the joined road).
 #[cfg(test)]
 pub(crate) static JOINED_PASSES: std::sync::atomic::AtomicUsize =
@@ -93,7 +98,8 @@ impl<E: StepEngine> ServedModel<E> {
                 return (0, Some(refusal));
             }
             // a staged prompt whose reservation found no room for its windows takes them now, once the run is admitted
-            // (its chunks' own calls retake them after their own admissions); its blocks from the run's first stay
+            // (its chunks' own calls retake them after their own admissions); its blocks from the run's first stay, and
+            // the blocks the admission backed (`Self::room_reach`) stay below any cut
             let writes: Vec<(usize, usize)> = index(chunks[0].slot)
                 .ok()
                 .zip(usize::try_from(chunks[0].first).ok())
@@ -101,12 +107,16 @@ impl<E: StepEngine> ServedModel<E> {
                 .collect();
             let reaches: Vec<(usize, usize)> = writes
                 .iter()
-                .map(|&(seat, first)| (seat, first + total))
+                .map(|&(seat, first)| (seat, first + self.room_reach(chunks, total)))
                 .collect();
             if let Err(refusal) = self.retake_staging_windows(&writes, &reaches) {
                 return (0, Some(refusal));
             }
-            match self.take_run_scratch(total) {
+            let growth = match self.seats.batch_growth(&reaches) {
+                Ok(growth) => growth,
+                Err(refusal) => return (0, Some(refusal)),
+            };
+            match self.take_run_scratch(total, &writes, growth) {
                 Ok(true) => {
                     let widest = self.engine.wide_pass_rows().unwrap_or(floor);
                     let answered = if widest > floor {
@@ -114,7 +124,17 @@ impl<E: StepEngine> ServedModel<E> {
                     } else {
                         None
                     };
-                    let given = self.give_run_scratch();
+                    // a run that ends its prompt leaves no run to take the spare again: where a seat's row maps a store
+                    // slot its bytes go back to `P` now, so the first decode word's fill ahead backs the extents the
+                    // stored blocks come back to
+                    let ends_its_prompt = chunks.last().is_some_and(|chunk| chunk.decides);
+                    let given = self.give_run_scratch().and_then(|()| {
+                        if ends_its_prompt && self.seats.rows_in_the_store() {
+                            self.give_back_pass_scratch(false).map(drop)
+                        } else {
+                            Ok(())
+                        }
+                    });
                     match (answered, given) {
                         (Some(answer), Ok(())) => return answer,
                         // the scratch's unmap refused after a run that answered: the seat stands, the card is unsure
@@ -178,9 +198,39 @@ impl<E: StepEngine> ServedModel<E> {
             .collect();
         let first = self.admit_run(seat, chunks[0].first, &tokens)?;
         let reach = first + tokens.len();
-        self.admit_blocks_from(&[(seat, first, reach)])?;
+        self.admit_blocks_from(&[(seat, first, first + self.room_reach(chunks, tokens.len()))])?;
         self.admit_state_pages(&[(seat, reach)])?;
         self.admit_rings(&[(seat, first, reach)])
+    }
+
+    /// **The positions past the run's first whose card room its admission makes**: every one of its `total` where the pool
+    /// has no host store; beside a store, its first chunk's alone (as that chunk's own call admits it), each wide pass
+    /// making its own room before it runs ([`Self::prepare_pass`]): the seat's promise counts the store, and the run's
+    /// every block beside the widest word's pass scratch passes the card (Qwen4-35B-A3B's 32K prompt on a 3090: 2,100
+    /// blocks of 327,680 bytes and 726 MB of scratch in about 1.0 GB of `P`).
+    fn room_reach(&self, chunks: &[PrefillChunkIn], total: usize) -> usize {
+        if self.seats.card_spills() {
+            chunks.first().map_or(total, |chunk| chunk.tokens.len())
+        } else {
+            total
+        }
+    }
+
+    /// **A wide pass's seat made ready through `reach`** ([`Self::prepare`]): its room made on the shared room road, the
+    /// seat's own oldest blocks spilled below its keep tail where the card lacks it. A spill still landing holds the room
+    /// (`pool_room_short` with `landing`): the run waits for its landing inside the word, at most [`LANDING_WAIT`], and
+    /// asks once more, so a run never answers `BUSY` after its first pass (its seat stands mid-run).
+    ///
+    /// # Errors
+    /// As [`Self::prepare`].
+    fn prepare_pass(&mut self, seat: usize, reach: usize, from_zero: bool) -> NvidiaResult<()> {
+        let prepared = self.prepare(seat, reach, from_zero);
+        if prepared.is_ok() || self.seats.shared().landing_blocks() == 0 {
+            return prepared;
+        }
+        tenta_pool_runtime::SeatPool::land_spill_jobs(self, Instant::now() + LANDING_WAIT)?;
+        self.rename_spilled_blocks();
+        self.prepare(seat, reach, from_zero)
     }
 
     /// **The joined run's passes** (admitted, the pass scratch mapped to `widest` rows): the pieces of the floor's grid
@@ -209,8 +259,18 @@ impl<E: StepEngine> ServedModel<E> {
         let completed = std::cell::Cell::new(0_u64);
         let ran = std::cell::Cell::new(false);
         let started = Instant::now();
+        // beside a host store each pass makes its own room, the seat's own oldest blocks spilled as the run grows
+        let per_pass = self.seats.card_spills();
+        let width_of = |pass: &std::ops::Range<usize>| -> usize {
+            pieces[pass.clone()].iter().map(|(len, _)| *len).sum()
+        };
+        let first_reach = if per_pass {
+            first + passes.first().map_or(0, width_of)
+        } else {
+            reach
+        };
         let answered = self.run(&[seat], |served| {
-            served.prepare(seat, reach, first == 0)?;
+            served.prepare_pass(seat, first_reach, first == 0)?;
             // a prompt piece's mark stands at its end: no road gives a written piece back
             let marks = served.seats.take_marks(std::iter::once((
                 seat,
@@ -221,6 +281,9 @@ impl<E: StepEngine> ServedModel<E> {
             for (number, pass) in passes.iter().enumerate() {
                 let lens: Vec<usize> = pieces[pass.clone()].iter().map(|(len, _)| *len).collect();
                 let width: usize = lens.iter().sum();
+                if per_pass && number > 0 {
+                    served.prepare_pass(seat, first + at + width, false)?;
+                }
                 let step = tokens[at..at + width]
                     .iter()
                     .zip(first + at..)
@@ -274,18 +337,26 @@ impl<E: StepEngine> ServedModel<E> {
 #[cfg(test)]
 impl ServedModel<crate::plugin::span::NvidiaResidentEngine> {
     /// **What a Stream seat holds after `positions` prompt positions** (the card test's comparison): every arena's bytes
-    /// of the blocks covering them (each QSA layer's keys, values, then its indexer lane), then the seat's page (its GDN
-    /// states, convolution windows, n-gram history and the indexer's ring), each one entry.
-    pub(crate) fn stream_seat_state(&self, seat: usize, positions: usize) -> Vec<Vec<u8>> {
+    /// of the blocks covering them from the one holding position `from` (each QSA layer's keys, values, then its indexer
+    /// lane; a block of the card's: a stored block is not read), then the seat's page (its GDN states, convolution
+    /// windows, n-gram history and the indexer's ring), each one entry.
+    pub(crate) fn stream_seat_state(
+        &self,
+        seat: usize,
+        from: usize,
+        positions: usize,
+    ) -> Vec<Vec<u8>> {
         use crate::engine::pool_device::PoolEngine as _;
         let crate::plugin::span::NvidiaResidentEngine::Stream(engine) = &self.engine else {
             panic!("a Stream model");
         };
         let count = positions.div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize);
+        let first = from / crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
         let blocks = self
             .seats
             .blocks_of(seat, count)
-            .expect("the seat's blocks");
+            .expect("the seat's blocks")
+            .split_off(first.min(count));
         engine.stream.synchronize().expect("the card waits");
         let mut held = Vec::new();
         for (arena, buffer) in engine.arena_buffers().into_iter().enumerate() {

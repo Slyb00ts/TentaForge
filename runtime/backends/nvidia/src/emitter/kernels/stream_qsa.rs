@@ -490,8 +490,11 @@ fn emit_score(k: &mut KernelBuilder, score: Reg, dots: &[Reg], clipped: Reg) {
 
 /// Builds `qsa_index_scores` for `target`: **the scores of a tile of one seat's rows**, its queries held in shared
 /// memory and its seat's block keys streamed once a tile, 64 blocks a step, over a chunk of 1,024 blocks. Parameters
-/// `iqr, index_keys, pos, table, scores, per, max_blocks, score_stride`: writes `scores[row][j]` for every `j < nb(row)`
-/// of the chunk, nothing else. A thread holds two rows (`rt`, `rt + 16`) by four heads by four blocks (`bt + 16 i`).
+/// `iqr, index_keys, pos, table, scores, per, max_blocks, score_stride`, then the lane's tier `lanes_tier`, `tier_from`:
+/// a table entry at or past `tier_from` names slot `entry - tier_from` of a host store read in place, whose slots hold
+/// the layer's lane at the pool's own bytes a block from `lanes_tier` (`u32::MAX` for none; only the base moves, so the
+/// bits do not depend on where a block lies). Writes `scores[row][j]` for every `j < nb(row)` of the chunk, nothing
+/// else. A thread holds two rows (`rt`, `rt + 16`) by four heads by four blocks (`bt + 16 i`).
 /// Block `(256, 1, 1)`, [`SCORE_SHARED_BYTES`] of dynamic shared memory, grid [`scores_launch_config`] (`x` the seats'
 /// tiles of 32 rows, `y` the chunks). The bits are [`qsa_index_scores_row`]'s.
 ///
@@ -508,6 +511,8 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
     for name in ["per", "max_blocks", "score_stride"] {
         k.param(name, ArgKind::U32)?;
     }
+    k.param("lanes_tier", ArgKind::Ptr)?;
+    k.param("tier_from", ArgKind::U32)?;
     let (iqr, index_keys, pos, table, scores) = (
         k.ld_param("iqr")?,
         k.ld_param("index_keys")?,
@@ -520,6 +525,7 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("max_blocks")?,
         k.ld_param("score_stride")?,
     );
+    let (lanes_tier, tier_from) = (k.ld_param("lanes_tier")?, k.ld_param("tier_from")?);
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -644,8 +650,8 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
         r(&mut k),
         r(&mut k),
     );
-    let (kaddr, kstore) = (rd(&mut k), rd(&mut k));
-    let kvalid = p(&mut k);
+    let (kaddr, kstore, lane_base) = (rd(&mut k), rd(&mut k), rd(&mut k));
+    let (kvalid, deep) = (p(&mut k), p(&mut k));
     let prefetch: Vec<Reg> = (0..16).map(|_| r(&mut k)).collect();
     k.line(format!("and.b32 {kb}, {tid}, {};", blocks - 1));
     k.line(format!("shr.u32 {kp0}, {tid}, 6;"));
@@ -666,6 +672,12 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
             "@{kvalid} mad.wide.u32 {kaddr}, {entry}, 4, {table};"
         ));
         k.line(format!("@{kvalid} ld.global.u32 {pool_block}, [{kaddr}];"));
+        super::paged_flash_decode::emit_tier_select(
+            k,
+            (pool_block, deep, lane_base),
+            tier_from,
+            (lanes_tier, index_keys),
+        );
         k.line(format!("and.b32 {kidx}, {j}, 3;"));
         k.line(format!(
             "mad.lo.u32 {kidx}, {pool_block}, {INDEX_KEYS_PER_POOL_BLOCK}, {kidx};"
@@ -673,7 +685,7 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mul.lo.u32 {kidx}, {kidx}, {w};"));
         k.line(format!("shl.b32 {entry}, {kp0}, 4;"));
         k.line(format!("add.u32 {kidx}, {kidx}, {entry};"));
-        k.line(format!("mad.wide.u32 {kaddr}, {kidx}, 2, {index_keys};"));
+        k.line(format!("mad.wide.u32 {kaddr}, {kidx}, 2, {lane_base};"));
         for (quad, regs) in prefetch.chunks(4).enumerate() {
             for reg in regs {
                 k.line(format!("mov.u32 {reg}, 0;"));
@@ -796,7 +808,8 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
 }
 
 /// Builds `qsa_index_scores_row` for `target`: **one row's scores, a block a thread**, for a pass whose seats hold a
-/// row or a few (a decode, a verify). Parameters `iqr, index_keys, pos, table, scores, max_blocks, score_stride`: the
+/// row or a few (a decode, a verify). Parameters `iqr, index_keys, pos, table, scores, max_blocks, score_stride`, then
+/// [`qsa_index_scores`]' lane tier (`lanes_tier`, `tier_from`): the
 /// row's queries staged as `[k][head]`, each thread's block key read whole (sixteen 16-byte loads) and its four chains
 /// run in [`qsa_index_scores`]'s order, so the bits are that kernel's. Block `(256, 1, 1)`, grid
 /// [`scores_row_launch_config`] (`x` the rows, `y` the chunks of 256 blocks).
@@ -814,6 +827,8 @@ pub fn qsa_index_scores_row(target: Target) -> Result<PtxKernel, EmitError> {
     for name in ["max_blocks", "score_stride"] {
         k.param(name, ArgKind::U32)?;
     }
+    k.param("lanes_tier", ArgKind::Ptr)?;
+    k.param("tier_from", ArgKind::U32)?;
     let (iqr, index_keys, pos, table, scores) = (
         k.ld_param("iqr")?,
         k.ld_param("index_keys")?,
@@ -822,6 +837,7 @@ pub fn qsa_index_scores_row(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("scores")?,
     );
     let (max_blocks, stride) = (k.ld_param("max_blocks")?, k.ld_param("score_stride")?);
+    let (lanes_tier, tier_from) = (k.ld_param("lanes_tier")?, k.ld_param("tier_from")?);
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
@@ -873,12 +889,19 @@ pub fn qsa_index_scores_row(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {idx}, {row}, {max_blocks}, {idx};"));
     k.line(format!("mad.wide.u32 {a}, {idx}, 4, {table};"));
     k.line(format!("ld.global.u32 {block}, [{a}];"));
+    let (deep, lane_base) = (k.reg(RegClass::Pred), rd(&mut k));
+    super::paged_flash_decode::emit_tier_select(
+        &mut k,
+        (block, deep, lane_base),
+        tier_from,
+        (lanes_tier, index_keys),
+    );
     k.line(format!("and.b32 {idx}, {j}, 3;"));
     k.line(format!(
         "mad.lo.u32 {idx}, {block}, {INDEX_KEYS_PER_POOL_BLOCK}, {idx};"
     ));
     k.line(format!("mul.lo.u32 {idx}, {idx}, {w};"));
-    k.line(format!("mad.wide.u32 {a}, {idx}, 2, {index_keys};"));
+    k.line(format!("mad.wide.u32 {a}, {idx}, 2, {lane_base};"));
     let acc: Vec<Reg> = (0..4).map(|_| f(&mut k)).collect();
     for reg in &acc {
         k.line(format!("mov.b32 {reg}, 0f00000000;"));
@@ -1490,14 +1513,14 @@ mod tests {
             assert_eq!(prep.descriptor.bounds.exact_block, Some([640, 1, 1]));
             assert_eq!(qsa_index_ring(target).unwrap().descriptor.args.len(), 5);
             let tile = qsa_index_scores(target).unwrap();
-            assert_eq!(tile.descriptor.args.len(), 8);
+            assert_eq!(tile.descriptor.args.len(), 10);
             assert_eq!(
                 tile.descriptor.bounds.max_dynamic_shared_bytes,
                 SCORE_SHARED_BYTES
             );
             assert_eq!(
                 qsa_index_scores_row(target).unwrap().descriptor.args.len(),
-                7
+                9
             );
             assert_eq!(qsa_index_select(target).unwrap().descriptor.args.len(), 5);
         }
@@ -1975,8 +1998,11 @@ mod card {
     }
 
     /// Runs both score kernels and the select over one layout; checks every visible score's bits against the host
-    /// and the select's words against the host's selection of the host's scores.
-    fn check_scores(firsts: &[u32], per: usize, rng: &mut Rng) {
+    /// and the select's words against the host's selection of the host's scores. `stored`: every odd pool block's lane
+    /// lies in a mapped host store at slot `id / 2` (slots of the lane's 1,024 bytes from the lane region's base), the
+    /// table naming the store's id `pool_blocks + id / 2` and the pool's copy NaN, so a lane read from the pool reaches a
+    /// score; the host's scores are the pool's.
+    fn check_scores(firsts: &[u32], per: usize, rng: &mut Rng, stored: bool) {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
         let mut keep = Vec::new();
@@ -2006,6 +2032,38 @@ mod card {
         );
         let host = scores_reference(&iqr, &keys, &l.pos, &l.table, max_blocks);
         let most = host.iter().map(Vec::len).max().unwrap() as u32;
+        // the odd blocks' lanes in the store, their pool copies NaN and their entries the store's ids
+        let lane = 4 * 128;
+        let pool_blocks = l.pool_blocks as u32;
+        let (mut store, lanes_tier) = card
+            .alloc_pinned_mapped(l.pool_blocks.div_ceil(2) * lane * 2)
+            .expect("a mapped store");
+        let (keys_buf, table_buf, tier_from) = if stored {
+            let mut pool = keys.clone();
+            for id in (1..l.pool_blocks).step_by(2) {
+                store
+                    .copy_in(
+                        id / 2 * lane * 2,
+                        &bytes_u16(&keys[id * lane..(id + 1) * lane]),
+                    )
+                    .expect("the store's slot");
+                pool[id * lane..(id + 1) * lane].fill(0x7e00);
+            }
+            let table: Vec<u32> = l
+                .table
+                .iter()
+                .map(|&id| {
+                    if id % 2 == 1 {
+                        pool_blocks + id / 2
+                    } else {
+                        id
+                    }
+                })
+                .collect();
+            (up(&bytes_u16(&pool)), up(&bytes_u32(&table)), pool_blocks)
+        } else {
+            (keys_buf, table_buf, u32::MAX)
+        };
         let sentinel = f32::from_bits(0x7fc0_dead);
         for tile in [true, false] {
             let scores = up(&bytes_f32(&vec![sentinel; m * stride]));
@@ -2025,6 +2083,8 @@ mod card {
                             Arg::U32(per as u32),
                             Arg::U32(max_blocks as u32),
                             Arg::U32(stride as u32),
+                            Arg::U64(lanes_tier),
+                            Arg::U32(tier_from),
                         ],
                         None,
                     )
@@ -2044,6 +2104,8 @@ mod card {
                             Arg::Ptr(&scores),
                             Arg::U32(max_blocks as u32),
                             Arg::U32(stride as u32),
+                            Arg::U64(lanes_tier),
+                            Arg::U32(tier_from),
                         ],
                         None,
                     )
@@ -2070,7 +2132,12 @@ mod card {
             card.synchronize().unwrap();
             let device = read_f32(&scores, m * stride);
             let words = read_u32(&select, m * select_words);
-            let kernel = if tile { "tile" } else { "row" };
+            let kernel = match (tile, stored) {
+                (true, false) => "tile",
+                (false, false) => "row",
+                (true, true) => "tile over the store",
+                (false, true) => "row over the store",
+            };
             for (row, expected) in host.iter().enumerate() {
                 let got = &device[row * stride..(row + 1) * stride];
                 same_bits_f32(
@@ -2098,10 +2165,23 @@ mod card {
     fn the_scores_answer_the_host_from_no_block_to_two_thousand() {
         let mut rng = Rng(0x5c0e_5000_0000_0003);
         // nb 0 .. 128, 511 .. 639, 1023 .. 1151, 1871 .. 1999 over whole tiles
-        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng);
+        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, false);
         // tiles cut short (45 rows a seat), a lone row a seat
-        check_scores(&[0, 1998, 7000], 45, &mut rng);
-        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng);
+        check_scores(&[0, 1998, 7000], 45, &mut rng, false);
+        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, false);
+    }
+
+    /// **A block's lane read from a host store mapped in place answers the pool's bits** (ignored: a card): both score
+    /// kernels over tables whose every odd block lies in a mapped store's lane region (`check_scores`' `stored`), the
+    /// pool's copy NaN, answer the host's scores of the pool bit for bit and its selection word for word: whole tiles of
+    /// 512 rows, tiles cut short, and lone rows a seat (a decode's).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_lane_read_from_the_store_answers_the_pools_bits() {
+        let mut rng = Rng(0x5c0e_5000_0000_0007);
+        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, true);
+        check_scores(&[0, 1998, 7000], 45, &mut rng, true);
+        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, true);
     }
 
     /// Runs the select over rows of the given `(nb, scores)` and compares every word with the host's.

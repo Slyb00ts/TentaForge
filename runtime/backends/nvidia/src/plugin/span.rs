@@ -395,7 +395,12 @@ fn store_cut_of_grant(
 ///
 /// **The dense engine takes the store under one byte budget alone** (its spills are the shared room road's copies, and a
 /// pool outside the budget spills on the seat pool's own road, which the dense engine has no copy for), with no disk
-/// tier and no stage sets. **An engine that streams nothing, or bytes that hold no block past the store's spare, leave
+/// tier and no stage sets. **So does the `Stream` engine** ([`crate::stream::NvidiaStreamEngine::enable_store`]): a slot
+/// holds every QSA layer's keys, values and indexer lane (`placement::index_lane_bytes` a layer past the keys and
+/// values), the store is read in place, its pool stays the card's count, and its spill rule keeps the blocks of its
+/// widest prompt pass on the card (a chunk run's wide word, `NvidiaStreamEngine::widest_word_rows`), not the floor's;
+/// its disk tier (role 21) is refused at the plan by name (`placement::STREAM_NO_DISK_TIER`). **An engine that streams
+/// nothing, or bytes that hold no block past the store's spare, leave
 /// the grant untaken** (`None`, named on stderr, before any effect): the effective plan echoes no store, so the host gives
 /// the bytes back to its RAM plan (ADR-0069 amendment of 2026-11-25, decision 6).
 ///
@@ -508,10 +513,40 @@ pub(crate) fn stream_past_the_pool(
                 dense.kv_stream().host_capacity(),
             )
         }
+        NvidiaResidentEngine::Stream(stream) if one_budget => {
+            let limits = stream.limits;
+            // a slot holds every QSA layer's keys and values and, past them, its indexer lane
+            let layers = (
+                stream.shape.engine.attention_layers(),
+                stream.shape.engine.kv_block_bytes_per_layer() + stream.shape.index_lane_bytes(),
+            );
+            let Some((total, cut)) = store_cut_of_grant(granted, layers, &limits, kv_e4m3)? else {
+                return Ok(None);
+            };
+            debug_assert_eq!(cut.resident_blocks, limits.pool_blocks as u64);
+            // the QSA attention's decode splits a row as the one-row flash decode does
+            let quantum = crate::engine::attention_of(&stream._card, &stream.shape.engine, &limits)
+                .split_blocks_at(
+                    limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+                )
+                .map_err(not_computed)?;
+            stream.enable_store(total).map_err(not_computed)?;
+            (
+                limits.pool_blocks,
+                total,
+                limits,
+                quantum,
+                stream.kv.store_slots(),
+                stream.kv.host_capacity(),
+            )
+        }
         _ => {
             let why = match engine {
                 NvidiaResidentEngine::Dense(_) => {
                     "a dense pool outside the one byte budget spills on no road the engine copies for"
+                }
+                NvidiaResidentEngine::Stream(_) => {
+                    "a stream pool outside the one byte budget spills on no road the engine copies for"
                 }
                 _ => "this engine streams no key/value pool",
             };
@@ -519,11 +554,13 @@ pub(crate) fn stream_past_the_pool(
             return Ok(None);
         }
     };
+    // the blocks one step can write and one more: the stream engine's widest is a chunk run's wide pass
+    let step_rows = match engine {
+        NvidiaResidentEngine::Stream(stream) => stream.widest_word_rows(),
+        _ => limits.max_rows,
+    };
     let rule = crate::plugin::seats::SpillRule {
-        keep: limits
-            .max_rows
-            .div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize)
-            + 1,
+        keep: step_rows.div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize) + 1,
         quantum,
     };
     Ok(Some(((total - card).min(registered), rule, taken)))
@@ -1683,6 +1720,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> u64 {
         match self {
             Self::Dense(engine) => StepEngine::staging_windows_bytes(&**engine, reach, cut),
+            Self::Stream(engine) => StepEngine::staging_windows_bytes(&**engine, reach, cut),
             _ => 0,
         }
     }
@@ -1694,6 +1732,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::staging_windows_hold(&**engine, reach, cut),
+            Self::Stream(engine) => StepEngine::staging_windows_hold(&**engine, reach, cut),
             _ => true,
         }
     }
@@ -1701,6 +1740,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn staging_windows_mapped(&self) -> u64 {
         match self {
             Self::Dense(engine) => StepEngine::staging_windows_mapped(&**engine),
+            Self::Stream(engine) => StepEngine::staging_windows_mapped(&**engine),
             _ => 0,
         }
     }
@@ -1712,6 +1752,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<bool, EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::map_staging_windows(&mut **engine, reach, cut),
+            Self::Stream(engine) => StepEngine::map_staging_windows(&mut **engine, reach, cut),
             _ => Ok(false),
         }
     }
@@ -1719,6 +1760,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::unmap_staging_windows(&mut **engine),
+            Self::Stream(engine) => StepEngine::unmap_staging_windows(&mut **engine),
             _ => Ok(0),
         }
     }
@@ -2197,6 +2239,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn reads_its_store_in_place(&self) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::reads_its_store_in_place(&**engine),
+            Self::Stream(engine) => StepEngine::reads_its_store_in_place(&**engine),
             _ => false,
         }
     }
@@ -2256,6 +2299,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::spills_on_its_device(&**engine),
             Self::Dense(engine) => StepEngine::spills_on_its_device(&**engine),
+            Self::Stream(engine) => StepEngine::spills_on_its_device(&**engine),
             _ => false,
         }
     }
@@ -2317,6 +2361,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => engine.store_registered_bytes(),
             Self::Dense(engine) => StepEngine::store_registered_bytes(&**engine),
+            Self::Stream(engine) => StepEngine::store_registered_bytes(&**engine),
             _ => 0,
         }
     }
@@ -4587,17 +4632,68 @@ mod tests {
         }
     }
 
+    /// **Qwen4-35B-A3B's shape as the host's word** (`qwen4exp` GGUF's figures, `stream::tests`' engine): 40 layers, every
+    /// fourth a QSA layer of 2 key heads of 256, the routed block's 256 experts of 512 (top 8) and a shared one, and the
+    /// stream block's 4 branches of rank 256, the indexer's 4 heads of 128 over blocks of 4 and the table's 16 heads of
+    /// 128 at layer 1.
+    fn qwen4_35b_a3b() -> ModelShapeRepr {
+        ModelShapeRepr {
+            layers: 40,
+            hidden: 2048,
+            feed_forward: 512,
+            query_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            kv_elements: 512,
+            recurrence_value_heads: 32,
+            moe: ::tenta_device::plugin::repr::MoeShapeRepr {
+                moe_present: 1,
+                expert_count: 256,
+                top_k: 8,
+                expert_width: 512,
+                shared_experts: 1,
+                shared_width: 512,
+                moe_layers: 40,
+                shared_gate: 1,
+            },
+            stream: ::tenta_device::plugin::repr::StreamShapeRepr {
+                stream_present: 1,
+                branches: 4,
+                branch_rank: 256,
+                index_heads: 4,
+                index_kv_heads: 1,
+                index_head_dim: 128,
+                index_budget: 2048,
+                index_block: 4,
+                table_layer: 1,
+                table_rows: 1 << 20,
+                table_width: 128,
+                table_heads: 16,
+                table_conv_kernel: 4,
+                table_conv_dilation: 3,
+                draft_layers: 0,
+                reserved: 0,
+            },
+            ..qwen38_27b()
+        }
+    }
+
     /// **A host KV store grant that holds no block past the store's spare is left untaken, and the pricing word prices no
     /// store for it** (ADR-0069 amendment of 2026-11-25, decision 6: a grant is an offer): on the dense engine (Bielik 7B,
-    /// two blocks of its 40 layers are 5 MiB) and the hybrid (the 27B), a grant a byte under two blocks of every attention
-    /// layer is no cut at the seal and none at the word, and two blocks are one block past the pool at both.
-    /// **Mutation.** Refuse the grant at the seal, or let the store's cut take a grant of no block past its spare: this
-    /// fails.
+    /// two blocks of its 40 layers are 5 MiB), the hybrid (the 27B) and the stream engine (Qwen4-35B-A3B, two blocks of its
+    /// 10 QSA layers' keys, values and 1,024-byte indexer lanes are 660 KiB), a grant a byte under two blocks of every
+    /// attention layer is no cut at the seal and none at the word, and two blocks are one block past the pool at both.
+    /// **Mutation.** Refuse the grant at the seal, let the store's cut take a grant of no block past its spare, or leave a
+    /// slot's lanes out of the stream engine's: this fails.
     #[test]
     fn a_host_store_grant_that_holds_no_block_is_left_untaken_and_priced_as_none() {
         let asked = (1_u64, 8_192_u64, 256_u64);
         let card = (24_u64 << 30, (8, 6));
-        for (shape, least) in [(bielik_7b(), 5_u64 << 20), (qwen38_27b(), 2 << 20)] {
+        for (shape, least, lane) in [
+            (bielik_7b(), 5_u64 << 20, 0),
+            (qwen38_27b(), 2 << 20, 0),
+            (qwen4_35b_a3b(), 2 * 10 * (32_768 + 1_024), 1_024),
+        ] {
             let engine = crate::plugin::placement::engine_shape(&shape).expect("an engine shape");
             let limits = crate::plugin::placement::working_limits(
                 &engine,
@@ -4612,9 +4708,11 @@ mod tests {
                 crate::engine::pool_block_bytes_of(&engine, false),
             );
             assert_eq!(
-                crate::engine::streamed_store_bytes(layers.0, layers.1, 1),
+                crate::engine::streamed_store_bytes(layers.0, (layers.1, lane), 1),
                 least
             );
+            // the seal's cut: a slot of every layer's keys, values and lane
+            let layers = (layers.0, layers.1 + lane);
             let word = |granted| {
                 crate::plugin::placement::planned_streamed_cut(
                     &shape, granted, asked, None, card, false, None,
@@ -4633,7 +4731,109 @@ mod tests {
             assert_eq!(cut.resident_blocks, limits.pool_blocks as u64);
             let priced = word(least).expect("a priced store");
             assert_eq!(priced.pool_blocks - priced.resident_blocks, 1);
+            assert_eq!(priced.lane_bytes, lane);
         }
+    }
+
+    /// **The stream engine's host store is cut, taken and priced with every QSA layer's indexer lane** (role 19 under
+    /// the one byte budget): a grant of `n` slots of Qwen4-35B-A3B's 10 layers' keys, values and lanes cuts `n` blocks
+    /// past the pool at the seal and at the word (a byte less, `n - 1`); the take the seal echoes, the store's bytes with
+    /// its spare slot (`kv_stream::host_store_bytes` over its lanes, what `KvStreamSide::host_capacity` answers, here
+    /// through `engine::streamed_store_bytes`), is the
+    /// word's `host_held_bytes` of the cut; the one-budget working set adds exactly that host memory and the card's page
+    /// tables for it, the seats' mode none; and a plan naming a disk tier below it (role 21) is refused by name.
+    /// **Mutation.** Price or cut a slot without its lanes, take a store outside the one budget, or let role 21 through:
+    /// this fails.
+    #[test]
+    fn the_stream_engines_host_store_is_cut_taken_and_priced_with_its_lanes() {
+        use tenta_cache::one_budget::PoolMode;
+        let shape = qwen4_35b_a3b();
+        let asked = (8_u64, 65_536_u64, 2_048_u64);
+        let card = (24_u64 << 30, (8, 6));
+        let engine = crate::plugin::placement::engine_shape(&shape).expect("an engine shape");
+        let limits = crate::plugin::placement::working_limits(
+            &engine,
+            asked,
+            None,
+            Some(card.0),
+            Some(card.1),
+        )
+        .expect("limits");
+        let (layers, side, lane) = (10_usize, 16_384_usize, 1_024_usize);
+        assert_eq!(engine.attention_layers(), layers);
+        let store = |slots: usize| {
+            crate::engine::streamed_store_bytes(
+                layers,
+                (2 * side as u64, lane as u64),
+                slots as u64,
+            )
+        };
+        let slots = 30_000;
+        let granted = store(slots);
+        assert_eq!(granted, (slots as u64 + 1) * (20 * 16_384 + 10 * 1_024));
+        let per_layer = (layers, 2 * side as u64 + lane as u64);
+        let (total, cut) = store_cut_of_grant(granted, per_layer, &limits, false)
+            .expect("no refusal")
+            .expect("a cut");
+        assert_eq!(total - limits.pool_blocks, slots);
+        let (short, _) = store_cut_of_grant(granted - 1, per_layer, &limits, false)
+            .expect("no refusal")
+            .expect("a cut");
+        assert_eq!(short - limits.pool_blocks, slots - 1);
+        let word = crate::plugin::placement::planned_streamed_cut(
+            &shape, granted, asked, None, card, false, None,
+        )
+        .expect("a priced store");
+        assert_eq!(
+            (word.pool_blocks - word.resident_blocks, word.lane_bytes),
+            (slots as u64, lane as u64)
+        );
+        assert_eq!(cut.pool_blocks - cut.resident_blocks, slots as u64);
+        assert_eq!(
+            crate::plugin::placement::host_held_bytes(&engine, Some(word)),
+            store(slots),
+            "the take is the word's price"
+        );
+        let at = |mode, streamed| {
+            crate::plugin::placement::working_set_in_mode(
+                mode,
+                &shape,
+                asked,
+                4,
+                None,
+                Some(card.0),
+                Some(card.1),
+                streamed,
+                false,
+            )
+            .expect("a working set")
+        };
+        let (none, priced) = (
+            at(PoolMode::OneBudget, None),
+            at(PoolMode::OneBudget, Some(word)),
+        );
+        assert_eq!(priced.host_held_bytes - none.host_held_bytes, store(slots));
+        assert!(
+            priced.bytes > none.bytes,
+            "the store's page tables are priced"
+        );
+        let seats = at(PoolMode::Seats, Some(word));
+        assert_eq!(
+            seats.host_held_bytes,
+            at(PoolMode::Seats, None).host_held_bytes,
+            "no store outside the one budget"
+        );
+        let disk = [tenta_device::plugin::repr::PrecisionRoleRepr::request(
+            tenta_device::plugin::repr::precision_role::KV_DISK_STORE,
+            tenta_device::plugin::repr::PrecisionRoleRepr::REQUIRED,
+            tenta_device::plugin::repr::PrecisionRoleRepr::NATIVE,
+            [1 << 30, 0, 0, 0],
+        )];
+        assert_eq!(
+            crate::plugin::placement::stream_plan_refusal(&disk),
+            Some(crate::plugin::placement::STREAM_NO_DISK_TIER)
+        );
+        assert_eq!(crate::plugin::placement::stream_plan_refusal(&[]), None);
     }
 
     /// **A Gemma 4 group's placement is what its ranks hold, and the host admits it** (AMD's

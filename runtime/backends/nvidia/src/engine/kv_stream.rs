@@ -589,16 +589,22 @@ fn refuse_tier_write_back<'a>(
 const STORE_REFUSED: &str = "the host key/value store could not register more pages";
 
 /// **The bytes of host memory one chunk of the store registers at most** (the ring design note's 17.10): 256 MiB, laid out
-/// `[layer][side][slot][block]`, so a run of consecutive slots of one layer and side is consecutive bytes of one chunk.
+/// `[layer][side][slot][block]` and then `[lane][slot][block]` ([`StoreLayout`]), so a run of consecutive slots of one
+/// arena is consecutive bytes of one chunk.
 pub(crate) const STORE_CHUNK_BYTES: usize = 256 << 20;
 
 /// **The host store of a streamed engine, reserved whole at start** (owner, 2026-11-18): the store's `slots` slots of every
-/// attention layer's keys and values in pinned chunks of [`STORE_CHUNK_BYTES`], each allocated, touched and registered
-/// when the store is made (on [`RESERVE_THREADS`] threads at most), and the one spare slot (padding rows and parts write to
-/// it) in a block of its own. Nothing registers while serving. A chunk the OS refuses ends the store there: the slots of
-/// the chunks before it are the store, and the refusal is named on stderr.
+/// attention layer's keys and values, and of every lane past them (the `Stream` engine's indexer lanes: a block's lane
+/// moves with the block), in pinned chunks of [`STORE_CHUNK_BYTES`], each allocated, touched and registered when the store
+/// is made (on [`RESERVE_THREADS`] threads at most), and the one spare slot (padding rows and parts write to it) in a
+/// block of its own. Nothing registers while serving. A chunk the OS refuses ends the store there: the slots of the
+/// chunks before it are the store, and the refusal is named on stderr.
 struct HostStore {
     block_bytes: usize,
+    /// The key/value sides a slot holds (every attention layer's keys and values: `2 * layers`).
+    sides: usize,
+    /// The lanes a slot holds past its sides and the bytes of each lane's block (none for every engine but `Stream`).
+    lanes: (usize, usize),
     slots: usize,
     chunk_slots: usize,
     /// Shared with the disk tier's queue, whose places own the pages they read and write
@@ -621,26 +627,28 @@ const RESERVE_THREADS: usize = 8;
 
 impl HostStore {
     /// A store read in place (`mapped`) is one chunk of every slot, mapped into the card's address space, so a layer
-    /// side's slots lie at one stride from one base ([`Streaming::read_in_place`]).
+    /// side's slots lie at one stride from one base ([`Streaming::read_in_place`]), and a lane's at one stride past the
+    /// sides. `lanes` are the lanes a slot holds past its `2 * layers` key/value sides and each lane's block bytes
+    /// ([`StoreLayout`]).
     ///
     /// # Errors
     /// The spare slot refused, or not one chunk of a store of `slots > 0` registered (named, as [`STORE_REFUSED`]).
     fn new(
         card: &Arc<Card>,
-        layers: usize,
-        block_bytes: usize,
+        (layers, block_bytes): (usize, usize),
+        lanes: (usize, usize),
         slots: usize,
         mapped: bool,
     ) -> R<Self> {
-        let slot_bytes = (2 * layers * block_bytes).max(1);
+        let whole_slot = store_slot_bytes((2 * layers, block_bytes), lanes);
+        let slot_bytes = whole_slot.max(1);
         let chunk_slots = if mapped {
             slots.max(1)
         } else {
             store_chunk_slots(slot_bytes, slots)
         };
-        let chunk_bytes = |index: usize| {
-            2 * layers * block_bytes * chunk_slots.min(slots.saturating_sub(index * chunk_slots))
-        };
+        let chunk_bytes =
+            |index: usize| whole_slot * chunk_slots.min(slots.saturating_sub(index * chunk_slots));
         let count = slots.div_ceil(chunk_slots);
         let threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
@@ -698,8 +706,8 @@ impl HostStore {
             eprintln!(
                 "tenta-backend-nvidia kv_host_store asked={} reserved={} chunks={} chunk_bytes={} register_ms={:.1} \
                  threads={threads}{}",
-                2 * layers * block_bytes * slots,
-                2 * layers * block_bytes * registered,
+                whole_slot * slots,
+                whole_slot * registered,
                 chunks.len(),
                 chunk_bytes(0),
                 started.elapsed().as_secs_f64() * 1e3,
@@ -716,6 +724,8 @@ impl HostStore {
         }
         Ok(Self {
             block_bytes,
+            sides: 2 * layers,
+            lanes,
             slots: registered,
             chunk_slots,
             chunks,
@@ -763,23 +773,45 @@ impl HostStore {
         Ok(())
     }
 
-    /// The store's layout: where every slot of every layer's side lies.
+    /// The store's layout: where every slot of every layer's side and every lane lies.
     pub(super) const fn layout(&self) -> StoreLayout {
         StoreLayout {
             slots: self.slots,
             chunk_slots: self.chunk_slots,
             block_bytes: self.block_bytes,
+            sides: self.sides,
+            lanes: self.lanes.0,
+            lane_bytes: self.lanes.1,
         }
     }
 }
 
+/// **The bytes one store slot holds**: `sides` key/value sides of `block_bytes` and `lanes` lanes of `lane_bytes` past them.
+pub(crate) const fn store_slot_bytes(
+    (sides, block_bytes): (usize, usize),
+    (lanes, lane_bytes): (usize, usize),
+) -> usize {
+    sides * block_bytes + lanes * lane_bytes
+}
+
 /// **Where the host store keeps a slot**: `slots` slots in chunks of `chunk_slots`, each chunk laid out
-/// `[layer][side][slot][block]` over the slots it holds, and one spare slot past the store's in a buffer of its own.
+/// `[layer][side][slot][block]` over the slots it holds (`sides` key/value sides of `block_bytes`), then **the lanes past
+/// them** `[lane][slot][block]` (`lanes` lanes of `lane_bytes`: the `Stream` engine's indexer lanes, arena `sides + l`, so a
+/// block's lane moves with the block; none for every other engine, whose offsets are the sides' alone), and one spare slot
+/// past the store's in a buffer of its own, laid out the same as a chunk of one slot. In a chunk of `held` slots, slot
+/// `within` of side `a` lies at `(a * held + within) * block_bytes` and of lane `l` at
+/// `sides * held * block_bytes + (l * held + within) * lane_bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StoreLayout {
     pub slots: usize,
     pub chunk_slots: usize,
     pub block_bytes: usize,
+    /// The key/value sides a slot holds (`2 * layers`): arenas `0..sides`.
+    pub sides: usize,
+    /// The lanes a slot holds past its sides: arenas `sides..sides + lanes`.
+    pub lanes: usize,
+    /// The bytes of one lane's block.
+    pub lane_bytes: usize,
 }
 
 /// **One piece of a run of store slots**: its chunk (`None`: the spare slot's buffer), its byte offset there, its first
@@ -793,16 +825,37 @@ pub(crate) struct StorePiece {
 }
 
 impl StoreLayout {
-    /// **The pieces of `count` consecutive slots from `slot` of side `layer_side`** (`layer * 2 + side`), cut at chunk
-    /// boundaries; a slot past the store's is the spare slot, a piece of its own. An iterator: the ring's staging asks it
-    /// every streamed step, so nothing is allocated.
-    pub(crate) const fn pieces(&self, layer_side: usize, slot: usize, count: usize) -> StorePieces {
+    /// **The pieces of `count` consecutive slots from `slot` of arena `arena`** (a side `layer * 2 + side`, or a lane past
+    /// the sides), cut at chunk boundaries; a slot past the store's is the spare slot, a piece of its own. An iterator: the
+    /// ring's staging asks it every streamed step, so nothing is allocated.
+    pub(crate) const fn pieces(&self, arena: usize, slot: usize, count: usize) -> StorePieces {
         StorePieces {
             layout: *self,
-            layer_side,
+            layer_side: arena,
             slot,
             count,
             done: 0,
+        }
+    }
+
+    /// **The bytes one slot of arena `arena` takes**: a lane's past the sides, a side's otherwise (every arena of a layout
+    /// with no lane).
+    pub(crate) const fn arena_bytes(&self, arena: usize) -> usize {
+        if self.lanes > 0 && arena >= self.sides {
+            self.lane_bytes
+        } else {
+            self.block_bytes
+        }
+    }
+
+    /// **Where slot `within` of arena `arena` lies in a chunk of `held` slots** (the spare slot's buffer is a chunk of one):
+    /// a side's slots first, `[side][slot]`, then a lane's past every side's, `[lane][slot]`.
+    pub(crate) const fn offset(&self, arena: usize, held: usize, within: usize) -> usize {
+        if self.lanes > 0 && arena >= self.sides {
+            self.sides * held * self.block_bytes
+                + ((arena - self.sides) * held + within) * self.lane_bytes
+        } else {
+            (arena * held + within) * self.block_bytes
         }
     }
 }
@@ -824,16 +877,14 @@ impl Iterator for StorePieces {
             return None;
         }
         let StoreLayout {
-            slots,
-            chunk_slots,
-            block_bytes,
+            slots, chunk_slots, ..
         } = self.layout;
         let (done, at) = (self.done, self.slot + self.done);
         if at >= slots {
             self.done += 1;
             return Some(StorePiece {
                 chunk: None,
-                offset: self.layer_side * block_bytes,
+                offset: self.layout.offset(self.layer_side, 1, 0),
                 first: done,
                 length: 1,
             });
@@ -844,7 +895,7 @@ impl Iterator for StorePieces {
         self.done += length;
         Some(StorePiece {
             chunk: Some(chunk),
-            offset: (self.layer_side * held + within) * block_bytes,
+            offset: self.layout.offset(self.layer_side, held, within),
             first: done,
             length,
         })
@@ -852,26 +903,30 @@ impl Iterator for StorePieces {
 }
 
 /// **The host bytes of a streamed engine's store**: for every attention layer, the keys and the values of the
-/// `streamed_blocks` block ids past the resident prefix (and the one spare block), in registered pages. The one figure
-/// the store is allocated by and the host charges under its RAM ceiling.
+/// `streamed_blocks` block ids past the resident prefix (and the one spare block), and the same slots of every lane past
+/// them (`lanes`: the lanes and each lane's block bytes, the `Stream` engine's indexer lanes; none elsewhere), in registered
+/// pages. The one figure the store is allocated by and the host charges under its RAM ceiling.
 pub(super) const fn host_store_bytes(
     attention_layers: usize,
     streamed_blocks: usize,
     arena_block_bytes: usize,
+    lanes: (usize, usize),
 ) -> u64 {
-    2 * attention_layers as u64 * (streamed_blocks as u64 + 1) * arena_block_bytes as u64
+    (streamed_blocks as u64 + 1)
+        * store_slot_bytes((2 * attention_layers, arena_block_bytes), lanes) as u64
 }
 
 /// **The registrations of a store of [`host_store_bytes`], one entry a piece**: the chunks [`HostStore`] registers its
 /// `streamed_blocks` slots in (whole chunks of [`store_chunk_slots`] slots and the rest; one chunk of every slot for a
-/// store read in place, `mapped`) and its spare slot.
+/// store read in place, `mapped`) and its spare slot, every slot its sides' and its lanes' bytes.
 pub(super) fn host_store_pieces(
     attention_layers: usize,
     streamed_blocks: usize,
     arena_block_bytes: usize,
+    lanes: (usize, usize),
     mapped: bool,
 ) -> Vec<u64> {
-    let slot_bytes = 2 * attention_layers as u64 * arena_block_bytes as u64;
+    let slot_bytes = store_slot_bytes((2 * attention_layers, arena_block_bytes), lanes) as u64;
     let chunk_slots = if mapped {
         streamed_blocks.max(1)
     } else {
@@ -1111,19 +1166,20 @@ impl Streaming {
             self.attention_layers,
             self.store.slots,
             self.arena_block_bytes,
+            self.store.lanes,
         ) + self.tier.as_ref().map_or(0, |tier| {
             tier.sets.iter().flatten().map(|set| set.len() as u64).sum()
         })
     }
 
     /// The streaming of a pool of `pool_blocks` whose first `resident_blocks` are the card's, its card side made now
-    /// (`rings_now`) or where a seat first streams.
+    /// (`rings_now`) or where a seat first streams; its store's slots hold `lanes` lanes past the attention layers' sides
+    /// ([`StoreLayout`]).
     pub(super) fn new(
         card: &Arc<Card>,
         resident_blocks: u32,
         shape: DeviceShape,
-        pool_blocks: usize,
-        attention_layers: usize,
+        (pool_blocks, attention_layers, lanes): (usize, usize, (usize, usize)),
         (rings_now, in_place): (bool, bool),
     ) -> R<Self> {
         let DeviceShape {
@@ -1140,8 +1196,8 @@ impl Streaming {
             .ok_or_else(|| EngineError("the resident prefix is longer than the pool".into()))?;
         let store = HostStore::new(
             card,
-            attention_layers,
-            arena_block_bytes,
+            (attention_layers, arena_block_bytes),
+            lanes,
             streamed_blocks,
             in_place,
         )?;
@@ -1279,6 +1335,15 @@ impl Streaming {
         Some((side(0), side(1), self.resident_blocks))
     }
 
+    /// **Where lane `lane`'s blocks of a store read in place lie** (the `Stream` engine's indexer lanes): slot 0 of the
+    /// lane's region in the store's one mapped chunk, past every side's slots ([`StoreLayout::offset`]), a slot a lane's
+    /// block bytes from it, and the first store id; `None` for a store the card only copies, or a lane past the store's.
+    pub(super) fn lane_in_place(&self, lane: usize) -> Option<(u64, u32)> {
+        let base = self.store.mapped?;
+        let at = self.lane_source(lane)?;
+        Some((base + at as u64, self.resident_blocks))
+    }
+
     /// Whether the store is read in place ([`Self::read_in_place`]): its passes plan no ring.
     pub(super) const fn reads_in_place(&self) -> bool {
         self.store.mapped.is_some()
@@ -1299,6 +1364,14 @@ impl Streaming {
         let side =
             |side: usize| (layer * 2 + side) * self.store.chunk_slots * self.arena_block_bytes;
         Some((chunk, side(0), side(1), self.arena_block_bytes))
+    }
+
+    /// **Where lane `lane`'s slot zero lies in a store read in place's one chunk** ([`Self::lane_in_place`]'s offset): what a
+    /// staged pass copies a layer's lanes from; `None` for a store the card only copies, or a lane past the store's.
+    pub(super) fn lane_source(&self, lane: usize) -> Option<usize> {
+        self.store.mapped?;
+        let layout = self.store.layout();
+        (lane < layout.lanes).then(|| layout.offset(layout.sides + lane, layout.chunk_slots, 0))
     }
 
     /// The bytes of one block of one pool side.
@@ -2361,8 +2434,11 @@ impl KvStreamSide {
     /// live in registered host memory (registered once, here) for its `attention_layers`, staged through two rings of
     /// `ring_slots` blocks of `arena_block_bytes` a side, with the records of `part_rows` rows of a seat past the ring.
     /// A seat's blocks are in id order, the first ids resident. The engine then counts its pool to `total_blocks`.
-    /// **A store read in place** (`in_place`: Gemma 4's program, whose attention reads a store slot over the store's base,
-    /// [`Self::read_in_place`]) is one chunk mapped into the card's address space and makes no ring: its passes plan none.
+    /// **A store read in place** (`in_place`: Gemma 4's program and the `Stream` engine, whose attention reads a store
+    /// slot over the store's base, [`Self::read_in_place`]) is one chunk mapped into the card's address space and makes no
+    /// ring: its passes plan none. **A store slot holds `lanes` lanes past the keys and values** (the lanes and each
+    /// lane's block bytes: the `Stream` engine's indexer lanes, so a spilled block's lane lies beside it in the store;
+    /// `(0, 0)` for every other engine, whose store is the keys and values alone, [`StoreLayout`]).
     ///
     /// # Errors
     /// An engine without a one-row flash decode (`one_row_attention`), a pool of no block, fewer total blocks than the
@@ -2372,7 +2448,7 @@ impl KvStreamSide {
         attention: StreamAttention<'_>,
         one_row_attention: bool,
         (total_blocks, attention_layers): (usize, usize),
-        arena_block_bytes: usize,
+        (arena_block_bytes, lanes): (usize, (usize, usize)),
         (ring_slots, part_rows): (u32, u32),
         (rings_now, in_place): (bool, bool),
     ) -> R<()> {
@@ -2401,8 +2477,7 @@ impl KvStreamSide {
                 arena_block_bytes,
                 (ring_slots, part_rows),
             ),
-            total_blocks,
-            attention_layers,
+            (total_blocks, attention_layers, lanes),
             (rings_now && !in_place, in_place),
         )?;
         self.streaming = Some(streaming);
@@ -2502,17 +2577,23 @@ impl KvStreamSide {
         self.streaming.as_ref()?.read_in_place(layer)
     }
 
-    /// **Opens the staging windows of a store read in place**: at most `slots` slots of `slot_bytes` a window and
-    /// `records_bytes` of split records, reserved and not mapped (mapped as `shape` sizes a seat's reach), their later maps charged to `account` where given, with a table row of
-    /// `max_blocks` entries.
+    /// **Where lane `lane`'s blocks of a store read in place lie** ([`Streaming::lane_in_place`]): the lane region's base
+    /// and the first store id; `None` without such a store or such a lane.
+    pub(crate) fn lane_in_place(&self, lane: usize) -> Option<(u64, u32)> {
+        self.streaming.as_ref()?.lane_in_place(lane)
+    }
+
+    /// **Opens the staging windows of a store read in place**: at most `slots` slots of `slot_bytes` a side and
+    /// `lane_bytes` a lane a window and `records_bytes` of split records, reserved and not mapped (mapped as the parts
+    /// size a seat's reach), their later maps charged to `account` where given, with a table row of `max_blocks` entries.
     ///
     /// # Errors
     /// No store read in place, or a driver refusal.
     pub(crate) fn open_staged_windows(
         &mut self,
         card: &Arc<Card>,
-        (slots, slot_bytes, max_blocks): (u32, usize, usize),
-        records: (usize, super::staged_reads::StagingShape),
+        (slots, slot_bytes, lane_bytes, max_blocks): (u32, usize, usize, usize),
+        records: (usize, super::staged_reads::StagedParts),
         account: Option<&Arc<Account>>,
     ) -> R<()> {
         if !self.reads_in_place() {
@@ -2522,7 +2603,7 @@ impl KvStreamSide {
         }
         let mut windows = super::staged_reads::StagedWindows::new(
             card,
-            (slots, slot_bytes),
+            (slots, slot_bytes, lane_bytes),
             records,
             max_blocks,
         )?;
@@ -2546,15 +2627,17 @@ impl KvStreamSide {
     }
 
     /// **What attention layer `layer` (its pool pair's index in the store) of lane `lane` reads staged**, its key heads
-    /// `width` bytes a position at `offset` bytes of a store row of `pitch` bytes: `None` where the pass in flight stages
-    /// nothing of the lane.
+    /// `width` bytes a position at `offset` bytes of a store row of `pitch` bytes, and its indexer lane where the store
+    /// holds lanes (the `Stream` engine's, the layer's `layer`-th): `None` where the pass in flight stages nothing of the
+    /// lane.
     pub(crate) fn staged_layer(
         &self,
         (lane, layer): (usize, usize),
         (width, pitch, offset): (usize, usize, usize),
     ) -> Option<super::staged_reads::StagedLayer<'_>> {
-        let (store, keys_at, values_at, block_bytes) =
-            self.streaming.as_ref()?.store_source(layer)?;
+        let streaming = self.streaming.as_ref()?;
+        let (store, keys_at, values_at, block_bytes) = streaming.store_source(layer)?;
+        let lanes_at = streaming.lane_source(layer);
         self.staged.as_ref()?.layer(
             lane,
             store,
@@ -2564,6 +2647,7 @@ impl KvStreamSide {
                 block_bytes,
                 keys_at: keys_at + offset,
                 values_at: values_at + offset,
+                lanes_at,
             },
         )
     }

@@ -1045,7 +1045,10 @@ pub fn paged_flash_prompt_split_e4m3(
 /// Builds `paged_flash_split_f16_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_prompt_split_f16`] reading a selection
 /// of each row's key blocks (Qwen4-35B-A3B's sparse attention). Its parameters are that kernel's, then `select` (one
 /// `u32` a bit of 32 blocks of [`SELECTION_BLOCK_POSITIONS`] positions, `select_words` words a row, indexed by the pass's
-/// row as `lens` is) and `select_words`. A row of length `len` attends key position `q < len` iff `q >= 4 * (len / 4)`
+/// row as `lens` is) and `select_words`, then `tier_k`, `tier_v` and `tier_from`: an entry at or past `tier_from` names
+/// slot `entry - tier_from` of a host store read in place, laid out as the pools (a slot a block, its key heads
+/// head-major), over those bases (`u32::MAX` for none); only the base moves, so a block's bits do not depend on where it
+/// lies. A row of length `len` attends key position `q < len` iff `q >= 4 * (len / 4)`
 /// (the tail) or bit `(q / 4) % 32` of `select[row * select_words + (q / 4) / 32]` is set (a word past `select_words`
 /// sets none): a position it leaves out scores `-inf`, so its probability is an exact zero and the row's maximum does
 /// not move, as [`super::paged_flash_decode::paged_flash_decode_split_selected_f16`] masks it. A block first ORs its rows'
@@ -1191,6 +1194,12 @@ fn paged_flash_split(
     if selected {
         k.param("select", ArgKind::Ptr)?;
         k.param("select_words", ArgKind::U32)?;
+        // **the store's bases** (a host store read in place, head-major as the pools): an entry at or past `tier_from`
+        // names slot `entry - tier_from` over `tier_k`/`tier_v`; `tier_from` `u32::MAX` reads every entry over the pools
+        for name in ["tier_k", "tier_v"] {
+            k.param(name, ArgKind::Ptr)?;
+        }
+        k.param("tier_from", ArgKind::U32)?;
     }
     if windowed {
         k.param("window", ArgKind::U32)?;
@@ -1462,8 +1471,9 @@ fn paged_flash_split(
     } else {
         None
     };
-    // a windowed build's store read in place: its bases, its first id, and the predicate and base a copy selects by
-    let tier = if windowed {
+    // a windowed or selected build's store read in place: its bases, its first id, and the predicate and base a copy
+    // selects by
+    let tier = if windowed || selected {
         Some((
             k.ld_param("tier_k")?,
             k.ld_param("tier_v")?,
@@ -1787,7 +1797,7 @@ fn paged_flash_split(
                     FLASH_BLOCK_POSITIONS - 1
                 ));
                 let block = blocks[((keys_a_step * j) / FLASH_BLOCK_POSITIONS) as usize];
-                if row_pitch.is_some() {
+                if row_pitch.is_some() || tier.is_some() {
                     k.line(format!("mov.b32 {tmp}, {block};"));
                 } else {
                     k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
@@ -1804,7 +1814,7 @@ fn paged_flash_split(
                 }
                 k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
                 k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
-                if row_pitch.is_some() {
+                if row_pitch.is_some() || tier.is_some() {
                     k.line(format!("mov.b32 {tmp}, {blk};"));
                 } else {
                     k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
@@ -1824,12 +1834,23 @@ fn paged_flash_split(
                 k.line(format!("mad.wide.u32 {wide}, {tmp}, 2, {wide};"));
                 base
             } else {
+                // a selected build's id: a store slot's over the store's bases (the id made the slot's), then the
+                // head-major offset of the pools'
+                let base = if tier.is_some() {
+                    let base = tier_base(k, tmp, values);
+                    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {kv_heads}, {kvh};"));
+                    base
+                } else if values {
+                    vp
+                } else {
+                    kp
+                };
                 k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
                 k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
                 k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
                 k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
                 k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
-                if values { vp } else { kp }
+                base
             };
             k.line(format!("add.u64 {src_k}, {wide}, {base};"));
             k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {stage};"));
@@ -3982,8 +4003,14 @@ mod tests {
                         let text = kernel.image.text();
                         let at = |name: &str| text.find(&format!(" {name}")).expect(name);
                         assert!(at(&format!("{last},")) < at("select,"));
-                        assert!(at("select,") < at("select_words\n"));
+                        assert!(at("select,") < at("select_words"));
                     }
+                    // the tiles read a store in place past the selection, the decode before it
+                    let text = tiles.image.text();
+                    let at = |name: &str| text.find(&format!(" {name}")).expect(name);
+                    assert!(
+                        at("select_words,") < at("tier_k,") && at("tier_v,") < at("tier_from\n")
+                    );
                     assert!(tiles.image.text().contains("red.shared.or.b32"));
                 }
             }
@@ -6582,6 +6609,10 @@ mod flash_order {
     /// their records in the run's slots, the pool's bits. Gemma 4's full layers (heads of 512 at `window` 0, the
     /// 31B's 32/4 at a place in rows of 4,096 and the 12B's 8/1 in rows of 2,048, the architecture's walk and walks of
     /// three) and its sliding layers (heads of 256 at a window of 512), under single precision and half accumulators.
+    /// **And the selected builds** (Qwen4-35B-A3B's attention, the `Stream` engine's store): every odd block of a
+    /// head-major pool in a mapped host store (`Selected::run`'s `stored`, the pool's copy NaN), the selected decode in
+    /// batches and alone and the selected prompt tiles answer the pool's bits under a selection of every block and under
+    /// a sparse one, at the architecture's accumulation and in single precision.
     #[test]
     #[ignore = "opens card 0"]
     fn a_block_read_from_the_store_answers_the_pools_bits() {
@@ -6648,6 +6679,37 @@ mod flash_order {
                     ("alone", &stored.solo, &pool.solo),
                     ("prompt", &stored.tile, &pool.tile),
                     ("prompt staged", &staged.tile, &pool.tile),
+                ] {
+                    identical(&bits(a), &bits(b), &format!("{what}: {road}"));
+                }
+            }
+        }
+        for accumulate in [None, Some(AttentionAccumulate::F32)] {
+            let fx = Selected::new(accumulate);
+            let mut keep = Vec::new();
+            let (selected, _) = selected_and_plain(&fx, &mut keep);
+            let prompt_tiles = selected.prompt_tiles.as_ref().expect("the selected tiles");
+            let kernels = (&selected.decode, prompt_tiles, &selected.combine);
+            // every block, and a row's own two thirds of its complete blocks (its last always)
+            let lens = fx.lens.clone();
+            let sparse = fx.selection(|row, block| {
+                block + 1 == lens[row] / SELECTION_BLOCK_POSITIONS
+                    || !(row as u32 + block).is_multiple_of(3)
+            });
+            for (selection, chosen) in [(fx.selection(|_, _| true), "every"), (sparse, "sparse")] {
+                let what = format!("selected {:?} {:?} {chosen}", fx.t, fx.plan.accumulate);
+                let pool = fx.run(kernels, Some(&selection), false);
+                let stored = fx.run(kernels, Some(&selection), true);
+                assert!(pool.tiled > 0, "{what}: no row ran through the tile kernel");
+                assert_eq!(stored.tiled, pool.tiled, "{what}: the rows tiled");
+                assert!(
+                    pool.batch.iter().chain(&pool.tile).all(|v| v.is_finite()),
+                    "{what}: the pool answers a value that is not finite"
+                );
+                for (road, a, b) in [
+                    ("decode", &stored.batch, &pool.batch),
+                    ("alone", &stored.solo, &pool.solo),
+                    ("prompt", &stored.tile, &pool.tile),
                 ] {
                     identical(&bits(a), &bits(b), &format!("{what}: {road}"));
                 }
@@ -7827,18 +7889,73 @@ mod flash_order {
         }
 
         /// The rows' outputs through `decode`, `tiles` and `combine`, the selected kernels' with `select` (its words
-        /// uploaded), the kernels without a selection with `None`.
+        /// uploaded), the kernels without a selection with `None`. `stored` (the selected kernels alone): every odd pool
+        /// block lies in a mapped host store at slot `id / 2`, laid out as the pools (a slot a block, its key heads
+        /// head-major), the table naming the store's id `pool_blocks + id / 2` and the pool's copy NaN, so a block read
+        /// from the pool reaches an output.
         fn run(
             &self,
             (decode, tiles, combine): (&Function, &Function, &Function),
             select: Option<&[u32]>,
+            stored: bool,
         ) -> SelectedRun {
+            assert!(
+                !stored || select.is_some(),
+                "a store is read by the selected kernels"
+            );
             let (q_heads, kv_heads, head_dim, per_seat) =
                 (self.q_heads, self.kv_heads, self.head_dim, self.per_seat);
             let (plan, max_blocks) = (self.plan, self.max_blocks);
             let m = self.lens.len() as u32;
             let width = (q_heads * head_dim) as usize;
             let words = self.words();
+            let up = |bytes: &[u8]| {
+                let b = self.card.alloc(bytes.len().max(16)).expect("alloc");
+                b.write(bytes).expect("write");
+                b
+            };
+            let block = (kv_heads * CUDA_POOL_BLOCK_POSITIONS * head_dim) as usize;
+            let pool_blocks = self.keys.len() / block;
+            let halves = |h: &[u16]| h.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            // the store of each side, and the pool and the table the kernels read
+            let mut stores = Vec::new();
+            let mut pool_of = |side: &[u16]| {
+                let (mut store, address) = self
+                    .card
+                    .alloc_pinned_mapped(pool_blocks.div_ceil(2) * block * 2)
+                    .expect("a mapped store");
+                let mut pool = side.to_vec();
+                for id in (1..pool_blocks).step_by(2) {
+                    store
+                        .copy_in(
+                            id / 2 * block * 2,
+                            &halves(&side[id * block..(id + 1) * block]),
+                        )
+                        .expect("the store's slot");
+                    pool[id * block..(id + 1) * block].fill(0x7e00);
+                }
+                stores.push(store);
+                (up(&halves(&pool)), address)
+            };
+            let stored_pools = stored.then(|| {
+                let ((k_pool, k_store), (v_pool, v_store)) =
+                    (pool_of(&self.keys), pool_of(&self.values));
+                let entries = pool_blocks as u32;
+                let table: Vec<u8> = (0..m)
+                    .flat_map(|r| {
+                        let seat = r / per_seat;
+                        (0..max_blocks as u32).flat_map(move |b| {
+                            let id = seat * max_blocks as u32 + b;
+                            if id % 2 == 1 { entries + id / 2 } else { id }.to_le_bytes()
+                        })
+                    })
+                    .collect();
+                (k_pool, v_pool, up(&table), (k_store, v_store, entries))
+            });
+            let (k_pool, v_pool, table, tier) = match &stored_pools {
+                Some((k_pool, v_pool, table, tier)) => (k_pool, v_pool, table, *tier),
+                None => (&self.k_pool, &self.v_pool, &self.table, (0, 0, u32::MAX)),
+            };
             let select_d = select.map(|select| {
                 let bytes: Vec<u8> = select.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let b = self.card.alloc(bytes.len()).expect("alloc");
@@ -7854,10 +7971,7 @@ mod flash_order {
                         let count = (to - first).min(chunk);
                         let (r, n) = (first as usize, count as usize);
                         let v_q = self.q.view(r * width * 4, n * width * 4).unwrap();
-                        let v_table = self
-                            .table
-                            .view(r * max_blocks * 4, n * max_blocks * 4)
-                            .unwrap();
+                        let v_table = table.view(r * max_blocks * 4, n * max_blocks * 4).unwrap();
                         let v_len = self.len_d.view(r * 4, n * 4).unwrap();
                         let v_out = out.view(r * width * 4, n * width * 4).unwrap();
                         let v_select = select_d.as_ref().map(|b| {
@@ -7868,8 +7982,8 @@ mod flash_order {
                             paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
                         let mut args = vec![
                             Arg::View(&v_q),
-                            Arg::Ptr(&self.k_pool),
-                            Arg::Ptr(&self.v_pool),
+                            Arg::Ptr(k_pool),
+                            Arg::Ptr(v_pool),
                             Arg::View(&v_table),
                             Arg::View(&v_len),
                             Arg::Ptr(&self.work),
@@ -7881,9 +7995,9 @@ mod flash_order {
                             Arg::U32(plan.split),
                             Arg::U32(0),
                             Arg::U32(scale.to_bits()),
-                            Arg::U64(0),
-                            Arg::U64(0),
-                            Arg::U32(u32::MAX),
+                            Arg::U64(tier.0),
+                            Arg::U64(tier.1),
+                            Arg::U32(tier.2),
                         ];
                         if let Some(v_select) = &v_select {
                             args.extend([Arg::View(v_select), Arg::U32(words)]);
@@ -7972,9 +8086,9 @@ mod flash_order {
                             fc.grid[0] = heads;
                             let mut args = vec![
                                 Arg::Ptr(&self.q),
-                                Arg::Ptr(&self.k_pool),
-                                Arg::Ptr(&self.v_pool),
-                                Arg::Ptr(&self.table),
+                                Arg::Ptr(k_pool),
+                                Arg::Ptr(v_pool),
+                                Arg::Ptr(table),
                                 Arg::Ptr(&self.len_d),
                                 Arg::Ptr(&self.work),
                                 Arg::U32(q_heads),
@@ -7993,7 +8107,13 @@ mod flash_order {
                                 Arg::U32(launch.walkers),
                             ];
                             if let Some(select_d) = &select_d {
-                                args.extend([Arg::Ptr(select_d), Arg::U32(words)]);
+                                args.extend([
+                                    Arg::Ptr(select_d),
+                                    Arg::U32(words),
+                                    Arg::U64(tier.0),
+                                    Arg::U64(tier.1),
+                                    Arg::U32(tier.2),
+                                ]);
                             }
                             tiles
                                 .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
@@ -8148,8 +8268,9 @@ mod flash_order {
             let masked = fx.run(
                 (&selected.decode, prompt_tiles, &selected.combine),
                 Some(&every),
+                false,
             );
-            let plain = fx.run((&decode, &tiles, &selected.combine), None);
+            let plain = fx.run((&decode, &tiles, &selected.combine), None, false);
             assert!(
                 masked.tiled > 0,
                 "{what}: no row ran through the tile kernel"
@@ -8225,8 +8346,8 @@ mod flash_order {
                 last(row, block)
                     || !gap(row, block) && choice(if row % 2 == 0 { 1 } else { 2 })(row, block)
             });
-            let one = fx.run(kernels, Some(&first));
-            let two = fx.run(kernels, Some(&second));
+            let one = fx.run(kernels, Some(&first), false);
+            let two = fx.run(kernels, Some(&second), false);
             assert!(one.tiled > 0, "{what}: no row ran through the tile kernel");
             same_bits(
                 &one.batch,

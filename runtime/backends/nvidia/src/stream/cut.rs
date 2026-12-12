@@ -155,7 +155,8 @@ impl NvidiaStreamEngine {
     /// Each segment runs the layers the last segment's time a layer puts within what is left of `budget` (at least one),
     /// never past its pass's end; at a pass's end the call goes on into the next pass while a layer's time is left. A
     /// chunk whose last pass reaches its last layer ends as the uncut road does and answers
-    /// [`CutStep::Ran`]. A chunk with no shadow page to walk in runs whole, its passes in order.
+    /// [`CutStep::Ran`]. A chunk with no shadow page to walk in, or whose passes stage the seat's stored history
+    /// ([`Self::stages_history`]), runs whole, its passes in order.
     ///
     /// # Errors
     /// A refused pass (by name, with no effect), or a driver refusal (the cut given up).
@@ -179,9 +180,16 @@ impl NvidiaStreamEngine {
             // a cut of another key is given up, its shadow pages back, before this chunk takes one
             self.drop_cut();
             let seat = rows[0].slot as usize;
-            // the seat's page (taken where it holds none) and the page its record is walked in
+            // the seat's page (taken where it holds none) and the page its record is walked in; a chunk that stages its
+            // stored history is never cut (its windows are held across a layer's pieces, and a decode round between two
+            // segments would read the store under them), so it runs whole as a chunk with no shadow page does
             let page = self.page_for(seat)?;
-            let Some(shadow) = self.cut_page(seat)? else {
+            let shadow = if self.stages_history(rows) {
+                None
+            } else {
+                self.cut_page(seat)?
+            };
+            let Some(shadow) = shadow else {
                 for (pass, chunk) in rows.chunks(pass_rows).enumerate() {
                     let last = (pass + 1) * pass_rows >= rows.len();
                     let how = RoutedStreamPass {
@@ -362,8 +370,11 @@ impl NvidiaStreamEngine {
                 prompt: true,
                 head: cut.head && last,
             };
-            // the cut is out of the engine's hands while its pass is written (a pass gives up a cut naming its seat)
-            let shape = self.put_pass(&rows, rows.len(), None, how)?;
+            // the cut is out of the engine's hands while its pass is written (a pass gives up a cut naming its seat); it
+            // never stages, as its start decided (a chunk that stages runs whole): the windows' plan is the engine's, and
+            // a decode word or another seat's staged pass between two segments replaces it, so every pass reads its
+            // stored blocks in place, the same bits
+            let shape = self.put_pass(&rows, rows.len(), None, how, false)?;
             put_words(&self.buffers.pages, &pages)?;
             cut.shape = Some(shape);
             return Ok(cut);

@@ -112,7 +112,7 @@ fn bytes(row: &[f32]) -> Vec<u8> {
 #[test]
 #[ignore = "a GPU process: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
 fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
-    let Some(()) = with_sealed_qwen4(POSITIONS, SEATS, |served, model, vocabulary| {
+    let Some(()) = with_sealed_qwen4((POSITIONS, SEATS, 0), |served, model, vocabulary| {
         let mut side = tenta_serving::side_rows::side_rows_of(model)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
@@ -143,7 +143,7 @@ fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                 // the reference: seat 0's chunk whole, its next token; seat 2's decode rows
                 let mut reference = vec![0.0_f32; vocabulary];
                 assert!(write(model, &mut side, &chunk_of(0), Some(reference.as_mut_slice()), 0)?, "whole");
-                let reference_state = model.stream_seat_state(0, PREFIX + CUT_CHUNK);
+                let reference_state = model.stream_seat_state(0, 0, PREFIX + CUT_CHUNK);
                 let reference_next = step(model, &mut side, vocabulary, 0, text[PREFIX + CUT_CHUNK], PREFIX + CUT_CHUNK)?;
                 let mut decoded = Vec::new();
                 for at in 0..DECODE_STEPS {
@@ -160,7 +160,7 @@ fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                 }
                 let segments = model.stream_engine().cut_segments - segments_before;
                 assert!(!model.stream_engine().holds_a_cut(), "the ended pass holds no cut");
-                let cut_state = model.stream_seat_state(1, PREFIX + CUT_CHUNK);
+                let cut_state = model.stream_seat_state(1, 0, PREFIX + CUT_CHUNK);
                 let cut_next = step(model, &mut side, vocabulary, 1, text[PREFIX + CUT_CHUNK], PREFIX + CUT_CHUNK)?;
                 // seats 4 and 5: each cut once, the other's first segment giving it up, then each run to its end
                 let mut given_up = [vec![0.0_f32; vocabulary], vec![0.0_f32; vocabulary]];

@@ -583,6 +583,25 @@ impl NvidiaSeatPool {
         }
     }
 
+    /// **Whether a block `seat` holds lies in the host store** (an entry of one of its lanes' rows at or past
+    /// [`Self::store_base`]): a pass of its prompt reads that history from the store, staged or in place.
+    pub(crate) fn history_in_the_store(&self, seat: usize) -> bool {
+        let Some(base) = self.store_base() else {
+            return false;
+        };
+        let map = self.map();
+        self.pool
+            .lanes
+            .lane_regions(seat)
+            .into_iter()
+            .any(|(region, _)| {
+                (0..map.held(region).unwrap_or(0)).any(|block| {
+                    map.card_entry(region, block)
+                        .is_ok_and(|entry| entry >= base)
+                })
+            })
+    }
+
     /// The first store id (the pool's block count), `None` without a store: an entry at or past it names a store slot.
     pub(crate) fn store_base(&self) -> Option<u32> {
         self.store.map(|_| self.map().store_base())

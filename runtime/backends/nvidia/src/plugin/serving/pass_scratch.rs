@@ -177,7 +177,7 @@ impl<E: StepEngine> ServedModel<E> {
         if self.scratch.is_none() {
             return Ok(true);
         }
-        self.scratch_room_for(word)
+        self.scratch_room_for(word, None)
     }
 
     /// **Takes the pass scratch for a chunk run's wide passes of up to `rows` rows** (ABI 72 group 48, the Stream engine's
@@ -189,9 +189,24 @@ impl<E: StepEngine> ServedModel<E> {
     /// A run of Qwen4-35B-A3B's 8K prompt on a 3090's default start found no room for the 2,048-row word beside its
     /// promise and ran 64 passes of the floor's 128 rows, 3.3 s, where the room held the 1,024-row word.
     ///
+    /// **Beside a host store each word's room comes by the records' road** ([`Self::room_for_records`]) before a narrower
+    /// word is tried: the run's seat (`writes`, the position its run writes from) spills its own oldest blocks below its
+    /// keep tail (the widest word's tail: one pass's writes and the block it begins inside) and the idle seats give
+    /// theirs, so a lone prompt past the card runs at the widest word, each pass making its own room
+    /// (`chunk_run::joined_run`). Qwen4-35B-A3B's 32K prompt on a 3090's default start has about 1.0 GB of `P`; its
+    /// 2,048-row word takes 726 MB and its promise 2,100 blocks of 327,680 bytes, so the run's every block never fits
+    /// beside the word, and the word's room is the prompt's own history past its tail. `growth` is the card blocks the run's
+    /// admission backed past what its seat holds (its first chunk's), which no cut gives back: taken, the run's first pass
+    /// found its room gone and the run answered `PARTIAL` (the 98K needle after a 32K prompt).
+    ///
     /// # Errors
-    /// A device refusal that is not for room.
-    pub(crate) fn take_run_scratch(&mut self, rows: usize) -> NvidiaResult<bool> {
+    /// A device refusal that is not for room, or the road's (a cut refused once the table moved is torn).
+    pub(crate) fn take_run_scratch(
+        &mut self,
+        rows: usize,
+        writes: &[(usize, usize)],
+        growth: usize,
+    ) -> NvidiaResult<bool> {
         let Some(scratch) = self.scratch.as_ref() else {
             return Ok(false);
         };
@@ -206,7 +221,7 @@ impl<E: StepEngine> ServedModel<E> {
             .position(|word| *word >= rows)
             .unwrap_or(stated.len().saturating_sub(1));
         for &word in stated.get(..=holding).unwrap_or_default().iter().rev() {
-            if self.scratch_room_for(word)? {
+            if self.scratch_room_for(word, Some((writes, growth)))? {
                 return Ok(true);
             }
         }
@@ -239,29 +254,89 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// The take of the region for `word` ([`Self::take_scratch_for`]), the free top extents of the pool given back once
-    /// for it where the budget lacks the room: whether it is held now.
-    fn scratch_room_for(&mut self, word: usize) -> NvidiaResult<bool> {
-        for asked in 0..2 {
-            if self.take_scratch_for(word)? {
-                return Ok(true);
-            }
-            if asked == 0 {
-                let wanted = self
-                    .scratch
-                    .as_ref()
-                    .map_or(0, |scratch| scratch.words.bytes_at(word))
-                    .saturating_sub(self.engine.pass_scratch_mapped());
-                if wanted == 0 || !self.seats.in_extents() {
-                    return Ok(false);
-                }
-                let in_flight = self.pool_in_flight();
-                let mut device = self.engine.pool_device(in_flight);
-                self.seats
-                    .shared_mut()
-                    .give_back_kv_for(&mut device, wanted, 0, true)?;
+    /// for it where the budget lacks the room, or for a chunk run beside a host store (`run`, the run's `writes` and its
+    /// admitted growth) the records' road in their place ([`Self::room_for_records`]): whether it is held now.
+    fn scratch_room_for(
+        &mut self,
+        word: usize,
+        run: Option<(&[(usize, usize)], usize)>,
+    ) -> NvidiaResult<bool> {
+        if self.take_scratch_for(word)? {
+            return Ok(true);
+        }
+        let wanted = self
+            .scratch
+            .as_ref()
+            .map_or(0, |scratch| scratch.words.bytes_at(word))
+            .saturating_sub(self.engine.pass_scratch_mapped());
+        if wanted == 0 || !self.seats.in_extents() {
+            return Ok(false);
+        }
+        // a run beside a host store cuts by the records' road alone, which keeps the blocks its admission backed below
+        // the cut: a bare give of the top extents took them (a 98K prompt's first pass found its room gone, `PARTIAL`)
+        let Some((writes, growth)) = run.filter(|_| self.seats.card_spills()) else {
+            let in_flight = self.pool_in_flight();
+            let mut device = self.engine.pool_device(in_flight);
+            self.seats
+                .shared_mut()
+                .give_back_kv_for(&mut device, wanted, 0, true)?;
+            return self.take_scratch_for(word);
+        };
+        let slack = self.engine.one_budget_fixed_slack();
+        let held_ahead = self.account().map_or(0, |account| account.held_ahead());
+        let asked = crate::engine::ring_room_asked(wanted, held_ahead, slack);
+        if let Some(why) = self.room_for_records(asked, writes, growth)? {
+            eprintln!(
+                "tenta-backend-nvidia pass_scratch_room=held-back word={word} reason={why} free={}",
+                tenta_pool_runtime::budget_free(self.account())
+            );
+            return Ok(false);
+        }
+        self.take_scratch_for(word)
+    }
+
+    /// **The room a record of `asked` bytes of `P` takes, by the pool's own road** (the staging windows' and a chunk run's
+    /// pass scratch): the top extents given back, the blocks held in them moved below ([`Self::record_room_beside`]);
+    /// what that leaves short, the idle seats pushed out first ([`Self::push_out_for_records`]), then the seats' blocks
+    /// spilled below their keep tails ([`Self::spill_for_records`]), each followed by the cut again. `writes` are the seats
+    /// of the word asking and the positions they write from, kept on the card; `growth` the card blocks the word's
+    /// admission promised them past what they hold, which no cut gives back. Answers the reason work on the card or a
+    /// landing still holds the room, `None` where the road ran (the record's take says whether it holds).
+    ///
+    /// # Errors
+    /// A device refusal that is not for room, or the road's (a cut refused once the table moved is torn).
+    pub(crate) fn room_for_records(
+        &mut self,
+        asked: u64,
+        writes: &[(usize, usize)],
+        growth: usize,
+    ) -> NvidiaResult<Option<&'static str>> {
+        // (a table that promises from the card keeps the card blocks its promises still take below any cut: the seat's own
+        // rings beside its attached prefix. The spills count them kept, so the cut that follows reaches the floor the
+        // record needs; and the word's admitted growth stays, whatever the keep tails count of it)
+        let taken = self.seats.card_taken();
+        let kept = |served: &Self| {
+            served
+                .blocks_kept_on_card()
+                .max(served.seats.held_anywhere().saturating_add(growth))
+                + taken
+        };
+        let short = |served: &Self| tenta_pool_runtime::budget_free(served.account()) < asked;
+        let mut held_back = self.record_room_beside(asked, kept(self))?;
+        if held_back.is_none() && short(self) {
+            held_back = self.push_out_for_records(asked, kept(self), writes)?;
+            if held_back.is_none() {
+                held_back = self.record_room_beside(asked, kept(self))?;
             }
         }
-        Ok(false)
+        if held_back.is_none() && short(self) {
+            let beside = kept(self).saturating_sub(self.blocks_kept_on_card());
+            held_back = self.spill_for_records(asked, writes, beside)?;
+            if held_back.is_none() {
+                held_back = self.record_room_beside(asked, kept(self))?;
+            }
+        }
+        Ok(held_back)
     }
 
     /// One take of the region for `word` (the shared `take_pass_scratch`): whether it is held now.
@@ -390,36 +465,19 @@ impl<E: StepEngine> ServedModel<E> {
         if self.map_staging_windows(reach, StagingCut::WHOLE)? {
             return Ok(());
         }
+        // the pass scratch's spare goes first: the staged prompt's runs take it again by spilling their own oldest blocks,
+        // where kept it left a 98K prompt after a 32K one reading its history in place
+        if self.give_back_pass_scratch(false)?
+            && self.map_staging_windows(reach, StagingCut::WHOLE)?
+        {
+            return Ok(());
+        }
         let mut held_back = None;
         if self.seats.in_extents() {
             let slack = self.engine.one_budget_fixed_slack();
             let held_ahead = self.account().map_or(0, |account| account.held_ahead());
             let asked = crate::engine::ring_room_asked(bytes, held_ahead, slack);
-            // (a table that promises from the card keeps the card blocks its promises still take below any cut: the
-            // seat's own rings beside its attached prefix. The spills count them kept, so the cut that follows reaches
-            // the floor the windows need; and the word's admitted growth stays, whatever the keep tails count of it)
-            let taken = self.seats.card_taken();
-            let kept = |served: &Self| {
-                served
-                    .blocks_kept_on_card()
-                    .max(served.seats.held_anywhere().saturating_add(growth))
-                    + taken
-            };
-            let short = |served: &Self| tenta_pool_runtime::budget_free(served.account()) < asked;
-            held_back = self.record_room_beside(asked, kept(self))?;
-            if held_back.is_none() && short(self) {
-                held_back = self.push_out_for_records(asked, kept(self), writes)?;
-                if held_back.is_none() {
-                    held_back = self.record_room_beside(asked, kept(self))?;
-                }
-            }
-            if held_back.is_none() && short(self) {
-                let beside = kept(self).saturating_sub(self.blocks_kept_on_card());
-                held_back = self.spill_for_records(asked, writes, beside)?;
-                if held_back.is_none() {
-                    held_back = self.record_room_beside(asked, kept(self))?;
-                }
-            }
+            held_back = self.room_for_records(asked, writes, growth)?;
             if held_back.is_none() {
                 for cut in STAGING_CUTS {
                     if self.map_staging_windows(reach, cut)? {
@@ -477,7 +535,8 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **A later pass of a staged prompt takes the windows its reservation could not** (work on the card held the blocks
-    /// then, or the room was short): asked once a prompt word's admissions hold and before its pass, `writes` the word's
+    /// then, or the room was short), **and a prompt whose history the room road has spilled becomes a staged one**
+    /// ([`Self::stages_its_prompt`]): asked once a prompt word's admissions hold and before its pass, `writes` the word's
     /// prompt seats and the positions their chunks write from (no spill moves those blocks off the card), `reaches` every
     /// seat of the word and the position it was admitted through (the blocks it grows by stay below any cut, so no
     /// mapping of the word is refused after the windows' road moved: a run's admission backed them all).
@@ -489,6 +548,11 @@ impl<E: StepEngine> ServedModel<E> {
         writes: &[(usize, usize)],
         reaches: &[(usize, usize)],
     ) -> NvidiaResult<()> {
+        for &(seat, _) in writes {
+            if self.stages_its_prompt(seat) {
+                self.staging_prompts.insert(seat);
+            }
+        }
         if self.engine.staging_windows_mapped() > 0
             || !writes
                 .iter()
@@ -507,9 +571,12 @@ impl<E: StepEngine> ServedModel<E> {
     /// # Errors
     /// A driver refusal of the unmap's wait.
     pub(crate) fn settle_staging_windows(&mut self) -> NvidiaResult<()> {
-        let seats = &self.seats;
-        self.staging_prompts
-            .retain(|&seat| seats.promised_past_the_card(seat));
+        let staging: Vec<usize> = self.staging_prompts.iter().copied().collect();
+        for seat in staging {
+            if !self.stages_its_prompt(seat) {
+                self.staging_prompts.remove(&seat);
+            }
+        }
         if self.engine.staging_windows_mapped() == 0 || !self.staging_prompts.is_empty() {
             return Ok(());
         }
@@ -517,6 +584,45 @@ impl<E: StepEngine> ServedModel<E> {
             .unmap_staging_windows()
             .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
         Ok(())
+    }
+
+    /// **Whether `seat`'s prompt stages its stored history** (ADR-0069 amendment of 2026-12-09): promised past the card,
+    /// or, on an engine that joins a lone prompt's chunks into wide passes beside a host store, promised more than `P`
+    /// holds beside the widest word's pass scratch and its state page: its runs take that word by spilling its own oldest
+    /// blocks (`Self::take_run_scratch`), so its passes read a stored history. Read in place, Qwen4-35B-A3B's 32K prompt
+    /// on one 3090 (2,100 blocks of 327,680 bytes beside 726 MB of scratch in a `P` of 1.18 GB) ran its 2,048-row passes
+    /// past 12K positions in 1.6 to 2.9 s where they ran in 0.45 s, 21.9 s in all where 8.4 s without the store. **A
+    /// promised seat whose history the room road already spilled stages too** (eight 8K clients on that card: the later
+    /// prompts' 256-row chunks read their spilled blocks in place).
+    pub(crate) fn stages_its_prompt(&self, seat: usize) -> bool {
+        let promised = self.seats.promised_blocks(seat) > self.seats.held_blocks(seat);
+        if self.seats.promised_past_the_card(seat)
+            || (promised && self.seats.history_in_the_store(seat))
+        {
+            return true;
+        }
+        let (Some(scratch), Some(budget)) = (self.scratch.as_ref(), self.budget.as_ref()) else {
+            return false;
+        };
+        if !self.seats.card_spills() || self.engine.wide_pass_rows().is_none() {
+            return false;
+        }
+        let widest = scratch.words.words().last().map_or(0, |(_, bytes)| *bytes);
+        let promised = self.seats.promised_blocks(seat) as u64 * budget.block_bytes;
+        promised + widest + self.engine.state_page_bytes() > budget.reach()
+    }
+
+    /// **Seat `seat`'s prompt staged as one promised past the card's is** (the store card tests: a seat whose promise the
+    /// card holds stages nothing on its own): named a staging prompt and the windows taken for its promise, its blocks
+    /// from `from` kept on the card. Answers the windows' bytes mapped; a word's settle ahead of need gives them back.
+    ///
+    /// # Errors
+    /// As [`Self::take_staging_windows`].
+    #[cfg(test)]
+    pub(crate) fn stage_prompt_of(&mut self, seat: usize, from: usize) -> NvidiaResult<u64> {
+        self.staging_prompts.insert(seat);
+        self.take_staging_windows(false, &[(seat, from)], 0)?;
+        Ok(self.engine.staging_windows_mapped())
     }
 
     /// **The bytes of the pass scratch's spare** (mapped, no seat leaning on it): room a room road gives back on demand.

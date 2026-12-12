@@ -109,7 +109,7 @@ fn collect(model: &mut Served, ticket: u64) -> Result<[GreedyPickRepr; 2], Nvidi
 #[test]
 #[ignore = "a GPU process: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
 fn a_stream_chained_round_answers_the_plain_steps_picks() {
-    let Some(()) = with_sealed_qwen4(POSITIONS, SEATS, |served, model, vocabulary| {
+    let Some(()) = with_sealed_qwen4((POSITIONS, SEATS, 0), |served, model, vocabulary| {
         let mut side = tenta_serving::side_rows::side_rows_of(model)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");

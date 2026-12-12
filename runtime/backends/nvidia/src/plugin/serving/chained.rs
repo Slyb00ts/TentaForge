@@ -188,6 +188,22 @@ impl<E: StepEngine> ServedModel<E> {
         if steps.is_empty() {
             return Err(NvidiaRefusal::Empty);
         }
+        // **a fill commits only at rest** (the shared rule, no chained pass in flight): beside a live chain the host
+        // collects it first, and the enqueue after it commits the fill at its settle, so the decoding seats read their
+        // blocks on the card (Qwen4-35B-A3B's 32K on one 3090: 1,536 blocks landed in tens of ms and were committed
+        // 1.27 s later, after the whole 128-token decode had read them in place)
+        if self.chained.rounds.is_live()
+            && self
+                .seats
+                .shared()
+                .spill_jobs
+                .iter()
+                .any(|job| !job.fills().is_empty())
+        {
+            return Err(NvidiaRefusal::StepInFlight(
+                "a fill commits once the chain is collected",
+            ));
+        }
         // the book's rules first (by seat against the live rounds), then the seat's and the window's own
         let asks: Vec<ChainedAsk> = steps
             .iter()

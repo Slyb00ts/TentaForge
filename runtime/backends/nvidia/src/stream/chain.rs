@@ -288,7 +288,7 @@ impl NvidiaStreamEngine {
                 prompt: false,
                 head: true,
             };
-            let shape = self.put_pass(rows, 1, None, how)?;
+            let shape = self.put_pass(rows, 1, None, how, false)?;
             // the staging's fence before the turn, so it never waits for the stage word
             self.chain_memory()
                 .staging

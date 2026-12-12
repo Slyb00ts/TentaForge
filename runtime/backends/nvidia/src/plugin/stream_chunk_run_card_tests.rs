@@ -139,11 +139,10 @@ pub(super) fn differing(a: &[u8], b: &[u8]) -> usize {
 
 /// **Card 0 with Qwen4-35B-A3B (`qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf` under the test-models directory) admitted,
 /// produced, uploaded and sealed as the host loads it** under one byte budget of [`P`], `seats` seats and a window of
-/// `positions`; `body` on the served model, the admitted model and the vocabulary, then everything released. `None`
-/// (said) where the file is not here.
+/// `positions`, with a host key/value store of `host_store` bytes (plan role 19; zero: none); `body` on the served
+/// model, the admitted model and the vocabulary, then everything released. `None` (said) where the file is not here.
 pub(super) fn with_sealed_qwen4<T>(
-    positions: u64,
-    seats: u64,
+    (positions, seats, host_store): (u64, u64, u64),
     body: impl FnOnce(&crate::plugin::models::SharedServed, &AdmittedModel, usize) -> T,
 ) -> Option<T> {
     let path = PathBuf::from(tenta_test_models::path(
@@ -177,12 +176,20 @@ pub(super) fn with_sealed_qwen4<T>(
     let device = adapter
         .open_device(backend, 1, SECURITY)
         .expect("card 0 opens");
-    let plan = [Role::request(
+    let mut plan = vec![Role::request(
         role::POOL_ACCOUNTING,
         Role::REQUIRED,
         Role::NATIVE,
         [1, 0, 0, 0],
     )];
+    if host_store > 0 {
+        plan.push(Role::request(
+            role::KV_HOST_STORE,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [host_store, 0, 0, 0],
+        ));
+    }
     let manifest_bytes = produced.manifest().encode().expect("encoded");
     let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
 
@@ -315,7 +322,7 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
     let prompt: usize = a.iter().sum::<usize>() + b.iter().sum::<usize>();
     let split: usize = a.iter().sum();
     let Some((snapshots, states, prompt_rows, decode_rows, vocabulary)) =
-        with_sealed_qwen4(POSITIONS, SEATS, |served, model, vocabulary| {
+        with_sealed_qwen4((POSITIONS, SEATS, 0), |served, model, vocabulary| {
             let mut side = tenta_serving::side_rows::side_rows_of(model)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
@@ -348,8 +355,12 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
                         assert_eq!(completed as usize, chunks.len(), "every chunk written");
                         side.commit(staged.through(chunks.len()));
                         if !decides {
-                            snapshots
-                                .push(model.stream_seat_state(0, split).pop().expect("the page"));
+                            snapshots.push(
+                                model
+                                    .stream_seat_state(0, 0, split)
+                                    .pop()
+                                    .expect("the page"),
+                            );
                         }
                     }
                     // seat 1: one word a chunk
@@ -369,13 +380,17 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
                             side.commit(staged.histories);
                         }
                         if !decides {
-                            snapshots
-                                .push(model.stream_seat_state(1, split).pop().expect("the page"));
+                            snapshots.push(
+                                model
+                                    .stream_seat_state(1, 0, split)
+                                    .pop()
+                                    .expect("the page"),
+                            );
                         }
                     }
                     let states = [
-                        model.stream_seat_state(0, prompt),
-                        model.stream_seat_state(1, prompt),
+                        model.stream_seat_state(0, 0, prompt),
+                        model.stream_seat_state(1, 0, prompt),
                     ];
                     let mut decode_rows = vec![vec![vec![0.0_f32; vocabulary]; 2]; STEPS];
                     for (at, rows) in decode_rows.iter_mut().enumerate() {
@@ -506,8 +521,7 @@ fn a_replayed_stream_decode_step_answers_the_plain_steps_bits() {
         .map(|(group, _)| group.len())
         .sum::<usize>();
     let Some((rows, figures, eager)) = with_sealed_qwen4(
-        4_096,
-        seats as u64,
+        (4_096, seats as u64, 0),
         |served, model, vocabulary| {
             let mut side = tenta_serving::side_rows::side_rows_of(model)
                 .expect("the side rows")
@@ -644,7 +658,7 @@ fn stream_decode_graph_launch_timing() {
     const PROMPT: [usize; 8] = [128, 128, 128, 128, 128, 128, 128, 104];
     const SEATS: usize = 2;
     let prompt: usize = PROMPT.iter().sum();
-    with_sealed_qwen4(4_096, SEATS as u64, |served, model, vocabulary| {
+    with_sealed_qwen4((4_096, SEATS as u64, 0), |served, model, vocabulary| {
         let mut side = tenta_serving::side_rows::side_rows_of(model)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
@@ -775,12 +789,13 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
     let seats = 1 + (VERIFY_RUN + 1) + VERIFY_BATCH.len();
     let window = (prompt + VERIFY_RUN + 2) as u64;
     let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
-    let Some(()) = with_sealed_qwen4(4_096, seats as u64, |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
-            .expect("the side rows")
-            .expect("a qwen4exp model reads side rows");
-        let text = tokens(77_001, prompt + VERIFY_RUN + 1, vocabulary as u64);
-        served
+    let Some(()) =
+        with_sealed_qwen4((4_096, seats as u64, 0), |served, model, vocabulary| {
+            let mut side = tenta_serving::side_rows::side_rows_of(model)
+                .expect("the side rows")
+                .expect("a qwen4exp model reads side rows");
+            let text = tokens(77_001, prompt + VERIFY_RUN + 1, vocabulary as u64);
+            served
             .with(|model| {
                 let rings = {
                     let engine = model.stream_engine();
@@ -837,7 +852,7 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                 };
                 // the reference: seat 0's plain steps, their rows and the page before each and after the last
                 let mut pages = vec![live_page(
-                    model.stream_seat_state(0, prompt).pop().expect("the page"),
+                    model.stream_seat_state(0, 0, prompt).pop().expect("the page"),
                     prompt,
                     rings,
                 )];
@@ -845,7 +860,7 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                 for at in prompt..=prompt + VERIFY_RUN {
                     reference.push(plain(model, &mut side, 0, at)?);
                     pages.push(live_page(
-                        model.stream_seat_state(0, at + 1).pop().expect("the page"),
+                        model.stream_seat_state(0, 0, at + 1).pop().expect("the page"),
                         at + 1,
                         rings,
                     ));
@@ -902,7 +917,7 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                     assert_eq!(history_at(&side, slot), Some((prompt + kept) as u64));
                     let page = live_page(
                         model
-                            .stream_seat_state(slot as usize, prompt + kept)
+                            .stream_seat_state(slot as usize, 0, prompt + kept)
                             .pop()
                             .expect("the page"),
                         prompt + kept,
@@ -963,7 +978,7 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                     side.commit_kept(slot, kept);
                     let page = live_page(
                         model
-                            .stream_seat_state(slot as usize, prompt + kept)
+                            .stream_seat_state(slot as usize, 0, prompt + kept)
                             .pop()
                             .expect("the page"),
                         prompt + kept,
@@ -987,7 +1002,8 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                 Ok(())
             })
             .expect("the verify runs");
-    }) else {
+        })
+    else {
         return;
     };
 }

@@ -2088,6 +2088,16 @@ impl Models {
         {
             return Ok(Err(why.to_owned()));
         }
+        // **the stream engine takes no disk tier below the card** (its host store, role 19, is read in place): a plan
+        // naming one is refused by name, nothing changed
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_stream)
+            && let Some(why) = placement::stream_plan_refusal(plan)
+        {
+            return Ok(Err(why.to_owned()));
+        }
         let (state, answers) = match crate::plugin::precision::resolve(
             plan,
             crate::plugin::precision::flash_attention(&record.card),

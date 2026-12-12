@@ -5,8 +5,8 @@
 //              snapshot pages (every GDN layer's state and window, the n-gram layer's convolution history), the
 //              seats' pages taken and given back, the host's staged side rows (ABI 78), and under the one byte budget the
 //              pool device the shared manager backs the pool through and the pages as records of `P`; verification
-//              (group 22) and the shared DFlash 2 drafter's words (`dflash.rs`). There is no key/value image or spill
-//              (no host store).
+//              (group 22) and the shared DFlash 2 drafter's words (`dflash.rs`). A host store granted at the seal
+//              (role 19) takes the shared room road's spills; there is no key/value image.
 // Example: let served = ServedModel::new(NvidiaResidentEngine::Stream(Box::new(engine)), &shape, &limits)?;
 // =============================================================================
 
@@ -185,9 +185,14 @@ impl StepEngine for NvidiaStreamEngine {
     }
 
     /// The page arenas' mapped bytes: the one budget's records of `P` beside the blocks (zero outside it).
-    /// The state pages mapped and the indexer lanes (mapped whole, outside a block's price).
+    /// The state pages mapped, the indexer lanes (mapped whole, outside a block's price) and the staging windows mapped.
     fn one_budget_state_mapped(&self) -> u64 {
-        self.pages_mapped_bytes() + self.lanes_mapped_bytes()
+        self.pages_mapped_bytes()
+            + self.lanes_mapped_bytes()
+            + self
+                .kv
+                .staged_windows()
+                .map_or(0, |windows| windows.mapped_bytes())
     }
 
     /// **A block of the seat pool over the extents' arenas**: each QSA layer's key and value halves, the extents' bytes
@@ -207,8 +212,8 @@ impl StepEngine for NvidiaStreamEngine {
         self.pool_frontier
     }
 
-    /// **This engine as the shared pool manager's device** (ADR-0069): its pools and indexer lanes in extents, no scratch
-    /// block and no host store.
+    /// **This engine as the shared pool manager's device** (ADR-0069): its pools in extents and its indexer lanes mapped
+    /// whole beside them, no scratch block, and its host store where the seal granted one.
     fn pool_device(
         &mut self,
         in_flight: tenta_pool_runtime::InFlight,
@@ -223,7 +228,7 @@ impl StepEngine for NvidiaStreamEngine {
         crate::engine::pool_device::pool_extents_for(self)
     }
 
-    /// The pool arenas' mapped bytes (every arena at its own block: the lanes beside the pools).
+    /// The key and value pools' mapped bytes (the indexer lanes are the state's, `one_budget_state_mapped`).
     fn pool_mapped_bytes(&self, _block_bytes: u64) -> u64 {
         NvidiaStreamEngine::pool_mapped_bytes(self)
     }
@@ -298,6 +303,53 @@ impl StepEngine for NvidiaStreamEngine {
 
     fn wide_pass_rows(&self) -> Option<usize> {
         Some(NvidiaStreamEngine::wide_pass_rows(self))
+    }
+
+    /// The staging windows of a whole history (`engine::staged_reads`): every block of the reach, a side and a lane a
+    /// slot, whatever the cut (one window, no split records).
+    fn staging_windows_bytes(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> u64 {
+        self.kv
+            .staged_windows()
+            .map_or(0, |windows| windows.bytes(reach, cut))
+    }
+
+    fn staging_windows_hold(
+        &self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> bool {
+        self.kv
+            .staged_windows()
+            .is_some_and(|windows| windows.holds(reach, cut))
+    }
+
+    fn staging_windows_mapped(&self) -> u64 {
+        self.kv
+            .staged_windows()
+            .map_or(0, |windows| windows.mapped_bytes())
+    }
+
+    fn map_staging_windows(
+        &mut self,
+        reach: usize,
+        cut: crate::engine::staged_reads::StagingCut,
+    ) -> Result<bool, EngineError> {
+        match self.kv.staged_windows_mut() {
+            Some(windows) => windows.map(reach, cut),
+            None => Ok(false),
+        }
+    }
+
+    fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
+        self.staged_for = None;
+        match self.kv.staged_windows_mut() {
+            Some(windows) => windows.unmap(),
+            None => Ok(0),
+        }
     }
 
     fn step_wide(
@@ -447,7 +499,27 @@ impl StepEngine for NvidiaStreamEngine {
     }
 
     fn spill_blocks(&mut self, _moves: &[(u32, u32)]) -> Result<(), EngineError> {
-        Err(stream_refuses("a key/value spill"))
+        Err(EngineError(
+            "a direct spill is a tensor group's road; the stream engine moves its blocks only through the shared room road"
+                .into(),
+        ))
+    }
+
+    /// **A host store's spills are the pool device's copies** (the shared room road): each spilled block's keys, values
+    /// and indexer lanes, every arena of the device's geometry.
+    fn spills_on_its_device(&self) -> bool {
+        self.kv.streams()
+    }
+
+    /// **The store is read where it lies** ([`NvidiaStreamEngine::enable_store`]): no streaming ring, so the rings' room
+    /// road asks nothing of it.
+    fn reads_its_store_in_place(&self) -> bool {
+        self.kv.reads_in_place()
+    }
+
+    /// The host store's registered bytes, its lanes with its keys and values (zero before the seal grants one).
+    fn store_registered_bytes(&self) -> u64 {
+        self.kv.host_bytes()
     }
 
     /// The saved sets and run arrays (`verify.rs`); the shadows are pages of the arenas the cut sized.

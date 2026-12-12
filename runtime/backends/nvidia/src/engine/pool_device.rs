@@ -20,7 +20,7 @@
 //! | `PoolArena::unmap_extent` | `GrowableBuffer::unmap` of the extent on every pool (each unmap waits the card's context first), the frontier lowered to the extent |
 //! | `PoolArena::map_host_extent` | nothing: the store is reserved whole at start (`Ok(false)`) |
 //! | `PoolArena::free_now` | `Card::free_memory` |
-//! | `Resolve` | a pool's block at `base + block * block_bytes`; a store slot in its `[layer][side][slot]` chunk (`StoreLayout::pieces`) |
+//! | `Resolve` | a pool's block at `base + block * block_bytes`; a store slot in its `[layer][side][slot]` chunk, a lane's slot past the sides' (`StoreLayout::pieces`) |
 //! | `ComputeOrder` | `Card::synchronize` (the context: the compute stream, the KV ring's copy stream, every lane's stream, a chained step); `read_async`/`write_async`/`copy_to_async` on the compute stream; `write_table_row` (`set_table_row` less its map: the manager maps extents itself) |
 //!
 //! **An extent is a pool's growable extent** (`GrowableBuffer::extent_bytes`: the granules of `TRIM_BLOCKS` blocks, 8 MiB
@@ -233,7 +233,7 @@ impl NvidiaResolve {
         let index = arena.0 as usize;
         self.pools.get(index)?;
         let bytes = if block >= self.resident {
-            self.store.as_ref()?.layout.block_bytes as u64
+            self.store.as_ref()?.layout.arena_bytes(index) as u64
         } else {
             self.block_of(index)
         }
@@ -300,9 +300,11 @@ impl NvidiaResolve {
 }
 
 impl Resolve for NvidiaResolve {
-    /// A run of card blocks is one piece of its pool; a run of store slots is cut at the store's chunk boundaries; a run
-    /// across the card's last block, past the store, or into a chunk not registered is no place (empty): the device's spill
-    /// road registers the store through a spill's top slot before it plans the copies, as `spill_blocks` does.
+    /// A run of card blocks is one piece of its pool; a run of store slots is cut at the store's chunk boundaries, each slot
+    /// its arena's bytes in the store (a lane's past the sides, [`StoreLayout::arena_bytes`], the bytes of its card block);
+    /// a run across the card's last block, past the store, or into a chunk not registered is no place (empty): the
+    /// device's spill road registers the store through a spill's top slot before it plans the copies, as `spill_blocks`
+    /// does.
     fn pieces(&self, arena: ArenaId, first: u32, count: u32) -> Vec<(DeviceAddr, u64)> {
         if let Some(disk) = self.disk.as_deref() {
             return tenta_pool_runtime::host_copy::pieces_over_disk(
@@ -332,7 +334,7 @@ impl Resolve for NvidiaResolve {
         let Some(store) = self.store.as_ref().filter(|_| first >= self.resident) else {
             return Vec::new();
         };
-        let block = store.layout.block_bytes as u64;
+        let block = store.layout.arena_bytes(arena.0 as usize) as u64;
         let mut pieces = Vec::new();
         for piece in store.layout.pieces(
             arena.0 as usize,
@@ -1508,6 +1510,9 @@ mod tests {
             slots,
             chunk_slots,
             block_bytes: bytes as usize,
+            sides: 2 * layers,
+            lanes: 0,
+            lane_bytes: 0,
         };
         NvidiaResolve {
             pools: (0..2 * layers as u64)
@@ -1735,6 +1740,199 @@ mod tests {
                 "{moves:?}"
             );
         }
+    }
+
+    /// `resolve` with `lanes` lanes of `lane` bytes a block past its sides (the `Stream` engine's indexer lanes): a pool a
+    /// lane past the sides' pools, every arena's block bytes, and the store's slots holding the lanes past the sides.
+    fn with_lanes(mut resolve: NvidiaResolve, lanes: usize, lane: u64) -> NvidiaResolve {
+        let sides = resolve.pools.len();
+        resolve
+            .pools
+            .extend((sides..sides + lanes).map(|arena| (arena as u64 + 1) << 32));
+        resolve.arena_block_bytes = (0..sides + lanes)
+            .map(|arena| {
+                if arena < sides {
+                    resolve.block_bytes
+                } else {
+                    lane
+                }
+            })
+            .collect();
+        if let Some(store) = resolve.store.as_mut() {
+            store.layout.lanes = lanes;
+            store.layout.lane_bytes = usize::try_from(lane).expect("a lane's bytes");
+        }
+        resolve
+    }
+
+    /// **A lane's block lies in its lane pool or in its store chunk's lane region, and a side's where it lay before**
+    /// (the `Stream` engine's host store): one layer of 4,096-byte sides and a lane of 256 bytes, 40 card blocks, a store
+    /// of 20 slots in chunks of 7. A card run of the lane is one piece of its pool at the lane's bytes; a store run of it is
+    /// cut at the chunk boundary, each piece past the chunk's sides (`2 * held * 4096`) at its slot's lane bytes; the last
+    /// chunk's 6 slots lay its lane past its own 6 slots of sides; a byte of a lane block resolves there; the spare slot's
+    /// lane lies past its sides; and a side's run is the one of a store with no lane. **Mutation.** Lay a lane at a
+    /// side's offset or bytes, or the sides past the lanes: this fails.
+    #[test]
+    fn a_lane_block_lies_in_its_pool_or_its_store_chunks_lane_region() {
+        let plain = resolve(1, 40, 20, 7, 4096);
+        let resolve = with_lanes(plain.clone(), 1, 256);
+        let store = resolve.store.as_ref().expect("a store").clone();
+        assert_eq!(
+            resolve.pieces(ArenaId(2), 2, 3),
+            vec![(DeviceAddr((3 << 32) + 2 * 256), 3 * 256)]
+        );
+        // slots 5..9 of the lane: chunk 0 holds slots 0..7, its lane past its 2 x 7 side slots
+        assert_eq!(
+            resolve.pieces(ArenaId(2), 45, 4),
+            vec![
+                (
+                    DeviceAddr(store.chunks[0] + 2 * 7 * 4096 + 5 * 256),
+                    2 * 256
+                ),
+                (DeviceAddr(store.chunks[1] + 2 * 7 * 4096), 2 * 256),
+            ]
+        );
+        // the last chunk holds slots 14..20: 6 slots
+        assert_eq!(
+            resolve.pieces(ArenaId(2), 55, 1),
+            vec![(DeviceAddr(store.chunks[2] + 2 * 6 * 4096 + 256), 256)]
+        );
+        assert_eq!(
+            resolve.resolve(Loc::Block {
+                arena: ArenaId(2),
+                block: 41,
+                offset: 256 + 8
+            }),
+            Some(DeviceAddr(store.chunks[0] + 2 * 7 * 4096 + 2 * 256 + 8))
+        );
+        for arena in 0..2 {
+            assert_eq!(
+                resolve.pieces(ArenaId(arena), 45, 4),
+                plain.pieces(ArenaId(arena), 45, 4),
+                "side {arena} lies where it lay"
+            );
+        }
+        let spare = store
+            .layout
+            .pieces(2, 20, 1)
+            .next()
+            .expect("the spare slot");
+        assert_eq!((spare.chunk, spare.offset), (None, 2 * 4096));
+        assert!(
+            resolve.pieces(ArenaId(3), 45, 1).is_empty(),
+            "no such arena"
+        );
+    }
+
+    /// **A layout of no lane lays its sides as it always did** (every engine but `Stream`): side `a`'s slot `within` of a
+    /// chunk of `held` at `(a * held + within) * block` and the spare slot's at `a * block`, whatever sides the layout
+    /// states; and **a layout with lanes lays its sides at the same offsets**, the lanes past them. **Mutation.** Count the
+    /// lanes before the sides, or let `sides` move a side of a layout of no lane: this fails.
+    #[test]
+    fn a_layout_of_no_lane_lays_its_sides_as_before() {
+        let block = 4096;
+        for (slots, chunk_slots) in [(20, 7), (8, 8), (1, 1), (10, 3)] {
+            let layout = |sides, lanes| StoreLayout {
+                slots,
+                chunk_slots,
+                block_bytes: block,
+                sides,
+                lanes,
+                lane_bytes: if lanes > 0 { 256 } else { 0 },
+            };
+            for arena in 0..4 {
+                for slot in 0..=slots {
+                    let piece = layout(4, 0).pieces(arena, slot, 1).next().expect("a piece");
+                    let today = if slot >= slots {
+                        arena * block
+                    } else {
+                        let (chunk, within) = (slot / chunk_slots, slot % chunk_slots);
+                        let held = chunk_slots.min(slots - chunk * chunk_slots);
+                        (arena * held + within) * block
+                    };
+                    assert_eq!(
+                        piece.offset, today,
+                        "{slots}/{chunk_slots}: side {arena} slot {slot}"
+                    );
+                    for other in [layout(0, 0), layout(2, 0), layout(4, 3)] {
+                        assert_eq!(
+                            other.pieces(arena, slot, 1).next(),
+                            Some(piece),
+                            "{other:?}: side {arena} slot {slot}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **A spill over the `Stream` engine's 30 arenas covers each arena's store bytes once** (10 QSA layers: 20 key and
+    /// value sides of 16,384 bytes and 10 indexer lanes of 1,024): six card blocks moved into the six slots of a store of
+    /// two chunks of 3 expand, over every arena, into copies whose sources are each arena's card blocks at its own bytes
+    /// and whose targets tile both chunks whole with no byte twice; and the host store's priced bytes and registrations
+    /// count every slot's lanes. **Mutation.** Copy a lane at a side's bytes, lay a lane over a side, or price a slot
+    /// without its lanes: this fails.
+    #[test]
+    fn a_spill_over_thirty_arenas_covers_each_arenas_store_bytes_once() {
+        let (side, lane) = (16_384_u64, 1_024_u64);
+        let slot = 20 * side + 10 * lane;
+        let mut resolve = with_lanes(resolve(10, 64, 6, 3, side), 10, lane);
+        resolve.store.as_mut().expect("a store").chunk_bytes = vec![3 * slot; 2];
+        let moves: Vec<(u32, u32)> = (0..6).map(|at| (10 + at, 64 + at)).collect();
+        let arenas: Vec<ArenaId> = (0..30).map(ArenaId).collect();
+        let expansion =
+            expand_moves(&moves, &arenas, &resolve, u64::MAX).expect("every run resolved");
+        let mut targets = Vec::new();
+        let mut sources = vec![0_u64; 30];
+        for copy in &expansion.copies {
+            let Loc::Block { arena, .. } = copy.src else {
+                panic!("a block's copy");
+            };
+            let bytes = resolve.block_of(arena.0 as usize);
+            assert_eq!(copy.bytes % bytes, 0, "arena {}: whole blocks", arena.0);
+            let source = resolve.resolve(copy.src).expect("a source").0;
+            let base = resolve.pools[arena.0 as usize];
+            assert!(source >= base + 10 * bytes && source + copy.bytes <= base + 16 * bytes);
+            sources[arena.0 as usize] += copy.bytes;
+            targets.push((resolve.resolve(copy.dst).expect("a target").0, copy.bytes));
+        }
+        for (arena, moved) in sources.iter().enumerate() {
+            assert_eq!(*moved, 6 * resolve.block_of(arena), "arena {arena}");
+        }
+        targets.sort_unstable();
+        let mut tiled: Vec<(u64, u64)> = Vec::new();
+        for (at, bytes) in targets {
+            match tiled.last_mut() {
+                Some((start, length)) if *start + *length == at => *length += bytes,
+                Some((start, length)) => {
+                    assert!(*start + *length < at, "a byte copied twice at {at:#x}");
+                    tiled.push((at, bytes));
+                }
+                None => tiled.push((at, bytes)),
+            }
+        }
+        let store = resolve.store.as_ref().expect("a store");
+        assert_eq!(
+            tiled,
+            vec![(store.chunks[0], 3 * slot), (store.chunks[1], 3 * slot)],
+            "both chunks whole"
+        );
+        let lanes = (10, lane as usize);
+        assert_eq!(
+            super::super::kv_stream::host_store_bytes(10, 6, side as usize, lanes),
+            7 * slot
+        );
+        let pieces = super::super::kv_stream::host_store_pieces(10, 6, side as usize, lanes, false);
+        assert_eq!(
+            pieces,
+            vec![6 * slot, slot],
+            "one chunk of every slot and the spare"
+        );
+        assert_eq!(
+            super::super::kv_stream::host_store_pieces(10, 6, side as usize, (0, 0), true),
+            vec![6 * 20 * side, 20 * side],
+            "a store of no lane"
+        );
     }
 
     /// **A card run is one piece, a store run is cut at its chunk boundary, and what lies nowhere is no place**: a run

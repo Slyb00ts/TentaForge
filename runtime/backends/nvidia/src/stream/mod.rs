@@ -1272,8 +1272,14 @@ pub struct NvidiaStreamEngine {
     pub(crate) lane_maps: Vec<crate::driver::GrowableBuffer>,
     /// The pool blocks mapped in every arena from block zero (the one budget's frontier).
     pub(crate) pool_frontier: usize,
-    /// The card's transfer jobs the pool device lends the shared spill roads (the engine spills nothing: no host store).
+    /// The card's transfer jobs the pool device lends the shared spill roads (a spill into the host store is a job on it).
     pub(crate) transfer: crate::engine::transfer::TransferJobs,
+    /// **The host key/value store** (plan role `kv-host-store`, the dense engine's member [`KvStreamSide`]): nothing until
+    /// the seal grants one ([`Self::enable_store`]), then the block ids past the card's pool, every slot its QSA layers'
+    /// keys, values and indexer lanes, in one chunk mapped into the card's address space and read in place.
+    ///
+    /// [`KvStreamSide`]: crate::engine::kv_stream::KvStreamSide
+    pub(crate) kv: crate::engine::kv_stream::KvStreamSide,
     /// **The card's account the engine's maps are charged to**, once it joined the ledger (`pool::attach_ledger`).
     pub(crate) ledger: Option<Arc<tenta_cache::device_ledger::Account>>,
     /// **Verification** (group 22, `verify.rs`): the saved sets, the run arrays and the pending runs; `None` until the
@@ -1295,6 +1301,10 @@ pub struct NvidiaStreamEngine {
     pub(crate) staged_puts: std::cell::Cell<bool>,
     /// Whether a chained round's token-dependent words land behind it (ABI 79): its pass writes none of them.
     pub(crate) behind_rows: std::cell::Cell<bool>,
+    /// **The pass the staging windows' plan is for** (seat and first position, [`step::StagedFor`]): set where a pass
+    /// plans its staged history, cleared by every other pass's write and by the windows' unmap, so a staged layer reads
+    /// only the history its own pass planned.
+    pub(crate) staged_for: Option<step::StagedFor>,
     /// **One layer's time on the last cut segment**: how many layers the next segment runs within its budget.
     pub(crate) cut_layer_time: Option<std::time::Duration>,
     /// The segments the cut passes ran (tests and the served count).
@@ -1662,6 +1672,7 @@ impl NvidiaStreamEngine {
                 lane_maps,
                 pool_frontier: 0,
                 transfer,
+                kv: crate::engine::kv_stream::KvStreamSide::default(),
                 ledger: None,
                 verify: None,
                 drafter: None,
@@ -1670,6 +1681,7 @@ impl NvidiaStreamEngine {
                 chain: Mutex::new(chain_memory),
                 staged_puts: std::cell::Cell::new(false),
                 behind_rows: std::cell::Cell::new(false),
+                staged_for: None,
                 cut_layer_time: None,
                 cut_segments: 0,
                 last_per_seat: 0,
@@ -2057,12 +2069,18 @@ impl NvidiaStreamEngine {
     }
 
     /// **The rows a wide pass may carry now**: the pass scratch's mapped rows (the floor's with none mapped), at most
-    /// what the shape's group kernel orders ([`widest_pass_rows`]).
+    /// [`Self::widest_word_rows`].
     #[must_use]
     pub(crate) fn wide_pass_rows(&self) -> usize {
-        self.tails
-            .mapped_rows()
-            .min(widest_pass_rows(&self.shape).max(self.tails.floor_rows()))
+        self.tails.mapped_rows().min(self.widest_word_rows())
+    }
+
+    /// **The rows the widest pass carries once its scratch is mapped**: what the shape's group kernel orders
+    /// ([`widest_pass_rows`]), the floor's at least. The blocks one step can write are its blocks and one more (a host
+    /// store's spill rule keeps them on the card, `span::stream_past_the_pool`).
+    #[must_use]
+    pub(crate) fn widest_word_rows(&self) -> usize {
+        widest_pass_rows(&self.shape).max(self.tails.floor_rows())
     }
 
     /// The bytes the weights and the step buffers hold on the card, as the build counted them.

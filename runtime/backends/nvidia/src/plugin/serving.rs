@@ -3386,10 +3386,14 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(Some(why));
         }
         self.compaction_held_back = None;
-        self.cut_moving(
-            moves.then(|| extents.limit(target)),
-            tenta_pool_runtime::Give::For(map),
-        )?;
+        // a floor below the kept blocks' extents gives back no further than them: the free blocks a word's admission
+        // backed for its growth are kept (a give for the bytes alone took them from a 98K prompt's first pass)
+        let give = if target > floor {
+            tenta_pool_runtime::Give::RoomPast(target)
+        } else {
+            tenta_pool_runtime::Give::For(map)
+        };
+        self.cut_moving(moves.then(|| extents.limit(target)), give)?;
         Ok(None)
     }
 
@@ -3532,7 +3536,7 @@ impl<E: StepEngine> ServedModel<E> {
         if shortfall.is_none()
             && positions > 0
             && before == 0
-            && self.seats.promised_past_the_card(seat)
+            && self.stages_its_prompt(seat)
             && (positions as usize).saturating_sub(self.seats.held(seat)) >= STAGED_PROMPT_ROWS
         {
             self.staging_prompts.insert(seat);
@@ -4900,6 +4904,17 @@ impl<E: StepEngine> ServedModel<E> {
             if reach <= first + 1 {
                 self.staging_prompts.remove(&seat);
             }
+        }
+        // **a word of decode rows alone gives the pass scratch's spare back where a seat's row maps a store slot**: no
+        // prompt run of this word takes it again, and the fill ahead backs the extents the decoding seats' stored blocks
+        // come back to (Qwen4-35B-A3B's 32K on one 3090 decoded 100 t/s reading 1,536 stored blocks in place beside the
+        // 726 MB spare, where 126.7 without the store). A prompt's words between its runs keep it, so no run maps it again
+        if !runs.is_empty()
+            && runs.iter().all(|&(_, first, reach)| reach <= first + 1)
+            && self.pass_scratch_spare_bytes() > 0
+            && self.seats.rows_in_the_store()
+        {
+            self.give_back_pass_scratch(false)?;
         }
         if self.seats.card_spills() {
             return self.admit_room(runs);
@@ -6330,6 +6345,12 @@ mod tests {
         /// **A pass scratch past a floor** (`None`: whole step buffers): its tails' bytes a row past the floor, the room
         /// `P` or the card leaves them, and the rows mapped; a pass wider than the rows mapped is the engine's error.
         scratch: Option<FakeScratch>,
+        /// **The words its pass scratch states whatever the pool offers, and its chunk runs joined into wide passes**
+        /// (the Stream engine's road; empty: neither), and the pieces of each wide pass it ran.
+        wide_words: Vec<usize>,
+        wide_passes: Vec<Vec<usize>>,
+        /// Its attention reads the store's blocks where they lie, so it makes no streaming ring (the Stream engine's).
+        reads_in_place: bool,
         /// **The staging windows' bytes** (zero: none), whether they are mapped, and how many times they were mapped.
         staging_bytes: u64,
         staging_mapped: bool,
@@ -6813,6 +6834,11 @@ mod tests {
             words: &[usize],
         ) -> Option<tenta_pool_runtime::PassScratchWords> {
             let scratch = self.scratch?;
+            let words = if self.wide_words.is_empty() {
+                words
+            } else {
+                &self.wide_words
+            };
             Some(tenta_pool_runtime::PassScratchWords::new(
                 scratch.floor,
                 words.iter().map(|&word| {
@@ -6834,12 +6860,45 @@ mod tests {
             })
         }
 
+        fn reads_its_store_in_place(&self) -> bool {
+            self.reads_in_place
+        }
+
+        fn wide_pass_rows(&self) -> Option<usize> {
+            if self.wide_words.is_empty() {
+                return None;
+            }
+            self.scratch.map(|scratch| scratch.mapped_rows)
+        }
+
+        fn step_wide(
+            &mut self,
+            rows: &[StepRow],
+            pieces: &[usize],
+            _headless: bool,
+        ) -> Result<(), EngineError> {
+            self.wide_passes.push(pieces.to_vec());
+            self.step(rows, rows.len())
+        }
+
+        // over scripted arenas the scratch's tails are grants of the pool's account, as the engine's are
         fn map_pass_scratch(&mut self, rows: usize) -> Result<bool, EngineError> {
+            let mapped = StepEngine::pass_scratch_mapped(self);
+            let account = self.pool_arenas.as_ref().and(self.account.as_deref());
             let Some(scratch) = self.scratch.as_mut() else {
                 return Ok(true);
             };
-            if scratch.per_row * rows.saturating_sub(scratch.floor) as u64 > scratch.room {
+            let bytes = scratch.per_row * rows.saturating_sub(scratch.floor) as u64;
+            if bytes > scratch.room {
                 return Ok(false);
+            }
+            if let Some(account) = account
+                && bytes > mapped
+            {
+                let Ok(grant) = account.request(bytes - mapped) else {
+                    return Ok(false);
+                };
+                account.mapped(grant);
             }
             scratch.mapped_rows = scratch.mapped_rows.max(rows);
             Ok(true)
@@ -6849,6 +6908,12 @@ mod tests {
             let freed = StepEngine::pass_scratch_mapped(self);
             if let Some(scratch) = self.scratch.as_mut() {
                 scratch.mapped_rows = scratch.floor;
+            }
+            if freed > 0
+                && self.pool_arenas.is_some()
+                && let Some(account) = self.account.as_deref()
+            {
+                account.unmapped(freed);
             }
             Ok(freed)
         }
@@ -9480,6 +9545,82 @@ mod tests {
         );
     }
 
+    /// **A spill of a seat's oldest blocks moves their indexer lanes too** (the `Stream` engine's host store, role 19): over
+    /// a pool whose arenas are a layer's keys and values and, past them, a lane of no extent (mapped whole, a thirty-second
+    /// of a side's block), `spill_seat` copies each of seat 0's 4 oldest blocks in every arena, the lane's bytes into the
+    /// lane's store slots beside its keys' and values', each copy at its own arena's block bytes. **Mutation.** Leave the
+    /// lane arenas out of a move's copies, or copy a lane at a side's bytes: this fails.
+    #[test]
+    fn a_spill_of_a_seats_oldest_blocks_moves_their_lanes_too() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let mut served = served_with_blocks(2, 12, 16, 8);
+        let block = served.seats().block_bytes();
+        let (side, lane) = (block / 2, block / 64);
+        served.engine.pool_arenas = Some(
+            pool_views::scripted::ScriptedArenas::new(1, 4, 12, side, None)
+                .with_lanes(1, lane)
+                .with_store(12, 12),
+        );
+        served.engine.ledger = Some(ledger.clone());
+        served.engine.ring_bytes = block;
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 1,
+        };
+        served.add_store(12, rule).expect("a store");
+        served
+            .hold_under_budget(15 * block, None)
+            .expect("a budget");
+        let row = served.row_bytes();
+        assert_eq!(served.reserve_seat(0, 8 * 16).expect("asked").granted, 1);
+        served
+            .execute_payload(true, &payload(0, 0, &tokens(128)), row)
+            .expect("seat 0's prompt");
+        assert_eq!(served.reserve_seat(0, 0).expect("given back").granted, 1);
+        assert_eq!(served.spill_seat(0, 4), Ok(4));
+        let seat0 = served.seats().blocks_of(0, 8).expect("seat 0");
+        assert!(seat0[..4].iter().all(|id| *id >= 12), "{seat0:?}");
+        let arenas = arenas_of(&served);
+        assert_eq!(arenas.geometry.len(), 3, "keys, values and a lane");
+        for (arena, bytes) in [(0_u32, side), (1, side), (2, lane)] {
+            let stored: Vec<(u32, u64)> = arenas
+                .copies
+                .iter()
+                .filter_map(|copy| match (copy.src, copy.dst) {
+                    (
+                        tenta_pool_runtime::Loc::Block {
+                            arena: from,
+                            block: card,
+                            ..
+                        },
+                        tenta_pool_runtime::Loc::Block {
+                            arena: to, block, ..
+                        },
+                    ) if from == tenta_pool_runtime::ArenaId(arena)
+                        && to == tenta_pool_runtime::ArenaId(arena)
+                        && block >= 12 =>
+                    {
+                        assert!(card < 12, "a spill copies a card block");
+                        Some((block, copy.bytes))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let moved: u64 = stored.iter().map(|(_, copied)| copied).sum();
+            assert_eq!(
+                moved,
+                4 * bytes,
+                "arena {arena}: four blocks at its own bytes"
+            );
+            assert!(
+                stored
+                    .iter()
+                    .all(|(id, copied)| seat0[..4].contains(id) && copied % bytes == 0),
+                "arena {arena}: {stored:?}"
+            );
+        }
+    }
+
     /// **A spill the card forces past what the budget allows stands**: the budget backs seat 1's 2 blocks, the card refuses
     /// the map, and the room road spills seat 0's 2 oldest into the store reserved at start, so the copies have their places
     /// and the step stands.
@@ -11118,6 +11259,177 @@ mod tests {
             assert_eq!(stored, spilled, "a word writing from {from}");
             assert_eq!(served.engine.staging_mapped, from == 128);
         }
+    }
+
+    /// **A model with the Stream engine's road over a host store** (the room-policy cells' fake): `seats` seats of a
+    /// `window`-block window over a card of `card` blocks, `P` of `p` blocks, a store of `slots` slots under the widest
+    /// word's keep tail (64 rows over a floor of 16: five blocks), and a pass scratch of words 32 and 64 whose 64-row
+    /// word takes three blocks' bytes of `P`; its attention reads the store in place (no ring).
+    fn wide_served_with_store(
+        ledger: &tenta_cache::device_ledger::DeviceLedger,
+        (seats, card, window): (usize, usize, usize),
+        p: usize,
+        slots: usize,
+    ) -> ServedModel<FakeEngine> {
+        let block = served_with_blocks(seats, card, 16, window)
+            .seats()
+            .block_bytes();
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 5,
+            quantum: 1,
+        };
+        let mut served = served_with_store_on_one_budget(
+            ledger,
+            (seats, card, window),
+            p as u64 * block,
+            (slots, rule),
+        );
+        served.engine.ring_bytes = 0;
+        assert_eq!(block % 16, 0, "three blocks are 48 rows' bytes");
+        served.engine.scratch = Some(FakeScratch {
+            floor: 16,
+            per_row: block / 16,
+            room: u64::MAX,
+            mapped_rows: 16,
+        });
+        served.engine.wide_words = vec![32, 64];
+        served.engine.reads_in_place = true;
+        served.open_pass_scratch();
+        served
+    }
+
+    /// The chunks of 16 rows of seat `slot`'s prompt from `first` through `end`, the last deciding.
+    fn run_chunks(slot: u32, first: usize, end: usize) -> Vec<PrefillChunkIn> {
+        (first..end)
+            .step_by(16)
+            .map(|at| PrefillChunkIn {
+                slot,
+                decides: at + 16 >= end,
+                decode_row: false,
+                first: at as u64,
+                tokens: vec![(at % 8) as u32; 16.min(end - at)],
+                prompt_end: end as u64,
+            })
+            .collect()
+    }
+
+    /// **A lone prompt past the card takes the widest word by spilling its own oldest blocks** (cell (a) of the Stream
+    /// engine's room policy: Qwen4-35B-A3B's 32K prompt at the default start on one 3090, `P` about 1.0 GB, the 2,048-row
+    /// word's scratch 726 MB, a promise of 2,100 blocks of 327,680 bytes). Scaled: a card of 16 blocks, `P` of 12, a store
+    /// of 32 slots, the 64-row word's scratch three blocks' bytes, the keep tail five blocks. Seat 0, promised 512
+    /// positions, writes its first 160 one floor pass a block, so its ten blocks leave the budget short of the scratch;
+    /// then one chunk run of the other 352 in chunks of 16.
+    ///
+    /// **Held:** the run answers every chunk; its passes are five of 64 rows and one of 32 (four pieces each, then two),
+    /// every one wide (the fake's step refuses a pass wider than the rows mapped, so the scratch was held through the run,
+    /// never revoked); the run ends the prompt with the seat's oldest blocks stored, so the scratch goes back to the floor's
+    /// word after it (the fill ahead's room); the seat's history is every position in
+    /// order; every block of its window its own; its oldest blocks are in the store and its newest, the keep tail at least,
+    /// on the card.
+    ///
+    /// **Mutation caught:** the records' road not asked for a run's scratch (`scratch_room_for` without `run`: the run
+    /// falls to its chunks' own floor passes, no wide pass), or a pass that makes no room of its own (`joined_run`'s
+    /// `prepare_pass` per pass: the passes after the first write past the blocks mapped).
+    #[test]
+    fn a_lone_prompt_past_the_card_takes_the_widest_word_by_spilling_its_own_oldest() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let mut served = wide_served_with_store(&ledger, (1, 16, 32), 12, 32);
+        assert!(served.seats().in_extents() && served.seats().card_spills());
+        assert_eq!(served.reserve_seat(0, 512).expect("asked").granted, 1);
+        let row = served.row_bytes();
+        for at in (0..160).step_by(16) {
+            served.settle_flight();
+            served
+                .prefill(0, at as u64, &[1; 16], row)
+                .expect("a floor pass");
+        }
+        assert_eq!(served.engine.pass_scratch_mapped(), 0, "no scratch yet");
+        let block = served.seats().block_bytes();
+        assert!(
+            tenta_pool_runtime::budget_free(served.account()) < 3 * block,
+            "the budget lacks the widest word's scratch"
+        );
+        let chunks = run_chunks(0, 160, 512);
+        let mut deciding = vec![0.0_f32; served.vocabulary];
+        served.settle_flight();
+        let (completed, stopped) =
+            served.prefill_chunk_run(&chunks, &mut [deciding.as_mut_slice()]);
+        assert!(stopped.is_none(), "the run answers OK: {stopped:?}");
+        assert_eq!(completed as usize, chunks.len());
+        let mut passes = vec![vec![16; 4]; 5];
+        passes.push(vec![16; 2]);
+        assert_eq!(
+            served.engine.wide_passes, passes,
+            "every pass at the widest word"
+        );
+        assert_eq!(
+            served.engine.scratch.map(|scratch| scratch.mapped_rows),
+            Some(16),
+            "a run that ends its prompt beside its stored blocks gives the spare back to the floor's word"
+        );
+        assert_eq!(served.engine.history.borrow()[0].len(), 512);
+        let base = served.seats().store_base().expect("a store");
+        let blocks = served.seats().blocks_of(0, 32).expect("the seat's blocks");
+        let stored = blocks.iter().take_while(|id| **id >= base).count();
+        let distinct: std::collections::BTreeSet<u32> = blocks.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            32,
+            "a block of its own a block of the window: {blocks:?}"
+        );
+        assert!(
+            stored > 0 && stored <= 27 && blocks[stored..].iter().all(|id| *id < base),
+            "the oldest in the store, the newest (the keep tail at least) on the card: {blocks:?}"
+        );
+    }
+
+    /// **Eight seats are promised over card and store, the scratch's spare given back for them, and their prompts written
+    /// in packed words** (cell (b) of the Stream engine's room policy: eight own 8K clients of Qwen4-35B-A3B on one 3090,
+    /// each promise counting the store and holding only its keep tail on the card). Scaled: a card of 48 blocks, `P` of 48
+    /// blocks' bytes (ten extents backed at the fake's charge), a store of 256 slots, a keep tail of five blocks; the 64-row
+    /// scratch mapped and released (the spare, three blocks). Eight seats each promised 32 blocks (256 against `P`'s 40):
+    /// every one granted, their eight keep tails (40 blocks) taking the spare's room (with the spare kept, `P` would have
+    /// to be 51 blocks' bytes). Then eight packed prompt words of one 16-row chunk a seat.
+    ///
+    /// **Held:** every promise granted; the spare given back; every word answered with every seat's rows in order; the
+    /// store holding blocks once the card is passed.
+    ///
+    /// **Mutation caught:** a promise counted against the card alone (the fifth seat short), or the spare kept beside
+    /// the promises (the eighth seat short).
+    #[test]
+    fn eight_seats_are_promised_over_card_and_store_and_written_packed() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let mut served = wide_served_with_store(&ledger, (8, 48, 32), 48, 256);
+        assert!(served.take_run_scratch(64, &[], 0).expect("the road"));
+        served.give_run_scratch().expect("released");
+        let block = served.seats().block_bytes();
+        assert_eq!(served.pass_scratch_spare_bytes(), 3 * block, "the spare");
+        for seat in 0..8_u32 {
+            let seated = served.reserve_seat(seat, 512).expect("asked");
+            assert_eq!(
+                seated.granted, 1,
+                "seat {seat} promised over card and store"
+            );
+        }
+        assert_eq!(served.pass_scratch_spare_bytes(), 0, "the spare given back");
+        let mut rows: Vec<Vec<f32>> = vec![vec![0.0_f32; served.vocabulary]; 8];
+        for at in (0..128).step_by(16) {
+            served.settle_flight();
+            let chunks: Vec<PrefillChunkIn> = (0..8)
+                .map(|slot| chunk_of(slot, true, at, 16, slot))
+                .collect();
+            let mut into: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            served
+                .prefill_rows(&chunks, &mut into)
+                .expect("a packed word");
+        }
+        for seat in 0..8 {
+            assert_eq!(served.engine.history.borrow()[seat].len(), 128);
+        }
+        assert!(
+            served.seats().shared().table.store_held() > 0,
+            "the prompts passed the card"
+        );
     }
 
     /// **A seat promised past the card after an attached prefix maps the staging windows, and a short turn maps none**

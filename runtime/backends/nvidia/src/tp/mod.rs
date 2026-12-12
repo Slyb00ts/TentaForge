@@ -3298,6 +3298,7 @@ mod tests {
                     part_rows,
                     kv_e4m3: false,
                     stage_slots: 0,
+                    lane_bytes: 0,
                     spill_set_blocks: 0,
                 }),
                 cards[rank].info().integrated,
@@ -4085,6 +4086,7 @@ mod tests {
                 kv_e4m3,
                 stage_slots: 0,
                 spill_set_blocks: 0,
+                lane_bytes: 0,
             }),
             card.info().integrated,
         )

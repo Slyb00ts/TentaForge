@@ -2961,6 +2961,7 @@ impl DenseEngine {
                     .unwrap_or(crate::engine::pass_attention::NO_TIER),
             }),
             select: None,
+            store: None,
         }
         .pass(k_pool, v_pool, None, staged.as_ref())?;
         // an `f32` program's output product reads the attention's rows as they are

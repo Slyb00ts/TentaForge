@@ -2117,27 +2117,30 @@ pub struct EngineShape {
 
 /// **The registered host bytes of the streamed key/value store** of `attention_layers` layers whose pool holds
 /// `streamed_blocks` blocks past its resident prefix, a block of one layer `block_bytes_per_layer` bytes of keys and
-/// values together (f16, or E4M3 rows with their scales): the keys and values of every attention layer's streamed blocks
-/// and one spare block.
+/// values together (f16, or E4M3 rows with their scales) and `lane_bytes_per_layer` of the layer's lane past them (the
+/// `Stream` engine's indexer lane, which a spilled block takes with it; zero for every other engine): the keys, values and
+/// lanes of every attention layer's streamed blocks and one spare block.
 #[must_use]
 pub(crate) const fn streamed_store_bytes(
     attention_layers: usize,
-    block_bytes_per_layer: u64,
+    (block_bytes_per_layer, lane_bytes_per_layer): (u64, u64),
     streamed_blocks: u64,
 ) -> u64 {
     kv_stream::host_store_bytes(
         attention_layers,
         streamed_blocks as usize,
         (block_bytes_per_layer / 2) as usize,
+        (attention_layers, lane_bytes_per_layer as usize),
     )
 }
 
 /// **The registrations of [`streamed_store_bytes`], one entry a piece**: the store's chunks and its spare block, as
-/// the engine registers them ([`kv_stream::host_store_pieces`]; `mapped` a store read in place, Gemma 4's).
+/// the engine registers them ([`kv_stream::host_store_pieces`]; `mapped` a store read in place, Gemma 4's and the
+/// `Stream` engine's).
 #[must_use]
 pub(crate) fn streamed_store_pieces(
     attention_layers: usize,
-    block_bytes_per_layer: u64,
+    (block_bytes_per_layer, lane_bytes_per_layer): (u64, u64),
     streamed_blocks: u64,
     mapped: bool,
 ) -> Vec<u64> {
@@ -2145,6 +2148,7 @@ pub(crate) fn streamed_store_pieces(
         attention_layers,
         streamed_blocks as usize,
         (block_bytes_per_layer / 2) as usize,
+        (attention_layers, lane_bytes_per_layer as usize),
         mapped,
     )
 }
@@ -6753,7 +6757,10 @@ impl Engine {
             attention_of(&self.card, &self.shape, &self.limits),
             self.kernels.flash_decode.is_some(),
             (total_blocks, attention_layers),
-            (pool_block_bytes_of(&self.shape, self.kv_e4m3) / 2) as usize,
+            (
+                (pool_block_bytes_of(&self.shape, self.kv_e4m3) / 2) as usize,
+                (0, 0),
+            ),
             (ring_slots, part_rows),
             (rings_now, false),
         )?;
@@ -6980,7 +6987,7 @@ impl Engine {
             .count();
         streamed_store_bytes(
             attention_layers,
-            self.pool_block_bytes_per_layer(),
+            (self.pool_block_bytes_per_layer(), 0),
             self.limits
                 .pool_blocks
                 .saturating_sub(resident_blocks as usize) as u64,
@@ -9375,6 +9382,7 @@ impl Engine {
                                     scale: 1.0 / (head_dim as f32).sqrt(),
                                     place: None,
                                     select: None,
+                                    store: None,
                                 }
                                 .pass(k_pool, v_pool, ring, None)?;
                             } else {

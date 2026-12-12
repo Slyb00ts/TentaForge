@@ -14,6 +14,7 @@ use crate::emitter::kernels::{
     stream_ngram, stream_qsa, stream_residual, stream_routed,
 };
 use crate::engine::pass_attention::PassAttention;
+use crate::engine::staged_reads::StagedLayer;
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, DeltaChunkInputs, EngineError, StepRow, f, fail, launch_delta_group,
 };
@@ -22,6 +23,11 @@ use super::{
     Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, SLICED_DECODE_ROWS, StreamMatrix,
     StreamMixer,
 };
+
+/// The passes that staged their seat's stored history (the store card tests' proof that the staged road was taken).
+#[cfg(test)]
+pub(crate) static STAGED_PASSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The refusal of a step row the host staged no side rows for (ABI 78).
 pub(crate) const NO_SIDE_ROWS: &str =
@@ -107,7 +113,7 @@ impl NvidiaStreamEngine {
         pieces: Option<&[usize]>,
         how: RoutedStreamPass,
     ) -> R<()> {
-        let shape = self.put_pass(rows, per_seat, pieces, how)?;
+        let shape = self.put_pass(rows, per_seat, pieces, how, true)?;
         self.run_put(rows, &shape, how.head)
     }
 
@@ -130,7 +136,8 @@ impl NvidiaStreamEngine {
         self.drafter_follow(rows, false)
     }
 
-    /// **A pass admitted and its rows written** (the first half of [`Self::pass_in`]): everything admitted before any
+    /// **A pass admitted and its rows written** (the first half of [`Self::pass_in`]); `stage` where a lone prompt pass may
+    /// stage its stored history ([`Self::plan_staged_pass`]; a cut's passes and a chained round's never do): everything admitted before any
     /// effect (seats, positions, the dense attention's reach, the prompt rule's group origin, the table, the staged side
     /// rows, the pages by count), then the seats' pages taken, the host's rows, the seat arrays and the table written, and
     /// the drafter's waiting appends queued. A prompt pass cut at a layer's end that walks one of the pass's seats is
@@ -145,6 +152,7 @@ impl NvidiaStreamEngine {
         per_seat: usize,
         pieces: Option<&[usize]>,
         how: RoutedStreamPass,
+        stage: bool,
     ) -> R<PassShape> {
         let m = rows.len();
         if m == 0 {
@@ -252,18 +260,7 @@ impl NvidiaStreamEngine {
                 )));
             }
         }
-        // every block a row reaches is the pool's
-        let pool = self.limits.pool_blocks as u32;
-        for row in rows {
-            let table = &self.tables[row.slot as usize * self.limits.max_blocks..];
-            let blocks = (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1;
-            if let Some(block) = table[..blocks].iter().find(|block| **block >= pool) {
-                return Err(EngineError(format!(
-                    "seat {} names block {block} past the pool's {pool}",
-                    row.slot
-                )));
-            }
-        }
+        self.admit_blocks(rows)?;
         // the host's n-gram rows of every row, in the pass's order (ABI 78): looked up now, nothing taken on a miss; a
         // chained round behind one in flight takes them at its stage (ABI 79, `stream::chain`)
         let table_bytes = if self.behind_rows.get() {
@@ -333,12 +330,17 @@ impl NvidiaStreamEngine {
             .map(|piece| (piece.seats * piece.per) as usize)
             .max()
             .unwrap_or(m);
-        self.put_table(&rows[..table_rows], table_blocks)?;
+        let staged = self.plan_staged_pass(rows, seats, per_seat, stage)?;
+        match &staged {
+            Some(row) => self.put(&self.buffers.table, &row.repeat(table_rows))?,
+            None => self.put_table(&rows[..table_rows], table_blocks)?,
+        }
         let shape = PassShape {
             m: m as u32,
             seats: seats as u32,
             per: per_seat as u32,
             prompt,
+            staged: staged.is_some().then(|| StagedFor::of(&rows[0])),
             table_blocks: table_blocks as u32,
             index_reach: decode
                 .then(|| table_blocks as u32 * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
@@ -349,6 +351,120 @@ impl NvidiaStreamEngine {
         // of a pass that is not a prompt's
         self.drafter_before_pass(rows, prompt)?;
         Ok(shape)
+    }
+
+    /// **Admits the blocks a pass's `rows` reach**, before any effect: every block a row reads lies on the card or in the
+    /// host store, and the block a row writes (its own position's: its key and value, and the indexer key it closes) on
+    /// the card (the spill rule keeps a seat's newest blocks there). A lone prompt's pass stages its stored history
+    /// ([`Self::plan_staged_pass`]); every other pass reads its stored blocks where they lie.
+    ///
+    /// # Errors
+    /// The first row past them, by name.
+    pub(super) fn admit_blocks<'r>(&self, rows: impl IntoIterator<Item = &'r StepRow>) -> R<()> {
+        let pool = self.limits.pool_blocks as u32;
+        let stored = pool.saturating_add(u32::try_from(self.kv.store_slots()).unwrap_or(u32::MAX));
+        for row in rows {
+            let table = &self.tables[row.slot as usize * self.limits.max_blocks..];
+            let blocks = (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1;
+            if let Some(block) = table[..blocks].iter().find(|block| **block >= stored) {
+                return Err(EngineError(format!(
+                    "seat {} names block {block} past the pool's {pool} and the store's {stored}",
+                    row.slot
+                )));
+            }
+            let written = table[blocks - 1];
+            if written >= pool {
+                return Err(EngineError(format!(
+                    "seat {} writes block {written}, a slot of the host store from {pool}: a pass writes on the card alone",
+                    row.slot
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// **Whether a lone seat's prompt `rows` stage its stored history** ([`Self::plan_staged_pass`]'s rule before any
+    /// plan): the staging windows are mapped and a block before the one the first row writes lies in the host store.
+    pub(super) fn stages_history(&self, rows: &[StepRow]) -> bool {
+        let Some(first) = rows.first().filter(|_| rows.len() > 1) else {
+            return false;
+        };
+        let pool = self.limits.pool_blocks as u32;
+        let at = first.slot as usize * self.limits.max_blocks;
+        let written_from = (first.position / CUDA_POOL_BLOCK_POSITIONS) as usize;
+        self.kv
+            .staged_windows()
+            .is_some_and(|windows| windows.mapped_bytes() > 0)
+            && self
+                .tables
+                .get(at..at + written_from)
+                .is_some_and(|history| history.iter().any(|block| *block >= pool))
+    }
+
+    /// **Plans a staged pass** (`engine::staged_reads`, `tenta_pool_runtime::staged_pass`): a lone seat's prompt pass of
+    /// several rows whose history (the blocks before the one its first row writes) holds a block of the host store, where the staging
+    /// windows are mapped, stages that history whole, one part in one window, so each QSA layer copies its stored blocks
+    /// (keys, values and indexer lanes) once and every piece of the layer reads them there; its table names each staged
+    /// block by its staging slot. Answers the staged table row (the pass's reach, every row of the pass the seat's), `None`
+    /// for every other pass, which reads its stored blocks where they lie: a packed prompt pass of several seats (a
+    /// window holds one seat's history), a pass of one row a seat (its one-row attention reads only the blocks its row
+    /// selects, once), a lone prompt whose windows `P` could not back, and a pass written with `stage` off (a cut's). Every
+    /// pass clears the plan before it, and the one it makes is keyed by its seat and first position
+    /// ([`NvidiaStreamEngine::staged_for`]).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn plan_staged_pass(
+        &mut self,
+        rows: &[StepRow],
+        seats: usize,
+        per_seat: usize,
+        stage: bool,
+    ) -> R<Option<Vec<u8>>> {
+        let pool = self.limits.pool_blocks as u32;
+        let max_blocks = self.limits.max_blocks;
+        let store_from = self.kv.read_in_place(0).map(|(_, _, from)| from);
+        self.staged_for = None;
+        let Some(windows) = self.kv.staged_windows_mut() else {
+            return Ok(None);
+        };
+        windows.clear();
+        let (Some(store_from), Some(first), Some(last)) = (store_from, rows.first(), rows.last())
+        else {
+            return Ok(None);
+        };
+        if !stage || seats != 1 || per_seat < 2 {
+            return Ok(None);
+        }
+        let at = first.slot as usize * max_blocks;
+        let written_from = (first.position / CUDA_POOL_BLOCK_POSITIONS) as usize;
+        let reached = ((last.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1).min(max_blocks);
+        let Some(entries) = self.tables.get(at..at + reached) else {
+            return Ok(None);
+        };
+        if !entries[..written_from.min(reached)]
+            .iter()
+            .any(|block| *block >= pool)
+        {
+            return Ok(None);
+        }
+        // the whole history is one split: every piece of the pass attends all of it
+        let history = (written_from as u32) * CUDA_POOL_BLOCK_POSITIONS;
+        if !windows.plan(
+            0,
+            (history, 1),
+            entries,
+            written_from,
+            (store_from, CUDA_POOL_BLOCK_POSITIONS),
+        ) {
+            return Ok(None);
+        }
+        windows.begin(&self.stream)?;
+        let upload = windows.table_upload().map(|(_, bytes)| bytes.to_vec());
+        self.staged_for = Some(StagedFor::of(first));
+        #[cfg(test)]
+        STAGED_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(upload)
     }
 
     /// **A pass's host rows written**: each row's embedding in every branch of the stream, the n-gram table's rows
@@ -1550,8 +1666,29 @@ impl NvidiaStreamEngine {
             ],
             s.m,
         )?;
+        // a staged pass's history: copied into its window once for the layer (behind the window's release by the layer
+        // before), read by every piece, released once the last piece's attention ran
+        let width = (e.kv_heads * e.head_dim) as usize * 2;
+        let staged = if let Some(planned) = s.staged {
+            staged_plan_holds(planned, self.staged_for)?;
+            let layer = self.kv.staged_layer((0, at), (width, width, 0));
+            if layer.is_none() {
+                return Err(EngineError(format!(
+                    "a staged pass's QSA layer {at} has no staged reads"
+                )));
+            }
+            layer
+        } else {
+            None
+        };
+        if let Some(layer) = &staged {
+            layer.stage(0, &self.stream)?;
+        }
         for piece in &s.pieces {
-            self.qsa_piece(qsa, s, piece, ik)?;
+            self.qsa_piece(qsa, s, piece, (ik, at), staged.as_ref())?;
+        }
+        if let Some(layer) = &staged {
+            layer.release(0, &self.stream)?;
         }
         let qd = e.q_heads * e.head_dim;
         self.quantise(Arg::Ptr(&b.attn_gated), &b.a_codes, &b.a_scale, qd, s.m)?;
@@ -1566,14 +1703,22 @@ impl NvidiaStreamEngine {
 
     /// **A QSA mixer over one piece of a pass**: its rows' keys and values written to the pool, the indexer's
     /// selection of its rows and their attention, each the launch its own pass makes (the seat table's rows from the
-    /// table's first, every row of a piece reading its own seat's).
+    /// table's first, every row of a piece reading its own seat's). `at` is the layer's ordinal among the QSA layers:
+    /// its blocks of the host store read in place (its keys', values' and lane's slots, `kv_stream::StoreLayout`) are
+    /// read where they lie, through the bases [`KvStreamSide::read_in_place`] and [`KvStreamSide::lane_in_place`]
+    /// answer, fixed for the store's life, so a recorded graph's arguments stay right; a staged pass's (`staged`) are
+    /// read out of the layer's staging window, through its bases (only the base moves: the same bits).
+    ///
+    /// [`KvStreamSide::read_in_place`]: crate::engine::kv_stream::KvStreamSide::read_in_place
+    /// [`KvStreamSide::lane_in_place`]: crate::engine::kv_stream::KvStreamSide::lane_in_place
     #[allow(clippy::too_many_lines)]
     fn qsa_piece(
         &self,
         qsa: &super::Qsa,
         s: &PassShape,
         piece: &Piece,
-        ik: &DeviceBuffer,
+        (ik, at): (&DeviceBuffer, usize),
+        staged: Option<&StagedLayer<'_>>,
     ) -> R<()> {
         let b = &self.buffers;
         let e = &self.shape.engine;
@@ -1627,7 +1772,15 @@ impl NvidiaStreamEngine {
             ],
             Some(&self.stream),
         )?;
-        let select_words = self.index(qsa, s, piece, ik)?;
+        // the staged lanes' base, or the store's lane region read in place (none: every entry over the lane)
+        let lanes = match staged {
+            Some(layer) => layer
+                .lanes()
+                .map(|base| (base, layer.tier().2))
+                .ok_or("a staged QSA layer without its lanes")?,
+            None => self.kv.lane_in_place(at).unwrap_or((0, u32::MAX)),
+        };
+        let select_words = self.index(qsa, s, piece, ik, lanes)?;
         PassAttention {
             stream: &self.stream,
             fd: &self.kernels.flash,
@@ -1652,6 +1805,13 @@ impl NvidiaStreamEngine {
             scale: 1.0 / (e.head_dim as f32).sqrt(),
             place: None,
             select: Some((&b.select, select_words)),
+            store: match staged {
+                Some(layer) => {
+                    let (keys, values, from, _) = layer.tier();
+                    Some((keys, values, from))
+                }
+                None => self.kv.read_in_place(at),
+            },
         }
         .pass(&qsa.k_pool, &qsa.v_pool, None, None)?;
         Ok(())
@@ -1661,8 +1821,17 @@ impl NvidiaStreamEngine {
     /// pooled keys of the blocks the piece closes, the seats' open blocks kept in their rings, every visible block's score
     /// and each row's selection in `select`, whose words a row it answers. At every length: below 2,051 positions every
     /// block is selected, so the attention is the dense one's, and a row's selection is its own alone or in a batch.
+    /// A block of the host store is scored from its slot's lane, read in place or staged (`(lanes_tier, tier_from)`: the
+    /// lanes' base an entry at or past `tier_from` reads its slot over), the pool's bits.
     #[allow(clippy::too_many_lines)]
-    fn index(&self, qsa: &super::Qsa, s: &PassShape, piece: &Piece, ik: &DeviceBuffer) -> R<u32> {
+    fn index(
+        &self,
+        qsa: &super::Qsa,
+        s: &PassShape,
+        piece: &Piece,
+        ik: &DeviceBuffer,
+        (lanes_tier, tier_from): (u64, u32),
+    ) -> R<u32> {
         let b = &self.buffers;
         let st = Some(&self.stream);
         let shape = &self.shape;
@@ -1785,6 +1954,8 @@ impl NvidiaStreamEngine {
                         Arg::U32(per_here),
                         Arg::U32(max_blocks),
                         Arg::U32(score_stride),
+                        Arg::U64(lanes_tier),
+                        Arg::U32(tier_from),
                     ],
                     st,
                 )?;
@@ -1803,6 +1974,8 @@ impl NvidiaStreamEngine {
                         Arg::Ptr(&b.index_scores),
                         Arg::U32(max_blocks),
                         Arg::U32(score_stride),
+                        Arg::U64(lanes_tier),
+                        Arg::U32(tier_from),
                     ],
                     st,
                 )?;
@@ -2306,6 +2479,10 @@ pub(super) struct PassShape {
     seats: u32,
     per: u32,
     prompt: bool,
+    /// **The seat and first position whose stored history the pass stages** ([`NvidiaStreamEngine::plan_staged_pass`]),
+    /// `None` where it reads its stored blocks in place: its table names the staged blocks by their staging slots, read
+    /// through the windows' bases.
+    staged: Option<StagedFor>,
     /// The pass's table stride: the blocks its furthest row reaches (`b.table` holds each row's seat table cut to it), a
     /// decode pass's reach ([`super::graph::decode_reach`]).
     pub(super) table_blocks: u32,
@@ -2331,6 +2508,7 @@ impl PassShape {
             seats: m,
             per: 1,
             prompt: false,
+            staged: None,
             table_blocks: reach,
             index_reach: Some(reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
             pieces: vec![Piece {
@@ -2353,6 +2531,7 @@ impl PassShape {
             seats: m,
             per: 1,
             prompt: false,
+            staged: None,
             table_blocks: reach,
             index_reach: Some(reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
             pieces: vec![Piece {
@@ -2382,6 +2561,38 @@ impl Piece {
     const fn rows(&self) -> u32 {
         self.seats * self.per
     }
+}
+
+/// **The pass a staged plan is for**: its seat and its first row's position (a seat's later pass stages a longer history).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StagedFor {
+    slot: u32,
+    first: u32,
+}
+
+impl StagedFor {
+    const fn of(row: &StepRow) -> Self {
+        Self {
+            slot: row.slot,
+            first: row.position,
+        }
+    }
+}
+
+/// **Whether the staging windows' plan (`planned_now`) is the one a staged pass `planned`**: refused by name otherwise
+/// (a plan cleared by another pass, or another seat's or another pass's history), before the layer reads a window.
+///
+/// # Errors
+/// The mismatch, by name.
+fn staged_plan_holds(planned: StagedFor, planned_now: Option<StagedFor>) -> R<()> {
+    if planned_now == Some(planned) {
+        return Ok(());
+    }
+    Err(EngineError(format!(
+        "a staged pass of seat {} from position {} finds the staging windows planned for {planned_now:?}: a staged layer \
+         reads only its own pass's history",
+        planned.slot, planned.first
+    )))
 }
 
 /// `values` as little-endian words.
@@ -2458,5 +2669,35 @@ impl RunGroup {
             row += len;
         }
         groups
+    }
+}
+
+#[cfg(test)]
+mod staged_plan_tests {
+    use super::{StagedFor, StepRow, staged_plan_holds};
+
+    fn of(slot: u32, position: u32) -> StagedFor {
+        StagedFor::of(&StepRow {
+            slot,
+            token: 0,
+            position,
+        })
+    }
+
+    /// **A staged layer reads only its own pass's plan**: the plan its pass made holds; a plan cleared by a pass between
+    /// (a decode word between a cut's segments), another seat's plan and the same seat's plan for another pass are
+    /// refused by name before any window is read.
+    /// **Mutation.** Key the plan by the seat alone, or let a staged pass read whatever plan stands: this fails.
+    #[test]
+    fn a_staged_layer_reads_only_the_plan_its_own_pass_made() {
+        assert!(staged_plan_holds(of(3, 4096), Some(of(3, 4096))).is_ok());
+        for now in [None, Some(of(5, 4096)), Some(of(3, 4352))] {
+            let refused = staged_plan_holds(of(3, 4096), now).expect_err("a plan not its own");
+            assert!(
+                refused.0.contains("finds the staging windows planned for"),
+                "{now:?}: {}",
+                refused.0
+            );
+        }
     }
 }

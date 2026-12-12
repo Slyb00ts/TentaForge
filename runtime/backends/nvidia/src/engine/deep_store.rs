@@ -128,7 +128,9 @@ impl super::Engine {
             );
             return Ok(false);
         };
-        let block_bytes = vec![store.layout.block_bytes as u64; resolve.pools.len()];
+        let block_bytes = (0..resolve.pools.len())
+            .map(|arena| store.layout.arena_bytes(arena) as u64)
+            .collect();
         // the store's pinned chunks, shared with the places, which own them: a queue given up with a copy still
         // running on a hung disk is not joined at its drop, and its pages stay allocated until its thread lets go
         let places = StorePlaces::of(streaming.store_chunk_owners());
@@ -239,6 +241,9 @@ mod tests {
             slots: 8,
             chunk_slots: 8,
             block_bytes: BLOCK,
+            sides: 2,
+            lanes: 0,
+            lane_bytes: 0,
         };
         let mut chunk = vec![0_u8; 2 * 8 * BLOCK];
         let base = chunk.as_mut_ptr();

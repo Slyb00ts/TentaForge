@@ -38,7 +38,11 @@ pub(crate) const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
 /// selected builds an `fd` of [`selected_flash_decode`] holds (an `fd` loaded without them takes `None`): a row attends
 /// the positions its selection names and its tail ([`paged_flash_decode::paged_flash_decode_split_selected_f16`]), and a
 /// row whose selection names every complete block has the bits it has without one. A selection reads the layer's own
-/// pools whole: a streamed round or a windowed place is refused with it.
+/// pools whole: a streamed round or a windowed place is refused with it. `store`, where given, is the host store read in
+/// place beside the pools of a selected pass (the `Stream` engine's): the layer's keys' and values' bases in the store's
+/// one mapped chunk and its first id, a table entry at or past which names a store slot read over those bases by the
+/// selected decode and tile builds (`tier_k`, `tier_v`, `tier_from`), the bits the pool's; refused without a selection,
+/// with a streamed round and with a windowed place (whose store is [`WindowedPlace::store`]).
 #[derive(Clone, Copy)]
 pub(crate) struct PassAttention<'a> {
     pub(crate) stream: &'a Stream,
@@ -64,6 +68,7 @@ pub(crate) struct PassAttention<'a> {
     pub(crate) scale: f32,
     pub(crate) place: Option<WindowedPlace>,
     pub(crate) select: Option<(&'a DeviceBuffer, u32)>,
+    pub(crate) store: Option<(u64, u64, u32)>,
 }
 
 /// **The one-row tensor-core attention's kernels that read a selection** of each row's key blocks over an f16 pool of
@@ -157,15 +162,27 @@ pub(crate) struct WindowedPlace {
 }
 
 impl PassAttention<'_> {
-    /// **A selection reads the layer's own pools whole**: refused with a streamed round (`ring`) or a windowed place, before
-    /// any launch.
+    /// **A selection reads the layer's own pools whole, and the store beside them through its selected builds alone**:
+    /// a selection refused with a streamed round (`ring`) or a windowed place, and a store ([`Self::store`]) without a
+    /// selection, before any launch.
     fn selection_reach(&self, ring: Option<&kv_stream::LayerRing<'_>>) -> R<()> {
         if self.select.is_some() && (ring.is_some() || self.place.is_some()) {
             return Err(
                 "a selection of key blocks reads no streamed round and no windowed place".into(),
             );
         }
+        if self.store.is_some() && self.select.is_none() {
+            return Err(
+                "a store read beside the pools is read by the selected builds of a selected pass alone".into(),
+            );
+        }
         Ok(())
+    }
+
+    /// The store read beside the pools ([`Self::store`]) as the selected builds' `tier_k`, `tier_v`, `tier_from`;
+    /// [`NO_TIER`] without one.
+    fn pools_store(&self) -> (u64, u64, u32) {
+        self.store.unwrap_or(NO_TIER)
     }
 
     /// The rows `[from, from + count)` of the selection, with its words a row, as a launch's arguments (none without
@@ -519,7 +536,7 @@ impl PassAttention<'_> {
                         Some([keys, values]) => {
                             (Arg::View(keys), Arg::View(values), self.place_store())
                         }
-                        None => (Arg::Ptr(k_pool), Arg::Ptr(v_pool), NO_TIER),
+                        None => (Arg::Ptr(k_pool), Arg::Ptr(v_pool), self.pools_store()),
                     };
                     span(pools, (&table_d, max_blocks), (first_row, rows), 0, grid)?;
                 }
@@ -1003,9 +1020,16 @@ impl PassAttention<'_> {
                                 Arg::U32(fc.walk),
                                 Arg::U32(fc.walkers),
                             ];
-                            // the selection's rows are the pass's, as the lengths' are
+                            // the selection's rows are the pass's, as the lengths' are, then the store beside the pools
                             if let Some((select, words)) = self.select {
-                                args.extend([Arg::Ptr(select), Arg::U32(words)]);
+                                let (keys, values, from) = self.pools_store();
+                                args.extend([
+                                    Arg::Ptr(select),
+                                    Arg::U32(words),
+                                    Arg::U64(keys),
+                                    Arg::U64(values),
+                                    Arg::U32(from),
+                                ]);
                             }
                             args.extend(self.prompt_tail(tier, first_split_of_run));
                             tiles.launch(

@@ -869,6 +869,12 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             .is_some_and(|profile| profile.name == NVIDIA_GEMMA4_PROFILE)
     }
 
+    /// Whether the load's profile is the gated-residual routed family's ([`NVIDIA_STREAM_PROFILE`]), the `Stream` engine's.
+    pub(crate) fn runs_stream(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| profile.name == NVIDIA_STREAM_PROFILE)
+    }
+
     /// Whether the load's profile runs on the dense decoder ([`NVIDIA_DENSE_PROFILE_NAME`]).
     pub(crate) fn runs_dense(&self) -> bool {
         self.profile

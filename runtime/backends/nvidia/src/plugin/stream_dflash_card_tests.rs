@@ -17,7 +17,7 @@ use tenta_device::plugin::repr::{BatchedStepRepr, SideRowKey};
 use tenta_pool_runtime::side_rows::NgramSideRows;
 
 /// RadixArk's drafter, read through the catalogue's pins from the test models' drafter cache.
-fn qwen4_drafter() -> Option<tenta_serving::dflash::DFlashImage> {
+pub(super) fn qwen4_drafter() -> Option<tenta_serving::dflash::DFlashImage> {
     use tenta_serving::dflash::{CATALOGUE, SERVING_QWEN4_DFLASH, drafter_by_id, load_pinned};
     let entry = drafter_by_id(CATALOGUE, SERVING_QWEN4_DFLASH).expect("the entry");
     let directory = tenta_test_models::path(&format!("drafter-cache/{}", entry.id));
@@ -168,7 +168,7 @@ fn a_stream_draft_is_its_seats_own_alone_batched_after_a_chunk_run_and_a_graph()
     let split: usize = a.iter().sum();
     const DECODED: usize = 3;
     let Some((alone, batched, chained)) =
-        with_sealed_qwen4(4_096, 3, |served, model, vocabulary| {
+        with_sealed_qwen4((4_096, 3, 0), |served, model, vocabulary| {
             let mut side = tenta_serving::side_rows::side_rows_of(model)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
@@ -334,7 +334,7 @@ fn the_stream_drafter_accepts_the_greedy_dumps_as_the_reference_does() {
         skipped!("the reference's dumps are not here");
         return;
     }
-    let Some(results) = with_sealed_qwen4(4_096, dumps.len() as u64, |served, model, _| {
+    let Some(results) = with_sealed_qwen4((4_096, dumps.len() as u64, 0), |served, model, _| {
         let mut side = tenta_serving::side_rows::side_rows_of(model)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");

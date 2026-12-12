@@ -361,7 +361,6 @@ impl NvidiaStreamEngine {
             })
             .collect();
         let positions = (self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize) as u32;
-        let pool = self.limits.pool_blocks as u32;
         for row in &rows {
             if row.position >= positions || row.token >= self.shape.engine.vocabulary {
                 return Err(EngineError(format!(
@@ -369,15 +368,8 @@ impl NvidiaStreamEngine {
                     row.slot, row.position, row.token
                 )));
             }
-            let table = &self.tables[row.slot as usize * self.limits.max_blocks..];
-            let blocks = (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1;
-            if let Some(block) = table[..blocks].iter().find(|block| **block >= pool) {
-                return Err(EngineError(format!(
-                    "seat {} names block {block} past the pool's {pool}",
-                    row.slot
-                )));
-            }
         }
+        self.admit_blocks(&rows)?;
         let table_bytes = self.side_rows_of(&rows)?;
         let seats: Vec<usize> = runs.iter().map(|run| run.slot as usize).collect();
         if self.pages_missing(&seats) > self.free_pages() || new_shadows > self.free_shadows() {

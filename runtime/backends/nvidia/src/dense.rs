@@ -2313,7 +2313,7 @@ impl DenseEngine {
             dense_attention(&self.card, &self.program, &self.limits),
             in_place || self.one_row_attention().is_some(),
             (total_blocks, self.pools.len()),
-            arena_block_bytes,
+            (arena_block_bytes, (0, 0)),
             if in_place {
                 (0, 0)
             } else {
@@ -2380,9 +2380,13 @@ impl DenseEngine {
                 (
                     split / CUDA_POOL_BLOCK_POSITIONS,
                     slot_bytes,
+                    0,
                     self.limits.max_blocks,
                 ),
-                (records_bytes, shape),
+                (
+                    records_bytes,
+                    crate::engine::staged_reads::StagedParts::Splits(shape),
+                ),
                 self.ledger.as_ref(),
             )?;
         }
@@ -3941,6 +3945,7 @@ impl DenseEngine {
                             scale: 1.0 / (head_dim as f32).sqrt(),
                             place: None,
                             select: None,
+                            store: None,
                         }
                         .pass(k_pool, v_pool, ring, None)?;
                     } else {

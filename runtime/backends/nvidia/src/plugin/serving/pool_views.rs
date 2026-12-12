@@ -1042,6 +1042,29 @@ pub(crate) mod scripted {
             self
         }
 
+        /// **`lanes` lanes of `lane_bytes` a block past the keys and values** (the `Stream` engine's indexer lanes): arenas
+        /// of no extent (mapped whole, never an extent at a time) whose blocks a move copies with every other arena's.
+        pub(crate) fn with_lanes(mut self, lanes: usize, lane_bytes: u64) -> Self {
+            let sides = self.geometry.len();
+            for lane in 0..lanes {
+                let Some(first) = self.geometry.first().copied() else {
+                    break;
+                };
+                self.geometry.push(ArenaGeometry {
+                    kind: ArenaKind::Key {
+                        layer: u32::try_from(lane).unwrap_or(u32::MAX),
+                    },
+                    base: DeviceAddr(((sides + lane) as u64 + 1) << 32),
+                    block_bytes: lane_bytes,
+                    extent_bytes: 0,
+                    scratch_block: None,
+                    ..first
+                });
+                self.mapped.push(BTreeSet::new());
+            }
+            self
+        }
+
         /// The host address of store id `id` in `arena`: a range of its own past every card arena's.
         fn store_address(&self, arena: ArenaId, id: u32) -> Option<DeviceAddr> {
             let (base, slots) = self.store?;
@@ -1200,8 +1223,10 @@ pub(crate) mod scripted {
             }
             let extent_blocks =
                 u32::try_from(geometry.extent_bytes / geometry.block_bytes.max(1)).unwrap_or(1);
-            let mapped = (first..first.saturating_add(count))
-                .all(|block| self.mapped[arena.0 as usize].contains(&(block / extent_blocks)));
+            // an arena of no extent (a lane) is mapped whole
+            let mapped = extent_blocks == 0
+                || (first..first.saturating_add(count))
+                    .all(|block| self.mapped[arena.0 as usize].contains(&(block / extent_blocks)));
             if count == 0 || !mapped {
                 return Vec::new();
             }

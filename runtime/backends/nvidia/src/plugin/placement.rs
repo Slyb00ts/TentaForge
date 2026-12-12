@@ -90,6 +90,11 @@ struct WidePass {
     card_fraction: u64,
     /// The fraction a rank of a tensor group may add: a rank holds a share of the weights, so the same bytes cost it fewer slots.
     group_card_fraction: u64,
+    /// **The rows one packed call of the Stream engine carries on one card** (`qwen4-exp`, zero none): the call's chunks
+    /// run in the engine's own passes (a chunk wider than its floor passes alone, staged where its history lies in the
+    /// store), so the call adds nothing to the working set and its blocks are `P`'s with the store below; packing only
+    /// lets the host carry every waiting prompt forward in one call instead of one prompt to its end at a time.
+    stream_call_rows: u64,
 }
 
 impl WidePass {
@@ -108,11 +113,18 @@ impl WidePass {
 /// admits the 0.8B (213 MB more working set) and holds the 4B (486 MB: 8 clients prefill +8.6 %, first-token p50 +27 %; 32 clients
 /// prefill -2.9 %, p50 +17 %, two rounds) and the 27B (986 MB) at the floor. The GB10 (sm_121a) has no entry: its measured packed calls raised the
 /// median time to first token from 11.3 to 14.1 s (`evidence/TF-P02-105/spark-baselines.md`).
+///
+/// sm_86's Stream engine row (Qwen4-35B-A3B Q4_K_M on one 3090 beside its host store, `evidence/TF-P02-140/`, HTTP, 256
+/// tokens): packed calls of 1,024 rows seat eight own 8K clients at once at 109.2 tokens a second in aggregate (one chunk a
+/// call: four at once, 69.1) and eight own 2K clients at 310.9 (209.9); a lone prompt's time to first token is unchanged
+/// (2K, 8K and 32K alternated with one chunk a call: 0.440 to 0.460 against 0.439 to 0.452 s, 1.951 to 1.967 against 1.945
+/// to 1.957 s, 8.528 to 8.529 against 8.519 to 8.531 s).
 const WIDE_PASSES: &[WidePass] = &[WidePass {
     compute_capability: (8, 6),
     rows: 1024,
     card_fraction: 64,
     group_card_fraction: 32,
+    stream_call_rows: 1024,
 }];
 
 fn wide_pass_of(compute_capability: Option<(u32, u32)>) -> Option<&'static WidePass> {
@@ -185,7 +197,8 @@ fn wide_pass_rows(
 }
 
 /// **The rows one batched prefill call carries for a model of `shape`** on a card of `card_total` bytes and
-/// `compute_capability`: the wide pass of a hybrid shape that fits it, zero (one chunk a call) otherwise.
+/// `compute_capability`: a Stream engine's on one card its architecture's [`WidePass::stream_call_rows`], the wide pass of
+/// a hybrid shape that fits it, zero (one chunk a call) otherwise.
 #[must_use]
 pub fn prefill_call_rows(
     shape: &ModelShapeRepr,
@@ -193,9 +206,25 @@ pub fn prefill_call_rows(
     compute_capability: Option<(u32, u32)>,
     ranks: u64,
 ) -> u64 {
+    if shape.stream.stream_present != 0 {
+        return stream_call_rows(card_total, compute_capability, ranks);
+    }
     engine_shape(shape).map_or(0, |engine| {
         wide_pass_rows(&engine, card_total, compute_capability, ranks)
     })
+}
+
+/// The rows of a Stream engine's packed call on a known card of `compute_capability`, one card only (zero: one chunk a
+/// call): the engine runs no group of ranks.
+fn stream_call_rows(
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    match (wide_pass_of(compute_capability), card_total) {
+        (Some(entry), Some(_)) if ranks == 1 => entry.stream_call_rows,
+        _ => 0,
+    }
 }
 
 /// **The rule that chose the call width, for the start line** (`pass_rule=`): which table entry, the working set the
@@ -210,6 +239,17 @@ pub fn prefill_call_rule(
     let Some(entry) = wide_pass_of(compute_capability) else {
         return "pass_rule=one-chunk-a-call-architecture".to_owned();
     };
+    if shape.stream.stream_present != 0 {
+        let rows = stream_call_rows(card_total, compute_capability, ranks);
+        return format!(
+            "pass_rule={} prefill_call_rows={rows}",
+            if rows > 0 {
+                "stream-packed-call"
+            } else {
+                "one-chunk-a-call-stream"
+            }
+        );
+    }
     let (Ok(engine), Some(total)) = (engine_shape(shape), card_total) else {
         return "pass_rule=one-chunk-a-call-unread-shape".to_owned();
     };
@@ -407,6 +447,21 @@ pub(crate) const GEMMA4_NO_DISK_TIER: &str = "a Gemma 4 pool takes no key/value 
      (role 21): its program runs no pass staged from the disk";
 pub(crate) const GEMMA4_NO_PROJECTION_BUILD: &str = "a Gemma 4 text model (profile kind 16) runs on an NVIDIA card whose \
      per-layer F16 projection has a measured build (sm_86, sm_89, sm_121a): this card's architecture has none";
+
+/// **Why the `Stream` engine's pool takes no key/value disk tier** (role 21): its host store (role 19) is read where it
+/// lies, and no pass of the engine stages a block from the disk, as Gemma 4's program on the dense engine.
+pub(crate) const STREAM_NO_DISK_TIER: &str = "a qwen4-exp pool takes no key/value disk tier below the NVIDIA card \
+     (role 21): the stream engine runs no pass staged from the disk";
+
+/// **The entry of a precision plan the `Stream` engine does not take**: a key/value disk store (role 21),
+/// [`STREAM_NO_DISK_TIER`]; `None` for a plan it runs (a host store, role 19, among them).
+pub(crate) fn stream_plan_refusal(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Option<&'static str> {
+    crate::plugin::precision::kv_disk_store_of(plan)
+        .is_some()
+        .then_some(STREAM_NO_DISK_TIER)
+}
 
 /// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_NO_PROJECTION_BUILD`] where its
 /// per-layer projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86,
@@ -1102,6 +1157,10 @@ pub(crate) struct StreamedCut {
     /// The blocks a side of each spill set holds where the store is the disk tier (one depth: the window's largest
     /// split, [`crate::engine::tier_store::spill_sets_bytes`]); zero elsewhere.
     pub spill_set_blocks: u32,
+    /// **The bytes of each attention layer's lane a store slot holds past its keys and values** (the `Stream` engine's
+    /// indexer lane, which a spilled block takes into the store with it, [`index_lane_bytes`]); zero for every other
+    /// engine.
+    pub lane_bytes: u64,
 }
 
 /// The most slots a streamed cut's ring holds: a step stages its streamed span through the ring in rounds of these slots.
@@ -1133,6 +1192,7 @@ pub(crate) fn kv_host_store_cut(
         kv_e4m3,
         stage_slots: 0,
         spill_set_blocks: 0,
+        lane_bytes: 0,
     })
 }
 
@@ -1175,8 +1235,10 @@ pub(crate) fn store_cut_beside_stage_sets(
 /// block (the pool is the host's to cut, and the store holds the blocks past it whatever it is) and a seat past the ring
 /// stepping the widest step the word's limits price. Where a disk tier of `tier_bytes` lies below the store, the staging
 /// sets of its stage window are cut out of the grant first, as the seal cuts them
-/// ([`crate::plugin::span::stream_past_the_pool`]): the cut's ring holds no more than a set's slots. `None` for a shape no
-/// engine runs or bytes that hold no block.
+/// ([`crate::plugin::span::stream_past_the_pool`]): the cut's ring holds no more than a set's slots. A `qwen4-exp` shape's
+/// store slot holds every attention layer's indexer lane beside its keys and values ([`index_lane_bytes`], the cut's
+/// `lane_bytes`), as the `Stream` engine's store lays it out. `None` for a shape no engine runs or bytes that hold no
+/// block.
 pub(crate) fn planned_streamed_cut(
     shape: &ModelShapeRepr,
     granted: u64,
@@ -1196,6 +1258,7 @@ pub(crate) fn planned_streamed_cut(
     )
     .ok()?;
     let block_bytes = crate::engine::pool_block_bytes_of(&engine, kv_e4m3);
+    let lane_bytes = index_lane_bytes(shape, kv_e4m3).ok()?;
     let (store_bytes, stage_slots) = tier_bytes.map_or((granted, 0), |tier_bytes| {
         store_cut_beside_stage_sets(
             granted,
@@ -1206,7 +1269,7 @@ pub(crate) fn planned_streamed_cut(
     });
     let cut = kv_host_store_cut(
         store_bytes,
-        (engine.attention_layers(), block_bytes),
+        (engine.attention_layers(), block_bytes + lane_bytes),
         0,
         u32::try_from(limits.max_rows).ok()?,
         kv_e4m3,
@@ -1218,6 +1281,7 @@ pub(crate) fn planned_streamed_cut(
             cut.ring_slots
         },
         stage_slots,
+        lane_bytes,
         ..cut
     })
 }
@@ -1273,6 +1337,7 @@ pub(crate) fn planned_one_depth_cut(
         kv_e4m3,
         stage_slots: set_slots,
         spill_set_blocks: u32::try_from(split).ok()?,
+        lane_bytes: 0,
     })
 }
 
@@ -1288,8 +1353,8 @@ pub(crate) const fn stage_sets_bytes(slots: u32, block_bytes_per_layer: u64) -> 
 }
 
 /// **The host bytes a workspace of `engine` holds beyond its weights** (`WorkingSetRepr::host_held_bytes`, ABI 50): the
-/// streamed key/value store of a streamed cut ([`crate::engine::streamed_store_bytes`], the figure the engine registers)
-/// and the staging sets of a disk tier's stage window cut beside it ([`stage_sets_bytes`]), and where the store is the
+/// streamed key/value store of a streamed cut ([`crate::engine::streamed_store_bytes`], the figure the engine registers,
+/// its slots' lanes with them: the cut's `lane_bytes`) and the staging sets of a disk tier's stage window cut beside it ([`stage_sets_bytes`]), and where the store is the
 /// tier its spill sets beside the bounce sets ([`crate::engine::tier_store::spill_sets_bytes`] of a pool side's block),
 /// nothing without one.
 pub(crate) fn host_held_bytes(engine: &EngineShape, cut: Option<StreamedCut>) -> u64 {
@@ -1297,7 +1362,7 @@ pub(crate) fn host_held_bytes(engine: &EngineShape, cut: Option<StreamedCut>) ->
         let block_bytes = crate::engine::pool_block_bytes_of(engine, cut.kv_e4m3);
         crate::engine::streamed_store_bytes(
             engine.attention_layers(),
-            block_bytes,
+            (block_bytes, cut.lane_bytes),
             cut.pool_blocks.saturating_sub(cut.resident_blocks),
         ) + stage_sets_bytes(cut.stage_slots, block_bytes)
             + crate::engine::tier_store::spill_sets_bytes(
@@ -1320,7 +1385,7 @@ fn host_held_pieces(engine: &EngineShape, cut: Option<StreamedCut>, mapped: bool
         let spill_set = u64::from(cut.spill_set_blocks) * (block_bytes / 2);
         crate::engine::streamed_store_pieces(
             engine.attention_layers(),
-            block_bytes,
+            (block_bytes, cut.lane_bytes),
             cut.pool_blocks.saturating_sub(cut.resident_blocks),
             mapped,
         )
@@ -1843,14 +1908,26 @@ pub(crate) fn gemma4_working_parts(
 
 /// **The working set of the `qwen4-exp` stream engine** on one card: its step buffers and, outside the one budget, its
 /// seats' recurrent pages ([`crate::stream::working_parts`]; under it the pages are records of `P`), the runtime's code,
-/// and the weights the manifest's tensors place on the card.
+/// and the weights the manifest's tensors place on the card. **A host store the plan grants** (role 19, under the one
+/// byte budget: the seal takes none outside it, `span::stream_past_the_pool`) is host memory beside them, its keys,
+/// values and every QSA layer's indexer lane a slot ([`host_held_bytes`] of the cut, whose `lane_bytes` carry the lanes),
+/// one chunk read in place, and the card's page tables of what the start then registers ([`registration_tables`]: the
+/// chained round's pinned memory, the rotary table, the store and the plan's move pool). A plan naming a disk tier
+/// below the card (role 21) is refused by name ([`STREAM_NO_DISK_TIER`]).
 ///
 /// # Errors
-/// A shape the stream engine does not run, or a card without its compute capability.
+/// A shape the stream engine does not run, a card without its compute capability, or a plan naming a disk tier.
 fn stream_working_parts(
     shape: &ModelShapeRepr,
     query: &NvidiaCardQuery,
 ) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    if let Some(why) = query
+        .beside
+        .as_ref()
+        .and_then(|beside| stream_plan_refusal(&beside.plan))
+    {
+        return Err(NvidiaRefusal::PlacementUnanswered(why));
+    }
     let engine = engine_shape(shape)?;
     let mut limits = working_limits(
         &engine,
@@ -1885,6 +1962,27 @@ fn stream_working_parts(
         .compute_capability
         .and_then(|capability| crate::engine::target_of_capability(capability).ok());
     parts.graphs = crate::stream::graph_parts(&stream, &limits, target);
+    if let Some(store) = query.streamed.filter(|_| one_budget) {
+        parts.host_held = parts
+            .host_held
+            .saturating_add(host_held_bytes(&engine, Some(store)));
+        let registered = crate::stream::chain::chain_pinned_pieces(
+            &stream,
+            &limits,
+            crate::stream::side_row_bytes(&stream),
+        )
+        .into_iter()
+        .chain(std::iter::once(crate::stream::rotary_table_bytes(
+            &stream, &limits,
+        )))
+        .chain(host_held_pieces(&engine, Some(store), true))
+        .collect();
+        parts.tables.extend(registration_tables(
+            registered,
+            query.beside.as_ref().map(|beside| beside.plan.as_slice()),
+            query.compute_capability,
+        ));
+    }
     if let Some(beside) = &query.beside {
         parts.device_weights = crate::engine::weights_on_card_bytes(
             &beside.manifest.profile.name,
@@ -2363,6 +2461,33 @@ mod tests {
         assert!(
             measured.abs_diff(estimated) < GRANULE,
             "{measured} against {estimated}"
+        );
+    }
+
+    /// **The Stream engine packs its calls on one sm_86 card by its table row**: a `qwen4-exp` shape takes the row's
+    /// 1,024-row call whatever its working set (the call's chunks run in the engine's own passes), a group of ranks, the
+    /// GB10, another architecture and an unknown card keep one chunk a call, and the start line names the rule.
+    /// **Mutation.** Read the hybrid shape cost for a stream shape, or drop the one-card condition: this fails.
+    #[test]
+    fn the_stream_engine_packs_its_calls_on_one_sm86_card_by_its_row() {
+        let card = Some(24u64 << 30);
+        let sm86 = Some((8, 6));
+        let mut stream = qwen38();
+        stream.stream.stream_present = 1;
+        assert_eq!(prefill_call_rows(&qwen38(), card, sm86, 1), 0);
+        assert_eq!(prefill_call_rows(&stream, card, sm86, 1), 1024);
+        assert_eq!(
+            prefill_call_rule(&stream, card, sm86, 1),
+            "pass_rule=stream-packed-call prefill_call_rows=1024"
+        );
+        assert_eq!(prefill_call_rows(&stream, card, sm86, 2), 0);
+        assert_eq!(prefill_call_rows(&stream, None, sm86, 1), 0);
+        for other in [Some((12, 1)), Some((8, 9)), None] {
+            assert_eq!(prefill_call_rows(&stream, card, other, 1), 0, "{other:?}");
+        }
+        assert_eq!(
+            prefill_call_rule(&stream, card, sm86, 2),
+            "pass_rule=one-chunk-a-call-stream prefill_call_rows=0"
         );
     }
 
@@ -3216,7 +3341,7 @@ mod tests {
         let engine = engine_shape(&shape).expect("an engine shape");
         let layers = engine.attention_layers();
         let block = engine.kv_block_bytes_per_layer();
-        let store = |blocks| crate::engine::streamed_store_bytes(layers, block, blocks);
+        let store = |blocks| crate::engine::streamed_store_bytes(layers, (block, 0), blocks);
         for (streamed, resident) in [(1_u64, 0_u64), (100, 4_096), (10_000, 2_410)] {
             let exact = kv_host_store_cut(store(streamed), (layers, block), resident, 256, false)
                 .expect("a cut");
@@ -3311,7 +3436,7 @@ mod tests {
                 tenta_pool_runtime::stage_reads::STAGE_SETS as u64 * u64::from(slots) * block;
             assert_eq!(
                 host,
-                crate::engine::streamed_store_bytes(layers, block, cut.pool_blocks) + sets,
+                crate::engine::streamed_store_bytes(layers, (block, 0), cut.pool_blocks) + sets,
                 "{granted}: the store and the sets"
             );
             assert!(host <= granted, "{granted}: within the grant");
@@ -3320,7 +3445,7 @@ mod tests {
             assert_eq!(plain.stage_slots, 0);
             assert_eq!(
                 plain_host,
-                crate::engine::streamed_store_bytes(layers, block, plain.pool_blocks)
+                crate::engine::streamed_store_bytes(layers, (block, 0), plain.pool_blocks)
             );
             assert!(
                 plain.pool_blocks > cut.pool_blocks,
@@ -3417,7 +3542,7 @@ mod tests {
             );
             assert_eq!(
                 held(Some(cut)) - held(None),
-                crate::engine::streamed_store_bytes(layers, block, 0)
+                crate::engine::streamed_store_bytes(layers, (block, 0), 0)
                     + crate::engine::tier_store::bounce_sets_bytes(sets, block / 2)
                     + crate::engine::tier_store::spill_sets_bytes(split, block / 2),
                 "{tier}: the spare slot, the bounce sets and the spill sets the engine pins"
@@ -3468,6 +3593,7 @@ mod tests {
             kv_e4m3: false,
             stage_slots: 0,
             spill_set_blocks: 0,
+            lane_bytes: 0,
         };
         let streamed = at(Some(cut));
         // the ids' block tables are host memory beside the store, the same in either cut
@@ -3483,7 +3609,7 @@ mod tests {
             streamed.host_held_bytes - tables,
             crate::engine::streamed_store_bytes(
                 16,
-                engine.kv_block_bytes_per_layer(),
+                (engine.kv_block_bytes_per_layer(), 0),
                 20_000 - 4_096
             )
         );

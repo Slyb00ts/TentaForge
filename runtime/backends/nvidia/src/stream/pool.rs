@@ -15,6 +15,12 @@
 //! ([`lane_arena`]): an extent of the lanes' own would be 2,048 blocks, 671 MB of the pools on the 3090, so a card whose
 //! `P` held less than one such extent beside a seat's record gave a request no block.
 //!
+//! **The host store** (plan role `kv-host-store`, [`NvidiaStreamEngine::enable_store`]) is the block ids past the card's
+//! pool, each slot every QSA layer's key and value block and, past them, its indexer lanes' blocks
+//! (`kv_stream::StoreLayout`): a block spilled by the shared room road takes its lane with it, so arena `2L + l` of a store
+//! id resolves into the slot's lane region at the lane's bytes. The store is one chunk mapped into the card's address
+//! space, read where it lies, as Gemma 4's on the dense engine.
+//!
 //! **The recurrent pages** are the hybrid engine's road (`engine.rs`'s `arena_buffer`, `StateMaps`, `EnginePages`): every
 //! part of a page (each GDN layer's state and window, the n-gram history, each QSA layer's ring of raw indexer keys) is an
 //! arena reserved for every page and mapped from page zero up to a frontier, a page mapped when a seat takes it and the
@@ -27,7 +33,7 @@ use crate::driver::{Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, Stream};
 use crate::engine::pages::{self, PageMemory};
 use crate::engine::pool_device::PoolEngine;
 use crate::engine::{EngineError, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, TRIM_BLOCKS, fail};
-use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::error::NvidiaResult;
 
 type R<T> = Result<T, EngineError>;
 
@@ -459,8 +465,11 @@ impl NvidiaStreamEngine {
             arena.attach_account(Arc::clone(account)).map_err(fail)?;
         }
         drop(maps);
-        // the pass scratch's tails: their maps past the floor are records of `P` too
+        // the pass scratch's tails and the staging windows: their maps are records of `P` too
         self.tails.attach_account(account)?;
+        if let Some(windows) = self.kv.staged_windows_mut() {
+            windows.charge_later_maps(account);
+        }
         self.ledger = Some(Arc::clone(account));
         // the drafter's contexts draw on the same account from now on
         let card = Arc::clone(&self._card);
@@ -549,6 +558,52 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
+    /// **Streams the blocks past this engine's pool into a host store read in place** (plan role `kv-host-store`; the dense
+    /// engine's Gemma 4 road over the one member, `kv_stream::KvStreamSide::enable`): the block ids from the card's pool
+    /// (`limits.pool_blocks`, which stays the card's count: the pools' and the lanes' maps are sized by it) up to
+    /// `total_blocks` are slots of one chunk of registered host memory mapped into the card's address space, each slot
+    /// every QSA layer's keys and values and, past them, every QSA layer's indexer lane, so a spilled block's lane lies
+    /// beside it. No ring: a decode, a verify and a packed prompt pass read a stored block where it lies. A lone prompt's
+    /// pass stages its stored history into the staging windows opened here (`engine::staged_reads`, one window of a
+    /// whole history: every block of the window's reach, a side and a lane a slot), reserved now, mapped as a record of
+    /// `P` while a seat promised past the card writes its prompt. **Call before the first graph is recorded**: a recorded
+    /// pass names no store.
+    ///
+    /// # Errors
+    /// A decode or verify graph recorded already, a second store, or `KvStreamSide::enable`'s refusal (fewer total blocks
+    /// than the pool, a driver refusal), or the windows' reservation refused.
+    pub(crate) fn enable_store(&mut self, total_blocks: usize) -> R<()> {
+        if self.graph_set.recorded() > 0 || self.verify_graphs.recorded() > 0 {
+            return Err(EngineError(
+                "a store read in place is made before the first decode graph is recorded".into(),
+            ));
+        }
+        if self.kv.streams() {
+            return Err(EngineError(
+                "the stream engine streams one host store".into(),
+            ));
+        }
+        let layers = self.shape.engine.attention_layers();
+        let lane = usize::try_from(self.shape.index_lane_bytes()).map_err(fail)?;
+        self.kv.enable(
+            crate::engine::attention_of(&self._card, &self.shape.engine, &self.limits),
+            true,
+            (total_blocks, layers),
+            (self.pool_block_size(), (layers, lane)),
+            (0, 0),
+            (false, true),
+        )?;
+        // (the staged table goes up as the pass's own table rows, so the windows' table row is none: nothing past the
+        // reservation is allocated at the load, and the post-load parts price nothing new)
+        let slots = u32::try_from(self.limits.max_blocks).map_err(fail)?;
+        self.kv.open_staged_windows(
+            &self._card,
+            (slots, self.pool_block_size(), lane, 0),
+            (0, crate::engine::staged_reads::StagedParts::Whole),
+            self.ledger.as_ref(),
+        )
+    }
+
     /// The QSA layers' key and value pools, in layer order.
     pub(crate) fn qsa_pools(&self) -> Vec<[&DeviceBuffer; 2]> {
         self.layers
@@ -563,7 +618,8 @@ impl NvidiaStreamEngine {
 
 /// **The stream engine as the shared pool manager's device's engine** (ADR-0069): its arenas are every QSA layer's keys
 /// and values, then every QSA layer's indexer lane (a block of [`super::StreamEngineShape::index_lane_bytes`]); no scratch
-/// block (no graph pads a row), no host store, no image moves.
+/// block (no graph pads a row), no image moves, and where the seal granted one its host store
+/// ([`NvidiaStreamEngine::enable_store`]) through the shared helpers the dense engine's store answers by.
 impl PoolEngine for NvidiaStreamEngine {
     fn pool_maps(&self) -> &[GrowableBuffer] {
         &self.pool_maps
@@ -641,22 +697,21 @@ impl PoolEngine for NvidiaStreamEngine {
         false
     }
 
+    /// The host store's chunk and its layout of keys, values and lanes; `None` before the seal grants one.
     fn pool_store_spots(&self) -> Option<crate::engine::pool_device::StoreSpots> {
-        None
+        crate::engine::pool_device::store_spots_of(&self.kv)
     }
 
     fn streams_a_store(&self) -> bool {
-        false
+        self.kv.streams()
     }
 
-    fn store_chunk(&self, _index: usize) -> Option<&PinnedBuffer> {
-        None
+    fn store_chunk(&self, index: usize) -> Option<&PinnedBuffer> {
+        crate::engine::pool_device::store_chunk_of(&self.kv, index)
     }
 
-    fn register_store_extent(&mut self, _index: u32) -> NvidiaResult<bool> {
-        Err(NvidiaRefusal::NotComputed(
-            "the stream engine streams no host store".to_owned(),
-        ))
+    fn register_store_extent(&mut self, index: u32) -> NvidiaResult<bool> {
+        crate::engine::pool_device::store_extent_of(&self.kv, index)
     }
 }
 
