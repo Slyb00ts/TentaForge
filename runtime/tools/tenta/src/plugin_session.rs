@@ -478,6 +478,10 @@ pub(crate) struct PluginSession {
     /// a span's stages, or the one card); empty where the word did not answer. What a drafter ring's ask is counted
     /// by, card by card ([`crate::backend::ring_blocks_by_card`]).
     kv_block_bytes_by_card: Vec<u64>,
+    /// **The positions a block of a sliced group's table holds** (ADR-0049 amendment of 2026-12-12,
+    /// `tenta_serving::slots::table_block_positions`): `16 · s` where an in-process tensor group of a layered shape is
+    /// cut in sequence slices, handed to its executor; `None` otherwise (the device's own block).
+    table_block: Option<usize>,
 }
 
 impl std::fmt::Debug for PluginSession {
@@ -8220,9 +8224,31 @@ impl PluginHost {
             .as_ref()
             .filter(|span| span.tensor.is_none())
             .map(|span| span.stage_cached.as_slice());
-        session.kv_block_bytes = pool_block_bytes(ranks.as_deref(), stages, one_layer);
+        // **a sliced group counts its pool in its table's blocks of `16 · s` positions** (ADR-0049 amendment of
+        // 2026-12-12): a rank's `cache_bytes_per_block` is its share of the device's block, so a table block costs `s`
+        // of them
+        // (the shared rule over the wire's shape, as the placement reads it: `slots::table_block_positions`)
+        let slices = ranks.as_ref().map_or(1, |ranks| {
+            tenta_serving::slots::table_slices(&admitted.artifact.snapshot.shape, ranks.len())
+        });
+        let scaled: Option<Vec<u64>> = ranks.as_ref().map(|ranks| {
+            ranks
+                .iter()
+                .map(|bytes| bytes.saturating_mul(slices as u64))
+                .collect()
+        });
+        session.table_block = if slices > 1 {
+            self.execution
+                .placement_capabilities(&session.device)
+                .ok()
+                .and_then(|capabilities| usize::try_from(capabilities.block_positions).ok())
+                .map(|block| block * slices)
+        } else {
+            None
+        };
+        session.kv_block_bytes = pool_block_bytes(scaled.as_deref(), stages, one_layer);
         session.kv_block_bytes_by_card =
-            pool_block_bytes_by_card(ranks.as_deref(), stages, one_layer);
+            pool_block_bytes_by_card(scaled.as_deref(), stages, one_layer);
         session.member_relay = plan
             .span
             .as_ref()
@@ -8664,6 +8690,7 @@ impl PluginSession {
                         start_figures: None,
                         kv_block_bytes: None,
                         kv_block_bytes_by_card: Vec::new(),
+                        table_block: None,
                     }),
                     (execution, backend, device, load, workspace, front, port, registration) => {
                         original.execution = execution;
@@ -9280,6 +9307,7 @@ impl PluginSession {
             start_figures: _,
             kv_block_bytes,
             kv_block_bytes_by_card,
+            table_block,
         } = self;
         // **Everything this function creates on the device is held by one guard**, so a failure at
         // any point retires exactly what had been created by then (ADR-0034 Stage 3, S4). It used
@@ -9356,6 +9384,7 @@ impl PluginSession {
             executor
                 .with_busy_without_effect(busy_without_effect)
                 .with_kv_block_bytes(kv_block_bytes)
+                .with_table_block_positions(table_block)
                 .with_drafter_seat_ask(drafter.as_ref().and_then(|held| {
                     held.seat_ask(chosen, seats as usize, &kv_block_bytes_by_card)
                 }))

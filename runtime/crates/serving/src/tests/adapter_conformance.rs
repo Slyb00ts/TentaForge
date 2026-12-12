@@ -7075,6 +7075,32 @@ fn a_block_costs_what_the_plan_said_or_is_unknown() {
     fixture.shutdown();
 }
 
+/// **A prefix's spill is counted in the table's block, which the device's own word names first** (ADR-0049 amendment of
+/// 2026-12-12): the fixture's seat capacity states a store block of 16 positions, so 64 positions spill four blocks
+/// whatever block the composition hands the executor; a sliced group's table block (`with_table_block_positions`) is
+/// the count only where the device states none (a tensor group, which holds no prefix store).
+///
+/// **Mutation.** Let the composition's block override the device's stated one, or count a spill in the capabilities'
+/// block past the device's word: the count moves off four.
+#[test]
+fn a_prefix_spill_is_counted_in_the_tables_block() {
+    let (mut fixture, executor, binding, port, workspace) =
+        create_model_bound_parts_with(8, Behaviour::conforming(), &|_| {});
+    let positions = 4 * tenta_device::plugin::fixture::FIXTURE_BLOCK_POSITIONS as usize;
+    assert_eq!(
+        ModelStepExecutor::prefix_spill_room(&executor, 0, positions),
+        4
+    );
+    let executor = executor.with_table_block_positions(Some(32));
+    assert_eq!(
+        ModelStepExecutor::prefix_spill_room(&executor, 0, positions),
+        4,
+        "the device's stated block gave way to the composition's"
+    );
+    std::mem::forget((executor, binding, port, workspace));
+    fixture.shutdown();
+}
+
 /// **A refused seat acquire's record is read only as its own sentence** (the review of 6c96e1b6e: the adapter took the
 /// device's last record, whatever it said, for what a seating was short of): `records-short bytes=<N> need=state` is
 /// the state pages' and `need=ring` the drafter ring's, each answered as the bytes of records; the same sentence asked

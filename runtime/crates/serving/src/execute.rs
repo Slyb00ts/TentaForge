@@ -3558,6 +3558,9 @@ pub struct AdapterModelStepExecutor {
     /// **The positions one block of the backend's pool holds**, read once off its placement capabilities (`card_gap`'s
     /// unit where the backend states no prefix store block: AMD's mixed engine, 2026-11-17).
     pool_block_positions: std::cell::Cell<Option<usize>>,
+    /// [`Self::with_table_block_positions`]: the positions a block of a sliced group's table holds, `None` for the
+    /// device's own block.
+    table_block: Option<usize>,
     /// **The workspace's anchor seat** (ADR-0067): a word that asks the workspace for a figure
     /// (capacity, snapshot store, precision, ledger) still has to name a seat, and a seat nobody
     /// acquired is one a backend may refuse or have no state for. Under a seat lifecycle the
@@ -4198,6 +4201,7 @@ impl AdapterModelStepExecutor {
             busy_short: std::cell::Cell::new(None),
             busy_moving: std::cell::Cell::new(false),
             pool_block_positions: std::cell::Cell::new(None),
+            table_block: None,
             anchor: std::cell::Cell::new(None),
             anchor_lent: std::cell::Cell::new(false),
             acquired: std::cell::RefCell::new(std::collections::BTreeSet::new()),
@@ -4517,16 +4521,24 @@ impl AdapterModelStepExecutor {
     /// **The blocks a request reaching `positions` holds** ([`request_blocks_of`]), in the store's block where the pool
     /// has a store and the card's otherwise: the one count the promise, the card gap and the staged gap read.
     fn request_blocks(&self, positions: usize) -> tenta_pool_runtime::RequestBlocks {
-        let block = match self.swap_block_positions() {
-            0 => self.pool_block_positions(),
-            block => block,
-        };
         request_blocks_of(
             self.ring_lanes.as_ref(),
             self.prompt_word_rows,
             positions,
-            block,
+            self.table_block_positions(),
         )
+    }
+
+    /// **The positions one block of the workspace's table holds**: the device's own word where it states one (its seat
+    /// capacity's `prefix_block_positions`, a sliced group's `16 · s`: ADR-0049 amendment of 2026-12-12), else the block
+    /// its placement capabilities name. The one block every count of the pool here reads (a request's figure, the
+    /// drafter's seat, a prefix's spill and its store room), so none counts another block than the table's.
+    fn table_block_positions(&self) -> usize {
+        match (self.swap_block_positions(), self.table_block) {
+            (0, Some(block)) => block,
+            (0, None) => self.pool_block_positions(),
+            (block, _) => block,
+        }
     }
 
     /// The positions one block of the backend's pool holds, read once off its placement capabilities; zero where the
@@ -9012,6 +9024,16 @@ impl AdapterModelStepExecutor {
         self
     }
 
+    /// **Says the positions a block of this model's table holds where it is not the device's own block**: a tensor
+    /// group whose layered shape is cut in sequence slices lays its table in blocks of `16 · s` positions (ADR-0049
+    /// amendment of 2026-12-12, `slots::table_block_positions`), which its seat capacity does not state (a group holds
+    /// no prefix store). `None` (the default), or the device's block, changes nothing.
+    #[must_use]
+    pub fn with_table_block_positions(mut self, block: Option<usize>) -> Self {
+        self.table_block = block.filter(|block| *block > 0);
+        self
+    }
+
     /// **Says what one block of this model's pool costs by its load plan** ([`ModelStepExecutor::kv_block_bytes`]):
     /// the key and value bytes a block over every cached layer, as group 18 answered them at the seal. `None`
     /// (the default) leaves a shortfall's blocks unknown.
@@ -10789,10 +10811,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn drafter_seat_room(&self) -> Option<DrafterSeatRoom> {
         let (blocks, rings) = self.drafter_seat_ask?;
-        let block_positions = match self.swap_block_positions() {
-            0 => self.pool_block_positions(),
-            block => block,
-        };
+        let block_positions = self.table_block_positions();
         (block_positions > 0).then_some(DrafterSeatRoom {
             blocks,
             block_positions,
@@ -11917,11 +11936,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn prefix_store_room(&self, reach: usize) -> usize {
-        let card = self.pool_block_positions();
-        let store = match self.swap_block_positions() {
-            0 => card,
-            store => store,
-        };
+        let store = self.table_block_positions();
+        let card = store;
         // a live request's blocks in the store are its full lanes' alone: its rings stay on the card
         self.workspace_figures().map_or(0, |(_, placement)| {
             tenta_pool_runtime::prefix_store_room(
@@ -11939,7 +11955,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn prefix_spill_room(&self, _handle: u64, positions: usize) -> usize {
-        match self.pool_block_positions() {
+        match self.table_block_positions() {
             0 => 0,
             block => positions.div_ceil(block),
         }

@@ -392,6 +392,39 @@ pub fn rank_lanes(
     }
 }
 
+/// **The positions a block of the table of a group of `ranks` holds**, from the device's block `block` (its placement
+/// capabilities'): a layered shape (Gemma 4's) cut in sequence slices lays its group's table in blocks of `16 · s`
+/// positions, each rank its own sixteen rows of a block (ADR-0049 amendment of 2026-12-12, decision 1,
+/// [`tenta_tensor_parallel::residency::layered_block_positions`]), so every count of a group's pool on the host (a
+/// request's figure, the drafter's seat, a prefix's spill and store room) reads that block; `block` for one card, a shape
+/// of one width, and a group every layer of which is cut by key heads.
+#[must_use]
+pub fn table_block_positions(
+    shape: &tenta_core_types::ModelShape,
+    ranks: usize,
+    block: usize,
+) -> usize {
+    if ranks < 2 || shape.kv_layout.is_none() {
+        return block;
+    }
+    let facts = tenta_tensor_parallel::residency::ShapeFacts::of_dense(shape);
+    block * tenta_tensor_parallel::residency::layered_slices(&facts, ranks)
+}
+
+/// **The sequence slices of a group of `ranks` over the wire's shape** ([`table_block_positions`] as the placement reads
+/// the shape, `ShapeFacts::of_abi`): a sliced group's table block is the device's times these; one where the shape does
+/// not read (nothing is sliced then).
+#[must_use]
+pub fn table_slices(shape: &tenta_device::plugin::repr::ModelShapeRepr, ranks: usize) -> usize {
+    tenta_tensor_parallel::residency::ShapeFacts::of_abi(
+        shape,
+        tenta_tensor_parallel::residency::ShardEngine::Dense,
+    )
+    .map_or(1, |facts| {
+        tenta_tensor_parallel::residency::layered_slices(&facts, ranks)
+    })
+}
+
 /// **The largest slot count in `1..=ceiling` whose pool holds a reference request a slot.**
 ///
 /// `pool_at(s)` answers the blocks the pool would hold beside `s` slots — the card less the
@@ -485,6 +518,7 @@ mod tests {
     use super::{
         PoolBlocks, REFERENCE_CHUNK, RING_PROMPT_WORDS, RingWord, SLOT_CEILING, SlotStop,
         fit_slots, rank_lanes, reference_blocks, reserve_positions, ring_prompt_word,
+        table_block_positions,
     };
 
     /// A card of `room` blocks where each slot costs `per_slot` blocks of working set.
@@ -902,6 +936,33 @@ mod tests {
             ..thirty_one
         };
         assert_eq!(rank_lanes(&one_width, 2), rank_lanes(&one_width, 1));
+    }
+
+    /// **A sliced group's table block is `16 · s`** (ADR-0049 amendment of 2026-12-12): E2B's and the 12B's pairs count
+    /// their pool in blocks of 32 positions, E2B's group of four in 64; E4B's and the 31B's pairs, one card and a shape of
+    /// one width keep the device's 16.
+    ///
+    /// **Mutation caught:** a group's pool counted in the device's block where its table's is wider (a request's figure
+    /// twice the device's promise), or a key-head group's block widened.
+    #[test]
+    fn a_sliced_groups_table_block_is_sixteen_times_its_slices() {
+        let shapes: Vec<_> = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .map(|(shape, _)| shape)
+            .collect();
+        let (e2b, e4b, twelve, thirty_one) = (shapes[0], shapes[1], shapes[2], shapes[3]);
+        assert_eq!(table_block_positions(&e2b, 2, 16), 32);
+        assert_eq!(table_block_positions(&e2b, 4, 16), 64);
+        assert_eq!(table_block_positions(&twelve, 2, 16), 32);
+        assert_eq!(table_block_positions(&e4b, 2, 16), 16);
+        assert_eq!(table_block_positions(&thirty_one, 2, 16), 16);
+        assert_eq!(table_block_positions(&e2b, 1, 16), 16);
+        let one_width = tenta_core_types::ModelShape {
+            kv_layout: None,
+            ..e2b
+        };
+        assert_eq!(table_block_positions(&one_width, 2, 16), 16);
     }
 
     /// **The smallest pool of a ring model is counted as the device promises and backs it** (NVIDIA's Gemma 4 31B on one

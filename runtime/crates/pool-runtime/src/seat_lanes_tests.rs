@@ -1819,3 +1819,90 @@ fn a_seat_leans_on_the_pass_scratch_from_a_wide_seating_to_its_first_decode_run(
     assert_eq!(lanes.wide_scratch_word(), None);
     assert_eq!(lanes.prompt_word(1), 1_024, "the words stand");
 }
+
+/// **A sliced group's table of 32-position blocks is the host's and the device's alike** (ADR-0049 amendment of
+/// 2026-12-12, decision 1: a Gemma 4 pair of E2B or the 12B lays its table in blocks of 16 · 2 positions, each rank its
+/// own sixteen rows of a block): on every Gemma 4 shape, below a ring's window, at 32K and at 131K, the host's figure
+/// (`KvLanes::request_blocks` at 32) is what `SeatLanes::reserve` promises a fresh seat over a table of 32-position
+/// blocks, each ring its bound in 32-position blocks; and the 12B's seat decoding 3,000 positions past a 1,024-position
+/// prompt keeps every ring within that bound, the full lane holding `ceil(P / 32)` blocks, its window held throughout.
+///
+/// **Mutation caught:** a consumer of the table that counts 16 positions a block where the table's block is 32 (a ring's
+/// bound, a request's figure, the full lane's end), or a ring's head dropped past its window at a wider block.
+#[test]
+fn a_sliced_groups_table_of_32_positions_is_counted_alike_by_the_host_and_the_device() {
+    const BLOCK: usize = 32;
+    const W: usize = 256;
+    let shapes = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+    let table_of = |lanes: &SeatLanes, positions: usize, blocks: usize| {
+        let geometry =
+            CacheGeometry::new(positions, lanes.regions(), 8, BLOCK).expect("a geometry");
+        BlockTable::pooled(geometry, blocks).expect("a pool")
+    };
+    for (index, (shape, _)) in shapes.iter().enumerate() {
+        let kv_lanes = KvRows::of(shape).expect("rows").lanes();
+        let lanes = SeatLanes::of(&kv_lanes, BLOCK, 1, W).expect("lanes");
+        for positions in [300, 1_024, 32_768, 131_072] {
+            let mut pool = table_of(&lanes, 131_072, (4_096 * lanes.lanes()).min(1 << 17));
+            lanes.reserve(&mut pool, 0, positions).expect("promised");
+            let mut promised = RequestBlocks::default();
+            for lane in 0..lanes.lanes() {
+                let blocks = pool.promised(lanes.region(0, lane)).expect("promised");
+                if lanes.window(lane).is_some() {
+                    promised.card_only += blocks;
+                } else {
+                    promised.may_go_below += blocks;
+                }
+            }
+            assert_eq!(
+                kv_lanes.request_blocks(positions, W, BLOCK),
+                promised,
+                "shape {index} at {positions}"
+            );
+            let rings: usize = kv_lanes
+                .lanes()
+                .iter()
+                .filter_map(|lane| lane.window)
+                .map(|window| ring_blocks(window, W, BLOCK).min(positions.div_ceil(BLOCK)))
+                .sum();
+            assert_eq!(promised.card_only, rings, "shape {index} at {positions}");
+        }
+    }
+    // the 12B's long decode over 32-position blocks
+    let kv_lanes = KvRows::of(&shapes[2].0).expect("rows").lanes();
+    let mut lanes = SeatLanes::of(&kv_lanes, BLOCK, 1, W).expect("lanes");
+    let ring = ring_blocks(1_024, W, BLOCK);
+    let total: usize = 1_024 + 3_000;
+    let mut table = table_of(&lanes, 8_192, 20 * ring + total.div_ceil(BLOCK));
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    let windowed = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let mut step = |first: usize, rows: usize| {
+        lanes
+            .map_and_rows(&mut table, 0, first + rows)
+            .expect("mapped");
+        let held = table.held(lanes.region(0, windowed)).expect("held");
+        assert!(
+            held <= ring,
+            "{held} blocks past the bound {ring} at {first}"
+        );
+        let committed = first + rows;
+        let mark = lanes.mark(0, committed, committed);
+        lanes.commit(&mut table, mark).expect("committed");
+        assert!(
+            lanes.stands_at(0, committed),
+            "the window held at {committed}"
+        );
+    };
+    for chunk in 0..4 {
+        step(chunk * W, W);
+    }
+    for position in 1_024..total {
+        step(position, 1);
+    }
+    assert_eq!(
+        lanes.held_end(&table, 0).expect("end"),
+        total.div_ceil(BLOCK)
+    );
+}

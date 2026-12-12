@@ -1159,11 +1159,13 @@ pub fn layer_attention_split(
     if inputs.replicated || inputs.vector_attention || inputs.one_kv_head {
         return whole(WholeAttention::Diagnostic);
     }
-    if own.kv_heads.is_multiple_of(ranks) {
+    // **one cut for every layer** (ADR-0049 amendment of 2026-12-12, decision 1): the group's table has one block, so
+    // a shape any of whose layers the cards cannot cut by key heads slices every layer alike
+    let slices = layered_slices(shape, ranks);
+    if slices == 1 {
         return key_head_shares(own.query_heads, own.kv_heads, ranks)
             .map_or(whole(WholeAttention::Shape), AttentionSplit::KeyHeads);
     }
-    let slices = ranks / crate::partition::gcd(ranks, own.kv_heads);
     if slices > GRID_MERGE_SLICES {
         return whole(WholeAttention::GridMerge);
     }
@@ -1174,6 +1176,30 @@ pub fn layer_attention_split(
         return whole(WholeAttention::GridOutput);
     }
     AttentionSplit::Grid(places)
+}
+
+/// **The sequence slices of a layered shape's group of `ranks`** (ADR-0049 amendment of 2026-12-12, decision 1):
+/// `s = N / G`, `G = gcd(N, every layer's key heads)`, one for every layer, since the group's pool has one table and one
+/// block. One where the cards divide every layer's key heads (the key-head split), and on one card; one for a shape of
+/// no layer kinds (its own rule, [`attention_split`]).
+#[must_use]
+pub fn layered_slices(shape: &ShapeFacts, ranks: usize) -> usize {
+    if shape.layer_kinds.is_none() || ranks < 2 {
+        return 1;
+    }
+    let common = (0..shape.layers).fold(ranks, |common, layer| {
+        crate::partition::gcd(common, shape.of_layer(layer).kv_heads.max(1))
+    });
+    ranks / common.max(1)
+}
+
+/// **The positions of a block of a layered shape's group table** (ADR-0049 amendment of 2026-12-12, decision 1):
+/// [`GRID_BLOCK_POSITIONS`] times [`layered_slices`], so block `i` of a seat holds positions `16·(c + i·s)` to
+/// `16·(c + i·s) + 15` on slice `c` and every card stores exactly its own sixteen rows of every block: its pool is
+/// `1/s` of one card's, the table, the lanes and the rings the host's. Sixteen where nothing is sliced.
+#[must_use]
+pub fn layered_block_positions(shape: &ShapeFacts, ranks: usize) -> usize {
+    crate::partition::GRID_BLOCK_POSITIONS * layered_slices(shape, ranks)
 }
 
 /// **The sequence slices each card's cache of layer `layer` is one of**, in rank order ([`layer_attention_split`]): its
@@ -4366,14 +4392,14 @@ mod tests {
         assert_eq!(PlaneClass::Nvfp4.row_tile(), 128);
     }
 
-    /// **A Gemma 4 layer whose key heads the cards do not divide is cut in sequence slices** (ADR-0049 amendment of
-    /// 2026-12-12): for every kind of the four sizes over two to eight cards, a grid of `gcd(N, key heads)` key-head
-    /// groups by `N / gcd` slices; every query head attended by each slice of its group and projected by exactly one
+    /// **A Gemma 4 group some layer of which the cards cannot cut by key heads is cut in sequence slices, every layer
+    /// alike** (ADR-0049 amendment of 2026-12-12): for the four sizes over two to eight cards, every layer a grid of
+    /// `G = gcd(N, every layer's key heads)` key-head groups by `N / G` slices (one table, one block); every query head attended by each slice of its group and projected by exactly one
     /// card; no key head cached by two key-head groups, each card caching its group's key heads for one slice of the
     /// blocks; the output projection split at every size, a pair included.
     ///
-    /// **Mutation caught:** the replicated query-head shares answered again (a key head cached whole on two cards), or
-    /// a slice count that is not `N / gcd`.
+    /// **Mutation caught:** the replicated query-head shares answered again (a key head cached whole on two cards), a
+    /// slice count that is not `N / G`, or one layer of a sliced group cut by key heads (two block sizes in one table).
     #[test]
     fn a_layer_whose_key_heads_do_not_divide_the_cards_is_cut_in_sequence_slices() {
         let none = AttentionInputs::default();
@@ -4382,7 +4408,10 @@ mod tests {
                 for layer in 0..facts.layers {
                     let own = facts.of_layer(layer);
                     let split = layer_attention_split(&facts, layer, ranks, none);
-                    if own.kv_heads.is_multiple_of(ranks) {
+                    let common = (0..facts.layers).fold(ranks, |common, other| {
+                        crate::partition::gcd(common, facts.of_layer(other).kv_heads)
+                    });
+                    if common == ranks {
                         assert!(
                             matches!(split, AttentionSplit::KeyHeads(_)),
                             "{name} {layer} {ranks}"
@@ -4392,8 +4421,9 @@ mod tests {
                     let AttentionSplit::Grid(places) = &split else {
                         panic!("{name} {layer} {ranks}: {split:?}");
                     };
-                    let groups = crate::partition::gcd(ranks, own.kv_heads);
+                    let groups = common;
                     let slices = ranks / groups;
+                    assert_eq!(layered_slices(&facts, ranks), slices);
                     assert_eq!(places.len(), ranks);
                     let mut projected = vec![0_usize; own.query_heads];
                     let mut attended = vec![0_usize; own.query_heads];
@@ -4649,8 +4679,16 @@ mod tests {
                     let kind = layout.kind_of(layer);
                     let kv_heads = kind.kv_elements / kind.head_dim;
                     let split = layer_attention_split(&facts, layer, ranks, none);
+                    // one cut for every layer: the group's slices, its blocks of 16·s positions
+                    let slices = layered_slices(&facts, ranks);
+                    assert_eq!(
+                        layered_block_positions(&facts, ranks),
+                        16 * slices,
+                        "{name} {ranks}"
+                    );
                     match &split {
                         AttentionSplit::KeyHeads(shares) => {
+                            assert_eq!(slices, 1, "{name} {layer} {ranks}");
                             assert!(kv_heads.is_multiple_of(ranks), "{name} {layer} {ranks}");
                             assert!(
                                 shares
@@ -4658,8 +4696,12 @@ mod tests {
                                     .all(|share| share.key.len() == kv_heads / ranks)
                             );
                         }
-                        AttentionSplit::Grid(_) => {
-                            assert!(!kv_heads.is_multiple_of(ranks), "{name} {layer} {ranks}");
+                        AttentionSplit::Grid(places) => {
+                            assert!(slices > 1, "{name} {layer} {ranks}");
+                            assert!(
+                                places.iter().all(|place| place.slices == slices),
+                                "{name} {layer} {ranks}"
+                            );
                         }
                         other => panic!("{name} {layer} {ranks}: {other:?}"),
                     }
@@ -4713,13 +4755,20 @@ mod tests {
         assert_eq!(label(&b31, full, 2), "key-heads 2,2");
         assert_eq!(label(&b31, full, 4), "key-heads 1,1,1,1");
         assert_eq!(label(&b31, full, 8), "grid 4x2");
+        assert_eq!(label(&b31, sliding, 8), "grid 4x2");
         assert_eq!(label(&b31, full, 3), "grid 1x3");
+        assert_eq!(layered_block_positions(&b31, 2), 16);
+        assert_eq!(layered_block_positions(&b31, 8), 32);
         let (_, b12, layout12) = by_name("gemma4-12b");
         let full12 = (0..b12.layers)
             .find(|layer| !layout12.is_windowed(*layer))
             .expect("full");
-        assert_eq!(label(&b12, 0, 2), "key-heads 4,4");
+        // the 12B's sliding layers follow its full layers' one key head: every layer in two slices of 32-position blocks
+        assert_eq!(label(&b12, 0, 2), "grid 1x2");
         assert_eq!(label(&b12, full12, 2), "grid 1x2");
+        assert_eq!(layer_cache_key_heads(&b12, 0, 2, none), vec![8, 8]);
+        assert_eq!(layered_block_positions(&b12, 2), 32);
+        assert_eq!(layered_block_positions(&b12, 4), 64);
         assert_eq!(layer_cache_key_heads(&b12, full12, 2, none), vec![1, 1]);
         assert_eq!(layer_cache_slices(&b12, full12, 2, none), vec![2, 2]);
         let (_, e2b, layout2) = by_name("gemma4-e2b");
@@ -4728,7 +4777,10 @@ mod tests {
         assert_eq!(layer_cache_key_heads(&e2b, 34, 2, none), vec![0, 0]);
         let (_, e4b, _) = by_name("gemma4-e4b");
         assert_eq!(label(&e4b, 0, 2), "key-heads 1,1");
+        assert_eq!(layered_block_positions(&e4b, 2), 16);
         assert_eq!(label(&e4b, 0, 4), "grid 2x2");
+        assert_eq!(layered_block_positions(&e2b, 2), 32);
+        assert_eq!(layered_block_positions(&e2b, 3), 48);
         // what keeps an attention whole keeps a layer's whole
         assert_eq!(
             layer_attention_split(&b31, 0, 2, AttentionInputs::of_cache(true, false)),
