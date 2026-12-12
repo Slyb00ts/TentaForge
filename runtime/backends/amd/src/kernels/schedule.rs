@@ -6565,6 +6565,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionFlashFp8KeysFp8ValuesH16
         | Program::CopyFlat
         | Program::CopyList
+        | Program::CopyColumns
         | Program::F32Add
         | Program::GatedSiluQ8
         | Program::Q8Quantize
@@ -6604,6 +6605,12 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::KvAppendBatched2048
         | Program::AttentionDecodeMha128
         | Program::AttentionDecodeRowsMha128
+        | Program::AttentionFlashMha128H4
+        | Program::AttentionFlashMha128H8
+        | Program::AttentionDecodeMha128H4
+        | Program::AttentionDecodeMha128H8
+        | Program::AttentionDecodeRowsMha128H4
+        | Program::AttentionDecodeRowsMha128H8
         | Program::MoeRoute
         | Program::MoeRouteE256Shared
         | Program::MoeRoutePartialsE256
@@ -7542,15 +7549,19 @@ fn grid_prompt(query_heads: usize) -> io::Result<Program> {
 /// the pair, ADR-0049 slice S24-7): the twenty-four-head program's body emitted at the share's
 /// geometry — twelve heads over two key heads, or six over one. A share no program is emitted for
 /// is refused by name (the residency rule admits none, so a defect).
-fn share_prompt(query_heads: usize) -> io::Result<Program> {
-    match query_heads {
-        12 => Ok(Program::AttentionFlashWideH12),
-        6 => Ok(Program::AttentionFlashWideH6),
-        other => Err(refused(
+///
+/// The routed engine's (OLMoE's split cache) are its own heads of 128 at four or eight key heads.
+fn share_prompt(attention: AttentionGeometry, query_heads: usize) -> io::Result<Program> {
+    match (attention.routed(), query_heads) {
+        (false, 12) => Ok(Program::AttentionFlashWideH12),
+        (false, 6) => Ok(Program::AttentionFlashWideH6),
+        (true, 8) => Ok(Program::AttentionFlashMha128H8),
+        (true, 4) => Ok(Program::AttentionFlashMha128H4),
+        (routed, other) => Err(refused(
             io::ErrorKind::Unsupported,
             format!(
                 "a card attends {other} query heads of a split attention and the split prompt \
-                 programs are emitted for six and twelve"
+                 programs are emitted for six and twelve (four and eight routed; routed: {routed})"
             ),
         )),
     }
@@ -7594,9 +7605,12 @@ fn attention_places_of(
     one_kv_head: bool,
     ranks: usize,
 ) -> io::Result<Option<Vec<tenta_tensor_parallel::partition::AttentionPlace>>> {
-    let runs = attention.gated()
+    // the gated heads of 256 (Qwen 3.5 and 3.8), or the routed engine's heads of 128 over a half-precision cache (OLMoE:
+    // its query and key normed over the whole projection, then each card's own heads compact)
+    let runs = (attention.gated()
         && form.head_norms
-        && attention.prompt(RecurrentCache::Half) == Program::AttentionFlashWide;
+        && attention.prompt(RecurrentCache::Half) == Program::AttentionFlashWide)
+        || (attention.routed() && cache == RecurrentCache::Half);
     if !runs {
         return Ok(None);
     }
@@ -7677,9 +7691,11 @@ pub(crate) fn cached_place(
     let Some(group) = group.filter(|_| cache_split) else {
         return Ok(None);
     };
-    // the engine that runs the shape: the dense engine's facts for a shape with no recurrence (the
-    // hybrid engine's attention-only shapes never split, so never reach here)
-    let facts = if shape.recurrence.is_some() {
+    // the engine that runs the shape: the dense engine's facts for a shape with no recurrence, but the routed
+    // engine's (OLMoE: one query head a key head, a routed feed-forward); the hybrid engine's other attention-only
+    // shapes never split, so never reach here
+    let routed = AttentionGeometry::of(shape).is_ok_and(AttentionGeometry::routed);
+    let facts = if shape.recurrence.is_some() || routed {
         tensor::attention_facts(shape)
     } else {
         crate::kernels::chunk::dense_facts(shape.layers, shape.query_heads, shape.kv_layout)
@@ -7759,6 +7775,11 @@ fn admit_attention_residency(
     let ranks = group.ranks();
     let inputs = residency_inputs(cache, vector_attention, one_kv_head);
     let facts = tensor::shape_facts(shape, recurrence);
+    // a group the host would have refused at placement (its cache whole on every card) is refused here too
+    if let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(&facts, ranks, inputs)
+    {
+        return Err(refused(io::ErrorKind::Unsupported, why));
+    }
     // **the cut itself, not whether it splits** (S24-8 review M2): a grid and a key-head split
     // both split, and hold different weights — every key head of a grid's group against a share
     let charged = tenta_tensor_parallel::residency::attention_split(&facts, ranks, inputs).cut();
@@ -7793,6 +7814,29 @@ fn admit_attention_residency(
         ));
     }
     Ok(())
+}
+
+/// **A window of columns of every row, compact** (`Program::CopyColumns`, OLMoE's split cache): `rows` rows of
+/// `own_row` bytes from rows `whole_row` bytes apart at `source` to rows `own_row` bytes apart at `destination`. It
+/// waits for whatever came before it.
+fn copy_columns_dispatch(
+    destination: u64,
+    source: u64,
+    rows: usize,
+    (own_row, whole_row): (usize, usize),
+) -> Dispatch {
+    Dispatch {
+        program: Program::CopyColumns,
+        barrier: true,
+        workgroups: rows as u32,
+        // s8 the quads a row and s9 the source's row bytes, then s10 the destination's
+        arguments: vec![
+            (0, destination),
+            (8, source),
+            (16, (own_row / 16) as u64 | ((whole_row as u64) << 32)),
+            (24, own_row as u64),
+        ],
+    }
 }
 
 /// The timing diagnostic's submission: every dispatch of the plan on its own, priced.
@@ -21176,10 +21220,22 @@ impl ScheduleEngine {
                 // places, so only the first has to wait for the row.
                 // **With no per-head norm the query projection writes the query staging itself**: a
                 // plain query's heads stand one after another in both, and the norm was the copy.
-                let query_target = if self.form.head_norms {
+                // **A routed card of a split attention projects its query and its key whole** (OLMoE's split
+                // cache): each is normed over the whole projection, so the whole query lands in the attended
+                // rows' buffer (written only by the attention, after its heads are taken) and the whole key in
+                // the query's, and the card takes its own heads' columns of both, compact, once they are normed.
+                let routed_split = self.attention.routed() && split_attention.is_some();
+                let query_target = if routed_split {
+                    work.core.attended.va()
+                } else if self.form.head_norms {
                     work.mixed.va()
                 } else {
                     work.core.query.va()
+                };
+                let key_target = if routed_split {
+                    work.core.query.va()
+                } else {
+                    key_stage
                 };
                 if let Some(query) = layer.query.as_ref() {
                     quantize_rows(
@@ -21200,7 +21256,7 @@ impl ScheduleEngine {
                 };
                 for (index, (plane, target)) in [
                     (query_plane, query_target),
-                    (key_plane, key_stage),
+                    (key_plane, key_target),
                     (value_plane, value_stage),
                 ]
                 .into_iter()
@@ -21334,13 +21390,36 @@ impl ScheduleEngine {
                         ),
                     };
                     plan.push(whole(
-                        work.core.query.va(),
+                        query_target,
                         layer.q_norm,
                         shape.query_heads * shape.head_dim,
                         true,
                     ));
                     // the keys are not the queries, and neither reads the other
-                    plan.push(whole(key_stage, layer.k_norm, cache_row, false));
+                    plan.push(whole(
+                        key_target,
+                        layer.k_norm,
+                        shape.kv_heads * shape.head_dim,
+                        false,
+                    ));
+                    // a split card's own heads, compact: the key first, out of the query's buffer the query then
+                    // takes back
+                    if let (true, Some((_, heads))) = (routed_split, split_attention) {
+                        let whole_row = shape.kv_heads * shape.head_dim * 4;
+                        let own_row = heads_kv * shape.head_dim * 4;
+                        let first = heads.first_query * shape.head_dim * 4;
+                        for (destination, source) in [
+                            (key_stage, work.core.query.va()),
+                            (work.core.query.va(), work.core.attended.va()),
+                        ] {
+                            plan.push(copy_columns_dispatch(
+                                destination,
+                                source + first as u64,
+                                count,
+                                (own_row, whole_row),
+                            ));
+                        }
+                    }
                 }
                 // **A grid card's slice** (ADR-0049 S24-8): its key-head group's heads are attended
                 // over its own blocks, and the heads it projects are the share whose slices'
@@ -21414,7 +21493,7 @@ impl ScheduleEngine {
                         None if self.vector_attention => Ok(PackedRoad::Tiled),
                         None => match (split_attention, grid_heads) {
                             (Some(_), Some(_)) => grid_prompt(heads_q),
-                            (Some(_), None) => share_prompt(heads_q),
+                            (Some(_), None) => share_prompt(self.attention, heads_q),
                             (None, _) => Ok(self.attention.prompt(self.cache)),
                         }
                         .map(PackedRoad::Flash),
@@ -21715,7 +21794,7 @@ impl ScheduleEngine {
                             // shape the reference runs for a prompt.
                             let program = match (split_attention, grid_heads) {
                                 (Some(_), Some(_)) => grid_prompt(heads_q),
-                                (Some(_), None) => share_prompt(heads_q),
+                                (Some(_), None) => share_prompt(self.attention, heads_q),
                                 (None, _) => Ok(self.attention.prompt(self.cache)),
                             };
                             let program = match program {
@@ -21793,6 +21872,7 @@ impl ScheduleEngine {
                                     values: value_layer,
                                     scratch: work.slice_rows.va(),
                                     records: work.slice_pairs.va() + records_at as u64,
+                                    key_heads: heads_kv,
                                 },
                             );
                             match attending {
@@ -22194,9 +22274,11 @@ impl ScheduleEngine {
                 // and the quantization the two programs leave in turn) and the quantization of
                 // the gathered tile after the exchange goes.
                 let output_plane = layer.output.unwrap();
+                // (a lone row's conversion is the flat one, which quantizes nothing: an ungated pair's lone step, the
+                // routed engine's, gathers its flat halves)
                 let quantized_halves = gathered
                     && !fp8_rows
-                    && (count > 1 || !self.attention.gated())
+                    && count > 1
                     && gathered_halves_quantize(&output_plane, attended_width, count);
                 if (count > 1 || !self.attention.gated()) && !gate_quantizes {
                     if gathered && flat.is_some() {
@@ -22208,6 +22290,10 @@ impl ScheduleEngine {
                     }
                     if gathered {
                         let full = shape.query_heads * shape.head_dim;
+                        // **a lone row's half is flat** (`Program::HalfFlat`): this card's heads stand at their columns
+                        // of the one row, not at their run of a tile of sixteen tokens (an ungated pair's lone step,
+                        // the routed engine's, is the first road to gather it)
+                        let tile_at = if count == 1 { flat_at } else { tile_at };
                         let mut own = half_into_tile(
                             gather + tile_at,
                             work.core.attended.va(),
@@ -35077,6 +35163,9 @@ mod fp8_ring_tests;
 
 #[cfg(test)]
 mod dispatch_levers_device_tests;
+
+#[cfg(test)]
+mod routed_share_device_tests;
 
 #[cfg(test)]
 mod flat_rows_device_tests;

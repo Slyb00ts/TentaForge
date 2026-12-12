@@ -154,10 +154,10 @@ fn dispatch(
 /// tied head at 4 and 8 bits, group 64, `BF16` scales and biases (the MLX releases' setting), at 16, 32, 64 and 128
 /// tokens through the product table, each pass's rows the bits of a pass of the engine's wave (256 tokens); the micro,
 /// narrow and wide tiles, each forced over the 256 tokens, the table's pass; the micro and narrow tiles forced over a
-/// pass of 2, 3, 5 and 6 rows, each row its row of the wave; and each of the first eight tokens alone in
-/// a one-row pass's sixteen-row tile (other values past it), that token's row of the wave, through the table's tile and
-/// through the column form a one-row pass runs (`affine_tile_column`). A one-row decode pass and a
-/// prompt wave then read one definition, whatever the width.
+/// pass of 2, 3, 5 and 6 rows (other values past them in the tile), each row its row of the wave; and each of the
+/// first eight tokens alone in a one-row pass's sixteen-row tile (other values past it), that token's row of the wave,
+/// through the table's tile and through the column form a one-row pass runs (`affine_tile_column`). A one-row decode
+/// pass and a prompt wave then read one definition, whatever the width.
 ///
 /// **Mutation caught.** A group's bias added without its activation sum, or a scale read from the next group, moves
 /// every product past the bound; a one-row pass on the single-token form moves every bit of its row against the
@@ -278,14 +278,33 @@ fn gemma4_affine_tiles_answer_one_bits() {
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
             }
-            // the micro and narrow tiles forced over a pass of 2, 3, 5 and 6 rows (one token tile of the wave's first
-            // tokens, the 32-row geometry's short passes), each row against its row of the wave
+            // the micro and narrow tiles forced over a pass of 2, 3, 5 and 6 rows (the 32-row geometry's short passes),
+            // each row against its row of the wave: the pass's tile holds the wave's first `width` rows and other values
+            // past them, so a row that read past the width would move
             for width in [2_usize, 3, 5, 6] {
                 for (tile_kind, tokens_per_tile) in [
                     (AffineTile::Micro, GEMM_MICRO_TOKENS_PER_TILE),
                     (AffineTile::Narrow, GEMM_NARROW_TOKENS_PER_TILE),
                 ] {
                     let token_tiles = width.div_ceil(tokens_per_tile);
+                    let tile_rows = token_tiles * tokens_per_tile;
+                    let mut short = input[..width * columns].to_vec();
+                    short.extend(
+                        (0..(tile_rows - width) * columns)
+                            .map(|index| pseudo_random(seed ^ 0x99 ^ width as u64, index)),
+                    );
+                    let short_source = upload(&runner, &floats(&short));
+                    let short_tile = runner
+                        .allocate_device((tile_rows * columns * 2) as u64)
+                        .expect("a buffer");
+                    runner
+                        .submit(&[Dispatch {
+                            program: Program::PrefillHalf,
+                            barrier: true,
+                            workgroups: sliced_workgroups(columns, tile_rows),
+                            arguments: half_arguments(short_tile.va(), short_source.va(), columns),
+                        }])
+                        .expect("the short pass's tile is written");
                     let output = runner
                         .allocate_device((token_tiles * tokens_per_tile * rows * 4) as u64)
                         .expect("a buffer");
@@ -298,7 +317,7 @@ fn gemma4_affine_tiles_answer_one_bits() {
                             arguments: affine_gemm_arguments(
                                 output.va(),
                                 weights.va(),
-                                tile.va(),
+                                short_tile.va(),
                                 rows,
                                 columns,
                                 token_tiles,

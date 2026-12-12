@@ -42,42 +42,43 @@ use super::{
     AttentionWideInt4KeysFp8ValuesKernelIr, AttentionWideKernelIr, AttentionWideRowsKernelIr,
     AttentionWideTiledKernelIr, Bf16GemmF16KernelIr, Bf16GemmF16T1KernelIr, Bf16GemmF16T16KernelIr,
     Bf16GemmF16T32KernelIr, Bf16RerankKernelIr, ChainIdsKernelIr, ConvCausalKernelIr,
-    CopyFlatKernelIr, CopyListKernelIr, DeltaChunkedKernelIr, DeltaRuleF16KernelIr,
-    DeltaRuleKernelIr, DeltaRuleSigmoidKernelIr, DeltaSplitKernelIr, DeltaWmmaKernelIr,
-    DflashConvKernelIr, DspineBridgeKernelIr, ElementwiseKernelIr, EmbedGatherBf16KernelIr,
-    EmbedGatherKernelIr, EmbedGatherQ4KernelIr, EmbedGatherQ5KernelIr, EmbedGatherQ6KernelIr,
-    EmbedGatherQ8KernelIr, Emitter, EmitterError, F16GemmF16KernelIr, F16GemmF16T16KernelIr,
-    F16GemmF16T32KernelIr, F32AddKernelIr, F32ArgmaxKernelIr, F32DotKernelIr, F32Top16KernelIr,
-    Fp4ProbeKernelIr, Fp8ChannelActivationKernelIr, Fp8ChannelMaximumKernelIr,
-    Fp8ChannelR32T16KernelIr, Fp8ChannelR64T16KernelIr, Fp8ChannelR64T64KernelIr,
-    Fp8ChannelT256KernelIr, Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr, Fp8QuantizeHalfKernelIr,
-    GatedSiluKernelIr, HalfFlatKernelIr, HalfFlatMxKernelIr, HalfFp8KernelIr,
-    HeadNormRotaryFp8KernelIr, HeadNormRotaryKernelIr, Instruction, Int4DotProbeKernelIr,
-    KvAppendBatched128KernelIr, KvAppendBatched256KernelIr, KvAppendBatched384KernelIr,
-    KvAppendBatched512IndexedKernelIr, KvAppendBatched512KernelIr, KvAppendBatched2048KernelIr,
-    KvAppendBatchedInt4KeysFp8ValuesKernelIr, KvAppendBatchedInt4KeysKernelIr,
-    KvAppendBatchedKernelIr, KvAppendFp8H128KernelIr, KvAppendFp8H128Keys1KernelIr,
-    KvAppendFp8H128Keys2KernelIr, KvAppendFp8H128Keys3KernelIr, KvAppendFp8H128Keys4KernelIr,
-    KvAppendFp8R256KernelIr, KvAppendFp8R512KernelIr, KvAppendFp8R1024KernelIr, KvAppendKernelIr,
-    KvPackInt4KernelIr, KvPackNvfp4KernelIr, L2RowKernelIr, MlxAffineKernelIr,
-    MlxAffineQ4W4a8T256KernelIr, MoeCombineKernelIr, MoeGatherHalfKernelIr, MoeGroupE256KernelIr,
-    MoeGroupKernelIr, MoeRouteE256SharedKernelIr, MoeRouteKernelIr, MoeRoutePartialsE256KernelIr,
-    MxActivationFp8KernelIr, MxActivationFp8MaximumKernelIr, MxQuantizeHalfKernelIr,
-    Mxfp4Fp8CostProbeKernelIr, Mxfp4GemmF16KernelIr, Mxfp4GemmF16T1KernelIr,
-    Mxfp4GemmF16T16GluKernelIr, Mxfp4GemmF16T16KernelIr, Mxfp4GemmF16T32KernelIr,
-    Mxfp4GemmF16T48KernelIr, Mxfp4GemmF16T64GluKernelIr, Mxfp4GemmF16T64KernelIr,
-    Mxfp4GemmF16T256GluKernelIr, Mxfp4GemmF16T256KernelIr, Mxfp4W4a8R32T16KernelIr,
-    Mxfp4W4a8R64T16KernelIr, Mxfp4W4a8R64T64KernelIr, Mxfp4W4a8T256KernelIr,
-    NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr, Nvfp4GemmF16T1KernelIr, Nvfp4GemmF16T16KernelIr,
-    Nvfp4GemmF16T32KernelIr, Nvfp4GemmF16T256KernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr,
-    PrefillQuantizeKernelIr, ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr,
-    Q4GemmF16ExpertsKernelIr, Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr,
-    Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr,
-    Q4GemvC2KernelIr, Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr,
-    Q4LoneRowKernelIr, Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr,
-    Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr,
-    Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr,
-    Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
+    CopyColumnsKernelIr, CopyFlatKernelIr, CopyListKernelIr, DeltaChunkedKernelIr,
+    DeltaRuleF16KernelIr, DeltaRuleKernelIr, DeltaRuleSigmoidKernelIr, DeltaSplitKernelIr,
+    DeltaWmmaKernelIr, DflashConvKernelIr, DspineBridgeKernelIr, ElementwiseKernelIr,
+    EmbedGatherBf16KernelIr, EmbedGatherKernelIr, EmbedGatherQ4KernelIr, EmbedGatherQ5KernelIr,
+    EmbedGatherQ6KernelIr, EmbedGatherQ8KernelIr, Emitter, EmitterError, F16GemmF16KernelIr,
+    F16GemmF16T16KernelIr, F16GemmF16T32KernelIr, F32AddKernelIr, F32ArgmaxKernelIr,
+    F32DotKernelIr, F32Top16KernelIr, Fp4ProbeKernelIr, Fp8ChannelActivationKernelIr,
+    Fp8ChannelMaximumKernelIr, Fp8ChannelR32T16KernelIr, Fp8ChannelR64T16KernelIr,
+    Fp8ChannelR64T64KernelIr, Fp8ChannelT256KernelIr, Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr,
+    Fp8QuantizeHalfKernelIr, GatedSiluKernelIr, HalfFlatKernelIr, HalfFlatMxKernelIr,
+    HalfFp8KernelIr, HeadNormRotaryFp8KernelIr, HeadNormRotaryKernelIr, Instruction,
+    Int4DotProbeKernelIr, KvAppendBatched128KernelIr, KvAppendBatched256KernelIr,
+    KvAppendBatched384KernelIr, KvAppendBatched512IndexedKernelIr, KvAppendBatched512KernelIr,
+    KvAppendBatched2048KernelIr, KvAppendBatchedInt4KeysFp8ValuesKernelIr,
+    KvAppendBatchedInt4KeysKernelIr, KvAppendBatchedKernelIr, KvAppendFp8H128KernelIr,
+    KvAppendFp8H128Keys1KernelIr, KvAppendFp8H128Keys2KernelIr, KvAppendFp8H128Keys3KernelIr,
+    KvAppendFp8H128Keys4KernelIr, KvAppendFp8R256KernelIr, KvAppendFp8R512KernelIr,
+    KvAppendFp8R1024KernelIr, KvAppendKernelIr, KvPackInt4KernelIr, KvPackNvfp4KernelIr,
+    L2RowKernelIr, MlxAffineKernelIr, MlxAffineQ4W4a8T256KernelIr, MoeCombineKernelIr,
+    MoeGatherHalfKernelIr, MoeGroupE256KernelIr, MoeGroupKernelIr, MoeRouteE256SharedKernelIr,
+    MoeRouteKernelIr, MoeRoutePartialsE256KernelIr, MxActivationFp8KernelIr,
+    MxActivationFp8MaximumKernelIr, MxQuantizeHalfKernelIr, Mxfp4Fp8CostProbeKernelIr,
+    Mxfp4GemmF16KernelIr, Mxfp4GemmF16T1KernelIr, Mxfp4GemmF16T16GluKernelIr,
+    Mxfp4GemmF16T16KernelIr, Mxfp4GemmF16T32KernelIr, Mxfp4GemmF16T48KernelIr,
+    Mxfp4GemmF16T64GluKernelIr, Mxfp4GemmF16T64KernelIr, Mxfp4GemmF16T256GluKernelIr,
+    Mxfp4GemmF16T256KernelIr, Mxfp4W4a8R32T16KernelIr, Mxfp4W4a8R64T16KernelIr,
+    Mxfp4W4a8R64T64KernelIr, Mxfp4W4a8T256KernelIr, NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr,
+    Nvfp4GemmF16T1KernelIr, Nvfp4GemmF16T16KernelIr, Nvfp4GemmF16T32KernelIr,
+    Nvfp4GemmF16T256KernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr, PrefillQuantizeKernelIr,
+    ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr, Q4GemmF16ExpertsKernelIr,
+    Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr, Q4GemmF16T1cKernelIr,
+    Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr, Q4GemvC2KernelIr,
+    Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr, Q4LoneRowKernelIr,
+    Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr, Q5GemmF16T32KernelIr,
+    Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr, Q6GemmF16T1cKernelIr,
+    Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr, Q6GemvKernelIr,
+    Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
     Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
     Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40W4a8T256KernelIr,
     QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr,
@@ -95,12 +96,14 @@ use super::{
     attention_decode_fused_h8_program, attention_decode_fused_h12_program,
     attention_decode_fused_h16_program, attention_decode_fused_program,
     attention_decode_int4_keys_fp8_values_program, attention_decode_int4_keys_program,
+    attention_decode_mha128_h4_program, attention_decode_mha128_h8_program,
     attention_decode_mha128_program, attention_decode_program,
     attention_decode_rows_fp8_h4_program, attention_decode_rows_fp8_h8_program,
     attention_decode_rows_fp8_h12_program, attention_decode_rows_fp8_h16_program,
     attention_decode_rows_fp8_program, attention_decode_rows_h4_program,
     attention_decode_rows_h8_program, attention_decode_rows_h12_program,
-    attention_decode_rows_h16_program, attention_decode_rows_mha128_program,
+    attention_decode_rows_h16_program, attention_decode_rows_mha128_h4_program,
+    attention_decode_rows_mha128_h8_program, attention_decode_rows_mha128_program,
     attention_decode_rows_program, attention_flash_dflash_program, attention_flash_dspine_program,
     attention_flash_dspine_seats_h8_program, attention_flash_dspine_seats_h16_program,
     attention_flash_dspine_seats_program, attention_flash_fp8_cache_h6_program,
@@ -114,7 +117,8 @@ use super::{
     attention_flash_h8_program, attention_flash_h12_program, attention_flash_h16_program,
     attention_flash_h64x32_bidirectional_program, attention_flash_h128_program,
     attention_flash_h128x32_program, attention_flash_int4_keys_fp8_values_program,
-    attention_flash_int4_keys_program, attention_flash_mha128_program, attention_flash_program,
+    attention_flash_int4_keys_program, attention_flash_mha128_h4_program,
+    attention_flash_mha128_h8_program, attention_flash_mha128_program, attention_flash_program,
     attention_flash_qwen4_dflash_sliding_seats_program, attention_flash_wide_grid_h6_program,
     attention_flash_wide_grid_h12_program, attention_flash_wide_grid_program,
     attention_flash_wide_h6_program, attention_flash_wide_h12_program,
@@ -128,10 +132,10 @@ use super::{
     attention_wide_program, attention_wide_rows_program, attention_wide_tiled_program,
     bf16_gemm_f16_program, bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program,
     bf16_gemm_f16_t32_program, bf16_rerank_program, chain_ids_program, conv_causal_program,
-    copy_flat_program, copy_list_program, delta_chunked_program, delta_rule_f16_program,
-    delta_rule_program, delta_rule_sigmoid_program, delta_split_program, delta_wmma_program,
-    dflash_conv_program, dspine_finish_program, dspine_message_program, dspine_rank_sum_program,
-    dspine_resolve_program, dspine_row_scale_program, elementwise_program,
+    copy_columns_program, copy_flat_program, copy_list_program, delta_chunked_program,
+    delta_rule_f16_program, delta_rule_program, delta_rule_sigmoid_program, delta_split_program,
+    delta_wmma_program, dflash_conv_program, dspine_finish_program, dspine_message_program,
+    dspine_rank_sum_program, dspine_resolve_program, dspine_row_scale_program, elementwise_program,
     embed_gather_bf16_program, embed_gather_program, embed_gather_q4_program,
     embed_gather_q5_program, embed_gather_q6_program, embed_gather_q8_program,
     f16_gemm_f16_program, f16_gemm_f16_t16_program, f16_gemm_f16_t32_program, f32_add_program,
@@ -859,6 +863,46 @@ pub(super) fn build_attention_decode_rows_mha128(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, attention_decode_rows_mha128_spec())
+}
+
+pub(super) fn build_attention_flash_mha128_h4(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_mha128_h4_spec())
+}
+
+pub(super) fn build_attention_flash_mha128_h8(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_mha128_h8_spec())
+}
+
+pub(super) fn build_attention_decode_mha128_h4(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_decode_mha128_h4_spec())
+}
+
+pub(super) fn build_attention_decode_mha128_h8(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_decode_mha128_h8_spec())
+}
+
+pub(super) fn build_attention_decode_rows_mha128_h4(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_decode_rows_mha128_h4_spec())
+}
+
+pub(super) fn build_attention_decode_rows_mha128_h8(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_decode_rows_mha128_h8_spec())
+}
+
+pub(super) fn build_copy_columns(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, copy_columns_spec())
 }
 
 pub(super) fn build_moe_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -4097,6 +4141,102 @@ fn attention_decode_rows_mha128_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0013,
         source_bytes: AttentionDecodeRowsMha128KernelIr::V1.canonical_bytes(),
         program: attention_decode_rows_mha128_program().to_vec(),
+    }
+}
+
+/// One card's share of 4 key heads of [`attentionflashmha128`]'s program (OLMoE's split cache on a tensor group): the same
+/// registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_flash_mha128_h4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-mha128-h4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashMha128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: super::share_identity(AttentionFlashMha128KernelIr::V1.canonical_bytes(), 4),
+        program: attention_flash_mha128_h4_program().to_vec(),
+    }
+}
+
+/// One card's share of 8 key heads of [`attentionflashmha128`]'s program (OLMoE's split cache on a tensor group): the same
+/// registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_flash_mha128_h8_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-mha128-h8-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashMha128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: super::share_identity(AttentionFlashMha128KernelIr::V1.canonical_bytes(), 8),
+        program: attention_flash_mha128_h8_program().to_vec(),
+    }
+}
+
+/// One card's share of 4 key heads of [`attentiondecodemha128`]'s program (OLMoE's split cache on a tensor group): the same
+/// registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_decode_mha128_h4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-decode-mha128-h4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionDecodeMha128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000b,
+        source_bytes: super::share_identity(AttentionDecodeMha128KernelIr::V1.canonical_bytes(), 4),
+        program: attention_decode_mha128_h4_program().to_vec(),
+    }
+}
+
+/// One card's share of 8 key heads of [`attentiondecodemha128`]'s program (OLMoE's split cache on a tensor group): the same
+/// registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_decode_mha128_h8_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-decode-mha128-h8-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionDecodeMha128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000b,
+        source_bytes: super::share_identity(AttentionDecodeMha128KernelIr::V1.canonical_bytes(), 8),
+        program: attention_decode_mha128_h8_program().to_vec(),
+    }
+}
+
+/// One card's share of 4 key heads of [`attentiondecoderowsmha128`]'s program (OLMoE's split cache on a tensor group): the same
+/// registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_decode_rows_mha128_h4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-decode-rows-mha128-h4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionDecodeRowsMha128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0013,
+        source_bytes: super::share_identity(
+            AttentionDecodeRowsMha128KernelIr::V1.canonical_bytes(),
+            4,
+        ),
+        program: attention_decode_rows_mha128_h4_program().to_vec(),
+    }
+}
+
+/// One card's share of 8 key heads of [`attentiondecoderowsmha128`]'s program (OLMoE's split cache on a tensor group): the same
+/// registers, so the same granule (asserted against the source by `kernel-forge --check`).
+fn attention_decode_rows_mha128_h8_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-decode-rows-mha128-h8-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionDecodeRowsMha128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0013,
+        source_bytes: super::share_identity(
+            AttentionDecodeRowsMha128KernelIr::V1.canonical_bytes(),
+            8,
+        ),
+        program: attention_decode_rows_mha128_h8_program().to_vec(),
+    }
+}
+
+/// The column copy (OLMoE's split cache on a tensor group). Highest `v7`, so the granule is zero.
+fn copy_columns_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-copy-columns-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: CopyColumnsKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0000,
+        source_bytes: CopyColumnsKernelIr::V1.canonical_bytes(),
+        program: copy_columns_program().to_vec(),
     }
 }
 
@@ -7623,6 +7763,13 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-kv-append-batched-2048-v1" => Ok(kv_append_batched_2048_spec()),
         "gfx1201-attention-decode-mha128-v1" => Ok(attention_decode_mha128_spec()),
         "gfx1201-attention-decode-rows-mha128-v1" => Ok(attention_decode_rows_mha128_spec()),
+        "gfx1201-attention-flash-mha128-h4-v1" => Ok(attention_flash_mha128_h4_spec()),
+        "gfx1201-attention-flash-mha128-h8-v1" => Ok(attention_flash_mha128_h8_spec()),
+        "gfx1201-attention-decode-mha128-h4-v1" => Ok(attention_decode_mha128_h4_spec()),
+        "gfx1201-attention-decode-mha128-h8-v1" => Ok(attention_decode_mha128_h8_spec()),
+        "gfx1201-attention-decode-rows-mha128-h4-v1" => Ok(attention_decode_rows_mha128_h4_spec()),
+        "gfx1201-attention-decode-rows-mha128-h8-v1" => Ok(attention_decode_rows_mha128_h8_spec()),
+        "gfx1201-copy-columns-v1" => Ok(copy_columns_spec()),
         "gfx1201-moe-route-v1" => Ok(moe_route_spec()),
         "gfx1201-moe-route-e256-shared-v1" => Ok(moe_route_e256_shared_spec()),
         "gfx1201-moe-route-partials-e256-v1" => Ok(moe_route_partials_e256_spec()),

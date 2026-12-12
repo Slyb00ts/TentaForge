@@ -505,6 +505,18 @@ impl ShapeFacts {
         }
     }
 
+    /// **Whether this is the routed engine's attention** (OLMoE, ADR-0066): the hybrid engine's attention-only shape of
+    /// one query head a key head, whose query and key are normed over the whole projection. A split card projects them
+    /// whole (their planes stay whole on every card) and caches, attends and projects its own heads' values.
+    #[must_use]
+    pub const fn routed(&self) -> bool {
+        matches!(self.engine, ShardEngine::Hybrid)
+            && self.recurrence.is_none()
+            && self.layer_kinds.is_none()
+            && self.kv_heads > 0
+            && self.query_heads == self.kv_heads
+    }
+
     /// **Whether layer `layer` caches keys and values of its own**: every layer of a shape with no layer kinds; an
     /// owning layer of one that names them (a shared layer reads an earlier layer's cache and holds none).
     #[must_use]
@@ -582,6 +594,17 @@ pub const ATTENTION_SHARE_HEAD_DIM: usize = 256;
 
 /// The query heads a key head of every share shape the split attention programs are emitted for.
 pub const ATTENTION_SHARE_GROUP: usize = 6;
+
+/// **The share shapes the routed engine's split attention programs are emitted for** (OLMoE, the group's split
+/// cache): a card holds four or eight key heads of [`ROUTED_SHARE_HEAD_DIM`] elements, one query head each — the AMD
+/// backend's prompt, decode and verify readers at four and eight heads (`AttentionFlashMha128H4`, `..H8` and their
+/// decode and verify forms). OLMoE's sixteen key heads over a pair or a group of four are both. Its query and key are
+/// normed over the whole projection before any head is turned, so a card projects them whole and caches and attends
+/// its own heads ([`ShapeFacts::routed`]).
+pub const ROUTED_SHARE_KEY_HEADS: [usize; 2] = [4, 8];
+
+/// The head width of every share shape the routed engine's split programs are emitted for.
+pub const ROUTED_SHARE_HEAD_DIM: usize = 128;
 
 /// **The share shapes the dense engine's split attention programs are emitted for** (ADR-0049 slice
 /// S24-7b): a card holds one to four key heads of [`DENSE_SHARE_HEAD_DIM`] elements, each read by
@@ -849,7 +872,9 @@ impl From<bool> for AttentionCut {
 ///
 /// A hybrid shape's shares are [`ATTENTION_SHARE_KEY_HEADS`] key heads of
 /// [`ATTENTION_SHARE_HEAD_DIM`], [`ATTENTION_SHARE_GROUP`] query heads a key head (the hybrid
-/// engine's attention-only models, with no recurrence, have no split program); the dense engine's
+/// engine's other attention-only models, with no recurrence, have no split program); the routed engine's
+/// ([`ShapeFacts::routed`], OLMoE) are [`ROUTED_SHARE_KEY_HEADS`] key heads of [`ROUTED_SHARE_HEAD_DIM`], one query
+/// head each, and it has no grid; the dense engine's
 /// ([`ShapeFacts::engine`]) shares are [`DENSE_SHARE_KEY_HEADS`] key heads of
 /// [`DENSE_SHARE_HEAD_DIM`], [`DENSE_SHARE_GROUP`] query heads a key head, and it has no grid. The
 /// AMD backend refuses a load whose cut decides otherwise (the hybrid engine's
@@ -884,6 +909,10 @@ pub fn attention_split(
             ATTENTION_SHARE_GROUP,
             &ATTENTION_SHARE_KEY_HEADS,
         ),
+        // the routed engine's (OLMoE): one query head a key head, its key-head shares and no grid
+        ShardEngine::Hybrid if shape.routed() => {
+            (ROUTED_SHARE_HEAD_DIM, 1, &ROUTED_SHARE_KEY_HEADS)
+        }
         ShardEngine::Hybrid => return whole(WholeAttention::Shape),
     };
     if shape.head_dim != head_dim
@@ -917,7 +946,7 @@ pub fn attention_split(
         };
     }
     // **The grid** (slice S24-8): past the key heads, or asked by the diagnostic
-    if shape.engine == ShardEngine::Dense {
+    if shape.engine == ShardEngine::Dense || shape.routed() {
         return whole(WholeAttention::GridEngine);
     }
     if inputs.fp8_cache {
@@ -960,6 +989,33 @@ pub fn attention_splits(shape: &ShapeFacts, ranks: usize, inputs: AttentionInput
         attention_split(shape, ranks, inputs),
         AttentionSplit::Whole(_)
     )
+}
+
+/// **Why a group of `ranks` is refused rather than served with every card holding the whole cache** (the owner's
+/// rule: a tensor group's key/value cache is always split over its cards): the routed engine's (OLMoE's) group of a
+/// size no share program is emitted for — three cards, or five to eight — is refused by name at placement and at the
+/// cut. `None` where the group is served: its cache split, or kept whole by an operator's word (the narrow cache, a
+/// diagnostic road) or on one card.
+#[must_use]
+pub fn whole_cache_refusal(
+    shape: &ShapeFacts,
+    ranks: usize,
+    inputs: AttentionInputs,
+) -> Option<String> {
+    match attention_split(shape, ranks, inputs) {
+        AttentionSplit::Whole(why @ (WholeAttention::Share | WholeAttention::GridEngine))
+            if shape.routed() =>
+        {
+            Some(format!(
+                "a routed attention of {} key heads splits its cache over two or four cards (four or eight key heads a \
+                 card), and a group of {ranks} would hold it whole on every card ({}): a tensor group's cache is never \
+                 whole",
+                shape.kv_heads,
+                why.reason()
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// **The key heads each card of a group of `ranks` caches**, in rank order: its share where the
@@ -1870,6 +1926,9 @@ impl ShardModel {
                 (attention.clone(), self.shape)
             };
             if let (Some(share), Some(planes)) = (place.as_ref(), layer.attention.as_ref()) {
+                // **the routed engine's query and key stay whole** on every card: each is normed over the whole
+                // projection before a head is turned, so a card projects both whole and keeps its own heads
+                let routed = own.routed();
                 // a hybrid query head's rows beside its gate's; a dense query head's are its own
                 // (a shape of layer kinds is Gemma 4's, whose query heads have no gate on either engine)
                 let query_rows = match self.engine {
@@ -1878,15 +1937,18 @@ impl ShardModel {
                 };
                 let kv_rows = own.head_dim;
                 let queries = share.query.start * query_rows..share.query.end * query_rows;
-                runs.push(split(
-                    &planes.query,
-                    planes.query.row_runs(std::slice::from_ref(&queries))?,
-                    (queries.len(), planes.query.columns),
-                )?);
+                if !routed {
+                    runs.push(split(
+                        &planes.query,
+                        planes.query.row_runs(std::slice::from_ref(&queries))?,
+                        (queries.len(), planes.query.columns),
+                    )?);
+                }
                 // a key head replicated on several cards is a run of each of them; a layer with no keys or values
                 // of its own (a shared one, or values that are its keys) cuts none of the missing
                 let keys = share.key.start * kv_rows..share.key.end * kv_rows;
-                for plane in [&planes.key, &planes.value].into_iter().flatten() {
+                let keys_split = if routed { None } else { planes.key.as_ref() };
+                for plane in [keys_split, planes.value.as_ref()].into_iter().flatten() {
                     runs.push(split(
                         plane,
                         plane.row_runs(std::slice::from_ref(&keys))?,
@@ -2945,6 +3007,54 @@ mod tests {
             assert_eq!(busiest_cache_key_heads(&attention_only, ranks, none), 8);
         }
         assert!(attention_output_splits(3) && !attention_output_splits(2));
+    }
+
+    /// **The routed engine's cache is split by key heads** (OLMoE's sixteen heads of 128, one query head each; the
+    /// owner's rule that a group's cache is never whole on every rank): eight key heads a card on a pair, four on a
+    /// group of four, and whole by name where no share program exists (three, five to eight cards: no grid). The
+    /// query and key planes stay whole on every card, the values are the card's heads'.
+    ///
+    /// **Mutation caught:** the routed shape kept whole (each card holding all sixteen key heads), a grid cut for it,
+    /// a share of two key heads admitted, or its query and key planes cut by heads before their whole-vector norm.
+    #[test]
+    fn the_routed_engines_cache_is_split_by_key_heads() {
+        let routed = ShapeFacts {
+            layer_kinds: None,
+            engine: ShardEngine::Hybrid,
+            layers: 16,
+            query_heads: 16,
+            kv_heads: 16,
+            head_dim: 128,
+            recurrence: None,
+        };
+        assert!(routed.routed());
+        let none = AttentionInputs::of_cache(false, false);
+        assert_eq!(attention_split(&routed, 2, none).label(), "key-heads 8,8");
+        assert_eq!(cache_key_heads(&routed, 2, none), [8, 8]);
+        assert_eq!(cache_key_heads(&routed, 4, none), [4; 4]);
+        assert_eq!(busiest_cache_share(&routed, 4, none), (4, 1));
+        for ranks in [3, 5, 6, 7, 8] {
+            assert!(
+                matches!(
+                    attention_split(&routed, ranks, none),
+                    AttentionSplit::Whole(_)
+                ),
+                "{ranks}"
+            );
+        }
+        // the narrow cache keeps it whole, as every engine's
+        assert_eq!(
+            attention_split(&routed, 2, AttentionInputs::of_cache(true, false)),
+            AttentionSplit::Whole(WholeAttention::NarrowCache)
+        );
+        // a grouped attention-only shape of the hybrid engine is not the routed one
+        assert!(
+            !ShapeFacts {
+                kv_heads: 4,
+                ..routed
+            }
+            .routed()
+        );
     }
 
     /// **A group whose feed-forward cannot give every card a unit is refused by name, and a

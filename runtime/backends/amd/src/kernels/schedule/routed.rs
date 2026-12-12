@@ -726,6 +726,9 @@ pub(super) struct RoutedDecodeAddresses {
     pub(super) values: u64,
     pub(super) scratch: u64,
     pub(super) records: u64,
+    /// **The key heads this card attends**: every one of the model's sixteen, or a tensor group's card's share of
+    /// four or eight (OLMoE's split cache), compact in its query row and its cache row.
+    pub(super) key_heads: usize,
 }
 
 /// **The decode or verify-row attention of a layer over `streams`** (one a row, in pass order):
@@ -756,9 +759,11 @@ pub(super) fn routed_decode_attention(
         // sixteen query heads: the scratch, the head groups and the query row the routed readers
         // share with the four-key-head share programs (the routed readers take a key head a query
         // head themselves)
+        // (a card's share of `k` routed heads is the dense share of `k / 4` key heads of four query heads each: the
+        // same query heads, scratch and head groups)
         heads: DenseHeads {
             first_key: 0,
-            key_heads: 4,
+            key_heads: at.key_heads / 4,
         },
         cache: crate::kernels::catalogue::CacheStreams::HALF,
         // one workgroup a slice: the routed readers' walk is held by no card test
@@ -776,10 +781,20 @@ pub(super) fn routed_decode_attention(
         // the append-only pass of the dense verify plan: the engine appended every row already
         plan.remove(0);
     }
+    if !matches!(at.key_heads, 4 | 8 | 16) {
+        return Err(io::Error::other(format!(
+            "the routed readers attend four, eight or sixteen key heads, and a card holds {}",
+            at.key_heads
+        )));
+    }
     for dispatch in &mut plan {
         dispatch.program = match dispatch.program {
             Program::AttentionDecodeFusedH16 => Program::AttentionDecodeMha128,
             Program::AttentionDecodeRowsH16 => Program::AttentionDecodeRowsMha128,
+            Program::AttentionDecodeFusedH8 => Program::AttentionDecodeMha128H8,
+            Program::AttentionDecodeRowsH8 => Program::AttentionDecodeRowsMha128H8,
+            Program::AttentionDecodeFusedH4 => Program::AttentionDecodeMha128H4,
+            Program::AttentionDecodeRowsH4 => Program::AttentionDecodeRowsMha128H4,
             other => {
                 return Err(io::Error::other(format!(
                     "the routed decode plan dispatched {other:?}"

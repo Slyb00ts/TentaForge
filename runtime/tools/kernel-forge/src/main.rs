@@ -64,8 +64,22 @@ fn derived(kernel: &str, directory: &Path) -> Option<io::Result<(String, &'stati
             kernels::attention_decode_fused::write_mha128()
                 .map(|text| (text, kernels::attention_decode_fused::MHA128_FILE)),
         ),
+        // **One card's share of the routed engine's heads** (OLMoE's split cache on a tensor group): four or eight
+        // key heads, one query head each.
+        "attention-decode-mha128-h4" => Some(routed_fused_share(4)),
+        "attention-decode-mha128-h8" => Some(routed_fused_share(8)),
         _ => None,
     }
+}
+
+/// The routed engine's decode reader over a share of `key_heads` of its key heads.
+fn routed_fused_share(key_heads: u32) -> io::Result<(String, &'static str)> {
+    kernels::attention_decode_fused::write_mha128_share(key_heads).map(|text| {
+        (
+            text,
+            kernels::attention_decode_fused::mha128_share_file(key_heads),
+        )
+    })
 }
 
 /// The fused decode attention of a share of `key_heads` of the dense engine's key heads.
@@ -261,6 +275,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "attention-decode-rows-mha128" => (
             kernels::attention_decode_rows::write_mha128(),
             kernels::attention_decode_rows::MHA128_FILE,
+        ),
+        "attention-decode-rows-mha128-h4" => (
+            kernels::attention_decode_rows::write_mha128_share(4),
+            kernels::attention_decode_rows::mha128_share_file(4),
+        ),
+        "attention-decode-rows-mha128-h8" => (
+            kernels::attention_decode_rows::write_mha128_share(8),
+            kernels::attention_decode_rows::mha128_share_file(8),
         ),
         "kv-append-batched-128" => (
             kernels::small::kv_append_batched_128(),
@@ -659,6 +681,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_mha128(),
             "attention_flash_mha128_gfx1201_v1.s",
         ),
+        "attention-flash-mha128-h4" => (
+            kernels::attention_flash_wide::write_mha128_share(4),
+            kernels::attention_flash_wide::mha128_share_file(4),
+        ),
+        "attention-flash-mha128-h8" => (
+            kernels::attention_flash_wide::write_mha128_share(8),
+            kernels::attention_flash_wide::mha128_share_file(8),
+        ),
         "attention-flash-h128x32" => (
             kernels::attention_flash_wide::write_qwen3_32(),
             "attention_flash_h128x32_gfx1201_v1.s",
@@ -679,6 +709,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "chain-ids" => (kernels::chain_ids::write(), "chain_ids_gfx1201_v1.s"),
         "copy-flat" => (kernels::copy_flat::write(), "copy_flat_gfx1201_v1.s"),
         "copy-list" => (kernels::copy_flat::write_list(), "copy_list_gfx1201_v1.s"),
+        "copy-columns" => (
+            kernels::copy_flat::write_columns(),
+            "copy_columns_gfx1201_v1.s",
+        ),
         "rotary-half" => (kernels::rotary_half::write(), "rotary_half_gfx1201_v1.s"),
         "rotary-int4" => (kernels::rotary_int4::write(), "rotary_int4_gfx1201_v1.s"),
         "nucleus-sampling" => (kernels::sampling::write(), "nucleus_sampling_gfx1201_v1.s"),
@@ -1321,6 +1355,7 @@ const EVERY: &[(&str, &str)] = &[
     ("head-norm-rotary-fp8", "head_norm_rotary_fp8"),
     ("copy-flat", "copy_flat"),
     ("copy-list", "copy_list"),
+    ("copy-columns", "copy_columns"),
     ("rotary-half", "rotary_half"),
     ("rotary-int4", "rotary_int4"),
     ("rotary-partial", "rotary_partial"),
@@ -1432,6 +1467,8 @@ const EVERY: &[(&str, &str)] = &[
     ("attention-flash-h128", "attention_flash_h128"),
     ("attention-flash-h128x32", "attention_flash_h128x32"),
     ("attention-flash-mha128", "attention_flash_mha128"),
+    ("attention-flash-mha128-h4", "attention_flash_mha128_h4"),
+    ("attention-flash-mha128-h8", "attention_flash_mha128_h8"),
     ("attention-flash-wide-h12", "attention_flash_wide_h12"),
     ("attention-flash-wide-h6", "attention_flash_wide_h6"),
     ("attention-flash-wide-q8", "attention_flash_wide_q8"),
@@ -1559,6 +1596,16 @@ const EVERY: &[(&str, &str)] = &[
     (
         "attention-decode-rows-mha128",
         "attention_decode_rows_mha128",
+    ),
+    ("attention-decode-mha128-h4", "attention_decode_mha128_h4"),
+    ("attention-decode-mha128-h8", "attention_decode_mha128_h8"),
+    (
+        "attention-decode-rows-mha128-h4",
+        "attention_decode_rows_mha128_h4",
+    ),
+    (
+        "attention-decode-rows-mha128-h8",
+        "attention_decode_rows_mha128_h8",
     ),
     ("kv-append-batched-128", "kv_append_batched_128"),
     ("kv-append-batched-384", "kv_append_batched_384"),

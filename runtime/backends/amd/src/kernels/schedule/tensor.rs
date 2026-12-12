@@ -1755,8 +1755,16 @@ impl ScheduleEngine {
                 .iter()
                 .map(|layer| match (layer.query, layer.key, layer.value) {
                     (Some(query), Some(key), Some(value)) => {
-                        // a query head's rows beside its gate's
-                        let query_rows = shape.head_dim * 2;
+                        // **the routed engine's query and key are whole on every card** (OLMoE): each is normed over
+                        // the whole projection before a head is turned, so the card projects both whole and takes
+                        // its own heads' columns after the norm (`Program::CopyColumns`); its values are its heads'
+                        let routed = shape_facts(&shape, &self.recurrence).routed();
+                        // a query head's rows beside its gate's (a routed head has no gate)
+                        let query_rows = if routed {
+                            shape.head_dim
+                        } else {
+                            shape.head_dim * 2
+                        };
                         let kv_rows = shape.head_dim;
                         let steps = columns.start / BLOCK_COLUMNS..columns.end / BLOCK_COLUMNS;
                         let output_cut = match (output_splits, layer.output.as_ref()) {
@@ -1796,16 +1804,24 @@ impl ScheduleEngine {
                                 slice: share.slice,
                                 slices: share.slices,
                             },
-                            query: absolute(rows_of(
-                                &query,
-                                share.query.start * query_rows,
-                                share.query.len() * query_rows,
-                            )?)?,
-                            key: absolute(rows_of(
-                                &key,
-                                share.key.start * kv_rows,
-                                share.key.len() * kv_rows,
-                            )?)?,
+                            query: if routed {
+                                absolute(query)?
+                            } else {
+                                absolute(rows_of(
+                                    &query,
+                                    share.query.start * query_rows,
+                                    share.query.len() * query_rows,
+                                )?)?
+                            },
+                            key: if routed {
+                                absolute(key)?
+                            } else {
+                                absolute(rows_of(
+                                    &key,
+                                    share.key.start * kv_rows,
+                                    share.key.len() * kv_rows,
+                                )?)?
+                            },
                             value: absolute(rows_of(
                                 &value,
                                 share.key.start * kv_rows,

@@ -122,6 +122,41 @@ pub fn write_list() -> String {
     out.finish()
 }
 
+/// **A window of columns of every row** (OLMoE's split cache on a tensor group): workgroup `r` copies `s8` quads of
+/// sixteen bytes from row `r` of the source (`s[6:7] + r · s9`) to row `r` of the destination (`s[4:5] + r · s10`),
+/// a thread a quad, at most [`THREADS`] a row. It reduces nothing: a card takes its key heads' columns of a whole
+/// normalized query and key row, compact, as the heads it attends.
+pub fn write_columns() -> String {
+    let mut out = Source::new(
+        "copy_columns_gfx1201_v1.s",
+        "Project-owned gfx1201 column copy: a workgroup a row, a thread a dwordx4 quad of the row's window, the source and destination rows at strides of their own, so a tensor group's card takes its heads' columns of a whole row compact.",
+    );
+    out.comment("s[4:5] destination, s[6:7] source, s8 quads a row, s9 source row bytes, s10 destination row bytes");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.comment("the workgroup identifier this dispatch put in ttmp9: the row");
+    out.line("s_mov_b32 s12, ttmp9");
+    out.line("v_cmp_gt_u32 vcc_lo, s8, v0");
+    out.line("s_and_saveexec_b32 s13, vcc_lo");
+    out.line("s_cbranch_execz .Ldone");
+    out.line("s_mul_i32 s14, s12, s9");
+    out.line("s_mul_i32 s15, s12, s10");
+    out.line(&format!(
+        "v_lshlrev_b32 v1, {}, v0",
+        BYTES_PER_QUAD.trailing_zeros()
+    ));
+    out.line("v_add_u32 v2, s14, v1");
+    out.line("v_add_u32 v3, s15, v1");
+    out.line("global_load_dwordx4 v[4:7], v2, s[6:7]");
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("global_store_dwordx4 v3, v[4:7], s[4:5]");
+    out.line("s_waitcnt vmcnt(0)");
+    out.label(".Ldone");
+    out.line("s_endpgm");
+    out.finish()
+}
+
 /// **The flat copy's body**: workgroup `s9` of the range `s[4:5]` ← `s[6:7]` of `s8` quads.
 fn body(out: &mut Source, unroll: usize) {
     let quads_per_group = THREADS * unroll;

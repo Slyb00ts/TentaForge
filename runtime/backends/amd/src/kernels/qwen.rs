@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 211] = [
+pub const COMPARED_ELSEWHERE: [&str; 218] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -368,6 +368,16 @@ pub const COMPARED_ELSEWHERE: [&str; 211] = [
     // of 2, 8 and 32 rows.
     "AttentionDecodeMha128",
     "AttentionDecodeRowsMha128",
+    // `kernels::schedule::routed_share_device_tests` (OLMoE's split cache on a tensor group): a card's four or eight
+    // key heads, taken by the column copy, attended by the share's prompt, decode and verify readers bit for bit as
+    // the whole programs answer those heads; the column copy moves every row's window and nothing past it.
+    "AttentionFlashMha128H4",
+    "AttentionFlashMha128H8",
+    "AttentionDecodeMha128H4",
+    "AttentionDecodeMha128H8",
+    "AttentionDecodeRowsMha128H4",
+    "AttentionDecodeRowsMha128H8",
+    "CopyColumns",
     // `kernels::routed_experts_device_tests` (ADR-0066, the routed feed-forward): the router's
     // experts and weights bit for bit `tenta_reference::olmoe::route` on OLMoE's layer-0 router and
     // on hostile logits; the sort against a host counting sort; a row's expert outputs bit for bit

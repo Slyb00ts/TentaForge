@@ -20,6 +20,8 @@ mod attention_decode_fused_h8;
 mod attention_decode_int4_keys;
 mod attention_decode_int4_keys_fp8_values;
 mod attention_decode_mha128;
+mod attention_decode_mha128_h4;
+mod attention_decode_mha128_h8;
 mod attention_decode_rows;
 mod attention_decode_rows_fp8;
 mod attention_decode_rows_fp8_h12;
@@ -31,6 +33,8 @@ mod attention_decode_rows_h16;
 mod attention_decode_rows_h4;
 mod attention_decode_rows_h8;
 mod attention_decode_rows_mha128;
+mod attention_decode_rows_mha128_h4;
+mod attention_decode_rows_mha128_h8;
 mod attention_flash;
 mod attention_flash_dflash;
 mod attention_flash_dspine;
@@ -62,6 +66,8 @@ mod attention_flash_h8;
 mod attention_flash_int4_keys;
 mod attention_flash_int4_keys_fp8_values;
 mod attention_flash_mha128;
+mod attention_flash_mha128_h4;
+mod attention_flash_mha128_h8;
 mod attention_flash_qwen4_dflash_sliding_seats;
 mod attention_flash_wide;
 mod attention_flash_wide_grid;
@@ -95,6 +101,7 @@ mod bf16_gemm_f16_t32;
 mod bf16_rerank;
 mod chain_ids;
 mod conv_causal;
+mod copy_columns;
 mod copy_flat;
 mod copy_list;
 mod delta_chunked;
@@ -608,6 +615,13 @@ pub enum Instruction {
     KvAppendBatched2048Program,
     AttentionDecodeMha128Program,
     AttentionDecodeRowsMha128Program,
+    AttentionFlashMha128H4Program,
+    AttentionFlashMha128H8Program,
+    AttentionDecodeMha128H4Program,
+    AttentionDecodeMha128H8Program,
+    AttentionDecodeRowsMha128H4Program,
+    AttentionDecodeRowsMha128H8Program,
+    CopyColumnsProgram,
     MoeRouteProgram,
     MoeRouteE256SharedProgram,
     MoeRoutePartialsE256Program,
@@ -1024,6 +1038,28 @@ pub struct CopyListKernelIr {
     pub workgroup_size: u16,
     pub quads_per_thread: u16,
     pub kernarg_bytes: u16,
+}
+
+/// **The column copy** (OLMoE's split cache on a tensor group): a workgroup a row, a thread a quad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyColumnsKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl CopyColumnsKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 32,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.copy.columns_");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
 }
 
 impl CopyListKernelIr {
@@ -5143,6 +5179,13 @@ impl KvAppendBatched2048KernelIr {
     }
 }
 
+/// **A share program's source identity** (OLMoE's split cache on a tensor group): the whole program's, its key heads
+/// in the last byte, so a share and the whole are never one module.
+const fn share_identity(mut bytes: [u8; 24], key_heads: u8) -> [u8; 24] {
+    bytes[23] = key_heads;
+    bytes
+}
+
 impl AttentionDecodeMha128KernelIr {
     /// The kernarg holds the walk word past the first 128 bytes
     /// (`kernels::chunk::ATTENTION_DECODE_WALK_WORD`).
@@ -7393,6 +7436,34 @@ impl Emitter {
                 output.extend_from_slice(&attention_decode_rows_mha128::program());
                 return Ok(());
             }
+            Instruction::AttentionFlashMha128H4Program => {
+                output.extend_from_slice(&attention_flash_mha128_h4::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashMha128H8Program => {
+                output.extend_from_slice(&attention_flash_mha128_h8::program());
+                return Ok(());
+            }
+            Instruction::AttentionDecodeMha128H4Program => {
+                output.extend_from_slice(&attention_decode_mha128_h4::program());
+                return Ok(());
+            }
+            Instruction::AttentionDecodeMha128H8Program => {
+                output.extend_from_slice(&attention_decode_mha128_h8::program());
+                return Ok(());
+            }
+            Instruction::AttentionDecodeRowsMha128H4Program => {
+                output.extend_from_slice(&attention_decode_rows_mha128_h4::program());
+                return Ok(());
+            }
+            Instruction::AttentionDecodeRowsMha128H8Program => {
+                output.extend_from_slice(&attention_decode_rows_mha128_h8::program());
+                return Ok(());
+            }
+            Instruction::CopyColumnsProgram => {
+                output.extend_from_slice(&copy_columns::program());
+                return Ok(());
+            }
             Instruction::MoeRouteProgram => {
                 output.extend_from_slice(&moe_route::program());
                 return Ok(());
@@ -9079,6 +9150,34 @@ impl Emitter {
 
     pub fn emit_attention_decode_rows_mha128(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_decode_rows_mha128(self)
+    }
+
+    pub fn emit_attention_flash_mha128_h4(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_mha128_h4(self)
+    }
+
+    pub fn emit_attention_flash_mha128_h8(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_mha128_h8(self)
+    }
+
+    pub fn emit_attention_decode_mha128_h4(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_decode_mha128_h4(self)
+    }
+
+    pub fn emit_attention_decode_mha128_h8(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_decode_mha128_h8(self)
+    }
+
+    pub fn emit_attention_decode_rows_mha128_h4(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_decode_rows_mha128_h4(self)
+    }
+
+    pub fn emit_attention_decode_rows_mha128_h8(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_decode_rows_mha128_h8(self)
+    }
+
+    pub fn emit_copy_columns(self) -> Result<NativeModule, EmitterError> {
+        object::build_copy_columns(self)
     }
 
     pub fn emit_moe_route(self) -> Result<NativeModule, EmitterError> {
@@ -10899,6 +10998,34 @@ fn attention_decode_mha128_program() -> [Instruction; 1] {
 
 fn attention_decode_rows_mha128_program() -> [Instruction; 1] {
     [Instruction::AttentionDecodeRowsMha128Program]
+}
+
+fn attention_flash_mha128_h4_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashMha128H4Program]
+}
+
+fn attention_flash_mha128_h8_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashMha128H8Program]
+}
+
+fn attention_decode_mha128_h4_program() -> [Instruction; 1] {
+    [Instruction::AttentionDecodeMha128H4Program]
+}
+
+fn attention_decode_mha128_h8_program() -> [Instruction; 1] {
+    [Instruction::AttentionDecodeMha128H8Program]
+}
+
+fn attention_decode_rows_mha128_h4_program() -> [Instruction; 1] {
+    [Instruction::AttentionDecodeRowsMha128H4Program]
+}
+
+fn attention_decode_rows_mha128_h8_program() -> [Instruction; 1] {
+    [Instruction::AttentionDecodeRowsMha128H8Program]
+}
+
+fn copy_columns_program() -> [Instruction; 1] {
+    [Instruction::CopyColumnsProgram]
 }
 
 fn moe_route_program() -> [Instruction; 1] {

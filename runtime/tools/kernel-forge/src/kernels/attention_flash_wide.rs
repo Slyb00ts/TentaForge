@@ -340,6 +340,19 @@ const MHA128: Geometry = Geometry {
     indexed: false,
 };
 
+/// **One card's share of the routed engine's heads on a tensor-parallel group** (OLMoE, the group's split cache):
+/// `key_heads` key heads of one hundred and twenty-eight, one query head each, compact, so a card's cache row is the
+/// key heads it holds. Every head's arithmetic is [`MHA128`]'s; only the head count and the strides it addresses by
+/// change.
+const fn mha128_share(key_heads: usize) -> Geometry {
+    Geometry {
+        query_stride: key_heads * 128,
+        heads: key_heads,
+        kv_stride: key_heads * 128,
+        ..MHA128
+    }
+}
+
 /// **Qwen3-Reranker 4B's layers** (TF-P02-079 slice 4): thirty-two heads of one hundred and
 /// twenty-eight over the same eight key heads, so four query heads share one; the same cache row.
 const QWEN3_32: Geometry = Geometry {
@@ -1666,6 +1679,19 @@ pub const fn qwen35_grid_file(key_heads: usize) -> &'static str {
 /// over sixteen key heads, a cache row of 2,048.
 pub fn write_mha128() -> String {
     emit(MHA128, false)
+}
+
+/// **The routed engine's prompt attention over one card's share of `key_heads` key heads** ([`mha128_share`]).
+pub fn write_mha128_share(key_heads: usize) -> String {
+    emit(mha128_share(key_heads), false)
+}
+
+/// The source file of [`write_mha128_share`] at `key_heads`.
+pub const fn mha128_share_file(key_heads: usize) -> &'static str {
+    match key_heads {
+        4 => "attention_flash_mha128_h4_gfx1201_v1.s",
+        _ => "attention_flash_mha128_h8_gfx1201_v1.s",
+    }
 }
 
 /// **The same prompt attention at Qwen3-Reranker 4B's geometry**: thirty-two heads over eight.

@@ -438,8 +438,8 @@ pub fn geometry_blocks(window: usize, seats: usize) -> usize {
     seats.saturating_mul(blocks_a_seat)
 }
 
-/// A seat's row reaches its whole window, rounded up to whole blocks, and a block past it (the draft block, and a tile
-/// past its rows). **A window that is not a whole number of blocks is rounded, never refused**: `tenta run` serves a
+/// A seat's row reaches its whole window, rounded up to whole blocks, and two blocks past it (the draft block, and a
+/// tile past its rows). **A window that is not a whole number of blocks is rounded, never refused**: `tenta run` serves a
 /// request's own window (its prompt and its `--predict`, 101 positions for a short ask), and a table refuses a geometry
 /// whose positions end inside a block, so such a run left its drafter out (`EmptyGeometry { field: BlockPositions }`).
 const fn row_positions(window: usize) -> usize {

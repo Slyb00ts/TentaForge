@@ -154,11 +154,13 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// bfloat16 halves (ADR-0050 amendment of 2026-12-10) 274 in a hundred and fifty-five, and its sparse prompt attention's
 /// head rows (a wave a key head's query heads over two tokens, ADR-0068 §9) 276 in a hundred and fifty-six, and an MLX
 /// release's FP8 prompt product (Gemma 4 31B, 2026-12-11) 277 in the same, and the 4- and 8-bit affine column forms
-/// (2026-12-11) 279 in a hundred and fifty-seven.
+/// (2026-12-11) 279 in a hundred and fifty-seven, and the routed engine's share programs of four and eight key heads
+/// (prompt, decode and verify readers) and the column copy (OLMoE's split cache on a tensor group) 286 in a hundred
+/// and sixty-one.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 157 * 65_536;
+pub const CODE_BYTES: u64 = 161 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -909,6 +911,24 @@ pub enum Program {
     /// **The routed engine's verify-pass attention over runs of rows**: `AttentionDecodeRowsH16` at
     /// the same geometry with no rotary; every row answers what `AttentionDecodeMha128` answers.
     AttentionDecodeRowsMha128,
+    /// **One card's share of the routed engine's prompt attention** (OLMoE's split cache on a tensor group):
+    /// [`Self::AttentionFlashMha128`]'s body at four key heads of 128, one query head each, compact.
+    AttentionFlashMha128H4,
+    /// The same at eight key heads (a pair's card).
+    AttentionFlashMha128H8,
+    /// **One card's share of the routed engine's decode reader**: [`Self::AttentionDecodeMha128`] at four key heads,
+    /// compact; every head answers what the whole program answers for it.
+    AttentionDecodeMha128H4,
+    /// The same at eight key heads (a pair's card).
+    AttentionDecodeMha128H8,
+    /// **One card's share of the routed engine's verify reader**: [`Self::AttentionDecodeRowsMha128`] at four key
+    /// heads, compact.
+    AttentionDecodeRowsMha128H4,
+    /// The same at eight key heads (a pair's card).
+    AttentionDecodeRowsMha128H8,
+    /// **A window of columns of every row, compact** (OLMoE's split cache on a tensor group): a workgroup a row, a
+    /// thread a sixteen-byte quad; a card takes its key heads' columns of a whole normalized query and key row.
+    CopyColumns,
     /// **The routed feed-forward's router** (OLMoE, ADR-0066): one workgroup a row, the sixty-four
     /// logits as ADR-0066's product, the top eight by the selection order (NaN below every number,
     /// equal values by ascending index) in ascending expert index, and their weights
@@ -941,7 +961,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 279;
+    pub const COUNT: usize = 286;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1214,6 +1234,13 @@ impl Program {
         Self::KvAppendBatched2048,
         Self::AttentionDecodeMha128,
         Self::AttentionDecodeRowsMha128,
+        Self::AttentionFlashMha128H4,
+        Self::AttentionFlashMha128H8,
+        Self::AttentionDecodeMha128H4,
+        Self::AttentionDecodeMha128H8,
+        Self::AttentionDecodeRowsMha128H4,
+        Self::AttentionDecodeRowsMha128H8,
+        Self::CopyColumns,
         Self::MoeRoute,
         Self::MoeRouteE256Shared,
         Self::MoeRoutePartialsE256,
@@ -1436,6 +1463,13 @@ impl Program {
             Self::KvAppendBatched2048 => "emit_kv_append_batched2048",
             Self::AttentionDecodeMha128 => "emit_attention_decode_mha128",
             Self::AttentionDecodeRowsMha128 => "emit_attention_decode_rows_mha128",
+            Self::AttentionFlashMha128H4 => "emit_attention_flash_mha128_h4",
+            Self::AttentionFlashMha128H8 => "emit_attention_flash_mha128_h8",
+            Self::AttentionDecodeMha128H4 => "emit_attention_decode_mha128_h4",
+            Self::AttentionDecodeMha128H8 => "emit_attention_decode_mha128_h8",
+            Self::AttentionDecodeRowsMha128H4 => "emit_attention_decode_rows_mha128_h4",
+            Self::AttentionDecodeRowsMha128H8 => "emit_attention_decode_rows_mha128_h8",
+            Self::CopyColumns => "emit_copy_columns",
             Self::MoeRoute => "emit_moe_route",
             Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
             Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
@@ -1753,6 +1787,13 @@ impl Program {
             Self::KvAppendBatched2048 => emitter.emit_kv_append_batched2048(),
             Self::AttentionDecodeMha128 => emitter.emit_attention_decode_mha128(),
             Self::AttentionDecodeRowsMha128 => emitter.emit_attention_decode_rows_mha128(),
+            Self::AttentionFlashMha128H4 => emitter.emit_attention_flash_mha128_h4(),
+            Self::AttentionFlashMha128H8 => emitter.emit_attention_flash_mha128_h8(),
+            Self::AttentionDecodeMha128H4 => emitter.emit_attention_decode_mha128_h4(),
+            Self::AttentionDecodeMha128H8 => emitter.emit_attention_decode_mha128_h8(),
+            Self::AttentionDecodeRowsMha128H4 => emitter.emit_attention_decode_rows_mha128_h4(),
+            Self::AttentionDecodeRowsMha128H8 => emitter.emit_attention_decode_rows_mha128_h8(),
+            Self::CopyColumns => emitter.emit_copy_columns(),
             Self::MoeRoute => emitter.emit_moe_route(),
             Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
             Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
@@ -2074,6 +2115,17 @@ impl Program {
             Self::KvAppendBatched2048 => Some("kv_append_batched_2048_gfx1201_v1.s"),
             Self::AttentionDecodeMha128 => Some("attention_decode_mha128_gfx1201_v1.s"),
             Self::AttentionDecodeRowsMha128 => Some("attention_decode_rows_mha128_gfx1201_v1.s"),
+            Self::AttentionFlashMha128H4 => Some("attention_flash_mha128_h4_gfx1201_v1.s"),
+            Self::AttentionFlashMha128H8 => Some("attention_flash_mha128_h8_gfx1201_v1.s"),
+            Self::AttentionDecodeMha128H4 => Some("attention_decode_mha128_h4_gfx1201_v1.s"),
+            Self::AttentionDecodeMha128H8 => Some("attention_decode_mha128_h8_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsMha128H4 => {
+                Some("attention_decode_rows_mha128_h4_gfx1201_v1.s")
+            }
+            Self::AttentionDecodeRowsMha128H8 => {
+                Some("attention_decode_rows_mha128_h8_gfx1201_v1.s")
+            }
+            Self::CopyColumns => Some("copy_columns_gfx1201_v1.s"),
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
             Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
             Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
@@ -2405,6 +2457,14 @@ impl Program {
             Self::KvAppendBatched2048 => 256,
             Self::AttentionDecodeMha128 => ATTENTION_DECODE_WAVES * 32,
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionFlashMha128H4 | Self::AttentionFlashMha128H8 => 32,
+            Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {
+                ATTENTION_DECODE_WAVES * 32
+            }
+            Self::AttentionDecodeRowsMha128H4 | Self::AttentionDecodeRowsMha128H8 => {
+                ATTENTION_DECODE_WAVES * 32
+            }
+            Self::CopyColumns => COPY_THREADS as u16,
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
             Self::MoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
@@ -2704,6 +2764,13 @@ impl Program {
             Self::KvAppendBatched2048 => 0,
             Self::AttentionDecodeMha128 => ATTENTION_DECODE_GROUP_SEGMENT,
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionFlashMha128H4 | Self::AttentionFlashMha128H8 | Self::CopyColumns => 0,
+            Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {
+                ATTENTION_DECODE_GROUP_SEGMENT
+            }
+            Self::AttentionDecodeRowsMha128H4 | Self::AttentionDecodeRowsMha128H8 => {
+                ATTENTION_DECODE_ROWS_SEGMENT
+            }
             Self::MoeRoute => MOE_ROUTE_GROUP_SEGMENT,
             Self::MoeRouteE256Shared => MOE_ROUTE_E256_GROUP_SEGMENT,
             Self::MoeRoutePartialsE256 => 0,
@@ -3189,7 +3256,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 98] = [
+        const MIXED_ONLY: [(&str, &str); 101] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3331,6 +3398,18 @@ mod tests {
             (
                 "AttentionFlashMha128",
                 "the routed engine's prompt attention, sixteen heads of 128 over sixteen key heads (ADR-0066)",
+            ),
+            (
+                "AttentionFlashMha128H4",
+                "a group of four's card of the routed engine's prompt attention, four heads of 128 (OLMoE's split cache)",
+            ),
+            (
+                "AttentionFlashMha128H8",
+                "a pair's card of the routed engine's prompt attention, eight heads of 128 (OLMoE's split cache)",
+            ),
+            (
+                "CopyColumns",
+                "a split routed card's own heads of a whole normed query and key row, compact (OLMoE's split cache)",
             ),
             (
                 "KvAppendBatched2048",

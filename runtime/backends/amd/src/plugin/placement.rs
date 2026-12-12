@@ -802,6 +802,12 @@ pub(crate) fn tensor_placement(
         query.key_encoding == Kv::ENCODING_FP8_E4M3
             && query.value_encoding == Kv::ENCODING_FP8_E4M3,
     );
+    // **a group that would hold its cache whole on every card is refused by name** (the owner's rule: a tensor
+    // group's cache is always split), before any figure is priced for it
+    if let Some(why) = tenta_tensor_parallel::residency::whole_cache_refusal(&facts, ranks, inputs)
+    {
+        return Err(refused(why));
+    }
     let split = tenta_tensor_parallel::residency::attention_split(&facts, ranks, inputs);
     let keys = tenta_tensor_parallel::residency::cache_key_heads(&facts, ranks, inputs);
     let slices = tenta_tensor_parallel::residency::cache_slices(&facts, ranks, inputs);
@@ -2905,9 +2911,9 @@ mod tests {
         // for the qwen4exp programs, ADR-0068, and 128 KiB more for its sigmoid output gate's three, and 64 KiB more for
         // the prompt's delta rule over split bfloat16 halves, ADR-0050 amendment of 2026-12-10, and 64 KiB more for the
         // qwen4exp prompt attention's head-rows program, 2026-12-11, and 64 KiB more for the MLX affine column forms,
-        // 2026-12-11)
-        assert_eq!((card.bytes, card.allocations), (1_884_069_888, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_896_734_720, 54));
+        // 2026-12-11, and 256 KiB more for the routed engine's share programs and the column copy, OLMoE's split cache)
+        assert_eq!((card.bytes, card.allocations), (1_884_332_032, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_896_996_864, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -2916,7 +2922,8 @@ mod tests {
         }
         // the runner (code, two argument arenas, the queue's end-of-pipe and context save) and the
         // tables, each in whole granules
-        assert_eq!(card.code_bytes, 71_303_168);
+        // (a granule more since the code buffer passed 10 MiB with the routed engine's share programs)
+        assert_eq!(card.code_bytes, 73_400_320);
         assert_eq!(
             crate::kernels::schedule::exchange_device_bytes(
                 precision.pass,
@@ -4120,8 +4127,9 @@ mod tests {
         // drafter attentions, a hundred and forty-eight since the qwen4exp programs (ADR-0068), a hundred and fifty since its sigmoid
         // output gate's three, a hundred and fifty-five since the delta rule over split bfloat16 halves (2026-12-10), a
         // hundred and fifty-six since the qwen4exp prompt attention's head-rows program (2026-12-11), a hundred and
-        // fifty-seven since the MLX affine column forms (2026-12-11).
-        assert_eq!(qwen.bytes, 992_518_144);
+        // fifty-seven since the MLX affine column forms (2026-12-11), a hundred and sixty-one since the routed engine's
+        // share programs and the column copy (OLMoE's split cache).
+        assert_eq!(qwen.bytes, 992_780_288);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4137,7 +4145,7 @@ mod tests {
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products, and 64 KiB more for the qwen4exp prompt
         // attention's head-rows program, and 64 KiB more for the MLX affine column forms)
-        assert_eq!(one.bytes, 678_723_584);
+        assert_eq!(one.bytes, 678_985_728);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4147,9 +4155,10 @@ mod tests {
         // two, 2026-11-14) one allocation of 2 MiB fewer.
         // The zero seed (2026-11-16) one granule more. Since 2026-11-17 every pool kind charges the
         // runner too (its 48,234,496 bytes in whole granules, a granule more since the code buffer
-        // passed 8 MiB with the FP8 share programs: it is allocated at the load, after
-        // every reading the host plans by), so the engine's part is the budget less it.
-        let runner = 48_234_496;
+        // passed 8 MiB with the FP8 share programs, and one more since it passed 10 MiB with the routed engine's share
+        // programs: it is allocated at the load, after every reading the host plans by), so the engine's part is the
+        // budget less it.
+        let runner = 50_331_648;
         assert_eq!(qwen.budgeted, 989_855_744 + runner);
         assert_eq!(
             qwen.budgeted - runner - 513_802_240 - (2 << 20),
@@ -4186,7 +4195,7 @@ mod tests {
         // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
         // group 41), and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11), and 64 KiB
         // more for the MLX affine column forms (2026-12-11).
-        assert_eq!(bielik.bytes, 155_496_448);
+        assert_eq!(bielik.bytes, 155_758_592);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4323,7 +4332,8 @@ mod tests {
         // , and 64 KiB more for the prompt's delta rule over split bfloat16 halves (2026-12-10)
         // , and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11)
         // , and 64 KiB more for the MLX affine column forms (2026-12-11)
-        assert_eq!(one_chunk, 85_774_336);
+        // , and 256 KiB more for the routed engine's share programs and the column copy (OLMoE's split cache)
+        assert_eq!(one_chunk, 86_036_480);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4379,7 +4389,7 @@ mod tests {
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
         // chunk (64 KiB more since the qwen4exp prompt attention's head-rows program, and 64 KiB more since the MLX
         // affine column forms).
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 590_565_376);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 590_827_520);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

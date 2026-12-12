@@ -916,6 +916,20 @@ pub fn write_mha128() -> String {
 /// The routed engine's verify reader's file.
 pub const MHA128_FILE: &str = "attention_decode_rows_mha128_gfx1201_v1.s";
 
+/// **The routed engine's verify reader over one card's share of `key_heads` key heads**
+/// (`attention_decode::mha128_share`): every row of every head answers what [`write_mha128`] answers for it.
+pub fn write_mha128_share(key_heads: u32) -> String {
+    write_at(super::attention_decode::mha128_share(key_heads))
+}
+
+/// The file [`write_mha128_share`] is written to.
+pub const fn mha128_share_file(key_heads: u32) -> &'static str {
+    match key_heads {
+        4 => "attention_decode_rows_mha128_h4_gfx1201_v1.s",
+        _ => "attention_decode_rows_mha128_h8_gfx1201_v1.s",
+    }
+}
+
 fn write_at(geometry: DecodeGeometry) -> String {
     let DecodeGeometry {
         groups,

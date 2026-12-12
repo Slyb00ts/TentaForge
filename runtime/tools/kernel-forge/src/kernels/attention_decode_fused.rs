@@ -206,6 +206,22 @@ pub fn write_mha128() -> io::Result<String> {
 /// The routed engine's decode reader's file.
 pub const MHA128_FILE: &str = "attention_decode_mha128_gfx1201_v1.s";
 
+/// **The routed engine's decode reader over one card's share of `key_heads` key heads**
+/// (`attention_decode::mha128_share`): every head answers what [`write_mha128`] answers for it, from a query row of the
+/// card's heads and a cache row of its key heads.
+pub fn write_mha128_share(key_heads: u32) -> io::Result<String> {
+    let geometry = super::attention_decode::mha128_share(key_heads);
+    transform(&super::attention_decode::write_at(geometry), geometry)
+}
+
+/// The file [`write_mha128_share`] is written to.
+pub const fn mha128_share_file(key_heads: u32) -> &'static str {
+    match key_heads {
+        4 => "attention_decode_mha128_h4_gfx1201_v1.s",
+        _ => "attention_decode_mha128_h8_gfx1201_v1.s",
+    }
+}
+
 /// The file a share's fused program is written to.
 pub fn share_file(key_heads: u32) -> &'static str {
     match key_heads {

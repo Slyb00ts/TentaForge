@@ -148,6 +148,20 @@ pub(crate) const MHA128: DecodeGeometry = DecodeGeometry {
     cache: Cache::Half,
 };
 
+/// **One card's share of the routed engine's heads on a tensor-parallel group** (OLMoE, the group's split cache):
+/// [`MHA128`] at `key_heads` key heads, one query head each, compact. A wave answers two heads, so a share is an even
+/// count of key heads.
+pub(crate) const fn mha128_share(key_heads: u32) -> DecodeGeometry {
+    let real_groups = key_heads / HEADS_PER_WAVE;
+    DecodeGeometry {
+        groups: real_groups.next_power_of_two(),
+        real_groups,
+        query_row: key_heads * 128,
+        kv_row: key_heads * 128,
+        ..MHA128
+    }
+}
+
 /// **One card's share on a tensor-parallel group** (ADR-0049 slice S24-7b): `key_heads` key heads
 /// of a hundred and twenty-eight and their four query heads each, compact.
 pub(crate) const fn share(key_heads: u32) -> DecodeGeometry {
