@@ -112,13 +112,16 @@ pub(crate) fn held_allocations(sizes: impl IntoIterator<Item = u64>, integrated:
 /// codes (half a byte a value) and its E8M0 scales (a byte a block of 32), the same lengths in either architecture's
 /// repack; a BF16 table (the embedding, the head) its values at two bytes, and a BF16 matrix besides them its values and
 /// the 16-byte scale its arm uploads. `None` for a profile the hybrid engine on one card does not run and for a record
-/// of an encoding this pricing does not model (NVFP4, FP8): the manifest's arena prices them.
+/// of an encoding this pricing does not model (NVFP4, FP8): the manifest's arena prices them. `copy` is the scope of
+/// the load-time `Q8_0` copy the plan asks (plan role 26's bits, zero none), which Gemma 4's program holds in place of
+/// (its layers' matrices) or beside (its tied head) the release's `BF16` rows.
 #[must_use]
 pub fn weights_on_card_bytes(
     profile: &str,
     tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
     host_embedding_rows: Option<usize>,
     integrated: bool,
+    copy: u64,
 ) -> Option<u64> {
     use tenta_core_types::encoding_code::{BF16_RESIDENT, MXFP4_RESIDENT, Q5_K_RESIDENT};
     if crate::plugin::encoder_profile(profile) {
@@ -136,7 +139,7 @@ pub fn weights_on_card_bytes(
     }
     // Gemma 4's program of the dense engine (`dense::DenseEngine::from_gemma4`)
     if profile == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
-        return crate::dense::gemma4_weight_sizes(tensors)
+        return crate::dense::gemma4_weight_sizes(tensors, copy)
             .map(|sizes| held_bytes(sizes, integrated));
     }
     if !crate::plugin::hybrid_card_profile(profile) {
@@ -663,17 +666,17 @@ mod tests {
     #[test]
     fn another_engines_profile_is_not_priced_here() {
         assert_eq!(
-            weights_on_card_bytes("amd-dense-native", &[], None, false),
+            weights_on_card_bytes("amd-dense-native", &[], None, false, 0),
             None
         );
 
         // the whole-input encoders are priced by the encoder's own rule
         assert_eq!(
-            weights_on_card_bytes("amd-qwen3-dense", &[], None, false),
+            weights_on_card_bytes("amd-qwen3-dense", &[], None, false, 0),
             Some(0)
         );
         assert_eq!(
-            weights_on_card_bytes("amd-qwen38-mixed", &[], None, false),
+            weights_on_card_bytes("amd-qwen38-mixed", &[], None, false, 0),
             Some(0)
         );
     }
@@ -738,17 +741,17 @@ mod tests {
             ]);
         }
         assert_eq!(
-            weights_on_card_bytes("amd-dense-native", &tensors, None, true),
+            weights_on_card_bytes("amd-dense-native", &tensors, None, true, 0),
             Some(4_502_978_560)
         );
         assert_eq!(
-            weights_on_card_bytes("amd-dense-native", &tensors, None, false),
+            weights_on_card_bytes("amd-dense-native", &tensors, None, false, 0),
             Some(4_674_551_808)
         );
         // a layer missing a matrix is the arena's to price
         tensors.retain(|source| source.name != "blk.7.ffn_down.weight");
         assert_eq!(
-            weights_on_card_bytes("amd-dense-native", &tensors, None, true),
+            weights_on_card_bytes("amd-dense-native", &tensors, None, true, 0),
             None
         );
     }
@@ -820,7 +823,8 @@ mod tests {
                 tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
                 &tensors,
                 None,
-                false
+                false,
+                0
             ),
             Some(expected)
         );
@@ -830,7 +834,8 @@ mod tests {
                 tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
                 &tensors,
                 None,
-                false
+                false,
+                0
             ),
             None
         );
@@ -863,7 +868,7 @@ mod tests {
         let produced = ManifestProducer::produce(model, &schema).expect("the manifest");
         let profile = &produced.manifest().profile.name;
         assert_eq!(
-            weights_on_card_bytes(profile, &produced.manifest().tensors, None, false),
+            weights_on_card_bytes(profile, &produced.manifest().tensors, None, false, 0),
             Some(306_184_192)
         );
         let plan = [tenta_device::plugin::repr::PrecisionRoleRepr::request(
@@ -927,11 +932,12 @@ mod tests {
         let profile = &produced.manifest().profile.name;
         assert_eq!(produced.weight_arena_bytes(), 16_583_331_840);
         assert_eq!(
-            weights_on_card_bytes(profile, &produced.manifest().tensors, None, false),
+            weights_on_card_bytes(profile, &produced.manifest().tensors, None, false, 0),
             Some(16_835_936_256)
         );
-        let host = weights_on_card_bytes(profile, &produced.manifest().tensors, Some(256), false)
-            .expect("priced");
+        let host =
+            weights_on_card_bytes(profile, &produced.manifest().tensors, Some(256), false, 0)
+                .expect("priced");
         eprintln!("host_embedding={host}");
         assert_eq!(host, 16_835_936_256 - 717_225_984);
     }

@@ -279,14 +279,13 @@ impl<'m> DenseCut<'m> {
                 })
             })
             .collect::<R<Vec<_>>>()?;
-        crate::engine::held::weights_on_card_bytes(profile, &pieces, None, integrated).ok_or_else(
-            || {
+        crate::engine::held::weights_on_card_bytes(profile, &pieces, None, integrated, 0)
+            .ok_or_else(|| {
                 refused(format!(
                     "rank {} of {}: the dense pricing models no upload of this manifest's tensors",
                     self.rank, self.ranks
                 ))
-            },
-        )
+            })
     }
 
     /// **Holds what a rank read to the rule**: `read` (ranges of the weights span, in any order) must be the ranges

@@ -34667,8 +34667,7 @@ fn the_delta_rule_product_role_is_one_spelling() {
     };
     assert_eq!(precision_role::DELTA_RULE_PRODUCT, 25);
     assert_eq!(precision_role::name(25), Some("delta-rule-product"));
-    assert_eq!(precision_role::KNOWN.last(), Some(&25));
-    assert_eq!(precision_role::KNOWN.len(), 25);
+    assert!(precision_role::KNOWN.contains(&25));
     assert_eq!(precision_role::meaningful_parameters(25), Some(0));
     for function in [
         GroupFunction::SetPrecisionPlan,
@@ -35362,4 +35361,58 @@ fn an_oversized_stage_is_refused_before_the_bridge_writes_a_frame() {
         })
     );
     assert!(output.lock().expect("output").is_empty());
+}
+
+/// **`weight-copy` is role 26, spelled one way** (ADR-0050 amendment of 2026-12-12): `Q8_0` blocks copied from `BF16`
+/// (`parameters[0]` the fixed `bf16` code), a scope of one or both defined bits, asked preferred or required; another
+/// encoding, another source, no scope or an undefined bit is refused on both sides (`admit_precision_plan`), and the
+/// role is named and listed last.
+///
+/// **Mutation.** Admit another encoding, another source, a zero or undefined scope, or drop the role from the known list
+/// or its name: this fails.
+#[test]
+fn the_weight_copy_role_is_one_spelling() {
+    use crate::plugin::repr::{PrecisionRoleRepr, admit_precision_plan, precision_role};
+    use tenta_core_types::encoding_code::{PLAN_BF16, PLAN_FP8_E4M3, PLAN_FP16, PLAN_Q8_BLOCKS};
+    let entry = |requirement, encoding, parameters: [u64; 4]| PrecisionRoleRepr {
+        struct_size: std::mem::size_of::<PrecisionRoleRepr>(),
+        role: precision_role::WEIGHT_COPY,
+        requirement,
+        encoding,
+        reason: 0,
+        parameters,
+    };
+    let bf16 = u64::from(PLAN_BF16);
+    assert_eq!(precision_role::WEIGHT_COPY, 26);
+    assert_eq!(precision_role::name(26), Some("weight-copy"));
+    assert_eq!(precision_role::KNOWN.last(), Some(&26));
+    assert_eq!(precision_role::KNOWN.len(), 26);
+    assert_eq!(precision_role::meaningful_parameters(26), Some(2));
+    for function in [
+        GroupFunction::SetPrecisionPlan,
+        GroupFunction::PlanWorkingSetBytes,
+    ] {
+        for requirement in [PrecisionRoleRepr::PREFERRED, PrecisionRoleRepr::REQUIRED] {
+            for scope in [1, 2, 3] {
+                assert!(
+                    admit_precision_plan(
+                        &[entry(requirement, PLAN_Q8_BLOCKS, [bf16, scope, 0, 0])],
+                        function
+                    )
+                    .is_ok()
+                );
+            }
+            for refused in [
+                entry(requirement, PrecisionRoleRepr::NATIVE, [bf16, 3, 0, 0]),
+                // the form tried first and rejected by its guard (ADR-0050 amendment of 2026-12-12)
+                entry(requirement, PLAN_FP8_E4M3, [bf16, 3, 0, 0]),
+                entry(requirement, PLAN_Q8_BLOCKS, [u64::from(PLAN_FP16), 3, 0, 0]),
+                entry(requirement, PLAN_Q8_BLOCKS, [bf16, 0, 0, 0]),
+                entry(requirement, PLAN_Q8_BLOCKS, [bf16, 4, 0, 0]),
+                entry(requirement, PLAN_Q8_BLOCKS, [bf16, 3, 1, 0]),
+            ] {
+                assert!(admit_precision_plan(&[refused], function).is_err());
+            }
+        }
+    }
 }

@@ -1832,6 +1832,7 @@ mod tests {
             &(&weights[..], &constants[..]),
             limits,
             (false, None),
+            0,
         )
         .unwrap();
         own_blocks(&mut engine, seats, blocks);

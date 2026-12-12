@@ -362,6 +362,7 @@ fn a_ring_that_dropped_its_head_answers_the_bits_of_one_that_kept_it() {
             attention_accumulate: None,
         },
         (false, None),
+        0,
     )
     .expect("the engine");
     // every prompt row of a pass of both seats is read and compared

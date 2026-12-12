@@ -124,6 +124,8 @@ struct LoadRecord {
     prompt_attention: crate::plugin::precision::PromptAttention,
     /// Whether the plan set the E4M3 key/value cache (`kv-cache-key` and `kv-cache-value` in E4M3).
     kv_e4m3: bool,
+    /// The scope of the load-time `Q8_0` copy the plan's honoured `weight-copy` names (role 26), zero for none.
+    weight_copy: u64,
     /// Whether the plan named the one-budget accounting (`pool-accounting`, ABI 50): the workspace's pool kind must be
     /// `POOL_ONE_BUDGET` and the other way round, checked at the seal.
     one_budget: bool,
@@ -1111,7 +1113,12 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         &view,
         limits,
         record.state_store,
-        (record.kv_e4m3, record.one_budget, scratch_floor),
+        (
+            record.kv_e4m3,
+            record.one_budget,
+            scratch_floor,
+            record.weight_copy,
+        ),
         record.activation,
         attention,
     )?;
@@ -1450,6 +1457,7 @@ impl Models {
                 state_store: crate::plugin::precision::default_state(),
                 prompt_attention: crate::plugin::precision::PromptAttention::Default,
                 kv_e4m3: false,
+                weight_copy: 0,
                 one_budget: false,
                 kv_host_store: None,
                 kv_disk_store: None,
@@ -1627,6 +1635,7 @@ impl Models {
         };
         let wanted = record.prompt_attention;
         let kv_e4m3 = record.kv_e4m3;
+        let weight_copy = record.weight_copy;
         let planned_exchange = record.exchange_wire;
         let planned_lanes = record.verify_lanes;
         let planned_offered = record.offered_word;
@@ -1769,7 +1778,7 @@ impl Models {
                 limits,
                 state_format,
                 kv_e4m3,
-                (planned_one_budget, scratch_floor),
+                (planned_one_budget, scratch_floor, weight_copy),
                 planned_exchange.map(|(wire, _)| wire),
                 planned_activation,
                 if wanted == crate::plugin::precision::PromptAttention::F32 {
@@ -2154,6 +2163,7 @@ impl Models {
                 plan, &answers, integer,
             ));
         }
+        record.weight_copy = crate::plugin::precision::weight_copy(plan, &answers);
         record.kv_e4m3 = crate::plugin::precision::kv_e4m3(plan)
             && answers.iter().zip(plan).all(|(answer, entry)| {
                 entry.encoding != crate::plugin::precision::PLAN_E4M3 || answer.honoured()

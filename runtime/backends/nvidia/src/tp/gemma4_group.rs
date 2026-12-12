@@ -380,6 +380,8 @@ impl TensorGroup<DenseEngine> {
                 limits,
                 (false, None),
                 Some(place),
+                // a rank computes its shard of the release's own matrices: no load-time copy
+                0,
             )?
             .filled_with(&mut |name, _| {
                 cut.pull(metadata, name, source, &mut held)

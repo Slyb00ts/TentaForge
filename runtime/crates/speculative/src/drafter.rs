@@ -332,7 +332,9 @@ const GEMMA4_31B_MXFP4: DraftClass = DraftClass {
 };
 
 /// A release of Gemma 4 31B it whose bulk is `BF16`: NVIDIA's ModelOpt NVFP4 release (its attention products `BF16`, 17 GB,
-/// past its NVFP4 feed-forward), and a `BF16` release of the base itself.
+/// past its NVFP4 feed-forward), and a `BF16` release of the base itself. Measured drafting on NVIDIA's sm_121a alone
+/// (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-drafter-20261212.md`); the class matches on every backend that loads the
+/// release, which no other backend has served yet.
 const GEMMA4_31B_BF16: DraftClass = DraftClass {
     bulk: Encoding::Bf16,
     ..GEMMA4_31B_Q4_0
@@ -1394,8 +1396,8 @@ mod drafter_tests {
         }
     }
 
-    /// **z-lab's Gemma 4 drafter drafts for the 31B's QAT GGUF and its Quark MXFP4 release, and for nothing else of the
-    /// family** (the 12B and the 31B's headers as they read on 2026-12-07; a release names its base by its card).
+    /// **z-lab's Gemma 4 drafter drafts for the 31B's QAT GGUF, its Quark MXFP4 release, its MLX releases and NVIDIA's
+    /// ModelOpt NVFP4 release (bulk `BF16`), and for nothing else of the family** (the 12B and the 31B's headers as they read on 2026-12-07; a release names its base by its card).
     #[test]
     fn the_gemma4_drafter_drafts_for_the_31b_classes_alone() {
         let mut vocabulary = [0; 32];
@@ -1429,6 +1431,11 @@ mod drafter_tests {
         // the MLX affine releases (4-bit, 8-bit, QAT 4-bit) read their code words as `I32`
         assert_eq!(
             ids(&gemma(GEMMA4_31B_MLX, "google/gemma-4-31B-it")),
+            [ZLAB_GEMMA4_31B.id]
+        );
+        // NVIDIA's ModelOpt NVFP4 release, whose `BF16` attention outweighs its NVFP4 feed-forward
+        assert_eq!(
+            ids(&gemma(GEMMA4_31B_BF16, "google/gemma-4-31B-it")),
             [ZLAB_GEMMA4_31B.id]
         );
         let twelve = DraftClass {

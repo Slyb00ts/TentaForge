@@ -3157,6 +3157,84 @@ fn apple_w8a8_prompt_in(
 /// **The layouts [`apple_w8a8_prompt`] lists**, a row each, keyed on the whole layout as [`APPLE_512_PASS_TESTED`] is.
 const APPLE_W8A8_PROMPT: &[[u8; 32]] = &[];
 
+/// **The rows of the load-time `Q8_0` copy of a release's 16-bit matrices** (`weight-copy`, plan role 26; the owner's decision
+/// of 2026-12-12, ADR-0050 amendment of 2026-12-12): a load of a layout a row lists, on the backend and target the row
+/// names, reads the scopes the row names from a `Q8_0` copy made at load (`tenta_quant::encode_q8_0_block`), where nothing
+/// was written; `--decode-precision exact` or `--precision exact` keeps the release's own matrices. A row is listed only
+/// after its guard held (the oracle's bound, and texts at 8K and 32K beside the exact ones) and a served gain was
+/// measured; it is keyed on the whole layout, as [`APPLE_512_PASS_TESTED`] is. A backend and target not listed are asked
+/// nothing, and AMD and the Apple GPU take a row where they compute the copy.
+///
+/// | backend, target | layout | scope |
+/// |---|---|---|
+/// | NVIDIA `sm121a` | Gemma 4 31B it, NVIDIA's ModelOpt NVFP4 release (its `BF16` attention and tied `BF16` head) | the head |
+pub(crate) const WEIGHT_COPY_ROWS: &[WeightCopyRow] = &[WeightCopyRow {
+    backend: "nvidia",
+    target: "sm121a",
+    layout: layout("c7f9271d6bfda4ee111c1dfa6495b2fa4a38ba9fd17b5a83358fb18c86fb18fc"),
+    // the head alone: the layers' copy moves the logits past the guard's bar (0.33 to 0.84), as any 8-bit perturbation of
+    // this release's attention does (ADR-0050 amendment of 2026-12-12)
+    scope: tenta_serving::plugin::precision_role::WEIGHT_COPY_HEAD,
+}];
+
+/// One row of [`WEIGHT_COPY_ROWS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WeightCopyRow {
+    /// The backend's CLI name.
+    pub(crate) backend: &'static str,
+    /// The target as the backend's golden files name it (NVIDIA: `Target::key`).
+    pub(crate) target: &'static str,
+    /// The release's whole layout (`tenta_model_formats::layout_digest`).
+    pub(crate) layout: [u8; 32],
+    /// The scope bits of `weight-copy` the row asks.
+    pub(crate) scope: u64,
+}
+
+/// **The scope of the `Q8_0` weight copy a load of `classes` on `backend` asks by default** ([`WEIGHT_COPY_ROWS`]): the
+/// scope every class's row on this backend's target names, `None` where any class has none or the target is not read.
+pub(crate) fn weight_copy_scope(
+    backend: Backend,
+    classes: &[tenta_serving::ModelClass],
+) -> Option<u64> {
+    weight_copy_scope_in(
+        backend.as_str(),
+        backend_target(backend)?,
+        classes,
+        WEIGHT_COPY_ROWS,
+    )
+}
+
+/// [`weight_copy_scope`] over `rows`, for `backend` on `target`.
+fn weight_copy_scope_in(
+    backend: &str,
+    target: &str,
+    classes: &[tenta_serving::ModelClass],
+    rows: &[WeightCopyRow],
+) -> Option<u64> {
+    let mut scope = None;
+    for class in classes {
+        let row = rows.iter().find(|row| {
+            row.backend == backend && row.target == target && row.layout == class.layout
+        })?;
+        scope = Some(scope.map_or(row.scope, |both: u64| both & row.scope));
+    }
+    scope.filter(|scope| *scope != 0)
+}
+
+/// **The target a model load on `backend` runs on, as the host's per-target tables key it**: NVIDIA's first card's
+/// compute capability mapped by the backend's own `Target::of_capability` and named by `Target::key`; `None` on every
+/// other backend (no row keys them yet) and where the capability cannot be read.
+fn backend_target(backend: Backend) -> Option<&'static str> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia) {
+        return nvidia_compute_capability()
+            .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+            .map(tenta_backend_nvidia::kernel::Target::key);
+    }
+    let _ = backend;
+    None
+}
+
 /// The Apple GPU backend's longest prompt pass.
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 const APPLE_WIDE_PASS: usize = 512;
@@ -3198,10 +3276,6 @@ const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
 
 /// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the
 /// build).
-#[cfg(any(
-    test,
-    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
-))]
 pub(crate) const fn layout(hex: &str) -> [u8; 32] {
     const fn digit(byte: u8) -> u8 {
         match byte {
@@ -9070,5 +9144,46 @@ pub(crate) mod release_classes {
                 "minitron-Bielik-7B-v3.0",
             ],
         )
+    }
+
+    /// **The `Q8_0` copy's table names a release by backend, target and whole layout** ([`super::weight_copy_scope_in`]):
+    /// the NVFP4 31B's row on NVIDIA's sm_121a answers its scope; another target, another backend, another layout, or a
+    /// load of two classes one of which has no row answer none, and two rows' scopes meet.
+    ///
+    /// **Mutation.** Match a row by its backend alone, or answer the first class's scope: this fails.
+    #[test]
+    fn the_weight_copy_is_named_by_backend_target_and_layout() {
+        use super::{WEIGHT_COPY_ROWS, WeightCopyRow, weight_copy_scope_in};
+        use tenta_serving::plugin::precision_role::{WEIGHT_COPY_HEAD, WEIGHT_COPY_LAYER_MATRICES};
+        let row = WEIGHT_COPY_ROWS[0];
+        let release = tenta_serving::ModelClass {
+            layout: row.layout,
+            ..super::release_classes::BIELIK_7B
+        };
+        let other = super::release_classes::BIELIK_7B;
+        let at = |backend, target, classes: &[tenta_serving::ModelClass]| {
+            weight_copy_scope_in(backend, target, classes, WEIGHT_COPY_ROWS)
+        };
+        assert_eq!(at("nvidia", "sm121a", &[release]), Some(WEIGHT_COPY_HEAD));
+        assert_eq!(at("nvidia", "sm86", &[release]), None);
+        assert_eq!(at("amd", "sm121a", &[release]), None);
+        assert_eq!(at("nvidia", "sm121a", &[other]), None);
+        assert_eq!(at("nvidia", "sm121a", &[release, other]), None);
+        let both = WeightCopyRow {
+            scope: WEIGHT_COPY_HEAD | WEIGHT_COPY_LAYER_MATRICES,
+            ..row
+        };
+        let head_only = [
+            both,
+            WeightCopyRow {
+                layout: other.layout,
+                scope: WEIGHT_COPY_HEAD,
+                ..row
+            },
+        ];
+        assert_eq!(
+            weight_copy_scope_in("nvidia", "sm121a", &[release, other], &head_only),
+            Some(WEIGHT_COPY_HEAD)
+        );
     }
 }

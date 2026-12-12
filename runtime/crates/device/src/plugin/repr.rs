@@ -7083,6 +7083,29 @@ pub mod precision_role {
     /// of a measured family under an exact prompt (AMD, Qwen4); a backend asked none runs the exact form. A backend that does not
     /// list the role answers it unknown, and a required entry is refused by name.
     pub const DELTA_RULE_PRODUCT: u32 = 25;
+    /// `weight-copy` (ADR-0050 amendment of 2026-12-12, the owner's decision of the same day): **a release's 16-bit
+    /// matrices are read from a load-time copy in the form the entry's encoding names**, the release's own matrices
+    /// staying what the manifest stores (role 1 is untouched). The one form defined is `gguf-q8-0` (`PLAN_Q8_BLOCKS`,
+    /// fixed code 9): every block of 32 values of a row is ggml's `block_q8_0` by its reference encoder
+    /// (`tenta_quant::encode::encode_q8_0_block`: the block's largest magnitude over 127 in `f32`, stored rounded to
+    /// `f16`, each code the value over that `f32` scale rounded half away from zero), and its products run on those
+    /// codes times the token's `Q8_0` blocks (the integer products' rule). Lossy against the release, held to the
+    /// oracle's bar by its guard; a function of the row and the token alone, so a row's bits are the same alone and in
+    /// any batch. (FP8 E4M3 under one scale a row was tried first and failed the guard: the same day's amendment.)
+    /// `parameters[0]` is the stored encoding copied (`PLAN_BF16`, fixed code 1, the only one defined),
+    /// `parameters[1]` the scope bits ([`WEIGHT_COPY_LAYER_MATRICES`], [`WEIGHT_COPY_HEAD`]), never zero. The host
+    /// writes it PREFERRED by default where a row of its table lists the model's class on the device's target and the
+    /// class's guard held, unless the operator wrote `--decode-precision exact` or `--precision exact`; a backend whose
+    /// load copies nothing (another program, a tensor group) reads it as nothing. A backend that does not list the
+    /// role answers it unknown.
+    pub const WEIGHT_COPY: u32 = 26;
+    /// `weight-copy`'s scope bit: the layers' 16-bit matrices (a dense decoder's attention products).
+    pub const WEIGHT_COPY_LAYER_MATRICES: u64 = 1 << 0;
+    /// `weight-copy`'s scope bit: the vocabulary head (a head tied to a 16-bit word table reads the copy, the table's
+    /// gather keeps the release's rows).
+    pub const WEIGHT_COPY_HEAD: u64 = 1 << 1;
+    /// Every scope bit `weight-copy` defines.
+    pub const WEIGHT_COPY_SCOPES: u64 = WEIGHT_COPY_LAYER_MATRICES | WEIGHT_COPY_HEAD;
     /// `kv-disk-store`'s `parameters[1]`: the tier's blocks are in the file as the device holds them.
     pub const KV_DISK_SEAL_NONE: u64 = 0;
     /// `kv-disk-store`'s `parameters[1]`: every block of the tier is sealed with AES-256-GCM under a key held only in the
@@ -7104,7 +7127,7 @@ pub mod precision_role {
     pub const E4M3_BLOCK16_FEATURES: u64 = 16;
 
     /// Every role version 1 names, in increasing order.
-    pub const KNOWN: [u32; 25] = [
+    pub const KNOWN: [u32; 26] = [
         WEIGHT_STORAGE,
         PROMPT_ACTIVATION,
         DECODE_ACTIVATION,
@@ -7130,6 +7153,7 @@ pub mod precision_role {
         LONE_DECODE_ROW,
         DRAFTER_LANE,
         DELTA_RULE_PRODUCT,
+        WEIGHT_COPY,
     ];
 
     /// The role's name in the ADR's table, or `None` for an id version 1 does not name.
@@ -7161,6 +7185,7 @@ pub mod precision_role {
             LONE_DECODE_ROW => "lone-decode-row",
             DRAFTER_LANE => "drafter-lane",
             DELTA_RULE_PRODUCT => "delta-rule-product",
+            WEIGHT_COPY => "weight-copy",
             _ => return None,
         })
     }
@@ -7188,7 +7213,8 @@ pub mod precision_role {
             // the accounting, (ABI 52) the cap on the model's own account of the device's budget, and (ABI 64) the room the
             // device ceiling leaves the load outside `P`; zero for none
             POOL_ACCOUNTING => 3,
-            EXPERT_PRODUCT | EXPERT_SKIP => 2,
+            // the stored encoding copied and the scope (2026-12-12)
+            EXPERT_PRODUCT | EXPERT_SKIP | WEIGHT_COPY => 2,
             WEIGHT_STORAGE | ATTENTION_QK | ATTENTION_PV | KV_CACHE_KEY | KV_CACHE_VALUE
             | RECURRENT_STATE | LONE_DECODE_ROW | DELTA_RULE_PRODUCT => 0,
             _ => return None,
@@ -7440,6 +7466,7 @@ pub fn admit_precision_plan(
                     | precision_role::DELTA_RULE_PRODUCT
             ) && entry.encoding != PrecisionRoleRepr::NATIVE)
             || (entry.role == precision_role::DRAFTER_LANE && entry.parameters[0] == 0)
+            || (entry.role == precision_role::WEIGHT_COPY && !weight_copy_spelled(entry))
         {
             return Err(malformed());
         }
@@ -7452,6 +7479,15 @@ pub fn admit_precision_plan(
         }
     }
     Ok(())
+}
+
+/// **`weight-copy` as it may be asked** (ADR-0050 amendment of 2026-12-12): `Q8_0` blocks copied from `BF16`, a
+/// scope of one or both defined bits.
+fn weight_copy_spelled(entry: &PrecisionRoleRepr) -> bool {
+    entry.encoding == tenta_core_types::encoding_code::PLAN_Q8_BLOCKS
+        && entry.parameters[0] == u64::from(tenta_core_types::encoding_code::PLAN_BF16)
+        && entry.parameters[1] != 0
+        && entry.parameters[1] & !precision_role::WEIGHT_COPY_SCOPES == 0
 }
 
 /// **The answer to a `set_precision_plan`, held to the request (ABI 22)**: one entry per request,

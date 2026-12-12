@@ -21714,6 +21714,14 @@ fn precision_of(
         {
             precision::insert_in_role_order(&mut plan, entry);
         }
+        // a release's 16-bit matrices are read from a `Q8_0` copy made at load where a row of the table lists its layout on
+        // this target (the owner, 2026-12-12; ADR-0050 amendment of 2026-12-12), and the operator's exact decode keeps them
+        if !all_encoders
+            && let Some(scope) = backend::weight_copy_scope(arguments.backend, &classes)
+            && let Some(entry) = precision::weight_copy_entry(&resolved, scope)
+        {
+            precision::insert_in_role_order(&mut plan, entry);
+        }
         let (prompt, decode, kv_cache) = (
             resolved.prompt.0.as_str(),
             resolved.decode.0.as_str(),
@@ -21721,7 +21729,7 @@ fn precision_of(
         );
         let line = format!(
             "precision={} prompt={}/{} decode={}/{} kv_cache={}/{} exchange={} auto={}{} prefill_chunk={chunk} \
-         pass_rule={pass_rule} quality_profile={} decode_activation={} lone_decode_row={} delta_rule={} plan=abi22-group24",
+         pass_rule={pass_rule} quality_profile={} decode_activation={} lone_decode_row={} delta_rule={} weight_copy={} plan=abi22-group24",
             resolved.summary(),
             resolved.prompt.0.as_str(),
             resolved.prompt.1.as_str(),
@@ -21740,6 +21748,7 @@ fn precision_of(
             precision::decode_activation_word(&resolved, &plan),
             precision::lone_decode_row_word(&plan),
             precision::delta_rule_word(&plan),
+            precision::weight_copy_word(&plan),
         );
         (
             line,

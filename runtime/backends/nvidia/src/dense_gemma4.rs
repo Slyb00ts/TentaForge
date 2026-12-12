@@ -63,7 +63,7 @@ use crate::emitter::kernels::gemma4_kernels::{self, ActivationBlocks, SandwichTh
 use crate::emitter::kernels::{
     bf16_gemm, elementwise, embedding_gather, gemma4_head, gemma4_projection, greedy_pick,
     k_slices, kquant_gemm, mxfp4_gemm, mxfp4_quantize, paged_flash_decode, paged_flash_split,
-    q4_0_gemm,
+    q4_0_gemm, q8_gemm,
 };
 use crate::engine::pass_attention::{PassAttention, QuantisedRows, WindowedPlace};
 use crate::engine::{
@@ -74,6 +74,7 @@ use crate::engine::{
 use crate::kernel::LaunchConfig;
 use crate::kernel::Target;
 use crate::weight_fill::{EngineCut, Pull, Pulled, WeightFill, WeightForm};
+use tenta_device::plugin::repr::precision_role::{WEIGHT_COPY_HEAD, WEIGHT_COPY_LAYER_MATRICES};
 use tenta_quant::Q6_K_BLOCK_BYTES;
 
 /// **The refusal of a staged pass of Gemma 4's program** (a request past the card and the host store, staged from the
@@ -129,6 +130,14 @@ enum MatrixWeights {
     /// A layer matrix a release keeps in 16 bits (ModelOpt's attention): `BF16` rows of `k` values, which `bf16_gemm`
     /// reads against the `f32` rows.
     Bf16(DeviceBuffer),
+    /// **The load-time `Q8_0` copy of a `BF16` matrix** (plan role 26 `weight-copy`, ADR-0050 amendment of 2026-12-12):
+    /// its rows' blocks of 32 ggml's `block_q8_0` (`tenta_quant::encode_q8_0_block`), the codes tile-major and the
+    /// blocks' `f16` scales as rows (`weight_fill::WeightForm::Q8CopyTiles`); its products quantise the `f32` rows to
+    /// `Q8_0` blocks (`q8_gemm::q8_quantize_f32`) and run the integer products over the half scales ([`CopyKernels`]).
+    Q8Copy {
+        codes: DeviceBuffer,
+        scales: DeviceBuffer,
+    },
 }
 
 impl MatrixWeights {
@@ -138,7 +147,7 @@ impl MatrixWeights {
         match self {
             Self::Q4_0 { .. } | Self::Affine { .. } => ActivationBlocks::Q8,
             Self::Mxfp4 { .. } => ActivationBlocks::Mxfp4,
-            Self::Nvfp4 { .. } | Self::Bf16(_) => ActivationBlocks::F32,
+            Self::Nvfp4 { .. } | Self::Bf16(_) | Self::Q8Copy { .. } => ActivationBlocks::F32,
         }
     }
 }
@@ -197,6 +206,8 @@ struct Gemma4Kernels {
     nvfp4: Option<Nvfp4Kernels>,
     /// The `BF16` products of a program with `BF16` layer matrices.
     bf16: Option<Bf16Kernels>,
+    /// The `Q8_0` products of a program that reads a load-time copy (its layer matrices' or its head's).
+    copy: Option<CopyKernels>,
     /// The matrix-vector products of up to eight tokens by `(bits, tokens, width, rows)`, and the tile products by
     /// `(bits, row_tiles, groups)`: each of [`super::Q40_TILINGS`] for every code width the matrices take, `bits` zero
     /// for `Q4_0` ([`q4_0_gemm::q4_0_gemv`], [`kquant_gemm::q40_gemm`]) and 4 or 8 for an affine matrix
@@ -273,6 +284,29 @@ struct Nvfp4Kernels {
 /// ([`k_slices::k_slices`], the matrix's) summed by `sum_slices`; more rows rounded to `BF16` by `round_rows_bf16` and
 /// `bf16_gemm_tiled` of the block the matrix's rows choose, which sums the slices in the block: a row's same bits at
 /// every row count (`k_slices`' card tests).
+/// The stages of the copy's tile ring on `target`: the Stream engine's (four on sm_121a, measured there; the tile's
+/// default elsewhere), the same bits at every depth.
+const fn copy_tiled_stages(target: Target) -> u32 {
+    match target {
+        Target::Sm121a => 4,
+        _ => crate::emitter::kernels::mxfp4_gemm::TILED_STAGES,
+    }
+}
+
+/// **The products of a load-time `Q8_0` copy** (plan role 26): the token quantiser (`Q8_0` blocks, `f32` scales), the
+/// decode product of up to [`crate::stream::SLICED_DECODE_ROWS`] rows over a matrix of one slice
+/// (`q8_gemm_s8_decode_f16_scales`), the sliced one where [`k_slices::k_slices`] cuts the contraction
+/// (`q8_gemm_s8_sliced_g1_f16_scales`, its planes summed in order) and the tile past them
+/// (`q8_gemm_s8_tiled_sliced_f16_scales`, the same slices summed in the block): the same bits for a row at every row
+/// count, as the Stream engine runs them over its `Q8_0` matrices.
+struct CopyKernels {
+    quantize: Function,
+    decode: Function,
+    sliced: Function,
+    tiled: Function,
+    sum: Function,
+}
+
 struct Bf16Kernels {
     sliced: Function,
     sum: Function,
@@ -380,6 +414,9 @@ pub(super) struct Gemma4Part {
     layers: Vec<Gemma4Layer>,
     /// The word table: the head and the token embedding's gather read this one copy.
     word_table: WordTable,
+    /// **The head's load-time `Q8_0` copy of a `BF16` word table** (plan role 26's head scope): the head reads it, the
+    /// gather keeps the table's own rows; none elsewhere.
+    head_copy: Option<Gemma4Matrix>,
     /// The per-layer inputs' weights, none on a block without them.
     per_layer_weights: Option<PerLayerWeights>,
     output_norm: DeviceBuffer,
@@ -895,6 +932,10 @@ impl Gemma4Part {
                     ],
                     stream,
                 )?;
+                // the head's load-time `Q8_0` copy where the plan asked it (role 26's head scope)
+                if let Some(copy) = &self.head_copy {
+                    return self.product_from(copy, &b.update, logits, Span::whole(m), stream);
+                }
                 return launch(
                     k.head.first().ok_or("the BF16 head not loaded")?,
                     bf16_gemm::launch_config(hidden, vocabulary, m)
@@ -1071,6 +1112,110 @@ impl Gemma4Part {
         )
     }
 
+    /// **A load-time `Q8_0` copy's product** (plan role 26) of the `f32` rows `span` of `x` into the same rows of `out`:
+    /// the rows quantised to `Q8_0` blocks into the step's `f16` queries' bytes (`query_half`, free while the products
+    /// before the head preparation, the output product after the attention and the head run: the codes first, the
+    /// scales past them), then the products of [`CopyKernels`] in the slices of [`k_slices::k_slices`] (the matrix's,
+    /// never the pass's), a decode pass's planes in the step's records (an `f32` program's quantised blocks, free
+    /// outside its feed-forward).
+    fn copy_product(
+        &self,
+        (codes, scales): (&DeviceBuffer, &DeviceBuffer),
+        matrix: &Gemma4Matrix,
+        x: &DeviceBuffer,
+        out: &DeviceBuffer,
+        span: Span,
+        stream: &Stream,
+    ) -> R<()> {
+        let kernels = self
+            .kernels
+            .copy
+            .as_ref()
+            .ok_or("a Q8_0 copy of a program without its products")?;
+        let b = &self.buffers;
+        let (k, n, m) = (matrix.k, matrix.n, span.m);
+        let rows = rows_view(x, k * 4, span.from, m)?;
+        let into = rows_view(out, n * 4, span.from, m)?;
+        let code_bytes = u64::from(k) * u64::from(m);
+        let scale_at = code_bytes.next_multiple_of(256);
+        let scale_bytes = u64::from(k / 32) * u64::from(m) * 4;
+        if scale_at + scale_bytes > b.query_half.len() as u64 {
+            return Err("a Q8_0 product's quantised rows past the step's queries".into());
+        }
+        let x_codes = view(&b.query_half, 0, code_bytes as usize)?;
+        let x_scales = view(&b.query_half, scale_at as usize, scale_bytes as usize)?;
+        launch(
+            &kernels.quantize,
+            q8_gemm::quantize_launch_config(k, m).ok_or("a Q8_0 quantiser launch")?,
+            &[
+                Arg::View(&rows),
+                Arg::View(&x_codes),
+                Arg::View(&x_scales),
+                Arg::U32(k),
+                Arg::U32(m),
+            ],
+            stream,
+        )?;
+        let slices = k_slices::k_slices(self.kernels.target, k, n);
+        let operands = |out| {
+            vec![
+                Arg::Ptr(codes),
+                Arg::Ptr(scales),
+                Arg::View(&x_codes),
+                Arg::View(&x_scales),
+                out,
+            ]
+        };
+        if m > crate::stream::SLICED_DECODE_ROWS {
+            let c = q8_gemm::tiled_stages_launch_config(
+                k,
+                n,
+                m,
+                copy_tiled_stages(self.kernels.target),
+            )
+            .ok_or("a Q8_0 tile launch")?;
+            let mut args = operands(Arg::View(&into));
+            args.extend([
+                Arg::U32(k),
+                Arg::U32(n),
+                Arg::U32(m),
+                Arg::U32(k / 64 / slices),
+            ]);
+            return launch(&kernels.tiled, c, &args, stream);
+        }
+        if slices == 1 {
+            let c = q8_gemm::decode_launch_config(k, n, m, n).ok_or("a Q8_0 decode launch")?;
+            let mut args = operands(Arg::View(&into));
+            args.extend([
+                Arg::View(&into),
+                Arg::U32(k),
+                Arg::U32(n),
+                Arg::U32(m),
+                Arg::U32(n),
+            ]);
+            return launch(&kernels.decode, c, &args, stream);
+        }
+        if u64::from(slices) * u64::from(n) * u64::from(m) * 4 > b.records.len() as u64 {
+            return Err("a Q8_0 product's slices past the step's records".into());
+        }
+        let c = q8_gemm::sliced_launch_config(k, n, m, 1, slices).ok_or("a Q8_0 sliced launch")?;
+        let mut args = operands(Arg::Ptr(&b.records));
+        args.extend([Arg::U32(k), Arg::U32(n), Arg::U32(m)]);
+        launch(&kernels.sliced, c, &args, stream)?;
+        let c = k_slices::sum_launch_config(n * m).ok_or("a slices' sum launch")?;
+        launch(
+            &kernels.sum,
+            c,
+            &[
+                Arg::Ptr(&b.records),
+                Arg::View(&into),
+                Arg::U32(n * m),
+                Arg::U32(slices),
+            ],
+            stream,
+        )
+    }
+
     /// [`Self::product`] of the rows `x`: a `BF16` matrix's product reads the `f32` rows `span` of `x` (the step's codes,
     /// or the attention's rows for the output product); every other encoding reads the step's codes whatever `x`.
     fn product_from(
@@ -1101,6 +1246,9 @@ impl Gemma4Part {
             }
             MatrixWeights::Bf16(weights) => {
                 return self.bf16_product(weights, matrix, x, out, span, stream);
+            }
+            MatrixWeights::Q8Copy { codes, scales } => {
+                return self.copy_product((codes, scales), matrix, x, out, span, stream);
             }
             MatrixWeights::Nvfp4 { .. } => {
                 return Err("an NVFP4 product outside the feed-forward".into());
@@ -1462,6 +1610,35 @@ impl Span {
 }
 
 /// The rows `[from, from + count)` of `buffer`, `row_bytes` bytes a row.
+/// **The load-time `Q8_0` copy of the `BF16` matrix `name`** (plan role 26 `weight-copy`): `rows` rows of `columns`
+/// codes tile-major and the blocks' `f16` scales as rows, allocated unwritten and named in `fill` to arrive from the
+/// release's `BF16` rows (`WeightForm::Q8CopyTiles`). The matrix is held to its record by the caller.
+fn q8_copy(
+    card: &Arc<Card>,
+    fill: &mut WeightFill,
+    name: &str,
+    rows: usize,
+    columns: usize,
+) -> R<Gemma4Matrix> {
+    let (code_bytes, scale_bytes) = (rows * columns, rows * columns / 32 * 2);
+    let (codes, scales) = (
+        held::weight_of(card, code_bytes)?,
+        held::weight_of(card, scale_bytes)?,
+    );
+    let k = u32::try_from(columns).map_err(fail)?;
+    fill.name_split(
+        name,
+        (&codes, &scales),
+        (code_bytes, scale_bytes),
+        (WeightForm::Q8CopyTiles { k }, Pull::Bf16),
+    )?;
+    Ok(Gemma4Matrix {
+        weights: MatrixWeights::Q8Copy { codes, scales },
+        k,
+        n: u32::try_from(rows).map_err(fail)?,
+    })
+}
+
 fn rows_view(buffer: &DeviceBuffer, row_bytes: u32, from: u32, count: u32) -> R<DeviceView<'_>> {
     view(
         buffer,
@@ -1503,6 +1680,8 @@ impl Gemma4Source for (&[u8], &[u8]) {
 struct Image<'a> {
     metadata: &'a ResidentMetadata,
     source: &'a dyn Gemma4Source,
+    /// The scope of the load-time `Q8_0` copy the load was asked (plan role 26 `weight-copy`'s bits), zero for none.
+    copy: u64,
 }
 
 impl Image<'_> {
@@ -1730,6 +1909,9 @@ impl Image<'_> {
                     "`{name}`: a BF16 matrix of {rows} rows by {columns} columns"
                 )));
             }
+            if self.copy & WEIGHT_COPY_LAYER_MATRICES != 0 {
+                return q8_copy(card, fill, name, rows, columns);
+            }
             let bytes = rows * columns * 2;
             let weights = held::weight_of(card, bytes)?;
             let k = u32::try_from(columns).map_err(fail)?;
@@ -1926,8 +2108,13 @@ impl DenseEngine {
         source: &dyn Gemma4Source,
         limits: EngineLimits,
         (one_budget, scratch_floor): (bool, Option<usize>),
+        copy: u64,
     ) -> R<Self> {
-        let image = Image { metadata, source };
+        let image = Image {
+            metadata,
+            source,
+            copy,
+        };
         Self::cut_gemma4(
             card,
             metadata,
@@ -1935,6 +2122,7 @@ impl DenseEngine {
             limits,
             (one_budget, scratch_floor),
             None,
+            copy,
         )?
         .filled_with(&mut |name, pull| match pull {
             Pull::F32s => image.vector_bytes(name).map(Pulled::Bytes),
@@ -2008,6 +2196,7 @@ impl DenseEngine {
         limits: EngineLimits,
         (one_budget, scratch_floor): (bool, Option<usize>),
         place: Option<super::DenseRankPlace>,
+        copy: u64,
     ) -> R<EngineCut<Self>> {
         if place.as_ref().is_some_and(|place| {
             one_budget || scratch_floor.is_some() || place.whole_attention.is_some()
@@ -2031,7 +2220,11 @@ impl DenseEngine {
         block
             .admit()
             .map_err(|error| EngineError(format!("the Gemma 4 block: {error}")))?;
-        let image = Image { metadata, source };
+        let image = Image {
+            metadata,
+            source,
+            copy,
+        };
         let mut fill = WeightFill::default();
         let (hidden, query_heads) = (block.hidden, block.query_heads);
         let (vocabulary, per_layer) = (block.vocabulary, block.per_layer_input);
@@ -2238,6 +2431,19 @@ impl DenseEngine {
         };
         let (vocabulary_rows, hidden_columns) = (size(vocabulary), size(hidden));
         let table_encoding = image.source("token_embd.weight")?.destination_encoding;
+        // a `BF16` table's head reads its load-time `Q8_0` copy where the plan asked the head scope (role 26): the same
+        // arriving rows fill both
+        let head_copy = if table_encoding == BF16_RESIDENT && image.copy & WEIGHT_COPY_HEAD != 0 {
+            Some(q8_copy(
+                card,
+                &mut fill,
+                "token_embd.weight",
+                size(vocabulary),
+                size(hidden),
+            )?)
+        } else {
+            None
+        };
         let word_table = if table_encoding == BF16_RESIDENT {
             image.planned_resident(
                 "token_embd.weight",
@@ -2352,7 +2558,7 @@ impl DenseEngine {
         );
         let kernels = Gemma4Kernels::load(
             card,
-            (&layers, &word_table),
+            (&layers, &word_table, head_copy.is_some()),
             (sliding_width, full_width),
             hidden,
             per_layer_weights.as_ref(),
@@ -2406,6 +2612,7 @@ impl DenseEngine {
         let part = Gemma4Part {
             kernels,
             word_table,
+            head_copy,
             per_layer_weights,
             output_norm,
             sliding_table: AngleTable::mapped(
@@ -3563,7 +3770,7 @@ impl Gemma4Kernels {
     /// sandwiches in the register form of rows `hidden` wide where it holds them.
     fn load(
         card: &Arc<Card>,
-        (layers, word_table): (&[Gemma4Layer], &WordTable),
+        (layers, word_table, head_copy): (&[Gemma4Layer], &WordTable, bool),
         (sliding_width, full_width): (u32, u32),
         hidden: u32,
         per_layer_weights: Option<&PerLayerWeights>,
@@ -3611,7 +3818,8 @@ impl Gemma4Kernels {
                     MatrixWeights::Q4_0 { .. }
                     | MatrixWeights::Mxfp4 { .. }
                     | MatrixWeights::Nvfp4 { .. }
-                    | MatrixWeights::Bf16(_) => None,
+                    | MatrixWeights::Bf16(_)
+                    | MatrixWeights::Q8Copy { .. } => None,
                 }
             }
             WordTable::Q6K(_) | WordTable::Bf16(_) => None,
@@ -3667,6 +3875,10 @@ impl Gemma4Kernels {
                     .into(),
             );
         }
+        let copied = head_copy
+            || all
+                .iter()
+                .any(|matrix| matches!(matrix.weights, MatrixWeights::Q8Copy { .. }));
         let mut widths = std::collections::BTreeSet::new();
         for matrix in all {
             let bits = match matrix.weights {
@@ -3674,7 +3886,8 @@ impl Gemma4Kernels {
                 MatrixWeights::Affine { bits, .. } => bits,
                 MatrixWeights::Mxfp4 { .. }
                 | MatrixWeights::Nvfp4 { .. }
-                | MatrixWeights::Bf16(_) => {
+                | MatrixWeights::Bf16(_)
+                | MatrixWeights::Q8Copy { .. } => {
                     continue;
                 }
             };
@@ -3872,11 +4085,26 @@ impl Gemma4Kernels {
         } else {
             None
         };
+        let copy = if copied {
+            Some(CopyKernels {
+                quantize: load(q8_gemm::q8_quantize_f32(t))?,
+                decode: load(q8_gemm::q8_gemm_s8_decode_f16_scales(t))?,
+                sliced: load(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, 1))?,
+                tiled: load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(
+                    t,
+                    copy_tiled_stages(t),
+                ))?,
+                sum: load(k_slices::sum_slices(t))?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             blocks,
             mxfp4,
             nvfp4,
             bf16,
+            copy,
             // an `f32` program quantises nothing here (its NVFP4 products quantise their own rows): the `Q8` build stands
             // in, never launched
             quantize: load(if blocks == ActivationBlocks::Mxfp4 {
@@ -4219,6 +4447,7 @@ pub(crate) fn gemma4_angle_table_pieces(
 /// another encoding or of no whole `Q4_0` blocks.
 pub(crate) fn gemma4_weight_sizes(
     tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
+    copy: u64,
 ) -> Option<Vec<u64>> {
     let mut sizes = Vec::with_capacity(tensors.len() * 2);
     for source in tensors {
@@ -4253,10 +4482,23 @@ pub(crate) fn gemma4_weight_sizes(
                 let values = n?.checked_mul(k?)?;
                 sizes.extend([values / 2, values / 16]);
             }
-            // a release's word table or a layer matrix it keeps in 16 bits, its `BF16` rows as the build allocates them
+            // a release's word table or a layer matrix it keeps in 16 bits, its `BF16` rows as the build allocates them;
+            // a layer matrix the plan copies is its `Q8_0` copy alone, and a copied word table holds the copy beside its
+            // rows (the gather reads the rows): a byte a value and an `f16` scale a block of 32 (plan role 26)
             BF16_RESIDENT => {
                 let [k, n] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
-                sizes.push(n?.checked_mul(k?)?.checked_mul(2)?);
+                let values = n?.checked_mul(k?)?;
+                let copied = [values, values / 32 * 2];
+                if source.name == "token_embd.weight" {
+                    sizes.push(values.checked_mul(2)?);
+                    if copy & WEIGHT_COPY_HEAD != 0 {
+                        sizes.extend(copied);
+                    }
+                } else if copy & WEIGHT_COPY_LAYER_MATRICES != 0 {
+                    sizes.extend(copied);
+                } else {
+                    sizes.push(values.checked_mul(2)?);
+                }
             }
             GEMMA4_F32 | GEMMA4_BF16
                 if source.name == "rope_freqs.weight"
@@ -4473,7 +4715,7 @@ mod tests {
     /// **A Quark release's records are priced at the buffers the build cuts**: an MXFP4 matrix's resident record (its
     /// source dimensions `[columns, rows]`) its codes, half a byte a value, and a scale byte a block of 32, the two buffers
     /// [`Image::matrix`] allocates; its `BF16` word table as held; a `BF16` vector widened to `f32`; a record of an encoding
-    /// the program does not read, none.
+    /// the program does not read, none; and a plan's load-time `Q8_0` copy at the buffers [`q8_copy`] allocates.
     ///
     /// **Mutation.** Match the matrix by its source code (180), whose records never reach the pricing: the release is
     /// priced at nothing and the arena's figure stands in.
@@ -4499,26 +4741,29 @@ mod tests {
             }
         };
         let (columns, rows) = (5376_u64, 21_504_u64);
-        let sizes = gemma4_weight_sizes(&[
-            record(
-                "blk.0.ffn_gate.weight",
-                MXFP4_RESIDENT,
-                vec![columns, rows],
-                columns / 256 * 136 * rows,
-            ),
-            record(
-                "token_embd.weight",
-                BF16_RESIDENT,
-                vec![columns, 262_144],
-                columns * 262_144 * 2,
-            ),
-            record(
-                "blk.0.attn_norm.weight",
-                GEMMA4_BF16,
-                vec![columns],
-                columns * 2,
-            ),
-        ])
+        let sizes = gemma4_weight_sizes(
+            &[
+                record(
+                    "blk.0.ffn_gate.weight",
+                    MXFP4_RESIDENT,
+                    vec![columns, rows],
+                    columns / 256 * 136 * rows,
+                ),
+                record(
+                    "token_embd.weight",
+                    BF16_RESIDENT,
+                    vec![columns, 262_144],
+                    columns * 262_144 * 2,
+                ),
+                record(
+                    "blk.0.attn_norm.weight",
+                    GEMMA4_BF16,
+                    vec![columns],
+                    columns * 2,
+                ),
+            ],
+            0,
+        )
         .expect("the release's records");
         assert_eq!(
             sizes,
@@ -4530,9 +4775,37 @@ mod tests {
             ]
         );
         assert!(
-            gemma4_weight_sizes(&[record("blk.0.ffn_gate.weight", 180, vec![columns, rows], 1)])
-                .is_none(),
+            gemma4_weight_sizes(
+                &[record("blk.0.ffn_gate.weight", 180, vec![columns, rows], 1)],
+                0
+            )
+            .is_none(),
             "a source code is no record the program reads"
+        );
+        // the load-time `Q8_0` copy (plan role 26): a copied layer matrix is its copy alone, a copied word table its
+        // rows and its copy beside them, a byte a value and an `f16` scale a block of 32, as `q8_copy` allocates them
+        let bf16 =
+            |name: &str, n: u64| record(name, BF16_RESIDENT, vec![columns, n], columns * n * 2);
+        let (head, query) = (
+            bf16("token_embd.weight", 262_144),
+            bf16("blk.0.attn_q.weight", 8192),
+        );
+        let copied = |n: u64| [columns * n, columns * n / 32 * 2];
+        let at =
+            |copy: u64| gemma4_weight_sizes(&[head.clone(), query.clone()], copy).expect("priced");
+        assert_eq!(at(0), [columns * 262_144 * 2, columns * 8192 * 2]);
+        assert_eq!(
+            at(WEIGHT_COPY_HEAD),
+            [
+                columns * 262_144 * 2,
+                copied(262_144)[0],
+                copied(262_144)[1],
+                columns * 8192 * 2
+            ]
+        );
+        assert_eq!(
+            at(WEIGHT_COPY_LAYER_MATRICES),
+            [columns * 262_144 * 2, copied(8192)[0], copied(8192)[1]]
         );
     }
 

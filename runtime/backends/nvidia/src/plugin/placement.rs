@@ -1683,6 +1683,7 @@ fn card_working_parts(
             &manifest.tensors,
             host_rows,
             integrated,
+            super::precision::weight_copy_asked(&beside.plan),
         )
         .unwrap_or(0);
         // a whole-input encoder's working set is its step buffers as its build lays them out, over the geometry its
@@ -1989,6 +1990,7 @@ fn stream_working_parts(
             &beside.manifest.tensors,
             None,
             query.integrated,
+            super::precision::weight_copy_asked(&beside.plan),
         )
         .unwrap_or(0);
     }
@@ -2093,6 +2095,7 @@ pub(crate) fn gemma4_parts_at(
             &beside.manifest.tensors,
             None,
             query.integrated,
+            super::precision::weight_copy_asked(&beside.plan),
         )
         .unwrap_or(0);
     }

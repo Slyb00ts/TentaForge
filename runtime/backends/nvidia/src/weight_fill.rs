@@ -266,6 +266,11 @@ pub(crate) enum WeightForm {
     /// FP8 codes tile-major (`q8_gemm::q8_tile_major_repack`); the row scales, one `f32` a row, arrive after the
     /// stored rows.
     Fp8Tiles { k: u32 },
+    /// **The load-time `Q8_0` copy of `BF16` rows** (plan role 26 `weight-copy`, ADR-0050 amendment of 2026-12-12):
+    /// each arriving `BF16` row's blocks of 32 made ggml's `block_q8_0` by `tenta_quant::encode_q8_0_block`, then laid
+    /// as [`Self::Q8HalfTiles`]' are (the codes tile-major, the scales the blocks' `f16` rows); a value that is not
+    /// finite refused.
+    Q8CopyTiles { k: u32 },
     /// A `Q4_K` (`bits` 4), `Q5_K` (5) or `Q6_K` (6) matrix unpacked to the encoder's affine form
     /// (`encoder_kquant`): codes tile-major (`tiles`, a product's) or as rows (an embedding table's), an `f32` scale and
     /// bias a 32-element block. A `Q6_K` matrix is two such halves, `second` the odd one.
@@ -310,6 +315,7 @@ impl WeightForm {
         match self {
             Self::Copy => None,
             Self::Plain { step, .. } => Some(step as u64),
+            Self::Q8CopyTiles { .. } => Some(512),
             Self::Q4kTiles { .. } | Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some(144),
             Self::Q5kTiles { .. } => Some(176),
             Self::Q6kTiles { .. } | Self::Q6kInterleave { .. } => Some(210),
@@ -340,6 +346,7 @@ impl WeightForm {
             | Self::Q8HalfTiles { k }
             | Self::Q8Rows { k }
             | Self::Fp8Tiles { k }
+            | Self::Q8CopyTiles { k }
             | Self::EncoderKquant { k, .. }
             | Self::Affine { k, .. }
             | Self::AffinePacked { k, .. }
@@ -372,7 +379,7 @@ impl WeightForm {
             Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some((k / 2, k / 32)),
             Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some((k / 2, k / 16)),
             Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some((k, k / 32 * 4)),
-            Self::Q8HalfTiles { .. } => Some((k, k / 32 * 2)),
+            Self::Q8HalfTiles { .. } | Self::Q8CopyTiles { .. } => Some((k, k / 32 * 2)),
             Self::Fp8Tiles { .. } => Some((k, 4)),
             Self::EncoderKquant { .. } | Self::Affine { .. } => Some((k, k / 32 * 4)),
             Self::AffinePacked { bits, .. } => Some((k * u64::from(bits) / 8, k / 64 * 4)),
@@ -382,12 +389,15 @@ impl WeightForm {
 
     /// **`rows`, `count` whole source rows, in the form the kernels read**: the codes, and the scales where they go
     /// apart.
-    fn of_rows(self, rows: Cow<'_, [u8]>, count: usize) -> Outputs<'_> {
+    ///
+    /// # Errors
+    /// A copied row with a value that is not finite.
+    fn of_rows(self, rows: Cow<'_, [u8]>, count: usize) -> R<Outputs<'_>> {
         let k = self.k() as usize;
         let f32_bytes =
             |values: Vec<f32>| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let tiles = |codes: &[u8]| Cow::Owned(q8_gemm::q8_tile_major_repack(codes, count, k));
-        match self {
+        Ok(match self {
             Self::Q4kTiles { .. } => (
                 Cow::Owned(kquant_gemm::repack_q4k(&rows, count, k)),
                 None,
@@ -438,6 +448,10 @@ impl WeightForm {
             }
             // an FP8 form's rows give no scales: its row scales arrive in its tail
             Self::Fp8Tiles { .. } => (tiles(&rows), None, None),
+            Self::Q8CopyTiles { .. } => {
+                let (codes, scales) = split_q8_0_halves(&q8_copy_rows(&rows, count, k)?);
+                (tiles(&codes), Some(scales), None)
+            }
             Self::EncoderKquant {
                 bits,
                 second,
@@ -473,8 +487,62 @@ impl WeightForm {
             | Self::F16Tiles { .. }
             | Self::F32Rows { .. }
             | Self::Q6kInterleave { .. } => (rows, None, None),
-        }
+        })
     }
+}
+
+/// **`count` `BF16` rows of `k` values as their load-time `Q8_0` copy** (plan role 26 `weight-copy`): every block of
+/// 32 values of a row ggml's `block_q8_0` by the one encoder, `tenta_quant::encode_q8_0_block`, the rows' blocks in
+/// order. The rows are cut among the host's threads (a block is a function of itself alone, so the cut moves no bit):
+/// a 31B release's attention and head are 9.9 billion values.
+///
+/// # Errors
+/// Rows that are not `count` rows of `k` values (`k` a multiple of 32), or a value that is not finite.
+pub(crate) fn q8_copy_rows(rows: &[u8], count: usize, k: usize) -> R<Vec<u8>> {
+    use tenta_quant::{Q8_0_BLOCK_BYTES, Q8_0_ELEMENTS};
+    if k == 0 || !k.is_multiple_of(Q8_0_ELEMENTS) || rows.len() != count * k * 2 {
+        return Err(EngineError(format!(
+            "{} bytes are not {count} BF16 rows of {k}",
+            rows.len()
+        )));
+    }
+    let row_blocks = k / Q8_0_ELEMENTS * Q8_0_BLOCK_BYTES;
+    let mut blocks = vec![0_u8; count * row_blocks];
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let per = count.div_ceil(threads).max(1);
+    let finite = std::thread::scope(|scope| {
+        let parts: Vec<_> = rows
+            .chunks(per * k * 2)
+            .zip(blocks.chunks_mut(per * row_blocks))
+            .map(|(rows, blocks)| {
+                scope.spawn(move || {
+                    let mut values = [0_f32; Q8_0_ELEMENTS];
+                    for (group, out) in rows
+                        .as_chunks::<{ Q8_0_ELEMENTS * 2 }>()
+                        .0
+                        .iter()
+                        .zip(blocks.as_chunks_mut::<Q8_0_BLOCK_BYTES>().0)
+                    {
+                        for (value, pair) in values.iter_mut().zip(group.as_chunks::<2>().0) {
+                            *value = f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16);
+                        }
+                        let Some(block) = tenta_quant::encode_q8_0_block(&values) else {
+                            return false;
+                        };
+                        *out = block;
+                    }
+                    true
+                })
+            })
+            .collect();
+        parts.into_iter().all(|part| part.join().unwrap_or(false))
+    });
+    if !finite {
+        return Err(EngineError(
+            "a BF16 weight that is not finite has no Q8_0 copy".to_owned(),
+        ));
+    }
+    Ok(blocks)
 }
 
 /// **A run's bytes in the form the kernels read, and where each lies** in the whole tensor's transform: the codes, and
@@ -672,7 +740,7 @@ impl UnitTransform {
         }
         let (data_row, scale_row) = self.product.split_row_bytes().unwrap_or((row, 0));
         // an FP8 form's rows give no scales: its row scales arrive in its tail
-        let (data, scale, bias) = self.product.of_rows(rows, count);
+        let (data, scale, bias) = self.product.of_rows(rows, count)?;
         Ok(Placed {
             data: Some((first * data_row, data)),
             scale: scale.map(|scale| (first * scale_row, Cow::Owned(scale))),
@@ -1232,6 +1300,7 @@ impl Destination {
                 | WeightForm::Q5kTiles { .. }
                 | WeightForm::Q6kTiles { .. }
                 | WeightForm::Q4_0Rows { .. }
+                | WeightForm::Q8CopyTiles { .. }
                 | WeightForm::EncoderKquant { .. },
             ) => {
                 let row = self.transform.row_bytes().unwrap_or(1) as usize;
@@ -1241,7 +1310,7 @@ impl Destination {
                     )));
                 }
                 let (data, scale, bias) =
-                    form.of_rows(Cow::Borrowed(bytes.as_slice()), bytes.len() / row);
+                    form.of_rows(Cow::Borrowed(bytes.as_slice()), bytes.len() / row)?;
                 (data, scale.map(Cow::Owned), bias.map(Cow::Owned))
             }
             (Pulled::F16 { bytes, .. }, WeightForm::Copy) => {
@@ -3061,5 +3130,51 @@ mod tests {
             .expect("named");
         assert!(fill.fill_from(&mut Short).is_err());
         assert_eq!(fill.destinations["m"][0].placed, (0, 0), "nothing written");
+    }
+
+    /// **A `BF16` row's load-time copy is the shared encoder's `Q8_0` blocks laid as the half-scale tiles** (plan role
+    /// 26): [`WeightForm::Q8CopyTiles`] of 32 rows of 256 values answers [`WeightForm::Q8HalfTiles`] of the rows' blocks
+    /// by `tenta_quant::encode_q8_0_block`, and a weight that is not finite is refused.
+    ///
+    /// **Mutation.** Encode each block's codes over the `f16` scale, or keep a row's blocks in another order: this fails.
+    #[test]
+    fn a_copy_is_the_shared_encoders_blocks_as_half_scale_tiles() {
+        let (count, k) = (32_usize, 256_usize);
+        let values: Vec<f32> = (0..count * k)
+            .map(|i| {
+                ((i * 7919 % 2003) as f32 - 1001.0) * 1.0e-4 * if i % 97 == 5 { 50.0 } else { 1.0 }
+            })
+            .collect();
+        let bf16: Vec<u8> = values
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let blocks: Vec<u8> = bf16
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .flat_map(|group| {
+                let mut block = [0_f32; 32];
+                for (value, pair) in block.iter_mut().zip(group.as_chunks::<2>().0) {
+                    *value = f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16);
+                }
+                tenta_quant::encode_q8_0_block(&block).expect("finite")
+            })
+            .collect();
+        let k32 = u32::try_from(k).expect("k");
+        let copied = WeightForm::Q8CopyTiles { k: k32 }
+            .of_rows(Cow::Borrowed(&bf16), count)
+            .expect("copied");
+        let half = WeightForm::Q8HalfTiles { k: k32 }
+            .of_rows(Cow::Borrowed(&blocks), count)
+            .expect("split");
+        assert_eq!(copied, half);
+        let mut bad = bf16.clone();
+        bad[2..4].copy_from_slice(&0x7fc0_u16.to_le_bytes());
+        assert!(
+            WeightForm::Q8CopyTiles { k: k32 }
+                .of_rows(Cow::Borrowed(&bad), count)
+                .is_err()
+        );
     }
 }

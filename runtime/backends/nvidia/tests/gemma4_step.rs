@@ -272,6 +272,17 @@ impl Image {
         limits: EngineLimits,
         scratch_floor: Option<usize>,
     ) -> DenseEngine {
+        self.engine_copied(card, limits, scratch_floor, 0)
+    }
+
+    /// [`Self::engine_with`] reading the load-time `Q8_0` copy of `copy`'s scope (plan role 26's bits, zero none).
+    fn engine_copied(
+        &self,
+        card: &Arc<Card>,
+        limits: EngineLimits,
+        scratch_floor: Option<usize>,
+        copy: u64,
+    ) -> DenseEngine {
         let (seats, max_blocks) = (limits.seats, limits.max_blocks);
         let mut engine = DenseEngine::from_gemma4(
             card,
@@ -279,6 +290,7 @@ impl Image {
             &(&self.weights[..], &self.constants[..]),
             limits,
             (false, scratch_floor),
+            copy,
         )
         .expect("the engine");
         // every prompt row of a pass is read and compared
@@ -2571,4 +2583,117 @@ fn a_pairs_logits_answer_the_cpu_oracle_within_the_bound() {
             }
         );
     }
+}
+
+/// **The fixed bar a lossy road's row is held to against the exact road** where no oracle runs the model: a row's
+/// largest absolute difference over its largest magnitude, twice the widest drift the CPU oracle showed on random tokens
+/// (`evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`, the bound before the per-row drift of 2026-12-03).
+const FIXED_BAR: f32 = 1.08e-1;
+
+/// **The NVFP4 31B's load-time `Q8_0` copy of its head holds the fixed bar against its exact `BF16` program** (ignored:
+/// a card and the release; sm_121a's alone; plan role 26, ADR-0050 amendment of 2026-12-12). The CPU oracle runs no
+/// `BF16` or NVFP4 model, so the copy answers the card's exact program on the same rows: three random prompts (7, 40 and
+/// 544 tokens) and [`TEXT_PROMPT`], twelve decode steps each, the copy stepping the tokens the exact program picked, under
+/// the head's scope, the layers' and both. Every row of the head's scope (the default row's,
+/// `tools/tenta/src/backend.rs`'s `WEIGHT_COPY_ROWS`) is within [`FIXED_BAR`] of its largest exact magnitude; each scope's
+/// worst and mean row a prompt and the greedy tokens that differ, each with the exact top-two gap, are printed (the
+/// layers' scope measured 0.33 to 0.84 on 2026-12-12, as the exact program over its attention round-tripped through
+/// `Q8_0` on the host: no default lists it). A copied decode row is its own bits alone and beside two other seats.
+///
+/// **Mutation.** Copy the head in FP8 E4M3 under one scale a row (the form rejected on 2026-12-12): its rows reach 0.10
+/// to 0.15 and this fails.
+#[test]
+#[ignore = "a card and the NVFP4 31B release"]
+fn the_q8_copy_of_the_head_holds_the_fixed_bar_against_the_exact_program() {
+    use tenta_device::plugin::repr::precision_role::{
+        WEIGHT_COPY_HEAD, WEIGHT_COPY_LAYER_MATRICES, WEIGHT_COPY_SCOPES,
+    };
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    let image = Image::of(MODEL_31B_NVFP4);
+    let decodes = 12;
+    let prompts = [
+        prompt(11, 7),
+        prompt(12, 40),
+        prompt(13, LONG_PROMPT),
+        TEXT_PROMPT.to_vec(),
+    ];
+    let limits = EngineLimits {
+        seats: SEATS,
+        pool_blocks: SEATS * image.lanes() * MAX_BLOCKS,
+        max_blocks: MAX_BLOCKS,
+        max_rows: LONG_PROMPT,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let exact: Vec<(Vec<Vec<f32>>, Vec<u32>)> = {
+        let mut engine = image.engine_with(&card, limits, None);
+        prompts
+            .iter()
+            .map(|prompt| run(&mut engine, prompt, decodes, None))
+            .collect()
+    };
+    let mut past = Vec::new();
+    println!(
+        "| scope | prompt | worst row | mean row | greedy tokens differing (the exact top-two gap) |"
+    );
+    for (scope, name) in [
+        (WEIGHT_COPY_HEAD, "head"),
+        (WEIGHT_COPY_LAYER_MATRICES, "layers"),
+        (WEIGHT_COPY_SCOPES, "both"),
+    ] {
+        let mut engine = image.engine_copied(&card, limits, None, scope);
+        for (index, (prompt, (want, fed))) in prompts.iter().zip(&exact).enumerate() {
+            let (got, _) = run(&mut engine, prompt, decodes, Some(fed));
+            let (mut most, mut sum, mut gaps) = (0.0_f32, 0.0_f32, Vec::new());
+            for (got, want) in got.iter().zip(want) {
+                let (relative, _) = difference(got, want);
+                most = most.max(relative);
+                sum += relative;
+                if argmax(got) != argmax(want) {
+                    gaps.push(top_gap(want));
+                }
+            }
+            println!(
+                "| {name} | {index} | {most:.3e} | {:.3e} | {} {gaps:?} |",
+                sum / got.len() as f32,
+                gaps.len()
+            );
+            if scope == WEIGHT_COPY_HEAD && most > FIXED_BAR {
+                past.push((name, index, most));
+            }
+        }
+    }
+    assert!(
+        past.is_empty(),
+        "rows past {FIXED_BAR} (scope, prompt, worst): {past:?}"
+    );
+    // a copied decode row alone and beside two other seats: the same bits
+    let mut engine = image.engine_copied(&card, limits, None, WEIGHT_COPY_SCOPES);
+    let tokens = prompt(21, 40);
+    let decode_rows = |seats: u32| -> Vec<StepRow> {
+        (0..seats)
+            .flat_map(|slot| rows_of(slot, &[tokens[1]], tokens.len()))
+            .collect()
+    };
+    let mut answers = Vec::new();
+    for seats in [1_u32, 3] {
+        for slot in 0..3 {
+            engine
+                .step_prompt(&rows_of(slot, &tokens, 0), tokens.len())
+                .expect("a seat's prompt");
+        }
+        engine
+            .step(&decode_rows(seats), 1)
+            .expect("the decode rows");
+        answers.push(bits(&engine.logits(0).expect("seat 0's row")));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "a copied decode row's bits alone and beside two seats"
+    );
 }

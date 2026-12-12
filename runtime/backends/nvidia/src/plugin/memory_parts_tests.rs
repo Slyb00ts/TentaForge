@@ -644,6 +644,7 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         &(&weights[..], &constants[..]),
         limits,
         (false, None),
+        0,
     )
     .expect("the program");
     assert_eq!(
@@ -1065,6 +1066,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
         &produced.manifest().tensors,
         None,
         integrated,
+        0,
     )
     .expect("the engine's weights are priced");
     let weights = Part {

@@ -831,7 +831,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
     sealed: &NvidiaSealedModel<A>,
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
-    (kv_e4m3, one_budget, scratch_floor): (bool, bool, Option<usize>),
+    (kv_e4m3, one_budget, scratch_floor, weight_copy): (bool, bool, Option<usize>, u64),
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<(
@@ -860,6 +860,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             limits,
             (one_budget, scratch_floor),
             None,
+            weight_copy,
         )
         .map(|cut| {
             (
@@ -1061,7 +1062,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
     kv_e4m3: bool,
-    (one_budget, scratch_floor): (bool, Option<usize>),
+    (one_budget, scratch_floor, weight_copy): (bool, Option<usize>, u64),
     exchange_wire: Option<crate::tp::ExchangeWire>,
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
@@ -1073,7 +1074,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             sealed,
             limits,
             state_format,
-            (kv_e4m3, one_budget, scratch_floor),
+            (kv_e4m3, one_budget, scratch_floor, weight_copy),
             activation,
             attention,
         )?;
@@ -4967,7 +4968,8 @@ mod tests {
                             &manifest.profile.name,
                             &manifest.tensors,
                             None,
-                            false
+                            false,
+                            0
                         )
                         .expect("the whole weights")
                 );

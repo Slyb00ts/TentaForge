@@ -567,6 +567,34 @@ pub(crate) fn lone_decode_row_entry(resolved: &Resolved) -> Option<Role> {
         .then(|| Role::request(role::LONE_DECODE_ROW, Role::PREFERRED, Role::NATIVE, [0; 4]))
 }
 
+/// **The `weight-copy` entry of a load whose classes a row of `backend::WEIGHT_COPY_ROWS` lists** (role 26; the owner's
+/// decision of 2026-12-12, ADR-0050 amendment of 2026-12-12): PREFERRED, `Q8_0` blocks copied from `BF16` over `scope`, so
+/// the release's 16-bit matrices in that scope are read from a `Q8_0` copy made at load, unless the operator wrote the
+/// exact decode (`--decode-precision exact` or `--precision exact`), which keeps the release's own matrices. The caller
+/// asks it only where the table names a scope, and inserts the answer in role order.
+#[must_use]
+pub(crate) fn weight_copy_entry(resolved: &Resolved, scope: u64) -> Option<Role> {
+    (resolved.decode != (Decode::Exact, Chooser::Option) && scope != 0).then(|| {
+        Role::request(
+            role::WEIGHT_COPY,
+            Role::PREFERRED,
+            tenta_serving::plugin::PLAN_Q8_BLOCKS,
+            [u64::from(tenta_serving::plugin::PLAN_BF16), scope, 0, 0],
+        )
+    })
+}
+
+/// **The `weight_copy=` word of a run's precision line**: `q8` where the plan asks the load-time `Q8_0` copy, `native`
+/// where it does not.
+#[must_use]
+pub(crate) fn weight_copy_word(plan: &[Role]) -> &'static str {
+    if plan.iter().any(|entry| entry.role == role::WEIGHT_COPY) {
+        "q8"
+    } else {
+        "native"
+    }
+}
+
 /// **The default `delta-rule-product` entry** (role 25, ADR-0050 amendment of 2026-12-10): PREFERRED and `NATIVE`, so a
 /// recurrent model's prompt walks its delta rule over split bfloat16 halves on the matrix unit, unless the operator
 /// wrote a delta rule (`--delta-precision`: `bf16x3` is already a REQUIRED entry of the plan, `exact` asks none) or the
@@ -5115,5 +5143,41 @@ mod tests {
         let plain = resolve(&Options::default(), &[Q4], true, false).expect("auto");
         let plan = plan_of(&plain, pass_of(&plain, None), false, false);
         assert!(plan.iter().all(|entry| entry.encoding != INT8));
+    }
+
+    /// **The load-time `Q8_0` copy is asked by default where the backend's table names the release, and not under the
+    /// written exact decode** (plan role 26, ADR-0050 amendment of 2026-12-12): `Q8_0` blocks of `BF16` with the row's scope,
+    /// `PREFERRED`; no entry for a scope of zero, `--decode-precision exact` or `--precision exact`; the precision line's
+    /// word follows the plan.
+    ///
+    /// **Mutation.** Ask the copy under the written exact decode, or write the scope into `parameters[0]`: this fails.
+    #[test]
+    fn the_weight_copy_is_asked_unless_the_exact_decode_was_written() {
+        let plain = resolve(&Options::default(), &[DENSE], true, false).expect("auto");
+        let entry = weight_copy_entry(&plain, 3).expect("asked");
+        assert_eq!(
+            (
+                entry.role,
+                entry.requirement,
+                entry.encoding,
+                entry.parameters
+            ),
+            (
+                role::WEIGHT_COPY,
+                Role::PREFERRED,
+                tenta_serving::plugin::PLAN_Q8_BLOCKS,
+                [u64::from(tenta_serving::plugin::PLAN_BF16), 3, 0, 0]
+            )
+        );
+        assert_eq!(weight_copy_word(&[entry]), "q8");
+        assert_eq!(weight_copy_word(&[]), "native");
+        assert_eq!(weight_copy_entry(&plain, 0), None);
+        for words in [
+            &[("--decode-precision", "exact")][..],
+            &[("--precision", "exact")][..],
+        ] {
+            let exact = resolve(&options(words).unwrap(), &[DENSE], true, false).expect("exact");
+            assert_eq!(weight_copy_entry(&exact, 3), None, "{words:?}");
+        }
     }
 }

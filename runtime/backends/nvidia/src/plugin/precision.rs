@@ -136,6 +136,11 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // the host memory the process's other workspaces register (ADR-0050 role 22 `host-registrations`): every card maps
         // every portable registration of the process, so the card's page tables are priced over them too
         Row::native(role::HOST_REGISTRATIONS).with_parameter(0, u64::MAX),
+        // the load-time `Q8_0` copy of a release's `BF16` matrices (ADR-0050 role 26 `weight-copy`): Gemma 4's program,
+        // its layers' matrices and its tied head
+        Row::native(role::WEIGHT_COPY)
+            .with(PLAN_Q8_BLOCKS)
+            .with_parameter(u64::from(PLAN_BF16), u64::from(PLAN_BF16)),
     ]
 }
 
@@ -496,6 +501,9 @@ pub(crate) fn resolve(
             }
             // the host memory the process's other workspaces register: `NATIVE`, a non-zero count and its part before
             role::HOST_REGISTRATIONS => host_registrations(std::slice::from_ref(entry)).is_some(),
+            // the copy's one spelling (role 26): `Q8_0` blocks of `BF16`, a scope of the defined bits; a load whose
+            // program copies nothing (another program, a tensor group) reads it as nothing
+            role::WEIGHT_COPY => weight_copy_asked(std::slice::from_ref(entry)) != 0,
             role::RECURRENT_STATE => match state_format_of(entry.encoding) {
                 Some(format) => {
                     state = format;
@@ -697,6 +705,31 @@ pub(crate) fn attention_accumulate(
                 _ => None,
             }
         })
+}
+
+/// **The scope of the load-time `Q8_0` copy `plan` asks** (role 26 in its one spelling: `Q8_0` blocks of `BF16`, a scope
+/// of the defined bits), zero where it names none: the scope a load prices before its answer (the placement's figures).
+#[must_use]
+pub(crate) fn weight_copy_asked(plan: &[Role]) -> u64 {
+    plan.iter()
+        .find(|entry| {
+            entry.role == role::WEIGHT_COPY
+                && entry.encoding == PLAN_Q8_BLOCKS
+                && entry.parameters[0] == u64::from(PLAN_BF16)
+                && entry.parameters[1] != 0
+                && entry.parameters[1] & !role::WEIGHT_COPY_SCOPES == 0
+        })
+        .map_or(0, |entry| entry.parameters[1])
+}
+
+/// **The scope of the load-time `Q8_0` copy a plan asks** (role 26 `weight-copy`, ADR-0050 amendment of 2026-12-12): its
+/// honoured entry's scope bits, zero where the plan names none or it was not honoured.
+#[must_use]
+pub(crate) fn weight_copy(plan: &[Role], answers: &[Role]) -> u64 {
+    plan.iter()
+        .zip(answers)
+        .find(|(entry, answer)| entry.role == role::WEIGHT_COPY && answer.honoured())
+        .map_or(0, |(entry, _)| entry.parameters[1])
 }
 
 /// **The prompt pass a plan names** (its `prompt-pass` entry's rows, when it names a pass the engine runs), else
