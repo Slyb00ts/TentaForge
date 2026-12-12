@@ -70,9 +70,15 @@ const SOFT_CAP_KERNARG_BYTES: u16 = 16;
 /// The tiled attention's arguments: its seat records, the spread region ([`GEMMA4_SPREAD_REGION_BYTES`]) and its
 /// slot's shift ([`tiled_attention_arguments`]).
 const TILED_KERNARG_BYTES: u16 = 24;
+/// **A slice program's arguments** (ADR-0049 amendment of 2026-12-12): the tiled program's, then the slice, its
+/// group's slices as a power of two and the wave's rows at [`GEMMA4_GRID_ARGUMENT`].
+const GRID_KERNARG_BYTES: u16 = 32;
+/// Where a slice program's three words lie in its arguments (kernel-forge's `GEMMA4_GRID_ARGUMENT`).
+pub(crate) const GEMMA4_GRID_ARGUMENT: usize = 20;
 /// **One row's entry of the row table** the attention and the key/value write read: the address of its seat's own
-/// table row (`u32` block numbers from the seat's first block; a staged seat's is its stage's), its position, and a
-/// word not read.
+/// table row (`u32` block numbers from the seat's first block; a staged seat's is its stage's), its position, and the
+/// position the head norm writes its pool row at (the position itself; a sliced group's row among its card's rows,
+/// [`gemma4_slice_row_entry`]).
 pub(crate) const GEMMA4_ROW_ENTRY_BYTES: usize = 16;
 
 /// The row table's entry of one row (see [`GEMMA4_ROW_ENTRY_BYTES`]).
@@ -80,6 +86,23 @@ pub(crate) fn gemma4_row_entry(table_row: u64, position: u32) -> [u8; GEMMA4_ROW
     let mut entry = [0_u8; GEMMA4_ROW_ENTRY_BYTES];
     entry[..8].copy_from_slice(&table_row.to_le_bytes());
     entry[8..12].copy_from_slice(&position.to_le_bytes());
+    entry[12..16].copy_from_slice(&position.to_le_bytes());
+    entry
+}
+
+/// **A row's entry on card `slice` of a group cut in `slices` sequence slices** (ADR-0049 amendment of 2026-12-12): a
+/// table block holds `16 · slices` positions, this card its sixteen rows of slice `slice`'s every block. A row of its
+/// slice writes its pool row at block `p / (16 · slices)`, row `p % 16`; any other row's entry names no table row, so
+/// the head norm writes nothing of it, while its rotary reads its position as every row's.
+pub(crate) fn gemma4_slice_row_entry(
+    table_row: u64,
+    position: u32,
+    (slice, slices): (u32, u32),
+) -> [u8; GEMMA4_ROW_ENTRY_BYTES] {
+    let own = (position / 16) % slices == slice;
+    let mut entry = gemma4_row_entry(if own { table_row } else { 0 }, position);
+    let row = position / (16 * slices) * 16 + position % 16;
+    entry[12..16].copy_from_slice(&row.to_le_bytes());
     entry
 }
 
@@ -158,6 +181,8 @@ pub(crate) enum Gemma4Kernel {
     /// slots (`kernels::group::frame`).
     Elementwise,
     CopyList,
+    /// **The merge of a sliced group's records** (ADR-0049 amendment of 2026-12-12): the dense engine's grid merge.
+    GridMerge,
     /// **AMD's Quark MXFP4 release** (ADR-0012 amendment of 2026-12-07): the dense engine's MXFP4 products at its four
     /// tiles over the resident MXFP4 planes, the in-place MX FP4 quantization of their activation tile (the release's
     /// dynamic activations), the `BF16` products of the tied head and the `BF16` word table's gather.
@@ -272,10 +297,27 @@ pub(crate) enum Gemma4Kernel {
     AttentionHeadRowsFullQ16Kv1Deep,
     AttentionTiledFullQ16Kv1Deep,
     AttentionHeadRowsSpreadFullQ16Kv1Deep,
+    /// **A sequence slice of E2B's and the 12B's layers on a tensor group** (ADR-0049 amendment of 2026-12-12,
+    /// kernel-forge's `GEMMA4_GRID_ATTENTION_PROGRAMS`): the one-card program of [`Self::slice_base`] over the slice's
+    /// own tiles of every seat, its unnormalized records in place of its rows, the slice at
+    /// [`GEMMA4_GRID_ARGUMENT`].
+    AttentionGridSliding,
+    AttentionGridFull,
+    AttentionGridSlidingQ16Kv8,
+    AttentionGridFullQ16Kv1,
+    /// **The slices' decode programs of E2B's and the 12B's full layers** (ADR-0049 amendment of 2026-12-12,
+    /// kernel-forge's `GEMMA4_GRID_DECODE_PROGRAMS`): the decode tables' three forms over the slice's own tiles, their
+    /// records in place of their rows.
+    AttentionGridHeadRowsFullDeep,
+    AttentionGridTiledFullDeep,
+    AttentionGridHeadRowsSpreadFullDeep,
+    AttentionGridHeadRowsFullQ16Kv1Deep,
+    AttentionGridTiledFullQ16Kv1Deep,
+    AttentionGridHeadRowsSpreadFullQ16Kv1Deep,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 83] = [
+    pub(crate) const ALL: [Self; 94] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -314,6 +356,7 @@ impl Gemma4Kernel {
         Self::Interleave,
         Self::Elementwise,
         Self::CopyList,
+        Self::GridMerge,
         Self::Mxfp4,
         Self::Mxfp4T64,
         Self::Mxfp4T16,
@@ -359,6 +402,16 @@ impl Gemma4Kernel {
         Self::AttentionHeadRowsFullQ16Kv1Deep,
         Self::AttentionTiledFullQ16Kv1Deep,
         Self::AttentionHeadRowsSpreadFullQ16Kv1Deep,
+        Self::AttentionGridSliding,
+        Self::AttentionGridFull,
+        Self::AttentionGridSlidingQ16Kv8,
+        Self::AttentionGridFullQ16Kv1,
+        Self::AttentionGridHeadRowsFullDeep,
+        Self::AttentionGridTiledFullDeep,
+        Self::AttentionGridHeadRowsSpreadFullDeep,
+        Self::AttentionGridHeadRowsFullQ16Kv1Deep,
+        Self::AttentionGridTiledFullQ16Kv1Deep,
+        Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -386,6 +439,7 @@ impl Gemma4Kernel {
             Self::ChainIds => Program::ChainIds,
             Self::Elementwise => Program::Elementwise,
             Self::CopyList => Program::CopyList,
+            Self::GridMerge => Program::AttentionGridMerge,
             Self::Mxfp4 => Program::Mxfp4GemmF16,
             Self::Mxfp4T64 => Program::Mxfp4GemmF16T64,
             Self::Mxfp4T16 => Program::Mxfp4GemmF16T16,
@@ -422,6 +476,9 @@ impl Gemma4Kernel {
     }
 
     pub(crate) const fn threads(self) -> u16 {
+        if let Some(base) = self.slice_base() {
+            return base.threads();
+        }
         if let Some(program) = self.dense() {
             return program.threads();
         }
@@ -496,6 +553,7 @@ impl Gemma4Kernel {
             Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
             Self::Elementwise => super::ElementwiseKernelIr::V1.kernarg_bytes,
             Self::CopyList => super::CopyListKernelIr::V1.kernarg_bytes,
+            Self::GridMerge => super::AttentionGridMergeKernelIr::V1.kernarg_bytes,
             Self::Mxfp4 => super::Mxfp4GemmF16KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T64 => super::Mxfp4GemmF16T64KernelIr::V1.kernarg_bytes,
             Self::Mxfp4T16 => super::Mxfp4GemmF16T16KernelIr::V1.kernarg_bytes,
@@ -559,12 +617,25 @@ impl Gemma4Kernel {
             | Self::AttentionHeadRowsFullQ16Kv1Deep
             | Self::AttentionTiledFullQ16Kv1Deep
             | Self::AttentionHeadRowsSpreadFullQ16Kv1Deep => TILED_KERNARG_BYTES,
+            Self::AttentionGridSliding
+            | Self::AttentionGridFull
+            | Self::AttentionGridSlidingQ16Kv8
+            | Self::AttentionGridFullQ16Kv1
+            | Self::AttentionGridHeadRowsFullDeep
+            | Self::AttentionGridTiledFullDeep
+            | Self::AttentionGridHeadRowsSpreadFullDeep
+            | Self::AttentionGridHeadRowsFullQ16Kv1Deep
+            | Self::AttentionGridTiledFullQ16Kv1Deep
+            | Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep => GRID_KERNARG_BYTES,
         }
     }
 
     /// The norm's eight wave sums and the segment it passes to the tile, and the attention's query head, tile weights
     /// and wave folds; no other program of the list holds local memory.
     pub(crate) const fn group_segment(self) -> u32 {
+        if let Some(base) = self.slice_base() {
+            return base.group_segment();
+        }
         if let Some(program) = self.dense() {
             return program.group_segment();
         }
@@ -629,11 +700,21 @@ impl Gemma4Kernel {
             Self::ScaleAdd => b"tf.gemma4.scale_add",
             Self::SoftCap => b"tf.gemma4.soft_cap",
             Self::Interleave => b"tf.gemma4.interleave",
+            Self::AttentionGridSliding => b"tf.gemma4.att_gslide",
             Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
+            Self::AttentionGridFull => b"tf.gemma4.att_gfull",
             Self::AttentionTiledFull => b"tf.gemma4.att_full",
             Self::AttentionTiledSlidingKv2 => b"tf.gemma4.att_slide2",
             Self::AttentionTiledFullKv2 => b"tf.gemma4.att_full2",
+            Self::AttentionGridSlidingQ16Kv8 => b"tf.gemma4.att_gs16k8",
             Self::AttentionTiledSlidingQ16Kv8 => b"tf.gemma4.att_s16k8",
+            Self::AttentionGridFullQ16Kv1 => b"tf.gemma4.att_gf16k1",
+            Self::AttentionGridHeadRowsFullDeep => b"tf.gemma4.ag_hrfd",
+            Self::AttentionGridTiledFullDeep => b"tf.gemma4.ag_tfd",
+            Self::AttentionGridHeadRowsSpreadFullDeep => b"tf.gemma4.ag_hrsfd",
+            Self::AttentionGridHeadRowsFullQ16Kv1Deep => b"tf.gemma4.ag_hr16k1d",
+            Self::AttentionGridTiledFullQ16Kv1Deep => b"tf.gemma4.ag_tf16k1d",
+            Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep => b"tf.gemma4.ag_hrs16k1d",
             Self::AttentionTiledFullQ16Kv1 => b"tf.gemma4.att_f16k1",
             Self::AttentionTiledSlidingQ32Kv16 => b"tf.gemma4.att_s32k16",
             Self::AttentionSharedFullQ16Kv2 => b"tf.gemma4.att_sf16k2",
@@ -688,6 +769,30 @@ impl Gemma4Kernel {
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
             Self::SoftCap => emitter.emit_gemma4_soft_cap(),
             Self::Interleave => emitter.emit_gemma4_interleave(),
+            Self::AttentionGridSliding => emitter.emit_gemma4_attention_grid_sliding(),
+            Self::AttentionGridFull => emitter.emit_gemma4_attention_grid_full(),
+            Self::AttentionGridSlidingQ16Kv8 => {
+                emitter.emit_gemma4_attention_grid_sliding_q16_kv8()
+            }
+            Self::AttentionGridFullQ16Kv1 => emitter.emit_gemma4_attention_grid_full_q16_kv1(),
+            Self::AttentionGridHeadRowsFullDeep => {
+                emitter.emit_gemma4_attention_grid_head_rows_full_deep()
+            }
+            Self::AttentionGridTiledFullDeep => {
+                emitter.emit_gemma4_attention_grid_tiled_full_deep()
+            }
+            Self::AttentionGridHeadRowsSpreadFullDeep => {
+                emitter.emit_gemma4_attention_grid_head_rows_spread_full_deep()
+            }
+            Self::AttentionGridHeadRowsFullQ16Kv1Deep => {
+                emitter.emit_gemma4_attention_grid_head_rows_full_q16_kv1_deep()
+            }
+            Self::AttentionGridTiledFullQ16Kv1Deep => {
+                emitter.emit_gemma4_attention_grid_tiled_full_q16_kv1_deep()
+            }
+            Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep => {
+                emitter.emit_gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep()
+            }
             Self::AttentionTiledSliding => emitter.emit_gemma4_attention_tiled_sliding(),
             Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
             Self::AttentionTiledSlidingKv2 => emitter.emit_gemma4_attention_tiled_sliding_kv2(),
@@ -2015,6 +2120,46 @@ impl Gemma4Kernel {
         }
     }
 
+    /// **The one-card program a slice program walks as** (ADR-0049 amendment of 2026-12-12): its shape, its walk, its
+    /// workgroups and its local memory; `None` for every other program.
+    pub(crate) const fn slice_base(self) -> Option<Self> {
+        Some(match self {
+            Self::AttentionGridSliding => Self::AttentionTiledSliding,
+            Self::AttentionGridFull => Self::AttentionTiledFull,
+            Self::AttentionGridSlidingQ16Kv8 => Self::AttentionTiledSlidingQ16Kv8,
+            Self::AttentionGridFullQ16Kv1 => Self::AttentionTiledFullQ16Kv1,
+            Self::AttentionGridHeadRowsFullDeep => Self::AttentionHeadRowsFullDeep,
+            Self::AttentionGridTiledFullDeep => Self::AttentionTiledFullDeep,
+            Self::AttentionGridHeadRowsSpreadFullDeep => Self::AttentionHeadRowsSpreadFullDeep,
+            Self::AttentionGridHeadRowsFullQ16Kv1Deep => Self::AttentionHeadRowsFullQ16Kv1Deep,
+            Self::AttentionGridTiledFullQ16Kv1Deep => Self::AttentionTiledFullQ16Kv1Deep,
+            Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep => {
+                Self::AttentionHeadRowsSpreadFullQ16Kv1Deep
+            }
+            _ => return None,
+        })
+    }
+
+    /// **The slice program of a one-card tiled attention** ([`Self::slice_base`] the other way); `None` where no slice
+    /// program is written (a shape no group cuts in slices).
+    pub(crate) const fn slice_program(self) -> Option<Self> {
+        Some(match self {
+            Self::AttentionTiledSliding => Self::AttentionGridSliding,
+            Self::AttentionTiledFull => Self::AttentionGridFull,
+            Self::AttentionTiledSlidingQ16Kv8 => Self::AttentionGridSlidingQ16Kv8,
+            Self::AttentionTiledFullQ16Kv1 => Self::AttentionGridFullQ16Kv1,
+            Self::AttentionHeadRowsFullDeep => Self::AttentionGridHeadRowsFullDeep,
+            Self::AttentionTiledFullDeep => Self::AttentionGridTiledFullDeep,
+            Self::AttentionHeadRowsSpreadFullDeep => Self::AttentionGridHeadRowsSpreadFullDeep,
+            Self::AttentionHeadRowsFullQ16Kv1Deep => Self::AttentionGridHeadRowsFullQ16Kv1Deep,
+            Self::AttentionTiledFullQ16Kv1Deep => Self::AttentionGridTiledFullQ16Kv1Deep,
+            Self::AttentionHeadRowsSpreadFullQ16Kv1Deep => {
+                Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep
+            }
+            _ => return None,
+        })
+    }
+
     /// **The shape a tiled attention program computes**, as kernel-forge's table writes it; `None` for every other
     /// program.
     pub(crate) const fn tiled_shape(self) -> Option<TiledShape> {
@@ -2226,6 +2371,11 @@ const fn head_rows(kernel: Gemma4Kernel) -> bool {
 /// **Tokens one tile of a tiled attention holds**: sixteen, or a head-rows program's sixteen rows over a key head's
 /// query heads (two tokens of eight query heads, four of E4B's four).
 const fn rows_a_tile(kernel: Gemma4Kernel) -> u32 {
+    // (a slice program's tile is its one-card program's)
+    let kernel = match kernel.slice_base() {
+        Some(base) => base,
+        None => kernel,
+    };
     if !head_rows(kernel) {
         return 16;
     }
@@ -2238,6 +2388,11 @@ const fn rows_a_tile(kernel: Gemma4Kernel) -> u32 {
 /// **Workgroups one tile of a seat's slot takes**: the program's heads times its walk's workgroups, or a shared walk's
 /// key heads times its units; zero for a program that is not a tiled attention.
 const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
+    // (a slice program's workgroups are its one-card program's)
+    let kernel = match kernel.slice_base() {
+        Some(base) => base,
+        None => kernel,
+    };
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     // (the head-rows programs: a tile's key heads times the walk's workgroups, or its units where each is one)
     if head_rows(kernel) {
@@ -2356,6 +2511,26 @@ pub(crate) fn tiled_attention_arguments(
     bytes[8..16].copy_from_slice(&spread.to_le_bytes());
     let shift = (slot_tiles * tile_workgroups(kernel)).trailing_zeros();
     bytes[16..20].copy_from_slice(&shift.to_le_bytes());
+    bytes
+}
+
+/// **A slice program's arguments** (ADR-0049 amendment of 2026-12-12): [`tiled_attention_arguments`], then at
+/// [`GEMMA4_GRID_ARGUMENT`] the card's slice, its group's slices as a power of two and the wave's rows (the records'
+/// rows a run of 256 columns).
+pub(crate) fn slice_attention_arguments(
+    kernel: Gemma4Kernel,
+    (records, spread): (u64, u64),
+    slot_tiles: u32,
+    (slice, slices, rows): (u32, u32, u32),
+) -> [u8; GRID_KERNARG_BYTES as usize] {
+    let mut bytes = [0_u8; GRID_KERNARG_BYTES as usize];
+    bytes[..24].copy_from_slice(&tiled_attention_arguments(
+        kernel, records, spread, slot_tiles,
+    ));
+    let at = GEMMA4_GRID_ARGUMENT;
+    bytes[at..at + 4].copy_from_slice(&slice.to_le_bytes());
+    bytes[at + 4..at + 8].copy_from_slice(&slices.trailing_zeros().to_le_bytes());
+    bytes[at + 8..at + 12].copy_from_slice(&rows.to_le_bytes());
     bytes
 }
 

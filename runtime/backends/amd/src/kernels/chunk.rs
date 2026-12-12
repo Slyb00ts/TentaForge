@@ -1756,10 +1756,18 @@ pub(crate) fn smallest_useful_cache_rows(
         layers,
         CHUNK_POSITIONS,
         CHUNK_TOKENS,
-        BLOCK_POSITIONS,
+        geometry_block(geometry),
         CHARGE,
         |blocks| layer_kv_bytes_rows(geometry, blocks, key_row, value_row, slack_rows),
     )
+}
+
+/// **The blocks a floor counts are the geometry's own**: a sliced group's card holds a block of `16 · s` positions at
+/// `1/s` of a row (ADR-0049 amendment of 2026-12-12), and counting its window in blocks of sixteen priced each at its own
+/// block's bytes charged it `s` times its floor (a tight `--vram` that fit was refused); every other geometry's block is
+/// sixteen.
+fn geometry_block(geometry: CacheGeometry) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(geometry.block_positions()).unwrap_or(BLOCK_POSITIONS)
 }
 
 /// **The two reports a placement is printed as — `tenta-placement`'s now, and re-exported to this
@@ -2089,7 +2097,7 @@ pub(crate) fn smallest_useful_cache(
         layers,
         CHUNK_POSITIONS,
         CHUNK_TOKENS,
-        BLOCK_POSITIONS,
+        geometry_block(geometry),
         CHARGE,
         |blocks| layer_kv_bytes(geometry, blocks, streams, slack_rows),
     )
@@ -12821,6 +12829,39 @@ pub(crate) mod tests {
              `map_import`'s (ABI 28), and the transfer jobs' resolve (`transfer_resolve`), and \
              every one takes the list from the one place that makes it"
         );
+    }
+
+    /// **A sliced group's card floors one window at its own share** (ADR-0049 amendment of 2026-12-12): its geometry's
+    /// block is `16 · s` positions at `1/s` of a row, so one window and its padding cost it `1/s` of one card's floor (to
+    /// the granules a layer's halves are charged in), where counting blocks of sixteen at the sliced block's bytes charged it the whole card's.
+    ///
+    /// **Mutation caught:** the floor counted in blocks of sixteen whatever the geometry's block.
+    #[test]
+    fn a_sliced_cards_floor_is_its_share_of_one_cards() {
+        let row = 2048;
+        let floor = |geometry| {
+            smallest_useful_cache(
+                geometry,
+                FLOOR_SEATS,
+                10,
+                crate::kernels::catalogue::CacheStreams::HALF,
+                CACHE_SLACK_ROWS,
+            )
+            .expect("a floor")
+        };
+        let whole = floor(dense_geometry_of(1, 65_536, row).expect("one card"));
+        for slices in [2_usize, 4] {
+            let sliced =
+                crate::kernels::gemma4::gemma4_sliced_geometry(1, 65_536, row, 16 * slices)
+                    .expect("a sliced geometry");
+            let share = floor(sliced);
+            // (each layer's keys and values are charged whole granules)
+            let granules = 2 * 10 * CHARGE.granule();
+            assert!(
+                share < whole && share <= whole / slices as u64 + granules,
+                "{slices} slices: {share} against one card's {whole}"
+            );
+        }
     }
 
     /// **The weight fit's cache floor is one sequence's, whatever the seat range** (ADR-0067): an on-demand workspace is cut with an id range of up to 1,024 regions, and counting

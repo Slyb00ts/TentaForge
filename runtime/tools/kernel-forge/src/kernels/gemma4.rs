@@ -591,13 +591,15 @@ fn rotate_pair(out: &mut Source, lower: u32, upper: u32, cosine: u32, sine: u32)
     out.line(&format!("v_add_f32 v{upper}, v82, v83"));
 }
 
-/// **The head norm's pool write** (flag bit 3), [`norm_pool`]'s rounding and place: halves, or under bit 5 or 6 the FP8
+/// **The head norm's pool write** (flag bit 3), [`norm_pool`]'s rounding and place at the entry's pool position (its
+/// fourth word: the position itself, or a sliced group's position among its card's rows, ADR-0049 amendment of
+/// 2026-12-12), and nothing where the entry names no table row: halves, or under bit 5 or 6 the FP8
 /// cache's codes (keys times [`GEMMA4_FP8_KEY_SCALE`], values in runs of [`GEMMA4_FP8_VALUE_RUN`]).
 fn head_norm_pool(out: &mut Source) {
     let place = |w: u32, j: u32| 32 * w + 256 * j;
     out.line("s_bitcmp1_b32 s15, 3");
     out.line("s_cbranch_scc0 .Lh_pooled");
-    out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54");
+    out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its pool position s55");
     out.line("s_lshr_b32 s48, s61, s38");
     out.line("s_lshl_b32 s49, 1, s38");
     out.line("s_sub_u32 s49, s49, 1");
@@ -605,12 +607,16 @@ fn head_norm_pool(out: &mut Source) {
     out.line("s_lshl_b32 s48, s48, 4");
     out.line("s_load_dwordx4 s[52:55], s[42:43], s48");
     out.line("s_wait_kmcnt 0x0");
-    out.line("s_lshr_b32 s50, s54, 4");
+    out.comment("**a row whose entry names no table row writes no pool row** (ADR-0049 amendment of 2026-12-12): a sliced");
+    out.comment("group's card holds only its own slice's rows, the others' entries null");
+    out.line("s_cmp_eq_u64 s[52:53], 0");
+    out.line("s_cbranch_scc1 .Lh_pooled");
+    out.line("s_lshr_b32 s50, s55, 4");
     out.line("s_lshl_b32 s50, s50, 2");
     out.line("s_load_dword s51, s[52:53], s50");
     out.line("s_wait_kmcnt 0x0");
     out.comment("pool row 16 * block + p % 16, its bytes from the pool");
-    out.line("s_and_b32 s50, s54, 15");
+    out.line("s_and_b32 s50, s55, 15");
     out.line("s_lshl_b32 s51, s51, 4");
     out.line("s_or_b32 s51, s51, s50");
     out.line("s_mul_i32 s56, s51, s46");
@@ -762,7 +768,7 @@ fn norm_rotary(out: &mut Source, layout: NormLayout) {
 fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_bitcmp1_b32 s15, 3");
     out.line("s_cbranch_scc0 .Ln_pooled");
-    out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54");
+    out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its pool position s55");
     out.line("s_lshr_b32 s48, s61, s38");
     out.line("s_lshl_b32 s49, 1, s38");
     out.line("s_sub_u32 s49, s49, 1");
@@ -772,7 +778,10 @@ fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_lshl_b32 s48, s48, 4");
     out.line("s_load_dwordx4 s[52:55], s[42:43], s48");
     out.line("s_wait_kmcnt 0x0");
-    out.line("s_lshr_b32 s50, s54, 4");
+    out.comment("**a row whose entry names no table row writes no pool row** (ADR-0049 amendment of 2026-12-12)");
+    out.line("s_cmp_eq_u64 s[52:53], 0");
+    out.line("s_cbranch_scc1 .Ln_pooled");
+    out.line("s_lshr_b32 s50, s55, 4");
     out.line("s_lshl_b32 s50, s50, 2");
     out.line("s_load_dword s51, s[52:53], s50");
     out.line("s_wait_kmcnt 0x0");
@@ -780,7 +789,7 @@ fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_cmp_eq_u32 s50, 0");
     out.line("s_cbranch_scc0 .Ln_pool_codes");
     out.comment("pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, two bytes each");
-    out.line("s_and_b32 s50, s54, 15");
+    out.line("s_and_b32 s50, s55, 15");
     out.line("s_lshl_b32 s51, s51, 4");
     out.line("s_or_b32 s51, s51, s50");
     out.line("s_mul_i32 s56, s51, s46");
@@ -811,7 +820,7 @@ fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_branch .Ln_pooled");
     out.label(".Ln_pool_codes");
     out.comment("**the FP8 cache**: pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, a byte each");
-    out.line("s_and_b32 s50, s54, 15");
+    out.line("s_and_b32 s50, s55, 15");
     out.line("s_lshl_b32 s51, s51, 4");
     out.line("s_or_b32 s51, s51, s50");
     out.line("s_mul_i32 s56, s51, s46");

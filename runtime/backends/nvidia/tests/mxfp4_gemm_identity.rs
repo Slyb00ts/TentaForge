@@ -87,6 +87,15 @@ fn every_mxfp4_product_kernel_answers_a_row_the_same_bytes() {
             }),
         ),
         (
+            "decode x12",
+            load(&card, g::mxfp4_w4a4_gemm_tile_major(t, 12)),
+            Box::new(move |k, n, m| {
+                (k / 64)
+                    .is_multiple_of(12)
+                    .then(|| ok(g::launch_config(k, n, m)))?
+            }),
+        ),
+        (
             "tiled",
             load(&card, g::mxfp4_w4a4_gemm_tiled(t)),
             Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
@@ -195,7 +204,10 @@ fn every_mxfp4_product_kernel_answers_a_row_the_same_bytes() {
             out.read(&mut host).expect("read");
             host
         };
-        let tiled = &kernels[2];
+        let tiled = kernels
+            .iter()
+            .find(|(name, _, _)| *name == "tiled")
+            .expect("the tiled kernel");
         let reference = run(
             &tiled.1.1,
             &tiled.2(k as u32, n as u32, most as u32).expect("the tiled launch"),

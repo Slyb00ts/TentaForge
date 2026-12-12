@@ -114,6 +114,8 @@ use super::{
     attention_flash_fp8_keys_fp8_values_h12_program,
     attention_flash_fp8_keys_fp8_values_h16_program, attention_flash_fp8_keys_fp8_values_program,
     attention_flash_fp8_program, attention_flash_gemma4_dflash_full_seats_program,
+    attention_flash_gemma4_dflash_rank_full_seats_program,
+    attention_flash_gemma4_dflash_rank_sliding_seats_program,
     attention_flash_gemma4_dflash_sliding_seats_program, attention_flash_h4_program,
     attention_flash_h8_program, attention_flash_h12_program, attention_flash_h16_program,
     attention_flash_h64x32_bidirectional_program, attention_flash_h128_program,
@@ -216,6 +218,14 @@ use super::{
     gelu_tanh_half_program,
 };
 use super::{
+    gemma4_attention_grid_full_program, gemma4_attention_grid_full_q16_kv1_program,
+    gemma4_attention_grid_head_rows_full_deep_program,
+    gemma4_attention_grid_head_rows_full_q16_kv1_deep_program,
+    gemma4_attention_grid_head_rows_spread_full_deep_program,
+    gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep_program,
+    gemma4_attention_grid_sliding_program, gemma4_attention_grid_sliding_q16_kv8_program,
+    gemma4_attention_grid_tiled_full_deep_program,
+    gemma4_attention_grid_tiled_full_q16_kv1_deep_program,
     gemma4_attention_head_rows_full_deep_program, gemma4_attention_head_rows_full_kv2_deep_program,
     gemma4_attention_head_rows_full_q16_kv1_deep_program,
     gemma4_attention_head_rows_full_q16_kv2_fp8_program,
@@ -1225,6 +1235,24 @@ pub(super) fn build_attention_flash_gemma4_dflash_full_seats(
     build(emitter, attention_flash_gemma4_dflash_full_seats_spec())
 }
 
+pub(super) fn build_attention_flash_gemma4_dflash_rank_sliding_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(
+        emitter,
+        attention_flash_gemma4_dflash_rank_sliding_seats_spec(),
+    )
+}
+
+pub(super) fn build_attention_flash_gemma4_dflash_rank_full_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(
+        emitter,
+        attention_flash_gemma4_dflash_rank_full_seats_spec(),
+    )
+}
+
 pub(super) fn build_attention_flash_dspine_seats_h8(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
@@ -1482,6 +1510,26 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         }
         Gemma4Kernel::AttentionTiledSlidingQ16Kv8 => gemma4_attention_tiled_sliding_q16_kv8_spec(),
         Gemma4Kernel::AttentionTiledFullQ16Kv1 => gemma4_attention_tiled_full_q16_kv1_spec(),
+        Gemma4Kernel::AttentionGridSliding => gemma4_attention_grid_sliding_spec(),
+        Gemma4Kernel::AttentionGridFull => gemma4_attention_grid_full_spec(),
+        Gemma4Kernel::AttentionGridSlidingQ16Kv8 => gemma4_attention_grid_sliding_q16_kv8_spec(),
+        Gemma4Kernel::AttentionGridFullQ16Kv1 => gemma4_attention_grid_full_q16_kv1_spec(),
+        Gemma4Kernel::AttentionGridHeadRowsFullDeep => {
+            gemma4_attention_grid_head_rows_full_deep_spec()
+        }
+        Gemma4Kernel::AttentionGridTiledFullDeep => gemma4_attention_grid_tiled_full_deep_spec(),
+        Gemma4Kernel::AttentionGridHeadRowsSpreadFullDeep => {
+            gemma4_attention_grid_head_rows_spread_full_deep_spec()
+        }
+        Gemma4Kernel::AttentionGridHeadRowsFullQ16Kv1Deep => {
+            gemma4_attention_grid_head_rows_full_q16_kv1_deep_spec()
+        }
+        Gemma4Kernel::AttentionGridTiledFullQ16Kv1Deep => {
+            gemma4_attention_grid_tiled_full_q16_kv1_deep_spec()
+        }
+        Gemma4Kernel::AttentionGridHeadRowsSpreadFullQ16Kv1Deep => {
+            gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep_spec()
+        }
         Gemma4Kernel::AttentionTiledSlidingQ32Kv16 => {
             gemma4_attention_tiled_sliding_q32_kv16_spec()
         }
@@ -1772,6 +1820,126 @@ fn gemma4_attention_tiled_full_q16_kv1_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
         source_bytes: Gemma4Kernel::AttentionTiledFullQ16Kv1.source_ir(),
         program: gemma4_attention_tiled_full_q16_kv1_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_sliding_spec`]'s slice program (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_sliding_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-sliding-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridSliding.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridSliding.source_ir(),
+        program: gemma4_attention_grid_sliding_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_full_spec`]'s slice program (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_full_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-full-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridFull.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridFull.source_ir(),
+        program: gemma4_attention_grid_full_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_sliding_q16_kv8_spec`]'s slice program (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_sliding_q16_kv8_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-sliding-q16-kv8-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridSlidingQ16Kv8.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridSlidingQ16Kv8.source_ir(),
+        program: gemma4_attention_grid_sliding_q16_kv8_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_full_q16_kv1_spec`]'s slice program (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_full_q16_kv1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-full-q16-kv1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridFullQ16Kv1.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridFullQ16Kv1.source_ir(),
+        program: gemma4_attention_grid_full_q16_kv1_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_head_rows_full_deep_spec`]'s slice program, E2B's full layers' decode, head rows (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_head_rows_full_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-head-rows-full-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridHeadRowsFullDeep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridHeadRowsFullDeep.source_ir(),
+        program: gemma4_attention_grid_head_rows_full_deep_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_full_deep_spec`]'s slice program, E2B's full layers' decode, per head (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_tiled_full_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-tiled-full-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridTiledFullDeep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridTiledFullDeep.source_ir(),
+        program: gemma4_attention_grid_tiled_full_deep_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_head_rows_spread_full_deep_spec`]'s slice program, E2B's full layers' decode, head rows, every unit a workgroup (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_head_rows_spread_full_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-head-rows-spread-full-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridHeadRowsSpreadFullDeep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridHeadRowsSpreadFullDeep.source_ir(),
+        program: gemma4_attention_grid_head_rows_spread_full_deep_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_head_rows_full_q16_kv1_deep_spec`]'s slice program, the 12B's full layers' decode, head rows (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_head_rows_full_q16_kv1_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-head-rows-full-q16-kv1-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridHeadRowsFullQ16Kv1Deep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridHeadRowsFullQ16Kv1Deep.source_ir(),
+        program: gemma4_attention_grid_head_rows_full_q16_kv1_deep_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_full_q16_kv1_deep_spec`]'s slice program, the 12B's full layers' decode, per head (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_tiled_full_q16_kv1_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-tiled-full-q16-kv1-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridTiledFullQ16Kv1Deep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridTiledFullQ16Kv1Deep.source_ir(),
+        program: gemma4_attention_grid_tiled_full_q16_kv1_deep_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_head_rows_spread_full_q16_kv1_deep_spec`]'s slice program, the 12B's full layers' decode, head rows, every unit a workgroup (ADR-0049 amendment of 2026-12-12): its registers, its records in place of its rows.
+fn gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-grid-head-rows-spread-full-q16-kv1-deep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionGridHeadRowsSpreadFullQ16Kv1Deep.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionGridHeadRowsSpreadFullQ16Kv1Deep.source_ir(),
+        program: gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep_program().to_vec(),
     }
 }
 
@@ -4937,6 +5105,32 @@ fn attention_flash_gemma4_dflash_full_seats_spec() -> ModuleSpec {
     }
 }
 
+/// A pair rank's share of Gemma 4 31B's DFlash drafter's sliding block attention: the whole drafter's program at
+/// thirty-two heads over four key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash_rank_sliding_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash-rank-sliding-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash_rank_sliding_seats_program().to_vec(),
+    }
+}
+
+/// A pair rank's share of Gemma 4 31B's DFlash drafter's full block attention: the whole drafter's program at
+/// thirty-two heads over four key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash_rank_full_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash-rank-full-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash_rank_full_seats_program().to_vec(),
+    }
+}
+
 /// Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft: the DSpine seats
 /// program's body at sixteen heads over two key heads, the same register file and seat records.
 fn attention_flash_qwen4_dflash_sliding_seats_spec() -> ModuleSpec {
@@ -7608,6 +7802,34 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-attention-tiled-full-q16-kv1-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ16Kv1))
         }
+        "gfx1201-gemma4-attention-grid-sliding-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionGridSliding))
+        }
+        "gfx1201-gemma4-attention-grid-full-v1" => Ok(gemma4_spec(Gemma4Kernel::AttentionGridFull)),
+        "gfx1201-gemma4-attention-grid-sliding-q16-kv8-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionGridSlidingQ16Kv8))
+        }
+        "gfx1201-gemma4-attention-grid-full-q16-kv1-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionGridFullQ16Kv1))
+        }
+        "gfx1201-gemma4-attention-grid-head-rows-full-deep-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionGridHeadRowsFullDeep))
+        }
+        "gfx1201-gemma4-attention-grid-tiled-full-deep-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionGridTiledFullDeep))
+        }
+        "gfx1201-gemma4-attention-grid-head-rows-spread-full-deep-v1" => Ok(gemma4_spec(
+            Gemma4Kernel::AttentionGridHeadRowsSpreadFullDeep,
+        )),
+        "gfx1201-gemma4-attention-grid-head-rows-full-q16-kv1-deep-v1" => Ok(gemma4_spec(
+            Gemma4Kernel::AttentionGridHeadRowsFullQ16Kv1Deep,
+        )),
+        "gfx1201-gemma4-attention-grid-tiled-full-q16-kv1-deep-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionGridTiledFullQ16Kv1Deep))
+        }
+        "gfx1201-gemma4-attention-grid-head-rows-spread-full-q16-kv1-deep-v1" => Ok(gemma4_spec(
+            Gemma4Kernel::AttentionGridHeadRowsSpreadFullQ16Kv1Deep,
+        )),
         "gfx1201-gemma4-attention-tiled-sliding-q32-kv16-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSlidingQ32Kv16))
         }
@@ -7713,6 +7935,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-attention-flash-gemma4-dflash-full-seats-v1" => {
             Ok(attention_flash_gemma4_dflash_full_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash-rank-sliding-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash_rank_sliding_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash-rank-full-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash_rank_full_seats_spec())
         }
         "gfx1201-dspine-row-scale-v1" => Ok(dspine_row_scale_spec()),
         "gfx1201-dspine-message-v1" => Ok(dspine_message_spec()),

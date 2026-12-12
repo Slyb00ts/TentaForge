@@ -3810,6 +3810,51 @@ pub(crate) fn drafter_split_device_bytes(
     }
 }
 
+/// **Whether `backend` splits a DFlash drafter over a tensor group of `ranks` by key heads, each rank's share holding its
+/// contexts** (AMD's Gemma 4 drafter over a pair, `capability::gemma4_dflash_splits`).
+pub(crate) fn drafter_splits_by_key_heads(
+    backend: Backend,
+    shape: &tenta_serving::dflash::DFlashShape,
+    ranks: usize,
+) -> bool {
+    backend == Backend::Amd
+        && tenta_backend_amd::plugin::capability::gemma4_dflash_splits(shape, ranks)
+}
+
+/// **The load-time peak a DFlash drafter split by key heads holds on its card past its share** (AMD's Gemma 4 drafter over
+/// a pair: the whole drafter from its load to the attach that cuts it), zero where `backend` does not split it.
+pub(crate) fn drafter_split_load_peak(
+    backend: Backend,
+    shape: &tenta_serving::dflash::DFlashShape,
+    seats: usize,
+    ranks: usize,
+    window: usize,
+) -> u64 {
+    if !drafter_splits_by_key_heads(backend, shape, ranks) {
+        return 0;
+    }
+    tenta_backend_amd::plugin::capability::gemma4_dflash_split_peak(
+        shape,
+        seats,
+        prefill_chunk_tokens(),
+        ranks,
+        window,
+    )
+    .unwrap_or(0)
+}
+
+/// **Whether a DFlash drafter is left out of a tensor group of `ranks` on `backend`** because its key heads do not cover
+/// the group (the coordinator's rule of 2026-12-12: no rank's share past its key heads, no slice program for a drafter
+/// nothing runs): AMD's Gemma 4 drafter (a shape whose layers attend under their own windows) over more cards than it
+/// has key heads.
+pub(crate) fn drafter_key_heads_short(
+    backend: Backend,
+    shape: &tenta_serving::dflash::DFlashShape,
+    ranks: usize,
+) -> bool {
+    backend == Backend::Amd && ranks > 1 && shape.has_layer_windows() && shape.kv_heads < ranks
+}
+
 pub(crate) fn drafter_group_device_bytes(
     backend: Backend,
     drafter: &DrafterSizing<'_>,

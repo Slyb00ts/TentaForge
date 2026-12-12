@@ -137,6 +137,19 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             program.file,
         ));
     }
+    if let Some(program) = kernels::attention_flash_wide::gemma4_grid_attention_program(kernel) {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_grid_attention(program.shape),
+            program.file,
+        ));
+    }
+    if let Some((program, form)) = kernels::attention_flash_wide::gemma4_grid_decode_program(kernel)
+    {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_grid_decode_attention(program.shape, form),
+            program.file,
+        ));
+    }
     if let Some((program, form)) = kernels::attention_flash_wide::gemma4_decode_deep_program(kernel)
     {
         return Some((
@@ -384,6 +397,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "attention-flash-gemma4-dflash-full-seats" => (
             kernels::attention_flash_wide::write_gemma4_dflash_full_seats(),
             "attention_flash_gemma4_dflash_full_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-gemma4-dflash-rank-sliding-seats" => (
+            kernels::attention_flash_wide::write_gemma4_dflash_rank_sliding_seats(),
+            "attention_flash_gemma4_dflash_rank_sliding_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-gemma4-dflash-rank-full-seats" => (
+            kernels::attention_flash_wide::write_gemma4_dflash_rank_full_seats(),
+            "attention_flash_gemma4_dflash_rank_full_seats_gfx1201_v1.s",
         ),
         "attention-flash-dspine-seats" => (
             kernels::attention_flash_wide::write_dspine_seats(),
@@ -1413,6 +1434,14 @@ const EVERY: &[(&str, &str)] = &[
         "attention_flash_gemma4_dflash_full_seats",
     ),
     (
+        "attention-flash-gemma4-dflash-rank-sliding-seats",
+        "attention_flash_gemma4_dflash_rank_sliding_seats",
+    ),
+    (
+        "attention-flash-gemma4-dflash-rank-full-seats",
+        "attention_flash_gemma4_dflash_rank_full_seats",
+    ),
+    (
         "attention-flash-dspine-seats-h16",
         "attention_flash_dspine_seats_h16",
     ),
@@ -1778,6 +1807,43 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-tiled-full-q16-kv1",
         "gemma4_attention_tiled_full_q16_kv1",
+    ),
+    (
+        "gemma4-attention-grid-sliding",
+        "gemma4_attention_grid_sliding",
+    ),
+    ("gemma4-attention-grid-full", "gemma4_attention_grid_full"),
+    (
+        "gemma4-attention-grid-sliding-q16-kv8",
+        "gemma4_attention_grid_sliding_q16_kv8",
+    ),
+    (
+        "gemma4-attention-grid-head-rows-full-deep",
+        "gemma4_attention_grid_head_rows_full_deep",
+    ),
+    (
+        "gemma4-attention-grid-tiled-full-deep",
+        "gemma4_attention_grid_tiled_full_deep",
+    ),
+    (
+        "gemma4-attention-grid-head-rows-spread-full-deep",
+        "gemma4_attention_grid_head_rows_spread_full_deep",
+    ),
+    (
+        "gemma4-attention-grid-head-rows-full-q16-kv1-deep",
+        "gemma4_attention_grid_head_rows_full_q16_kv1_deep",
+    ),
+    (
+        "gemma4-attention-grid-tiled-full-q16-kv1-deep",
+        "gemma4_attention_grid_tiled_full_q16_kv1_deep",
+    ),
+    (
+        "gemma4-attention-grid-head-rows-spread-full-q16-kv1-deep",
+        "gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep",
+    ),
+    (
+        "gemma4-attention-grid-full-q16-kv1",
+        "gemma4_attention_grid_full_q16_kv1",
     ),
     (
         "gemma4-attention-tiled-sliding-q32-kv16",

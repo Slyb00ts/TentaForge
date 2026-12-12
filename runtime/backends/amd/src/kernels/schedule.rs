@@ -6720,6 +6720,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionFlashDspineSeatsH16
         | Program::AttentionFlashGemma4DflashSlidingSeats
         | Program::AttentionFlashGemma4DflashFullSeats
+        | Program::AttentionFlashGemma4DflashRankSlidingSeats
+        | Program::AttentionFlashGemma4DflashRankFullSeats
         | Program::AttentionFlashDspineSeatsH8
         | Program::AttentionFlashQwen4DflashSlidingSeats
         | Program::DspineRowScale

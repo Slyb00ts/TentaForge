@@ -2601,10 +2601,14 @@ impl LoadedModel {
     /// seat drafts nothing until it starts from zero.
     pub(crate) fn note_imported(&mut self, seat: usize, positions: u64) {
         self.mark_written(seat, Some(positions));
-        if let Some(drafter) = self.gemma4_drafter_mut() {
-            let adopted = usize::try_from(positions)
-                .is_ok_and(|positions| drafter.holds_context_at(seat, positions));
-            if !adopted {
+        let mut drafters = self.gemma4_drafters_mut();
+        let adopted = usize::try_from(positions).is_ok_and(|positions| {
+            drafters
+                .iter()
+                .all(|drafter| drafter.holds_context_at(seat, positions))
+        });
+        if !adopted {
+            for drafter in &mut drafters {
                 drafter.release(seat);
             }
         }
@@ -2620,13 +2624,19 @@ impl LoadedModel {
 
     /// **Gemma 4's DFlash drafter**, where one is attached to this model's program (ADR-0016 amendment of 2026-12-07):
     /// on its one card, or on a tensor group's last rank.
-    fn gemma4_drafter_mut(&mut self) -> Option<&mut crate::kernels::gemma4::dflash::Gemma4Drafter> {
-        match self.last_stage() {
-            ResidentEngine::Dense(engine) => engine
-                .gemma4_program_mut()
-                .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut),
-            _ => None,
-        }
+    /// **Every card's share of Gemma 4's drafter**: the drafter's card's alone where it drafts whole (one card, or a
+    /// group's last rank), every rank's where the group split it by key heads (`split_gemma4_drafter`), so a seat word
+    /// reaches each share alike.
+    fn gemma4_drafters_mut(&mut self) -> Vec<&mut crate::kernels::gemma4::dflash::Gemma4Drafter> {
+        std::iter::once(&mut self.engine)
+            .chain(self.stages.iter_mut())
+            .filter_map(|engine| match engine {
+                ResidentEngine::Dense(engine) => engine
+                    .gemma4_program_mut()
+                    .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn admit_not_pending(&self, slot: u32) -> AmdPluginResult<()> {
@@ -3551,10 +3561,10 @@ impl LoadedModel {
         }
         // A released seat has run no step for whoever takes it next, and Gemma 4's drafter holds no context for it.
         apply_occupancy(&mut self.occupancy, &[slot as usize], None);
-        if let Ok(seat) = self.seat_of(slot)
-            && let Some(drafter) = self.gemma4_drafter_mut()
-        {
-            drafter.release(seat.index());
+        if let Ok(seat) = self.seat_of(slot) {
+            for drafter in self.gemma4_drafters_mut() {
+                drafter.release(seat.index());
+            }
         }
         gave_back.and(released)
     }
@@ -4243,7 +4253,7 @@ impl LoadedModel {
             },
         );
         // Gemma 4's drafter keeps its own blocks of the prefix, for the seats that attach it
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        for drafter in self.gemma4_drafters_mut() {
             drafter.publish(seat.index(), share.handle, positions);
         }
         // and so does the mixed engine's shared DFlash 2 drafter (Qwen4-35B-A3B's), the window behind the end with it
@@ -4335,7 +4345,7 @@ impl LoadedModel {
         }
         self.mark_written(share.slot as usize, Some(share.positions));
         // Gemma 4's drafter adopts its blocks of the prefix, so the seat drafts from its first new row
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        for drafter in self.gemma4_drafters_mut() {
             drafter.attach(seat.index(), share.handle, positions);
         }
         // as does the mixed engine's shared drafter, or it lets the seat's context go (a handle that keeps no window)
@@ -4431,7 +4441,7 @@ impl LoadedModel {
             self.settle_across(across)?;
         }
         self.shares.remove(&share.handle);
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        for drafter in self.gemma4_drafters_mut() {
             drafter.drop_prefix(share.handle);
         }
         if let ResidentEngine::Mixed(engine) = self.last_stage() {
@@ -6214,6 +6224,138 @@ impl LoadedModel {
         }
     }
 
+    /// **Splits Gemma 4's drafter over this tensor group by key heads** (ADR-0049, as vLLM's DFlash attention is cut:
+    /// each rank its query heads, the key heads they read, its rows of the feed-forward, and the two partials of a layer
+    /// summed over the group): every rank's image cut out of the whole one on the drafter's card, each made into a
+    /// drafter of the rank shape on its card and attached to its rank's program, so each rank holds `1/N` of the
+    /// drafter's contexts and of its matrices. The whole drafter is dropped once the drafter's card's own image is cut.
+    ///
+    /// Answers `None` once split, or the whole drafter back where the group does not split it (a group whose key heads
+    /// do not cut into a rank program's geometry, or a cut that failed before the whole drafter was dropped), the line
+    /// saying why; it then drafts whole on the last rank. A rank's share lent again is refused by name: its image holds a
+    /// rank's planes alone.
+    #[allow(clippy::type_complexity)]
+    fn split_gemma4_drafter(
+        &mut self,
+        mut lent: Box<crate::kernels::gemma4::dflash::Gemma4Drafter>,
+    ) -> Result<
+        Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
+        (
+            AmdPluginRefusal,
+            Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
+        ),
+    > {
+        use crate::kernels::gemma4::dflash::{Gemma4Drafter, gemma4_rank_geometry};
+        use tenta_execution_artifact::{DFlashLayout, dflash_rank_shape, dflash_rank_shares};
+        let ranks = self.stages.len() + 1;
+        let shape = lent.shape().clone();
+        if gemma4_rank_geometry(&shape) {
+            return Err((
+                AmdPluginRefusal::VerifyRefused(
+                    "a rank's share of a split Gemma 4 drafter attaches no more: its image holds a rank's planes alone"
+                        .to_owned(),
+                ),
+                Some(lent),
+            ));
+        }
+        if !super::capability::gemma4_dflash_splits(&shape, ranks) {
+            eprintln!(
+                "tenta-backend-amd drafter split=one-card reason=no-rank-program-over-{ranks}-cards"
+            );
+            return Ok(Some(lent));
+        }
+        let text = |error: &dyn std::fmt::Display| error.to_string().replace(' ', "-");
+        let (seats, window, rows) = lent.made_for();
+        // **every rank's image cut before anything is attached**: the helpers' made on their cards, the drafter card's
+        // read into host memory, the whole drafter then dropped and that card's made in what it gave back
+        let cut = (|| -> Result<(Vec<Box<Gemma4Drafter>>, Vec<u8>, tenta_execution_artifact::DFlashShape, usize), String> {
+            let shares = dflash_rank_shares(&shape, ranks).map_err(|error| text(&error))?;
+            let rank_shape = dflash_rank_shape(&shape, ranks).map_err(|error| text(&error))?;
+            let whole = DFlashLayout::of(&shape).map_err(|error| text(&error))?;
+            let rank = DFlashLayout::of(&rank_shape).map_err(|error| text(&error))?;
+            let device = rank.device_bytes();
+            let mut made = Vec::with_capacity(ranks - 1);
+            let mut last_image = Vec::new();
+            for (index, share) in shares.iter().enumerate() {
+                let copies = whole.rank_copies(&rank, share).map_err(|error| text(&error))?;
+                let mut image = lent
+                    .cut_rank_image(&copies, rank.total_bytes())
+                    .map_err(|error| text(&error))?;
+                if index + 1 == ranks {
+                    last_image = image;
+                    break;
+                }
+                let tables = image.split_off(device);
+                let ResidentEngine::Dense(engine) = (if index == 0 {
+                    &self.engine
+                } else {
+                    &self.stages[index - 1]
+                }) else {
+                    return Err("a-rank-of-another-engine".to_owned());
+                };
+                let context = engine.card().clone();
+                let drafter = rank_drafter(&context, &rank_shape, (image, tables), (seats, window, rows))
+                    .map_err(|error| format!("rank={index}:{}", text(&error)))?;
+                made.push(drafter);
+            }
+            Ok((made, last_image, rank_shape, device))
+        })();
+        let (mut made, mut last_image, rank_shape, device) = match cut {
+            Ok(cut) => cut,
+            Err(why) => {
+                eprintln!("tenta-backend-amd drafter split=one-card reason={why}");
+                return Ok(Some(lent));
+            }
+        };
+        let context = lent.card().clone();
+        drop(lent);
+        let tables = last_image.split_off(device);
+        let last = rank_drafter(
+            &context,
+            &rank_shape,
+            (last_image, tables),
+            (seats, window, rows),
+        )
+        .map_err(|error| (load_refusal(&error), None))?;
+        made.push(last);
+        let image_bytes = device;
+        for (rank, drafter) in made.into_iter().enumerate() {
+            let engine = if rank == 0 {
+                &mut self.engine
+            } else {
+                &mut self.stages[rank - 1]
+            };
+            let attached = match engine {
+                ResidentEngine::Dense(engine) => engine.attach_gemma4_dflash(drafter),
+                _ => Err(io::Error::other("a rank of another engine")),
+            };
+            if let Err(error) = attached {
+                // (every rank attached so far gives its share back: a split drafts on every rank or on none)
+                self.drop_gemma4_rank_drafters();
+                return Err((verify_refusal(&error), None));
+            }
+        }
+        eprintln!(
+            "tenta-backend-amd drafter split=over-{ranks} kv_heads_a_rank={} image_a_rank={image_bytes}",
+            rank_shape.kv_heads
+        );
+        Ok(None)
+    }
+
+    /// **Every rank's share of a split Gemma 4 drafter given back** (dropped: a rank's share has no owner to return
+    /// to but its group).
+    fn drop_gemma4_rank_drafters(&mut self) {
+        for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            if let ResidentEngine::Dense(engine) = engine {
+                drop(
+                    engine
+                        .gemma4_program_mut()
+                        .and_then(crate::kernels::gemma4::Gemma4Engine::detach_dflash),
+                );
+            }
+        }
+    }
+
     /// Every card's mixed engine, for a card test that reads them.
     #[cfg(test)]
     pub(crate) fn mixed_cards_for_a_test(&mut self) -> impl Iterator<Item = &mut ScheduleEngine> {
@@ -6246,6 +6388,20 @@ impl LoadedModel {
                 .gemma4
                 .take()
                 .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
+            // **a tensor group splits it by key heads** where it can (ADR-0049, the drafter's cache split as the
+            // target's), else it drafts whole on the last rank, the line saying why
+            let lent = if self.tensor && !self.stages.is_empty() {
+                match self.split_gemma4_drafter(lent) {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(whole)) => whole,
+                    Err((refusal, returned)) => {
+                        drafter.gemma4 = returned;
+                        return Err(refusal);
+                    }
+                }
+            } else {
+                lent
+            };
             // (the drafter's card: the whole card, or a group's last rank)
             let ResidentEngine::Dense(engine) = self.last_stage() else {
                 drafter.gemma4 = Some(lent);
@@ -6685,6 +6841,25 @@ impl LoadedModel {
                     last + 1
                 );
                 return DetachedDrafter::SplitKept;
+            }
+        }
+        // a Gemma 4 drafter split over the group: every helper's share dropped, the drafter card's returned (a rank's
+        // share, which attaches no more)
+        if self.tensor {
+            let last = self.stages.len();
+            for (rank, engine) in std::iter::once(&mut self.engine)
+                .chain(self.stages.iter_mut())
+                .enumerate()
+            {
+                if rank < last
+                    && let ResidentEngine::Dense(engine) = engine
+                {
+                    drop(
+                        engine
+                            .gemma4_program_mut()
+                            .and_then(crate::kernels::gemma4::Gemma4Engine::detach_dflash),
+                    );
+                }
             }
         }
         if let ResidentEngine::Dense(engine) = self.last_stage()
@@ -9401,6 +9576,30 @@ fn stream_drafter_refused() -> AmdPluginRefusal {
         "the shared DFlash 2 drafter drafts only beside a routed stream whole on one card"
             .to_owned(),
     )
+}
+
+/// **A rank's share of Gemma 4's drafter made on its card**: its image (`device` part, then its host tables) written into
+/// a buffer of that card, the drafter made over it for the whole drafter's seats, window and capture rows.
+fn rank_drafter(
+    context: &crate::submit::NativeContext,
+    shape: &tenta_execution_artifact::DFlashShape,
+    (device, tables): (Vec<u8>, Vec<u8>),
+    made: (usize, usize, usize),
+) -> io::Result<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>> {
+    let mut buffer = crate::memory::MemoryBuffer::allocate(
+        context,
+        crate::kernels::qwen::allocation_bytes(device.len() as u64),
+        crate::memory::MemoryKind::DeviceData,
+    )?;
+    buffer.write(0, &device)?;
+    drop(device);
+    crate::kernels::gemma4::dflash::Gemma4Drafter::new(
+        context,
+        shape.clone(),
+        (std::rc::Rc::new(buffer), tables),
+        made,
+    )
+    .map(Box::new)
 }
 
 fn gemma4_drafter_refused() -> AmdPluginRefusal {

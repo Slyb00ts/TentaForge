@@ -86,6 +86,15 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
             }),
         ),
         (
+            "decode x12",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major(t, 12)),
+            Box::new(move |k, n, m| {
+                (k / 64)
+                    .is_multiple_of(12)
+                    .then(|| ok(g::launch_config(k, n, m)))?
+            }),
+        ),
+        (
             "tiled",
             load(&card, g::nvfp4_w4a4_gemm_tiled(t)),
             Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
@@ -187,7 +196,10 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
             out.read(&mut host).expect("read");
             host
         };
-        let tiled = &kernels[2];
+        let tiled = kernels
+            .iter()
+            .find(|(name, _, _)| *name == "tiled")
+            .expect("the tiled kernel");
         let reference = run(
             &tiled.1.1,
             &tiled.2(k as u32, n as u32, most as u32).expect("the tiled launch"),
@@ -369,6 +381,108 @@ fn the_time_of_each_nvfp4_prompt_kernel() {
                     started.elapsed().as_secs_f64() * 1e6 / 100.0
                 );
             }
+        }
+    }
+}
+
+/// **Diagnostic**: the NVFP4 decode tile (`nvfp4_w4a4_gemm_tm<unroll>`, the same bits at every unroll) at Gemma 4 31B's
+/// feed-forward shapes, one and eight rows, as GB/s of its weights' bytes (codes and scales) read once.
+#[test]
+#[ignore = "opens card 0; a measurement"]
+fn the_time_of_the_nvfp4_decode_tile() {
+    const COPIES: usize = 300;
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let kernels: Vec<(u32, (Arc<LoadedModule>, Function))> = [1_u32, 4, 12]
+        .iter()
+        .map(|&u| (u, load(&card, g::nvfp4_w4a4_gemm_tile_major(t, u))))
+        .collect();
+    let mut state = 0x2468_ace0_1357_9bdf_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (k, n) in [(5376_usize, 21_504_usize), (21_504, 5376)] {
+        let w: Vec<u8> = (0..n * k / 2).map(|_| (next() >> 33) as u8).collect();
+        // COPIES copies of the matrix (19.5 GB, past every cache), launched in turn, so each launch reads its weights from memory and not the L2
+        let tiles = g::tile_major_repack(&w, n, k);
+        let scales: Vec<u8> = (0..n * k / 16).map(|_| 20 + (next() % 60) as u8).collect();
+        let copies: Vec<(DeviceBuffer, DeviceBuffer)> = (0..COPIES)
+            .map(|_| (upload(&card, &tiles), upload(&card, &scales)))
+            .collect();
+        let xd = upload(
+            &card,
+            &(0..8 * k / 2)
+                .map(|_| (next() >> 33) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let xs = upload(
+            &card,
+            &(0..8 * k / 16)
+                .map(|_| 20 + (next() % 60) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let out = card.alloc(8 * n * 4).expect("the output");
+        let bytes = (n * k / 2 + n * k / 16) as f64;
+        for m in [1_u32, 8] {
+            let mut answers: Vec<Vec<u8>> = Vec::new();
+            for (unroll, (_, function)) in &kernels {
+                let Ok(config) = g::launch_config_deep(k as u32, n as u32, m, *unroll) else {
+                    continue;
+                };
+                let turn = std::cell::Cell::new(0_usize);
+                let launch = || {
+                    let (wd, ws) = &copies[turn.get() % copies.len()];
+                    turn.set(turn.get() + 1);
+                    function
+                        .launch(
+                            config.grid,
+                            config.block,
+                            config.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(wd),
+                                Arg::Ptr(ws),
+                                Arg::Ptr(&xd),
+                                Arg::Ptr(&xs),
+                                Arg::Ptr(&out),
+                                Arg::U32(k as u32),
+                                Arg::U32(n as u32),
+                                Arg::U32(m),
+                                Arg::U32(0.012_3_f32.to_bits()),
+                            ],
+                            None,
+                        )
+                        .expect("the launch");
+                };
+                for _ in 0..5 {
+                    launch();
+                }
+                card.synchronize().expect("the wait");
+                let started = std::time::Instant::now();
+                for _ in 0..200 {
+                    launch();
+                }
+                card.synchronize().expect("the wait");
+                // one more launch on the first copy, the answer compared across the kernels
+                turn.set(0);
+                let us_end = started.elapsed();
+                launch();
+                card.synchronize().expect("the wait");
+                let us = us_end.as_secs_f64() * 1e6 / 200.0;
+                eprintln!(
+                    "diagnostic: K {k} N {n} M {m}: tm{unroll:<2} {us:7.1} us {:6.1} GB/s",
+                    bytes / us / 1e3
+                );
+                let mut answer = vec![0_u8; m as usize * n * 4];
+                out.read(&mut answer).expect("the output");
+                answers.push(answer);
+            }
+            assert!(
+                answers.windows(2).all(|pair| pair[0] == pair[1]),
+                "K {k} N {n} M {m}: the layouts' answers differ"
+            );
         }
     }
 }

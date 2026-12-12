@@ -838,9 +838,275 @@ pub(crate) fn image_manifest(
     Ok(manifest)
 }
 
+/// **One rank's share of a DFlash drafter split over a tensor group of `ranks` cards by key heads** (ADR-0049, the
+/// drafter's cache split as the target's: vLLM's `DFlashQwen3Attention` cuts a DFlash drafter so, each rank its query
+/// heads, the key heads they read and its rows of the feed-forward): the query, key, value and context key and value
+/// planes by the rank's rows, the output projection by its columns (its query heads), gate and up by its hidden rows
+/// and down by its hidden columns, so a layer's attention output and feed-forward output are partials the group sums.
+/// The context projection, the convolutions, the norms and the selector stay whole on every rank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DFlashRankShare {
+    /// Rows of the query plane this rank holds (its query heads' outputs) and columns of the output projection.
+    pub query_rows: core::ops::Range<usize>,
+    /// Rows of the key, value, context key and context value planes this rank holds (its key heads).
+    pub kv_rows: core::ops::Range<usize>,
+    /// Rows of the gate and up planes and columns of the down plane this rank holds.
+    pub hidden: core::ops::Range<usize>,
+}
+
+/// **Every rank's share of a DFlash drafter over `ranks` cards**, refused where the cut by key heads is not exact: the
+/// key heads cut evenly, each rank's query width and hidden width whole steps, its key rows whole interleave groups. A
+/// group of more cards than the drafter's key heads is refused here: its drafter is left out (the owner's rule of
+/// 2026-12-12, no slice program for a drafter nothing runs).
+pub fn dflash_rank_shares(
+    shape: &DFlashShape,
+    ranks: usize,
+) -> ExecutionArtifactResult<Vec<DFlashRankShare>> {
+    if ranks == 0
+        || !shape.kv_heads.is_multiple_of(ranks)
+        || !shape.hidden_dim.is_multiple_of(ranks)
+    {
+        return Err(refused(
+            "the drafter's key heads or hidden width do not cut over the group",
+        ));
+    }
+    let query = shape.query_width() / ranks;
+    let kv = shape.kv_width() / ranks;
+    let hidden = shape.hidden_dim / ranks;
+    if !query.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
+        || !hidden.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
+        || !kv.is_multiple_of(INTERLEAVE_ROWS)
+    {
+        return Err(refused(
+            "a rank's query or hidden width is not whole steps, or its key rows not whole groups",
+        ));
+    }
+    Ok((0..ranks)
+        .map(|rank| DFlashRankShare {
+            query_rows: rank * query..(rank + 1) * query,
+            kv_rows: rank * kv..(rank + 1) * kv,
+            hidden: rank * hidden..(rank + 1) * hidden,
+        })
+        .collect())
+}
+
+/// **The shape a rank's drafter computes over**: the drafter's own with `heads`, `kv_heads` and `hidden_dim` cut to one
+/// rank's share of a group of `ranks`, so a rank's pass is a pass of this shape over [`cut_dflash_rank_image`]'s image,
+/// which is this shape's own layout ([`DFlashLayout::of`]). Refused where [`dflash_rank_shares`] refuses the group.
+pub fn dflash_rank_shape(
+    shape: &DFlashShape,
+    ranks: usize,
+) -> ExecutionArtifactResult<DFlashShape> {
+    dflash_rank_shares(shape, ranks)?;
+    Ok(DFlashShape {
+        heads: shape.heads / ranks,
+        kv_heads: shape.kv_heads / ranks,
+        hidden_dim: shape.hidden_dim / ranks,
+        ..shape.clone()
+    })
+}
+
+/// **One byte range of a rank's image copied from the whole image** ([`DFlashLayout::rank_copies`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashCopy {
+    pub source: usize,
+    pub destination: usize,
+    pub length: usize,
+}
+
+impl DFlashLayout {
+    /// **Where every byte of a rank's image comes from in the whole image** (`self`, the whole shape's layout; `rank`
+    /// the layout of [`dflash_rank_shape`]): copies of whole byte ranges, in the rank layout's order. A plane cut by
+    /// rows is one range, its interleave groups standing together; a plane cut by columns (output, down) one range a
+    /// 32-row group, the group's steps of the rank's columns standing together; everything else whole. Refused when
+    /// `rank` is not a rank layout of this one.
+    pub fn rank_copies(
+        &self,
+        rank: &Self,
+        share: &DFlashRankShare,
+    ) -> ExecutionArtifactResult<Vec<DFlashCopy>> {
+        if rank.matrices.len() != self.matrices.len()
+            || rank.vectors.len() != self.vectors.len()
+            || rank.tables.len() != self.tables.len()
+        {
+            return Err(refused("the rank layout is not this layout's"));
+        }
+        let group = INTERLEAVE_ROWS * DFLASH_Q8_STEP_BYTES;
+        let mut copies = Vec::new();
+        for ((kind, index, whole), (rank_kind, rank_index, cut)) in
+            self.matrices.iter().zip(&rank.matrices)
+        {
+            if kind != rank_kind || index != rank_index {
+                return Err(refused("the rank layout is not this layout's"));
+            }
+            let steps = |placed: &DFlashPlacedMatrix| placed.columns / DFLASH_Q8_STEP_COLUMNS;
+            let first_row = match kind {
+                DFlashMatrix::Query => share.query_rows.start,
+                DFlashMatrix::Key
+                | DFlashMatrix::Value
+                | DFlashMatrix::ContextKey
+                | DFlashMatrix::ContextValue => share.kv_rows.start,
+                DFlashMatrix::Gate | DFlashMatrix::Up => share.hidden.start,
+                _ => 0,
+            };
+            let first_column = match kind {
+                DFlashMatrix::Output => share.query_rows.start,
+                DFlashMatrix::Down => share.hidden.start,
+                _ => 0,
+            };
+            if cut.columns != whole.columns {
+                if cut.rows != whole.rows
+                    || first_column + cut.columns > whole.columns
+                    || !first_column.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
+                {
+                    return Err(refused("a plane cut by columns names other rows"));
+                }
+                let first_step = first_column / DFLASH_Q8_STEP_COLUMNS;
+                for row_group in 0..whole.rows / INTERLEAVE_ROWS {
+                    copies.push(DFlashCopy {
+                        source: whole.offset + (row_group * steps(whole) + first_step) * group,
+                        destination: cut.offset + row_group * steps(cut) * group,
+                        length: steps(cut) * group,
+                    });
+                }
+            } else {
+                if first_row + cut.rows > whole.rows || !first_row.is_multiple_of(INTERLEAVE_ROWS) {
+                    return Err(refused("a plane cut by rows past its rows"));
+                }
+                copies.push(DFlashCopy {
+                    source: whole.offset + (first_row / INTERLEAVE_ROWS) * steps(whole) * group,
+                    destination: cut.offset,
+                    length: cut.bytes(),
+                });
+            }
+        }
+        for ((_, _, whole), (_, _, cut)) in self.vectors.iter().zip(&rank.vectors) {
+            if whole.elements != cut.elements {
+                return Err(refused("the rank layout is not this layout's"));
+            }
+            copies.push(DFlashCopy {
+                source: whole.offset,
+                destination: cut.offset,
+                length: whole.elements * 4,
+            });
+        }
+        for ((_, whole), (_, cut)) in self.tables.iter().zip(&rank.tables) {
+            copies.push(DFlashCopy {
+                source: whole.offset,
+                destination: cut.offset,
+                length: whole.bytes(),
+            });
+        }
+        copies.sort_by_key(|copy| copy.destination);
+        Ok(copies)
+    }
+}
+
+/// **Cuts a rank's image out of the whole image** by [`DFlashLayout::rank_copies`]: `image` is `whole`'s, the answer
+/// `rank`'s, zero wherever no copy lands.
+pub fn cut_dflash_rank_image(
+    whole: &DFlashLayout,
+    rank: &DFlashLayout,
+    share: &DFlashRankShare,
+    image: &[u8],
+) -> ExecutionArtifactResult<Vec<u8>> {
+    if image.len() != whole.total_bytes() {
+        return Err(refused("the image is not its layout's length"));
+    }
+    let mut cut = vec![0_u8; rank.total_bytes()];
+    for copy in whole.rank_copies(rank, share)? {
+        let source = image
+            .get(copy.source..copy.source + copy.length)
+            .ok_or_else(|| refused("a copy past the whole image"))?;
+        cut.get_mut(copy.destination..copy.destination + copy.length)
+            .ok_or_else(|| refused("a copy past the rank's image"))?
+            .copy_from_slice(source);
+    }
+    Ok(cut)
+}
+
 #[cfg(test)]
 mod dflash_layout_tests {
     use super::*;
+
+    /// **A rank's image holds its share of every plane, and the group's shares cover the drafter once** (the drafter
+    /// split by key heads): the rank layout is the rank shape's own; every byte of a query, key or value plane's rank
+    /// rows, and every step of the output and down planes' rank columns, comes from the whole image's same element; and a
+    /// group of more cards than key heads is refused.
+    #[test]
+    fn a_rank_image_holds_its_share_of_every_plane() {
+        let mut shape = mirai();
+        shape.model_dim = 512;
+        shape.hidden_dim = 1024;
+        shape.heads = 8;
+        shape.kv_heads = 2;
+        shape.head_dim = 64;
+        shape.target_layers = vec![1, 2];
+        shape.layers = 2;
+        shape.conv_group = 16;
+        assert!(dflash_rank_shares(&shape, 4).is_err());
+        let whole = DFlashLayout::of(&shape).expect("whole");
+        let image: Vec<u8> = (0..whole.total_bytes())
+            .map(|at| (at.wrapping_mul(2_654_435_761) >> 7) as u8)
+            .collect();
+        let shares = dflash_rank_shares(&shape, 2).expect("a pair");
+        let group = INTERLEAVE_ROWS * DFLASH_Q8_STEP_BYTES;
+        for share in &shares {
+            let rank_shape = dflash_rank_shape(&shape, 2).expect("rank shape");
+            let rank = DFlashLayout::of(&rank_shape).expect("rank layout");
+            let cut = cut_dflash_rank_image(&whole, &rank, share, &image).expect("cut");
+            assert_eq!(cut.len(), rank.total_bytes());
+            for layer in 0..shape.layers {
+                for (kind, first) in [
+                    (DFlashMatrix::Query, share.query_rows.start),
+                    (DFlashMatrix::Key, share.kv_rows.start),
+                    (DFlashMatrix::ContextValue, share.kv_rows.start),
+                    (DFlashMatrix::Up, share.hidden.start),
+                ] {
+                    let (w, r) = (
+                        whole.placed_matrix(kind, layer).expect("whole plane"),
+                        rank.placed_matrix(kind, layer).expect("rank plane"),
+                    );
+                    let from = w.offset
+                        + first / INTERLEAVE_ROWS * (w.columns / DFLASH_Q8_STEP_COLUMNS) * group;
+                    assert_eq!(
+                        &cut[r.offset..r.offset + r.bytes()],
+                        &image[from..from + r.bytes()]
+                    );
+                }
+                for (kind, first) in [
+                    (DFlashMatrix::Output, share.query_rows.start),
+                    (DFlashMatrix::Down, share.hidden.start),
+                ] {
+                    let (w, r) = (
+                        whole.placed_matrix(kind, layer).expect("whole plane"),
+                        rank.placed_matrix(kind, layer).expect("rank plane"),
+                    );
+                    let (ws, rs) = (
+                        w.columns / DFLASH_Q8_STEP_COLUMNS,
+                        r.columns / DFLASH_Q8_STEP_COLUMNS,
+                    );
+                    for row_group in 0..w.rows / INTERLEAVE_ROWS {
+                        let from =
+                            w.offset + (row_group * ws + first / DFLASH_Q8_STEP_COLUMNS) * group;
+                        let to = r.offset + row_group * rs * group;
+                        assert_eq!(&cut[to..to + rs * group], &image[from..from + rs * group]);
+                    }
+                }
+                let (w, r) = (
+                    whole
+                        .placed_matrix(DFlashMatrix::MixerConv, layer)
+                        .expect("whole conv"),
+                    rank.placed_matrix(DFlashMatrix::MixerConv, layer)
+                        .expect("rank conv"),
+                );
+                assert_eq!(
+                    &cut[r.offset..r.offset + r.bytes()],
+                    &image[w.offset..w.offset + w.bytes()]
+                );
+            }
+        }
+    }
 
     fn mirai() -> DFlashShape {
         DFlashShape {

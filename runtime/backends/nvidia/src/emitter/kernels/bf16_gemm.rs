@@ -24,6 +24,12 @@
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+/// The chunks of 64 `k` a warp of `bf16_gemm_sliced` has in flight (a ring of register sets). Its products are
+/// memory-bound: four chunks read the GB10's memory 4 to 7 % faster than two at Gemma 4 31B's attention shapes (226 to
+/// 234 against 217 to 221 GB/s, eight rows, read cold), the same bits at every depth. `bf16_gemm`'s four tiles a warp
+/// spill at four (172 against 223 GB/s at the head), so it and the grouped products keep two.
+const SLICED_CHUNKS_IN_FLIGHT: usize = 4;
+
 /// Weight tiles of 16 rows one warp of `bf16_gemm` computes from the same activation fragments.
 const TILES: usize = 4;
 
@@ -38,7 +44,7 @@ pub const GROUPED_GROUPS: usize = 4;
 /// # Errors
 /// Only a builder error.
 pub fn bf16_gemm(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, "bf16_gemm", TILES, 1, false, 1)
+    build(target, "bf16_gemm", TILES, 1, false, 1, 2)
 }
 
 /// Builds `bf16_gemm_g4` for `target`: [`bf16_gemm`] over activations already rounded to BF16 (`x` BF16 rows
@@ -59,6 +65,7 @@ pub fn bf16_gemm_grouped(target: Target) -> Result<PtxKernel, EmitError> {
         GROUPED_GROUPS,
         true,
         1,
+        2,
     )
 }
 
@@ -81,6 +88,7 @@ pub fn bf16_gemm_split(target: Target) -> Result<PtxKernel, EmitError> {
         GROUPED_GROUPS,
         true,
         SPLITS,
+        2,
     )
 }
 
@@ -94,7 +102,15 @@ pub fn bf16_gemm_split(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn bf16_gemm_sliced(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, "bf16_gemm_sliced", 1, 1, false, 0)
+    build(
+        target,
+        "bf16_gemm_sliced",
+        1,
+        1,
+        false,
+        0,
+        SLICED_CHUNKS_IN_FLIGHT,
+    )
 }
 
 /// The launch of [`bf16_gemm_sliced`] for `K`, `N`, `M` and `slices`: block `(128, 1, 1)`, grid `(ceil(M / 8),
@@ -231,6 +247,7 @@ fn build(
     groups: usize,
     bf16_x: bool,
     splits: u32,
+    depth: usize,
 ) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([128, 1, 1])?;
@@ -366,7 +383,7 @@ fn build(
     }
     let quads = if bf16_x { 2 } else { 4 };
     let mut sets = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..depth.max(2) {
         let words: Vec<Vec<[Reg; 4]>> = (0..tiles)
             .map(|_| {
                 (0..2)
@@ -518,22 +535,30 @@ fn build(
         }
         Ok(())
     };
-    loads(&mut k, &sets[0], None);
+    // A ring of `depth` register sets: chunks i + 1 .. i + depth - 1 are in flight while chunk i computes (each issued
+    // where the slice still has it). Every accumulator's chain is the same steps in the same order.
+    let depth = sets.len();
+    for (ahead, set) in sets.iter().enumerate().take(depth - 1) {
+        if ahead == 0 {
+            loads(&mut k, set, None);
+        } else {
+            k.line(format!("setp.gt.u32 {more}, {steps}, {ahead};"));
+            loads(&mut k, set, Some(more));
+        }
+    }
     k.label("LOOP")?;
-    // Chunk 2i: prefetch 2i+1 (there is one when more than one chunk remains), then compute 2i.
-    k.line(format!("setp.gt.u32 {more}, {steps}, 1;"));
-    loads(&mut k, &sets[1], Some(more));
-    compute(&mut k, &sets[0])?;
-    k.line(format!("sub.u32 {steps}, {steps}, 1;"));
-    k.line(format!("setp.eq.u32 {again}, {steps}, 0;"));
-    k.line(format!("@{again} bra DONE;"));
-    // Chunk 2i+1: prefetch 2i+2, then compute 2i+1.
-    k.line(format!("setp.gt.u32 {more}, {steps}, 1;"));
-    loads(&mut k, &sets[0], Some(more));
-    compute(&mut k, &sets[1])?;
-    k.line(format!("sub.u32 {steps}, {steps}, 1;"));
-    k.line(format!("setp.ne.u32 {again}, {steps}, 0;"));
-    k.line(format!("@{again} bra LOOP;"));
+    for j in 0..depth {
+        k.line(format!("setp.gt.u32 {more}, {steps}, {};", depth - 1));
+        loads(&mut k, &sets[(j + depth - 1) % depth], Some(more));
+        compute(&mut k, &sets[j])?;
+        k.line(format!("sub.u32 {steps}, {steps}, 1;"));
+        k.line(format!("setp.eq.u32 {again}, {steps}, 0;"));
+        if j + 1 == depth {
+            k.line(format!("@!{again} bra LOOP;"));
+        } else {
+            k.line(format!("@{again} bra DONE;"));
+        }
+    }
     k.label("DONE")?;
 
     // out[token][row]: c0,c1 row g, tokens 2t, 2t+1; c2,c3 row g+8 of each tile.
@@ -569,11 +594,13 @@ fn build(
     k.finish()
 }
 
-/// A staged row's pitch in [`bf16_gemm_tiled`]'s shared memory (a weight row's or a token's 64 BF16 of a chunk, 128
-/// bytes, and 16 of padding): the eight rows a quarter of a warp reads at once fall in distinct banks.
+/// A staged row's pitch in the shared memory of [`bf16_gemm_tiled`]'s 32-row blocks (a weight row's or a token's 64 BF16
+/// of a chunk, 128 bytes, and 16 of padding): the eight rows a quarter of a warp reads at once fall in distinct banks.
+/// The 128 x 128 block swizzles its 128-byte rows instead ([`TiledBlock::pitch`]).
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 const TILED_PITCH: u32 = 144;
-/// Chunks of 64 `k` in [`bf16_gemm_tiled`]'s ring: three in flight ahead of the products.
+/// Chunks of 64 `k` in the ring of [`bf16_gemm_tiled`]'s 32-row blocks: three in flight ahead of the products. The
+/// 128 x 128 block keeps three ([`TiledBlock::stages`]).
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 const TILED_STAGES: u32 = 4;
 
@@ -1406,6 +1433,196 @@ mod card {
                 eprintln!("k={k} n={n} m={m}: every block bit-identical ({nan} NaN outputs)");
             }
         }
+    }
+
+    /// **Diagnostic**: the sliced decode product at Gemma 4 31B's attention shapes and eight rows, each depth of its
+    /// ring ([`SLICED_CHUNKS_IN_FLIGHT`] the one built), read cold from 40 copies of each matrix, as GB/s of the weights; then the plain
+    /// product at the head's shape (its four tiles a warp spill at depth 4, so it keeps two) and the sliced one there;
+    /// every depth's answer the same bits.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_sliced_decode_products_depths_time() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let mut keep = Vec::new();
+        let t = Target::Sm121a;
+        let depths = [2_usize, 3, 4, 6, 8];
+        let kernels: Vec<(usize, Function)> = depths
+            .iter()
+            .map(|&d| {
+                (
+                    d,
+                    load_kernel(
+                        &card,
+                        build(t, &format!("bf16_gemm_sliced_d{d}"), 1, 1, false, 0, d).unwrap(),
+                        &mut keep,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let mut rng = Rng(0x7135_0000_0000_0099);
+        let m = 8u32;
+        for (k, n) in [
+            (5376u32, 8192u32),
+            (5376, 4096),
+            (8192, 5376),
+            (5376, 16384),
+        ] {
+            let w: Vec<u8> = (0..(k * n) as usize)
+                .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
+                .collect();
+            let copies: Vec<DeviceBuffer> = (0..40).map(|_| upload(&card, &w)).collect();
+            let x = activations(m as usize, k as usize, &mut rng);
+            let xb = upload(
+                &card,
+                &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            );
+            let slices = crate::emitter::kernels::k_slices::k_slices(t, k, n);
+            let out = card.alloc((slices * m * n * 4) as usize).unwrap();
+            let c = launch_config_sliced(k, n, m, slices).unwrap();
+            let mut answers = Vec::new();
+            let mut line = format!("k={k} n={n} m={m} slices={slices}:");
+            for (d, f) in &kernels {
+                let run = |wb: &DeviceBuffer| {
+                    f.launch(
+                        c.grid,
+                        c.block,
+                        c.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(wb),
+                            Arg::Ptr(&xb),
+                            Arg::Ptr(&out),
+                            Arg::U32(k),
+                            Arg::U32(n),
+                            Arg::U32(m),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                };
+                for wb in copies.iter().take(3) {
+                    run(wb);
+                }
+                card.synchronize().unwrap();
+                let start = std::time::Instant::now();
+                for _ in 0..3 {
+                    for wb in &copies {
+                        run(wb);
+                    }
+                }
+                card.synchronize().unwrap();
+                let us = start.elapsed().as_secs_f64() * 1e6 / (3 * copies.len()) as f64;
+                line += &format!(" d{d} {us:.1} us {:.1} GB/s", w.len() as f64 / us / 1e3);
+                run(&copies[0]);
+                let mut answer = vec![0_u8; (slices * m * n * 4) as usize];
+                out.read(&mut answer).unwrap();
+                answers.push(answer);
+            }
+            eprintln!("diagnostic: {line}");
+            assert!(
+                answers.windows(2).all(|p| p[0] == p[1]),
+                "k={k} n={n}: depths differ"
+            );
+        }
+        // the head: the plain kernel over 262,144 rows (2.8 GB), three copies
+        let (k, n) = (5376u32, 262_144u32);
+        let w: Vec<u8> = (0..(k as usize * n as usize))
+            .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
+            .collect();
+        let copies: Vec<DeviceBuffer> = (0..3).map(|_| upload(&card, &w)).collect();
+        let x = activations(m as usize, k as usize, &mut rng);
+        let xb = upload(
+            &card,
+            &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        );
+        let out = card.alloc((m * n * 4) as usize).unwrap();
+        let c = launch_config(k, n, m).unwrap();
+        let mut answers = Vec::new();
+        let mut line = format!("head k={k} n={n} m={m}:");
+        for d in [2_usize, 3, 4] {
+            let f = load_kernel(
+                &card,
+                build(t, &format!("bf16_gemm_d{d}"), TILES, 1, false, 1, d).unwrap(),
+                &mut keep,
+            )
+            .unwrap();
+            let run = |wb: &DeviceBuffer| {
+                f.launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[
+                        Arg::Ptr(wb),
+                        Arg::Ptr(&xb),
+                        Arg::Ptr(&out),
+                        Arg::U32(k),
+                        Arg::U32(n),
+                        Arg::U32(m),
+                    ],
+                    None,
+                )
+                .unwrap();
+            };
+            run(&copies[0]);
+            card.synchronize().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..3 {
+                for wb in &copies {
+                    run(wb);
+                }
+            }
+            card.synchronize().unwrap();
+            let us = start.elapsed().as_secs_f64() * 1e6 / 9.0;
+            line += &format!(" d{d} {us:.0} us {:.1} GB/s", w.len() as f64 / us / 1e3);
+            run(&copies[0]);
+            let mut answer = vec![0_u8; (m * n * 4) as usize];
+            out.read(&mut answer).unwrap();
+            answers.push(answer);
+        }
+        // the sliced kernel, one slice, at the head
+        let cs = launch_config_sliced(k, n, m, 1).unwrap();
+        for (d, f) in kernels.iter().filter(|(d, _)| [4, 6].contains(d)) {
+            let run = |wb: &DeviceBuffer| {
+                f.launch(
+                    cs.grid,
+                    cs.block,
+                    0,
+                    &[
+                        Arg::Ptr(wb),
+                        Arg::Ptr(&xb),
+                        Arg::Ptr(&out),
+                        Arg::U32(k),
+                        Arg::U32(n),
+                        Arg::U32(m),
+                    ],
+                    None,
+                )
+                .unwrap();
+            };
+            run(&copies[0]);
+            card.synchronize().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..3 {
+                for wb in &copies {
+                    run(wb);
+                }
+            }
+            card.synchronize().unwrap();
+            let us = start.elapsed().as_secs_f64() * 1e6 / 9.0;
+            line += &format!(
+                " sliced-d{d} {us:.0} us {:.1} GB/s",
+                w.len() as f64 / us / 1e3
+            );
+            run(&copies[0]);
+            let mut answer = vec![0_u8; (m * n * 4) as usize];
+            out.read(&mut answer).unwrap();
+            answers.push(answer);
+        }
+        eprintln!("diagnostic: {line}");
+        assert!(
+            answers.windows(2).all(|p| p[0] == p[1]),
+            "the head: depths differ"
+        );
     }
 
     /// **Diagnostic**: each product of a 128-row pass, `bf16_gemm` against the rounding and every block of the tiled

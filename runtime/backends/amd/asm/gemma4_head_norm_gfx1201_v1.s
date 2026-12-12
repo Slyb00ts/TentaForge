@@ -453,7 +453,7 @@
 .Lh_stored1:
         s_bitcmp1_b32 s15, 3
         s_cbranch_scc0 .Lh_pooled
-        // s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54
+        // s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its pool position s55
         s_lshr_b32 s48, s61, s38
         s_lshl_b32 s49, 1, s38
         s_sub_u32 s49, s49, 1
@@ -461,12 +461,16 @@
         s_lshl_b32 s48, s48, 4
         s_load_dwordx4 s[52:55], s[42:43], s48
         s_wait_kmcnt 0x0
-        s_lshr_b32 s50, s54, 4
+        // **a row whose entry names no table row writes no pool row** (ADR-0049 amendment of 2026-12-12): a sliced
+        // group's card holds only its own slice's rows, the others' entries null
+        s_cmp_eq_u64 s[52:53], 0
+        s_cbranch_scc1 .Lh_pooled
+        s_lshr_b32 s50, s55, 4
         s_lshl_b32 s50, s50, 2
         s_load_dword s51, s[52:53], s50
         s_wait_kmcnt 0x0
         // pool row 16 * block + p % 16, its bytes from the pool
-        s_and_b32 s50, s54, 15
+        s_and_b32 s50, s55, 15
         s_lshl_b32 s51, s51, 4
         s_or_b32 s51, s51, s50
         s_mul_i32 s56, s51, s46

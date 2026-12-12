@@ -165,6 +165,12 @@ impl NativePrefillEngine {
                 "the Gemma 4 shape states no key/value rows",
             )
         })?;
+        // **a sliced group's table holds `16 · s` positions a block** (ADR-0049 amendment of 2026-12-12, decision 6):
+        // this card its sixteen rows of each, so its geometry's block is the table's, a position of it `1/s` of a row
+        // (a block's bytes sixteen rows), and its lanes, rings and table count positions in the table's blocks
+        let table_block = share.as_ref().map_or(KV_BLOCK_POSITIONS, |share| {
+            crate::kernels::gemma4::gemma4_table_block(&metadata.shape, share.ranks)
+        });
         let [_, part] =
             tenta_execution_artifact::gemma4_weight_parts(&metadata).map_err(|error| {
                 io::Error::new(
@@ -196,7 +202,16 @@ impl NativePrefillEngine {
         // (a pool of ring lanes cuts its host store and its disk tier as one lane does: the shared roads read a seat by
         // its lanes, `SeatLanes::lane_regions`, the table stages a seat's full lanes together and a staged pass reads
         // them through one window, `kv_stage::staged_rows_of`)
-        let geometry = dense_geometry_of(regions, positions, rows.row_elements())?;
+        let geometry = if table_block == KV_BLOCK_POSITIONS {
+            dense_geometry_of(regions, positions, rows.row_elements())?
+        } else {
+            crate::kernels::gemma4::gemma4_sliced_geometry(
+                regions,
+                positions,
+                rows.row_elements(),
+                table_block,
+            )?
+        };
         let most = geometry
             .whole_blocks()
             .map_err(io::Error::other)?
@@ -215,6 +230,10 @@ impl NativePrefillEngine {
                 cut / KV_BLOCK_POSITIONS
             );
         }
+        // (the host prices a pool's position at a whole row, `lane_pool`'s rule, and a sliced group's card holds `1/s` of a
+        // row a position: so the pool asked, and the table's reach above, are counted in a card's rows, sixteen a table
+        // block, the dense cut's own count of a block of this geometry; a pool of `16 · s`-position blocks holds `s` times
+        // the positions the host priced)
         let place = |on_card: WeightsOnCard| {
             place_dense_weights(DenseWeightsAsk {
                 context,
@@ -320,7 +339,7 @@ impl NativePrefillEngine {
             &crate::kernels::schedule::arena_geometry(&key_cache, &value_cache, kv_extents),
         );
         let mut seat_lanes =
-            tenta_pool_runtime::SeatLanes::of(&lanes, KV_BLOCK_POSITIONS, sequences, word_rows)
+            tenta_pool_runtime::SeatLanes::of(&lanes, table_block, sequences, word_rows)
                 .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
         // **a lone prompt's wide waves** (2026-12-08): a whole card's or a pair's rank's FP8 prompt runs two of the
         // host's words in one pass, its seat's rings promised for them only for that run (`SeatLanes::word_of_run`)
@@ -782,10 +801,9 @@ impl NativePrefillEngine {
             }
             (0..self.pool.lanes.lanes()).any(|lane| {
                 let region = self.pool.lanes.region(seat, lane);
-                let from = self.pool.lanes.origin(seat, lane) * KV_BLOCK_POSITIONS;
-                let needed = reach
-                    .saturating_sub(from)
-                    .div_ceil(self.geometry.block_positions());
+                let block = self.geometry.block_positions();
+                let from = self.pool.lanes.origin(seat, lane) * block;
+                let needed = reach.saturating_sub(from).div_ceil(block);
                 self.pool
                     .table
                     .held(region)
@@ -820,7 +838,7 @@ impl NativePrefillEngine {
         let short: usize = (0..self.pool.lanes.lanes())
             .map(|lane| {
                 let region = self.pool.lanes.region(index, lane);
-                let from = self.pool.lanes.origin(index, lane) * KV_BLOCK_POSITIONS;
+                let from = self.pool.lanes.origin(index, lane) * self.geometry.block_positions();
                 self.blocks_short_of(region, positions.saturating_sub(from))
             })
             .sum();
@@ -887,11 +905,11 @@ impl NativePrefillEngine {
         Gemma4PoolView {
             keys: self.key_cache.iter().map(CacheArena::va).collect(),
             values: self.value_cache.iter().map(CacheArena::va).collect(),
-            row_bytes: self
-                .cache
-                .dense_rows()
-                .0
-                .bytes(self.geometry.row_elements()) as u64,
+            // (a pool row the programs address is the model's row: a sliced group's geometry counts `1/s` of it a
+            // position, its block sixteen rows)
+            row_bytes: self.cache.dense_rows().0.bytes(
+                self.geometry.row_elements() * self.geometry.block_positions() / KV_BLOCK_POSITIONS,
+            ) as u64,
             codes: self.cache.fixed_key_scale,
         }
     }
@@ -928,7 +946,7 @@ impl NativePrefillEngine {
                             .held_end(table, seat.index())
                             .map_err(io::Error::other)
                     })
-                    .map(|blocks| blocks * KV_BLOCK_POSITIONS)
+                    .map(|blocks| blocks * self.geometry.block_positions())
             })
             .collect::<io::Result<_>>()?;
         // **a seat of ring lanes steps only where its rings hold the window it reads** (decision 6), and a run of it
@@ -1331,6 +1349,34 @@ impl NativePrefillEngine {
             ProgramPart::Gemma4(part) => part.engine.as_mut(),
             _ => None,
         }
+    }
+
+    /// **Runs a draft plan of a rank's share of Gemma 4's drafter in its group** (the drafter split by key heads,
+    /// `Gemma4Engine::run_draft`): the card's group state lent to the program for the draft, as for a step, so each pass
+    /// opens its frame, and taken back whatever the draft answered.
+    ///
+    /// # Errors
+    ///
+    /// No Gemma 4 program here, or the draft's refusal.
+    pub(crate) fn gemma4_group_run_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+        plan: tenta_pool_runtime::draft_contexts::DraftPlan,
+    ) -> io::Result<Vec<Vec<u32>>> {
+        let ProgramPart::Gemma4(part) = &mut self.program else {
+            return Err(io::Error::other(
+                "this dense engine runs no Gemma 4 program",
+            ));
+        };
+        let engine = part
+            .engine
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
+        engine.group = self.tensor.take();
+        let answered = engine.run_draft(requests, want, plan);
+        self.tensor = engine.group.take();
+        answered
     }
 
     /// **Attaches Gemma 4's drafter to this engine's program**, its context pool drawing on the card's one byte budget

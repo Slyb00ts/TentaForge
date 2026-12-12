@@ -379,7 +379,13 @@ pub fn nvfp4_w4a4_gemm_tile_major(target: Target, unroll: u32) -> Result<PtxKern
     tile_major_decode(target, unroll, true)
 }
 
+/// The decode tile: a group of `unroll` k-steps' loads, then their products in order. Past one step a group, two register
+/// sets: group `i + 1`'s loads are in flight while group `i`'s products run (the same `mma` order, so the same bits at
+/// every unroll). The products are memory-bound: at Gemma 4 31B's feed-forward shapes and eight rows, read cold from
+/// 19.5 GB of copies on the GB10, the ring of twelve steps reads 217 to 221 GB/s where a group of four without the ring
+/// read 205 to 209 (`tests/nvfp4_gemm_identity.rs`, `the_time_of_the_nvfp4_decode_tile`).
 fn tile_major_decode(target: Target, unroll: u32, nv: bool) -> Result<PtxKernel, EmitError> {
+    let ring = unroll > 1;
     if !(1..=16).contains(&unroll) {
         return Err(EmitError::BadOperand("unroll must be 2..=16"));
     }
@@ -503,55 +509,112 @@ fn tile_major_decode(target: Target, unroll: u32, nv: bool) -> Result<PtxKernel,
         sa: crate::emitter::Reg,
         sb: crate::emitter::Reg,
     }
-    let stages: Vec<Step> = (0..unroll)
-        .map(|_| Step {
-            a: [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
-            b: [r(&mut k), r(&mut k)],
-            sa: r(&mut k),
-            sb: r(&mut k),
+    let sets = if ring { 2 } else { 1 };
+    let stages: Vec<Vec<Step>> = (0..sets)
+        .map(|_| {
+            (0..unroll)
+                .map(|_| Step {
+                    a: [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+                    b: [r(&mut k), r(&mut k)],
+                    sa: r(&mut k),
+                    sb: r(&mut k),
+                })
+                .collect()
         })
         .collect();
-    k.label("LOOP")?;
-    for (u, st) in stages.iter().enumerate() {
-        let (data, scale) = (32 * u, step_scales as usize * u);
-        k.line(format!(
-            "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wp0}+{}];",
-            st.a[0],
-            st.a[1],
-            st.a[2],
-            st.a[3],
-            512 * u
-        ));
-        k.line(format!("ld.global.u32 {}, [{xp}+{data}];", st.b[0]));
-        k.line(format!("ld.global.u32 {}, [{xp}+{}];", st.b[1], data + 16));
-        k.line(format!("@!{valid} mov.b32 {}, 0;", st.b[0]));
-        k.line(format!("@!{valid} mov.b32 {}, 0;", st.b[1]));
-        k.line(format!("mov.b32 {}, 0x7f7f7f7f;", st.sa));
-        k.line(format!("mov.b32 {}, 0x7f7f7f7f;", st.sb));
-        for (pred, ptr, dst) in [(lane0, sp0, st.sa), (lane1, sp1, st.sa), (lane0, sx, st.sb)] {
-            if nv {
-                k.line(format!("@{pred} ld.global.u32 {dst}, [{ptr}+{scale}];"));
-            } else {
-                k.line(format!("@{pred} ld.global.u16 {h}, [{ptr}+{scale}];"));
-                k.line(format!("@{pred} cvt.u32.u16 {dst}, {h};"));
+    let (more, more0, more1) = (
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    // Issues a group's loads into `set` (under `more` where guarded) and moves the pointers on.
+    let loads = |k: &mut KernelBuilder, set: &[Step], guarded: bool| {
+        let pre = if guarded {
+            format!("@{more} ")
+        } else {
+            String::new()
+        };
+        if guarded {
+            k.line(format!("and.pred {more0}, {more}, {lane0};"));
+            k.line(format!("and.pred {more1}, {more}, {lane1};"));
+        }
+        let (l0, l1) = if guarded {
+            (more0, more1)
+        } else {
+            (lane0, lane1)
+        };
+        for (u, st) in set.iter().enumerate() {
+            let (data, scale) = (32 * u, step_scales as usize * u);
+            k.line(format!(
+                "{pre}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wp0}+{}];",
+                st.a[0],
+                st.a[1],
+                st.a[2],
+                st.a[3],
+                512 * u
+            ));
+            k.line(format!("{pre}ld.global.u32 {}, [{xp}+{data}];", st.b[0]));
+            k.line(format!(
+                "{pre}ld.global.u32 {}, [{xp}+{}];",
+                st.b[1],
+                data + 16
+            ));
+            k.line(format!("mov.b32 {}, 0x7f7f7f7f;", st.sa));
+            k.line(format!("mov.b32 {}, 0x7f7f7f7f;", st.sb));
+            for (pred, ptr, dst) in [(l0, sp0, st.sa), (l1, sp1, st.sa), (l0, sx, st.sb)] {
+                if nv {
+                    k.line(format!("@{pred} ld.global.u32 {dst}, [{ptr}+{scale}];"));
+                } else {
+                    k.line(format!("@{pred} ld.global.u16 {h}, [{ptr}+{scale}];"));
+                    k.line(format!("@{pred} cvt.u32.u16 {dst}, {h};"));
+                }
             }
         }
-    }
-    for st in &stages {
-        if nv {
-            k.mma_nvfp4_m16n8k64(c, st.a, st.b, st.sa, st.sb, sel)?;
-        } else {
-            k.mma_mxfp4_m16n8k64(c, st.a, st.b, st.sa, st.sb, sel)?;
+        k.line(format!("add.u64 {wp0}, {wp0}, {};", 512 * unroll));
+        k.line(format!("add.u64 {xp}, {xp}, {};", 32 * unroll));
+        for ptr in [sp0, sp1, sx] {
+            k.line(format!("add.u64 {ptr}, {ptr}, {};", step_scales * unroll));
         }
+    };
+    let compute = |k: &mut KernelBuilder, set: &[Step]| -> Result<(), EmitError> {
+        for st in set {
+            k.line(format!("@!{valid} mov.b32 {}, 0;", st.b[0]));
+            k.line(format!("@!{valid} mov.b32 {}, 0;", st.b[1]));
+        }
+        for st in set {
+            if nv {
+                k.mma_nvfp4_m16n8k64(c, st.a, st.b, st.sa, st.sb, sel)?;
+            } else {
+                k.mma_mxfp4_m16n8k64(c, st.a, st.b, st.sa, st.sb, sel)?;
+            }
+        }
+        Ok(())
+    };
+    if ring {
+        // two register sets: group i + 1's loads are in flight while group i's products run, the same mma order
+        loads(&mut k, &stages[0], false);
+        k.label("LOOP")?;
+        for j in 0..2 {
+            k.line(format!("setp.gt.u32 {more}, {steps}, 1;"));
+            loads(&mut k, &stages[1 - j], true);
+            compute(&mut k, &stages[j])?;
+            k.line(format!("sub.u32 {steps}, {steps}, 1;"));
+            k.line(format!("setp.ne.u32 {again}, {steps}, 0;"));
+            if j == 0 {
+                k.line(format!("@!{again} bra DONE;"));
+            } else {
+                k.line(format!("@{again} bra LOOP;"));
+            }
+        }
+        k.label("DONE")?;
+    } else {
+        k.label("LOOP")?;
+        loads(&mut k, &stages[0], false);
+        compute(&mut k, &stages[0])?;
+        k.line(format!("sub.u32 {steps}, {steps}, 1;"));
+        k.line(format!("setp.ne.u32 {again}, {steps}, 0;"));
+        k.line(format!("@{again} bra LOOP;"));
     }
-    k.line(format!("add.u64 {wp0}, {wp0}, {};", 512 * unroll));
-    k.line(format!("add.u64 {xp}, {xp}, {};", 32 * unroll));
-    for ptr in [sp0, sp1, sx] {
-        k.line(format!("add.u64 {ptr}, {ptr}, {};", step_scales * unroll));
-    }
-    k.line(format!("sub.u32 {steps}, {steps}, 1;"));
-    k.line(format!("setp.ne.u32 {again}, {steps}, 0;"));
-    k.line(format!("@{again} bra LOOP;"));
 
     // out[token][row] = c: c0,c1 row g, tokens 2t, 2t+1; c2,c3 row g+8.
     let (tok0, tok1, idx, ok0, ok1) = (

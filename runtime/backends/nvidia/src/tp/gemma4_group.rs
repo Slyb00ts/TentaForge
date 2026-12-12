@@ -52,9 +52,19 @@ pub(crate) const GEMMA4_REPLICATED_LAYOUT: &str = "gemma4-key-heads-replicated";
 /// **Rank `rank`'s heads of every layer of `facts` in a group of `ranks`**: the shared layered cut's
 /// ([`layered_rank_heads`]), the one rule AMD's ranks and the host's seat count read.
 ///
+/// **A layer the rule cuts in sequence slices is refused by name** (ADR-0049 amendment of 2026-12-12): this engine runs
+/// no slice program yet, and a grid's rank heads would cache its every key head over a slice it never walks.
+///
 /// # Errors
-/// What [`layered_rank_heads`] refuses, by its words.
+/// What [`layered_rank_heads`] refuses, by its words, and a group a layer of which is cut in sequence slices.
 pub(crate) fn rank_heads(facts: &ShapeFacts, rank: usize, ranks: usize) -> R<Vec<AttentionShare>> {
+    if tenta_tensor_parallel::residency::layered_slices(facts, ranks) > 1 {
+        return Err(EngineError(
+            tenta_tensor_parallel::residency::RankCutRefusal::SequenceSlices
+                .reason()
+                .into(),
+        ));
+    }
     layered_rank_heads(facts, rank, ranks).map_err(|refusal| EngineError(refusal.reason().into()))
 }
 

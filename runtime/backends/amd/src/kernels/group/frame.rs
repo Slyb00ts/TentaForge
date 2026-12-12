@@ -363,6 +363,72 @@ impl GroupFrame {
         discarded(road, finished)
     }
 
+    /// **A sliced layer's exchange and merge** (ADR-0049 amendment of 2026-12-12): each of `sends` (a peer, this card's
+    /// records of the runs that peer projects, their bytes) copied exactly into that peer's slot of the next parity,
+    /// exchange `exchange` cut, then the merge `merge` makes of the map and that parity queued once every peer's records
+    /// have landed. Any failure discards the road's step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cut`].
+    pub(crate) fn merge_slices(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        exchange: usize,
+        sends: &[(usize, u64, usize)],
+        merge: impl FnOnce(&ExchangeMap, usize) -> Dispatch,
+    ) -> io::Result<()> {
+        let merged = self.exchange_and_merge(road, exchange, sends, merge);
+        discarded(road, merged)
+    }
+
+    /// [`Self::merge_slices`]' body, which leaves the discard to its caller.
+    fn exchange_and_merge(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        exchange: usize,
+        sends: &[(usize, u64, usize)],
+        merge: impl FnOnce(&ExchangeMap, usize) -> Dispatch,
+    ) -> io::Result<()> {
+        if sends
+            .iter()
+            .any(|(_, _, bytes)| *bytes as u64 > self.slot_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a sliced layer's records past an exchange slot",
+            ));
+        }
+        let parity = self.next_parity();
+        let mut plan = Vec::with_capacity(sends.len());
+        for &(peer, source, bytes) in sends {
+            let slot = self.map.slot_on[peer][parity];
+            plan.push(copy_exact(slot, source, bytes));
+            self.wrote(slot, (bytes, 0, 1))?;
+        }
+        self.cut_segment(road, &mut plan, exchange)?;
+        plan.push(merge(&self.map, parity));
+        road.queue(&mut plan)
+    }
+
+    /// **Makes the pass's slot exchanges even** with one empty segment cut at `exchange` where they are odd: a chained
+    /// pass starts its parity at zero ([`Self::finish_chained`]). Any failure discards the road's step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cut`].
+    pub(crate) fn even_cuts(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        exchange: usize,
+    ) -> io::Result<()> {
+        if self.slot_cuts.is_multiple_of(2) {
+            return Ok(());
+        }
+        let cut = self.cut_segment(road, &mut Vec::new(), exchange);
+        discarded(road, cut)
+    }
+
     /// **Records a write into a peer's memory** for the remote road (ABI 25), as the dispatch
     /// beside it writes it; an in-process peer's records nothing.
     pub(crate) fn wrote(

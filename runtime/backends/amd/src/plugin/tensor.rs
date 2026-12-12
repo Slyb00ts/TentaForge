@@ -1641,6 +1641,107 @@ impl LoadedModel {
             )
     }
 
+    /// **Whether a Gemma 4 group drafts with its drafter split by key heads**: a rank's share attached to every rank's
+    /// program (`split_gemma4_drafter`), so a draft runs on every rank in one frame.
+    pub(super) fn gemma4_split_drafts(&self) -> bool {
+        self.gemma4_group()
+            && std::iter::once(&self.engine)
+                .chain(self.stages.iter())
+                .all(|engine| {
+                    matches!(engine, ResidentEngine::Dense(engine)
+                        if engine.gemma4_program().is_some_and(|program| program.dflash().is_some()))
+                })
+    }
+
+    /// **One draft word of a Gemma 4 group whose drafter is split by key heads** (ADR-0049, the drafter's cache split as
+    /// the target's): the drafter's card (the last rank) plans the passes, each other rank takes that plan (its asks
+    /// noted and its blocks mapped alike, `Gemma4Engine::adopt_draft`), and every rank runs the passes at once, its share
+    /// of every layer summed with the others' in one frame; the drafter's card answers. Where a rank cannot map a seat of
+    /// the plan no rank drafts, and the seat proposes what kept drafts give.
+    fn gemma4_group_draft(
+        &mut self,
+        seat: usize,
+        last_token: u32,
+        want: usize,
+    ) -> AmdPluginResult<Vec<u32>> {
+        let failed = |error: io::Error| AmdPluginRefusal::DraftPassFailed(error.to_string());
+        fn program(
+            engine: &mut ResidentEngine,
+        ) -> io::Result<&mut crate::kernels::gemma4::Gemma4Engine> {
+            match engine {
+                ResidentEngine::Dense(engine) => engine
+                    .gemma4_program_mut()
+                    .ok_or_else(|| io::Error::other("a Gemma 4 rank without its program")),
+                _ => Err(io::Error::other("a Gemma 4 group's rank of another engine")),
+            }
+        }
+        if matches!(self.stages.last(), Some(ResidentEngine::Dense(engine)) if engine.gemma4_drafts_nothing())
+        {
+            return Ok(Vec::new());
+        }
+        // the positions a dense seat holds: the drafter drafts the block after them
+        let position = self.written.get(seat).copied().flatten().unwrap_or(0) as usize;
+        let requests = [(seat, position, last_token)];
+        let last = self
+            .stages
+            .last_mut()
+            .ok_or_else(|| failed(io::Error::other("a group of one card")))?;
+        let plan = program(last).and_then(|program| program.plan_draft(&requests, want));
+        let mut plan = plan.map_err(failed)?;
+        let mut plans = Vec::with_capacity(self.stages.len() + 1);
+        let mut mapped = true;
+        let others = self.stages.len() - 1;
+        for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut().take(others)) {
+            let (adopted, held) = program(engine)
+                .and_then(|program| program.adopt_draft(&requests, want, &plan.drafting))
+                .map_err(failed)?;
+            mapped &= held;
+            plans.push(adopted);
+        }
+        if !mapped {
+            plan.drafting.clear();
+            for adopted in &mut plans {
+                adopted.drafting.clear();
+            }
+        }
+        plans.push(plan);
+        let mut plans = plans.into_iter();
+        let lead = plans
+            .next()
+            .ok_or_else(|| failed(io::Error::other("no plan for the first rank")))?;
+        let requests = &requests;
+        fn run(
+            engine: &mut ResidentEngine,
+            requests: &[(usize, usize, u32)],
+            want: usize,
+            plan: tenta_pool_runtime::draft_contexts::DraftPlan,
+        ) -> io::Result<Vec<Vec<u32>>> {
+            match engine {
+                ResidentEngine::Dense(engine) => {
+                    engine.gemma4_group_run_draft(requests, want, plan)
+                }
+                _ => Err(io::Error::other("a Gemma 4 group's rank of another engine")),
+            }
+        }
+        let (first, rest) = run_group(
+            &mut self.engine,
+            |engine| run(engine, requests, want, lead),
+            self.stages.iter_mut().zip(plans).map(|(engine, plan)| {
+                (engine, move |engine: &mut ResidentEngine| {
+                    run(engine, requests, want, plan)
+                })
+            }),
+        );
+        first.map_err(failed)?;
+        let mut answered = None;
+        for result in rest {
+            answered = Some(result.map_err(failed)?);
+        }
+        Ok(answered
+            .and_then(|answers| answers.into_iter().next())
+            .unwrap_or_default())
+    }
+
     /// **One step of a tensor-parallel model on `seat`**: a decode of one token, as a batch of one
     /// on both cards, or a prompt's passes run alike on both. The first card answers the row.
     pub(super) fn tensor_step(
@@ -1974,6 +2075,9 @@ impl LoadedModel {
         last_token: u32,
         want: usize,
     ) -> AmdPluginResult<Option<Vec<u32>>> {
+        if self.gemma4_split_drafts() {
+            return self.gemma4_group_draft(seat, last_token, want).map(Some);
+        }
         let failed = |error: io::Error| AmdPluginRefusal::DraftPassFailed(error.to_string());
         // **The ranks of a split drafter are held to one state before they draft** (TF-P02-104,
         // 2026-11-12): the draft run ahead read on the drafter's card, then any seat the ranks do

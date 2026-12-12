@@ -554,6 +554,41 @@ pub fn write_gemma4_dflash_full_seats() -> String {
     emit_with(GEMMA4_DFLASH_FULL, false, true)
 }
 
+/// **One rank's share of Gemma 4 31B's DFlash drafter's sliding attention over a pair** (ADR-0049, the drafter split over
+/// a tensor group's ranks by key heads, as vLLM shards a DFlash drafter): thirty-two heads of one hundred and twenty-eight
+/// over four key heads, a query row of 4,096 and a cache row of 512; everything else the whole drafter's sliding program,
+/// so each head answers the bits it answers on one card.
+const GEMMA4_DFLASH_RANK_SLIDING: Geometry = Geometry {
+    query_stride: 4096,
+    heads: 32,
+    kv_stride: 512,
+    ..GEMMA4_DFLASH_SLIDING
+};
+
+/// The same share of the drafter's full attention.
+const GEMMA4_DFLASH_RANK_FULL: Geometry = Geometry {
+    causal: false,
+    radius: None,
+    ..GEMMA4_DFLASH_RANK_SLIDING
+};
+
+/// Workgroups one seat of a rank's share of the all-seats Gemma 4 DFlash attention takes, as a shift: a block of sixteen
+/// rows, thirty-two heads and [`GEMMA4_DFLASH_KEY_SPLITS`] splits.
+pub const GEMMA4_DFLASH_RANK_SEAT_SHIFT: u32 = 8;
+const _: () = assert!(1 << GEMMA4_DFLASH_RANK_SEAT_SHIFT == 32 * GEMMA4_DFLASH_KEY_SPLITS);
+const _: () = assert!(GEMMA4_DFLASH_RANK_SEAT_SHIFT == GEMMA4_DFLASH_RANK_SLIDING.seat_shift());
+const _: () = assert!(GEMMA4_DFLASH_RANK_SEAT_SHIFT == GEMMA4_DFLASH_RANK_FULL.seat_shift());
+
+/// A pair rank's share of Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft.
+pub fn write_gemma4_dflash_rank_sliding_seats() -> String {
+    emit_with(GEMMA4_DFLASH_RANK_SLIDING, false, true)
+}
+
+/// A pair rank's share of Gemma 4 31B's DFlash drafter's full block attention over every seat of a draft.
+pub fn write_gemma4_dflash_rank_full_seats() -> String {
+    emit_with(GEMMA4_DFLASH_RANK_FULL, false, true)
+}
+
 /// **Qwen4-35B-A3B's DFlash 2 drafter's attention** (`RadixArk/Qwen4-35B-A3B-Dflash2`, ADR-0016 amendment of
 /// 2026-12-09): every layer sliding, sixteen heads of one hundred and twenty-eight over two key heads, a query row of
 /// 2,048 and a cache row of 256, **causal** within the window of 2,048 (a key at most 2,047 positions behind its query),
@@ -629,6 +664,11 @@ pub const GEMMA4_SEAT_TILES: usize = 16;
 /// to a power of two (at most [`GEMMA4_SEAT_TILES`]), so a decode wave of one row a seat dispatches one tile a seat
 /// and not sixteen that end at once. A row's work and its bits are the workgroups' it always had.
 pub const GEMMA4_SLOT_SHIFT_ARGUMENT: usize = 16;
+/// **Where a sequence slice's all-seats dispatch names its place** (ADR-0049 amendment of 2026-12-12): after the slot's
+/// shift, three words: the card's slice `c`, the base-two logarithm of the group's slices `s`, and the wave's rows `W`
+/// (the records' rows a head). The table's block holds `16 · s` positions and the card its sixteen rows of each, so
+/// the slice's tile `t` (its table's entry `t`) is the seat's positions from `16 · (c + t · s)`.
+pub const GEMMA4_GRID_ARGUMENT: usize = 20;
 
 /// **The shape of a Gemma 4 attention program** (ADR-0016 amendments of 2026-12-02 and 2026-12-04): one emitter
 /// writes the sliding and the full layers of every file the profile admits from these four figures. Causal,
@@ -717,6 +757,189 @@ impl Gemma4Attention {
             indexed: false,
         }
     }
+}
+
+impl Gemma4Attention {
+    /// **One sequence slice of the shape** (ADR-0049 amendment of 2026-12-12): every head's walk, products, softmax and
+    /// folds the shape's own over the slice's tiles, each tile's mask and window at its true position, and in place of
+    /// the normalized row the unnormalized records the merge folds across the slices ([`GRID_RECORD`], a record a
+    /// row and 256 columns of a head: a full layer's head of 512 is two records, its halves').
+    const fn grid_geometry(self) -> Geometry {
+        Geometry {
+            grid: true,
+            tile_out: false,
+            ..self.geometry()
+        }
+    }
+}
+
+/// **The sequence slices' programs of Gemma 4's layers a group cuts in slices** (ADR-0049 amendment of 2026-12-12): E2B's
+/// (eight heads over one key head, a window of 512, a pool row of 512) and the 12B's (sixteen heads over eight sliding key
+/// heads and one full, a window of 1,024, a pool row of 2,048), every head on every slice (`G = 1`), each a slice's
+/// walk over its own blocks of the seat ([`write_gemma4_grid_attention`]).
+pub const GEMMA4_GRID_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 4] = [
+    Gemma4AttentionProgram {
+        shape: Gemma4Attention {
+            heads: 8,
+            key_heads: 1,
+            window: Some(512),
+            kv_row: 512,
+        },
+        kernel: "gemma4-attention-grid-sliding",
+        file: "gemma4_attention_grid_sliding_gfx1201_v1.s",
+    },
+    Gemma4AttentionProgram {
+        shape: Gemma4Attention {
+            heads: 8,
+            key_heads: 1,
+            window: None,
+            kv_row: 512,
+        },
+        kernel: "gemma4-attention-grid-full",
+        file: "gemma4_attention_grid_full_gfx1201_v1.s",
+    },
+    Gemma4AttentionProgram {
+        shape: Gemma4Attention {
+            heads: 16,
+            key_heads: 8,
+            window: Some(1024),
+            kv_row: 2048,
+        },
+        kernel: "gemma4-attention-grid-sliding-q16-kv8",
+        file: "gemma4_attention_grid_sliding_q16_kv8_gfx1201_v1.s",
+    },
+    Gemma4AttentionProgram {
+        shape: Gemma4Attention {
+            heads: 16,
+            key_heads: 1,
+            window: None,
+            kv_row: 2048,
+        },
+        kernel: "gemma4-attention-grid-full-q16-kv1",
+        file: "gemma4_attention_grid_full_q16_kv1_gfx1201_v1.s",
+    },
+];
+
+/// The program of [`GEMMA4_GRID_ATTENTION_PROGRAMS`] kernel-forge names `kernel`.
+pub(crate) fn gemma4_grid_attention_program(kernel: &str) -> Option<Gemma4AttentionProgram> {
+    GEMMA4_GRID_ATTENTION_PROGRAMS
+        .into_iter()
+        .find(|program| program.kernel == kernel)
+}
+
+/// **A sequence slice's all-seats attention at `shape`** (ADR-0049 amendment of 2026-12-12): [`write_gemma4_attention`]'s
+/// program over the slice's tiles of every seat, its records in place of its rows.
+pub fn write_gemma4_grid_attention(shape: Gemma4Attention) -> String {
+    emit_with(shape.grid_geometry(), false, true)
+}
+
+/// **The sequence slices' decode programs of E2B's and the 12B's full layers** (ADR-0049 amendment of 2026-12-12): the
+/// decode tables' three forms ([`GEMMA4_DECODE_DEEP_PROGRAMS`], their per-head form and their spread form) over a slice's
+/// own tiles, their records in place of their rows, so a decode or verify word of a sliced group reads each key and value
+/// tile once a key head and walks a lone row's slice by the deep walk's units as one card walks its whole history. The
+/// three answer one row's bits, as the one-card forms do.
+pub(crate) const GEMMA4_GRID_DECODE_PROGRAMS: [(Gemma4AttentionProgram, Gemma4DecodeForm); 6] = [
+    (
+        Gemma4AttentionProgram {
+            shape: GEMMA4_DECODE_DEEP_PROGRAMS[0].shape,
+            kernel: "gemma4-attention-grid-head-rows-full-deep",
+            file: "gemma4_attention_grid_head_rows_full_deep_gfx1201_v1.s",
+        },
+        Gemma4DecodeForm::HeadRows,
+    ),
+    (
+        Gemma4AttentionProgram {
+            shape: GEMMA4_DECODE_DEEP_PROGRAMS[0].shape,
+            kernel: "gemma4-attention-grid-tiled-full-deep",
+            file: "gemma4_attention_grid_tiled_full_deep_gfx1201_v1.s",
+        },
+        Gemma4DecodeForm::PerHead,
+    ),
+    (
+        Gemma4AttentionProgram {
+            shape: GEMMA4_DECODE_DEEP_PROGRAMS[0].shape,
+            kernel: "gemma4-attention-grid-head-rows-spread-full-deep",
+            file: "gemma4_attention_grid_head_rows_spread_full_deep_gfx1201_v1.s",
+        },
+        Gemma4DecodeForm::Spread,
+    ),
+    (
+        Gemma4AttentionProgram {
+            shape: GEMMA4_DECODE_DEEP_PROGRAMS[2].shape,
+            kernel: "gemma4-attention-grid-head-rows-full-q16-kv1-deep",
+            file: "gemma4_attention_grid_head_rows_full_q16_kv1_deep_gfx1201_v1.s",
+        },
+        Gemma4DecodeForm::HeadRows,
+    ),
+    (
+        Gemma4AttentionProgram {
+            shape: GEMMA4_DECODE_DEEP_PROGRAMS[2].shape,
+            kernel: "gemma4-attention-grid-tiled-full-q16-kv1-deep",
+            file: "gemma4_attention_grid_tiled_full_q16_kv1_deep_gfx1201_v1.s",
+        },
+        Gemma4DecodeForm::PerHead,
+    ),
+    (
+        Gemma4AttentionProgram {
+            shape: GEMMA4_DECODE_DEEP_PROGRAMS[2].shape,
+            kernel: "gemma4-attention-grid-head-rows-spread-full-q16-kv1-deep",
+            file: "gemma4_attention_grid_head_rows_spread_full_q16_kv1_deep_gfx1201_v1.s",
+        },
+        Gemma4DecodeForm::Spread,
+    ),
+];
+
+/// **A slice's decode geometry**: the decode form's ([`decode_deep`], every unit a workgroup in the spread form) over the
+/// slice's tiles, its records in place of its rows.
+const fn grid_decode_geometry(shape: Gemma4Attention, form: Gemma4DecodeForm) -> Geometry {
+    let geometry = decode_deep(shape);
+    let geometry = match form {
+        Gemma4DecodeForm::Spread => head_rows_spread(geometry),
+        Gemma4DecodeForm::HeadRows | Gemma4DecodeForm::PerHead => geometry,
+    };
+    Geometry {
+        grid: true,
+        tile_out: false,
+        ..geometry
+    }
+}
+
+/// The program of [`GEMMA4_GRID_DECODE_PROGRAMS`] kernel-forge names `kernel`, and its form.
+pub(crate) fn gemma4_grid_decode_program(
+    kernel: &str,
+) -> Option<(Gemma4AttentionProgram, Gemma4DecodeForm)> {
+    GEMMA4_GRID_DECODE_PROGRAMS
+        .into_iter()
+        .find(|(program, _)| program.kernel == kernel)
+}
+
+/// **A slice's decode program at `shape` in `form`**: a program of [`GEMMA4_GRID_DECODE_PROGRAMS`].
+pub fn write_gemma4_grid_decode_attention(
+    shape: Gemma4Attention,
+    form: Gemma4DecodeForm,
+) -> String {
+    let head_rows = !matches!(form, Gemma4DecodeForm::PerHead);
+    emit_body(
+        grid_decode_geometry(shape, form),
+        false,
+        true,
+        false,
+        false,
+        head_rows,
+        false,
+    )
+}
+
+/// The source file of a slice's decode program at `geometry`, a head-rows form or not.
+fn gemma4_grid_decode_file(geometry: Geometry, head_rows: bool) -> &'static str {
+    GEMMA4_GRID_DECODE_PROGRAMS
+        .into_iter()
+        .find(|(program, form)| {
+            grid_decode_geometry(program.shape, *form) == geometry
+                && head_rows == !matches!(form, Gemma4DecodeForm::PerHead)
+        })
+        .map(|(program, _)| program.file)
+        .expect("a Gemma 4 slice's decode program is one of the slices' decode table's")
 }
 
 /// **A Gemma 4 attention program kernel-forge writes**: its shape, its kernel name and its source file.
@@ -877,6 +1100,15 @@ pub fn gemma4_attention_program(kernel: &str) -> Option<Gemma4AttentionProgram> 
 
 /// The source file of the program of [`GEMMA4_ATTENTION_PROGRAMS`] whose geometry is `geometry`.
 fn gemma4_attention_file(geometry: Geometry) -> &'static str {
+    if geometry.grid {
+        return GEMMA4_GRID_ATTENTION_PROGRAMS
+            .into_iter()
+            .find(|program| program.shape.grid_geometry() == geometry)
+            .map_or_else(
+                || gemma4_grid_decode_file(geometry, false),
+                |program| program.file,
+            );
+    }
     GEMMA4_ATTENTION_PROGRAMS
         .into_iter()
         .find(|program| program.shape.geometry() == geometry)
@@ -1816,7 +2048,7 @@ fn emit_body(
             && (split_head || radius.is_some())
             && !grouped
             && !narrow
-            && !grid
+            && (!grid || seats)
             && geometry.key_splits == 1
             && walk.pairs.is_power_of_two()
             && (walk.pairs > 1 || head_rows)
@@ -1880,7 +2112,7 @@ fn emit_body(
     // **A pool past 2^32 bytes** (Gemma 4's lane blocks, 2026-12-06): a tile's block is placed by 64-bit bases of the
     // key and value arenas (`s[36:37]`, `s[38:39]`), never by a 32-bit offset from them; the other programs keep the
     // offset, their reach the arena's first 2^32 bytes (`chunk::BlockOffset`)
-    let far = tile_out;
+    let far = tile_out || (grid && seats);
     assert!(
         !(far && narrow),
         "a far pool's tile is the half-precision cache's"
@@ -1895,7 +2127,7 @@ fn emit_body(
         ("s[8:9]", "s[10:11]")
     };
     assert!(
-        spread.is_power_of_two() && (spread == 1 || tile_out),
+        spread.is_power_of_two() && (spread == 1 || tile_out || (grid && seats)),
         "a spread walk is an all-seats program's, its wave rows named by the tile's token"
     );
     assert!(
@@ -1903,8 +2135,19 @@ fn emit_body(
         "a seat's slot of several tiles is an all-seats program's, its tile and head cut by a shift"
     );
     assert!(
-        !grid || (CAUSAL && radius.is_none() && !split_head && !narrow && geometry.key_splits == 1),
+        !grid
+            || (CAUSAL
+                && !narrow
+                && geometry.key_splits == 1
+                && (seats || (radius.is_none() && !split_head))),
         "a grid slice's walk is the causal half-precision walk's"
+    );
+    // **a slice of a Gemma 4 group** (ADR-0049 amendment of 2026-12-12): the all-seats walk over the slice's own tiles,
+    // s27 its compact tile (its table's entry), s26 that tile's true position, s90 the slice, s91 its slices' logarithm
+    let slices = grid && seats;
+    assert!(
+        !slices || (walk.is_some() && !shared && !codes && !indexed && !products),
+        "a Gemma 4 slice's walk is the per-head or head-rows walk over the half-precision cache"
     );
     let grouped = grouped && !narrow;
     assert!(
@@ -2050,6 +2293,21 @@ fn emit_body(
                 HEADS / GROUP
             ),
         )
+    } else if head_rows && slices {
+        Source::new(
+            gemma4_grid_decode_file(geometry, true),
+            &format!(
+                "Project-owned gfx1201 decode and verify attention of one sequence slice of Gemma 4's full layers on a tensor group (ADR-0049 amendment of 2026-12-12) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key head, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A tile's sixteen rows are a key head's query heads over {} {}, so each key and value tile is read once a key head{}. The group's table holds sixteen times s positions a block and this card its sixteen rows of each, so the slice's tile t is its table's entry t and the seat's positions from 16 * (c + t * s); the deep walk, its products, softmax and folds are the one-card program's over the slice's tiles, each tile's mask at its true position. Each row's record, a row and 256 columns of a head, is its unnormalized accumulator, its maximum and its total, for the merge across the slices.",
+                HEADS / GROUP,
+                TILE / GROUP,
+                if TILE / GROUP == 1 { "token" } else { "tokens" },
+                if walk.is_some_and(|walk| walk.pairs == 1) {
+                    ", every unit of the walk a workgroup of one pair whose raw sums the last of a tile's units folds in the per-head program's order"
+                } else {
+                    ""
+                }
+            ),
+        )
     } else if head_rows {
         Source::new(
             if walk.is_some_and(|walk| walk.pairs == 1) {
@@ -2073,6 +2331,19 @@ fn emit_body(
             &format!(
                 "Project-owned gfx1201 causal prompt and decode attention of Gemma 4's full layers over every seat of a wave in one dispatch, the key and value tiles shared by a key head's query heads: {HEADS} heads of {HEAD_DIM} over {} key heads, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A workgroup is one tile of sixteen rows, one key head and one unit of the walk over fixed ranges of the absolute key grid: its sixteen waves (each query head's two halves) stage each key and value tile once through local memory, two operands a wave, and read it there. Every unit publishes its sums, and the last of a row tile's units to arrive folds them in the order the per-head program folds its pairs and its workgroups, so every row answers that program's bits.",
                 HEADS / GROUP
+            ),
+        )
+    } else if seat_tiles > 1 && grid {
+        Source::new(
+            gemma4_attention_file(geometry),
+            &format!(
+                "Project-owned gfx1201 causal prompt and decode attention of one sequence slice of Gemma 4's layers on a tensor group (ADR-0049 amendment of 2026-12-12) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key {}, {}, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. The group's table holds sixteen times s positions a block and this card its sixteen rows of each, so the slice's tile t is its table's entry t and the seat's positions from 16 * (c + t * s); the walk, its products, softmax and folds are the one-card program's over the slice's tiles, each tile's mask and window at its true position. Each row's record, a row and 256 columns of a head, is its unnormalized accumulator, its maximum and its total, for the merge across the slices.",
+                HEADS / GROUP,
+                if HEADS / GROUP == 1 { "head" } else { "heads" },
+                radius.map_or_else(
+                    || "every key up to the row's own position".to_owned(),
+                    |radius| format!("a key at most {radius} positions behind its row")
+                ),
             ),
         )
     } else if seat_tiles > 1 {
@@ -2109,6 +2380,23 @@ fn emit_body(
                     "causal, every query of the block over the seat's drafter context and the block's rows up to its own, a key at most 2047 positions behind its query"
                 } else {
                     "no mask, every query of the block over the seat's whole drafter context and every row of the block"
+                },
+                geometry.key_splits
+            ),
+        )
+    } else if HEAD_DIM == 128 && HEADS == 32 && GROUP == 8 && seats {
+        Source::new(
+            if CAUSAL {
+                "attention_flash_gemma4_dflash_rank_sliding_seats_gfx1201_v1.s"
+            } else {
+                "attention_flash_gemma4_dflash_rank_full_seats_gfx1201_v1.s"
+            },
+            &format!(
+                "Project-owned gfx1201 block attention of one pair rank's share of Gemma 4 31B's DFlash drafter over every seat of a draft in one dispatch: thirty-two heads of one hundred and twenty-eight elements over four key heads, {}, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's block table: the whole drafter's program at the rank's geometry, so every head and seat answers the bits it answers on one card.",
+                if CAUSAL {
+                    "causal, a key at most 2047 positions behind its query"
+                } else {
+                    "no mask, the seat's whole drafter context and every row of the block"
                 },
                 geometry.key_splits
             ),
@@ -2229,6 +2517,17 @@ fn emit_body(
             out.comment("s[70:71] the spread region, the dispatch's second argument");
             out.line("s_load_dwordx2 s[70:71], s[0:1], 0x8");
         }
+        if slices {
+            out.comment("s90 the card's slice, s91 its group's slices as a power of two, s103 the wave's rows (the dispatch's");
+            out.comment("words past the slot's shift; s103 since a fold of every unit a workgroup takes s90 to s93 for its own)");
+            out.line(&format!(
+                "s_load_dwordx2 s[90:91], s[0:1], 0x{GEMMA4_GRID_ARGUMENT:x}"
+            ));
+            out.line(&format!(
+                "s_load_dword s103, s[0:1], 0x{:x}",
+                GEMMA4_GRID_ARGUMENT + 8
+            ));
+        }
         if seat_tiles > 1 {
             out.comment("s15 the slot's shift, the dispatch's third argument: the workgroups of a seat's slot, as");
             out.comment("a shift, of the tiles of the wave's widest seat (`gemma4_slot_shift`); a tile past a seat's");
@@ -2273,7 +2572,7 @@ fn emit_body(
         out.comment("nonzero: every tile walked, none skipped (the card test's comparison)");
         out.line("s_load_dword s62, s[0:1], 0x4c");
     }
-    if grid {
+    if grid && !seats {
         out.comment("the card's slice and the slices of its key-head group");
         out.line("s_load_dwordx2 s[60:61], s[0:1], 0x40");
     }
@@ -2402,11 +2701,25 @@ fn emit_body(
             out.line("s_min_u32 s58, s58, s59");
             out.line(&format!("s_lshr_b32 s58, s58, {tile_shift}"));
             out.line("s_add_u32 s58, s58, 1");
+            if slices {
+                out.comment(
+                    "a slice's walk end in its own tiles, as the walk and the fold count them",
+                );
+                out.line("s_wait_kmcnt 0x0");
+                slice_tiles(&mut out, "s58");
+            }
             // (a spread program's unit is its workgroup of the walk, s69 not yet made of it; a head-rows workgroup's
             // first unit is its pairs past the workgroups before it)
             let unit = if shared {
                 "s69"
             } else if spread_units {
+                if slices {
+                    out.comment("**a slice's first unit always runs**: a row whose last tile lies before this slice's first");
+                    out.comment("(T <= c) has no range here, and its record is still the slice's to write, the empty one");
+                    out.comment("(the walk's start and no total) the merge leaves out; the fold counts that unit (below)");
+                    out.line("s_cmp_eq_u32 s68, 0");
+                    out.line("s_cbranch_scc1 .Lunit_holds");
+                }
                 "s68"
             } else {
                 out.line(&format!("s_mul_i32 s89, s68, {}", walk.pairs));
@@ -2816,6 +3129,9 @@ fn emit_body(
         }
         out.line(&format!("s_lshr_b32 s25, s25, {tile_shift}"));
         out.line("s_add_u32 s25, s25, 1");
+        if slices {
+            slice_tiles(&mut out, "s25");
+        }
     } else {
         out.comment("bidirectional: every key tile of the chunk, from position zero to its last");
         out.line("s_add_u32 s46, s14, s16");
@@ -2838,6 +3154,9 @@ fn emit_body(
         out.line(&format!("s_cmp_lt_u32 s24, {radius}"));
         out.line("s_cselect_b32 s26, 0, s26");
         out.line(&format!("s_lshr_b32 s27, s26, {tile_shift}"));
+        if slices {
+            slice_tiles(&mut out, "s27");
+        }
         if let Some(walk) = walk {
             let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
             out.comment(
@@ -2856,13 +3175,13 @@ fn emit_body(
             out.line(&format!("s_lshl_b32 s58, s58, {}", range_tiles.ilog2()));
             out.line("s_max_u32 s27, s27, s58");
         }
-        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        tile_position(&mut out, slices);
         if walk.is_some() {
             out.comment("a wave with no range of the window publishes an empty sum");
             out.line("s_cmp_ge_u32 s27, s25");
             out.line("s_cbranch_scc1 .Lwalk_done");
         }
-    } else if grid {
+    } else if grid && !slices {
         out.comment(
             "**The slice's walk**: s27 counts the slice's own tiles, which its table holds one after",
         );
@@ -2920,7 +3239,7 @@ fn emit_body(
             "every pair of the workgroup steps through, its first pair's tile count, s57 the iteration.",
         );
         unit_first_tile(&mut out, walk, unit, "s27");
-        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        tile_position(&mut out, slices);
         if let Some(deep) = walk.deep {
             out.comment("**the deep walk's count**: the first unit's tiles below the depth (none past the first units), then");
             out.comment("its tiles of the cycles of the deep walk's units past it");
@@ -3004,7 +3323,7 @@ fn emit_body(
         out.line("s_cmp_ge_u32 s27, s25");
         out.line("s_cbranch_scc1 .Lwalked");
     }
-    if grid {
+    if grid && !slices {
         out.comment("a slice that holds no tile this query tile reaches publishes an empty sum");
         out.line("s_cmp_ge_u32 s26, s25");
         out.line("s_cbranch_scc1 .Lwalked");
@@ -3975,7 +4294,7 @@ fn emit_body(
     if grouped {
         out.line(&format!("s_xor_b32 s50, s50, {}", 2 * DIM_TILES * SLOT));
     }
-    if grid {
+    if grid && !slices {
         out.line("s_add_u32 s26, s26, s62");
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s26, s25");
@@ -4029,7 +4348,7 @@ fn emit_body(
         out.comment("the next tile, past the other pairs' ranges at the end of one of this pair's");
         out.line("s_add_u32 s27, s27, 1");
         step_past_ranges(&mut out, walk, "s27");
-        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        tile_position(&mut out, slices);
         if units_of_one {
             out.line("s_cmp_lt_u32 s27, s25");
         } else {
@@ -4077,6 +4396,7 @@ fn emit_body(
             negbig,
             DIM_TILES,
             None,
+            false,
         );
     } else if let Some(walk) = walk
         && spread_units
@@ -4115,6 +4435,7 @@ fn emit_body(
             negbig,
             DIM_TILES,
             Some(GROUP),
+            slices,
         );
     } else if let Some(walk) = walk {
         if !units_of_one {
@@ -4154,6 +4475,16 @@ fn emit_body(
     }
     if geometry.key_splits > 1 {
         split_fold(&mut out, geometry, o, maxv, den, DIM_TILES);
+    }
+    if slices {
+        slice_records(
+            &mut out,
+            (o, maxv, den),
+            (qaddr, tmp, kaddr),
+            DIM_TILES,
+            head_rows.then_some((GROUP, HEAD_DIM)),
+        );
+        return out.finish();
     }
     if grid {
         out.label(".Lwalked");
@@ -4292,6 +4623,31 @@ fn emit_body(
 
 /// **The first tile of the walk's unit in `unit`** (a scalar register) into `dest`: its first range's, the unit's own
 /// index, or past a deep walk's depth for a unit past the first units.
+/// **A count of the seat's tiles turned into the slice's** (ADR-0049 amendment of 2026-12-12), in place: the slice's
+/// tiles below tile `T` of the seat are the `t` with `c + t · s < T`, `(T + s - 1 - c) >> log2 s` of them (s90 the
+/// slice, s91 the logarithm; s93 scratch). The walk's end and a window's first tile are both such counts.
+fn slice_tiles(out: &mut Source, tiles: &str) {
+    out.comment("in the slice's tiles: (T + s - 1 - c) >> log2 s");
+    out.line("s_lshl_b32 s93, 1, s91");
+    out.line(&format!("s_add_u32 {tiles}, {tiles}, s93"));
+    out.line(&format!("s_sub_u32 {tiles}, {tiles}, 1"));
+    out.line(&format!("s_sub_u32 {tiles}, {tiles}, s90"));
+    out.line(&format!("s_lshr_b32 {tiles}, {tiles}, s91"));
+}
+
+/// **s26, the position of the walk's tile s27**: sixteen times it, or on a slice the true position of the slice's
+/// tile, `16 · (c + s27 · s)`.
+fn tile_position(out: &mut Source, slices: bool) {
+    let tile_shift = TILE.ilog2();
+    if slices {
+        out.line("s_lshl_b32 s26, s27, s91");
+        out.line("s_add_u32 s26, s26, s90");
+        out.line(&format!("s_lshl_b32 s26, s26, {tile_shift}"));
+    } else {
+        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+    }
+}
+
 fn unit_first_tile(out: &mut Source, walk: Walk, unit: &str, dest: &str) {
     out.line(&format!("s_mul_i32 {dest}, {unit}, {}", walk.range_tiles));
     if let Some(deep) = walk.deep {
@@ -4832,7 +5188,8 @@ fn products_put_values(
 ///
 /// `walk` is the per-head program's walk whose order the fold keeps (its pairs a workgroup, two workgroups), whatever
 /// workgroups the units ran in; `rows_of` names a head-rows tile ([`row_token`], [`row_head`]): the head-rows spread
-/// program's units, one a workgroup ([`write_gemma4_head_rows_spread_attention_fp8`]), fold here as the shared walk's.
+/// program's units, one a workgroup ([`write_gemma4_head_rows_spread_attention_fp8`]), fold here as the shared walk's;
+/// `slices` a sequence slice's program, whose first unit runs and folds where the slice holds no tile of the row.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn shared_fold(
     out: &mut Source,
@@ -4842,6 +5199,7 @@ fn shared_fold(
     negbig: usize,
     dim_tiles: usize,
     rows_of: Option<usize>,
+    slices: bool,
 ) {
     let SpreadRegisters {
         o,
@@ -4962,6 +5320,10 @@ fn shared_fold(
     out.comment("at most the walk's units (past a deep walk's depth, every unit whose first range lies below the end); the");
     out.comment("last of them to arrive folds");
     holding_units(out, walk, "s84");
+    if slices {
+        out.comment("(on a slice at least the first unit, which runs where the slice holds no tile of the row)");
+        out.line("s_max_u32 s84, s84, 1");
+    }
     out.line("s_sub_u32 s85, s84, 1");
     out.line("s_cmp_eq_u32 s81, s85");
     out.line("s_cbranch_scc1 .Lshared_last");
@@ -5835,6 +6197,81 @@ fn spread_fold(
         );
     }
     out.label(".Lspread_folded");
+}
+
+/// **A Gemma 4 slice's records** (ADR-0049 amendment of 2026-12-12): every row of the tile that is a token of its seat
+/// stores, for the 256 columns of its head this wave holds (a full layer's head is its two waves' halves), its
+/// unnormalized accumulator and then its maximum and total, as [`grid_records`] lays a record. The records are
+/// `[column run][wave row][260]` with `s103` rows a run (the wave's rows): run `s23 / 256`, the wave row the seat's first
+/// (its record's `0x3c`) plus the row's place in the seat, so the runs a card of the group merges lie together.
+///
+/// A head-rows tile's row is its query head `r mod group` past the tile's first column `s23` (`rows_of`: the key head's
+/// query heads and a head's columns), so its run is that head's: the record's address is the lane's own.
+fn slice_records(
+    out: &mut Source,
+    (o, maxv, den): (usize, usize, usize),
+    (qaddr, tmp, scratch): (usize, usize, usize),
+    dim_tiles: usize,
+    rows_of: Option<(usize, usize)>,
+) {
+    assert_eq!(
+        den,
+        maxv + 1,
+        "the maximum and the total are one pair of registers"
+    );
+    out.comment("a row past the last token of its seat is computed and not stored");
+    out.line("s_load_dword s66, s[0:1], 0x3c");
+    out.line("s_waitcnt lgkmcnt(0)");
+    row_token(out, tmp, rows_of.map(|(group, _)| group));
+    out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{tmp}"));
+    out.line("s_and_saveexec_b32 s33, vcc_lo");
+    out.line("s_cbranch_execz .Ldone");
+    if let Some((group, head_dim)) = rows_of {
+        out.comment("record (run, wave row): ((s23 + head · head_dim) / 256 · W + s66 + token) · 260, the row's head its");
+        out.comment("own, the lane's eight columns past it");
+        out.line(&format!("v_mov_b32 v{qaddr}, s23"));
+        row_head(out, qaddr, scratch, Some(group), head_dim);
+        out.line(&format!("v_lshrrev_b32 v{qaddr}, 8, v{qaddr}"));
+        out.line(&format!("v_mul_lo_u32 v{qaddr}, s103, v{qaddr}"));
+        out.line(&format!("v_add3_u32 v{qaddr}, v{qaddr}, s66, v{tmp}"));
+        out.line(&format!("v_mul_u32_u24 v{qaddr}, {GRID_RECORD}, v{qaddr}"));
+    } else {
+        out.comment("record (run, wave row): (s23 / 256 · W + s66 + row) · 260, the lane's eight columns past it");
+        out.line("s_lshr_b32 s63, s23, 8");
+        out.line("s_mul_i32 s63, s63, s103");
+        out.line("s_add_u32 s63, s63, s66");
+        out.line(&format!("s_mul_i32 s63, s63, {GRID_RECORD}"));
+        out.line(&format!("v_mul_u32_u24 v{qaddr}, {GRID_RECORD}, v{tmp}"));
+        out.line(&format!("v_add_u32 v{qaddr}, s63, v{qaddr}"));
+    }
+    out.line(&format!("v_lshlrev_b32 v{tmp}, 3, v3"));
+    out.line(&format!("v_add_u32 v{qaddr}, v{tmp}, v{qaddr}"));
+    out.line(&format!("v_lshlrev_b32 v{qaddr}, 2, v{qaddr}"));
+    for dimension in 0..dim_tiles {
+        out.line(&format!(
+            "global_store_dwordx4 v{qaddr}, v[{}:{}], s[4:5] offset:{}",
+            o + 8 * dimension,
+            o + 8 * dimension + 3,
+            64 * dimension
+        ));
+        out.line(&format!(
+            "global_store_dwordx4 v{qaddr}, v[{}:{}], s[4:5] offset:{}",
+            o + 8 * dimension + 4,
+            o + 8 * dimension + 7,
+            64 * dimension + 16
+        ));
+    }
+    out.comment("the row's maximum and total, once: from the first half of the wave");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v3");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_store_dwordx2 v{qaddr}, v[{maxv}:{den}], s[4:5] offset:{}",
+        256 * 4
+    ));
+    out.line("s_waitcnt vmcnt(0)");
+    out.label(".Ldone");
+    out.line("s_mov_b32 exec_lo, s33");
+    out.line("s_endpgm");
 }
 
 /// Elements of one grid record: a query head's 256 accumulator elements, its maximum and total, and

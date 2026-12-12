@@ -999,11 +999,13 @@ pub fn attention_splits(shape: &ShapeFacts, ranks: usize, inputs: AttentionInput
     )
 }
 
-/// **The refusal of a group a layer of which is cut in sequence slices** (ADR-0049 amendment of 2026-12-12: Gemma 4
-/// E2B's one key head a kind, the 12B's full layers' one, every Gemma 4 group of three), until an engine runs the slice
-/// programs and their combine: a layered shape's grid has no reader yet, and its key head is never cached whole.
+/// **The refusal of a group a layer of which is cut in sequence slices, by an engine that runs no slice program for it**
+/// (ADR-0049 amendment of 2026-12-12): NVIDIA's ranks until they adopt the slice programs, AMD's where its table writes
+/// none for the layer's shape or the group's slices are not a power of two. A grid holds no key head whole, so the
+/// shared rule refuses none of it.
 pub const SEQUENCE_SLICES_REFUSED: &str = "a layer's key heads do not divide over the group's cards, so the shared \
-     rule cuts it in sequence slices, which no engine runs yet: a tensor group's cache is never whole on a rank";
+     rule cuts it in sequence slices, which this engine runs no slice program for: a tensor group's cache is never \
+     whole on a rank";
 
 /// **Why a group of `ranks` is refused rather than served with a rank holding its attention or cache whole** (the
 /// owner's rule: a tensor group's key/value cache is always split over its cards). `None` where every layer is cut by
@@ -1011,9 +1013,11 @@ pub const SEQUENCE_SLICES_REFUSED: &str = "a layer's key heads do not divide ove
 ///
 /// - a shape no split program is emitted for, a share count, a grid of the dense or routed engine, a grid over the FP8
 ///   cache, a grid the slices cannot form or merge, and the narrow cache (its readers have no split form);
-/// - a diagnostic road that keeps the attention whole (no served start reaches one);
-/// - a shape of layer kinds a layer of which the cards cannot cut by key heads (Gemma 4 E2B's one key head a kind): the
-///   shared rule cuts it in sequence slices, which no layered engine runs yet ([`SEQUENCE_SLICES_REFUSED`]).
+/// - a diagnostic road that keeps the attention whole (no served start reaches one).
+///
+/// A shape of layer kinds whose cards cannot cut a layer by key heads (Gemma 4 E2B's one key head a kind) is cut in
+/// sequence slices, which hold no key head whole: an engine that runs no slice program for it refuses it by name at its
+/// own cut ([`SEQUENCE_SLICES_REFUSED`]).
 ///
 /// The hybrid engine's small gated shapes (Qwen3.5 0.8B and 4B: four query heads a key head of 256) keep their
 /// whole attention until their share programs land, so their served pairs are never left without a road.
@@ -1031,11 +1035,9 @@ pub fn whole_cache_refusal(
         for layer in 0..shape.layers {
             match layer_attention_split(shape, layer, ranks, inputs) {
                 AttentionSplit::KeyHeads(_) => {}
-                AttentionSplit::Grid(_) => {
-                    return Some(format!(
-                        "layer {layer} of a group of {ranks}: {SEQUENCE_SLICES_REFUSED}"
-                    ));
-                }
+                // (a grid holds no key head whole: each card its every `s`-th block; an engine with no slice program
+                // for the layer refuses it by name at its own cut)
+                AttentionSplit::Grid(_) => {}
                 AttentionSplit::Whole(why) => {
                     return Some(format!(
                         "layer {layer}'s attention would stay whole on every card of {ranks} ({}): {never}",
@@ -1242,8 +1244,8 @@ pub enum RankCutRefusal {
     PastGroup,
     /// A layer the rule keeps whole in a group.
     WholeLayer,
-    /// **A layer the rule cuts in sequence slices** (ADR-0049 amendment of 2026-12-12), which a rank's heads do not state:
-    /// refused by name until an engine runs its slice programs and their combine.
+    /// **A layer the rule cuts in sequence slices** (ADR-0049 amendment of 2026-12-12) on an engine that runs no slice
+    /// program for it: refused by name at that engine's cut.
     SequenceSlices,
     /// A share whose query heads are not whole groups of the several key heads they read.
     Unaligned,
@@ -1302,24 +1304,13 @@ pub fn layered_rank_heads(
     if facts.layer_kinds.is_none() {
         return Err(RankCutRefusal::NoLayerKinds);
     }
-    let heads = (0..facts.layers)
-        .map(|layer| {
-            if ranks < 2 {
-                return Ok(AttentionShare {
-                    query: 0..facts.query_heads,
-                    key: 0..facts.of_layer(layer).kv_heads,
-                });
-            }
-            match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
-                AttentionSplit::KeyHeads(shares) => shares
-                    .into_iter()
-                    .nth(rank)
-                    .ok_or(RankCutRefusal::PastGroup),
-                AttentionSplit::Grid(_) => Err(RankCutRefusal::SequenceSlices),
-                AttentionSplit::Whole(_) => Err(RankCutRefusal::WholeLayer),
-            }
+    let heads = layered_rank_places(facts, rank, ranks)?
+        .into_iter()
+        .map(|place| AttentionShare {
+            query: place.query,
+            key: place.key,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     let aligned = heads.iter().enumerate().all(|(layer, share)| {
         let group = facts.query_heads / facts.of_layer(layer).kv_heads.max(1);
         share.key.len() == 1
@@ -1335,6 +1326,57 @@ pub fn layered_rank_heads(
         return Err(RankCutRefusal::QueryHeadsDiffer);
     }
     Ok(heads)
+}
+
+/// **Rank `rank`'s place in every layer of a layered shape (`facts`) in a group of `ranks`**: each layer's own cut, as
+/// [`layered_rank_heads`] reads it, with the query heads whose output columns the rank projects and its sequence slice
+/// (ADR-0049 amendment of 2026-12-12): a layer cut by key heads projects its own query heads and holds every position
+/// (slice zero of one); a layer cut in sequence slices is the rank's grid place ([`crate::partition::grid_places`]),
+/// its group's query and key heads over its every `s`-th block, projecting its share of the group's heads once its
+/// slices' records are combined. One card is every layer's every head.
+///
+/// # Errors
+///
+/// A rank past its group, or a layer the rule keeps whole.
+pub fn layered_rank_places(
+    facts: &ShapeFacts,
+    rank: usize,
+    ranks: usize,
+) -> Result<Vec<crate::partition::AttentionPlace>, RankCutRefusal> {
+    (0..facts.layers)
+        .map(|layer| {
+            let own = facts.of_layer(layer);
+            if ranks < 2 {
+                return Ok(crate::partition::AttentionPlace {
+                    query: 0..facts.query_heads,
+                    key: 0..own.kv_heads,
+                    output: 0..facts.query_heads,
+                    slice: 0,
+                    slices: 1,
+                    group: 0..1,
+                });
+            }
+            match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
+                AttentionSplit::KeyHeads(shares) => shares
+                    .into_iter()
+                    .nth(rank)
+                    .map(|share| crate::partition::AttentionPlace {
+                        output: share.query.clone(),
+                        query: share.query,
+                        key: share.key,
+                        slice: 0,
+                        slices: 1,
+                        group: rank..rank + 1,
+                    })
+                    .ok_or(RankCutRefusal::PastGroup),
+                AttentionSplit::Grid(places) => places
+                    .into_iter()
+                    .nth(rank)
+                    .ok_or(RankCutRefusal::PastGroup),
+                AttentionSplit::Whole(_) => Err(RankCutRefusal::WholeLayer),
+            }
+        })
+        .collect()
 }
 
 /// **A rank's shape, of `heads` ([`layered_rank_heads`]) of the layered `shape`**: its share's query heads and, each

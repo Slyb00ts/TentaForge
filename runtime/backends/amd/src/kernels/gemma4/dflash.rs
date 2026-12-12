@@ -86,6 +86,9 @@ pub(crate) const GEMMA4_DRAFT_POSITIONS: usize = draft_contexts::GEMMA4_DRAFT_PO
 const RING_PROMISE_FLOOR: usize = DRAFT_REQUESTS;
 /// Workgroups one seat of Gemma 4's all-seats attention takes, as a shift (kernel-forge's `GEMMA4_DFLASH_SEAT_SHIFT`).
 const SEAT_SHIFT: u32 = 9;
+/// Workgroups one seat of a pair rank's share of it takes (kernel-forge's `GEMMA4_DFLASH_RANK_SEAT_SHIFT`: thirty-two
+/// heads, [`KEY_SPLITS`] splits).
+const RANK_SEAT_SHIFT: u32 = 8;
 /// Workgroups one seat of the Qwen4 DFlash 2 all-seats attention takes, as a shift (kernel-forge's
 /// `QWEN4_DFLASH_SEAT_SHIFT`: sixteen heads, [`KEY_SPLITS`] splits).
 const STREAM_SEAT_SHIFT: u32 = 7;
@@ -187,7 +190,22 @@ pub(crate) fn computes(shape: &DFlashShape) -> bool {
 }
 
 fn gemma4_geometry(shape: &DFlashShape) -> bool {
-    draft_contexts::gemma4_drafter_shape(shape) && shape.kv_width() == CACHE_ROW
+    (draft_contexts::gemma4_drafter_shape(shape) && shape.kv_width() == CACHE_ROW)
+        || gemma4_rank_geometry(shape)
+}
+
+/// **Whether a drafter shape is a pair rank's share of z-lab's Gemma 4 31B drafter** (the drafter split over a tensor
+/// group by key heads, `tenta_execution_artifact::dflash_rank_shape` of the published shape over two cards): thirty-two
+/// heads of 128 over four, a cache row of 512, the rank programs' geometry; everything else the published shape's.
+#[must_use]
+pub(crate) fn gemma4_rank_geometry(shape: &DFlashShape) -> bool {
+    draft_contexts::shared_drafter_shape(shape)
+        && shape.heads == 32
+        && shape.kv_heads == 4
+        && shape.kv_width() == CACHE_ROW / 2
+        && shape.block_size == draft_contexts::DRAFT_BLOCK
+        && shape.conv_group == 0
+        && shape.selector.is_none()
 }
 
 /// **Whether a drafter shape is the DFlash 2 geometry the mixed engine's routed stream drafts with** (RadixArk's
@@ -291,6 +309,10 @@ const fn compact_rows(read: usize) -> usize {
     if rows < BLOCK { BLOCK } else { rows }
 }
 
+/// **Where a rank's share of the drafter sums its partial with the group's**: the index in a draft pass's plan the sum
+/// goes before, and the exchange it is cut as (`2l` after layer `l`'s attention output, `2l + 1` after its feed-forward).
+pub(crate) type ReducePoint = (usize, usize);
+
 /// **The drafter on one card**: its image, its queue, its context pool and its pass buffers.
 pub(crate) struct Gemma4Drafter {
     runner: DispatchRunner,
@@ -312,6 +334,8 @@ pub(crate) struct Gemma4Drafter {
     /// The draft block's word ids, for the mixed engine's gather.
     ids: MemoryBuffer,
     _image: std::rc::Rc<MemoryBuffer>,
+    /// The seats, the served window and the capture rows it was made for (a rank's share is made for the same).
+    made: (usize, usize, usize),
     layers: Vec<DraftLayer>,
     context: Vec<Plane>,
     context_norm: u64,
@@ -515,6 +539,8 @@ impl Gemma4Drafter {
             ));
         }
         let feed = Feed::of(&shape, rows);
+        // (a pair rank's share of Gemma 4's drafter runs the rank programs at its thirty-two heads)
+        let rank = gemma4_rank_geometry(&shape);
         let kv = shape.kv_width();
         let block = shape.block_size;
         let layout = DFlashLayout::of(&shape).map_err(|error| refused(error.to_string()))?;
@@ -537,10 +563,16 @@ impl Gemma4Drafter {
                 down: plane(DFlashMatrix::Down)?,
                 context_key: plane(DFlashMatrix::ContextKey)?,
                 context_value: plane(DFlashMatrix::ContextValue)?,
-                attention: match (feed, window) {
-                    (Feed::Passes(_), _) => Program::AttentionFlashQwen4DflashSlidingSeats,
-                    (Feed::Waves, Some(_)) => Program::AttentionFlashGemma4DflashSlidingSeats,
-                    (Feed::Waves, None) => Program::AttentionFlashGemma4DflashFullSeats,
+                attention: match (feed, window, rank) {
+                    (Feed::Passes(_), ..) => Program::AttentionFlashQwen4DflashSlidingSeats,
+                    (Feed::Waves, Some(_), false) => {
+                        Program::AttentionFlashGemma4DflashSlidingSeats
+                    }
+                    (Feed::Waves, None, false) => Program::AttentionFlashGemma4DflashFullSeats,
+                    (Feed::Waves, Some(_), true) => {
+                        Program::AttentionFlashGemma4DflashRankSlidingSeats
+                    }
+                    (Feed::Waves, None, true) => Program::AttentionFlashGemma4DflashRankFullSeats,
                 },
                 conv: if shape.has_convolutions() {
                     Some(ConvLayer {
@@ -617,6 +649,7 @@ impl Gemma4Drafter {
             values.push(Some(SlotArena::reserve(context, slots, extent_bytes(kv))?));
         }
         let (seat_shift, split_region) = match feed {
+            Feed::Waves if rank => (RANK_SEAT_SHIFT, split_region(shape.heads)),
             Feed::Waves => (SEAT_SHIFT, split_region(shape.heads)),
             Feed::Passes(_) => (STREAM_SEAT_SHIFT, split_region(shape.heads)),
         };
@@ -673,6 +706,7 @@ impl Gemma4Drafter {
             table_buffer,
             shape,
             _image: image,
+            made: (seats, window, rows),
         })
     }
 
@@ -1038,6 +1072,73 @@ impl Gemma4Drafter {
     }
 
     /// The drafter's shape.
+    /// The card this drafter lies on.
+    pub(crate) fn card(&self) -> &NativeContext {
+        &self.card
+    }
+
+    /// The seats, the served window and the capture rows this drafter was made for.
+    pub(crate) fn made_for(&self) -> (usize, usize, usize) {
+        self.made
+    }
+
+    /// **A rank's image cut out of this drafter's image on its card** (the drafter split by key heads,
+    /// `tenta_execution_artifact::DFlashLayout::rank_copies`): every copy's range read through a host window on this
+    /// drafter's own queue and placed at its destination in an image of `bytes`, zero wherever no copy lands.
+    ///
+    /// # Errors
+    ///
+    /// A copy past either image, a host window the card refuses, or a copy that faulted.
+    pub(crate) fn cut_rank_image(
+        &mut self,
+        copies: &[tenta_execution_artifact::DFlashCopy],
+        bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        const STREAM_BYTES: usize = 64 << 20;
+        let quad = crate::kernels::chunk::COPY_QUAD_BYTES;
+        let widest = copies
+            .iter()
+            .map(|copy| copy.length.next_multiple_of(quad))
+            .max()
+            .unwrap_or(0);
+        let window = STREAM_BYTES.max(widest);
+        let staging = host(&self.card, window)?;
+        let image = self._image.va();
+        let mut cut = Vec::new();
+        cut.try_reserve_exact(bytes)
+            .map_err(|error| io::Error::other(format!("a rank's drafter image: {error}")))?;
+        cut.resize(bytes, 0);
+        let mut next = 0;
+        while next < copies.len() {
+            let first = next;
+            let (mut list, mut at) = (Vec::new(), 0);
+            while let Some(copy) = copies.get(next) {
+                let padded = copy.length.next_multiple_of(quad);
+                if at + padded > window {
+                    break;
+                }
+                list.push((
+                    staging.va() + at as u64,
+                    image + copy.source as u64,
+                    copy.length,
+                ));
+                at += padded;
+                next += 1;
+            }
+            self.runner
+                .submit(&crate::kernels::stage::copy_list(&list))?;
+            let mut offset = 0;
+            for copy in &copies[first..next] {
+                let into = cut
+                    .get_mut(copy.destination..copy.destination + copy.length)
+                    .ok_or_else(|| refused("a copy past the rank's drafter image"))?;
+                staging.read(offset, into)?;
+                offset += copy.length.next_multiple_of(quad);
+            }
+        }
+        Ok(cut)
+    }
+
     pub(crate) fn shape(&self) -> &DFlashShape {
         &self.shape
     }
@@ -1609,9 +1710,45 @@ impl Gemma4Drafter {
         requests: &[(usize, usize)],
         want: usize,
     ) -> io::Result<()> {
-        let plan = self.draft_layers_plan(requests, want)?;
+        let (plan, _) = self.draft_layers_plan(requests, want, None)?;
         self.runner.submit(&plan)?;
         Ok(())
+    }
+
+    /// **One draft pass of a rank's share of the drafter over a tensor group** (ADR-0049, the drafter split by key
+    /// heads, as vLLM's DFlash attention is cut): [`Self::layers_pass`]'s plan with each layer's attention output and
+    /// feed-forward output written as this card's partial into `frame`'s partial and all-reduced into the projected rows
+    /// (exchanges `2l` and `2l + 1`) before the residual addition reads them, every rank's pass in one frame on the
+    /// drafter's own queue; every rank then holds the same residual bits, so its head answers the same picks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::layers_pass`], or the frame's refusal (the frame discards the queue's step).
+    pub(crate) fn layers_pass_in_group(
+        &mut self,
+        requests: &[(usize, usize)],
+        want: usize,
+        frame: &mut crate::kernels::group::frame::GroupFrame,
+    ) -> io::Result<()> {
+        let pass = (requests.len() * self.block).next_power_of_two().max(BLOCK);
+        let (plan, points) = self.draft_layers_plan(requests, want, Some(frame.partial))?;
+        let projected = self.projected.va();
+        let mut segment = Vec::with_capacity(plan.len());
+        let mut at = 0;
+        for (cut, exchange) in points {
+            segment.extend_from_slice(&plan[at..cut]);
+            at = cut;
+            let parity = frame.next_parity();
+            frame.all_reduce(
+                &mut self.runner,
+                &mut segment,
+                (exchange, parity),
+                projected,
+                pass,
+            )?;
+        }
+        segment.extend_from_slice(&plan[at..]);
+        frame.finish(&mut self.runner, &segment)
     }
 
     /// **The dispatches of [`Self::layers_pass`]**, for the queue that runs them: the drafter's own (Gemma 4's), or the
@@ -1621,7 +1758,8 @@ impl Gemma4Drafter {
         &mut self,
         requests: &[(usize, usize)],
         want: usize,
-    ) -> io::Result<Vec<Dispatch>> {
+        partial: Option<u64>,
+    ) -> io::Result<(Vec<Dispatch>, Vec<ReducePoint>)> {
         let block = self.block;
         let kv = self.kv;
         let rows = requests.len() * block;
@@ -1673,6 +1811,10 @@ impl Gemma4Drafter {
         }
         self.records.write(0, &records)?;
         let mut plan = Vec::new();
+        // **a rank's share** writes its output and down products as its partial, and the group's sum lands in the
+        // projected rows at each point (`(plan index, exchange)`) before the residual reads them
+        let mut points = Vec::new();
+        let product_out = partial.unwrap_or(self.projected.va());
         for (index, layer) in self.layers.iter().enumerate() {
             plan.push(rms(
                 self.normed.va(),
@@ -1748,11 +1890,14 @@ impl Gemma4Drafter {
             plan.push(half(self.tile.va(), self.attended.va(), qw, pass));
             plan.push(gemm(
                 &layer.output,
-                self.projected.va(),
+                product_out,
                 self.tile.va(),
                 image,
                 pass,
             )?);
+            if partial.is_some() {
+                points.push((plan.len(), 2 * index));
+            }
             let mixed = self.conv_post(&mut plan, layer, true, pass);
             plan.push(add(self.hidden.va(), mixed, pass * d));
             plan.push(rms(
@@ -1782,13 +1927,10 @@ impl Gemma4Drafter {
                 self.shape.hidden_dim,
                 pass,
             ));
-            plan.push(gemm(
-                &layer.down,
-                self.projected.va(),
-                self.tile.va(),
-                image,
-                pass,
-            )?);
+            plan.push(gemm(&layer.down, product_out, self.tile.va(), image, pass)?);
+            if partial.is_some() {
+                points.push((plan.len(), 2 * index + 1));
+            }
             let fed = self.conv_post(&mut plan, layer, false, pass);
             plan.push(add(self.hidden.va(), fed, pass * d));
         }
@@ -1811,7 +1953,7 @@ impl Gemma4Drafter {
             moved.barrier = slot == 0;
             plan.push(moved);
         }
-        Ok(plan)
+        Ok((plan, points))
     }
 
     /// **The convolution before a mixer (`mixer`) or an MLP**, over the normed rows: its coefficients from the normed
@@ -2165,26 +2307,92 @@ impl Gemma4Engine {
         requests: &[(usize, usize, u32)],
         want: usize,
     ) -> io::Result<Vec<Vec<u32>>> {
+        let plan = self.plan_draft(requests, want)?;
+        self.run_draft(requests, want, plan)
+    }
+
+    /// **[`Self::draft`]'s plan**: the answers kept drafts give and the passes to run (`drafting`), each drafted seat's
+    /// block mapped. Nothing is drafted while a chained pass is on the card.
+    ///
+    /// # Errors
+    ///
+    /// No drafter attached.
+    pub(crate) fn plan_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+    ) -> io::Result<draft_contexts::DraftPlan> {
         let want = want.clamp(1, BLOCK - 1);
         let Some(drafter) = self.dflash.as_mut() else {
             return Err(refused("no drafter is attached to this Gemma 4 program"));
         };
         // a chained pass on the card has not appended its rows yet: no seat drafts beside it
         if !self.chained.is_empty() {
-            return Ok(vec![Vec::new(); requests.len()]);
+            return Ok(draft_contexts::DraftPlan {
+                answers: vec![Vec::new(); requests.len()],
+                drafting: Vec::new(),
+            });
         }
         drafter.settle();
         let wanted = drafter.contexts.blocks_for_drafts();
         let rings = drafter.contexts.ring_blocks_for_drafts();
         drafter.back_blocks(wanted, rings);
-        let mut plan = {
-            let Gemma4Drafter {
-                contexts,
-                table_buffer,
-                ..
-            } = &mut **drafter;
-            contexts.plan_draft(requests, want, &mut |at, row| table_buffer.write(at, row))
-        };
+        let Gemma4Drafter {
+            contexts,
+            table_buffer,
+            ..
+        } = &mut **drafter;
+        Ok(contexts.plan_draft(requests, want, &mut |at, row| table_buffer.write(at, row)))
+    }
+
+    /// **A rank of a split drafter takes the group's plan** (the drafter split by key heads, every rank drafting the
+    /// same passes in one frame): its own plan for `requests` (its asks noted and its kept drafts taken as the drafter's
+    /// card took them), its passes replaced by `drafting`, the drafter's card's, each seat's block mapped here too.
+    /// Answers the plan and whether every seat of `drafting` stands mapped on this card: where one does not, no rank
+    /// drafts (the group's passes must be one list).
+    ///
+    /// # Errors
+    ///
+    /// No drafter attached.
+    pub(crate) fn adopt_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+        drafting: &[(usize, usize, u32)],
+    ) -> io::Result<(draft_contexts::DraftPlan, bool)> {
+        let mut plan = self.plan_draft(requests, want)?;
+        let drafter = self
+            .dflash
+            .as_mut()
+            .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
+        let Gemma4Drafter {
+            contexts,
+            table_buffer,
+            ..
+        } = &mut **drafter;
+        let mut mapped = self.chained.is_empty() || drafting.is_empty();
+        for &(seat, position, _) in drafting {
+            if !plan.drafting.iter().any(|(held, ..)| *held == seat) {
+                mapped &= contexts
+                    .can_draft_ahead(seat, position, &mut |at, row| table_buffer.write(at, row));
+            }
+        }
+        plan.drafting = drafting.to_vec();
+        Ok((plan, mapped))
+    }
+
+    /// **Runs [`Self::plan_draft`]'s passes** and answers every request: its kept draft, its pass's proposals or none.
+    ///
+    /// # Errors
+    ///
+    /// A pass that failed.
+    pub(crate) fn run_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+        mut plan: draft_contexts::DraftPlan,
+    ) -> io::Result<Vec<Vec<u32>>> {
+        let want = want.clamp(1, BLOCK - 1);
         let drafting = std::mem::take(&mut plan.drafting);
         for pass in drafting.chunks(DRAFT_REQUESTS) {
             let picked = self.draft_pass(pass, want)?;
@@ -2283,10 +2491,26 @@ impl Gemma4Engine {
             .iter()
             .map(|(seat, position, _)| (*seat, *position))
             .collect();
-        self.dflash
-            .as_mut()
-            .ok_or_else(|| refused("the drafter left its program"))?
-            .layers_pass(&placed, want)?;
+        // **a rank's share drafts in a frame of its group** (the drafter split by key heads): every rank meets for the
+        // pass's width, sums its two partials a layer with the others and holds the same residual, so every rank's head
+        // below answers the same picks
+        if self.ranks > 1 {
+            let width = (placed.len() * BLOCK).next_power_of_two().max(BLOCK);
+            let mut frame = self
+                .group
+                .as_mut()
+                .ok_or_else(|| refused(super::RANK_ALONE_REFUSED))?
+                .frame(width, None)?;
+            self.dflash
+                .as_mut()
+                .ok_or_else(|| refused("the drafter left its program"))?
+                .layers_pass_in_group(&placed, want, &mut frame)?;
+        } else {
+            self.dflash
+                .as_mut()
+                .ok_or_else(|| refused("the drafter left its program"))?
+                .layers_pass(&placed, want)?;
+        }
         // the proposal rows through the tied head, an argmax a row
         let read = drafting.len() * want;
         self.tile(hidden_rows, read, hidden)?;
@@ -2326,5 +2550,63 @@ impl Gemma4Engine {
         Ok((0..drafting.len())
             .map(|slot| picked[slot * want..(slot + 1) * want].to_vec())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod rank_share_tests {
+    use super::*;
+
+    /// z-lab's Gemma 4 31B drafter's published shape.
+    fn gemma4_31b() -> DFlashShape {
+        DFlashShape {
+            model_dim: 5376,
+            hidden_dim: 21_504,
+            block_size: 16,
+            mask_token: 4,
+            target_layers: vec![1, 12, 23, 35, 46, 57],
+            layers: 5,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e6,
+            epsilon: 1e-6,
+            conv_group: 0,
+            radius: 2047,
+            vocabulary: 262_144,
+            selector: None,
+            windows: vec![Some(2047), Some(2047), Some(2047), Some(2047), None],
+        }
+    }
+
+    /// **A pair cuts Gemma 4's drafter into the rank programs' geometry, and each rank holds half its contexts** (the
+    /// drafter split by key heads): the pair's rank shape is the rank programs' thirty-two heads over four, computed by
+    /// this module; no other group splits it (four cards would need sixteen heads over two, which no program runs); each
+    /// rank's context pool is half the whole drafter's, to the extents' rounding; the drafter's card's load-time peak is the whole fixed part over
+    /// its share.
+    ///
+    /// **Mutation caught:** a group of four split onto programs it has none of, a rank shape the attention programs do
+    /// not run, a rank's contexts priced whole, or no load-time peak for the whole drafter its card holds until the
+    /// attach.
+    #[test]
+    fn a_pair_splits_gemma4s_drafter_by_key_heads() {
+        let shape = gemma4_31b();
+        let rank = tenta_execution_artifact::dflash_rank_shape(&shape, 2).expect("a pair");
+        assert!(gemma4_rank_geometry(&rank) && computes(&rank));
+        assert!(!gemma4_rank_geometry(&shape) && computes(&shape));
+        let splits = |ranks| crate::plugin::capability::gemma4_dflash_splits(&shape, ranks);
+        assert!(splits(2));
+        assert!(!splits(1) && !splits(4) && !splits(8) && !splits(16));
+        // (half, to the extents' rounding: at most an extent a layer's keys and values)
+        let (halves, whole) = (
+            2 * Gemma4Drafter::context_pool_bytes(&rank),
+            Gemma4Drafter::context_pool_bytes(&shape),
+        );
+        assert!(
+            halves >= whole && halves - whole <= 2 * shape.layers as u64 * DEVICE_GRANULE as u64
+        );
+        let peak = crate::plugin::capability::gemma4_dflash_split_peak(&shape, 8, 256, 2, 262_144)
+            .expect("the peak");
+        assert!(peak > 0);
     }
 }

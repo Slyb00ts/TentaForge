@@ -759,7 +759,9 @@ impl NativePrefillEngine {
                     ));
                 }
                 (
-                    block.layers.len(),
+                    part.engine
+                        .as_ref()
+                        .map_or(block.layers.len(), |engine| engine.exchange_layers()),
                     block.hidden as usize,
                     part.share.as_ref().is_some_and(|share| share.bf16),
                 )
@@ -1101,17 +1103,21 @@ impl NativePrefillEngine {
         // widest kind (each layer cut by its own rule, `gemma4_rank_shape`), one card the layered cut's name
         if let ProgramPart::Gemma4(part) = &self.program {
             return match &part.share {
-                // a rank that caches every key head of the model's widest kind (E2B's one a kind, its query heads shared
-                // over it) holds its attention's cache whole, as the placement answers it (`gemma4_tensor_placement`)
+                // a group cut in sequence slices (E2B's and the 12B's pairs, ADR-0049 amendment of 2026-12-12) holds its
+                // key-head group's heads over one slice of every block, as the placement answers it
+                // (`gemma4_tensor_placement`)
                 Some(share) => match crate::kernels::gemma4::gemma4_rank_shape(
                     &part.metadata.shape,
                     share.rank,
                     share.ranks,
                 ) {
-                    Ok(shape) if shape.kv_heads == part.metadata.shape.kv_heads => {
-                        Err("gemma4-key-heads-replicated")
-                    }
-                    Ok(shape) => Ok((shape.kv_heads, 1)),
+                    Ok(shape) => Ok((
+                        shape.kv_heads,
+                        crate::kernels::gemma4::gemma4_table_block(
+                            &part.metadata.shape,
+                            share.ranks,
+                        ) / super::KV_BLOCK_POSITIONS,
+                    )),
                     Err(_) => Err("gemma4-rank-refused"),
                 },
                 None => Err("gemma4-layers-own-cut"),

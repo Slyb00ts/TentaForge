@@ -923,7 +923,7 @@ pub(crate) enum BlockScaledKernel {
     Deep,
     /// The shared-memory tiled product.
     Tiled,
-    /// The decode product of up to eight tokens: the one with one (`0`) or four (`1`) k-steps in flight.
+    /// The decode product of up to eight tokens: [`DECODE_UNROLLS`]`[i]` k-steps a group.
     Decode(usize),
 }
 
@@ -948,9 +948,21 @@ pub(crate) const fn block_scaled_kernel(k: u32, m: u32, mxfp4: bool) -> BlockSca
     } else if m > 8 && k.is_multiple_of(128) {
         BlockScaledKernel::Tiled
     } else {
-        BlockScaledKernel::Decode(if (k / 64).is_multiple_of(4) { 1 } else { 0 })
+        let steps = k / 64;
+        BlockScaledKernel::Decode(if steps.is_multiple_of(DECODE_UNROLLS[2]) {
+            2
+        } else if steps.is_multiple_of(DECODE_UNROLLS[1]) {
+            1
+        } else {
+            0
+        })
     }
 }
+
+/// The k-steps a group of the block-scaled decode products the engines load (`mxfp4_gemm::nvfp4_w4a4_gemm_tile_major`
+/// and its MXFP4 twin), the largest that divides `k / 64` taken: the same bits at every unroll, twelve read the GB10's
+/// memory 4 to 6 % faster than four at Gemma 4 31B's feed-forward shapes.
+pub(crate) const DECODE_UNROLLS: [u32; 3] = [1, 4, 12];
 
 /// **The launch of `kernel`** over `n` rows of `k` by `m` tokens, `nvfp4` for the NVFP4 products' shared memory.
 ///
@@ -975,7 +987,9 @@ pub(crate) fn block_scaled_launch(
             mxfp4_gemm::launch_config_tiled_deep(k, n, m, nvfp4).map_err(shown)
         }
         BlockScaledKernel::Tiled => mxfp4_gemm::launch_config_tiled(k, n, m).map_err(shown),
-        BlockScaledKernel::Decode(_) => mxfp4_gemm::launch_config(k, n, m).map_err(shown),
+        BlockScaledKernel::Decode(i) => {
+            mxfp4_gemm::launch_config_deep(k, n, m, DECODE_UNROLLS[i]).map_err(shown)
+        }
     }
 }
 
@@ -1051,7 +1065,7 @@ enum Gemm {
     /// the one with one and the one with four k-steps in flight) and, past eight tokens, the shared-memory tiled
     /// product. Every kernel gives the same bits.
     BlockScaled {
-        decode: [Function; 2],
+        decode: [Function; 3],
         tiled: Function,
         /// The tiled product with four stages of dynamic shared memory, from 129 tokens.
         tiled_deep: Function,
@@ -3257,18 +3271,18 @@ impl Engine {
                 ));
             } else if nv {
                 Gemm::BlockScaled {
-                    decode: [
-                        load_kernel(
-                            card,
-                            e(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, 1))?,
-                            &mut keep,
-                        )?,
-                        load_kernel(
-                            card,
-                            e(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, 4))?,
-                            &mut keep,
-                        )?,
-                    ],
+                    decode: DECODE_UNROLLS
+                        .map(|unroll| {
+                            load_kernel(
+                                card,
+                                e(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, unroll))?,
+                                &mut keep,
+                            )
+                        })
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()?
+                        .try_into()
+                        .map_err(|_| EngineError("the decode products".into()))?,
                     tiled: load_kernel(card, e(mxfp4_gemm::nvfp4_w4a4_gemm_tiled(t))?, &mut keep)?,
                     tiled_deep: load_kernel(
                         card,
@@ -3305,18 +3319,18 @@ impl Engine {
                 }
             } else {
                 Gemm::BlockScaled {
-                    decode: [
-                        load_kernel(
-                            card,
-                            e(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, 1))?,
-                            &mut keep,
-                        )?,
-                        load_kernel(
-                            card,
-                            e(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, 4))?,
-                            &mut keep,
-                        )?,
-                    ],
+                    decode: DECODE_UNROLLS
+                        .map(|unroll| {
+                            load_kernel(
+                                card,
+                                e(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, unroll))?,
+                                &mut keep,
+                            )
+                        })
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()?
+                        .try_into()
+                        .map_err(|_| EngineError("the decode products".into()))?,
                     tiled: load_kernel(card, e(mxfp4_gemm::mxfp4_w4a4_gemm_tiled(t))?, &mut keep)?,
                     tiled_deep: load_kernel(
                         card,

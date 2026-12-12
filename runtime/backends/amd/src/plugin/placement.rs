@@ -1052,6 +1052,9 @@ fn gemma4_tensor_placement(
         }
     };
     let mut answer = Vec::with_capacity(ranks);
+    // **a group cut in sequence slices** (ADR-0049 amendment of 2026-12-12, the uniform cut): each card caches its key-head
+    // group's heads over one slice of every block, so a block of the group's pool costs it its row over the slices
+    let slices = tenta_tensor_parallel::residency::layered_slices(facts, ranks);
     for rank in 0..ranks {
         let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
             .map_err(|error| refused(error.to_string()))?;
@@ -1084,7 +1087,8 @@ fn gemma4_tensor_placement(
         // the rank's bytes a block over every row it caches, a row of the model's word
         let cache_bytes_per_block = ((mine.key_bytes_per_block + mine.value_bytes_per_block)
             * mine.cache_layers)
-            .div_ceil(whole.cache_layers.max(1));
+            .div_ceil(whole.cache_layers.max(1))
+            .div_ceil(slices as u64);
         let weight_bytes = model
             .rank_weight_bytes(
                 rank,
@@ -1095,11 +1099,15 @@ fn gemma4_tensor_placement(
         answer.push(Rank {
             struct_size: std::mem::size_of::<Rank>(),
             rank: word(rank)?,
-            layout: Rank::LAYOUT_KEY_HEADS,
+            layout: if slices > 1 {
+                Rank::LAYOUT_GRID
+            } else {
+                Rank::LAYOUT_KEY_HEADS
+            },
             whole_reason: 0,
             cached_key_heads: word(own.kv_heads)?,
-            key_groups: 1,
-            slices: 1,
+            key_groups: if slices > 1 { word(ranks / slices)? } else { 1 },
+            slices: word(slices)?,
             cache_bytes_per_block,
             weight_bytes,
             exchange_bytes: exchange,
@@ -1108,13 +1116,13 @@ fn gemma4_tensor_placement(
             working_budgeted: working.budgeted,
         });
     }
-    // **The ranks' key heads add up to the widest kind's** (the host's rule, `admit_tensor_placement`): every layer is
-    // split by key heads, a layer in sequence slices refused above by the engine's rule (ADR-0049 amendment of
-    // 2026-12-12), so no rank caches a key head another holds
+    // **The ranks' key heads add up to the widest kind's** (the host's rule, `admit_tensor_placement`): no rank caches a
+    // key head another of its slice holds, a sliced group's key-head groups each holding it over their slices
     let cached: u64 = answer
         .iter()
         .map(|rank| u64::from(rank.cached_key_heads))
-        .sum();
+        .sum::<u64>()
+        / slices as u64;
     if cached != repr.kv_heads {
         return Err(refused(format!(
             "a Gemma 4 group of {ranks} caches {cached} key heads of the widest kind over its ranks, not the shape's {} \
@@ -1126,9 +1134,9 @@ fn gemma4_tensor_placement(
 }
 
 /// **Every rank's heads of a Gemma 4 group of `ranks`, by the rule its engine cuts them by**
-/// (`crate::kernels::gemma4::rank_heads_of`, over the facts the placement read off the wire): a layer cut in sequence
-/// slices (E2B's and the 12B's pairs, every three-card group), a share that splits a key head's group over several key
-/// heads (`RANK_UNALIGNED_REFUSED`) or a layer the rule keeps whole is refused by the engine's own sentence.
+/// (`crate::kernels::gemma4::rank_heads_of`, over the facts the placement read off the wire): a group cut in sequence
+/// slices of no power of two or past one merge (every three-card group), a share that splits a key head's group over
+/// several key heads (`RANK_UNALIGNED_REFUSED`) or a layer the rule keeps whole is refused by the engine's own sentence.
 fn admit_gemma4_shares(
     facts: &tenta_tensor_parallel::residency::ShapeFacts,
     ranks: usize,
@@ -3022,9 +3030,10 @@ mod tests {
         // the prompt's delta rule over split bfloat16 halves, ADR-0050 amendment of 2026-12-10, and 64 KiB more for the
         // qwen4exp prompt attention's head-rows program, 2026-12-11, and 64 KiB more for the MLX affine column forms,
         // 2026-12-11, and 256 KiB more for the routed engine's share programs and the column copy, OLMoE's split cache)
-        // and 192 KiB more for Qwen4's tensor group's share programs, ADR-0049 amendment of 2026-12-11
-        assert_eq!((card.bytes, card.allocations), (1_884_528_640, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_897_193_472, 54));
+        // and 192 KiB more for Qwen4's tensor group's share programs, ADR-0049 amendment of 2026-12-11, and 64 KiB more
+        // for a pair rank's share of Gemma 4's DFlash drafter attentions (the drafter split by key heads)
+        assert_eq!((card.bytes, card.allocations), (1_884_594_176, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_897_259_008, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -3378,8 +3387,9 @@ mod tests {
     }
 
     /// **The group placement refuses the Gemma 4 shares a rank's cut refuses, by the engine's sentence** (the review of
-    /// `463f0f7d7`; ADR-0049 amendment of 2026-12-12): E4B's and the 31B's pairs are admitted; E2B's and the 12B's pairs
-    /// and every three-card group have a layer cut in sequence slices and are refused by name.
+    /// `463f0f7d7`; ADR-0049 amendment of 2026-12-12): every pair is admitted (E4B's and the 31B's split by key heads,
+    /// E2B's and the 12B's in two sequence slices); every three-card group is cut in three slices, no power of two, and
+    /// refused by name.
     ///
     /// **Mutation caught:** the placement admitting a group its engine refuses at the load, a sliced layer's key head
     /// replicated, or a pair that splits by key heads refused.
@@ -3411,12 +3421,12 @@ mod tests {
             .collect();
         assert_eq!(
             admitted,
-            [(false, false), (true, false), (false, false), (true, false)]
+            [(true, false), (true, false), (true, false), (true, false)]
         );
     }
 
     /// **A Gemma 4 group's placement is what its ranks' cut holds** (the review of `18e2da1fa`, L2): over every closed
-    /// shape's pair that splits by key heads (E4B's and the 31B's; the others are refused by name), each rank's weight bytes are its window's (`gemma4_rank_window` over the same image's manifest, the
+    /// shape's pair (E4B's and the 31B's split by key heads, E2B's and the 12B's a grid of two slices), each rank's weight bytes are its window's (`gemma4_rank_window` over the same image's manifest, the
     /// bytes `cut_gemma4_ranks` places), its exchange its group state's, its block its own shape's rows stated over the
     /// model's, and its working set the whole program's.
     ///
@@ -3466,16 +3476,8 @@ mod tests {
                 0,
                 None,
             );
-            // a pair with a layer in sequence slices (E2B's, the 12B's) is refused by name until its programs run
-            if facts.layer_kinds.is_some_and(|_| {
-                (0..facts.layers).any(|layer| {
-                    facts.caches(layer) && !facts.of_layer(layer).kv_heads.is_multiple_of(2)
-                })
-            }) {
-                let error = format!("{:?}", answered.expect_err("a sliced pair is refused"));
-                assert!(error.contains("sequence slices"), "{error}");
-                continue;
-            }
+            // a pair cut in sequence slices (E2B's, the 12B's) answers the grid of its slices
+            let slices = tenta_tensor_parallel::residency::layered_slices(&facts, 2);
             let answer = answered.expect("the pair's placement");
             // **an FP8 cache asked of a group is priced as its ranks cut it**: the 31B's pair reads the FP8 cache, a
             // byte an element, half the half-precision block (ADR-0049 amendment of 2026-12-07)
@@ -3514,8 +3516,18 @@ mod tests {
             tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
                 .expect("the host admits the pair's placement");
             assert_eq!(
-                answer[0].layout,
-                tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                (answer[0].layout, answer[0].slices),
+                if slices > 1 {
+                    (
+                        tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_GRID,
+                        2,
+                    )
+                } else {
+                    (
+                        tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                        1,
+                    )
+                },
                 "{} layers",
                 shape.layers
             );
@@ -3538,7 +3550,7 @@ mod tests {
                 let own = crate::kernels::gemma4::gemma4_rank_shape(shape, rank, 2).expect("own");
                 let rows = tenta_pool_runtime::KvRows::of(&own).expect("the rows");
                 // the rank's own block: its rows' keys and values in half precision a block's positions, stated a row
-                // of the model's word (rounded up)
+                // of the model's word (rounded up), over the slices it holds one of
                 assert_eq!(
                     placed.cache_bytes_per_block,
                     (rows
@@ -3546,7 +3558,8 @@ mod tests {
                         .expect("a row's block")
                         * 2
                         * rows.rows() as u64)
-                        .div_ceil(whole.cache_layers),
+                        .div_ceil(whole.cache_layers)
+                        .div_ceil(slices as u64),
                     "{} rank {rank}",
                     shape.layers
                 );
@@ -4244,8 +4257,9 @@ mod tests {
         // hundred and fifty-six since the qwen4exp prompt attention's head-rows program (2026-12-11), a hundred and
         // fifty-seven since the MLX affine column forms (2026-12-11), a hundred and sixty-one since the routed engine's
         // share programs and the column copy (OLMoE's split cache).
-        // And a hundred and sixty-four since Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11).
-        assert_eq!(qwen.bytes, 992_976_896);
+        // And a hundred and sixty-four since Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11),
+        // a hundred and sixty-five since a pair rank's share of Gemma 4's DFlash drafter attentions.
+        assert_eq!(qwen.bytes, 993_042_432);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4261,8 +4275,9 @@ mod tests {
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products, and 64 KiB more for the qwen4exp prompt
         // attention's head-rows program, and 64 KiB more for the MLX affine column forms)
-        // (and 192 KiB more for Qwen4's tensor group's share programs)
-        assert_eq!(one.bytes, 679_182_336);
+        // (and 192 KiB more for Qwen4's tensor group's share programs, and 64 KiB more for a pair rank's share of Gemma 4's
+        // DFlash drafter attentions)
+        assert_eq!(one.bytes, 679_247_872);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4312,8 +4327,9 @@ mod tests {
         // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
         // group 41), and 64 KiB more for the qwen4exp prompt attention's head-rows program (2026-12-11), and 64 KiB
         // more for the MLX affine column forms (2026-12-11).
-        // and 192 KiB more for Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11)
-        assert_eq!(bielik.bytes, 155_955_200);
+        // and 192 KiB more for Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11), and 64 KiB more
+        // for a pair rank's share of Gemma 4's DFlash drafter attentions
+        assert_eq!(bielik.bytes, 156_020_736);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4452,7 +4468,8 @@ mod tests {
         // , and 64 KiB more for the MLX affine column forms (2026-12-11)
         // , and 256 KiB more for the routed engine's share programs and the column copy (OLMoE's split cache)
         // , and 192 KiB more for Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11)
-        assert_eq!(one_chunk, 86_233_088);
+        // , and 64 KiB more for a pair rank's share of Gemma 4's DFlash drafter attentions (the drafter split)
+        assert_eq!(one_chunk, 86_298_624);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4508,8 +4525,9 @@ mod tests {
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
         // chunk (64 KiB more since the qwen4exp prompt attention's head-rows program, and 64 KiB more since the MLX
         // affine column forms).
-        // (and 192 KiB more since Qwen4's tensor group's share programs)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_024_128);
+        // (and 192 KiB more since Qwen4's tensor group's share programs, and 64 KiB more since a pair rank's share of
+        // Gemma 4's DFlash drafter attentions)
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_089_664);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

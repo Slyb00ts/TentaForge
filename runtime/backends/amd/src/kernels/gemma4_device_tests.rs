@@ -4512,3 +4512,417 @@ fn attention_timed(
     runner.flush().expect("ran");
     start.elapsed().as_secs_f64() * 1e3 / repeats as f64
 }
+
+/// **The attention of `rows` over `slices` sequence slices, merged** (ADR-0049 amendment of 2026-12-12): each slice's
+/// program reads its own table of the pool (entry `t` its seat's block `t · slices + c`, the rows a sliced card holds)
+/// into its records, `[run][row][260]`; the dense engine's grid merge folds every slice's records in slice order into
+/// the attended rows. Answers the merged rows and each slice's records.
+#[allow(clippy::too_many_lines)]
+fn sliced_attention_on_card(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    (pool, cards): (&Pool, &PoolCards),
+    slices: usize,
+    queries: &[f32],
+    rows: &[(usize, usize)],
+    (reading, program): (Reading, Option<Gemma4Kernel>),
+) -> (Vec<f32>, Vec<Vec<f32>>) {
+    const RECORD: usize = 260;
+    let q = buffer(context, &floats(queries));
+    let width = reading.heads * reading.head;
+    let runs = width / 256;
+    let wave = rows.len();
+    let tile = buffer(context, &vec![0_u8; wave.next_multiple_of(16) * width * 2]);
+    let arena = reading.place.row as u64 * pool.arena_bytes();
+    let place = PoolPlace {
+        keys: cards.keys.va() + arena,
+        values: cards.values.va() + arena,
+        row_bytes: pool.row as u64 * 2,
+        offset: reading.place.offset as u64,
+        codes: false,
+    };
+    let base = crate::emitter::gemma4_program::tiled_attention(
+        crate::emitter::gemma4_program::TiledShape {
+            heads: reading.heads as u32,
+            key_heads: reading.key_heads as u32,
+            window: reading.window.map(|window| window as u32),
+            row_halves: pool.row as u32,
+        },
+    )
+    .expect("a program reads the shape");
+    // (the one-card program the slices walk as: the shape's, or a decode form of it)
+    let kernel = program
+        .unwrap_or(base)
+        .slice_program()
+        .expect("a slice program of the shape");
+    let entries = pool.entries.div_ceil(slices);
+    let spread = buffer(context, &vec![0_u8; spread_region_bytes(reading) as usize]);
+    let mut records = Vec::with_capacity(slices);
+    let mut buffers = Vec::with_capacity(slices);
+    for slice in 0..slices {
+        // the slice's table: a seat's entry `t` its block `t · slices + slice` of the pool
+        let table: Vec<u8> = (0..pool.table.len() / pool.entries)
+            .flat_map(|seat| {
+                (0..entries).map(move |entry| {
+                    let block = entry * slices + slice;
+                    if block < pool.entries {
+                        pool.table[seat * pool.entries + block]
+                    } else {
+                        u32::MAX
+                    }
+                })
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let table = buffer(context, &table);
+        let out = buffer(context, &floats(&vec![0.5_f32; runs * wave * RECORD]));
+        let places: Vec<(u64, usize)> = rows
+            .iter()
+            .map(|(seat, position)| (table.va() + (seat * entries * 4) as u64, *position))
+            .collect();
+        let segments = super::gemma4::segments_of(&places);
+        let row_bytes = (width * 4) as u64;
+        let block: Vec<u8> = segments
+            .iter()
+            .flat_map(|segment| {
+                TiledAttentionRecord::new(
+                    out.va(),
+                    q.va() + segment.row as u64 * row_bytes,
+                    place,
+                    segment.table,
+                    segment.first,
+                    segment.rows,
+                )
+                .and_then(|record| record.tiling(tile.va(), segment.row))
+                .expect("a record")
+                .bytes()
+            })
+            .collect();
+        let block = buffer(context, &block);
+        let widest = segments
+            .iter()
+            .map(|segment| segment.rows)
+            .max()
+            .unwrap_or(0);
+        let slot = crate::emitter::gemma4_program::tiled_slot_tiles(kernel, widest as u32);
+        run(
+            runner,
+            kernel,
+            tiled_attention_workgroups(
+                kernel,
+                segments.len() as u32,
+                slot,
+                segments.last().map_or(0, |segment| segment.rows) as u32,
+            ),
+            &crate::emitter::gemma4_program::slice_attention_arguments(
+                kernel,
+                (block.va(), spread.va()),
+                slot,
+                (slice as u32, slices as u32, wave as u32),
+            ),
+        );
+        records.push(out.read_f32(0, runs * wave * RECORD).expect("read"));
+        buffers.push((out, table, block));
+    }
+    let merged = buffer(context, &floats(&vec![0.5_f32; wave * width]));
+    let mut arguments = vec![(0, merged.va())];
+    for (slice, (out, ..)) in buffers.iter().enumerate() {
+        arguments.push((8 + 8 * slice, out.va()));
+    }
+    arguments.extend([
+        (0x48, slices as u64),
+        (0x4c, wave as u64),
+        (0x50, runs as u64),
+        (0x54, u64::from(std::f32::consts::LOG2_E.to_bits())),
+    ]);
+    let (merge, block) = dense_entry(&Dispatch {
+        program: Program::AttentionGridMerge,
+        barrier: true,
+        workgroups: (wave * runs) as u32,
+        arguments,
+    })
+    .expect("the merge's entry");
+    run(runner, merge, (wave * runs) as u32, &block);
+    (merged.read_f32(0, wave * width).expect("read"), records)
+}
+
+/// **The host's combine of every slice's records of each row and run** (`partition::combine_slice_records`), in the
+/// merged rows' layout.
+fn combined_on_host(records: &[Vec<f32>], wave: usize, runs: usize) -> Vec<f32> {
+    use tenta_tensor_parallel::partition::{SliceRecord, combine_slice_records};
+    let mut out = vec![0.0_f32; wave * runs * 256];
+    for row in 0..wave {
+        for run in 0..runs {
+            let at = (run * wave + row) * 260;
+            let slices: Vec<SliceRecord> = records
+                .iter()
+                .map(|record| SliceRecord {
+                    accumulator: record[at..at + 256].to_vec(),
+                    maximum: record[at + 256],
+                    total: record[at + 257],
+                })
+                .collect();
+            let combined =
+                combine_slice_records(&slices, std::f32::consts::LOG2_E).expect("combined");
+            out[(row * runs + run) * 256..][..256].copy_from_slice(&combined);
+        }
+    }
+    out
+}
+
+/// **The slice programs and their merge answer the host's combine, the reference, and their own bits alone and in a
+/// batch** (ADR-0049 amendment of 2026-12-12): on E2B's and the 12B's sliding and full layers, over two and four slices
+/// of a pool whose seats' blocks lie shuffled, the merge of every slice's records against the host's combine of the
+/// same records (its exponential and reciprocal the host's: within 2^-20 of the values' largest magnitude, the
+/// differences counted), the merged rows against the `f64` reference within the tiled attention's bound, and each row
+/// alone the bits it has inside the batch.
+///
+/// **Mutation caught.** A slice walking another slice's tiles (its true position from `t · s` without `c`), a window
+/// start counted in positions rather than the slice's tiles, or a record at another run's place moves rows past the
+/// reference's bound.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_slice_programs_merged_answer_the_host_combine_the_reference_and_their_bits_alone() {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    const COMBINE: f64 = 1.0 / (1 << 20) as f64;
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let twelve = tenta_execution_artifact::gemma4_12b_block()
+        .and_then(|block| block.model_shape())
+        .expect("the 12B's shape");
+    let twelve_rows = KvRows::of(&twelve).expect("the 12B's rows");
+    let (e2b, e2b_rows) = layout(E2B.1, E2B.2, E2B.3, E2B.4);
+    for (name, shape, rows, heads, read) in [
+        ("e2b", &e2b, &e2b_rows, 8, &[0_usize, 4, 14, 19][..]),
+        ("12b", &twelve, &twelve_rows, 16, &[0, 5, 46, 47][..]),
+    ] {
+        let pool = Pool::new(rows);
+        let cards = PoolCards::new(&context, &pool);
+        for &layer in read {
+            let kv = shape.layer_kv(layer).expect("an attention layer");
+            let reading = Reading {
+                place: rows.place(layer).expect("a place"),
+                heads,
+                key_heads: kv.widths.kv_elements / kv.widths.head_dim,
+                head: kv.widths.head_dim,
+                window: kv.widths.window,
+            };
+            let width = heads * reading.head;
+            let queries = attention_queries(ATTENTION_ROWS.len(), width, (layer * 13 + 5) as u64);
+            let want = attention_reference(&pool, &queries, &ATTENTION_ROWS, reading);
+            for slices in [2, 4] {
+                let (merged, records) = sliced_attention_on_card(
+                    &context,
+                    &mut runner,
+                    (&pool, &cards),
+                    slices,
+                    &queries,
+                    &ATTENTION_ROWS,
+                    (reading, None),
+                );
+                let host = combined_on_host(&records, ATTENTION_ROWS.len(), width / 256);
+                let largest = host
+                    .iter()
+                    .fold(0.0_f32, |most, value| most.max(value.abs()));
+                let combine_worst = merged
+                    .iter()
+                    .zip(&host)
+                    .map(|(got, want)| f64::from((got - want).abs()))
+                    .fold(0.0_f64, f64::max)
+                    / f64::from(largest);
+                let combine_differing = merged
+                    .iter()
+                    .zip(&host)
+                    .filter(|(got, want)| got.to_bits() != want.to_bits())
+                    .count();
+                let worst = merged
+                    .iter()
+                    .zip(&want)
+                    .map(|(got, want)| (f64::from(*got) - want).abs())
+                    .fold(0.0_f64, f64::max)
+                    / 0.8;
+                let mut alone_differing = 0;
+                for (row, place) in ATTENTION_ROWS.iter().enumerate() {
+                    let (alone, _) = sliced_attention_on_card(
+                        &context,
+                        &mut runner,
+                        (&pool, &cards),
+                        slices,
+                        &queries[row * width..(row + 1) * width],
+                        &[*place],
+                        (reading, None),
+                    );
+                    alone_differing += alone
+                        .iter()
+                        .zip(&merged[row * width..(row + 1) * width])
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                }
+                println!(
+                    "gemma4_sliced_attention {name} layer={layer} head={} window={:?} slices={slices} \
+                     rows={} worst_relative={worst:.3e} combine_relative={combine_worst:.3e} \
+                     combine_differing={combine_differing}/{} alone_against_batch={alone_differing}",
+                    reading.head,
+                    reading.window,
+                    ATTENTION_ROWS.len(),
+                    merged.len()
+                );
+                assert!(
+                    worst <= TOLERANCE,
+                    "{name} layer {layer} slices {slices}: worst {worst:e}"
+                );
+                assert!(
+                    combine_worst <= COMBINE,
+                    "{name} layer {layer} slices {slices}: combine {combine_worst:e}"
+                );
+                assert_eq!(alone_differing, 0, "{name} layer {layer} slices {slices}");
+            }
+        }
+    }
+}
+
+/// **The slices' decode programs answer one row's bits in each form, the reference and their bits alone** (ADR-0049
+/// amendment of 2026-12-12): on E2B's and the 12B's full layers over two and four slices of a pool of 41,600 positions, a
+/// decode word's lone rows of three seats (below the deep walk's depth in the slice's tiles and past it) and a verify
+/// block of seven rows, walked by the per-head form, the head-rows form and the spread form of the deep walk over the
+/// slice's own tiles, beside a short request's block of six rows below sixteen positions (no tile on any slice but the
+/// first, the spread form's every unit with no range there): the three merged answers bit for bit one another, within the tiled bound of the `f64` reference,
+/// within 2^-20 of the host's combine of the same records, and each lone row alone the bits it has in the word.
+///
+/// **Mutation caught.** A head-rows record at its tile's first head's run rather than its row's own, or a slice's deep
+/// walk counting its depth in positions where its tiles are counted, moves rows past the bound or between the forms; a
+/// slice whose units all end where it holds no tile of a row writes no record, and the merge folds what lay there.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_slices_decode_forms_answer_one_rows_bits_the_reference_and_their_bits_alone() {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    const COMBINE: f64 = 1.0 / (1 << 20) as f64;
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (name, heads, row, forms) in [
+        (
+            "e2b",
+            8,
+            512,
+            [
+                Gemma4Kernel::AttentionTiledFullDeep,
+                Gemma4Kernel::AttentionHeadRowsFullDeep,
+                Gemma4Kernel::AttentionHeadRowsSpreadFullDeep,
+            ],
+        ),
+        (
+            "12b",
+            16,
+            2048,
+            [
+                Gemma4Kernel::AttentionTiledFullQ16Kv1Deep,
+                Gemma4Kernel::AttentionHeadRowsFullQ16Kv1Deep,
+                Gemma4Kernel::AttentionHeadRowsSpreadFullQ16Kv1Deep,
+            ],
+        ),
+    ] {
+        let pool = Pool::of_arenas(1, row, 3100, &[130, 316, 2600], 2600);
+        let cards = PoolCards::new(&context, &pool);
+        let reading = Reading {
+            place: RowPlace {
+                row: 0,
+                offset: 0,
+                width: 256,
+            },
+            heads,
+            key_heads: 1,
+            head: 512,
+            window: None,
+        };
+        let width = heads * 512;
+        // (lone decode rows of three seats, a verify block of seven rows of the third, and a short request's block of
+        // six rows below sixteen positions, which every slice past the first holds no tile of: its record there is still
+        // the slice's to write, the empty one)
+        let lone = [(0, 2047), (1, 5000), (2, 41_599)];
+        let rows: Vec<(usize, usize)> = lone
+            .into_iter()
+            .chain((30_000..30_007).map(|position| (2, position)))
+            .chain((10..16).map(|position| (1, position)))
+            .collect();
+        let queries = attention_queries(rows.len(), width, 71);
+        let want = attention_reference(&pool, &queries, &rows, reading);
+        for slices in [2, 4] {
+            let answers: Vec<(Vec<f32>, Vec<Vec<f32>>)> = forms
+                .iter()
+                .map(|&form| {
+                    sliced_attention_on_card(
+                        &context,
+                        &mut runner,
+                        (&pool, &cards),
+                        slices,
+                        &queries,
+                        &rows,
+                        (reading, Some(form)),
+                    )
+                })
+                .collect();
+            let (merged, records) = &answers[0];
+            let forms_differing: Vec<usize> = answers[1..]
+                .iter()
+                .map(|(other, _)| {
+                    other
+                        .iter()
+                        .zip(merged)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count()
+                })
+                .collect();
+            let host = combined_on_host(records, rows.len(), width / 256);
+            let largest = host
+                .iter()
+                .fold(0.0_f32, |most, value| most.max(value.abs()));
+            let combine_worst = merged
+                .iter()
+                .zip(&host)
+                .map(|(got, want)| f64::from((got - want).abs()))
+                .fold(0.0_f64, f64::max)
+                / f64::from(largest);
+            let worst = merged
+                .iter()
+                .zip(&want)
+                .map(|(got, want)| (f64::from(*got) - want).abs())
+                .fold(0.0_f64, f64::max)
+                / 0.8;
+            let mut alone_differing = 0;
+            for (at, place) in lone.iter().enumerate() {
+                for &form in &forms {
+                    let (alone, _) = sliced_attention_on_card(
+                        &context,
+                        &mut runner,
+                        (&pool, &cards),
+                        slices,
+                        &queries[at * width..(at + 1) * width],
+                        &[*place],
+                        (reading, Some(form)),
+                    );
+                    alone_differing += alone
+                        .iter()
+                        .zip(&merged[at * width..(at + 1) * width])
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                }
+            }
+            println!(
+                "gemma4_sliced_decode {name} slices={slices} rows={} worst_relative={worst:.3e} \
+                 combine_relative={combine_worst:.3e} forms_differing={forms_differing:?} \
+                 alone_against_batch={alone_differing}",
+                rows.len()
+            );
+            assert!(
+                worst <= TOLERANCE,
+                "{name} slices {slices}: worst {worst:e}"
+            );
+            assert!(
+                combine_worst <= COMBINE,
+                "{name} slices {slices}: combine {combine_worst:e}"
+            );
+            assert_eq!(forms_differing, vec![0, 0], "{name} slices {slices}");
+            assert_eq!(alone_differing, 0, "{name} slices {slices}");
+        }
+    }
+}

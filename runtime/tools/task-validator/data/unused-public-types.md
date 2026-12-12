@@ -1256,7 +1256,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-cpu-simd` — 9
 - `tenta-device` — 186
 - `tenta-distributed` — 53
-- `tenta-execution-artifact` — 18 (19 until TF-P02-140's Apple GPU slice 2, 2026-12-09: the Stream program's landing tests build a small image of each form from the shared list, `StreamJoins` among its types; 18 until `qwen4-exp` version 3, 2026-12-09: `StreamJoins`, `StreamAffine` and `StreamVectorRead` beside the pair and the form the plans name; 14 until 2026-12-09: the shared tensor list of a qwen4exp GGUF, `StreamTensors`, whose per-part types the class-5 plans name; 15 until TF-P02-140's F2a, 2026-12-08: the NVIDIA `Stream` engine names the GGUF member's stream types; 14 until TF-P02-140's producer road, 2026-12-08: a GGUF member's stream block types)
+- `tenta-execution-artifact` — 19 (18 until the AMD drafter split by key heads, 2026-12-12: `DFlashRankShare`, a rank's share the plugin reads through `dflash_rank_shares`; 19 until TF-P02-140's Apple GPU slice 2, 2026-12-09: the Stream program's landing tests build a small image of each form from the shared list, `StreamJoins` among its types; 18 until `qwen4-exp` version 3, 2026-12-09: `StreamJoins`, `StreamAffine` and `StreamVectorRead` beside the pair and the form the plans name; 14 until 2026-12-09: the shared tensor list of a qwen4exp GGUF, `StreamTensors`, whose per-part types the class-5 plans name; 15 until TF-P02-140's F2a, 2026-12-08: the NVIDIA `Stream` engine names the GGUF member's stream types; 14 until TF-P02-140's producer road, 2026-12-08: a GGUF member's stream block types)
 - `tenta-executor` — 75
 - `tenta-fetch` — 6
 - `tenta-graph` — 1

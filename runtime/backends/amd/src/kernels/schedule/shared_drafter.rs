@@ -579,7 +579,7 @@ impl ScheduleEngine {
             .iter()
             .map(|(seat, position, _)| (*seat, *position))
             .collect();
-        plan.extend(drafter.draft_layers_plan(&placed, want)?);
+        plan.extend(drafter.draft_layers_plan(&placed, want, None)?.0);
         let scanned = drafting.len() * want;
         plan.extend(drafter.proposals_plan(scanned, |logits, tile, rows| {
             pass_width_admitted(rows)?;

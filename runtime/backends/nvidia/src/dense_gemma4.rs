@@ -67,8 +67,8 @@ use crate::emitter::kernels::{
 };
 use crate::engine::pass_attention::{PassAttention, QuantisedRows, WindowedPlace};
 use crate::engine::{
-    BlockScaledKernel, CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode,
-    block_scaled_kernel, block_scaled_launch, e, f, fail, flash_decode_allocation,
+    BlockScaledKernel, CUDA_POOL_BLOCK_POSITIONS, DECODE_UNROLLS, EngineError, EngineLimits,
+    FlashDecode, block_scaled_kernel, block_scaled_launch, e, f, fail, flash_decode_allocation,
     flash_decode_bytes, flash_decode_plan, held, load_kernel, target_of, unserved_attention,
 };
 use crate::kernel::LaunchConfig;
@@ -230,7 +230,7 @@ struct Gemma4Kernels {
 /// **The block-scaled MXFP4 products** the mixed engine's MXFP4 matrices run (`engine::block_scaled_kernel` picks one a
 /// pass), each the same bits for a row.
 struct Mxfp4Kernels {
-    decode: [Function; 2],
+    decode: [Function; 3],
     tiled: Function,
     deep: Function,
     wide: Function,
@@ -260,7 +260,7 @@ impl Mxfp4Kernels {
 /// kernels, and the 128-token pipelined tile where `engine::nvfp4_pipelined_for` names it), each the same bits for a row
 /// (`tests/nvfp4_gemm_identity.rs`), and the quantiser of their activations under a release's global scale.
 struct Nvfp4Kernels {
-    decode: [Function; 2],
+    decode: [Function; 3],
     tiled: Function,
     deep: Function,
     wide: Function,
@@ -3818,8 +3818,9 @@ impl Gemma4Kernels {
         let mxfp4 = if blocks == ActivationBlocks::Mxfp4 {
             Some(Mxfp4Kernels {
                 decode: [
-                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, 1))?,
-                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, 4))?,
+                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[0]))?,
+                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[1]))?,
+                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[2]))?,
                 ],
                 tiled: load(mxfp4_gemm::mxfp4_w4a4_gemm_tiled(t))?,
                 deep: load(mxfp4_gemm::mxfp4_w4a4_gemm_tiled_deep(t))?,
@@ -3842,8 +3843,9 @@ impl Gemma4Kernels {
             let (tokens, stages, row_tiles) = crate::engine::NVFP4_PIPELINED;
             Some(Nvfp4Kernels {
                 decode: [
-                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, 1))?,
-                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, 4))?,
+                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[0]))?,
+                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[1]))?,
+                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[2]))?,
                 ],
                 tiled: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled(t))?,
                 deep: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_deep(t))?,

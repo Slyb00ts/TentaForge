@@ -778,6 +778,13 @@ impl SeatLanes {
         Ok(())
     }
 
+    /// **The positions a block of the table holds** (the block the lanes were cut with): sixteen, or a sliced group's
+    /// `16 · s` (ADR-0049 amendment of 2026-12-12).
+    #[must_use]
+    pub const fn block_positions(&self) -> usize {
+        self.block
+    }
+
     /// **Maps a seat's every lane through `positions`**, answering each lane's row (in lane order) to send
     /// (`BlockTable::map_and_rows`: a lane refused cuts every lane before it back to what it held and the high-water
     /// mark back, so a refusal maps nothing; the free list keeps the same blocks in another order, which no take sees).

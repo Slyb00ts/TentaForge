@@ -902,17 +902,16 @@ mod tests {
     }
 
     /// **A group's seats are counted in its rank's lanes, by the shared rule's cut** (the review of 57839e55d, its High;
-    /// ADR-0049 amendment of 2026-12-12): a pair whose layer is cut in sequence slices (E2B's one key head a kind, the
-    /// 12B's one full key head) is refused by the rule's own word, so no seat is counted for a road no engine runs; the
-    /// pairs that split every layer by key heads (E4B's, the 31B's) lay their ranks' pools out by the model's lanes (eleven
-    /// for the 31B, seven for E4B, their rows halved alike); a shape of one width is its own. The 12B's rank lanes, which
-    /// the model's would over-count, return with the slice programs.
+    /// ADR-0049 amendment of 2026-12-12): a pair that cuts every layer in sequence slices (E2B's one key head a kind, the
+    /// 12B's one full key head) holds every key head over its every second block, so its rank's lanes are one card's (the
+    /// table's block is twice as wide, `table_block_positions`); the pairs that split every layer by key heads (E4B's, the
+    /// 31B's) lay their ranks' pools out by the model's lanes (eleven for the 31B, seven for E4B, their rows halved
+    /// alike); a shape of one width is its own.
     ///
-    /// **Mutation caught:** the rule cut for one card (the 31B or a shape of one width changed), or a sliced pair counted
-    /// as if its key head were replicated.
+    /// **Mutation caught:** the rule cut for one card (the 31B or a shape of one width changed), or a sliced pair's rank
+    /// counted with a share of its key heads.
     #[test]
     fn a_groups_seats_are_counted_in_its_ranks_lanes() {
-        use tenta_tensor_parallel::residency::RankCutRefusal;
         let shapes: Vec<_> = tenta_execution_artifact::gemma4_text_shapes()
             .expect("the closed shapes")
             .into_iter()
@@ -924,9 +923,10 @@ mod tests {
                 .expect("a rank's cut")
                 .expect("its rows")
         };
+        // (a pair that cuts every layer in sequence slices caches every key head on each rank over its every second
+        // block: its rank's rows, and so its lanes, are one card's; its table's block is twice as wide)
         for sliced in [e2b, twelve] {
-            assert_eq!(rank_lanes(&sliced, 2), Err(RankCutRefusal::SequenceSlices));
-            assert!(rank_lanes(&sliced, 1).is_ok());
+            assert_eq!(lanes(sliced, 2), lanes(sliced, 1));
         }
         assert_eq!(lanes(thirty_one, 2), lanes(thirty_one, 1));
         assert_eq!(lanes(thirty_one, 2).lanes().len(), 11);

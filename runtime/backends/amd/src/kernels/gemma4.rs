@@ -45,9 +45,9 @@ use crate::emitter::gemma4_program::{
     Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
-    TiledShape, attention_for_wave, decode_region_bytes, gemma4_row_entry,
-    gemma4_spread_region_bytes, tiled_attention, tiled_attention_arguments,
-    tiled_attention_workgroups, tiled_slot_tiles,
+    TiledShape, attention_for_wave, decode_region_bytes, gemma4_row_entry, gemma4_slice_row_entry,
+    gemma4_spread_region_bytes, slice_attention_arguments, tiled_attention,
+    tiled_attention_arguments, tiled_attention_workgroups, tiled_slot_tiles,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -87,7 +87,9 @@ use tenta_schedule::rotary::{
     PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
 };
 use tenta_schedule::shared_kv::{RowsRead, rows_read, skip_from};
-use tenta_tensor_parallel::partition::{AttentionShare, feed_forward_shares, pair_runs_today};
+use tenta_tensor_parallel::partition::{
+    AttentionPlace, AttentionShare, feed_forward_shares, pair_runs_today,
+};
 use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine};
 
 /// Rows one prompt wave carries, as the dense engine's `CHUNK_TOKENS` (a served chunk of 256 tokens is one wave); the
@@ -356,6 +358,10 @@ struct Layer {
     /// (the 12B and the 31B).
     per_layer_input: Option<(Plane, Plane, u64)>,
     feed_forward: usize,
+    /// **The runs of 256 attended columns each card of a sliced group projects** (ADR-0049 amendment of 2026-12-12), in
+    /// slice order: the records' runs this card sends each peer and merges its own; `None` for a layer that is not cut
+    /// in sequence slices.
+    slice_runs: Option<Vec<std::ops::Range<usize>>>,
     attention_norm: u64,
     query_norm: u64,
     post_attention_norm: u64,
@@ -573,14 +579,12 @@ pub(crate) struct Gemma4Run<'a> {
 }
 
 impl Gemma4Run<'_> {
-    /// **The bytes of lane `lane`'s table row this run reads**: one `u32` block number a mapped block (at least one),
+    /// **The bytes of lane `lane`'s table row this run reads**: one `u32` block number a mapped block of `block`
+    /// positions (at least one),
     /// from its table. Two runs whose ranges of one lane overlap would write one block twice, whether they name one
     /// address or not.
-    fn table_entries(&self, lane: usize) -> (u64, u64) {
-        let blocks = self
-            .mapped
-            .div_ceil(super::chunk::KV_BLOCK_POSITIONS)
-            .max(1) as u64;
+    fn table_entries(&self, lane: usize, block: usize) -> (u64, u64) {
+        let blocks = self.mapped.div_ceil(block).max(1) as u64;
         let table = self.tables.get(lane).copied().unwrap_or(0);
         (table, table.saturating_add(blocks * 4))
     }
@@ -1070,6 +1074,11 @@ pub(crate) struct Gemma4Engine {
     layer_rows: Option<(NativeContext, Option<LayerRows>)>,
     /// **The cards of the group this engine is a rank of** (one for a whole card): a rank's every step is the group's.
     ranks: usize,
+    /// **This card's sequence slice and its group's slices** (ADR-0049 amendment of 2026-12-12), `None` on a card that
+    /// holds every position of its cache.
+    slicing: Option<(usize, usize)>,
+    /// The first rank of this card's key-head group (its slices' cards, in slice order).
+    slice_first: usize,
     /// **The group's exchange state, lent for a step** (ADR-0049 amendment of 2026-12-06): the dense engine's
     /// [`TensorState`] of this card, which its program hands the engine before a rank's step and takes back after it;
     /// each wave asks it for its frame ([`TensorState::frame`]).
@@ -2067,14 +2076,141 @@ pub(crate) fn rank_heads_of(
     rank: usize,
     ranks: usize,
 ) -> io::Result<Vec<AttentionShare>> {
-    // the one rule both backends and the host's placement cut a rank by (`residency::layered_rank_heads`): a layer cut
-    // in sequence slices is refused by name there until this engine runs its slice programs and their combine
+    // the one rule both backends and the host's placement cut a rank by (`residency::layered_rank_heads`); a group cut
+    // in sequence slices runs the slice programs, in a power of two of slices one merge folds (each layer's program is
+    // asked at the load, `Gemma4Engine::new`)
+    let slices = tenta_tensor_parallel::residency::layered_slices(facts, ranks);
+    if slices > 1 && (!slices.is_power_of_two() || slices > GEMMA4_MOST_SLICES) {
+        return Err(refused(
+            tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED,
+        ));
+    }
     tenta_tensor_parallel::residency::layered_rank_heads(facts, rank, ranks).map_err(|error| {
         match error {
             tenta_tensor_parallel::residency::RankCutRefusal::PastGroup => invalid(error.reason()),
             _ => refused(error.reason()),
         }
     })
+}
+
+/// **Rank `rank`'s place in every layer of `shape` in a group of `ranks`** (`residency::layered_rank_places`, the rule
+/// [`gemma4_rank_heads`] reads): its query and key heads, the query heads whose output columns it projects and its
+/// sequence slice.
+///
+/// # Errors
+///
+/// What [`gemma4_rank_heads`] refuses.
+pub(crate) fn gemma4_rank_places(
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<Vec<AttentionPlace>> {
+    let facts = gemma4_facts(shape);
+    rank_heads_of(&facts, rank, ranks)?;
+    tenta_tensor_parallel::residency::layered_rank_places(&facts, rank, ranks)
+        .map_err(|error| refused(error.reason()))
+}
+
+/// **The positions a block of a group's table holds** (ADR-0049 amendment of 2026-12-12, decision 6): sixteen, or
+/// `16 · s` where the group cuts every layer in `s` sequence slices.
+pub(crate) fn gemma4_table_block(shape: &ModelShape, ranks: usize) -> usize {
+    tenta_tensor_parallel::residency::layered_block_positions(&gemma4_facts(shape), ranks)
+}
+
+/// **A sliced group's pool geometry** (ADR-0049 amendment of 2026-12-12, decision 6): `regions` regions of the served
+/// window's `positions` in whole table blocks of `table_block` positions, a position `1/s` of a pool row of
+/// `row_elements`, so a block's bytes are the sixteen rows the card holds of it and the table counts the table's blocks.
+///
+/// # Errors
+///
+/// A row the slices do not divide, or a geometry the cache refuses.
+pub(crate) fn gemma4_sliced_geometry(
+    regions: usize,
+    positions: usize,
+    row_elements: usize,
+    table_block: usize,
+) -> io::Result<tenta_cache::CacheGeometry> {
+    let slices = table_block / super::chunk::KV_BLOCK_POSITIONS;
+    if slices == 0 || !row_elements.is_multiple_of(slices) {
+        return Err(invalid("a sliced Gemma 4 row its slices do not divide"));
+    }
+    let blocks = positions.div_ceil(table_block).max(1);
+    tenta_cache::CacheGeometry::new(
+        blocks * table_block,
+        regions.max(1),
+        row_elements / slices,
+        table_block,
+    )
+    .map_err(io::Error::other)
+}
+
+/// **The slices most a sliced group's programs run** (the merge's sources, the slice program's shift).
+const GEMMA4_MOST_SLICES: usize = 8;
+
+/// **A card's sequence slice and its group's slices** over its `places` (ADR-0049 amendment of 2026-12-12): `None`
+/// where no layer is sliced.
+///
+/// # Errors
+///
+/// [`tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED`] for layers sliced unlike one another, sliced in no
+/// power of two, or past [`GEMMA4_MOST_SLICES`].
+fn gemma4_slicing(places: &[AttentionPlace]) -> io::Result<Option<(usize, usize)>> {
+    let Some(first) = places.first().filter(|place| place.sliced()) else {
+        if places.iter().any(AttentionPlace::sliced) {
+            return Err(refused(
+                tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED,
+            ));
+        }
+        return Ok(None);
+    };
+    let (slice, slices) = (first.slice, first.slices);
+    if !slices.is_power_of_two()
+        || slices > GEMMA4_MOST_SLICES
+        || places
+            .iter()
+            .any(|place| (place.slice, place.slices) != (slice, slices))
+    {
+        return Err(refused(
+            tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED,
+        ));
+    }
+    Ok(Some((slice, slices)))
+}
+
+/// **The runs of 256 attended columns each card of layer `index`'s key-head group projects**, in slice order: its
+/// output heads' columns over 256 (a head of 512 two runs).
+///
+/// # Errors
+///
+/// A group of other places than its first card's, or output columns that are not whole runs.
+fn slice_runs_of(
+    shape: &ModelShape,
+    (index, ranks): (usize, usize),
+    group: std::ops::Range<usize>,
+    head: usize,
+) -> io::Result<Vec<std::ops::Range<usize>>> {
+    let facts = gemma4_facts(shape);
+    let places: Vec<AttentionPlace> = group
+        .map(|rank| {
+            tenta_tensor_parallel::residency::layered_rank_places(&facts, rank, ranks)
+                .map_err(|error| refused(error.reason()))
+                .and_then(|places| {
+                    places
+                        .into_iter()
+                        .nth(index)
+                        .ok_or_else(|| invalid("a Gemma 4 layer past the rank's places"))
+                })
+        })
+        .collect::<io::Result<_>>()?;
+    if places.is_empty() || !head.is_multiple_of(256) {
+        return Err(invalid(
+            "a sliced Gemma 4 layer whose output columns are not whole runs",
+        ));
+    }
+    Ok(places
+        .iter()
+        .map(|place| place.output.start * head / 256..place.output.end * head / 256)
+        .collect())
 }
 
 /// **Rank `rank`'s shape in a group of `ranks`** ([`gemma4_rank_heads`]): its share's query heads and, each attention
@@ -2296,7 +2432,7 @@ fn layer_planes(
     sources: &Sources<'_>,
     whole: &Gemma4Metadata,
     index: usize,
-    heads: &AttentionShare,
+    heads: &AttentionPlace,
     share: Option<&Gemma4Share>,
 ) -> io::Result<LayerPlanes> {
     let count = |value: u32| value as usize;
@@ -2375,7 +2511,7 @@ fn layer_planes(
         query,
         output: held_columns(
             sources.matrix(&name("attn_output.weight"), Q4_0_SOURCE, hidden, queries)?,
-            query_rows,
+            heads.output.start * head..heads.output.end * head,
             share,
         )?,
         gate,
@@ -2539,6 +2675,16 @@ impl Gemma4Engine {
         let heads = gemma4_rank_heads(&metadata.shape, rank, ranks)?;
         let rank_shape = gemma4_rank_shape(&metadata.shape, rank, ranks)?;
         let rank_block = rank_block(whole, &heads)?;
+        // **a group whose cards hold slices of every layer's positions** (ADR-0049 amendment of 2026-12-12): one slice of
+        // one count a card in every layer (the uniform cut), the slice programs over halves alone
+        let places = gemma4_rank_places(&metadata.shape, rank, ranks)?;
+        let slicing = gemma4_slicing(&places)?;
+        if slicing.is_some() && fp8_prompt {
+            return Err(refused(format!(
+                "{} (the FP8 prompt products)",
+                tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED
+            )));
+        }
         let block = &rank_block;
         if share.is_some() && weights.table.is_some() {
             return Err(refused(
@@ -2573,7 +2719,7 @@ impl Gemma4Engine {
             let name = |suffix: &str| format!("blk.{index}.{suffix}");
             let head = count(row.head_width);
             // (every plane the layer's products read, cut to the rank's share where it is one)
-            let planes = layer_planes(&sources, whole, index, &heads[index], share)?;
+            let planes = layer_planes(&sources, whole, index, &places[index], share)?;
             let feed_forward = planes.gate.rows;
             let sliding = row.attention != GEMMA4_FULL_ATTENTION;
             if sliding {
@@ -2613,6 +2759,24 @@ impl Gemma4Engine {
             // the layer's program: its heads, its kind's window and the pool's row, known here rather than at a step
             let attention = layer_attention(block, row, rows.row_elements())
                 .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;
+            // (a sliced layer runs its one-card program's slice program, and sends each card the runs it projects)
+            let (attention, slice_runs) = match slicing {
+                None => (attention, None),
+                Some(_) => {
+                    let sliced = attention.slice_program().ok_or_else(|| {
+                        refused(tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED)
+                    })?;
+                    (
+                        sliced,
+                        Some(slice_runs_of(
+                            &metadata.shape,
+                            (index, ranks),
+                            places[index].group.clone(),
+                            head,
+                        )?),
+                    )
+                }
+            };
             let per_layer_input = match planes.per_layer_input {
                 None => None,
                 Some((input_gate, projection)) => Some((
@@ -2648,6 +2812,7 @@ impl Gemma4Engine {
                 down: planes.down,
                 per_layer_input,
                 feed_forward,
+                slice_runs,
                 attention_norm: sources.vector(&name("attn_norm.weight"), hidden)?,
                 query_norm: sources.vector(&name("attn_q_norm.weight"), head)?,
                 post_attention_norm: sources.vector(&name("post_attention_norm.weight"), hidden)?,
@@ -2761,6 +2926,20 @@ impl Gemma4Engine {
             context,
             cut_rows_bytes(&figures, all * per_layer, wave_rows),
         )?;
+        // (a sliced layer's records of a wave lie in the gate's buffer: every run of its heads, a wave's rows each)
+        if slicing.is_some()
+            && layers.iter().any(|layer| {
+                layer.query_heads * layer.head / 256
+                    * GEMMA4_WAVE_ROWS
+                    * super::schedule::GRID_RECORD_BYTES
+                    > scratch.gate.size()
+            })
+        {
+            return Err(refused(format!(
+                "{} (a layer's records past the gate's buffer)",
+                tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED
+            )));
+        }
         let positions = angle_positions(window)?;
         let angles = angle_tables(context, positions, &sliding_frequencies, &full_frequencies)?;
         let mut records = MemoryBuffer::allocate(
@@ -2841,6 +3020,8 @@ impl Gemma4Engine {
             layer_rows: tenta_execution_artifact::gemma4_layers::on()
                 .then(|| (context.clone(), None)),
             ranks,
+            slicing,
+            slice_first: rank - slicing.map_or(0, |(slice, _)| slice),
             group: None,
             frame: None,
             fp8_prompt,
@@ -3038,6 +3219,17 @@ impl Gemma4Engine {
         self.layers.len()
     }
 
+    /// **The layers of exchanges the group's bank holds for this program**: two a layer, and where its layers are cut in
+    /// sequence slices one more each (the records' exchange `2L + l`) and the parity's pad (`3L`), as whole layers.
+    pub(crate) fn exchange_layers(&self) -> usize {
+        let layers = self.layers.len();
+        if self.slicing.is_some() {
+            layers + (layers + 1).div_ceil(2)
+        } else {
+            layers
+        }
+    }
+
     fn scratch(
         context: &NativeContext,
         figures: &Figures,
@@ -3151,6 +3343,9 @@ impl Gemma4Engine {
             ));
         }
         let lanes = self.lanes.lanes().len();
+        // (a table block holds sixteen positions a slice)
+        let table_block =
+            super::chunk::KV_BLOCK_POSITIONS * self.slicing.map_or(1, |(_, slices)| slices);
         for (index, run) in runs.iter().enumerate() {
             if run.tables.len() != lanes {
                 return Err(refused(
@@ -3158,9 +3353,9 @@ impl Gemma4Engine {
                 ));
             }
             if (0..lanes).any(|lane| {
-                let (start, end) = run.table_entries(lane);
+                let (start, end) = run.table_entries(lane, table_block);
                 runs[..index].iter().any(|earlier| {
-                    let (earlier_start, earlier_end) = earlier.table_entries(lane);
+                    let (earlier_start, earlier_end) = earlier.table_entries(lane, table_block);
                     earlier_start < end && start < earlier_end
                 })
             }) {
@@ -3711,6 +3906,7 @@ impl Gemma4Engine {
         rows: &[(usize, usize)],
         half: usize,
     ) -> io::Result<Vec<Vec<TiledRows>>> {
+        let slicing = self.slicing;
         (0..self.lanes.lanes().len())
             .map(|lane| {
                 let places: Vec<(u64, usize)> = rows
@@ -3718,9 +3914,17 @@ impl Gemma4Engine {
                     .map(|(run, position)| (runs[*run].tables[lane], *position))
                     .collect();
                 if !places.is_empty() {
+                    // (a sliced card writes only its own slice's rows into its pool, each at its row among them)
                     let entries: Vec<u8> = places
                         .iter()
-                        .flat_map(|(table, position)| gemma4_row_entry(*table, *position as u32))
+                        .flat_map(|(table, position)| match slicing {
+                            None => gemma4_row_entry(*table, *position as u32),
+                            Some((slice, slices)) => gemma4_slice_row_entry(
+                                *table,
+                                *position as u32,
+                                (slice as u32, slices as u32),
+                            ),
+                        })
                         .collect();
                     let at = self.row_table_at(half, lane);
                     self.scratch.row_table.write(at, &entries)?;
@@ -3771,6 +3975,65 @@ impl Gemma4Engine {
         let reduced = frame.all_reduce(self, &mut Vec::new(), (exchange, parity), output, rows);
         self.frame = Some(frame);
         reduced
+    }
+
+    /// **A sliced layer's merge** (ADR-0049 amendment of 2026-12-12): this card's `records` (`[run][row][260]`, `rows`
+    /// rows a run) of each peer's runs copied into that peer's slot, exchange `exchange` cut, then every slice's records
+    /// of this card's runs folded in slice order into `attended` (`[row][run][256]` over this card's runs), the dense
+    /// engine's grid merge over the prompt program's natural maxima.
+    fn merge_slices(
+        &mut self,
+        exchange: usize,
+        (records, attended): (u64, u64),
+        (slice, runs): (usize, &[std::ops::Range<usize>]),
+        rows: usize,
+    ) -> io::Result<()> {
+        let Some(mut frame) = self.frame.take() else {
+            return Err(refused(
+                "a sliced Gemma 4 layer's merge outside a group's wave",
+            ));
+        };
+        let first_rank = self.slice_first;
+        let record_rows = (rows * super::schedule::GRID_RECORD_BYTES) as u64;
+        let at = |run: &std::ops::Range<usize>| records + run.start as u64 * record_rows;
+        let sends: Vec<(usize, u64, usize)> = runs
+            .iter()
+            .enumerate()
+            .filter(|(peer, run)| *peer != slice && !run.is_empty())
+            .map(|(peer, run)| {
+                (
+                    first_rank + peer,
+                    at(run),
+                    run.len() * rows * super::schedule::GRID_RECORD_BYTES,
+                )
+            })
+            .collect();
+        let own = &runs[slice];
+        let merged = frame.merge_slices(self, exchange, &sends, |map, parity| {
+            let mut arguments = vec![(0, attended)];
+            for (peer, run) in runs.iter().enumerate() {
+                let source = if peer == slice {
+                    at(run)
+                } else {
+                    map.slot_from[first_rank + peer][parity]
+                };
+                arguments.push((8 + 8 * peer, source));
+            }
+            arguments.extend([
+                (0x48, runs.len() as u64),
+                (0x4c, rows as u64),
+                (0x50, own.len() as u64),
+                (0x54, u64::from(std::f32::consts::LOG2_E.to_bits())),
+            ]);
+            Dispatch {
+                program: Program::AttentionGridMerge,
+                barrier: true,
+                workgroups: (rows * own.len()) as u32,
+                arguments,
+            }
+        });
+        self.frame = Some(frame);
+        merged
     }
 
     /// **Where a split product writes**: a rank's partial, which [`Self::all_reduce`] sums into `output`; `output` on a
@@ -4815,6 +5078,11 @@ impl Gemma4Engine {
             // a chained pass is submitted by its caller, and its picks are read at its collect
             // ([`Self::complete_chained`]); a rank's last segment is marked in its lane, gated on the last exchange
             if let Some(mut frame) = self.frame.take() {
+                // (a sliced layer's merge cuts one exchange more: a pass of an odd count of them cuts an empty one at
+                // `3L`, the bank's last)
+                if self.slicing.is_some() {
+                    frame.even_cuts(self, 3 * self.layers.len())?;
+                }
                 frame.finish_chained(self, &[])?;
             }
             return Ok(Vec::new());
@@ -4907,6 +5175,17 @@ impl Gemma4Engine {
             .then_some(slot);
         let (kv_heads, values_from_keys, attention) =
             (layer.kv_heads, layer.values_from_keys, layer.attention);
+        // **a sliced layer's records** (ADR-0049 amendment of 2026-12-12): its slice's unnormalized accumulator, maximum
+        // and total of every row and run, in the gate's buffer (free until the feed-forward the merge comes before);
+        // one piece of at most a wave's rows, its records' rows
+        let slice_runs = layer.slice_runs.clone();
+        let slicing = self.slicing.filter(|_| slice_runs.is_some());
+        if slicing.is_some() && rows > GEMMA4_WAVE_ROWS {
+            return Err(refused(format!(
+                "{} (a wave of {rows} rows past one piece)",
+                tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED
+            )));
+        }
         let (query, key_value, output) = (layer.query, layer.key_value, layer.output);
         let (gate, up, down, per_layer_input) =
             (layer.gate, layer.up, layer.down, layer.per_layer_input);
@@ -5046,7 +5325,11 @@ impl Gemma4Engine {
             for segment in &segments {
                 let at = segment.row as u64 * row_bytes;
                 let record = TiledAttentionRecord::new(
-                    attended + at,
+                    if slicing.is_some() {
+                        gate_out
+                    } else {
+                        attended + at
+                    },
                     qn + at,
                     pool_place,
                     segment.table,
@@ -5077,35 +5360,80 @@ impl Gemma4Engine {
                 .max()
                 .unwrap_or(0);
             // (a prompt wave of the FP8 prompt mode: the shared walk on the eight-bit products, as its products)
-            let attention = attention_for_wave(
-                attention,
-                widest,
-                (segments.len(), deepest),
-                (self.fp8_tokens(rows).is_some(), self.prompt_word),
-            );
+            // (a sliced group's wave: the one-card choice over the slice programs, a decode or verify word's full layers
+            // the deep walk's head-rows forms over the slice's own tiles, each the same bits)
+            let attention = match attention.slice_base() {
+                Some(base) => attention_for_wave(
+                    base,
+                    widest,
+                    (segments.len(), deepest),
+                    (false, self.prompt_word),
+                )
+                .slice_program()
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "a sliced group's wave chose a program no slice program is written for",
+                    )
+                })?,
+                None => attention_for_wave(
+                    attention,
+                    widest,
+                    (segments.len(), deepest),
+                    (self.fp8_tokens(rows).is_some(), self.prompt_word),
+                ),
+            };
             let slot_tiles = tiled_slot_tiles(attention, widest as u32);
             let records = self.records.va() + records_at as u64;
             // (it reads its records, the normed queries (and the normed keys and values beside them), the row tables and
             // the pool through them, and the spread region; it writes the attended rows, their tile and the spread region)
+            // (a slice program writes its records in the gate's buffer instead)
             self.state_next(
                 &Addresses {
                     reads: vec![records, qn, kn, vn, piece_table, self.spread.va()],
-                    writes: vec![attended, piece_tile, self.spread.va()],
+                    writes: if slicing.is_some() {
+                        vec![gate_out, self.spread.va()]
+                    } else {
+                        vec![attended, piece_tile, self.spread.va()]
+                    },
                     pool: false,
                 },
                 true,
             );
             // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
+            // (a slice program's three words past them: the card's slice, the group's slices and the wave's rows)
+            let arguments = match slicing {
+                None => tiled_attention_arguments(attention, records, self.spread.va(), slot_tiles)
+                    .to_vec(),
+                Some((slice, slices)) => slice_attention_arguments(
+                    attention,
+                    (records, self.spread.va()),
+                    slot_tiles,
+                    (slice as u32, slices as u32, count as u32),
+                )
+                .to_vec(),
+            };
             self.runner.push_loading(
                 attention,
                 tiled_attention_workgroups(attention, seats, slot_tiles, last_rows),
-                &tiled_attention_arguments(attention, records, self.spread.va(), slot_tiles),
+                &arguments,
                 load,
             )?;
         }
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile); a rank's O · a is its heads' partial, summed
         // over the group (exchange 2l) before the norm reads it
         self.tile_at = second_tile;
+        if let (Some((slice, _)), Some(runs)) = (slicing, slice_runs.as_ref()) {
+            // **every slice's records of this card's runs merged in slice order** (the host's combine,
+            // `partition::combine_slice_records`), after each card has sent every peer the runs it projects (exchange
+            // `2L + l`); the merged rows are this card's attended columns, its output product's tile
+            self.merge_slices(
+                2 * self.layers.len() + ordinal,
+                (gate_out, attended),
+                (slice, runs),
+                rows,
+            )?;
+            self.tile(attended, rows, runs[slice].len() * 256)?;
+        }
         let partial = self.partial_or(projected);
         self.product(output, partial, rows)?;
         self.all_reduce(2 * ordinal, projected, rows)?;
@@ -5459,9 +5787,9 @@ pub(crate) mod rank_tests {
     /// (ADR-0049 amendments of 2026-12-06 and 2026-12-12): over every closed Gemma 4 shape and groups of two and three,
     /// each owning layer's key heads on each rank are `layer_cache_key_heads`' (the pool the host prices), every rank's
     /// query heads one count over its layers (the pair's half), a pair's rank shape halves the query heads and holds
-    /// `k / 2` key heads of each kind, every layer of a pair's rank block has a tiled attention program over its rows, and
-    /// a group with a layer cut in sequence slices is refused by name on every rank (E2B's and the 12B's pairs, every
-    /// three-card group).
+    /// `k / 2` key heads of each kind where it splits by key heads, every layer of a pair's rank block has a tiled
+    /// attention program over its rows (and its slice form where the pair is cut in sequence slices, E2B's and the
+    /// 12B's: the rank's shape the model's), and every three-card group is refused by name on every rank.
     ///
     /// **Mutation caught:** a rank's key heads cut by the model-wide rule, a shared layer cut as another kind, a rank
     /// block keeping the model's heads, or a sliced layer's key head replicated instead of refused.
@@ -5475,9 +5803,8 @@ pub(crate) mod rank_tests {
             for ranks in [2, 3] {
                 let mut counts = Vec::new();
                 for rank in 0..ranks {
-                    // (a layer whose key heads the cards do not divide is cut in sequence slices, refused by name until
-                    // the slice programs run; a share that splits a key head's group over several key heads waits for
-                    // item 7's programs)
+                    // (a group cut in sequence slices of no power of two is refused by name: every group of three; a
+                    // share that splits a key head's group over several key heads waits for item 7's programs)
                     let heads = match gemma4_rank_heads(shape, rank, ranks) {
                         Ok(heads) => heads,
                         // (a pair or group whose ranks would cache a key head whole is refused by name: E2B, the 12B)
@@ -5526,7 +5853,24 @@ pub(crate) mod rank_tests {
                         ),
                         (kv_heads, head_dim, kv_heads * head_dim)
                     );
-                    if ranks == 2 {
+                    // (a pair cut in sequence slices holds every head on each card: its rank's shape is the model's)
+                    if tenta_tensor_parallel::residency::layered_slices(&facts, ranks) > 1 {
+                        assert_eq!(rank_shape, *shape, "{} layers", shape.layers);
+                        // (and every layer's one-card program has its slice form)
+                        let rows = tenta_pool_runtime::KvRows::of(&rank_shape).expect("the rows");
+                        let mine = rank_block(block, &heads).expect("the rank's block");
+                        for layer in &mine.layers {
+                            assert!(
+                                layer_attention(&mine, layer, rows.row_elements())
+                                    .and_then(
+                                        crate::emitter::gemma4_program::Gemma4Kernel::slice_program
+                                    )
+                                    .is_some(),
+                                "{} layers, rank {rank}",
+                                shape.layers
+                            );
+                        }
+                    } else if ranks == 2 {
                         assert_eq!(rank_shape.query_heads, shape.query_heads / 2);
                         let own = rank_shape.kv_layout.expect("the rank's layout");
                         for (kind, mine) in [
@@ -5570,16 +5914,16 @@ pub(crate) mod rank_tests {
                 }
             }
         }
-        // three ranks: every size has a kind whose key heads three cards do not divide, so every rank is refused by name
-        // (sequence slices); a pair: E2B's one key head a kind and the 12B's one full key head are sliced and refused, E4B
-        // and the 31B split every layer by key heads
+        // three ranks: every size is cut in three sequence slices, no power of two, so every rank is refused by name; a
+        // pair: E2B's one key head a kind and the 12B's one full key head cut both in two slices, every card all the
+        // query heads, E4B and the 31B split every layer by key heads
         assert_eq!(three, vec![vec![None, None, None]; 4]);
         assert_eq!(
             pairs,
             [
-                vec![None, None],
+                vec![Some(8), Some(8)],
                 vec![Some(4), Some(4)],
-                vec![None, None],
+                vec![Some(16), Some(16)],
                 vec![Some(16), Some(16)]
             ]
         );
@@ -5688,8 +6032,8 @@ pub(crate) mod rank_tests {
     }
 
     /// **Every plane the engine reads on a rank holds the whole model's slice it names, at the offset the rank's window
-    /// gives** (the review of `03ee2ad02`, M1): over each closed shape's pair whose every layer splits by key heads (E4B's
-    /// and the 31B's; a group with a layer in sequence slices is refused by name), the window cut by `ShardModel::rank_ranges` under the layered cut
+    /// gives** (the review of `03ee2ad02`, M1): over each closed shape's pair (E4B's and the 31B's split by key heads,
+    /// E2B's and the 12B's in two sequence slices), the window cut by `ShardModel::rank_ranges` under the layered cut
     /// of the model the host's ledger reads (`ShardModel::of_manifest` over the image's manifest, the one reading the
     /// placement prices a rank by: the window's bytes are its `rank_weight_bytes`), and a synthetic arena whose bytes are their model positions,
     /// each row of the engine's fused query, key and value plane is its query or key head's row, each row of its output,
@@ -5721,13 +6065,10 @@ pub(crate) mod rank_tests {
             };
             for ranks in [2, 3] {
                 for rank in 0..ranks {
-                    // (a layer cut in sequence slices is refused by name until the slice programs run: every three-card
-                    // group, and E2B's and the 12B's pairs)
-                    let Ok(heads) = gemma4_rank_heads(shape, rank, ranks) else {
-                        assert!(
-                            ranks == 3 || index == 0 || index == 2,
-                            "{index} rank {rank} of {ranks}"
-                        );
+                    // (a group cut in sequence slices of no power of two is refused by name: every three-card group;
+                    // E2B's and the 12B's pairs are cut in two slices, each rank's output its share of the heads)
+                    let Ok(heads) = super::gemma4_rank_places(shape, rank, ranks) else {
+                        assert!(ranks == 3, "{index} rank {rank} of {ranks}");
                         continue;
                     };
                     checked.push((index, rank, ranks));
@@ -5873,7 +6214,7 @@ pub(crate) mod rank_tests {
                             planes.output,
                             source(&name("attn_output.weight")),
                             model_row(block.query_heads as usize * head),
-                            share_of.query.start * head..share_of.query.end * head,
+                            share_of.output.start * head..share_of.output.end * head,
                             "the output",
                         );
                         if let Some((input_gate, projection)) = planes.per_layer_input {
@@ -5894,7 +6235,19 @@ pub(crate) mod rank_tests {
         }
         // the pairs that split every layer by key heads (E4B's and the 31B's); every other group has a layer cut in
         // sequence slices, refused by name until its programs run
-        assert_eq!(checked, [(1, 0, 2), (1, 1, 2), (3, 0, 2), (3, 1, 2)]);
+        assert_eq!(
+            checked,
+            [
+                (0, 0, 2),
+                (0, 1, 2),
+                (1, 0, 2),
+                (1, 1, 2),
+                (2, 0, 2),
+                (2, 1, 2),
+                (3, 0, 2),
+                (3, 1, 2)
+            ]
+        );
     }
 
     /// **A rank's plane is read where its window packs it**: rows as one run, a share of columns as one plane of

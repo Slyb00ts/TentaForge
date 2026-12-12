@@ -4483,6 +4483,36 @@ impl PluginHost {
         self.placement_reports_on(self.ordinal.get(), models, encodings)
     }
 
+    /// **The split's load-time peak goes past the ceiling only where the card holds it there** (2026-11-14): while a
+    /// drafter is split over a group the drafter's card holds the whole drafter beside its share, freed down to the
+    /// share at the attach; the plan charges the share to the ceiling and keeps the peak to the memory the card had past
+    /// its ceiling, else charges it too (onto the last of `shares`). Under the one byte budget the peak comes at the
+    /// drafter's load and split, before the pool maps a byte, so the card has the room then and `P` is charged the
+    /// steady share alone. Answers the room past the ceiling and whether the peak is kept beside the shares.
+    fn charge_split_peak(
+        &self,
+        question: PlacementQuestion<'_>,
+        encodings: (u32, u32),
+        shares: &mut [u64],
+        peak: u64,
+    ) -> io::Result<(u64, bool)> {
+        let card = self.drafter_cards.borrow().last().copied();
+        let headroom = self
+            .placement_reports(&[question], encodings)?
+            .capabilities
+            .driver_headroom;
+        let past_ceiling = card
+            .and_then(|card| self.ceiling_on(card))
+            .map_or(0, |(_, bytes, available, _, _)| {
+                available.saturating_sub(bytes).saturating_sub(headroom)
+            });
+        let peak_beside = peak <= past_ceiling || crate::precision::names_pool_accounting();
+        if !peak_beside && let Some(last) = shares.last_mut() {
+            *last = last.saturating_add(peak);
+        }
+        Ok((past_ceiling, peak_beside))
+    }
+
     /// **Holds every placement report this host reads afterwards under `ceiling`** (`--vram`,
     /// owner decision of 2026-11-12): the most this server holds on each device it uses.
     pub(crate) fn hold_under(&self, ceiling: crate::memory_ceiling::MemoryCeiling) {
@@ -6533,13 +6563,43 @@ impl PluginHost {
                 },
             )
             .filter(|shares| self.drafter_cards.borrow().len() == shares.len() && shares.len() > 1)
-            .map(|mut shares| {
+            .map(|mut shares| -> io::Result<Vec<u64>> {
                 let last = shares.len() - 1;
                 for share in &mut shares[..last] {
                     *share = share.saturating_add(head_copy);
                 }
-                shares
+                // **Gemma 4's drafter split by key heads** (AMD's pair): the drafter's card holds the whole drafter
+                // from its load to the attach that cuts it, its peak kept as a split DSpine's is
+                if let crate::backend::DrafterSizing::DFlash(shape) = &sizing {
+                    let peak = crate::backend::drafter_split_load_peak(
+                        self.chosen,
+                        shape,
+                        usize::try_from(seats).unwrap_or(usize::MAX),
+                        last + 1,
+                        usize::try_from(window).unwrap_or(usize::MAX),
+                    );
+                    if peak > 0 {
+                        let (past_ceiling, peak_beside) =
+                            self.charge_split_peak(question, encodings, &mut shares, peak)?;
+                        if peak_beside {
+                            split_peak = peak;
+                        }
+                        println!(
+                            "tenta drafter_split=key-heads ranks={} rank_bytes={} load_peak={peak} \
+                             past_ceiling={past_ceiling} load_peak_charged={}",
+                            last + 1,
+                            shares
+                                .iter()
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            !peak_beside
+                        );
+                    }
+                }
+                Ok(shares)
             })
+            .transpose()?
             .unwrap_or_default(),
             // **A DSpine drafter split over the group** (TF-P02-104 S4, written `--drafter-split group`): every rank
             // its share, the last also the whole drafter it is lent, charged before the pool is cut; a group the
@@ -6567,32 +6627,10 @@ impl PluginHost {
                         for share in &mut shares[..helpers] {
                             *share = share.saturating_add(head_copy);
                         }
-                        // **The split's load-time peak goes past the ceiling only where the card
-                        // holds it there** (2026-11-14): while the split is made the drafter's card
-                        // holds the whole drafter beside its share, freed down to the share at the
-                        // attach; the plan charges the share to the ceiling and keeps the peak to the
-                        // memory the card had past its ceiling, else charges it too
-                        let card = self.drafter_cards.borrow().last().copied();
-                        let headroom = self
-                            .placement_reports(&[question], encodings)?
-                            .capabilities
-                            .driver_headroom;
-                        let past_ceiling = card.and_then(|card| self.ceiling_on(card)).map_or(
-                            0,
-                            |(_, bytes, available, _, _)| {
-                                available.saturating_sub(bytes).saturating_sub(headroom)
-                            },
-                        );
-                        // under the one byte budget the peak comes at the drafter's load and split, before the pool maps a
-                        // byte, so the card has the room then and `P` is charged the steady share alone (the peak's bytes
-                        // are free again by the time the pool is mapped)
-                        let peak_beside =
-                            peak <= past_ceiling || crate::precision::names_pool_accounting();
+                        let (past_ceiling, peak_beside) =
+                            self.charge_split_peak(question, encodings, &mut shares, peak)?;
                         if peak_beside {
                             split_peak = peak;
-                        } else {
-                            let last = shares.len() - 1;
-                            shares[last] = shares[last].saturating_add(peak);
                         }
                         println!(
                             "tenta drafter_split=group ranks={ranks} rank_bytes={} load_peak={peak} \
@@ -6652,6 +6690,23 @@ impl PluginHost {
             println!("tenta drafter=none reason=tensor-group-rank-shares-unavailable model={name}");
             return Ok(None);
         }
+        // **A drafter whose key heads do not cover the group is left out** (the coordinator's rule of 2026-12-12, the
+        // drafter split by key heads as the target): a group of more cards than its key heads has no share to give a
+        // rank, and no slice program is written for a drafter nothing would run; the target serves alone
+        if let crate::backend::DrafterSizing::DFlash(shape) = &sizing
+            && crate::backend::drafter_key_heads_short(
+                self.chosen,
+                shape,
+                usize::try_from(self.drafter_ranks.get()).unwrap_or(usize::MAX),
+            )
+        {
+            println!(
+                "tenta drafter=none reason=the-drafters-{}-key-heads-do-not-cover-a-group-of-{} model={name}",
+                shape.kv_heads,
+                self.drafter_ranks.get()
+            );
+            return Ok(None);
+        }
         if !rank_bytes.is_empty() {
             device_bytes = rank_bytes
                 .iter()
@@ -6659,8 +6714,19 @@ impl PluginHost {
         }
         // a drafter split over the group carries its append's rows in its rank shares; a DFlash
         // drafter's group shares do not (its rows are the drafter's card's, with the attach)
-        let split_dspine =
-            matches!(sizing, crate::backend::DrafterSizing::DSpine(_)) && !rank_bytes.is_empty();
+        let split_dspine = !rank_bytes.is_empty()
+            && match &sizing {
+                crate::backend::DrafterSizing::DSpine(_) => true,
+                // (Gemma 4's drafter split by key heads: each rank's share holds its contexts)
+                crate::backend::DrafterSizing::DFlash(shape) => {
+                    crate::backend::drafter_splits_by_key_heads(
+                        self.chosen,
+                        shape,
+                        usize::try_from(self.drafter_ranks.get()).unwrap_or(usize::MAX),
+                    )
+                }
+                _ => false,
+            };
         let attach_bytes = crate::backend::drafter_attach_bytes(
             self.chosen,
             &sizing,
