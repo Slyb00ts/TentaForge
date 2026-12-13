@@ -1282,6 +1282,8 @@ fn qwen35(name: &str) -> PathBuf {
 /// One model loaded through group 13 and an executable bound over it through group 4.
 struct Stepping {
     adapter: InProcessAdapter,
+    /// The backend the adapter created (the lifecycle words name it).
+    backend: tenta_device::plugin::repr::BackendHandle,
     device: DeviceHandle,
     executable: ExecutableHandle,
     world: ConformanceWorld,
@@ -1500,9 +1502,13 @@ impl Stepping {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = Rc::clone(original.model().expect("the admitted model"));
-        // a Gemma 4 text file's load snapshot is its resident metadata's, as the server takes it
+        // a Gemma 4 text file's load snapshot is its resident metadata's, as the server takes it, and so is a
+        // `qwen4exp` member's
         let snapshot_repr = if model.recognised().family == tenta_serving::ModelFamily::Gemma4Text {
             tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model).expect("a snapshot repr")
+        } else if model.recognised().family == tenta_serving::ModelFamily::Qwen4Exp {
+            tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(&model)
+                .expect("a snapshot repr")
         } else {
             snapshot_repr(&model.snapshot().expect("a snapshot")).expect("a snapshot repr")
         };
@@ -1922,6 +1928,7 @@ impl Stepping {
             .expect("bound");
         let stepping = Self {
             adapter,
+            backend,
             device,
             executable,
             world,
@@ -17050,5 +17057,417 @@ fn gemma4_chained_rounds_are_the_greedy_stream_and_keep_the_books_rules() {
         .unload_region(executable)
         .expect("the executable unloads");
     assert_eq!(collect(3_010, &mut one), Err(Status::CANCELLED));
+    executor::reset();
+}
+
+/// **A watchdog for a word that might never return**: a test whose words wait on a queue behind a round nothing will
+/// let go fails by aborting the process with `what` once `seconds` pass, never hangs.
+struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
+
+impl Watchdog {
+    fn arm(what: &'static str, seconds: u64) -> Self {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(std::time::Duration::from_secs(seconds))
+            {
+                eprintln!("\n!!!!!! FAILED: {what} did not return within {seconds} s\n");
+                std::process::abort();
+            }
+        });
+        Self(Some(done))
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+/// **Qwen4-35B-A3B's chained rounds behind their side rows (ABI 79) at the plugin's own words**: while a round waits on
+/// the device for side rows not yet staged behind it, every other word is the ordinary `BUSY` before any effect, its
+/// record the contract's sentence; an unload with two rounds live, the second waiting, returns and cancels both; a
+/// quiesce is refused while a round lives. Four seats are prefilled in an order drawn at each run (printed), and every
+/// round's steps run in a drawn order too.
+///
+/// - **The wait.** Round A (given tokens) and round B (`PREVIOUS_PICK`, waiting) are live. A synchronous step of
+///   another seat and a plain side-row stage are `BUSY` (`a step is in flight: a-chained-round-in-flight`), before and
+///   after A's collect; B's rows staged behind it let it go, its collect answers, and the other seat then steps.
+/// - **The unload.** A second executable bound to the model enqueues two rounds, the second waiting, and is unloaded
+///   before either is collected: the unload returns and both collects answer `CANCELLED`.
+/// - **The quiesce.** Two rounds live, the second waiting: `Draining` is entered and `Quiesced` refused; once both are
+///   collected the quiesce and the release go through.
+///
+/// **Mutations** (each fails the test, run on the M5 Max). Let `plugin::guard` skip [`executor::waits_behind_a_round`]:
+/// the plain stage beside B is answered. Let `abandon_chained_of` skip `cancel_and_drain`: the unload's seat clearing
+/// is submitted behind the waiting round and the unload is refused (a word that never returns fails by the watchdog).
+/// Let the quiesce skip `chained_live`: it is answered.
+#[test]
+#[ignore = "opens the Metal device and loads the 33 GB Qwen4-35B-A3B MLX release through the plugin's words"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_chained_rounds_behind_their_side_rows_hold_every_other_word() {
+    use tenta_device::plugin::error::PluginRefusal;
+    use tenta_device::plugin::lifecycle::LifecyclePhase;
+    use tenta_device::plugin::repr::{
+        CHAINED_TOKEN_GIVEN, CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr,
+        SideRowKey,
+    };
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let directory = PathBuf::from(tenta_test_models::path("mlx/Qwen4-35B-A3B-oQ4e-mtp"));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: no Qwen4-35B-A3B release at {}\n",
+            directory.display()
+        );
+        return;
+    }
+    // the drawn order of the seats and of every round's steps
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |since| since.as_nanos() as u64)
+        | 1;
+    eprintln!("qwen4 chained words: seed {seed}");
+    let mut draw = seed;
+    let mut next = move || {
+        draw ^= draw << 13;
+        draw ^= draw >> 7;
+        draw ^= draw << 17;
+        draw
+    };
+    let mut order: Vec<u32> = (0..4).collect();
+    for index in (1..order.len()).rev() {
+        order.swap(index, (next() % (index as u64 + 1)) as usize);
+    }
+    eprintln!("qwen4 chained words: seat order {order:?}");
+    let mut stepping = Stepping::open_seated(
+        &directory,
+        Seating::Windowed {
+            seats: 4,
+            pool_positions: 4 * 2048,
+            window: 2048,
+        },
+    );
+    let (document, files) = tenta_model_formats::read_release(&directory).expect("the release");
+    struct Files(std::sync::Arc<tenta_model_formats::ReleaseFiles>);
+    impl tenta_ngram::PositionalRead for Files {
+        fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+            self.0.read_exact_at(into, at)
+        }
+    }
+    let mut side = tenta_serving::side_rows::side_rows_of_document(
+        &document,
+        Files(std::sync::Arc::new(files)),
+    )
+    .expect("the side rows");
+    let workspace = stepping.seat(0);
+    let busy = |answer: &PluginResult<()>| matches!(answer, Err(PluginRefusal::PluginRefused { status, .. }) if *status == Status::BUSY);
+    let waiting = "a step is in flight: a-chained-round-in-flight";
+
+    // the prompts, each seat's own, prefilled in the drawn order
+    let mut at = [0_u64; 4];
+    let mut last = [0_u32; 4];
+    for &slot in &order {
+        let prompt: Vec<u32> = (0..300 + 40 * slot)
+            .map(|index| 1_000 + (index * 37 + slot * 101) % 30_000)
+            .collect();
+        let keys: Vec<SideRowKey> = prompt
+            .iter()
+            .enumerate()
+            .map(|(position, token)| SideRowKey {
+                slot,
+                token: *token,
+                position: position as u64,
+            })
+            .collect();
+        let staged = side.stage(&keys).expect("the prompt's side rows");
+        stepping
+            .adapter
+            .stage_side_rows(&workspace, &staged.rows)
+            .expect("staged");
+        let (_, picks) = stepping
+            .prefill_greedy_of(&[(slot, true, 0, prompt.clone())], &[1])
+            .expect("the prompt");
+        side.commit(staged.histories);
+        at[slot as usize] = prompt.len() as u64;
+        last[slot as usize] = picks[0].token;
+    }
+
+    // a round's steps over `seats`, drawn in order: given tokens, or the previous round's picks one position on
+    let round = |seats: &[u32],
+                 previous: bool,
+                 at: &[u64; 4],
+                 last: &[u32; 4],
+                 next: &mut dyn FnMut() -> u64|
+     -> Vec<ChainedStepRepr> {
+        let mut steps: Vec<ChainedStepRepr> = seats
+            .iter()
+            .map(|&slot| ChainedStepRepr {
+                struct_size: std::mem::size_of::<ChainedStepRepr>(),
+                slot,
+                token: if previous { 0 } else { last[slot as usize] },
+                position: at[slot as usize] + u64::from(previous),
+                token_source: if previous {
+                    CHAINED_TOKEN_PREVIOUS_PICK
+                } else {
+                    CHAINED_TOKEN_GIVEN
+                },
+                reserved: 0,
+            })
+            .collect();
+        if next() % 2 == 1 {
+            steps.reverse();
+        }
+        steps
+    };
+    let keys_of = |steps: &[ChainedStepRepr]| -> Vec<SideRowKey> {
+        steps
+            .iter()
+            .map(|step| SideRowKey {
+                slot: step.slot,
+                token: step.token,
+                position: step.position,
+            })
+            .collect()
+    };
+    let answers = |count: usize| vec![GreedyPickRepr::of_row(&[0.0]); count];
+
+    // **the wait**: A given, B behind it; another seat's words are `BUSY` until B's rows land
+    let (x, y, z) = (order[0], order[1], order[2]);
+    let a = round(&[x, y], false, &at, &last, &mut next);
+    let staged = side.stage(&keys_of(&a)).expect("A's side rows");
+    stepping
+        .adapter
+        .stage_side_rows(&workspace, &staged.rows)
+        .expect("A's rows staged");
+    let a_histories = staged.histories;
+    let executable = stepping.executable;
+    stepping
+        .adapter
+        .enqueue_step_greedy(executable, &workspace, &a, 10)
+        .expect("A enqueued");
+    let b = round(&[x, y], true, &at, &last, &mut next);
+    stepping
+        .adapter
+        .enqueue_step_greedy(executable, &workspace, &b, 11)
+        .expect("B enqueued behind A");
+    let watchdog = Watchdog::arm("a word beside a round waiting for its side rows", 300);
+    let other = (z, last[z as usize], at[z as usize]);
+    for when in ["before A's collect", "after A's collect"] {
+        if when == "after A's collect" {
+            let mut picks = answers(2);
+            stepping
+                .adapter
+                .collect_step_greedy(executable, 10, &mut picks)
+                .expect("A collected");
+            for (step, pick) in a.iter().zip(&picks) {
+                last[step.slot as usize] = pick.token;
+            }
+        }
+        // Z's rows first, as the host stages them before its step: refused, so the step finds none staged either way
+        let keys = [SideRowKey {
+            slot: z,
+            token: other.1,
+            position: other.2,
+        }];
+        let staged = side.stage(&keys).expect("Z's side rows");
+        let plain = stepping.adapter.stage_side_rows(&workspace, &staged.rows);
+        assert!(busy(&plain), "{when}: a plain side-row stage: {plain:?}");
+        assert_eq!(last_reason(), waiting, "{when}: the stage's record");
+        let stepped = stepping.greedy_of(&[other], &[1]).map(|_| ());
+        assert!(
+            busy(&stepped),
+            "{when}: a synchronous step of another seat: {stepped:?}"
+        );
+        assert_eq!(last_reason(), waiting, "{when}: the step's record");
+    }
+    side.commit(a_histories);
+    for step in &a {
+        at[step.slot as usize] += 1;
+    }
+    // B's keys: each step's previous pick, one position on
+    let b_keys: Vec<SideRowKey> = b
+        .iter()
+        .map(|step| SideRowKey {
+            slot: step.slot,
+            token: last[step.slot as usize],
+            position: step.position,
+        })
+        .collect();
+    let staged = side.stage(&b_keys).expect("B's side rows");
+    stepping
+        .adapter
+        .stage_side_rows_behind(&workspace, 11, &staged.rows)
+        .expect("B's rows staged behind it");
+    let mut picks = answers(2);
+    stepping
+        .adapter
+        .collect_step_greedy(executable, 11, &mut picks)
+        .expect("B collected");
+    side.commit(staged.histories);
+    for (step, pick) in b.iter().zip(&picks) {
+        last[step.slot as usize] = pick.token;
+        at[step.slot as usize] += 1;
+    }
+    let keys = [SideRowKey {
+        slot: z,
+        token: other.1,
+        position: other.2,
+    }];
+    let staged = side.stage(&keys).expect("Z's side rows");
+    stepping
+        .adapter
+        .stage_side_rows(&workspace, &staged.rows)
+        .expect("Z's rows once B was let go");
+    let (_, z_picks) = stepping
+        .greedy_of(&[other], &[1])
+        .expect("Z steps once B was let go");
+    side.commit(staged.histories);
+    last[z as usize] = z_picks[0].token;
+    at[z as usize] += 1;
+    drop(watchdog);
+    assert_ne!(z_picks[0].token, GreedyPickRepr::NONE_TOKEN, "Z's pick");
+
+    // **the unload**: a second executable's two rounds, the second waiting, unloaded before either is collected
+    let second = stepping
+        .adapter
+        .compile_region(stepping.device, &ArtifactRepr::NULL)
+        .expect("a second region");
+    let window = [ExecutionBufferRepr::new(
+        stepping.output,
+        0,
+        (stepping.row_bytes * 4) as u64,
+        1,
+        ExecutionBufferRepr::ACCESS_WRITE,
+    )];
+    stepping
+        .adapter
+        .bind(second, &conformance::bind_info(&stepping.world), &window)
+        .expect("the second bound");
+    stepping
+        .adapter
+        .bind_model(second, &workspace)
+        .expect("the second bound to the model");
+    let a = round(&[x, y], false, &at, &last, &mut next);
+    let staged = side.stage(&keys_of(&a)).expect("the rows");
+    stepping
+        .adapter
+        .stage_side_rows(&workspace, &staged.rows)
+        .expect("staged");
+    stepping
+        .adapter
+        .enqueue_step_greedy(second, &workspace, &a, 20)
+        .expect("the first round");
+    stepping
+        .adapter
+        .enqueue_step_greedy(
+            second,
+            &workspace,
+            &round(&[x, y], true, &at, &last, &mut next),
+            21,
+        )
+        .expect("the second round, waiting");
+    let watchdog = Watchdog::arm("an unload with a round waiting for its side rows", 300);
+    stepping
+        .adapter
+        .unload_region(second)
+        .expect("the executable unloads");
+    drop(watchdog);
+    for ticket in [20, 21] {
+        let collected = stepping
+            .adapter
+            .collect_step_greedy(second, ticket, &mut answers(2));
+        assert!(
+            matches!(&collected, Err(PluginRefusal::PluginRefused { status, .. }) if *status == Status::CANCELLED),
+            "ticket {ticket} of the unloaded executable: {collected:?}"
+        );
+    }
+
+    // **the quiesce**: two rounds live on the seats the unload left standing, the second waiting
+    let (w, z) = (order[3], order[2]);
+    let a = round(&[w, z], false, &at, &last, &mut next);
+    let staged = side.stage(&keys_of(&a)).expect("the rows");
+    stepping
+        .adapter
+        .stage_side_rows(&workspace, &staged.rows)
+        .expect("staged");
+    let a_histories = staged.histories;
+    stepping
+        .adapter
+        .enqueue_step_greedy(executable, &workspace, &a, 30)
+        .expect("the first round");
+    let b = round(&[w, z], true, &at, &last, &mut next);
+    stepping
+        .adapter
+        .enqueue_step_greedy(executable, &workspace, &b, 31)
+        .expect("the second round, waiting");
+    let watchdog = Watchdog::arm(
+        "a lifecycle word beside a round waiting for its side rows",
+        300,
+    );
+    let backend = stepping.backend;
+    stepping
+        .adapter
+        .set_lifecycle_phase(backend, LifecyclePhase::Draining)
+        .expect("draining");
+    assert!(
+        stepping
+            .adapter
+            .set_lifecycle_phase(backend, LifecyclePhase::Quiesced)
+            .is_err(),
+        "a quiesce while a chained round lives"
+    );
+    let mut picks = answers(2);
+    stepping
+        .adapter
+        .collect_step_greedy(executable, 30, &mut picks)
+        .expect("the first round collected while draining");
+    side.commit(a_histories);
+    let b_keys: Vec<SideRowKey> = b
+        .iter()
+        .map(|step| {
+            let source = a
+                .iter()
+                .position(|given| given.slot == step.slot)
+                .expect("the step's source");
+            SideRowKey {
+                slot: step.slot,
+                token: picks[source].token,
+                position: step.position,
+            }
+        })
+        .collect();
+    let staged = side.stage(&b_keys).expect("the rows behind");
+    let let_go = stepping
+        .adapter
+        .stage_side_rows_behind(&workspace, 31, &staged.rows);
+    let collected = stepping
+        .adapter
+        .collect_step_greedy(executable, 31, &mut answers(2));
+    // (a stage the draining phase refuses leaves the round to fail at its collect; either way nothing waits)
+    assert_eq!(
+        let_go.is_ok(),
+        collected.is_ok(),
+        "the second round's collect follows its stage: {let_go:?} {collected:?}"
+    );
+    assert!(
+        stepping
+            .adapter
+            .set_lifecycle_phase(backend, LifecyclePhase::Quiesced)
+            .is_ok(),
+        "the quiesce once no round lives"
+    );
+    stepping
+        .adapter
+        .set_lifecycle_phase(backend, LifecyclePhase::Released)
+        .expect("released");
+    drop(watchdog);
+    drop(stepping);
     executor::reset();
 }

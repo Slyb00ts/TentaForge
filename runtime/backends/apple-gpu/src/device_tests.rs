@@ -5042,7 +5042,8 @@ fn delta_inputs(
 /// that column and the head's shared scalars alone, so `gated_delta_blocks` with 1, 2, 4, 8 or 16 threadgroups a head
 /// writes the same output rows and the same state bytes, over one token (decode), a verify-sized run and a prompt chunk;
 /// and so does `gated_delta_parts` (the rows' parts on SIMD groups, met in threadgroup memory), the kernel a pass of at
-/// most `DELTA_PARTS_MOST_TOKENS` rows runs; in both value-head orders (llama.cpp's tiling and Qwen4's grouping).
+/// most `DELTA_PARTS_MOST_TOKENS` rows runs; in both value-head orders (llama.cpp's tiling and Qwen4's grouping). A
+/// longer run's rows bound four bytes into their buffer (`gated_delta_f32` admits any four-byte view) give the same bytes.
 ///
 /// **Mutation.** Meet the parts' sums as `((p0 + p1) + p2) + p3`, or round the state to half only at the call's end:
 /// the parts kernel's bytes differ.
@@ -5116,6 +5117,32 @@ fn the_delta_rule_column_cut_moves_no_bit() {
                     "{order:?}: {blocks} threadgroups a head (0: the parts kernel) differ from one over {tokens} tokens"
                 ),
             }
+        }
+        // the rows bound four bytes into their buffer (a view the shuffled kernel admits): its four-float copies read
+        // them unaligned, the same bits
+        if tokens > crate::kernels::DELTA_PARTS_MOST_TOKENS as usize {
+            let rows = f32_bytes(&inputs[0]);
+            let shifted = filled(device, &[&[0_u8; 4][..], &rows].concat());
+            let mut state_buffer = filled(device, &state);
+            let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
+            let dispatch = kernels.gated_delta_f32(
+                shape,
+                crate::device::MetalView::new(&shifted, 4, rows.len()).expect("a view"),
+                &buffers[1],
+                &buffers[2],
+                &buffers[3],
+                &buffers[4],
+                &mut state_buffer,
+                &mut output,
+            );
+            device
+                .run(&[dispatch.expect("a dispatch")])
+                .expect("it runs");
+            let got = (output.as_bytes().to_vec(), state_buffer.as_bytes().to_vec());
+            assert!(
+                reference.as_ref() == Some(&got),
+                "{order:?}: the rows four bytes into their buffer differ over {tokens} tokens"
+            );
         }
     }
 }

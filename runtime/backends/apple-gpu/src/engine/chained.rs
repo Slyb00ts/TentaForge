@@ -15,11 +15,12 @@
 //! no reference to its buffers. **The bits are the unchained step's**: the same programs, `chain_tokens_u32` the only
 //! one added, writing the token the step would have been given.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::picks::PickBuffers;
 use super::{ArenaView, DenseEngine};
-use crate::device::{MetalBuffer, MetalDevice, MetalInFlight};
+use crate::device::{MetalBuffer, MetalDevice, MetalEvent, MetalInFlight};
 use crate::kernels::CHAIN_SOURCE_GIVEN;
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -47,12 +48,64 @@ pub(crate) struct ChainRound {
     pub(crate) prompt: bool,
 }
 
-/// One lane: the sources of its round's rows, the host's words of its pass (by [`LANE_ROLES`]) and its pick buffers.
+/// One lane: the sources of its round's rows, the host's words of its pass (each by its pass role: the dense engine's
+/// [`LANE_ROLES`], the Stream program's `hybrid::chained::STREAM_LANE_ROLES`), its pick buffers, and the event its
+/// round's pass waits on for side rows staged behind it (ABI 79) with the value it last waited for.
 #[derive(Default)]
 pub(crate) struct ChainLane {
     sources: Option<MetalBuffer>,
-    kept: [Option<MetalBuffer>; 3],
-    pub(super) picks: Option<PickBuffers>,
+    kept: Vec<(usize, MetalBuffer)>,
+    pub(crate) picks: Option<PickBuffers>,
+    event: Option<Arc<MetalEvent>>,
+    waited: u64,
+}
+
+/// **A wait a chained round's pass holds on the device for its side rows** (ABI 79): the lane's event and the value the
+/// pass waits for. Dropped before its rows were staged, it lets the pass go (the pass then reads rows that were never
+/// staged and its round fails at its collect), so a round is never left waiting on the device for a host that is gone.
+pub(crate) struct BehindWait {
+    event: Arc<MetalEvent>,
+    value: u64,
+    /// Let go with no rows staged ([`Self::cancel`]): the pass read rows that were never written.
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl BehindWait {
+    /// The event and the value the pass waits for (the pass encodes its wait with them).
+    pub(crate) fn event(&self) -> (&MetalEvent, u64) {
+        (&self.event, self.value)
+    }
+
+    /// Whether the wait was let go (its rows staged, or the round cancelled).
+    pub(crate) fn let_go(&self) -> bool {
+        self.event.signaled() >= self.value
+    }
+
+    /// Whether the rows were staged: let go, and not cancelled.
+    pub(crate) fn staged(&self) -> bool {
+        self.let_go() && !self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lets the pass go: its rows are staged.
+    pub(crate) fn release(&self) {
+        self.event.signal(self.value);
+    }
+
+    /// **Lets the pass go with no rows staged**: its round fails at its collect (a teardown, a pass that stopped after
+    /// its wait was encoded).
+    pub(crate) fn cancel(&self) {
+        if !self.let_go() {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.release();
+        }
+    }
+}
+
+impl Drop for BehindWait {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// A model's lanes, cut at its first chained round.
@@ -61,16 +114,9 @@ pub(crate) struct ChainLanes {
     lanes: Vec<ChainLane>,
 }
 
-fn role_index(role: usize) -> AppleResult<usize> {
-    LANE_ROLES
-        .iter()
-        .position(|lane_role| *lane_role == role)
-        .ok_or(AppleRefusal::OutOfRange)
-}
-
 impl ChainLanes {
     /// Lane `lane`, cut where it is new.
-    pub(super) fn lane(&mut self, lane: usize) -> AppleResult<&mut ChainLane> {
+    pub(crate) fn lane(&mut self, lane: usize) -> AppleResult<&mut ChainLane> {
         if lane >= CHAIN_LANES {
             return Err(AppleRefusal::OutOfRange);
         }
@@ -82,16 +128,19 @@ impl ChainLanes {
 
     /// **`role`'s buffer of `lane` holding `bytes` at its start** (the round's own words: the round before it never
     /// reads them, and the round that last wrote them was collected).
-    pub(super) fn upload(
+    pub(crate) fn upload(
         &mut self,
         device: &MetalDevice,
         lane: usize,
         role: usize,
         bytes: &[u8],
     ) -> AppleResult<MetalBuffer> {
-        let index = role_index(role)?;
-        let slot = &mut self.lane(lane)?.kept[index];
-        let mut buffer = match slot.take() {
+        let kept = &mut self.lane(lane)?.kept;
+        let held = kept
+            .iter()
+            .position(|(at, _)| *at == role)
+            .map(|index| kept.swap_remove(index).1);
+        let mut buffer = match held {
             Some(kept) if kept.byte_len() >= bytes.len().max(4) => kept,
             _ => device.allocate(bytes.len().max(4))?,
         };
@@ -104,14 +153,54 @@ impl ChainLanes {
     }
 
     /// Gives `role`'s buffer back to `lane` after its pass encoded.
-    pub(super) fn keep(&mut self, lane: usize, role: usize, buffer: MetalBuffer) {
-        if let (Ok(index), Ok(lane)) = (role_index(role), self.lane(lane)) {
-            lane.kept[index] = Some(buffer);
+    pub(crate) fn keep(&mut self, lane: usize, role: usize, buffer: MetalBuffer) {
+        if let Ok(lane) = self.lane(lane) {
+            lane.kept.retain(|(at, _)| *at != role);
+            lane.kept.push((role, buffer));
         }
     }
 
+    /// **`role`'s buffer `lane` keeps**, for the host to write before the round's pass reads it (ABI 79: the side rows
+    /// staged behind a round waiting for them, `BehindWait`).
+    pub(crate) fn kept_mut(&mut self, lane: usize, role: usize) -> AppleResult<&mut MetalBuffer> {
+        self.lane(lane)?
+            .kept
+            .iter_mut()
+            .find(|(at, _)| *at == role)
+            .map(|(_, buffer)| buffer)
+            .ok_or(AppleRefusal::OutOfRange)
+    }
+
+    /// **The wait `lane`'s next round holds on the device for its side rows** (ABI 79), the lane's event made at its
+    /// first: the value one past the last the lane waited for.
+    pub(crate) fn behind_wait(
+        &mut self,
+        device: &MetalDevice,
+        lane: usize,
+    ) -> AppleResult<BehindWait> {
+        let lane = self.lane(lane)?;
+        let event = match &lane.event {
+            Some(event) => Arc::clone(event),
+            None => {
+                let event = Arc::new(device.shared_event()?);
+                lane.event = Some(Arc::clone(&event));
+                event
+            }
+        };
+        lane.waited = lane.waited.max(event.signaled()) + 1;
+        Ok(BehindWait {
+            event,
+            value: lane.waited,
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
     /// Writes the sources of `round`'s rows into its lane.
-    fn write_sources(&mut self, device: &MetalDevice, round: &ChainRound) -> AppleResult<()> {
+    pub(crate) fn write_sources(
+        &mut self,
+        device: &MetalDevice,
+        round: &ChainRound,
+    ) -> AppleResult<()> {
         let bytes: Vec<u8> = round
             .sources
             .iter()
@@ -133,7 +222,7 @@ impl ChainLanes {
 
     /// **What `round`'s token copy reads**: its sources and the other lane's records, where a row reads the pick of the
     /// round before it; `None` where every row's token is the host's.
-    pub(super) fn reads_previous(
+    pub(crate) fn reads_previous(
         &self,
         round: &ChainRound,
     ) -> AppleResult<Option<(&MetalBuffer, &MetalBuffer)>> {
@@ -165,7 +254,7 @@ impl ChainLanes {
     }
 
     /// The first `rows` pick records `lane`'s round wrote, `[token, candidates, value, reserved]` each.
-    fn records(&self, lane: usize, rows: usize) -> AppleResult<Vec<[u32; 4]>> {
+    pub(crate) fn records(&self, lane: usize, rows: usize) -> AppleResult<Vec<[u32; 4]>> {
         let records = self
             .lanes
             .get(lane)
@@ -190,15 +279,42 @@ impl ChainLanes {
     }
 }
 
-/// **A chained round on the device**: its command buffers, its lane, its rows and when it was enqueued.
+/// **A chained round on the device**: the wait it holds for side rows staged behind it (ABI 79; dropped first, so a
+/// pass waiting on the device is let go before its command buffers are waited for), its command buffers, its lane, its
+/// rows and when it was enqueued.
 pub(crate) struct ChainPass {
-    flight: MetalInFlight,
-    lane: usize,
-    rows: usize,
-    started: Instant,
+    pub(crate) behind: Option<BehindWait>,
+    pub(crate) flight: MetalInFlight,
+    pub(crate) lane: usize,
+    pub(crate) rows: usize,
+    pub(crate) started: Instant,
 }
 
 impl ChainPass {
+    /// Whether its pass waits on the device for side rows staged behind it (ABI 79).
+    pub(crate) fn waits_behind(&self) -> bool {
+        self.behind.as_ref().is_some_and(|wait| !wait.let_go())
+    }
+
+    /// **Lets its pass go with no rows staged** (a teardown): the round fails at its collect.
+    pub(crate) fn cancel_behind(&self) {
+        if let Some(wait) = &self.behind {
+            wait.cancel();
+        }
+    }
+
+    /// The lane it holds.
+    pub(crate) const fn lane(&self) -> usize {
+        self.lane
+    }
+
+    /// **Lets its pass go on**: the side rows staged behind it were written (ABI 79).
+    pub(crate) fn release_behind(&self) {
+        if let Some(wait) = &self.behind {
+            wait.release();
+        }
+    }
+
     /// Where its command buffers stand, with no wait: `None` while they run, then whether they completed.
     pub(crate) fn state(&self) -> Option<bool> {
         self.flight.state()
@@ -318,6 +434,7 @@ impl DenseEngine {
         let started = Instant::now();
         match self.gemma4_pass(device, arena, &runs, false, &picked, Some(&round)) {
             Ok(PassOutcome::Chained(flight)) => Ok(ChainPass {
+                behind: None,
                 flight,
                 lane,
                 rows: steps.len(),
@@ -355,6 +472,7 @@ impl DenseEngine {
             lane,
             rows,
             started,
+            ..
         } = pass;
         let report = flight.finish();
         // a round that did not complete commits none of its marks

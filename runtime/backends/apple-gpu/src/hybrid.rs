@@ -566,6 +566,8 @@ pub(crate) struct HybridEngine {
     /// **The persistent pick buffers** (ABI group 33): lent to every pass's set and given back;
     /// `None` only inside a pass, or after a pass that failed before giving them back.
     picks: Option<PickBuffers>,
+    /// **The lanes of its chained rounds** (ABI 44 group 41, [`chained`]), cut at its first.
+    chain_lanes: crate::engine::ChainLanes,
     /// **Whether the W8A8 prompt product runs** (the plan's required `int8` prompt activation, set
     /// when the engine is cut: [`Self::set_prompt_int8`]).
     prompt_int8: bool,
@@ -640,6 +642,7 @@ struct PendingVerify {
     rows: usize,
 }
 
+pub(crate) mod chained;
 mod dflash;
 mod dspine;
 pub(crate) mod i8;
@@ -1354,6 +1357,7 @@ impl HybridEngine {
             passed_over: 0,
             dump,
             picks: Some(picks),
+            chain_lanes: crate::engine::ChainLanes::default(),
             prompt_int8: false,
             i8: None,
             i8_ready: std::cell::Cell::new(false),

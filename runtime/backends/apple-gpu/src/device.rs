@@ -909,7 +909,7 @@ static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// command buffer of its own and the device span of each is summed by kernel name, so the table says where a pass spends
 /// its device time. The sum of isolated spans is not the pass's wall time: dispatches that ran beside each other
 /// (`encode_unordered`) and the gaps between command buffers are not in it.
-fn profiling() -> bool {
+pub(crate) fn profiling() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = crate::diagnostics::get().profile.is_some();
@@ -1005,6 +1005,14 @@ impl MetalDevice {
         self.keep_warm
             .as_ref()
             .map(crate::keep_warm::KeepWarm::begin)
+    }
+
+    /// **A shared event of this device** at value zero ([`MetalEvent`]).
+    pub(crate) fn shared_event(&self) -> Result<MetalEvent, MetalError> {
+        self.queue
+            .shared_event()
+            .map(MetalEvent)
+            .map_err(MetalError::Execution)
     }
 
     /// A batch over `set`. See [`MetalBatch`].
@@ -1128,6 +1136,19 @@ impl<'s> MetalBatch<'s> {
         self.batch.flush().map_err(MetalError::Execution)
     }
 
+    /// **[`Self::flush`], the work encoded after it waiting on the device until `event` reaches `value`** (ABI 79: a
+    /// chained round's pass waits for the side rows the host stages behind it). `event` must stay allocated until the
+    /// batch's command buffers completed.
+    pub(crate) fn flush_behind(
+        &mut self,
+        event: &MetalEvent,
+        value: u64,
+    ) -> Result<(), MetalError> {
+        self.batch
+            .flush_behind(&event.0, value)
+            .map_err(MetalError::Execution)
+    }
+
     /// **This batch among every batch of the process**: a command buffer index ([`Self::committed`]) is this batch's
     /// only; a batch finished before this one waited for all of its own.
     pub const fn serial(&self) -> u64 {
@@ -1187,6 +1208,22 @@ impl<'s> MetalBatch<'s> {
             _busy: self.busy,
             profiled: self.profiled,
         }
+    }
+}
+
+/// **A shared event** ([`MetalDevice::shared_event`]): a value the host sets and a batch's later command buffers wait
+/// for ([`MetalBatch::flush_behind`]).
+pub(crate) struct MetalEvent(ffi::MtlSharedEvent);
+
+impl MetalEvent {
+    /// Sets the value: the work waiting for at most `value` goes on.
+    pub(crate) fn signal(&self, value: u64) {
+        self.0.signal(value);
+    }
+
+    /// The value now.
+    pub(crate) fn signaled(&self) -> u64 {
+        self.0.signaled()
     }
 }
 

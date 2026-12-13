@@ -3574,7 +3574,13 @@ impl SeatPool {
             .as_bytes_mut()
             .get_mut(at..end)
             .ok_or(AppleRefusal::OutOfRange)?;
-        destination.copy_from_slice(bytes);
+        // only the entries that change: a chained round on the device may be reading this row, and an entry rewritten
+        // with its own value is still a write under its read (the detached batch's contract)
+        for (entry, written) in destination.chunks_mut(4).zip(bytes.chunks(4)) {
+            if entry != written {
+                entry.copy_from_slice(written);
+            }
+        }
         Ok(())
     }
 }

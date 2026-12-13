@@ -48,6 +48,7 @@ use tenta_device::plugin::status::Status;
 mod async_words;
 pub(crate) use async_words::APPLE_TICKET_LIMITS;
 mod chained_words;
+pub(crate) use chained_words::waits_behind_a_round;
 pub(crate) mod encode_words;
 pub(crate) use async_words::{collect_step, poll_step};
 pub(crate) mod graph_words;
@@ -232,6 +233,15 @@ struct EngineRecord {
     /// **The chained greedy rounds on the device** (ABI 44 group 41, `executor::chained_words`): the shared book of
     /// the model's live rounds, the lane the next takes and the seats each holds.
     chained: chained_words::ModelChains,
+}
+
+/// **A record goes with its rounds drained first** (a release, an unload, the backend made anew): a round's command
+/// buffers name the engine's buffers without holding them, so every round waiting for side rows is let go and every
+/// round on the device completed before the engine's buffers are freed, whatever order the fields drop in.
+impl Drop for EngineRecord {
+    fn drop(&mut self) {
+        self.chained.cancel_and_drain(&mut self.engine);
+    }
 }
 
 /// **Every event this backend has handed out, held so that serving does not grow it** (ADR-0036;
@@ -596,6 +606,13 @@ impl AppleBackend {
                 }
                 if let Some((held, _)) = self.lifecycle.held().first_held() {
                     return Err(AppleRefusal::StillHeldResource(held));
+                }
+                // a chained round (group 41) is a request the device runs until its collect, and one waiting for its
+                // side rows holds the queue
+                if self.chained_live() {
+                    return Err(AppleRefusal::StillHeldResource(
+                        tenta_device::plugin::error::ActiveResource::Request,
+                    ));
                 }
                 // a graph call in flight (ABI 67) is a request the device still runs
                 if self
@@ -2284,12 +2301,13 @@ impl AppleBackend {
         let raw = self.executable_raw(executable)?;
         self.executables.remove(&raw);
         async_words::cancel_executable_tickets(raw);
-        self.abandon_chained_of(raw);
+        // (a seat a device could not clear is answered once the executable is gone, so the host fences)
+        let cleared = self.abandon_chained_of(raw);
         if let Some((model, _)) = self.model_bindings.remove(&raw) {
             self.finish_model_release(model);
         }
         self.live_executions.retain(|_, (owner, _)| *owner != raw);
-        Ok(())
+        cleared
     }
 
     /// The binding schema of an executable: a digest of its artifact's address, as on AMD.
@@ -2394,13 +2412,13 @@ impl AppleBackend {
         }
         self.executables.remove(&source);
         async_words::cancel_executable_tickets(source);
-        self.abandon_chained_of(source);
+        let cleared = self.abandon_chained_of(source);
         // The candidate is consumed by the publication; any model it was bound to is not the
         // target's, which keeps its own binding (the AMD backend's rule).
         if let Some((model, _)) = self.model_bindings.remove(&source) {
             self.finish_model_release(model);
         }
-        Ok(())
+        cleared
     }
 
     /// Aborts a prepared rebind candidate.
@@ -2412,11 +2430,11 @@ impl AppleBackend {
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Executable))?;
         self.executables.remove(&raw);
         async_words::cancel_executable_tickets(raw);
-        self.abandon_chained_of(raw);
+        let cleared = self.abandon_chained_of(raw);
         if let Some((model, _)) = self.model_bindings.remove(&raw) {
             self.finish_model_release(model);
         }
-        Ok(())
+        cleared
     }
 
     /// Invalidates an executable: later executes of it are refused.

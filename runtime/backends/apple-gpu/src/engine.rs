@@ -30,7 +30,7 @@ mod chained;
 /// mapped. `prefill_pipelined` keeps at most `CHAIN_LANES` on the device, and its deciding pass is mapped behind as many
 /// with the ring's head where the commit before them left it; a ring pool's wide word is this many prompt words.
 pub(crate) const PIPELINED_PROMPT_PASSES: usize = chained::CHAIN_LANES + 1;
-pub(crate) use chained::ChainPass;
+pub(crate) use chained::{BehindWait, ChainLanes, ChainPass, ChainRound, PassOutcome};
 mod dflash;
 pub(crate) mod gemma4;
 mod picks;

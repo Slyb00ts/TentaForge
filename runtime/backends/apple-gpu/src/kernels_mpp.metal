@@ -966,6 +966,15 @@ struct DeviceQuery {
 inline half query_at(thread const DeviceQuery &q, uint step, uint e) {
     return q.rows[e >> 2][step * 16 + q.fn + (e & 3)];
 }
+// **A lane's query fragments read from the `float` rows at each op** (the deep selected walk's): each the rounding to
+// half `chunk_query` makes of the same float, so the same halves and the same scores, with no register holding them.
+struct DeviceQueryFloat {
+    device const float *rows[2];
+    uint fn;
+};
+inline half query_at(thread const DeviceQueryFloat &q, uint step, uint e) {
+    return half(q.rows[e >> 2][step * 16 + q.fn + (e & 3)]);
+}
 
 template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
           bool InfiniteIsNan = false, typename Query = half[D / 16][8]>
@@ -2252,6 +2261,16 @@ CHUNK_INSTANCES("fp8_256", 1, 256)
 //   maximum and sum; a chunk none of the sixteen selects is skipped. A chunk a row selects nothing of, or past its own
 //   position, merges as nothing (its maximum `CHUNK_NEG`, its sum zero, its values zero products: keep and take leave
 //   the running state as it was), so the chunks a row merges are its own.
+// - **Both walks read the query's halves at each op** (`DeviceQueryFloat`, 2026-12-13), each the rounding to half of the
+//   same float `chunk_query` held in 64 registers a lane: the same scores, and the registers given to occupancy. At
+//   Qwen4-35B-A3B's shape (diagnostic, `selected_prompt_attention_walk_speed`, the output bits unchanged) 512 deep rows
+//   from 30,208 took 1,559 -> 1,399 us, 1,024 shallow rows from 3,072 3,278 -> 2,592 us. Tried on the deep walk and
+//   rejected, each with the same bits: the two sub-blocks' score ops issued side by side (1,643 against 1,560 us: an op's
+//   wait does not bound the walk; its ops run at about 39 % of the units' measured 64 TFLOPS, so feeding them does), a
+//   row on two SIMD groups each scoring one sub-block and
+//   accumulating half the columns (1,578 against 1,405), and the cache's table indexed by a shift (level). A deep row's
+//   fragment holds a key head's 8 query heads in 16 rows, as oMLX's does: its other 8 rows could only take another row's
+//   heads over the same walked positions, which two rows' own lists do not give.
 // ---------------------------------------------------------------------------------------------
 constant uint SELECTED_BLOCK_POSITIONS = 4;
 constant uint SELECTED_CHUNK_BLOCKS = CHUNK_POSITIONS / SELECTED_BLOCK_POSITIONS;
@@ -2273,8 +2292,8 @@ struct SelectedCache {
 // **The walk of a fragment's rows**: chunks of 64 of `rows`' positions from 0 to `limit` in ascending order, each
 // fragment row's scores masked past its `visible` and, under `Masked`, outside the blocks of its `row_mask`, merged into
 // its running maximum, sum and accumulation.
-template <uint D, bool Masked, typename Rows>
-inline void selected_walk(thread const half (&q_frag)[D / 16][8], thread const Rows &rows, uint kv_head, uint limit,
+template <uint D, bool Masked, typename Rows, typename Query = half[D / 16][8]>
+inline void selected_walk(thread const Query &q_frag, thread const Rows &rows, uint kv_head, uint limit,
                           uint total_positions, thread const uint (&visible)[2],
                           thread device const uint *const (&row_mask)[2], float scale2, uint fm, uint fn,
                           Exchange exchange, thread float (&accumulated)[D / 32][16], thread float (&row_max)[2],
@@ -2296,8 +2315,9 @@ inline void selected_walk(thread const half (&q_frag)[D / 16][8], thread const R
         float s[2][16];
         #pragma unroll
         for (uint sb = 0; sb < 2; ++sb) {
-            chunk_score_block<D, Rows, false>(q_frag, rows, kv_head, chunk_first + 32 * sb, total_positions,
-                                              unbounded, visible, scale2, fm, fn, exchange, s[sb]);
+            chunk_score_block<D, Rows, false, false, NoStage, false, Query>(
+                q_frag, rows, kv_head, chunk_first + 32 * sb, total_positions, unbounded, visible, scale2, fm, fn,
+                exchange, s[sb]);
         }
         if (Masked) {
             // this lane's positions 32 sb + 16 nn + fn + j of the chunk lie in its block 8 sb + 4 nn + fn / 4
@@ -2390,8 +2410,7 @@ inline void attention_prompt_shallow_rows(device const float *query, device cons
         row_pointer[ri] = query + (ulong(clamped) * query_heads + head) * D;
         row_mask[ri] = mask + ulong(clamped) * mask_stride;
     }
-    half q_frag[D / 16][8];
-    chunk_query<D>(row_pointer, fn, q_frag);
+    const DeviceQueryFloat q_frag{{row_pointer[0], row_pointer[1]}, fn};
     float accumulated[D / 32][16];
     #pragma unroll
     for (uint c = 0; c < D / 32; ++c) {
@@ -2403,8 +2422,10 @@ inline void attention_prompt_shallow_rows(device const float *query, device cons
     float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
     float row_sum[2] = {0.0f, 0.0f};
     const uint limit = params.history + min(first_token + 16, params.tokens);
-    selected_walk<D, true>(q_frag, rows, kv_head, limit, params.history + params.tokens, visible, row_mask,
-                           params.scale * 1.44269504089f, fm, fn, exchange, accumulated, row_max, row_sum);
+    selected_walk<D, true, decltype(rows), DeviceQueryFloat>(q_frag, rows, kv_head, limit,
+                                                              params.history + params.tokens, visible, row_mask,
+                                                              params.scale * 1.44269504089f, fm, fn, exchange,
+                                                              accumulated, row_max, row_sum);
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
         if (row_token[ri] < params.tokens) {
@@ -2478,8 +2499,9 @@ inline void attention_prompt_selected_row(device const float *query, device cons
         head[ri] = kv_head * group + (fm + 8 * ri) % group;
         row_pointer[ri] = query + (ulong(token) * query_heads + head[ri]) * D;
     }
-    half q_frag[D / 16][8];
-    chunk_query<D>(row_pointer, fn, q_frag);
+    // the query's halves read at each op, not held: 1,560 -> 1,405 us at 512 deep rows from 30,208 (diagnostic,
+    // `selected_prompt_attention_deep_walk_speed`, the same output bits)
+    const DeviceQueryFloat q_frag{{row_pointer[0], row_pointer[1]}, fn};
     float accumulated[D / 32][16];
     #pragma unroll
     for (uint c = 0; c < D / 32; ++c) {
@@ -2492,8 +2514,9 @@ inline void attention_prompt_selected_row(device const float *query, device cons
     float row_sum[2] = {0.0f, 0.0f};
     const uint visible[2] = {walked, walked};
     device const uint *const no_mask[2] = {nullptr, nullptr};
-    selected_walk<D, false>(q_frag, rows, kv_head, walked, max(walked, 1u), visible, no_mask,
-                            params.scale * 1.44269504089f, fm, fn, exchange, accumulated, row_max, row_sum);
+    selected_walk<D, false, decltype(rows), DeviceQueryFloat>(q_frag, rows, kv_head, walked, max(walked, 1u),
+                                                               visible, no_mask, params.scale * 1.44269504089f, fm,
+                                                               fn, exchange, accumulated, row_max, row_sum);
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
         if (fm + 8 * ri < group) {

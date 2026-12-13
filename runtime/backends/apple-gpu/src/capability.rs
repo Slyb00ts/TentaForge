@@ -463,10 +463,15 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // ABI 36 group 35 (ADR-0064): tickets for the batched step and the encoder, one in flight per
     // executable (`executor::async_words`).
     capabilities.async_step = true;
-    // ABI 44 group 41: `enqueue_step_greedy` leaves a greedy decode round of Gemma 4's dense engine on the device behind
-    // the one before it, the second reading its tokens from the first's picks there (`executor::chained_words`,
-    // `max_in_flight` 2); every other model, and a pool with a store below it or short of backed blocks, answers `BUSY`.
+    // ABI 44 group 41: `enqueue_step_greedy` leaves a greedy decode round of Gemma 4's dense engine or of the hybrid
+    // engine's Stream program on the device behind the one before it, the second reading its tokens from the first's
+    // picks there (`executor::chained_words`, `max_in_flight` 2); every other model, and a pool with a store below it or
+    // short of backed blocks, answers `BUSY`.
     capabilities.chained_greedy = true;
+    // ABI 79 group 50 (ADR-0013 amendment of 2026-12-10): a routed-stream model's chained round reads its tokens from the
+    // previous picks on the device, its pass waiting on a shared event before the first n-gram layer until the host
+    // stages the side rows behind it (`hybrid::chained`); declared beside `step-side-rows` and `chained-greedy` alone.
+    capabilities.side_rows_behind = capabilities.step_side_rows && capabilities.chained_greedy;
     // ABI 38 group 36 (ADR-0065, ADR-0013 amendment of 2026-11-01 on tower attachment): a Qwen3-VL
     // tower (`crate::vision`) leaves image rows in its seats and `attach_tower` lets the hybrid
     // text model take them (`crate::executor::tower_words`). Declared with `tower_attachment_table`

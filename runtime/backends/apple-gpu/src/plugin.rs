@@ -99,7 +99,7 @@ extern "C" fn create(info: *const BackendCreateInfo, out: *mut BackendHandle) ->
 }
 
 extern "C" fn destroy(backend: BackendHandle) -> Status {
-    guard(|| finish_unit(executor::backend().destroy(backend)))
+    guard_beside_a_round(|| finish_unit(executor::backend().destroy(backend)))
 }
 
 extern "C" fn probe(backend: BackendHandle, out: *mut DeviceListRepr) -> Status {
@@ -135,8 +135,26 @@ extern "C" fn get_capabilities(device: DeviceHandle, out: *mut CapabilityBlobRep
 }
 
 /// **Every word enters through here**: the word's device is not known until the executor resolves its handle
-/// (`crate::reason`: a refusal is written to that device's record, group 39), then the shared guard.
+/// (`crate::reason`: a refusal is written to that device's record, group 39), then the shared guard. While a chained
+/// round waits on the device for its side rows (ABI 79) the word is the ordinary `BUSY` before any effect
+/// ([`executor::waits_behind_a_round`]); the words that run beside such a round enter through [`guard_beside_a_round`].
 fn guard(body: impl FnOnce() -> Status) -> Status {
+    crate::reason::begin_word();
+    let status = core_ffi::guard(|| {
+        if executor::waits_behind_a_round() {
+            return Status::BUSY;
+        }
+        body()
+    });
+    crate::reason::end_word(status);
+    status
+}
+
+/// [`guard`] for the words that run while a chained round waits for its side rows: the chained group's own
+/// (`enqueue_step_greedy`, `collect_step_greedy`, `stage_side_rows_behind`), `poll_step`, which waits for nothing, and
+/// the teardowns (`destroy`, `close_device`, `set_lifecycle_phase`, `unload_region`, `publish_rebind`,
+/// `abort_rebind`), which let such a round go and drain every round before they free anything.
+fn guard_beside_a_round(body: impl FnOnce() -> Status) -> Status {
     crate::reason::begin_word();
     let status = core_ffi::guard(body);
     crate::reason::end_word(status);
@@ -169,12 +187,12 @@ extern "C" fn open_device(
 }
 
 extern "C" fn close_device(device: DeviceHandle) -> Status {
-    guard(|| finish_unit(executor::backend().close_device(device)))
+    guard_beside_a_round(|| finish_unit(executor::backend().close_device(device)))
 }
 
 /// The phase crosses as a `u32`; a number this build does not define is `INVALID`.
 extern "C" fn set_lifecycle_phase(backend: BackendHandle, phase: u32) -> Status {
-    guard(|| {
+    guard_beside_a_round(|| {
         let Some(phase) = LifecyclePhase::from_repr(phase) else {
             return Status::INVALID;
         };
@@ -990,7 +1008,7 @@ extern "C" fn load_region(
 }
 
 extern "C" fn unload_region(executable: ExecutableHandle) -> Status {
-    guard(|| finish_unit(executor::backend().unload_region(executable)))
+    guard_beside_a_round(|| finish_unit(executor::backend().unload_region(executable)))
 }
 
 extern "C" fn get_binding_schema(
@@ -1028,11 +1046,11 @@ extern "C" fn prepare_rebind(
 }
 
 extern "C" fn publish_rebind(executable: ExecutableHandle, candidate: ExecutableHandle) -> Status {
-    guard(|| finish_unit(executor::backend().publish_rebind(executable, candidate)))
+    guard_beside_a_round(|| finish_unit(executor::backend().publish_rebind(executable, candidate)))
 }
 
 extern "C" fn abort_rebind(candidate: ExecutableHandle) -> Status {
-    guard(|| finish_unit(executor::backend().abort_rebind(candidate)))
+    guard_beside_a_round(|| finish_unit(executor::backend().abort_rebind(candidate)))
 }
 
 extern "C" fn execute(
@@ -2961,7 +2979,7 @@ extern "C" fn poll_step(
 ) -> Status {
     use tenta_device::plugin::repr::StepStateRepr;
     use tenta_pool_runtime::tickets::StepPoll as AppleStepPoll;
-    guard(|| {
+    guard_beside_a_round(|| {
         if !ffi::can_write(out) {
             return Status::INVALID;
         }
@@ -3031,7 +3049,7 @@ extern "C" fn enqueue_step_greedy(
     steps: SliceRepr<tenta_device::plugin::repr::ChainedStepRepr>,
     ticket: u64,
 ) -> Status {
-    guard(|| {
+    guard_beside_a_round(|| {
         let Ok(seat) = read(seat) else {
             return Status::INVALID;
         };
@@ -3057,7 +3075,7 @@ extern "C" fn collect_step_greedy(
     answers: MutSliceRepr<tenta_device::plugin::repr::GreedyPickRepr>,
     out: *mut u64,
 ) -> Status {
-    guard(|| {
+    guard_beside_a_round(|| {
         if !ffi::can_write(out) {
             return Status::INVALID;
         }
@@ -3127,11 +3145,32 @@ extern "C" fn stage_side_rows(
     })
 }
 
+/// **ABI 79 group 50 `stage_side_rows_behind`**: the side rows of a chained round already on the device, waiting there for
+/// them before its first n-gram layer; run on the plugin's state as it stands (settling would wait on that round).
+extern "C" fn stage_side_rows_behind(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    rows: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    guard_beside_a_round(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let Some(rows) = ffi::read_step_side_rows(rows) else {
+            return Status::INVALID;
+        };
+        match executor::chain_backend().stage_side_rows_behind(&seat, ticket, &rows) {
+            Ok(()) => Status::OK,
+            Err(status) => status,
+        }
+    })
+}
+
 fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
     tenta_device::plugin::api::StepSideRowsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
         stage_side_rows: Some(stage_side_rows),
-        stage_side_rows_behind: None,
+        stage_side_rows_behind: Some(stage_side_rows_behind),
     }
 }
 

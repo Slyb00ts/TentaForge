@@ -68,6 +68,13 @@ impl StreamSideRows {
     ///
     /// [`AppleRefusal::InputRefused`] for rows of another count or size than the table's.
     pub(crate) fn stage(&mut self, rows: StepSideRows) -> AppleResult<()> {
+        self.admit(&rows)?;
+        self.staged = Some(rows);
+        Ok(())
+    }
+
+    /// Rows of the table's count and size, or the refusal that names both.
+    fn admit(&self, rows: &StepSideRows) -> AppleResult<()> {
         if rows.heads() != self.heads || rows.row_bytes() as usize != self.row_bytes {
             return Err(refused(format!(
                 "side rows of {} heads of {} bytes; the n-gram table's are {} of {} ({})",
@@ -78,7 +85,6 @@ impl StreamSideRows {
                 self.encoding.name()
             )));
         }
-        self.staged = Some(rows);
         Ok(())
     }
 
@@ -94,6 +100,34 @@ impl StreamSideRows {
             .staged
             .as_ref()
             .ok_or_else(|| refused("a routed-stream pass with no side rows staged".to_owned()))?;
+        let keys: Vec<Option<SideRowKey>> = keys.iter().copied().map(Some).collect();
+        self.decode_from(staged, &keys, into)
+    }
+
+    /// **The rows staged behind a chained round decoded** (ABI 79): [`Self::decode`] over `rows` in place of the rows
+    /// staged for the next step word, a key that is `None` (a row whose previous pick was no token) leaving its values
+    /// as they were.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::InputRefused`] for rows of another count or size than the table's, a key no row is, or an `into`
+    /// of another length; nothing is decoded then.
+    pub(crate) fn decode_behind(
+        &self,
+        rows: &StepSideRows,
+        keys: &[Option<SideRowKey>],
+        into: &mut [f32],
+    ) -> AppleResult<()> {
+        self.admit(rows)?;
+        self.decode_from(rows, keys, into)
+    }
+
+    fn decode_from(
+        &self,
+        staged: &StepSideRows,
+        keys: &[Option<SideRowKey>],
+        into: &mut [f32],
+    ) -> AppleResult<()> {
         let values = self.values();
         if into.len() != keys.len() * values {
             return Err(refused(format!(
@@ -105,15 +139,21 @@ impl StreamSideRows {
         let rows = keys
             .iter()
             .map(|key| {
-                staged.row_of(*key).ok_or_else(|| {
-                    refused(format!(
-                        "no side rows staged for seat {}, token {}, position {}",
-                        key.slot, key.token, key.position
-                    ))
+                key.map(|key| {
+                    staged.row_of(key).ok_or_else(|| {
+                        refused(format!(
+                            "no side rows staged for seat {}, token {}, position {}",
+                            key.slot, key.token, key.position
+                        ))
+                    })
                 })
+                .transpose()
             })
-            .collect::<AppleResult<Vec<&[u8]>>>()?;
+            .collect::<AppleResult<Vec<Option<&[u8]>>>>()?;
         for (bytes, out) in rows.into_iter().zip(into.chunks_exact_mut(values)) {
+            let Some(bytes) = bytes else {
+                continue;
+            };
             for (part, head) in bytes
                 .chunks_exact(self.row_bytes)
                 .zip(out.chunks_exact_mut(self.width))

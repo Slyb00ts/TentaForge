@@ -2509,6 +2509,7 @@ mod imp {
         pub(crate) fn chain_refusal(&self, reaches: &[(usize, usize)]) -> Option<&'static str> {
             match self {
                 Self::Dense(engine) => engine.chain_refusal(reaches),
+                Self::Hybrid(engine) => engine.chain_refusal(reaches),
                 _ => Some("this model takes no chained step"),
             }
         }
@@ -2524,6 +2525,7 @@ mod imp {
             let view = view_of(arena)?;
             match self {
                 Self::Dense(engine) => engine.enqueue_chained(device.metal(), &view, steps, lane),
+                Self::Hybrid(engine) => engine.enqueue_chained(device.metal(), &view, steps, lane),
                 _ => Err(crate::refusal::AppleRefusal::ChainWaits(
                     "this model takes no chained step",
                 )),
@@ -2537,6 +2539,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<(Vec<[u32; 4]>, std::time::Duration)> {
             match self {
                 Self::Dense(engine) => engine.complete_chained(pass),
+                Self::Hybrid(engine) => engine.complete_chained(pass),
                 _ => Err(crate::refusal::AppleRefusal::NotComputed(
                     "a chained round of a model that takes none".to_owned(),
                 )),
@@ -2545,8 +2548,25 @@ mod imp {
 
         /// Every chained round of this model has completed.
         pub(crate) fn chains_completed(&mut self) {
-            if let Self::Dense(engine) = self {
-                engine.chains_completed();
+            match self {
+                Self::Dense(engine) => engine.chains_completed(),
+                Self::Hybrid(engine) => engine.chains_completed(),
+                _ => {}
+            }
+        }
+
+        /// **Writes the side rows staged behind the chained round in lane `lane`** (ABI 79): the Stream program's.
+        pub(crate) fn stage_side_rows_behind(
+            &mut self,
+            lane: usize,
+            keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+            rows: &tenta_device::plugin::repr::StepSideRows,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.stage_side_rows_behind(lane, keys, rows),
+                _ => Err(crate::refusal::AppleRefusal::NotComputed(
+                    "side rows staged behind a round of a model whose steps read none".to_owned(),
+                )),
             }
         }
 
@@ -3743,6 +3763,22 @@ mod imp {
         pub(crate) fn state(&self) -> Option<bool> {
             match *self {}
         }
+
+        pub(crate) fn waits_behind(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn lane(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn release_behind(&self) {
+            match *self {}
+        }
+
+        pub(crate) fn cancel_behind(&self) {
+            match *self {}
+        }
     }
 
     impl PlatformEngine {
@@ -4380,6 +4416,15 @@ mod imp {
         }
 
         pub(crate) fn chains_completed(&mut self) {
+            match *self {}
+        }
+
+        pub(crate) fn stage_side_rows_behind(
+            &mut self,
+            _lane: usize,
+            _keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+            _rows: &tenta_device::plugin::repr::StepSideRows,
+        ) -> crate::refusal::AppleResult<()> {
             match *self {}
         }
 

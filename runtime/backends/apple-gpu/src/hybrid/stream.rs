@@ -26,7 +26,7 @@ use super::{
 };
 use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::engine::{
-    ArenaView, LayerSource, PassAnswers, PickBuffers, encode_picks, format_of, narrow,
+    ArenaView, LayerSource, PassAnswers, PassOutcome, PickBuffers, encode_picks, format_of, narrow,
     read_answers, stage_picks,
 };
 use crate::platform::Pick;
@@ -414,9 +414,46 @@ impl MetalStream {
     pub(crate) fn stage_side_rows(&mut self, rows: StepSideRows) -> AppleResult<()> {
         self.side.stage(rows)
     }
+
+    /// The stream's branches (a row's tokens are its token once a branch).
+    pub(crate) fn branches(&self) -> AppleResult<usize> {
+        usize::try_from(self.figures.branches).map_err(|_| AppleRefusal::OutOfRange)
+    }
+
+    /// Values a step row's decoded side rows take.
+    pub(crate) const fn side_values(&self) -> usize {
+        self.side.values()
+    }
+
+    /// **The rows staged behind a chained round decoded** (ABI 79, [`StreamSideRows::decode_behind`]).
+    pub(crate) fn decode_side_rows(
+        &self,
+        rows: &StepSideRows,
+        keys: &[Option<SideRowKey>],
+        into: &mut [f32],
+    ) -> AppleResult<()> {
+        self.side.decode_behind(rows, keys, into)
+    }
+
+    /// The pass's scratch holds what it lets go of while a chained round is on the device (`hold`), or lets it go.
+    pub(crate) fn hold_dropped(&mut self, hold: bool) {
+        self.scratch.hold_dropped(hold);
+    }
 }
 
 use crate::stream_program::pass_role::*;
+
+/// **A chained round's wait let go where its pass stops before it is left on the device** (ABI 79): dropped armed, it
+/// signals the wait, so a batch dropped on a refusal never waits for rows no host will stage.
+struct LetGo<'a>(Option<&'a crate::engine::BehindWait>);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        if let Some(wait) = self.0 {
+            wait.cancel();
+        }
+    }
+}
 
 /// What each run of the pass is.
 struct RunInfo {
@@ -1067,7 +1104,6 @@ impl HybridEngine {
     /// **One pass of the Stream program over `runs`** ([`super::HybridEngine::pass`]'s contract: rows in run order,
     /// [`PassAnswered::All`] every row answered, [`PassAnswered::Last`] the last row of the single run; [`PassAnswered::EachRun`] a
     /// packed prompt pass's, the last row of each run `picked` names, `picked` one entry a run).
-    #[allow(clippy::too_many_lines)]
     pub(super) fn stream_pass(
         &mut self,
         device: &MetalDevice,
@@ -1077,6 +1113,31 @@ impl HybridEngine {
         answered: PassAnswered,
         picked: &[Pick],
     ) -> AppleResult<(PassAnswers, f64)> {
+        match self.stream_pass_round(device, arena, runs, verify, answered, picked, None)? {
+            (PassOutcome::Answered(answers), seconds) => Ok((answers, seconds)),
+            (PassOutcome::Chained(_), _) => Err(AppleRefusal::NotComputed(
+                "a pass left on the device that was not a chained round".to_owned(),
+            )),
+        }
+    }
+
+    /// **[`Self::stream_pass`], or under `chain` a chained round's pass** (ABI 44 group 41): the same programs, with the
+    /// host's words of the pass ([`super::chained::STREAM_LANE_ROLES`]) and its pick buffers in the round's lane,
+    /// `chain_tokens_u32` first where a row reads the pick of the round before it (the other lane's records), the work
+    /// from the first n-gram layer on waiting on the device for the side rows staged behind the round where it reads its
+    /// tokens there (ABI 79, the round's [`crate::engine::BehindWait`]), and the command buffers committed and left on
+    /// the device ([`PassOutcome::Chained`]); the seats hold their positions at once.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(super) fn stream_pass_round(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[super::PassRun<'_>],
+        verify: bool,
+        answered: PassAnswered,
+        picked: &[Pick],
+        chain: Option<super::chained::StreamRound<'_>>,
+    ) -> AppleResult<(PassOutcome, f64)> {
         // before any refusal: a refused pass encoded nothing, and the callers read the flag to keep the seats' positions
         self.pass_encoded = false;
         // **The layers this pass runs** (ABI 80): every one, or a cut prompt pass's segment; taken whatever it answers
@@ -1264,7 +1325,10 @@ impl HybridEngine {
             }
         }
         let mut embedded = vec![0.0_f32; count * ple];
-        program.side.decode(&keys, &mut embedded)?;
+        // (ABI 79) a round that reads its tokens on the device has its rows staged behind it, into these words
+        if chain.is_none_or(|chain| chain.behind.is_none()) {
+            program.side.decode(&keys, &mut embedded)?;
+        }
         let all_runs: Vec<StreamSeatRun> = infos
             .iter()
             .enumerate()
@@ -1324,6 +1388,18 @@ impl HybridEngine {
             !all_rows && Pick::none_answered(picked)
         };
         crate::platform::count_headless(headless);
+        // **A pass that answers nothing leaves its last layer's tail unrun** (the TF-P02-140 queue's item 6): past the
+        // last layer's mixer no row of such a pass is read by anything after it, so it writes that layer's keys and
+        // values, its indexer's lane and ring and its recurrent records (what a later step reads) and stops: no query
+        // product, no attention, no output product, no write, no routed block and no final read. A verify, an MTP head,
+        // a DSpine drafter or a feature dump following the pass keeps it whole; a DFlash drafter's taps are taken at a
+        // layer's read, before the tail, so they are unchanged.
+        let tail_unrun = headless
+            && !verify
+            && self.mtp.is_none()
+            && self.dspine.is_none()
+            && self.dump.is_none();
+        let last_layer = layers - 1;
         let pick_list = stage_picks(picked)?;
         let sizes = crate::stream_program::stream_pass_scratch(
             &f,
@@ -1342,7 +1418,11 @@ impl HybridEngine {
             (EMBEDDED, floats_of(&embedded)),
             (TOKENS, words_of(&tokens)),
         ];
-        let picks = PickBuffers::staged(self.picks.take(), device, self.pool.seats(), &pick_list)?;
+        let held_picks = match chain {
+            Some(chain) => self.chain_lanes.lane(chain.round.lane)?.picks.take(),
+            None => self.picks.take(),
+        };
+        let picks = PickBuffers::staged(held_picks, device, self.pool.seats(), &pick_list)?;
         let pick_params = picks.params_offset();
         // **A cut pass goes on, or is given up** (ABI 80): any other pass naming its seat gives it up, and so does another
         // cut pass's first segment (one set of kept rows); a pass between its segments that names another seat keeps it.
@@ -1407,7 +1487,7 @@ impl HybridEngine {
         let slot = |role: usize| base + role;
         let places = self.recurrent.len();
         let encoded = std::cell::Cell::new(false);
-        let outcome = (|| -> AppleResult<(PassAnswers, f64)> {
+        let outcome = (|| -> AppleResult<(PassOutcome, f64)> {
             {
                 let program = self
                     .program
@@ -1415,6 +1495,11 @@ impl HybridEngine {
                     .ok_or_else(|| malformed("a Stream pass with no program".to_owned()))?;
                 for (role, bytes) in sizes.iter().enumerate() {
                     let buffer = match uploads.iter().find(|(at, _)| *at == role) {
+                        // a chained round's own words, in its lane: the round before it may still read the scratch's
+                        Some((_, data)) if chain.is_some() => {
+                            let lane = chain.map_or(0, |chain| chain.round.lane);
+                            self.chain_lanes.upload(device, lane, role, data)?
+                        }
                         Some((_, data)) => program.scratch.upload(device, role, data)?,
                         // (ABI 80) a cut pass that goes on reads the rows its segment before kept, and the scratch's
                         // own wait among the spares
@@ -1593,6 +1678,9 @@ impl HybridEngine {
             )?;
             encoded.set(true);
             let mut batch = device.batch_with(&mut set, true)?;
+            // (ABI 79) a pass that stops after its wait was encoded lets it go before the batch's drop waits for the
+            // device (dropped before the batch): its rows read whatever the lane held, and the seats are given up
+            let mut let_go = LetGo(chain.and_then(|chain| chain.behind));
             let (token_slot, stream_slot) = (slot(TOKENS), slot(STREAM));
             // **the slot of run `run`'s `index`-th recurrent place in the pass** (its seat's own, or the walked copy of a
             // cut pass): the active seat's place, else the run's own past the pass's buffers
@@ -1663,6 +1751,25 @@ impl HybridEngine {
             let capture_slot = base + ROLES;
             let capture_stride = stash_rows.map_or(count, |_| super::DFLASH_STASH_ROWS);
             let capture_first = stash_rows.unwrap_or(0);
+            // **a chained round's tokens from the picks of the round before it**, on the device, first (one a stream row:
+            // the round's sources name each row's record once a branch)
+            if let Some(chain) = chain
+                && let Some((sources, records)) = this.chain_lanes.reads_previous(chain.round)?
+            {
+                let words = narrow(vocabulary, "vocabulary")?;
+                let rows_named = chain.round.sources.len();
+                batch.encode(move |set| {
+                    let ([], [tokens]) = set.slots([], [token_slot])?;
+                    kernels.chain_tokens_u32(
+                        words,
+                        crate::shape::PickRecord::Whole,
+                        rows_named,
+                        sources,
+                        tokens,
+                        records,
+                    )
+                })?;
+            }
             if !goes_on {
                 batch.encode(move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
@@ -2077,6 +2184,11 @@ impl HybridEngine {
                 }
                 // **The n-gram layer** adds its rows to the stream before the mixer's read, which norms it again.
                 if layer_index == parts.ngram.layer {
+                    // (ABI 79) a round whose tokens were read on the device waits here for its side rows, staged behind it
+                    if let Some(wait) = chain.and_then(|chain| chain.behind) {
+                        let (event, value) = wait.event();
+                        batch.flush_behind(event, value)?;
+                    }
                     let ngram = parts.ngram;
                     let history = program
                         .places
@@ -2572,8 +2684,14 @@ impl HybridEngine {
                             products,
                             slot(BLOCK_INPUT),
                         )?;
-                        for (index, (plane, rows_read, output)) in
-                            products.into_iter().enumerate().filter(|_| !fused)
+                        // (item 6) the last layer of a pass that answers nothing projects no query: its keys, values and
+                        // index rows only, the key product the group's first
+                        let tail = tail_unrun && layer_index == last_layer;
+                        let first_product = usize::from(tail);
+                        for (index, (plane, rows_read, output)) in products
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(index, _)| !fused && *index >= first_product)
                         {
                             this.stream_product(
                                 &mut batch,
@@ -2585,32 +2703,47 @@ impl HybridEngine {
                                 slot(BLOCK_INPUT),
                                 output,
                                 slot(HALF),
-                                index == 0,
+                                index == first_product,
                             )?;
                         }
                         let (projection, key, value) = (slot(QPROJ), slot(KEY), slot(VALUE));
                         let (query, key_normed, attended) =
                             (slot(QUERY), slot(KEY_NORMED), slot(ATTENDED));
                         let (q_norm, k_norm) = (layer.q_norm, layer.k_norm);
-                        batch.encode(move |set| {
-                            let ([input], [output]) = set.slots([projection], [query])?;
-                            let weight = vector_view(vectors, q_norm, head_dim)?;
-                            kernels.rms_norm_f32(query_norm, input, weight, output)
-                        })?;
-                        batch.encode_unordered(move |set| {
-                            let ([input], [output]) = set.slots([key], [key_normed])?;
-                            let weight = vector_view(vectors, k_norm, head_dim)?;
-                            kernels.rms_norm_f32(key_norm, input, weight, output)
-                        })?;
                         let rotary = slot(ROTARY);
-                        batch.encode(move |set| {
-                            let ([table], [values]) = set.slots([rotary], [query])?;
-                            kernels.rotary_f32(query_rotary, values, table)
-                        })?;
-                        batch.encode_unordered(move |set| {
-                            let ([table], [values]) = set.slots([rotary], [key_normed])?;
-                            kernels.rotary_f32(key_rotary, values, table)
-                        })?;
+                        // (item 6) where no query launch stands before the key's to order it behind the products, the
+                        // key's norm and rotation wait on their own
+                        macro_rules! key_launches {
+                            ($encode:ident) => {{
+                                batch.$encode(move |set| {
+                                    let ([input], [output]) = set.slots([key], [key_normed])?;
+                                    let weight = vector_view(vectors, k_norm, head_dim)?;
+                                    kernels.rms_norm_f32(key_norm, input, weight, output)
+                                })?;
+                            }};
+                            ($encode:ident, rotary) => {{
+                                batch.$encode(move |set| {
+                                    let ([table], [values]) = set.slots([rotary], [key_normed])?;
+                                    kernels.rotary_f32(key_rotary, values, table)
+                                })?;
+                            }};
+                        }
+                        if tail {
+                            key_launches!(encode);
+                            key_launches!(encode, rotary);
+                        } else {
+                            batch.encode(move |set| {
+                                let ([input], [output]) = set.slots([projection], [query])?;
+                                let weight = vector_view(vectors, q_norm, head_dim)?;
+                                kernels.rms_norm_f32(query_norm, input, weight, output)
+                            })?;
+                            key_launches!(encode_unordered);
+                            batch.encode(move |set| {
+                                let ([table], [values]) = set.slots([rotary], [query])?;
+                                kernels.rotary_f32(query_rotary, values, table)
+                            })?;
+                            key_launches!(encode_unordered, rotary);
+                        }
                         let kv_row_bytes = kv * 4;
                         let mut first_dispatch = true;
                         for (source_slot, cache, plane) in [
@@ -2707,6 +2840,10 @@ impl HybridEngine {
                                     ring,
                                 )
                             })?;
+                            // (item 6) the lane and the ring written, the tail's rows attend nothing
+                            if tail {
+                                continue;
+                            }
                             let run_rows = info.rows.clone();
                             batch.encode(move |set| {
                                 let ([rows_buffer, queries, lane], [scores_buffer]) =
@@ -2848,6 +2985,10 @@ impl HybridEngine {
                                 )
                             })?;
                         }
+                        // (item 6) a tail left unrun ends the pass here: its keys, values, lane and ring are written
+                        if tail {
+                            continue;
+                        }
                         let gate_offset = head_dim * 4;
                         // with the half copy the output product reads where it reads one (`sigmoid_gate_f16`,
                         // `f32_to_f16`'s bits)
@@ -2894,6 +3035,11 @@ impl HybridEngine {
                             "a layer's planes disagree with its seat's kind".to_owned(),
                         ));
                     }
+                }
+                // (item 6) a recurrent last layer of a pass that answers nothing has written its records: its output
+                // goes nowhere
+                if tail_unrun && layer_index == last_layer {
+                    continue;
                 }
                 write_stream!(stream_layer.ffn.norm);
                 let (gate_stack, gate_view) = this.expert_stack(arena, layer.ffn_gate, experts)?;
@@ -3360,7 +3506,7 @@ impl HybridEngine {
                 }
             }
             // the final mixer's read: the model's last norm (there is no other), then the head
-            if !cutting {
+            if !cutting && !tail_unrun {
                 read!(parts.final_mix, final_shape, 0, None, all_rows);
             }
             let (x, last, logits) = (slot(BLOCK_INPUT), slot(LAST), slot(LOGITS));
@@ -3416,6 +3562,17 @@ impl HybridEngine {
                     (logits, pick_indices, pick_records),
                 )?;
             }
+            if chain.is_some() {
+                // SAFETY: every buffer of the set goes back to the engine below and stays allocated until the round is
+                // completed (the round's lane, the seats' places, and the two scratches, which hold what they would drop
+                // while a round is in flight, `PassScratch::hold_dropped`); the host writes nothing the round reads
+                // before then: a word that could completes the engine's rounds first (`executor::chained_words`), the
+                // next round writes its own lane, and the side rows staged behind this one land before its wait ends.
+                let_go.0 = None;
+                #[allow(unsafe_code)]
+                let flight = unsafe { batch.detach() };
+                return Ok((PassOutcome::Chained(flight), 0.0));
+            }
             let report = batch.finish()?;
             let answers = if headless || cutting {
                 PassAnswers {
@@ -3431,7 +3588,7 @@ impl HybridEngine {
                     picked,
                 )?
             };
-            Ok((answers, report.gpu_seconds))
+            Ok((PassOutcome::Answered(answers), report.gpu_seconds))
         })();
         self.pass_encoded = encoded.get();
         // **a cut capture the pass never reached is restored** (a refusal before it was set, an allocation of the
@@ -3526,6 +3683,12 @@ impl HybridEngine {
                 program.walked = std::mem::take(&mut walked);
             }
             for (role, buffer) in working.into_iter().enumerate() {
+                if let Some(chain) = chain
+                    && super::chained::STREAM_LANE_ROLES.contains(&role)
+                {
+                    self.chain_lanes.keep(chain.round.lane, role, buffer);
+                    continue;
+                }
                 if cutting
                     && outcome.is_ok()
                     && (role == STREAM || role == NORMED)
@@ -3539,7 +3702,15 @@ impl HybridEngine {
             }
             program.cut_spares.append(&mut kept_rows);
         }
-        self.picks = PickBuffers::take_back(&mut set, pick_capacity);
+        let picks = PickBuffers::take_back(&mut set, pick_capacity);
+        match chain {
+            Some(chain) => {
+                if let Ok(lane) = self.chain_lanes.lane(chain.round.lane) {
+                    lane.picks = picks;
+                }
+            }
+            None => self.picks = picks,
+        }
         self.seat = set;
         for info in &infos {
             if info.extra_at.is_none() {

@@ -1396,3 +1396,102 @@ fn the_masked_attention_rate_after_32k() {
         times[times.len() / 2]
     );
 }
+
+/// **The selected prompt attention at Qwen4-35B-A3B's shape, timed** (`attention_prompt_selected`): sixteen query heads
+/// over two key heads of 256; 512 deep rows from position 30,208 (the 32K prompt's last pass's depth, each walking its
+/// own list) and 1,024 shallow rows from 3,072 (walking the cache as it lies). Each row's mask is one shared draw of the
+/// budget's 512 complete blocks (every complete block for the shallow rows, fewer than the budget) and the block it
+/// stands in while that is incomplete, so neighbouring rows read the same cache rows as a served prompt's mostly do. Prints the best of twenty
+/// dispatches and a digest of the output, the bits a schedule change must keep. A diagnostic, not a check.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn selected_prompt_attention_walk_speed() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let (heads, kv_heads, width) = (16_usize, 2_usize, 256_usize);
+    let kv_width = kv_heads * width;
+    let row_values = heads * width;
+    for (history, prompt) in [(30_208_usize, 512_usize), (3_072, 1_024)] {
+        let length = history + prompt;
+        let mut numbers = Numbers(0x5eed_0d1e);
+        let pool_blocks = length.div_ceil(POOL);
+        let table: Vec<u32> = (0..pool_blocks)
+            .map(|i| (i * 7 % pool_blocks) as u32)
+            .collect();
+        let cache: Vec<Vec<u8>> = (0..2)
+            .map(|_| {
+                (0..pool_blocks * POOL * kv_width)
+                    .flat_map(|_| {
+                        half_of(((numbers.next() % 1025) as f32 - 512.0) / 256.0).to_le_bytes()
+                    })
+                    .collect()
+            })
+            .collect();
+        let keys = upload(device, &cache[0]);
+        let values = upload(device, &cache[1]);
+        let table_buffer = upload(device, &word_bytes(&table));
+        let paging = crate::shape::KvPaging::new(kv_width as u32, POOL as u32, pool_blocks as u32)
+            .expect("a paging");
+        let mask_stride = qsa::mask_words(qsa::attended_blocks(length - 1));
+        // one draw of the budget's blocks among the first row's complete ones, every row's own open block beside it
+        let complete = qsa::visible_blocks(history);
+        let mut chosen: Vec<usize> = (0..complete).collect();
+        let budget = qsa::BUDGET_BLOCKS.min(complete);
+        for i in 0..budget {
+            let j = i + (numbers.next() as usize) % (complete - i);
+            chosen.swap(i, j);
+        }
+        chosen.truncate(budget);
+        let mut masks = vec![0_u32; prompt * mask_stride];
+        for row in 0..prompt {
+            // the block the row stands in, only while it is incomplete (a complete one would be a 513th of the budget)
+            let position = history + row;
+            let open_block = (qsa::attended_blocks(position) > qsa::visible_blocks(position))
+                .then(|| qsa::attended_blocks(position) - 1);
+            for &block in chosen.iter().chain(open_block.iter()) {
+                masks[row * mask_stride + block / 32] |= 1 << (block % 32);
+            }
+        }
+        let query = upload(device, &bytes(&numbers.values(prompt * row_values, 1.0)));
+        let mask = upload(device, &word_bytes(&masks));
+        let shape = crate::shape::AttentionShape::new(
+            heads as u32,
+            kv_heads as u32,
+            width as u32,
+            prompt as u32,
+            history as u32,
+            1.0 / (width as f32).sqrt(),
+        )
+        .expect("a shape");
+        let mut output = zeroed(device, prompt * row_values * 4);
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let report = device
+                .run(&[opened
+                    .kernels
+                    .attention_prompt_selected(
+                        shape,
+                        paging,
+                        (&query, &table_buffer, &mask),
+                        (&keys, &values),
+                        &mut output,
+                        mask_stride,
+                    )
+                    .expect("an attention")])
+                .expect("ran");
+            best = best.min(report.gpu_seconds);
+        }
+        let digest = bits(&floats(&output, prompt * row_values))
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, word| {
+                (hash ^ u64::from(*word)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        eprintln!(
+            "SELECTED rows={prompt} from={history}: {:.1} us, fnv={digest:016x}",
+            best * 1e6
+        );
+    }
+}

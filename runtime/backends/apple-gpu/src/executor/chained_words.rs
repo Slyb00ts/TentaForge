@@ -69,6 +69,43 @@ impl ModelChains {
         self.holds.retain(|(key, _, _)| rounds.holds(*key));
     }
 
+    /// **Whether a live round waits on the device for side rows not yet staged behind it** (ABI 79): until they are,
+    /// the queue holds every command buffer committed after it.
+    pub(super) fn waits_behind(&self) -> bool {
+        self.holds.iter().any(|(key, _, _)| {
+            self.rounds
+                .device_pass(*key)
+                .is_some_and(ChainPass::waits_behind)
+        })
+    }
+
+    /// **Lets every round waiting for side rows go with none staged, then completes every round on the device** (a
+    /// teardown: an unload, a release, the record dropped): nothing is left on the queue, so a synchronous submit runs
+    /// and a buffer is freed under no pass. A cancelled round fails at its collect; the tickets stay in the book.
+    pub(super) fn cancel_and_drain(&mut self, engine: &mut crate::platform::PlatformEngine) {
+        let tickets: Vec<TicketKey> = self.holds.iter().map(|(key, _, _)| *key).collect();
+        for key in tickets {
+            if let Some(pass) = self.rounds.device_pass(key)
+                && pass.waits_behind()
+            {
+                pass.cancel_behind();
+                self.rounds.mark_staged_behind(key.1);
+            }
+        }
+        self.rounds.settle(
+            |pass| {
+                engine
+                    .complete_chained(pass)
+                    .map(|(records, elapsed)| (picks(records), elapsed))
+                    .map_err(|refusal| carried(&refusal))
+            },
+            answered,
+        );
+        if self.rounds.on_device() == 0 {
+            engine.chains_completed();
+        }
+    }
+
     /// **The lane a new round takes**: the one the newest live round does not hold (a model holds two rounds at most,
     /// and a third is refused before this), so a `PREVIOUS_PICK` row reads the newest round's records from the other
     /// lane whatever rounds an unload abandoned.
@@ -77,6 +114,22 @@ impl ModelChains {
             (lane + 1) % super::APPLE_TICKET_LIMITS.chained
         })
     }
+}
+
+/// **Whether this word must wait behind a chained round** (ABI 79): a round of any model waits on the device for side
+/// rows not yet staged behind it, so every word but the chained group's, `poll_step` and a teardown is the ordinary
+/// `BUSY` before any effect, its record the contract's whole sentence (a wait on a step). The staging word needs the
+/// plugin's lock, a synchronous submit would wait on the queue behind the round, and a reservation could free or grow
+/// what the round still reads.
+pub(crate) fn waits_behind_a_round() -> bool {
+    if !super::chain_backend().chained_waits_behind() {
+        return false;
+    }
+    crate::reason::note(
+        RefusalReasonRepr::OTHER,
+        &step_in_flight(CHAINED_ROUND_IN_FLIGHT),
+    );
+    true
 }
 
 /// A round's records as the shared book reads them.
@@ -279,10 +332,15 @@ impl AppleBackend {
                 }
             };
         let seats: Vec<(u64, usize)> = planned.iter().map(|step| (model, step.seat)).collect();
+        let behind = pass.waits_behind();
         record
             .chained
             .rounds
             .start(key, ChainedWord::Greedy, planned, Ok(pass));
+        if behind {
+            // (ABI 79) a settle leaves it on the device until its side rows are staged behind it
+            record.chained.rounds.await_side_rows(key);
+        }
         record
             .chained
             .holds
@@ -355,7 +413,10 @@ impl AppleBackend {
                     && let Some(record) = self.engines.get_mut(&model)
                 {
                     for seat in seats {
-                        let _ = record.engine.truncate_seat(&device.device, seat, 0);
+                        if let Err(refusal) = record.engine.truncate_seat(&device.device, seat, 0) {
+                            // a device that cannot clear the seat answers its own refusal, so the host fences
+                            return Err(refusal.refused());
+                        }
                     }
                 }
                 Err(status)
@@ -366,7 +427,12 @@ impl AppleBackend {
     /// **Completes every chained round on the device** into its model's staging, oldest first, so a word may touch the
     /// engines; the seats stay where the enqueues moved them (their collects retire the tickets). A round that fails
     /// fails every round behind it.
+    ///
+    /// A round that waits on the device for side rows staged behind it (ABI 79) stays there, and so does every round
+    /// behind it ([`ChainedRounds::settle`]): its rows land only once the round before it was collected, by the host's
+    /// next words (`collect_step_greedy`, `stage_side_rows_behind`), which settle nothing.
     pub(super) fn settle_chained(&mut self) {
+        let mut live = false;
         for record in self.engines.values_mut() {
             let super::EngineRecord {
                 engine, chained, ..
@@ -380,14 +446,83 @@ impl AppleBackend {
                 },
                 answered,
             );
-            engine.chains_completed();
+            if chained.rounds.on_device() == 0 {
+                engine.chains_completed();
+            } else {
+                live = true;
+            }
         }
-        self.chains_live = false;
+        self.chains_live = live;
+    }
+
+    /// **`stage_side_rows_behind`** (ABI 79, group 50): the side rows of the oldest live chained round of the
+    /// workspace's model, which waits on the device for them before its first n-gram layer, keyed by the picks the host
+    /// collected (the shared book's keys, [`ChainedRounds::side_rows_behind`]); admitted whole before any effect, then
+    /// written into the round's lane and the round let go. Runs on the plugin's state as it stands: settling would wait
+    /// on the very round this word lets go.
+    ///
+    /// # Errors
+    /// A seat that is not the workspace's; a ticket that is not the oldest live round waiting for its rows, or rows that
+    /// are not its keys (`INVALID`); the engine's refusal of rows of another shape.
+    pub fn stage_side_rows_behind(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), Status> {
+        let refused = |refusal: AppleRefusal| refusal.refused();
+        if seat.slot != 0 {
+            return Err(refused(AppleRefusal::MalformedStepPayload(
+                "stage_side_rows_behind names the workspace, slot zero",
+            )));
+        }
+        let model = self
+            .admit_seat(seat, GroupFunction::StageSideRowsBehind)
+            .map_err(refused)?;
+        let record = self.engines.get_mut(&model).ok_or_else(|| {
+            refused(AppleRefusal::NoEngine(
+                "the model resident on this device has no Metal engine",
+            ))
+        })?;
+        let keys = record.chained.rounds.side_rows_behind(ticket)?;
+        if !tenta_pool_runtime::side_rows::rows_are_the_keys(&keys, rows) {
+            return Err(refused(AppleRefusal::MalformedStepPayload(
+                "side rows behind a chained round that are not its rows",
+            )));
+        }
+        let key = record
+            .chained
+            .holds
+            .iter()
+            .map(|(key, _, _)| *key)
+            .find(|key| key.1 == ticket)
+            .ok_or(Status::INVALID)?;
+        let lane = record
+            .chained
+            .rounds
+            .device_pass(key)
+            .map(ChainPass::lane)
+            .ok_or(Status::INVALID)?;
+        record
+            .engine
+            .stage_side_rows_behind(lane, &keys, rows)
+            .map_err(refused)?;
+        if let Some(pass) = record.chained.rounds.device_pass(key) {
+            pass.release_behind();
+        }
+        record.chained.rounds.mark_staged_behind(ticket);
+        Ok(())
     }
 
     /// **Drops the chained tickets of an executable that is going away**: each round is completed and forgotten, and its
-    /// seats, never collected, hold nothing (their next step starts at zero).
-    pub(super) fn abandon_chained_of(&mut self, raw: u64) {
+    /// seats, never collected, hold nothing (their next step starts at zero). A model's rounds that wait for side rows
+    /// are let go first and every round of the model drained ([`ModelChains::cancel_and_drain`]): a seat's clearing is
+    /// a synchronous submit, which would wait on the queue behind a round nothing will stage any more.
+    ///
+    /// # Errors
+    /// The first refusal of a seat's clearing (a device that failed), once every ticket was dropped.
+    pub(super) fn abandon_chained_of(&mut self, raw: u64) -> Result<(), AppleRefusal> {
+        let mut failed = None;
         let device_of: Vec<(u64, u64)> = self
             .models
             .iter()
@@ -403,6 +538,10 @@ impl AppleBackend {
                 .map(|(key, _, _)| *key)
                 .filter(|key| key.0 == raw)
                 .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            chained.cancel_and_drain(engine);
             for key in keys {
                 let dropped = chained.rounds.abandon(key, |pass| {
                     engine
@@ -416,7 +555,9 @@ impl AppleBackend {
                     .and_then(|(_, device)| self.devices.get(device));
                 if let Some(device) = device {
                     for seat in dropped {
-                        let _ = engine.truncate_seat(&device.device, seat, 0);
+                        if let Err(refusal) = engine.truncate_seat(&device.device, seat, 0) {
+                            failed.get_or_insert(refusal);
+                        }
                     }
                 }
             }
@@ -425,5 +566,22 @@ impl AppleBackend {
                 engine.chains_completed();
             }
         }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// **Whether a chained round of any model waits on the device for its side rows** (ABI 79): every word but this
+    /// group's, `poll_step` and a teardown is then the ordinary `BUSY` before any effect (`plugin::guard`), since the
+    /// staging word needs the plugin and a synchronous submit would wait behind the round.
+    pub(crate) fn chained_waits_behind(&self) -> bool {
+        self.engines
+            .values()
+            .any(|record| record.chained.waits_behind())
+    }
+
+    /// **Whether any model has a live chained round** (a quiesce refuses while one is).
+    pub(super) fn chained_live(&self) -> bool {
+        self.engines
+            .values()
+            .any(|record| record.chained.rounds.is_live())
     }
 }

@@ -646,6 +646,21 @@ impl KvTable {
         }
     }
 
+    /// **The store's free slots [`Self::promised_card_beside`] counts against the promises of every region but
+    /// `regions`** (the slots their unmapped blocks take before the card does): [`BlockTable::promised_unmapped_beside`]
+    /// within [`BlockTable::store_free`]; none on a table that promises from the card (its promises are the card's
+    /// whole) and on a grid card. A room road that counts these slots against the others' promises counts them nowhere
+    /// else.
+    #[must_use]
+    pub fn promised_store_beside(&self, regions: &[usize]) -> usize {
+        match self {
+            Self::Whole(table) if !table.promises_from_the_card() => table
+                .promised_unmapped_beside(regions)
+                .min(table.store_free()),
+            _ => 0,
+        }
+    }
+
     /// [`BlockTable::promised_unmapped_beside`] past [`BlockTable::store_free`]: the card blocks the promises of every
     /// region but `regions` still map beyond what the store's free slots take; none on a grid card. **On a table that
     /// promises from the card** ([`BlockTable::promises_from_the_card`]) a promise within the card is the card's whole,

@@ -744,6 +744,29 @@ mod metal {
     /// `id<MTLCommandQueue>`.
     pub(crate) struct MtlQueue(Object);
 
+    /// **`id<MTLSharedEvent>`**: a value the host sets and a command buffer waits for ([`MtlBatch::flush_behind`]). A
+    /// command buffer that waits on it does not retain it: its owner keeps it until every such buffer completed.
+    pub(crate) struct MtlSharedEvent(Object);
+
+    // SAFETY: a shared event is made to be signalled from any thread; the handle is owned, its messages take no lock.
+    unsafe impl Send for MtlSharedEvent {}
+    // SAFETY: as above; `signaledValue` and its setter are thread-safe by the event's contract.
+    unsafe impl Sync for MtlSharedEvent {}
+
+    impl MtlSharedEvent {
+        /// Sets the event's value: every command buffer waiting for at most `value` goes on.
+        pub(crate) fn signal(&self, value: u64) {
+            // SAFETY: a shared event's `signaledValue` setter takes a `uint64_t` and answers nothing.
+            unsafe { send::<_, ()>(self.0.raw(), c"setSignaledValue:", (value,)) };
+        }
+
+        /// The event's value now.
+        pub(crate) fn signaled(&self) -> u64 {
+            // SAFETY: the getter takes no argument and answers a `uint64_t`.
+            unsafe { send(self.0.raw(), c"signaledValue", ()) }
+        }
+    }
+
     // SAFETY: see `Device`.
     unsafe impl Send for MtlQueue {}
     // SAFETY: see `Device`.
@@ -1250,7 +1273,20 @@ mod metal {
                 open: true,
                 opened: std::time::Instant::now(),
                 committed: None,
+                behind: None,
             })
+        }
+
+        /// **A shared event of the queue's device** at value zero ([`MtlSharedEvent`]).
+        pub(crate) fn shared_event(&self) -> Result<MtlSharedEvent, String> {
+            let _pool = Pool::push();
+            // SAFETY: a queue's `device` answers its device; `newSharedEvent` answers a +1 event or nil, owned here.
+            unsafe {
+                let device: RawId = send(self.0.raw(), c"device", ());
+                Object::owned(send(device, c"newSharedEvent", ()))
+            }
+            .map(MtlSharedEvent)
+            .ok_or_else(|| "the device gave no shared event".to_owned())
         }
 
         /// A command buffer with its compute encoder open.
@@ -1261,6 +1297,16 @@ mod metal {
 
     /// A command buffer of the queue `queue`, with its compute encoder open.
     fn open_command_on(queue: RawId, concurrent: bool) -> Result<(Object, Object), String> {
+        open_command_waiting(queue, concurrent, None)
+    }
+
+    /// [`open_command_on`], the command buffer waiting first, where `behind` names one, until the shared event reaches the
+    /// value (`encodeWaitForEvent:value:`, encoded before the encoder opens).
+    fn open_command_waiting(
+        queue: RawId,
+        concurrent: bool,
+        behind: Option<(RawId, u64)>,
+    ) -> Result<(Object, Object), String> {
         {
             let _pool = Pool::push();
             // SAFETY: answers an autoreleased command buffer or nil, retained past this pool.
@@ -1270,6 +1316,14 @@ mod metal {
             .ok_or_else(|| "the queue gave no command buffer".to_owned())?;
             #[cfg(test)]
             hold::wait_on(queue, &command);
+            if let Some((event, value)) = behind {
+                // SAFETY: encoded before the command buffer's encoder is made; takes an `id<MTLEvent>` and a `uint64_t`.
+                // The command buffer does not retain the event: its owner keeps it until the buffer completed
+                // ([`MtlSharedEvent`]'s contract).
+                unsafe {
+                    send::<_, ()>(command.raw(), c"encodeWaitForEvent:value:", (event, value));
+                }
+            }
             // SAFETY: answers an autoreleased compute encoder or nil, retained past this pool. A
             // concurrent one (`MTLDispatchTypeConcurrent`, 1) orders a dispatch after the earlier
             // ones by a buffer barrier unless the caller says it is independent of them; a serial
@@ -1306,6 +1360,9 @@ mod metal {
         /// When it was opened and its last commit (`step-clock`).
         opened: std::time::Instant,
         committed: Option<std::time::Instant>,
+        /// **The wait every command buffer opened from here carries** ([`Self::flush_behind`]): the event (retained here)
+        /// and its value, so no work encoded after the wait can start before it, however the batch is cut after it.
+        behind: Option<(Object, u64)>,
     }
 
     impl MtlBatch {
@@ -1354,7 +1411,14 @@ mod metal {
             if !self.open {
                 return Ok(());
             }
-            let (command, encoder) = open_command_on(self.queue.raw(), self.concurrent)?;
+            let (command, encoder) = match &self.behind {
+                Some((event, value)) => open_command_waiting(
+                    self.queue.raw(),
+                    self.concurrent,
+                    Some((event.raw(), *value)),
+                )?,
+                None => open_command_on(self.queue.raw(), self.concurrent)?,
+            };
             // SAFETY: ending and committing take no arguments and answer nothing.
             unsafe {
                 send::<_, ()>(self.encoder.raw(), c"endEncoding", ());
@@ -1364,6 +1428,25 @@ mod metal {
             self.encoder = encoder;
             self.earlier.push(committed);
             Ok(())
+        }
+
+        /// **[`Self::flush`], the next command buffer, and every one the batch opens after it, waiting on the device until
+        /// `event` reaches `value`** (ABI 79: a chained round's pass waits there for the side rows the host stages behind
+        /// it). What is encoded so far runs at once; nothing encoded after this runs before the event is signalled, however
+        /// the batch is cut after it (`--diagnostics apple-profile` commits each dispatch in its own command buffer).
+        pub(crate) fn flush_behind(
+            &mut self,
+            event: &MtlSharedEvent,
+            value: u64,
+        ) -> Result<(), String> {
+            if !self.open {
+                return Ok(());
+            }
+            // SAFETY: the event is live; the batch takes one more retain of it, for the waits it encodes later.
+            let held = unsafe { Object::retained(event.0.raw()) }
+                .ok_or_else(|| "the event is nil".to_owned())?;
+            self.behind = Some((held, value));
+            self.flush()
         }
 
         /// The command buffers committed so far ([`Self::flush`]): the open one's index among them once it is.

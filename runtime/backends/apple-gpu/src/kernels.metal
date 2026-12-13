@@ -3587,6 +3587,15 @@ kernel void gated_delta_w128_f32(device const float *mixed [[buffer(0)]],
 // token's own update loop (two independent chains, the same bytes: 892 us), the next block read into registers before
 // this one runs (oMLX's `GDN_PIPE_FETCH`, the same bytes: 801 us), and oMLX's eight lanes a column of 16 rows (another
 // order, so other bytes: 682 us at its best cut of four threadgroups a head, 709 at two).
+// **The block is copied in four-float pieces** (2026-12-13): a token's query and key rows as 64 `float4` of the width's
+// compile-time 128 and its columns' values as `float4` too, where a float a thread at a time divided its place by the
+// parameters' width (an integer division a float): the same floats in the same places, the query's scale the same
+// product a lane. The rows are read as `packed_float4`, so a view of them on any four-byte offset (which the host admits)
+// reads the same floats; aligned, the same time as `float4` (538 against 537 us). On the same diagnostic 643 -> 538 us (48 value heads, 512 rows); at Qwen4-35B-A3B's 32 value heads a
+// 2,048-row pass 1,896 -> 1,514 us. Tried beside it and rejected: blocks of 8 tokens (1,930 us), the columns cut evenly
+// over 3, 5, 6 or 10 threadgroups a head (1,686 to 2,603 us: more threadgroups stage the rows more times), and the next
+// token's decay and read inside the token's update loop again (1,687 us); a `float` state in place of the half one (a
+// diagnostic of what the half's two conversions a term cost, other bytes) measured 643 -> 573 us on the copy before.
 constant uint DELTA_STAGE_TOKENS = 16;
 // A staged key or query row: 128 floats with four floats of padding after every 32, so the four parts' rows (32 apart)
 // fall in four banks and each part's 32 begin on 16 bytes (read as eight `float4`).
@@ -3615,7 +3624,7 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
     // 16-byte aligned: a part's rows are read as `float4` (DELTA_STAGE_ROW and the padding keep each part on 16 bytes)
     alignas(16) threadgroup float k_staged[DELTA_STAGE_TOKENS * DELTA_STAGE_ROW];
     alignas(16) threadgroup float q_staged[DELTA_STAGE_TOKENS * DELTA_STAGE_ROW];
-    threadgroup float v_staged[DELTA_STAGE_TOKENS * 128];
+    alignas(16) threadgroup float v_staged[DELTA_STAGE_TOKENS * 128];
     threadgroup float decay_staged[DELTA_STAGE_TOKENS];
     threadgroup float beta_staged[DELTA_STAGE_TOKENS];
     uint width = params.width;
@@ -3646,23 +3655,28 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
     for (uint block = 0; block < params.tokens; block += DELTA_STAGE_TOKENS) {
         uint here = min(DELTA_STAGE_TOKENS, params.tokens - block);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint at = thread_index; at < here * 2 * width; at += threads) {
-            uint t = at / (2 * width);
-            uint within = at % (2 * width);
+        // in four-float pieces, the width this kernel's compile-time 128: a token's query (pieces 0..31) and key (32..63),
+        // then its columns' values (the cut's columns a multiple of four)
+        for (uint at = thread_index; at < here * 64; at += threads) {
+            uint t = at / 64;
+            uint piece = at % 64;
             device const float *row = mixed + ulong(block + t) * channels;
-            if (within < width) {
+            if (piece < 32) {
                 // the query's term `q[i] * query_scale`, the product every column's thread took, taken once
-                q_staged[t * DELTA_STAGE_ROW + delta_staged(within)] =
-                    row[ulong(key_head) * width + within] * params.query_scale;
+                float4 query = float4(*(device const packed_float4 *)(row + ulong(key_head) * 128 + 4 * piece));
+                *(threadgroup float4 *)(q_staged + t * DELTA_STAGE_ROW + delta_staged(4 * piece)) =
+                    query * params.query_scale;
             } else {
-                k_staged[t * DELTA_STAGE_ROW + delta_staged(within - width)] =
-                    row[key_span + ulong(key_head) * width + (within - width)];
+                *(threadgroup float4 *)(k_staged + t * DELTA_STAGE_ROW + delta_staged(4 * (piece - 32))) =
+                    float4(*(device const packed_float4 *)(row + key_span + ulong(key_head) * 128 + 4 * (piece - 32)));
             }
         }
-        for (uint at = thread_index; at < here * columns_here; at += threads) {
-            uint t = at / columns_here;
-            v_staged[t * 128 + at % columns_here] =
-                mixed[ulong(block + t) * channels + 2 * key_span + ulong(head) * width + first_column + at % columns_here];
+        uint value_pieces = columns_here / 4;
+        for (uint at = thread_index; at < here * value_pieces; at += threads) {
+            uint t = at / value_pieces;
+            uint piece = at % value_pieces;
+            *(threadgroup float4 *)(v_staged + t * 128 + 4 * piece) = float4(*(device const packed_float4 *)(
+                mixed + ulong(block + t) * channels + 2 * key_span + ulong(head) * 128 + first_column + 4 * piece));
         }
         if (thread_index < here) {
             ulong gate_index = ulong(block + thread_index) * params.value_heads + head;

@@ -229,6 +229,7 @@ impl Stepping {
             .expect("bound");
         let mut stepping = Self {
             adapter,
+            backend,
             device,
             executable,
             world,

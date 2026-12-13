@@ -18477,7 +18477,8 @@ mod tests {
     /// tokens, decodes and goes idle with its blocks; seats 2 and 3 write theirs and go idle. Seat 1 is then reused three
     /// times below what it holds, each with tokens of its own: cut by the host inside block 62 and decoded from there;
     /// idle again, spilled again by seat 0's prompt, cut at the start of block 31 and given a prompt of 400 tokens from
-    /// there; and cut inside block 15 and decoded. Every deciding and decode row's bits; each reuse's waits; and whether
+    /// there; and, pushed out below the card again by seat 2's prompt written afresh beside seat 0's, cut inside block
+    /// 15 and decoded. Every deciding and decode row's bits; each reuse's waits; and whether
     /// each reuse's base lay inside a block in the store when the reuse began (never a base at a block's start).
     fn dense_reuse_script(
         served: &mut ServedModel<crate::plugin::span::NvidiaResidentEngine>,
@@ -18572,9 +18573,18 @@ mod tests {
                 })
         };
         for (reuse, &cut) in CUTS.iter().enumerate() {
-            if reuse == 1 {
+            // seat 0's prompt gives seat 1 below the card before the second reuse; before the third, seat 0 stays
+            // promised while seat 2 writes a prompt afresh, so the idle seat 1 is pushed out below the card again: since
+            // the push-out (44aab14f8) a decoding seat's stored blocks are filled back, so seat 1's earlier reuses
+            // brought its low blocks back to the card, and seat 0's prompt alone found room beside them
+            if reuse >= 1 {
                 reserve(served, &mut idle, 0, PROMPT + STEPS);
                 prompt(served, &mut idle, &mut rows, (0, 0), 0, PROMPT);
+                if reuse == 2 {
+                    reserve(served, &mut idle, 2, PROMPT + STEPS);
+                    prompt(served, &mut idle, &mut rows, (2, 20), 0, PROMPT);
+                    reserve(served, &mut idle, 2, 0);
+                }
                 reserve(served, &mut idle, 0, 0);
             }
             let seed = 10 + reuse as u32;

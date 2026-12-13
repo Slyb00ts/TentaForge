@@ -1803,8 +1803,15 @@ fn qwen4_35b_a3b_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
 /// `tenta::backend::APPLE_512_PASS_TESTED` for the MLX release): a 2,600-token prompt (past the indexer's 2,048-position
 /// budget, so the selection runs) written in passes of 512, of 256, and of 320 then 512, as a served prompt is written
 /// (prompt rows marked); the last prompt row and the next eight decode rows are the same bits on every cut, so the
-/// recurrent records, the n-gram histories and the paged keys each cut leaves are the same.
-/// Mutation: a pass under 512 rows run in a decode row's order (`stream_pass`'s `prompt_pass` asking 512 rows) fails it.
+/// recurrent records, the n-gram histories and the paged keys each cut leaves are the same. The passes of 512 run once
+/// more with every pass before the last answering nothing (`Pick::Nothing`, as a served prompt's are), so each leaves
+/// its last layer's tail unrun (item 6 of TF-P02-140: no query, attention, output product, routed block or final read):
+/// the same bits, so the tail writes nothing a later step reads. Passes of 511 then 512 run twice, answering and
+/// answering nothing before the last: the first pass ends inside an indexer block (its ring's open slots written, where
+/// a pass ending on a four-token edge writes none), and the seat's whole record after it (every recurrent place, the
+/// rings' open slots among them) is the same bytes on the two.
+/// Mutation: a pass under 512 rows run in a decode row's order (`stream_pass`'s `prompt_pass` asking 512 rows) fails it;
+/// so does the tail left unrun before the last layer's indexer lane and ring are written (the 511-token roads' record check first).
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows -- --ignored --nocapture`
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
@@ -1855,11 +1862,22 @@ fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
         passes
     };
     let mut answers: Vec<(String, Vec<Vec<u32>>)> = Vec::new();
-    for (label, passes) in [
-        ("512", cut(512, 512)),
-        ("256", cut(256, 256)),
-        ("320 then 512", cut(320, 512)),
+    // the seat's record after the first pass of the 511-token roads, answering and not
+    let mut open_block_records: Vec<Vec<(bool, Vec<u8>)>> = Vec::new();
+    for (label, passes, headless) in [
+        ("512", cut(512, 512), false),
+        ("256", cut(256, 256), false),
+        ("320 then 512", cut(320, 512), false),
+        ("512 answering nothing before the last", cut(512, 512), true),
+        ("511 then 512", cut(511, 512), false),
+        (
+            "511 then 512 answering nothing before the last",
+            cut(511, 512),
+            true,
+        ),
     ] {
+        let headless_before =
+            crate::platform::HEADLESS_PASSES.load(std::sync::atomic::Ordering::Relaxed);
         let mut engine = HybridEngine::new(
             device,
             &landed.metadata,
@@ -1902,11 +1920,20 @@ fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
                 .collect();
             let histories = staged(&mut side, &mut engine, &keys);
             engine.set_prompt_rows(true);
+            let last = held + pass == LENGTH;
+            let pick = if headless && !last {
+                Pick::Nothing
+            } else {
+                Pick::Logits
+            };
             let answer = engine
-                .step_from(device, &arena, seat, held, tokens, *pass, Pick::Logits)
+                .step_from(device, &arena, seat, held, tokens, *pass, pick)
                 .expect("a prompt pass");
             engine.set_prompt_rows(false);
             side.commit(histories);
+            if held == 0 && *pass == 511 {
+                open_block_records.push(engine.stream_record_bytes(seat));
+            }
             held += pass;
             if held == LENGTH {
                 token = argmax(&answer.rows) as u32;
@@ -1924,13 +1951,28 @@ fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
             rows.push(bits(&answer.rows));
             held += 1;
         }
+        let headless_passes = crate::platform::HEADLESS_PASSES
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - headless_before;
+        if headless {
+            assert_eq!(
+                headless_passes as usize,
+                passes.len() - 1,
+                "every pass before the last answers nothing"
+            );
+        }
         eprintln!(
-            "passes {label}: {} passes, last token {token}",
+            "passes {label}: {} passes, {headless_passes} answering nothing, last token {token}",
             passes.len()
         );
         answers.push((label.to_owned(), rows));
         drop(engine);
     }
+    assert_eq!(open_block_records.len(), 2, "both 511-token roads");
+    assert!(
+        open_block_records[0] == open_block_records[1],
+        "a 511-token pass answering nothing leaves the record (the rings' open slots among it) the answering pass leaves"
+    );
     let (_, reference) = &answers[0];
     for (label, rows) in &answers[1..] {
         for (index, (row, expected)) in rows.iter().zip(reference).enumerate() {
@@ -3991,4 +4033,281 @@ fn diagnostic_qwen4_35b_a3b_dflash_plain_pass_cost() {
         whole.1 - capture.1,
         (whole.1 - capture.1) / nothing.1 * 100.0
     );
+}
+
+/// The decode rounds of [`qwen4_35b_a3b_chained_rounds_are_the_plain_steps`].
+const CHAINED_ROUNDS: usize = 12;
+
+/// **An engine of the program for the chained-round test, its seats' prompts prefilled**: `seats` seats over the
+/// prompts, the lone decode row's order where `lone`; answers the engine, its side rows, the seats, their positions and
+/// the greedy pick of each prompt's last row.
+fn prefilled_engine(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    prompts: &[&[u32]],
+    window: usize,
+    lone: bool,
+) -> (
+    HybridEngine,
+    tenta_pool_runtime::side_rows::NgramSideRows,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<u32>,
+) {
+    let seats = prompts.len();
+    let side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut side = side;
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats,
+            window,
+            pool_blocks: seats * window / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    engine.set_lone_decode_row(lone);
+    engine.set_expert_operands(RATE_OPERANDS);
+    engine
+        .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+        .expect("the cut");
+    engine.touch_arena(device, arena).expect("the arena bound");
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    let (mut held, mut tokens, mut seat_ids) = (Vec::new(), Vec::new(), Vec::new());
+    for prompt in prompts {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + 256)
+            .expect("the promise");
+        let mut at = 0_usize;
+        let mut last = Vec::new();
+        for pass in prompt.chunks(chunk) {
+            let keys: Vec<_> = pass
+                .iter()
+                .enumerate()
+                .map(|(offset, token)| key(seat, *token, at + offset))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            engine.set_prompt_rows(true);
+            last = engine
+                .step_from(device, arena, seat, at, pass, pass.len(), Pick::Logits)
+                .expect("a prompt pass")
+                .rows;
+            engine.set_prompt_rows(false);
+            side.commit(histories);
+            at += pass.len();
+        }
+        seat_ids.push(seat);
+        held.push(at);
+        tokens.push(argmax(&last) as u32);
+    }
+    (engine, side, seat_ids, held, tokens)
+}
+
+/// A pick record as its four words.
+fn record_words(pick: &tenta_device::plugin::repr::GreedyPickRepr) -> [u32; 4] {
+    [pick.token, pick.candidates, pick.value, pick.reserved]
+}
+
+/// **Qwen4-35B-A3B's chained greedy rounds are its plain greedy steps** (ABI 44 group 41 and ABI 79 on the Stream
+/// program, `hybrid::chained`). Eight seats of 600 to 1,230 code tokens each; for each of three ways (the served lone
+/// decode row's order with one seat a round; the exact order with one seat a round, and with all eight in one round),
+/// [`CHAINED_ROUNDS`] greedy steps run plain (`step_batch` picking on the device, the side rows staged before each step)
+/// on one engine, and as chained rounds on another: the first round given its tokens (its rows staged before it), every
+/// later one enqueued behind the round before it, reading its tokens from that round's picks on the device, and waiting
+/// before the n-gram layer until its side rows, keyed by the picks just collected, are staged behind it
+/// (`stage_side_rows_behind`, then the wait let go). Every pick record (token, candidates, value) of every seat and
+/// round is the plain road's, and in the exact order a seat's records alone are its records in a round of eight. Last,
+/// a round behind whose rows were never staged fails at its collect. Mutations: no `chain_tokens_u32` (a round steps
+/// the token its lane held), or no wait before the n-gram layer (the pass reads the zeros its lane was given) fail it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_chained_rounds_are_the_plain_steps -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_chained_rounds_are_the_plain_steps() {
+    const SEATS: usize = 8;
+    const WINDOW: usize = 2_048;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let prompts: Vec<&[u32]> = (0..SEATS)
+        .map(|seat| &code[2_000 * seat..2_000 * seat + 600 + 90 * seat])
+        .collect();
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    // each way's records: `records[seat][round]`
+    let mut exact: Vec<(&str, Vec<Vec<[u32; 4]>>)> = Vec::new();
+    for (label, batch, lone) in [
+        ("lone order, alone", 1_usize, true),
+        ("exact order, alone", 1, false),
+        ("exact order, eight", SEATS, false),
+    ] {
+        // the plain road
+        let (mut engine, mut side, seats, held0, tokens0) =
+            prefilled_engine(device, &landed, &arena, &prompts, WINDOW, lone);
+        let mut plain = vec![Vec::new(); SEATS];
+        for group in (0..SEATS).collect::<Vec<_>>().chunks(batch) {
+            let (mut held, mut tokens) = (held0.clone(), tokens0.clone());
+            for _ in 0..CHAINED_ROUNDS {
+                let keys: Vec<_> = group
+                    .iter()
+                    .map(|&s| key(seats[s], tokens[s], held[s]))
+                    .collect();
+                let step: Vec<_> = group
+                    .iter()
+                    .map(|&s| (seats[s], held[s], tokens[s]))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                let answer = engine
+                    .step_batch(device, &arena, &step, &vec![Pick::Greedy; group.len()])
+                    .expect("a plain step");
+                side.commit(histories);
+                assert_eq!(answer.picks.len(), group.len());
+                for (pick, &s) in answer.picks.iter().zip(group) {
+                    plain[s].push(record_words(pick));
+                    tokens[s] = pick.token;
+                    held[s] += 1;
+                }
+            }
+        }
+        drop(engine);
+        // the chained road
+        let (mut engine, mut side, seats, held0, tokens0) =
+            prefilled_engine(device, &landed, &arena, &prompts, WINDOW, lone);
+        let mut chained = vec![Vec::new(); SEATS];
+        let mut behind_rounds = 0_usize;
+        for group in (0..SEATS).collect::<Vec<_>>().chunks(batch) {
+            let held = held0.clone();
+            // the first round given its tokens, its rows staged before it
+            let keys: Vec<_> = group
+                .iter()
+                .map(|&s| key(seats[s], tokens0[s], held[s]))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            let given: Vec<_> = group
+                .iter()
+                .map(|&s| (seats[s], held[s], tokens0[s], None))
+                .collect();
+            let mut live = engine
+                .enqueue_chained(device, &arena, &given, 0)
+                .expect("the first round");
+            side.commit(histories);
+            for round in 1..=CHAINED_ROUNDS {
+                // the round after, behind the live one, reading its picks on the device
+                let next = (round < CHAINED_ROUNDS).then(|| {
+                    let after: Vec<_> = group
+                        .iter()
+                        .enumerate()
+                        .map(|(row, &s)| (seats[s], held[s] + round, 0_u32, Some(row)))
+                        .collect();
+                    engine
+                        .enqueue_chained(device, &arena, &after, round % 2)
+                        .expect("a round behind")
+                });
+                let (records, _) = engine.complete_chained(live).expect("a round");
+                assert_eq!(records.len(), group.len());
+                for (record, &s) in records.iter().zip(group) {
+                    chained[s].push(*record);
+                }
+                let Some(next) = next else {
+                    break;
+                };
+                assert!(next.waits_behind(), "round {round} waits for its rows");
+                // its rows, keyed by the picks just collected, staged behind it
+                let keys: Vec<_> = group
+                    .iter()
+                    .zip(&records)
+                    .map(|(&s, record)| Some(key(seats[s], record[0], held[s] + round)))
+                    .collect();
+                let plain_keys: Vec<_> = keys.iter().flatten().copied().collect();
+                let staged_rows = side.stage(&plain_keys).expect("the side rows");
+                engine
+                    .stage_side_rows_behind(next.lane(), &keys, &staged_rows.rows)
+                    .expect("the rows behind");
+                next.release_behind();
+                side.commit(staged_rows.histories);
+                behind_rounds += 1;
+                live = next;
+            }
+            engine.chains_completed();
+        }
+        for seat in 0..SEATS {
+            for round in 0..CHAINED_ROUNDS {
+                assert_eq!(
+                    chained[seat][round], plain[seat][round],
+                    "{label}: seat {seat}'s chained round {round} answers its plain step's pick"
+                );
+            }
+        }
+        eprintln!(
+            "{label}: {} picks a road equal, {behind_rounds} rounds behind; seat 0's tokens {:?}",
+            SEATS * CHAINED_ROUNDS,
+            plain[0].iter().map(|record| record[0]).collect::<Vec<_>>()
+        );
+        // a round behind whose rows are never staged fails at its collect
+        if batch == SEATS {
+            let at: Vec<usize> = (0..SEATS).map(|s| held0[s] + CHAINED_ROUNDS).collect();
+            let keys: Vec<_> = (0..SEATS)
+                .map(|s| key(seats[s], chained[s][CHAINED_ROUNDS - 1][0], at[s]))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            let given: Vec<_> = (0..SEATS)
+                .map(|s| (seats[s], at[s], chained[s][CHAINED_ROUNDS - 1][0], None))
+                .collect();
+            let live = engine
+                .enqueue_chained(device, &arena, &given, 0)
+                .expect("a given round");
+            side.commit(histories);
+            let after: Vec<_> = (0..SEATS)
+                .map(|s| (seats[s], at[s] + 1, 0_u32, Some(s)))
+                .collect();
+            let unstaged = engine
+                .enqueue_chained(device, &arena, &after, 1)
+                .expect("a round behind");
+            engine.complete_chained(live).expect("the given round");
+            assert!(
+                engine.complete_chained(unstaged).is_err(),
+                "a round whose rows were never staged fails at its collect"
+            );
+            engine.chains_completed();
+        }
+        drop(engine);
+        if !lone {
+            exact.push((label, chained));
+        }
+    }
+    let (_, alone) = &exact[0];
+    let (_, eight) = &exact[1];
+    for seat in 0..SEATS {
+        assert_eq!(
+            alone[seat], eight[seat],
+            "seat {seat}'s chained records alone are its records in a round of eight"
+        );
+    }
 }

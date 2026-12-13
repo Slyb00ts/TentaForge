@@ -154,6 +154,35 @@ pub struct ExtentAim {
     pub relocate: usize,
 }
 
+/// **What a step asks of the card and how much of the store that ask already counted** ([`SeatPool::step_ask`]): the
+/// one reading the room road's need and its sinks both come from, so the two never count the store's free slots apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepAsk {
+    /// The card blocks the step asks: its own short of its reach and what it must leave the other promises.
+    blocks: usize,
+    /// The store's free slots the ask counted against the other promises (`KvTable::promised_store_beside`): the
+    /// others' unmapped blocks take them before the card, so they make no room for this step.
+    store_counted: usize,
+}
+
+impl StepAsk {
+    /// **The store slots a sink must free for the step** beside `free` card blocks, `landing` blocks of spills in
+    /// flight, the store's `store_room` free slots and `sinking` slots of sinks in flight: the card's shortfall past
+    /// what lands, past the store's free slots the ask did not count already and past the sinks in flight.
+    const fn slots_to_sink(
+        self,
+        free: usize,
+        landing: usize,
+        store_room: usize,
+        sinking: usize,
+    ) -> usize {
+        self.blocks
+            .saturating_sub(free)
+            .saturating_sub(landing)
+            .saturating_sub(store_room.saturating_sub(self.store_counted) + sinking)
+    }
+}
+
 impl SeatPool {
     /// **Pins `seat`, or lifts its pin** (ABI 53 `pin_seat`), every lane of it
     /// ([`crate::SeatLanes::lane_regions`]): its blocks spill to the host store only after every unpinned seat's (the
@@ -493,6 +522,66 @@ impl SeatPool {
         answer
     }
 
+    /// **What a step of `asking` asks** (each `(region, position, reach)`): the card blocks, every region's blocks short
+    /// of its reach, the seat's lanes together, and beside them what the step's map must leave the other promises (the
+    /// two rules below); and the store's free slots that second part already counted against those promises
+    /// ([`StepAsk::store_counted`]), so the sinks the step starts count them once ([`StepAsk::slots_to_sink`]). A
+    /// function of the table as it stands: the road reads it before its spills and again after them.
+    ///
+    /// # Errors
+    /// A region the table does not know.
+    fn step_ask(
+        pool: &SeatPool,
+        asking: &[(usize, usize, usize)],
+        regions: &[usize],
+        staged: bool,
+        block_positions: usize,
+    ) -> Result<StepAsk, tenta_cache::CapacityRefusal> {
+        let mut store_counted = 0;
+        let mut wanted = 0;
+        for &(region, _, reach) in asking {
+            let held = pool.table.held(region)?;
+            wanted += reach.div_ceil(block_positions).saturating_sub(held);
+        }
+        // **a staged seat's room leaves the others' promises their blocks** (the switch's card set, 2026-12-05): its own
+        // map takes any free block while its sinks make room, so its step asks beside its own blocks the ones the other
+        // promises still map past the store's free slots. Taken, a member of its pass found its lanes' room promised
+        // away and its mapping was refused after the pass began. Its spills into the store raise what it asks as much as
+        // they free; its sinks make the room (its own store slots, below)
+        // **so does every seat's on a table that promises from the card** (the four 121K Gemma 4 requests of 2026-12-08):
+        // a seat promised past it maps any free card block while its spills make room, and asked beside its own blocks
+        // alone, three past-card seats' full lanes took the blocks the seats' rings were promised, no block went to the
+        // store, and a ring's map was refused with the store nearly empty (`kv_pool_exhausted`, 429)
+        if wanted > 0 && (staged || pool.table.promises_from_the_card()) {
+            wanted += pool.table.promised_card_beside(regions);
+            store_counted = pool.table.promised_store_beside(regions);
+        }
+        // **a lane promised from the card alone maps beside its own seat's other lanes' promises too** (the 3090's 64K
+        // second turn of 2026-12-09: its ten rings, whose blocks the first turn's prefix holds, each grow into new card
+        // blocks; asked beside the other seats alone, the step's 77 blocks fit the card's 153 free, nothing spilled, and
+        // each ring's map, which leaves its sibling rings their unmapped promises, was refused until the request's
+        // patience ended, `429`): the step asks what its neediest such lane's map leaves free, so the seat's own frozen
+        // full-lane blocks spill for it
+        if wanted > 0 && pool.table.promises_from_the_card() {
+            for &(region, _, reach) in asking {
+                if !pool.table.promised_from_the_card_alone(region) {
+                    continue;
+                }
+                let held = pool.table.held(region)?;
+                let short = reach.div_ceil(block_positions).saturating_sub(held);
+                let beside = short + pool.table.promised_card_beside(&[region]);
+                if short > 0 && beside > wanted {
+                    wanted = beside;
+                    store_counted = pool.table.promised_store_beside(&[region]);
+                }
+            }
+        }
+        Ok(StepAsk {
+            blocks: wanted,
+            store_counted,
+        })
+    }
+
     /// [`Self::card_room_for`]'s work, over the asking seat's regions (`asking`: each `(region, position, reach)` in
     /// the region's own positions) and the batch's (`writes`, each `(region, from)`); `seat` names the seat in what it
     /// answers.
@@ -553,43 +642,17 @@ impl SeatPool {
                 pool.spills_as_jobs(&device),
             )
         };
-        // (every region's blocks short of its reach: the seat maps its lanes together)
+        // (every region's blocks short of its reach, the seat's lanes together, and what it maps beside: `blocks_asked`)
+        let mut ask = Self::step_ask(
+            host.pool_mut(),
+            asking,
+            &regions,
+            !staged.is_empty(),
+            block_positions,
+        )
+        .map_err(table_error::<H>)?;
+        let mut wanted = ask.blocks;
         let pool = host.pool_mut();
-        let mut wanted = 0;
-        for &(region, _, reach) in asking {
-            let held = pool.table.held(region).map_err(table_error::<H>)?;
-            wanted += reach.div_ceil(block_positions).saturating_sub(held);
-        }
-        // **a staged seat's room leaves the others' promises their blocks** (the switch's card set, 2026-12-05): its own
-        // map takes any free block while its sinks make room, so its step asks beside its own blocks the ones the other
-        // promises still map past the store's free slots. Taken, a member of its pass found its lanes' room promised
-        // away and its mapping was refused after the pass began. Its spills into the store raise what it asks as much as
-        // they free; its sinks make the room (its own store slots, below)
-        // **so does every seat's on a table that promises from the card** (the four 121K Gemma 4 requests of 2026-12-08):
-        // a seat promised past it maps any free card block while its spills make room, and asked beside its own blocks
-        // alone, three past-card seats' full lanes took the blocks the seats' rings were promised, no block went to the
-        // store, and a ring's map was refused with the store nearly empty (`kv_pool_exhausted`, 429)
-        if wanted > 0 && (!staged.is_empty() || pool.table.promises_from_the_card()) {
-            wanted += pool.table.promised_card_beside(&regions);
-        }
-        // **a lane promised from the card alone maps beside its own seat's other lanes' promises too** (the 3090's 64K
-        // second turn of 2026-12-09: its ten rings, whose blocks the first turn's prefix holds, each grow into new card
-        // blocks; asked beside the other seats alone, the step's 77 blocks fit the card's 153 free, nothing spilled, and
-        // each ring's map, which leaves its sibling rings their unmapped promises, was refused until the request's
-        // patience ended, `429`): the step asks what its neediest such lane's map leaves free, so the seat's own frozen
-        // full-lane blocks spill for it
-        if wanted > 0 && pool.table.promises_from_the_card() {
-            for &(region, _, reach) in asking {
-                if !pool.table.promised_from_the_card_alone(region) {
-                    continue;
-                }
-                let held = pool.table.held(region).map_err(table_error::<H>)?;
-                let short = reach.div_ceil(block_positions).saturating_sub(held);
-                if short > 0 {
-                    wanted = wanted.max(short + pool.table.promised_card_beside(&[region]));
-                }
-            }
-        }
         if wanted <= pool.table.free_blocks() {
             return Ok(());
         }
@@ -636,7 +699,7 @@ impl SeatPool {
         } else {
             for step in order.classes() {
                 if !Self::spill_step(host, &regions, wanted, step, spill_blocks)? {
-                    return Ok(());
+                    break;
                 }
             }
         }
@@ -685,17 +748,44 @@ impl SeatPool {
                 Self::spill_step(host, &regions, wanted, &tails, spill_blocks)?;
             }
         }
+        // **the ask is read again after the road's own spills** (the 3090's staged prompt, bisected to c96b64cc5): a
+        // staged seat's spills fill the store, and the other promises' unmapped blocks past its free slots are then the
+        // card's, so its ask rises by what they took. Read once, the admission passed on the room its spills left, and
+        // the pass's own room road, asking again, found it short after the admission: the chunk failed with its seat's
+        // positions forgotten. Read again, the admission answers its ordinary `BUSY` with the sinks started, and the
+        // step asks again once they landed
+        let again = Self::step_ask(
+            host.pool_mut(),
+            asking,
+            &regions,
+            !staged.is_empty(),
+            block_positions,
+        )
+        .map_err(table_error::<H>)?;
+        if again.blocks >= wanted {
+            ask = again;
+            wanted = again.blocks;
+        }
         // **a spill that found no store slot sinks the slots of seats outside the step** (the
         // amendment's decision 4: never the asker's nor a member's of its batch, whose pass reads
         // them): what the spills in flight, the store's free slots and the sinks in flight do not
-        // cover, at least a spill's blocks; the step asks again once they landed
+        // cover, at least a spill's blocks; the step asks again once they landed. **The store's free slots the ask
+        // counted against the other promises cover nothing here** (the series review's High): counted twice, a staged
+        // seat whose spills left the store a few free slots asked a sink of none and waited for ever
         let sinking = {
             let pool = host.pool_mut();
             let free = pool.table.free_blocks();
             if wanted > free && pool.table.deep_slots() > 0 {
-                let slots = (wanted - free)
-                    .saturating_sub(pool.landing_blocks())
-                    .saturating_sub(pool.store_room() + pool.sinking_slots());
+                let slots = StepAsk {
+                    blocks: wanted,
+                    ..ask
+                }
+                .slots_to_sink(
+                    free,
+                    pool.landing_blocks(),
+                    pool.store_room(),
+                    pool.sinking_slots(),
+                );
                 if slots > 0 {
                     let step: Vec<usize> = regions
                         .iter()
