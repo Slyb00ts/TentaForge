@@ -305,6 +305,13 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     lanes: Vec<Lane>,
     /// **The lane the queued dispatches are for** ([`Self::open_lane`]), or none for an ordinary flush.
     lane: Option<usize>,
+    /// **The weights' card slots' marks** ([`Self::gate_next`], [`Self::hand_off_last`]): a gate on a staged unit's
+    /// ready signal before its first reader and a lowering of its consumed signal after its last, by queue position,
+    /// published by whichever flush runs those dispatches (an ordinary one, a group's, a staged pass's).
+    slot_marks: (Vec<Mark>, Vec<Mark>),
+    /// **A chain was committed to the card and its completion never confirmed** ([`Self::unconfirmed`]): set as a
+    /// flush commits, cleared once its wait answers; a wait that fails leaves it.
+    unconfirmed: bool,
 }
 
 /// **One chained lane**: its completion signal, and its pass on the card (the queue's index and the dispatches).
@@ -416,7 +423,45 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             split: (0.0, 0.0),
             lanes: Vec::new(),
             lane: None,
+            slot_marks: (Vec::new(), Vec::new()),
+            unconfirmed: false,
         })
+    }
+
+    /// **Gates the next dispatch queued on `signal`** (a staged weights unit's ready signal, lowered by the copy queue
+    /// once its copy landed): a barrier-AND before it, acquired at system scope, published by the flush that runs it.
+    ///
+    /// # Errors
+    /// Inside a chained lane, whose pass carries no such mark.
+    pub(crate) fn gate_next(&mut self, signal: u64) -> io::Result<()> {
+        if self.lane.is_some() {
+            return Err(invalid("a weights slot's gate inside a chained lane"));
+        }
+        self.slot_marks.0.push((self.pending.len(), signal));
+        Ok(())
+    }
+
+    /// **Whether an ordinary, group or staged chain was committed and its completion never confirmed** (its wait failed
+    /// or never answered): its dispatches may still run on the card. A failure before the commit leaves it as the
+    /// chain before left it, so `false` there means nothing of the failed chain reached the card.
+    pub(crate) const fn unconfirmed(&self) -> bool {
+        self.unconfirmed
+    }
+
+    /// **Lowers `signal` once the last dispatch queued has retired** (a staged weights unit's consumed signal, which
+    /// the copy of the unit after it in its slot waits for): a barrier-AND after it, released at system scope.
+    ///
+    /// # Errors
+    /// Nothing queued, or inside a chained lane.
+    pub(crate) fn hand_off_last(&mut self, signal: u64) -> io::Result<()> {
+        let Some(at) = self.pending.len().checked_sub(1) else {
+            return Err(invalid("a weights slot's handoff behind no dispatch"));
+        };
+        if self.lane.is_some() {
+            return Err(invalid("a weights slot's handoff inside a chained lane"));
+        }
+        self.slot_marks.1.push((at, signal));
+        Ok(())
     }
 
     /// **The bytes this runner holds on the card**: its code, then its argument arena. Both lie in the card's own
@@ -659,6 +704,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.next_access = None;
         self.lane = None;
         self.wave.clear();
+        self.slot_marks = (Vec::new(), Vec::new());
         if let Some(stamps) = self.stamps.as_mut() {
             stamps.labels.clear();
             stamps.named = None;
@@ -746,6 +792,20 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             ));
         }
         let pending = std::mem::take(&mut self.pending);
+        // **the weights' slot marks** of the dispatches this chain runs join the caller's; a gate standing before a
+        // dispatch not yet queued waits for the next chain, at its first position
+        let (mut gates, mut handoffs) = (gates.to_vec(), handoffs.to_vec());
+        let ran = pending.len();
+        let (slot_gates, slot_handoffs) = std::mem::take(&mut self.slot_marks);
+        for (at, signal) in slot_gates {
+            if at < ran {
+                gates.push((at, signal));
+            } else {
+                self.slot_marks.0.push((at - ran, signal));
+            }
+        }
+        handoffs.extend(slot_handoffs);
+        let (gates, handoffs) = (gates.as_slice(), handoffs.as_slice());
         let began = std::time::Instant::now();
         // diagnostic: a stamp before every dispatch and one behind the last, which then signals the chain's end
         let stamping = self
@@ -832,9 +892,11 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             return Ok(());
         };
         self.skipped_acquires += fences.skipped();
+        self.unconfirmed = true;
         self.queue.commit_deferred(submitted)?;
         let committed = std::time::Instant::now();
         self.queue.wait_completion(&self.signal, submitted, wait)?;
+        self.unconfirmed = false;
         #[cfg(test)]
         {
             self.split.0 += (committed - began).as_secs_f64();
@@ -871,6 +933,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             || !self.pending.is_empty()
             || self.lane.is_some()
             || self.wave.is_open()
+            || !self.slot_marks.0.is_empty()
         {
             return Err(invalid(
                 "a chained lane past the runner's, or opened over queued dispatches",

@@ -518,14 +518,18 @@ pub(crate) struct HeadSplit {
     pub(crate) peers: Vec<u64>,
 }
 
-/// **A layer's planes copied to the card once a pass** (slice 5's staging): the slot, the span of every layer whose
-/// planes reach past what the card holds, and the span the slot holds while that layer's products run.
-#[derive(Debug)]
+/// **The layers past the card copied through two card slots** (slice 5's staging; the double buffer of 2026-12-13): the
+/// slots, one slot's bytes, the span of every layer whose planes reach past what the card holds, the shared order of
+/// the slots (`tenta_spill::CardSlots`), the copy queue the next layer's copy runs on while the current one is read,
+/// the slot and span the products of the layer being queued read, and the unit whose last reader is not yet marked.
 struct Staging {
-    slot: u64,
+    slots: [u64; tenta_spill::CARD_SLOTS],
     bytes: u64,
     spans: Vec<Option<(u64, u64)>>,
-    current: Option<(u64, u64)>,
+    order: tenta_spill::CardSlots<(u64, u64)>,
+    copies: super::slot_copies::SlotCopies,
+    current: Option<(u64, u64, u64)>,
+    open: Option<usize>,
 }
 
 /// **The caller's key/value pool, as the programs read it**: one key arena and one value arena a lane's slot
@@ -3419,7 +3423,7 @@ impl Gemma4Engine {
         // the card's part, its span, held to the slot (the FP8 prompt keys its references by a plane's arena address, so
         // it reads such a layer in place, and is never given a slot)
         let staging = match weights.stage {
-            Some((slot, bytes)) => {
+            Some((base, bytes)) => {
                 let spans: Vec<Option<(u64, u64)>> = gemma4_layer_spans(metadata, layers.len())
                     .into_iter()
                     .map(|span| span.filter(|(_, hi)| *hi > weights.on_card))
@@ -3437,16 +3441,22 @@ impl Gemma4Engine {
                         "a Gemma 4 layer's staged span past its weights arena",
                     ));
                 }
+                let staged = spans.iter().flatten().count();
                 eprintln!(
-                    "tenta-backend-amd gemma4_staged layers={} slot_bytes={bytes} bytes_a_pass={}",
-                    spans.iter().flatten().count(),
+                    "tenta-backend-amd gemma4_staged layers={staged} slots={} slot_bytes={bytes} bytes_a_pass={}",
+                    tenta_spill::CARD_SLOTS,
                     spans.iter().flatten().map(|(lo, hi)| hi - lo).sum::<u64>()
                 );
+                // (a pass stages each layer once: as many units as staged layers)
+                let copies = super::slot_copies::SlotCopies::open(context, staged.max(1))?;
                 Some(Staging {
-                    slot,
+                    slots: [base, base + bytes],
                     bytes,
                     spans,
+                    order: tenta_spill::CardSlots::new(),
+                    copies,
                     current: None,
+                    open: None,
                 })
             }
             None => None,
@@ -4464,15 +4474,23 @@ impl Gemma4Engine {
 
     /// **Ends a wave**: a rank's last segment through its frame ([`GroupFrame::finish`], which publishes the wave
     /// whole, waits for it and meets every card), a whole card's wave by [`Self::flush`].
+    ///
+    /// The pass's slot copies end with it ([`Self::settle_staged`]).
     fn end_wave(&mut self, staged: Option<&mut StagedReads<'_>>) -> io::Result<()> {
+        if let Err(error) = self.close_staged_unit() {
+            self.discard_queued();
+            return Err(error);
+        }
         let Some(mut frame) = self.frame.take() else {
-            return self.flush(staged);
+            let flushed = self.flush(staged);
+            return self.settle_staged(flushed);
         };
         if staged.is_some() {
             self.discard_queued();
             return Err(refused(GROUP_STAGED_REFUSED));
         }
-        frame.finish(self, &[])
+        let finished = frame.finish(self, &[]);
+        self.settle_staged(finished)
     }
 
     /// **A layer's all-reduce of the partial a rank's product wrote** (exchange `exchange`) into `output`, `rows` rows
@@ -5859,8 +5877,8 @@ impl Gemma4Engine {
         match self.staging.as_ref().and_then(|staging| {
             staging
                 .current
-                .filter(|(lo, hi)| (*lo..*hi).contains(&offset))
-                .map(|(lo, _)| staging.slot + (offset - lo))
+                .filter(|(_, lo, hi)| (*lo..*hi).contains(&offset))
+                .map(|(slot, lo, _)| slot + (offset - lo))
         }) {
             Some(staged) => staged,
             None => self.weights.card + offset,
@@ -5870,54 +5888,124 @@ impl Gemma4Engine {
     /// **Drops what is queued and never published**, and the staging record with it: a wave that failed may have
     /// queued its layer's copy to the slot and never run it, so the slot is no longer known to hold the span it names,
     /// and the next pass copies its layer again.
+    ///
+    /// Its slot copies already published are let go ([`SlotCopies::abandon`](super::slot_copies::SlotCopies::abandon)),
+    /// and no slot is known to hold a layer any more.
     fn discard_queued(&mut self) {
         self.runner.discard();
-        if let Some(staging) = self.staging.as_mut() {
-            staging.current = None;
+        self.fail_staged();
+    }
+
+    /// **A pass's slot copies after the pass failed** (`tenta_spill::CardSlots::fail`, the review of `38d95c853`): where
+    /// no compute chain of the pass is left unconfirmed ([`WhisperRunner::unconfirmed`]), every reader is retired, so
+    /// the pass's gates are opened and the copy queue drained; where one is, a reader may still be reading a slot, so
+    /// nothing is opened and the slots are quarantined for the engine's life, the copy queue and its signals kept as
+    /// a queue the card cannot prove quiescent is kept. A drain that fails quarantines them too.
+    fn fail_staged(&mut self) {
+        let retired = !self.runner.unconfirmed();
+        let Some(staging) = self.staging.as_mut() else {
+            return;
+        };
+        staging.current = None;
+        staging.open = None;
+        if staging.order.units() == 0 {
+            return;
+        }
+        match staging.order.fail(retired) {
+            tenta_spill::PassFailure::OpenGates => {
+                if let Err(error) = staging.copies.abandon() {
+                    staging.order.quarantine();
+                    eprintln!("tenta-backend-amd gemma4_slots_quarantined drain_failed={error}");
+                }
+            }
+            tenta_spill::PassFailure::KeepClosed => {
+                staging.copies.hold_uncertain();
+                eprintln!("tenta-backend-amd gemma4_slots_quarantined compute_unconfirmed=true");
+            }
         }
     }
 
-    /// **Copies layer `ordinal`'s span into the staging slot** where it reaches past the card (one flat copy behind the
-    /// dispatch before it, as every Gemma 4 dispatch is, so the layer before has read the slot), and names it the slot's;
-    /// a layer on the card names none. The bytes are the arena's as written, so every product reads the bits it read in
-    /// place.
+    /// **Marks the last reader of the staged unit being read** (its consumed signal lowered after the last dispatch
+    /// queued), which the copy of the unit after it in its slot waits for.
+    fn close_staged_unit(&mut self) -> io::Result<()> {
+        let Some(staging) = self.staging.as_mut() else {
+            return Ok(());
+        };
+        staging.current = None;
+        if let Some(unit) = staging.open.take() {
+            let consumed = staging.copies.consumed(unit);
+            self.runner.hand_off_last(consumed)?;
+        }
+        Ok(())
+    }
+
+    /// **Ends the pass's slot copies once its wave was published** (`flushed`, the wave's answer): waited where the
+    /// wave ran (its readers waited for every copy, so they have landed), let go where it failed.
+    fn settle_staged(&mut self, flushed: io::Result<()>) -> io::Result<()> {
+        if flushed.is_err() {
+            self.fail_staged();
+            return flushed;
+        }
+        let Some(staging) = self.staging.as_mut() else {
+            return flushed;
+        };
+        staging.current = None;
+        staging.open = None;
+        if staging.order.units() == 0 {
+            return flushed;
+        }
+        // (every reader ran, so every copy's fence was written; a wait that still fails leaves the copy queue
+        // uncertain)
+        let waited = staging.copies.wait();
+        if waited.is_ok() {
+            staging.order.end_pass();
+        } else {
+            staging.order.quarantine();
+        }
+        waited
+    }
+
+    /// **Stages layer `ordinal`'s span through the card slots** where it reaches past the card (the double buffer,
+    /// `tenta_spill::CardSlots`' order): the layer before's last reader is marked, the layer's unit takes its slot, its
+    /// copy is submitted on the card's SDMA engine behind the readers of the slot's unit before it (unless the slot already
+    /// holds the span), and the layer's first dispatch is gated on the copy. The bytes are the arena's as written, so
+    /// every product reads the bits it read in place. A layer on the card, a pass of one tile's rows and a chained
+    /// lane's pass (published without the host waiting, its marks its own) read in place.
     fn stage_layer(&mut self, ordinal: usize, rows: usize) -> io::Result<()> {
+        self.close_staged_unit()?;
+        let in_lane = self.runner.in_lane();
         let Some(staging) = self.staging.as_mut() else {
             return Ok(());
         };
         // (a pass of one tile's rows reads its layers in place: [`GEMMA4_STAGE_ROWS`])
-        if rows <= GEMMA4_STAGE_ROWS {
-            staging.current = None;
+        if rows <= GEMMA4_STAGE_ROWS || in_lane {
             return Ok(());
         }
-        // (a layer on the card names no span; a layer the slot already holds, the only staged one of a pass, is not
-        // copied again)
-        let (lo, hi) = match staging.spans.get(ordinal).copied().flatten() {
-            None => {
-                staging.current = None;
-                return Ok(());
-            }
-            Some(span) if staging.current == Some(span) => return Ok(()),
-            Some(span) => span,
+        let Some((lo, hi)) = staging.spans.get(ordinal).copied().flatten() else {
+            return Ok(());
         };
-        let (slot, bytes) = (staging.slot, staging.bytes);
-        if hi - lo > bytes {
+        if staging.order.quarantined() {
+            return Err(io::Error::other(
+                "the Gemma 4 weights' card slots are quarantined: a pass that read them was never confirmed complete",
+            ));
+        }
+        if hi - lo > staging.bytes {
             return Err(invalid("a Gemma 4 layer wider than its staging slot"));
         }
-        staging.current = None;
-        let quads = (hi - lo) / COPY_QUAD_BYTES as u64;
-        let source = self.weights.card + lo;
-        self.state_plain(&[source], &[slot]);
-        self.dense(&Dispatch {
-            program: Program::CopyFlat,
-            barrier: true,
-            workgroups: quads.div_ceil(COPY_QUADS_PER_WORKGROUP as u64) as u32,
-            arguments: vec![(0, slot), (8, source), (16, quads)],
-        })?;
-        if let Some(staging) = self.staging.as_mut() {
-            staging.current = Some((lo, hi));
+        let turn: tenta_spill::SlotTurn = staging.order.take((lo, hi));
+        let into = staging.slots[turn.slot];
+        staging.copies.arm(turn.unit)?;
+        staging.open = Some(turn.unit);
+        staging.current = Some((into, lo, hi));
+        if !turn.copies {
+            return Ok(());
         }
-        Ok(())
+        let source = self.weights.card + lo;
+        staging
+            .copies
+            .copy(turn.unit, turn.behind, into, source, hi - lo)?;
+        let ready = staging.copies.ready(turn.unit);
+        self.runner.gate_next(ready)
     }
 
     /// **One layer** over `rows` rows of `state` and their per-layer inputs, the row table of the `half`'th

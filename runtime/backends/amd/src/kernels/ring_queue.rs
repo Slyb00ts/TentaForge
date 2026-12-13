@@ -165,6 +165,17 @@ impl RingSignals {
     }
 }
 
+impl RingSignals {
+    /// **Frees the bank**, where every queue that could read or write it has been retired with certainty (its
+    /// owner's proof): the bank's buffer goes back through the card's retention owner as any buffer does, instead of
+    /// staying mapped for the process.
+    pub(crate) fn give_back(self) {
+        let mut this = ManuallyDrop::new(self);
+        // Safety: `this` is never dropped, so the buffer is taken once.
+        drop(unsafe { ManuallyDrop::take(&mut this.buffer) });
+    }
+}
+
 impl Drop for RingSignals {
     fn drop(&mut self) {
         // Safety: taken once, here; kept mapped rather than freed under a queue that may still read it.

@@ -310,22 +310,26 @@ impl NativePrefillEngine {
         }
         // (any card part is a placement the program reads: past it, the layers before the table lie in the host piece
         // of the same range, the table where the gather part put it)
-        // **a layer past the card is copied to a card slot once a pass** (slice 5's staging, the coordinator's order of
-        // 2026-12-12): the slot is the widest layer's span, taken from the card's part of the weights, so the card holds
-        // what the plan gave the weights and the pool beside them is what it was; the FP8 prompt reads such a layer in
-        // place (its references are keyed by a plane's arena address)
+        // **a layer past the card is copied through two card slots once a pass** (slice 5's staging, the coordinator's
+        // orders of 2026-12-12 and 2026-12-13, the double buffer): each slot the widest layer's span, the two taken from the
+        // card's part of the weights, so the card holds what the plan gave the
+        // weights and the pool beside them is what it was; the FP8 prompt reads such a layer in place (its references are
+        // keyed by a plane's arena address)
         let mut stage = None;
         let mut held = held;
         if held < part.offset.min(arena_bytes) && !fp8_prompt {
             let bytes = crate::kernels::gemma4::gemma4_stage_bytes(&metadata);
-            if bytes > 0 && bytes < held {
+            let slots = bytes * tenta_spill::CARD_SLOTS as u64;
+            // (the SDMA queue that fills them holds only host memory)
+            let taken = slots;
+            if bytes > 0 && taken < held {
                 drop(weights);
-                weights = place(WeightsOnCard::AtMost(held - bytes))?;
+                weights = place(WeightsOnCard::AtMost(held - taken))?;
                 held = weights.tiers().card_bytes();
                 stage = Some(
                     crate::memory::MemoryBuffer::allocate(
                         context,
-                        bytes,
+                        slots,
                         crate::memory::MemoryKind::DeviceData,
                     )?
                     .held_as(crate::memory::ChargedAs::Weights),
@@ -523,7 +527,13 @@ impl NativePrefillEngine {
         let stage = part
             .stage
             .as_ref()
-            .map(|slot| (slot.va(), slot.size() as u64));
+            // (the two slots lie one behind the other: the first's address and one slot's bytes)
+            .map(|slots| {
+                (
+                    slots.va(),
+                    slots.size() as u64 / tenta_spill::CARD_SLOTS as u64,
+                )
+            });
         let weights = if table_in_host {
             Gemma4Weights {
                 card,

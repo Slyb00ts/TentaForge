@@ -80,6 +80,7 @@ pub(crate) mod round_clock;
 pub mod sampling;
 pub mod schedule;
 pub mod selection;
+pub(crate) mod slot_copies;
 pub mod split;
 pub mod stage;
 pub(crate) mod stamp;
