@@ -294,6 +294,77 @@ fn f16_value(bits: u16) -> f32 {
 
 /// The converted `Q4_0` table file read in place (ADR-0068 §4.4's disk home): each shard's first
 /// row's byte offset from the file's header, the rows read by sixteen threads a pass.
+/// **The n-gram gate keeps a NaN** (Qwen4-35B-A3B's and Flash-Next's `StreamPleGate`): `u_b = sigmoid(ssqrt(K̂_b · Q_b /
+/// sqrt(H))) · v` over two rows of four branches of 256, against its host definition; then one key element of row 1's
+/// branch 2 made a NaN, and that branch's every element is a NaN while every other element keeps its bits.
+///
+/// **Mutation caught:** the signed root's floor taken as the maximum of the floor and a NaN (the gate a finite
+/// `sigmoid(±sqrt(floor))`, the NaN gone from the branch), or the NaN's select reaching another branch or row.
+#[test]
+#[ignore = "opens the card"]
+fn the_ngram_gate_keeps_a_nan() {
+    let mut runner =
+        StreamRunner::open(NativeContext::open(Device::First).expect("card")).expect("runner");
+    let mut values = Values(0x61);
+    let (hidden, branches, rows) = (256, 4, 2);
+    let keys = values.many(rows * branches * hidden, 1.0);
+    let queries = values.many(rows * branches * hidden, 1.0);
+    let value = values.many(rows * hidden, 2.0);
+    let run = |runner: &mut StreamRunner, keys: &[f32]| {
+        let upload = |runner: &mut StreamRunner, data: &[f32]| {
+            let mut buffer = runner.device((data.len() * 4) as u64).expect("buffer");
+            buffer.write(0, &bytes(data)).expect("written");
+            buffer
+        };
+        let (k, q, v) = (
+            upload(runner, keys),
+            upload(runner, &queries),
+            upload(runner, &value),
+        );
+        let u = runner
+            .device((rows * branches * hidden * 4) as u64)
+            .expect("u");
+        runner
+            .run(&[ple_gate(u.va(), k.va(), q.va(), v.va(), hidden, branches, rows).expect("gate")])
+            .expect("the gate runs");
+        u.read_f32(0, rows * branches * hidden).expect("read")
+    };
+    let whole = run(&mut runner, &keys);
+    let host: Vec<f32> = (0..rows * branches)
+        .flat_map(|at| {
+            let (row, span) = (at / branches, at * hidden..(at + 1) * hidden);
+            let g = keys[span.clone()]
+                .iter()
+                .zip(&queries[span])
+                .map(|(k, q)| k * q)
+                .sum::<f32>()
+                / (hidden as f32).sqrt();
+            let g = g.abs().max(1e-6).sqrt().copysign(g);
+            let scale = sigmoid(g);
+            value[row * hidden..(row + 1) * hidden]
+                .iter()
+                .map(move |v| scale * v)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    close(&whole, &host, 1e-4, "ngram gate");
+    let poisoned_branch = branches + 2;
+    let mut poisoned = keys.clone();
+    poisoned[poisoned_branch * hidden + 7] = f32::NAN;
+    let gated = run(&mut runner, &poisoned);
+    for (at, (nan, clean)) in gated.iter().zip(&whole).enumerate() {
+        if at / hidden == poisoned_branch {
+            assert!(nan.is_nan(), "element {at} of the NaN's branch is {nan}");
+        } else {
+            assert_eq!(
+                nan.to_bits(),
+                clean.to_bits(),
+                "element {at} of another branch"
+            );
+        }
+    }
+}
+
 fn table_file(path: &Path) -> tenta_ngram::TableFile {
     let header = ReferenceGguf::open(path).expect("the table file");
     let mut shards = vec![0_u64; 128];

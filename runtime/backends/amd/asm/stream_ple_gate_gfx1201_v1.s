@@ -122,6 +122,8 @@
         v_or_b32 v20, v21, v20
         v_cmp_eq_f32 vcc_lo, 0, v8
         v_cndmask_b32_e64 v20, v20, 0, vcc_lo
+        v_cmp_u_f32 vcc_lo, v8, v8
+        v_cndmask_b32_e64 v20, v20, v8, vcc_lo
         v_mul_f32 v23, 0xbfb8aa3b, v20
         v_exp_f32 v23, v23
         s_nop 1

@@ -1136,7 +1136,8 @@ pub fn ops() -> String {
 }
 
 /// **The n-gram layer's gate** (the F0 note §5.2): one workgroup a row; for each branch `b`,
-/// `g = (K̂_b · Q_b) · s` (`s = 1 / sqrt(H)`), `g = sign(g) · sqrt(max(|g|, floor))` (`sign(0) = 0`),
+/// `g = (K̂_b · Q_b) · s` (`s = 1 / sqrt(H)`), `g = sign(g) · sqrt(max(|g|, floor))` (`sign(0) = 0`; a NaN `g`
+/// stays the NaN it is, so the branch is not a number, where the floor's maximum had answered a finite gate),
 /// then `u_b = sigmoid(g) · v`. The dot's partials are each thread's in ascending element order and
 /// the workgroup's sum. Kernel arguments: `u`, `K̂`, `Q`, `v`, `H`, the branches, `s`, `floor`.
 #[must_use]
@@ -1188,6 +1189,10 @@ pub fn ple_gate() -> String {
     out.line("v_or_b32 v20, v21, v20");
     out.line("v_cmp_eq_f32 vcc_lo, 0, v8");
     out.line("v_cndmask_b32_e64 v20, v20, 0, vcc_lo");
+    // (a dot that is not a number gates as one: the floor's maximum answers the floor for a NaN, so the signed root is
+    // the dot itself there, and the sigmoid and the branch carry it; every number keeps its bits)
+    out.line("v_cmp_u_f32 vcc_lo, v8, v8");
+    out.line("v_cndmask_b32_e64 v20, v20, v8, vcc_lo");
     sigmoid(&mut out, 22, 20, 23);
     out.line("v_mov_b32 v3, v0");
     out.line("s_mov_b32 s22, 0");
