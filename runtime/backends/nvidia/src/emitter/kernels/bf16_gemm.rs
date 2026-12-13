@@ -1625,6 +1625,73 @@ mod card {
         );
     }
 
+    /// **Diagnostic**: Gemma 4 31B's attention products at a verify pass's 16 to 128 rows, every block of the tiled
+    /// product and the rounding, as GB/s of the weights read once (four copies of each matrix in turn, past the L2).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_tiled_products_time_at_a_verify_pass() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let mut keep = Vec::new();
+        let ks = kernels(&card, &mut keep);
+        let mut rng = Rng(0x7135_0000_0000_0011);
+        let gemma = [
+            (5376, 8192),
+            (5376, 4096),
+            (8192, 5376),
+            (5376, 16384),
+            (5376, 2048),
+            (16384, 5376),
+        ];
+        for (k, n) in gemma {
+            let w: Vec<u8> = (0..(k * n) as usize)
+                .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
+                .collect();
+            let copies: Vec<_> = (0..4).map(|_| upload(&card, &w)).collect();
+            let bytes = f64::from(k) * f64::from(n) * 2.0;
+            for m in [16u32, 32, 64, 128] {
+                let x = activations(m as usize, k as usize, &mut rng);
+                let xb = upload(
+                    &card,
+                    &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                );
+                let xh = card.alloc((m * k * 2) as usize).unwrap();
+                let out = card.alloc((m * n * 4) as usize).unwrap();
+                let turn = std::cell::Cell::new(0usize);
+                let time = |f: &dyn Fn(&DeviceBuffer)| {
+                    for _ in 0..8 {
+                        f(&copies[turn.get() % 4]);
+                        turn.set(turn.get() + 1);
+                    }
+                    card.synchronize().unwrap();
+                    let start = std::time::Instant::now();
+                    for _ in 0..200 {
+                        f(&copies[turn.get() % 4]);
+                        turn.set(turn.get() + 1);
+                    }
+                    card.synchronize().unwrap();
+                    start.elapsed().as_secs_f64() * 1e6 / 200.0
+                };
+                let round = time(&|_| ks.round(&xb, &xh, k, m));
+                let mut line = format!("k={k} n={n} m={m}: round {round:.1} us");
+                for block in TiledBlock::ALL {
+                    let us = time(&|wb| ks.tiled(block, wb, &xh, &out, (k, n), m));
+                    let chosen = if TiledBlock::of_rows(n) == block {
+                        " (chosen)"
+                    } else {
+                        ""
+                    };
+                    line += &format!(
+                        ", {}x{} {us:.1} us {:.0} GB/s{chosen}",
+                        block.rows(),
+                        block.tokens(),
+                        bytes / us / 1e3
+                    );
+                }
+                eprintln!("diagnostic: {line}");
+            }
+        }
+    }
+
     /// **Diagnostic**: each product of a 128-row pass, `bf16_gemm` against the rounding and every block of the tiled
     /// product (weights and activations in L2), and the kernels' registers.
     #[test]

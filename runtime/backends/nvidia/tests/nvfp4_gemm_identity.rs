@@ -487,6 +487,110 @@ fn the_time_of_the_nvfp4_decode_tile() {
     }
 }
 
+/// **Diagnostic**: the NVFP4 products a verify pass takes (`nvfp4_w4a4_gemm_tiled`, and the decode tile `tm12` beside it)
+/// at Gemma 4 31B's feed-forward shapes and verify widths of 16 to 128 rows, as GB/s of their weights' bytes (codes and
+/// scales) read once.
+#[test]
+#[ignore = "opens card 0; a measurement"]
+fn the_time_of_the_nvfp4_verify_products() {
+    const COPIES: usize = 200;
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let (_a, tiled) = load(&card, g::nvfp4_w4a4_gemm_tiled(t));
+    let (_b, decode) = load(&card, g::nvfp4_w4a4_gemm_tile_major(t, 12));
+    let (_w, wide) = load(&card, g::nvfp4_w4a4_gemm_tiled_wide(t));
+    let mut state = 0x1357_9bdf_2468_ace0_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (k, n) in [(5376_usize, 21_504_usize), (21_504, 5376)] {
+        let w: Vec<u8> = (0..n * k / 2).map(|_| (next() >> 33) as u8).collect();
+        let tiles = g::tile_major_repack(&w, n, k);
+        let scales: Vec<u8> = (0..n * k / 16).map(|_| 20 + (next() % 60) as u8).collect();
+        let copies: Vec<(DeviceBuffer, DeviceBuffer)> = (0..COPIES)
+            .map(|_| (upload(&card, &tiles), upload(&card, &scales)))
+            .collect();
+        let most = 128_usize;
+        let xd = upload(
+            &card,
+            &(0..most * k / 2)
+                .map(|_| (next() >> 33) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let xs = upload(
+            &card,
+            &(0..most * k / 16)
+                .map(|_| 20 + (next() % 60) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let out = card.alloc(most * n * 4).expect("the output");
+        let bytes = (n * k / 2 + n * k / 16) as f64;
+        for m in [16_u32, 32, 64, 128] {
+            for (name, function, config) in [
+                (
+                    "tiled",
+                    &tiled,
+                    g::launch_config_tiled(k as u32, n as u32, m),
+                ),
+                (
+                    "tm12",
+                    &decode,
+                    g::launch_config_deep(k as u32, n as u32, m, 12),
+                ),
+                (
+                    "wide",
+                    &wide,
+                    g::launch_config_tiled_wide(k as u32, n as u32, m, true),
+                ),
+            ] {
+                let Ok(config) = config else { continue };
+                let turn = std::cell::Cell::new(0_usize);
+                let launch = || {
+                    let (wd, ws) = &copies[turn.get() % copies.len()];
+                    turn.set(turn.get() + 1);
+                    function
+                        .launch(
+                            config.grid,
+                            config.block,
+                            config.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(wd),
+                                Arg::Ptr(ws),
+                                Arg::Ptr(&xd),
+                                Arg::Ptr(&xs),
+                                Arg::Ptr(&out),
+                                Arg::U32(k as u32),
+                                Arg::U32(n as u32),
+                                Arg::U32(m),
+                                Arg::U32(0.012_3_f32.to_bits()),
+                            ],
+                            None,
+                        )
+                        .expect("the launch");
+                };
+                for _ in 0..5 {
+                    launch();
+                }
+                card.synchronize().expect("the wait");
+                let started = std::time::Instant::now();
+                for _ in 0..200 {
+                    launch();
+                }
+                card.synchronize().expect("the wait");
+                let us = started.elapsed().as_secs_f64() * 1e6 / 200.0;
+                eprintln!(
+                    "diagnostic: K {k} N {n} M {m}: {name:6} grid {:?} {us:7.1} us {:6.1} GB/s",
+                    config.grid,
+                    bytes / us / 1e3
+                );
+            }
+        }
+    }
+}
+
 /// **The fused feed-forward kernel answers the bytes of the two products followed by the quantiser.**
 /// `nvfp4_w4a4_gemm_pipelined_silu` (gate and up in one kernel, `silu(gate) * up` quantised in its epilogue, no `f32`
 /// row) against `nvfp4_w4a4_gemm_pipelined` for the gate and for the up weights and then
@@ -676,6 +780,218 @@ fn the_fused_feed_forward_equals_the_two_products_and_the_quantiser() {
             compared += 1;
         }
         eprintln!("K {k} N {n}: the fused kernel equals the products and the quantiser");
+    }
+    eprintln!("{compared} passes compared");
+}
+
+/// **The fused GeGLU feed-forward kernel answers the bytes of the two products, the GeGLU and the quantiser.**
+/// `nvfp4_w4a4_gemm_pipelined_geglu` (Gemma 4's gate and up in one kernel, `gelu_tanh(gate) * up` divided by the down
+/// product's global scale and quantised in its epilogue) against `nvfp4_w4a4_gemm_pipelined` for the gate and for the up
+/// weights, `gemma4_geglu_f32` writing their `f32` rows and `nvfp4_quantize_global_f32` under that global scale: the
+/// NVFP4 code bytes and the E4M3 block scales, byte for byte, at Gemma 4 31B's feed-forward shape and a small one, at row
+/// counts across a launch's edges, under a global scale that is not a power of two and under 1.0. The operands give
+/// `NaN` blocks, zero blocks and blocks of numbers, as in [`the_fused_feed_forward_equals_the_two_products_and_the_quantiser`].
+///
+/// **Mutation.** Multiply by the global scale instead of dividing: the codes differ.
+#[test]
+#[ignore = "opens card 0"]
+fn the_fused_geglu_equals_the_two_products_the_geglu_and_the_quantiser() {
+    use tenta_backend_nvidia::emitter::kernels::gemma4_kernels as gk;
+    use tenta_backend_nvidia::emitter::kernels::mxfp4_quantize as q;
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let (_a, product) = load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2));
+    let (_b, geglu) = load(&card, gk::gemma4_geglu_f32(t, gk::ActivationBlocks::F32));
+    let (_c, quantiser) = load(&card, q::nvfp4_quantize_global_f32(t));
+    let (_d, fused) = load(&card, g::nvfp4_w4a4_gemm_pipelined_geglu(t, 128, 3));
+    let mut state = 0x3c6e_f372_fe94_f82b_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (gate_scale2, up_scale2) = (0.012_3_f32, 0.004_56_f32);
+    let mut compared = 0_usize;
+    for (k, n) in [(5376_usize, 21_504_usize), (1024, 320)] {
+        let most = 1024_usize;
+        let mut codes =
+            |len: usize| -> Vec<u8> { (0..len).map(|_| (next() >> 33) as u8).collect() };
+        let (gate_codes, up_codes, x_codes) =
+            (codes(n * k / 2), codes(n * k / 2), codes(most * k / 2));
+        let a_row = k / 16;
+        let mut scales = |rows: usize, special: &dyn Fn(usize) -> Option<u8>| -> Vec<u8> {
+            (0..rows * a_row)
+                .map(
+                    |i| match (special(i / a_row), (i / a_row) % 37, i % a_row) {
+                        (Some(byte), _, _) => byte,
+                        (None, 5, 9) => 0x7f,
+                        _ => 40 + (next() % 24) as u8,
+                    },
+                )
+                .collect()
+        };
+        let gate_scales = scales(n, &|row| (16..32).contains(&(row % 256)).then_some(0));
+        let up_scales = scales(n, &|row| (96..112).contains(&(row % 256)).then_some(1));
+        let x_scales = scales(most, &|_| None);
+        let gd = upload(&card, &g::tile_major_repack(&gate_codes, n, k));
+        let ud = upload(&card, &g::tile_major_repack(&up_codes, n, k));
+        let (gs, us) = (upload(&card, &gate_scales), upload(&card, &up_scales));
+        let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
+        let gate_out = card.alloc(most * n * 4).expect("the gate row");
+        let up_out = card.alloc(most * n * 4).expect("the up row");
+        let buffers = || {
+            (
+                card.alloc(most * n / 2).expect("codes"),
+                card.alloc(most * n / 16).expect("scales"),
+            )
+        };
+        let (want_codes, want_scales) = buffers();
+        let (got_codes, got_scales) = buffers();
+        let read = |buffer: &DeviceBuffer, len: usize| {
+            let mut host = vec![0_u8; len];
+            buffer.read(&mut host).expect("read");
+            host
+        };
+        for global in [0.037_1_f32, 1.0] {
+            for m in [1_usize, 127, 128, 256, 257, 321, 462, 512, 576, 1023, 1024] {
+                for buffer in [&want_codes, &want_scales, &got_codes, &got_scales] {
+                    buffer.fill(0xee).expect("fill");
+                }
+                let config = g::launch_config_nvfp4_pipelined(k as u32, n as u32, m as u32, 128, 3)
+                    .expect("the product's launch");
+                for (data, scale, out, scale2) in [
+                    (&gd, &gs, &gate_out, gate_scale2),
+                    (&ud, &us, &up_out, up_scale2),
+                ] {
+                    product
+                        .launch(
+                            config.grid,
+                            config.block,
+                            config.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(data),
+                                Arg::Ptr(scale),
+                                Arg::Ptr(&xd),
+                                Arg::Ptr(&xs),
+                                Arg::Ptr(out),
+                                Arg::U32(k as u32),
+                                Arg::U32(n as u32),
+                                Arg::U32(m as u32),
+                                Arg::U32(scale2.to_bits()),
+                            ],
+                            None,
+                        )
+                        .expect("a product");
+                }
+                // the GeGLU's f32 rows over the gate's, as the program writes them
+                let c = gk::geglu_launch_config(n as u32, m as u32, n as u32, n as u32)
+                    .expect("the GeGLU's launch");
+                geglu
+                    .launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&gate_out),
+                            Arg::Ptr(&up_out),
+                            Arg::Ptr(&gate_out),
+                            Arg::Ptr(&gate_out),
+                            Arg::U32(n as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(m as u32),
+                        ],
+                        None,
+                    )
+                    .expect("the GeGLU");
+                let quantise =
+                    q::launch_config(n as u32, m as u32).expect("the quantiser's launch");
+                quantiser
+                    .launch(
+                        quantise.grid,
+                        quantise.block,
+                        0,
+                        &[
+                            Arg::Ptr(&gate_out),
+                            Arg::Ptr(&want_codes),
+                            Arg::Ptr(&want_scales),
+                            Arg::U32(n as u32),
+                            Arg::U32(m as u32),
+                            Arg::U32(global.to_bits()),
+                        ],
+                        None,
+                    )
+                    .expect("the quantiser");
+                let config =
+                    g::launch_config_nvfp4_pipelined_silu(k as u32, n as u32, m as u32, 128, 3)
+                        .expect("the fused launch");
+                fused
+                    .launch(
+                        config.grid,
+                        config.block,
+                        config.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(&gd),
+                            Arg::Ptr(&gs),
+                            Arg::Ptr(&ud),
+                            Arg::Ptr(&us),
+                            Arg::Ptr(&xd),
+                            Arg::Ptr(&xs),
+                            Arg::Ptr(&got_codes),
+                            Arg::Ptr(&got_scales),
+                            Arg::U32(k as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(m as u32),
+                            Arg::U32(gate_scale2.to_bits()),
+                            Arg::U32(up_scale2.to_bits()),
+                            Arg::U32(global.to_bits()),
+                        ],
+                        None,
+                    )
+                    .expect("the fused kernel");
+                card.synchronize().expect("the wait");
+                let (wc, ws) = (read(&want_codes, m * n / 2), read(&want_scales, m * n / 16));
+                let (gc, gsb) = (read(&got_codes, m * n / 2), read(&got_scales, m * n / 16));
+                assert!(ws.contains(&0x7f), "K {k} N {n} M {m}: no NaN block");
+                assert!(ws.contains(&0), "K {k} N {n} M {m}: no zero block");
+                let numbers = ws
+                    .iter()
+                    .filter(|b| !matches!(**b, 0 | 0x7e | 0x7f))
+                    .count();
+                assert!(
+                    numbers > ws.len() / 3,
+                    "K {k} N {n} M {m} global {global}: {numbers} of {} blocks are numbers",
+                    ws.len()
+                );
+                let differing =
+                    |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+                assert_eq!(
+                    differing(&gsb, &ws),
+                    0,
+                    "K {k} N {n} M {m} global {global}: the scale bytes differ"
+                );
+                assert_eq!(
+                    differing(&gc, &wc),
+                    0,
+                    "K {k} N {n} M {m} global {global}: the code bytes differ"
+                );
+                assert!(
+                    read(&got_codes, most * n / 2)[m * n / 2..]
+                        .iter()
+                        .all(|b| *b == 0xee),
+                    "K {k} N {n} M {m}: codes written past the pass"
+                );
+                assert!(
+                    read(&got_scales, most * n / 16)[m * n / 16..]
+                        .iter()
+                        .all(|b| *b == 0xee),
+                    "K {k} N {n} M {m}: scales written past the pass"
+                );
+                compared += 1;
+            }
+        }
+        eprintln!("K {k} N {n}: the fused GeGLU equals the products, the GeGLU and the quantiser");
     }
     eprintln!("{compared} passes compared");
 }

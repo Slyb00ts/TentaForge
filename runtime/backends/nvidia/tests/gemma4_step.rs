@@ -794,6 +794,70 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
     }
 }
 
+/// **The fused GeGLU's boundary moves no row's bits** (ignored: a card and the 31B NVFP4 release): the dense engine takes
+/// the fused gate, up and GeGLU kernel on a pass the pipelined tile takes (`nvfp4_pipelined_for`: 321 to 383, 449 to 511
+/// rows, then from 512 whole tiles or a tail of 64 or more) and the two products, the GeGLU and the quantiser on every
+/// other pass. A prompt stepped as one pass on one side of the boundary and as passes on the other answers its last row
+/// and the decode after it with the same bits: 321 against 320 + 1, 384 (excluded) against 321 + 63, 449 against
+/// 448 + 1, 512 against 256 + 256, 513 (excluded) against 512 + 1, 544 (excluded) against 512 + 32. The last row attends every
+/// key and value the rows before it wrote, so every row's feed-forward under either road reaches it.
+#[test]
+#[ignore = "a card and the 31B NVFP4 release"]
+fn the_fused_geglus_boundary_moves_no_rows_bits() {
+    let card = card();
+    for model in present(&[MODEL_31B_NVFP4]) {
+        let image = Image::of(model);
+        let mut engine = image.engine(&card, None);
+        let vocabulary = image.vocabulary();
+        let long = prompt(51, 544);
+        let next = 4_321_u32 % vocabulary;
+        // the first `whole` tokens as passes of `widths`, each reading nothing but the last; the last row and the decode
+        // after it
+        let mut answer = |widths: &[usize]| -> (Vec<u32>, Vec<u32>) {
+            let total: usize = widths.iter().sum();
+            let mut first = 0;
+            for (at, &width) in widths.iter().enumerate() {
+                let last = at + 1 == widths.len();
+                engine
+                    .step_reading(
+                        &rows_of(1, &long[first..first + width], first),
+                        width,
+                        if last { RowsRead::Last } else { RowsRead::None },
+                    )
+                    .expect("a pass of the prompt");
+                first += width;
+            }
+            // a pass's logits are indexed by its rows: the last pass's last row
+            let last_width = widths[widths.len() - 1];
+            let row = bits(&engine.logits(last_width - 1).expect("the last row"));
+            engine
+                .step(&rows_of(1, &[next], total), 1)
+                .expect("the decode after the prompt");
+            (row, bits(&engine.logits(0).expect("the decode's row")))
+        };
+        for (whole, split) in [
+            (321, [320, 1]),
+            (384, [321, 63]),
+            (449, [448, 1]),
+            (512, [256, 256]),
+            (513, [512, 1]),
+            (544, [512, 32]),
+        ] {
+            let one = answer(&[whole]);
+            let two = answer(&split);
+            assert_eq!(
+                one.0, two.0,
+                "{model}: the last row of {whole} rows against {split:?}"
+            );
+            assert_eq!(
+                one.1, two.1,
+                "{model}: the decode after {whole} rows against {split:?}"
+            );
+            println!("{model}: {whole} rows as one pass and as {split:?}: the same bits");
+        }
+    }
+}
+
 /// [`a_rows_bits_do_not_depend_on_the_pass`] on `model`.
 fn rows_bits_alone_and_in_a_batch(card: &Arc<Card>, model: &'static str) {
     let image = Image::of(model);

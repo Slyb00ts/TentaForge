@@ -279,6 +279,9 @@ struct Nvfp4Kernels {
     deep: Function,
     wide: Function,
     pipelined: Function,
+    /// The feed-forward's `gate` and `up` on the pipelined tile with the GeGLU quantised for `down` in its epilogue
+    /// (`mxfp4_gemm::nvfp4_w4a4_gemm_pipelined_geglu`): the bytes of the two products, the GeGLU and the quantiser.
+    geglu: Function,
     quantize: Function,
 }
 
@@ -763,12 +766,111 @@ impl Gemma4Part {
     /// pass of `m` rows whose `f32` rows the feed-forward norm wrote into the step's codes: `gate` and `up` from those
     /// rows quantised into the records, the GeGLU's `f32` rows written over the gate's (each element read and written by
     /// one thread), then `down` from those quantised into the codes, into the update's rows.
+    ///
+    /// **A pass on the pipelined tile runs `gate` and `up` as one kernel** where both read their activations under one
+    /// input scale (`nvfp4_pipelined_for`, 2026-12-13): its epilogue writes the GeGLU's codes and block scales under
+    /// `down`'s input scale straight into the codes `down` reads, the bytes the two products, the GeGLU and the quantiser
+    /// write (`tests/nvfp4_gemm_identity.rs`), with no `f32` row and no launch of either between.
     fn nvfp4_feed_forward(&self, layer: &Gemma4Layer, m: u32, stream: &Stream) -> R<()> {
         let b = &self.buffers;
         let (gate, up, down) = (&layer.gate, &layer.up, &layer.down);
         let MatrixWeights::Nvfp4 { input_scale, .. } = &gate.weights else {
             return Err("an NVFP4 feed-forward of a gate of another encoding".into());
         };
+        if let (
+            MatrixWeights::Nvfp4 {
+                data: gate_data,
+                scale: gate_scale,
+                product_scale: gate_product,
+                ..
+            },
+            MatrixWeights::Nvfp4 {
+                data: up_data,
+                scale: up_scale,
+                product_scale: up_product,
+                input_scale: up_input,
+            },
+            MatrixWeights::Nvfp4 {
+                input_scale: down_input,
+                ..
+            },
+        ) = (&gate.weights, &up.weights, &down.weights)
+            && up_input.to_bits() == input_scale.to_bits()
+            && crate::engine::nvfp4_pipelined_for(gate.k, m)
+            && gate.n == up.n
+            && gate.k == up.k
+            && down.k == gate.n
+        {
+            let kernels = self
+                .kernels
+                .nvfp4
+                .as_ref()
+                .ok_or("an NVFP4 matrix of a program without its products")?;
+            let (k, ffn) = (gate.k, gate.n);
+            let (x_codes, x_scales) = (m as usize * k as usize / 2, m as usize * k as usize / 16);
+            let (a_codes, a_scales) = (
+                m as usize * ffn as usize / 2,
+                m as usize * ffn as usize / 16,
+            );
+            if x_codes + x_scales > b.records.len()
+                || a_codes + a_scales > b.codes.len()
+                || m as usize * k as usize * 4 > b.codes.len()
+            {
+                return Err("an NVFP4 feed-forward's activations pass their buffers".into());
+            }
+            let (xd, xs) = (
+                view(&b.records, 0, x_codes)?,
+                view(&b.records, x_codes, x_scales)?,
+            );
+            launch(
+                &kernels.quantize,
+                mxfp4_quantize::launch_config(k, m)
+                    .map_err(|refusal| EngineError(format!("the NVFP4 quantiser: {refusal:?}")))?,
+                &[
+                    Arg::View(&view(&b.codes, 0, m as usize * k as usize * 4)?),
+                    Arg::View(&xd),
+                    Arg::View(&xs),
+                    Arg::U32(k),
+                    Arg::U32(m),
+                    f(*input_scale),
+                ],
+                stream,
+            )?;
+            let (ad, scales) = (
+                view(&b.codes, 0, a_codes)?,
+                view(&b.codes, a_codes, a_scales)?,
+            );
+            let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
+            launch(
+                &kernels.geglu,
+                mxfp4_gemm::launch_config_nvfp4_pipelined_silu(k, ffn, m, tokens, stages)
+                    .map_err(|refusal| EngineError(format!("an NVFP4 GeGLU: {refusal:?}")))?,
+                &[
+                    Arg::Ptr(gate_data),
+                    Arg::Ptr(gate_scale),
+                    Arg::Ptr(up_data),
+                    Arg::Ptr(up_scale),
+                    Arg::View(&xd),
+                    Arg::View(&xs),
+                    Arg::View(&ad),
+                    Arg::View(&scales),
+                    Arg::U32(k),
+                    Arg::U32(ffn),
+                    Arg::U32(m),
+                    f(*gate_product),
+                    f(*up_product),
+                    f(*down_input),
+                ],
+                stream,
+            )?;
+            return self.nvfp4_product(
+                down,
+                (&b.gate, &b.codes, Some(*down_input)),
+                &b.update,
+                m,
+                stream,
+            );
+        }
         self.nvfp4_product(gate, (&b.codes, &b.records, None), &b.gate, m, stream)?;
         self.nvfp4_product(
             up,
@@ -1350,7 +1452,7 @@ impl Gemma4Part {
         };
         self.packed_product(
             (&weights, &scales, bits),
-            (matrix.k, matrix.n),
+            (matrix.k, matrix.n, matrix.n),
             out,
             span,
             stream,
@@ -1377,7 +1479,7 @@ impl Gemma4Part {
         let pairs = view(pairs, from as usize * pair_row, words as usize * pair_row)?;
         self.packed_product(
             (&codes, &pairs, *bits),
-            (matrix.k, words),
+            (matrix.k, words, matrix.n),
             out,
             Span::whole(m),
             stream,
@@ -1386,10 +1488,12 @@ impl Gemma4Part {
 
     /// **A `Q4_0` or affine product** (code width `bits`, zero for `Q4_0`) of `n` weight rows of `k` (`weights` and
     /// `scales`) by the quantised rows `span` of the step's codes into the same rows of `out` (`n` outputs a row).
+    /// The kernel is chosen by the whole matrix's `whole` rows, so a window of it runs the kernel the load chose and
+    /// loaded for the matrix, whatever the window's width (the review's Medium of 2026-12-13).
     fn packed_product(
         &self,
         (weights, scales, bits): (&DeviceView<'_>, &DeviceView<'_>, u32),
-        (k, n): (u32, u32),
+        (k, n, whole): (u32, u32, u32),
         out: &DeviceBuffer,
         span: Span,
         stream: &Stream,
@@ -1398,9 +1502,9 @@ impl Gemma4Part {
         let m = span.m;
         let target = self.kernels.target;
         let tiling = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
-            super::q40_decode_tiling(target, k, n, m)
+            super::q40_decode_tiling(target, k, whole, m)
         } else {
-            Some(super::q40_tiling(target, n, span.pass))
+            Some(super::q40_tiling(target, whole, span.pass))
         };
         let (function, config) = if let Some(tiling) = tiling {
             (
@@ -4268,6 +4372,9 @@ impl Gemma4Kernels {
                 wide: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_wide(t))?,
                 pipelined: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined(
                     t, tokens, stages, row_tiles,
+                ))?,
+                geglu: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined_geglu(
+                    t, tokens, stages,
                 ))?,
                 quantize: load(mxfp4_quantize::nvfp4_quantize_global_f32(t))?,
             })

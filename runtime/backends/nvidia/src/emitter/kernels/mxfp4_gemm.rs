@@ -1950,12 +1950,32 @@ pub fn nvfp4_w4a4_gemm_pipelined_silu(
     pipelined(target, tokens, stages, 2, 4, Some(Gate::Silu), true)
 }
 
+/// Builds `nvfp4_w4a4_gemm_pipelined_geglu`: [`nvfp4_w4a4_gemm_pipelined_silu`] for Gemma 4's feed-forward (a ModelOpt
+/// release's NVFP4 matrices): the epilogue forms `gelu_tanh(gate) * up` with `gemma4_geglu_f32`'s instructions, divides
+/// each value by the down product's static global scale (`act_global`, ModelOpt's `input_scale`, one `div.rn.f32`), then
+/// writes its NVFP4 codes and E4M3 block scales: the bytes of the two products, `gemma4_geglu_f32` over `f32` rows and
+/// `nvfp4_quantize_global_f32` (held on the card by `tests/nvfp4_gemm_identity.rs`).
+///
+/// Parameters: those of [`nvfp4_w4a4_gemm_pipelined_silu`], then `act_global` (`f32` bits). Launch:
+/// [`launch_config_nvfp4_pipelined_silu`].
+///
+/// # Errors
+/// As [`nvfp4_w4a4_gemm_pipelined`].
+pub fn nvfp4_w4a4_gemm_pipelined_geglu(
+    target: Target,
+    tokens: u32,
+    stages: u32,
+) -> Result<PtxKernel, EmitError> {
+    pipelined(target, tokens, stages, 2, 4, Some(Gate::Gelu), true)
+}
+
 /// The gated activation a fused feed-forward product forms of its `gate` and `up` products.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gate {
     /// `silu(gate) * up`, `silu_gate_f32`'s bits.
     Silu,
-    /// `gelu_tanh(gate) * up`, `gemma4_geglu_f32`'s bits (MXFP4 only).
+    /// `gelu_tanh(gate) * up`, `gemma4_geglu_f32`'s bits (an NVFP4 product's then divided by the down product's global
+    /// scale).
     Gelu,
 }
 
@@ -1982,7 +2002,6 @@ fn pipelined(
         || !(2..=8).contains(&stages)
         || shared_bytes > 99 * 1024
         || (nv && ksteps != 2)
-        || (nv && fused == Some(Gate::Gelu))
     {
         return Err(EmitError::BadOperand(
             "pipelined FP4 product: tokens 64 or 128, ksteps 2 or 4, row tiles 1, 2 or 4, 2..=8 stages within 99 KB; NVFP4 two steps a stage",
@@ -2009,7 +2028,9 @@ fn pipelined(
     debug_assert_eq!(stages * stage_bytes, shared_bytes);
     let mut k = KernelBuilder::new(
         target,
-        if nv && silu {
+        if nv && fused == Some(Gate::Gelu) {
+            "nvfp4_w4a4_gemm_pipelined_geglu"
+        } else if nv && silu {
             "nvfp4_w4a4_gemm_pipelined_silu"
         } else if nv {
             "nvfp4_w4a4_gemm_pipelined"
@@ -2053,6 +2074,11 @@ fn pipelined(
     if nv && silu {
         k.param("up_scale2", ArgKind::U32)?;
     }
+    // an NVFP4 GeGLU's activations are quantised under the down product's global scale
+    let geglu_nv = nv && fused == Some(Gate::Gelu);
+    if geglu_nv {
+        k.param("act_global", ArgKind::U32)?;
+    }
     let tensor_scale = if nv {
         Some(k.ld_param("scale2")?)
     } else {
@@ -2060,6 +2086,11 @@ fn pipelined(
     };
     let up_tensor_scale = if nv && silu {
         Some(k.ld_param("up_scale2")?)
+    } else {
+        None
+    };
+    let act_global = if geglu_nv {
+        Some(k.ld_param("act_global")?)
     } else {
         None
     };
@@ -2421,7 +2452,7 @@ fn pipelined(
             }
         }
         let epilogue = if nv {
-            nvfp4_silu_epilogue
+            nvfp4_gated_epilogue
         } else {
             gated_epilogue
         };
@@ -2430,6 +2461,7 @@ fn pipelined(
             &acc,
             &GatedEpilogue {
                 gate: fused.unwrap_or(Gate::Silu),
+                global: act_global,
                 g,
                 t,
                 wr,
@@ -2498,6 +2530,8 @@ fn pipelined(
 /// The registers [`gated_epilogue`] starts from, and the activation it forms.
 struct GatedEpilogue {
     gate: Gate,
+    /// The global scale each value is divided by before its block is formed (an NVFP4 GeGLU's), `f32` bits.
+    global: Option<Reg>,
     g: Reg,
     t: Reg,
     wr: Reg,
@@ -2754,7 +2788,7 @@ fn gated_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &GatedEpilogu
 /// own two and the butterfly over the eight lanes (`max.NaN`, whose order moves no bit), the scale is formed in
 /// every lane by the quantiser's own instructions (`amax / 6` to an unsigned E4M3, back to `f32`), each value is
 /// divided by it and counted against the seven thresholds, and byte `g` of the block is this lane's two codes.
-fn nvfp4_silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &GatedEpilogue) {
+fn nvfp4_gated_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &GatedEpilogue) {
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
     let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
@@ -2802,7 +2836,24 @@ fn nvfp4_silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &GatedEp
                 }
             }
         }
-        let results = silu_products(k, &items);
+        let results: Vec<Reg> = match e.gate {
+            Gate::Silu => silu_products(k, &items),
+            Gate::Gelu => items
+                .iter()
+                .map(|&(x, u)| {
+                    let gelu = super::gemma4_kernels::emit_gelu(k, x);
+                    k.line(format!("mul.rn.f32 {gelu}, {gelu}, {u};"));
+                    gelu
+                })
+                .collect(),
+        };
+        if let Some(global) = e.global {
+            let divisor = f(k);
+            k.line(format!("mov.b32 {divisor}, {global};"));
+            for value in &results {
+                k.line(format!("div.rn.f32 {value}, {value}, {divisor};"));
+            }
+        }
         for (group, pair) in
             (0..per_pass).flat_map(|group| (0..2usize).map(move |pair| (group, pair)))
         {
@@ -2965,7 +3016,8 @@ pub fn launch_config_nvfp4_pipelined(
     Ok(config)
 }
 
-/// The launch of [`nvfp4_w4a4_gemm_pipelined_silu`] built with `tokens` and `stages`: as
+/// The launch of [`nvfp4_w4a4_gemm_pipelined_silu`] (and of its GeGLU twin, [`nvfp4_w4a4_gemm_pipelined_geglu`]) built
+/// with `tokens` and `stages`: as
 /// [`launch_config_nvfp4_pipelined`], a block 64 output columns.
 ///
 /// # Errors

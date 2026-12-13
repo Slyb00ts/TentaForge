@@ -663,6 +663,12 @@ impl Gemma4Drafter {
         let share = crate::engine::DrafterShare::of(shape, rank, ranks)
             .ok_or_else(|| refused(undivided(shape, ranks)))?;
         let shape = share.shape();
+        if !dk::dflash_paged_attention_fits(shape.heads as u32, shape.kv_heads as u32) {
+            return Err(refused(format!(
+                "the drafter's attention takes a group of eight query heads a key head, not {} over {}",
+                shape.heads, shape.kv_heads
+            )));
+        }
         let layout = DFlashLayout::of(shape).map_err(fail)?;
         let copies = share.copies(&whole, &layout)?;
         let count = held::Held::open(card, held::HeldKind::Drafter);
@@ -1538,9 +1544,9 @@ impl Gemma4Drafter {
         let d = self.shape.model_dim;
         let words = rows * d as u32;
         let narrow = narrow_rows(self.capture_rows);
-        let slot = match self.capture_to {
+        let (slot, waits) = match self.capture_to {
             CaptureTo::Nothing => return Ok(()),
-            CaptureTo::Slot { slot, .. } => slot,
+            CaptureTo::Slot { slot, waits } => (slot, waits),
             CaptureTo::Narrow if rows as usize <= narrow => {
                 let to = self
                     .work
@@ -1562,7 +1568,9 @@ impl Gemma4Drafter {
             .capture
             .view(index * self.capture_rows * d * 2, words as usize * 2)
             .map_err(fail)?;
-        if crate::diagnostics::drafter_trace_on() {
+        // the trace reads the taps back on the host: only a prompt slot's pass, never a decode that may be a graph's
+        // capture (the review's Medium of 2026-12-13)
+        if waits && crate::diagnostics::drafter_trace_on() {
             trace_taps(stream, x, ordinal, rows, words)?;
         }
         self.to_half(stream, Arg::Ptr(x), Arg::View(&to), words)
@@ -3585,6 +3593,10 @@ mod tests {
     }
 
     /// A value of the fixed pseudo-random sequence `seed` at `i`, in `[-1, 1)`.
+    /// **One test on card 0 at a time**: the card tests here each open card 0, which the driver's exclusive hold gives one
+    /// opener, so they take this turn first (the test runner's threads would otherwise refuse each other's card).
+    static ONE_CARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn value(seed: u64, i: usize) -> f32 {
         let mut x = seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -3640,6 +3652,9 @@ mod tests {
     #[ignore = "a GPU process: opens card 0"]
     fn the_product_over_the_images_steps_answers_the_tile_major_copys_bits() {
         use tenta_execution_artifact::{DFLASH_Q8_STEP_BYTES, dflash_q8_step_offset};
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let card = Driver::load().unwrap().open(0).unwrap();
         let t = target_of(&card).unwrap();
         let mut keep = Vec::new();
@@ -3766,6 +3781,205 @@ mod tests {
         }
     }
 
+    /// **A drafter row's bits are its own at a radius edge, and a NaN reaches only the rows that see it**
+    /// (`dflash_paged_attention_f16`, the review of 2026-12-13). One seat over a pool laid out in order:
+    ///
+    /// - logical row 2,048 under the sliding layers' radius of 2,047 is the same bits as the first row of its block, behind
+    ///   one, two or three rows of it (its block at 2,048, 2,047, 2,046 or 2,045: a block's union starts at position 1 or
+    ///   at 0, so a tile that followed the union would move the row's rescale points);
+    /// - a NaN key and value at the block's sixth position leave the five rows before it the bits they have without it
+    ///   on the causal layer, and make every row that sees it NaN (from the sixth on, and every row of the full layer);
+    /// - a NaN key at context position 60 makes the rows whose radius reaches it NaN (the block at 2,100: rows 0 to 7)
+    ///   and leaves rows 8 to 15 their bits without it.
+    ///
+    /// **Mutation caught:** the tiles started at the union's first position, the accumulation not held to the window, the
+    /// not-finite score not forced to NaN.
+    #[test]
+    #[ignore = "a GPU process: opens card 0"]
+    fn a_drafter_rows_bits_are_its_own_and_a_nan_reaches_only_the_rows_that_see_it() {
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let t = target_of(&card).unwrap();
+        let mut keep = Vec::new();
+        let kernel = load_kernel(
+            &card,
+            e(dk::dflash_paged_attention_f16(t)).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        let (heads, kv_heads, head, block) = (64usize, 8usize, 128usize, DRAFT_BLOCK);
+        let kv = kv_heads * head;
+        let positions = 2_200 + 2 * block;
+        let blocks = positions.div_ceil(block);
+        let table: Vec<u32> = (0..blocks as u32).collect();
+        let to_half = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|x| {
+                    // a NaN is the half NaN (the helper rounds finite values only)
+                    let bits = if x.is_nan() {
+                        0x7E00
+                    } else {
+                        f32_to_half_bits(*x)
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect()
+        };
+        let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let upload = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len().max(16)).unwrap();
+            buffer.write(bytes).unwrap();
+            buffer
+        };
+        let table_buffer = upload(
+            &table
+                .iter()
+                .flat_map(|e| e.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let keys: Vec<f32> = (0..blocks * block * kv)
+            .map(|i| half(value(1, i)))
+            .collect();
+        let values: Vec<f32> = (0..blocks * block * kv)
+            .map(|i| half(value(2, i)))
+            .collect();
+        // a logical row's query, whatever row of its block it is
+        let query_of = |logical: usize| -> Vec<f32> {
+            (0..heads * head)
+                .map(|i| value(3, logical * heads * head + i) * 2.0)
+                .collect()
+        };
+        let out_buffer = card.alloc(block * heads * head * 4).unwrap();
+        let scale = 1.0 / (head as f32).sqrt();
+        // the block at `position`, keys and values as given, causal or not: every row's output
+        let run = |position: usize, keys: &[f32], values: &[f32], causal: bool| -> Vec<f32> {
+            let (k_buffer, v_buffer) = (upload(&to_half(keys)), upload(&to_half(values)));
+            let query: Vec<f32> = (0..block)
+                .flat_map(|row| query_of(position + row))
+                .collect();
+            let query_buffer = upload(&words(&query));
+            let records = upload(
+                &[0_u32, position as u32, 0, 0]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            );
+            let c = dk::dflash_paged_attention_launch_config(heads as u32, block as u32, 1);
+            kernel
+                .launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[
+                        Arg::Ptr(&query_buffer),
+                        Arg::Ptr(&k_buffer),
+                        Arg::Ptr(&v_buffer),
+                        Arg::Ptr(&out_buffer),
+                        Arg::Ptr(&table_buffer),
+                        Arg::Ptr(&records),
+                        Arg::U32(heads as u32),
+                        Arg::U32(kv_heads as u32),
+                        Arg::U32(block as u32),
+                        Arg::U32(u32::from(causal)),
+                        Arg::U32(2_047),
+                        Arg::U32(scale.to_bits()),
+                    ],
+                    None,
+                )
+                .unwrap();
+            card.synchronize().unwrap();
+            let mut bytes = vec![0_u8; block * heads * head * 4];
+            out_buffer
+                .view(0, bytes.len())
+                .unwrap()
+                .read(&mut bytes)
+                .unwrap();
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| f32::from_le_bytes(*w))
+                .collect()
+        };
+        let span = heads * head;
+        let row_bits = |out: &[f32], row: usize| -> Vec<u32> {
+            out[row * span..(row + 1) * span]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        // 1. logical row 2,048 alone and behind one to three rows of its block
+        let alone = row_bits(&run(2_048, &keys, &values, true), 0);
+        for behind in 1..=3 {
+            let grouped = row_bits(&run(2_048 - behind, &keys, &values, true), behind);
+            assert_eq!(
+                alone, grouped,
+                "row 2,048 behind {behind} rows of its block is not its bits alone"
+            );
+        }
+        assert!(alone.iter().all(|b| f32::from_bits(*b).is_finite()));
+        // 2. a NaN key and value at the block's sixth position
+        let position = 1_000;
+        let poisoned = |at: usize, value_too: bool| -> (Vec<f32>, Vec<f32>) {
+            let (mut k, mut v) = (keys.clone(), values.clone());
+            for c in 0..kv {
+                k[at * kv + c] = f32::NAN;
+                if value_too {
+                    v[at * kv + c] = f32::NAN;
+                }
+            }
+            (k, v)
+        };
+        let (k_nan, v_nan) = poisoned(position + 5, true);
+        let clean = run(position, &keys, &values, true);
+        let dirty = run(position, &k_nan, &v_nan, true);
+        for row in 0..block {
+            if row < 5 {
+                assert_eq!(
+                    row_bits(&clean, row),
+                    row_bits(&dirty, row),
+                    "row {row} sees the NaN of a future position"
+                );
+            } else {
+                assert!(
+                    dirty[row * span..(row + 1) * span]
+                        .iter()
+                        .all(|v| v.is_nan()),
+                    "row {row} sees a NaN key and answers a number"
+                );
+            }
+        }
+        let full = run(position, &k_nan, &v_nan, false);
+        assert!(
+            full.iter().all(|v| v.is_nan()),
+            "the full layer sees the NaN and answers a number"
+        );
+        // 3. a NaN key at context position 60, the block at 2,100: rows 0 to 7 reach it, 8 to 15 do not
+        let position = 2_100;
+        let (k_nan, _) = poisoned(60, false);
+        let clean = run(position, &keys, &values, true);
+        let dirty = run(position, &k_nan, &values, true);
+        for row in 0..block {
+            if position + row <= 60 + 2_047 {
+                assert!(
+                    dirty[row * span..(row + 1) * span]
+                        .iter()
+                        .all(|v| v.is_nan()),
+                    "row {row} sees a NaN score and answers a number"
+                );
+            } else {
+                assert_eq!(
+                    row_bits(&clean, row),
+                    row_bits(&dirty, row),
+                    "row {row} past the NaN's radius changed"
+                );
+            }
+        }
+        println!("radius edge, future NaN and radius NaN: every row its own");
+    }
+
     /// **A sliding row read through a ring row sees its radius and nothing behind it** (`dflash_paged_attention_f16` over
     /// the shared `DraftContexts::ring_windows` layout, 2026-12-09): a ring of [`draft_contexts::RING_BLOCKS`] blocks written
     /// position by position from zero through a draft block at 5,000 (so each slot holds the last position written to it,
@@ -3779,6 +3993,9 @@ mod tests {
     #[ignore = "a GPU process: opens card 0"]
     fn a_sliding_row_through_a_ring_row_reads_its_radius_alone() {
         use draft_contexts::{DRAFT_RADIUS, RING_BLOCKS};
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let card = Driver::load().unwrap().open(0).unwrap();
         let t = target_of(&card).unwrap();
         let mut keep = Vec::new();
@@ -3929,6 +4146,9 @@ mod tests {
     #[test]
     #[ignore = "a GPU process: opens card 0"]
     fn the_paged_drafter_attention_answers_the_host_definition() {
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let card = Driver::load().unwrap().open(0).unwrap();
         let t = target_of(&card).unwrap();
         let mut keep = Vec::new();
