@@ -179,14 +179,14 @@ pub(crate) fn exchange_device_bytes(
 }
 
 /// **Whether a group of `ranks` splits the head `head` by its rows** (ADR-0049 rule 1 over the head's tiles): a tiled
-/// `Q4_K`, `Q6_K`, BF16 or FP8 plane, or a row-major `Q8_0` one (Qwen4-35B-A3B's head: its steps carry their scales,
-/// so a run of whole rows is a plane of its own, `rows_share`), of every row of the vocabulary whose shares are whole
-/// tiles on every rank. The cut and the placement's price of the logits rows' buffer ([`exchange_device_bytes`]) read
+/// `Q4_K`, `Q6_K`, `Q8_0`, BF16 or FP8 plane (Qwen4-35B-A3B's head is a `Q8_0` one, its file's row-major rows re-laid in
+/// groups of 32 at the load: its steps carry their scales, so a run of whole groups is a plane of its own,
+/// `rows_share`), of every row of the vocabulary whose shares are whole tiles on every rank. The cut and the placement's price of the logits rows' buffer ([`exchange_device_bytes`]) read
 /// this one rule. Unsplit, the Qwen4 pair's rank 0 read the whole 540 MB `Q8_0` head alone after the last exchange,
 /// 1.34 ms of a 9.3 ms decode round while its peer waited (`evidence/TF-P02-140/amd-qwen4-pair-head-split-20261213.md`).
 pub(crate) fn head_splits(head: &Plane, vocabulary: usize, ranks: usize) -> bool {
     head.rows == vocabulary
-        && (head.group_shift != 0 || head.kind == Kind::Q8)
+        && head.group_shift != 0
         // a row of the head depends on its own weights alone, BF16's included
         && matches!(head.kind, Kind::Q4 | Kind::Q6 | Kind::Q8 | Kind::Bf16 | Kind::Fp8)
         // every rank cuts its share whole, or no rank splits the head: decided before anything
@@ -1171,7 +1171,7 @@ fn grains(bytes: usize) -> usize {
 
 /// **The rows `rows` of a plane a card computes of a row-split product**, as a plane over a run of
 /// the same bytes: an interleaved plane's or a row-major one's.
-fn rows_share(plane: &Plane, rows: Range<usize>) -> io::Result<Plane> {
+pub(super) fn rows_share(plane: &Plane, rows: Range<usize>) -> io::Result<Plane> {
     if plane.kind == Kind::Fp8 {
         return fp8_rows(plane, rows.start, rows.len());
     }
@@ -1379,14 +1379,25 @@ pub(crate) fn shard_window(
     window.narrowed(&ranges)
 }
 
-/// **A card's share of the head's rows**, whole tiles of its product.
-fn head_share(plane: &Plane, group: TensorRank) -> io::Result<Range<usize>> {
-    tile_rows(
-        plane.rows,
-        row_tile(plane.kind),
-        group.rank(),
-        group.ranks(),
-    )
+/// **A card's share of the head's rows**, whole tiles of its product: a `Q8_0` head's in the 128-row groups its tiled
+/// products cut ([`crate::kernels::qwen::GEMM_Q8_ROWS_PER_GROUP`]; its single-row form reads groups of 32), so a share
+/// is never a part of a tile. Cut in groups of 32, a share of Qwen4-35B-A3B's head over three ranks ended 64 rows
+/// into a tile and the sixteen-row product answered those rows other bits than the whole head's
+/// (`head_split_device_tests`); the halves of a pair and the quarters of four ranks are whole tiles either way.
+pub(super) fn head_share(plane: &Plane, group: TensorRank) -> io::Result<Range<usize>> {
+    let tile = match plane.kind {
+        Kind::Q8 => crate::kernels::qwen::GEMM_Q8_ROWS_PER_GROUP,
+        kind => row_tile(kind),
+    };
+    let share = tile_rows(plane.rows, tile, group.rank(), group.ranks())?;
+    // (a `Q8_0` share's tiled products round its rows down to whole tiles: a tail would be logits never written, so a
+    // head whose shares are not whole tiles is not split; `head_splits` asks every rank)
+    if plane.kind == Kind::Q8 && !share.len().is_multiple_of(tile) {
+        return Err(refused_input(
+            "a Q8_0 head's share is not whole 128-row tiles of its products",
+        ));
+    }
+    Ok(share)
 }
 
 /// **The rows `first..first + rows` of an interleaved plane**, as a plane over a run of the same bytes.
@@ -4820,6 +4831,8 @@ mod head_tests {
             (248_320, 5_120, Kind::Q4),
             (32_128, 4_096, Kind::Q6),
             (248_320, 5_120, Kind::Bf16),
+            // Qwen4-35B-A3B's head as the load re-lays it
+            (248_320, 2_048, Kind::Q8),
         ] {
             let block_bytes = kernel_block_bytes(kind);
             let groups = rows / 32;
@@ -4860,6 +4873,37 @@ mod head_tests {
                 assert_eq!(next.0, rows);
                 assert_eq!(bytes, head.bytes);
             }
+        }
+        // **a `Q8_0` head is split in whole 128-row tiles of its products, or not at all** (the review of the split
+        // head, its High): three ranks of a 248,320-row head take 646, 647 and 647 tiles, where groups of 32 left
+        // shares of 82,752 and 82,784 rows whose tails the tiled products never wrote; a vocabulary with a tail past
+        // its last tile is not split on any group
+        let q8 = |rows: usize| {
+            let block_bytes = kernel_block_bytes(Kind::Q8);
+            Plane {
+                offset: 0,
+                scales: 0,
+                rows,
+                groups: rows / 32,
+                columns: 2_048,
+                kind: Kind::Q8,
+                bytes: rows * (2_048 / 256) * block_bytes,
+                block_bytes,
+                group_shift: 5,
+                tensor_scale: 1.0,
+            }
+        };
+        let head = q8(248_320);
+        let three: Vec<Range<usize>> = (0..3)
+            .map(|rank| head_share(&head, TensorRank::new(rank, 3).unwrap()).unwrap())
+            .collect();
+        assert_eq!(three, [0..82_688, 82_688..165_504, 165_504..248_320]);
+        for ranks in 2..=4 {
+            assert!(head_splits(&head, 248_320, ranks), "{ranks} ranks");
+            assert!(
+                !head_splits(&q8(248_352), 248_352, ranks),
+                "{ranks} ranks: a 32-row tail"
+            );
         }
     }
 

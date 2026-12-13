@@ -35903,6 +35903,9 @@ mod flat_rows_device_tests;
 mod qwen4_slices_device_tests;
 
 #[cfg(test)]
+mod head_split_device_tests;
+
+#[cfg(test)]
 mod qwen4_experts_device_tests;
 
 #[cfg(test)]
