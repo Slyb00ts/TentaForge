@@ -2446,18 +2446,25 @@ const fn nvidia_hosts_gemma4_drafter(backend: Backend, hosted: bool) -> bool {
 pub(crate) fn dflash_block_verify_rows(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
+    compute_capability: Option<(u32, u32)>,
 ) -> Option<[usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE]> {
+    let _ = compute_capability;
     match backend {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
             Some(apple_dspine::dflash_block_verify_rows())
         }
-        Backend::Amd if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
-            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
-        }
+        Backend::Amd if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => Some(
+            tenta_serving::dflash::gemma4_dflash_block_verify_rows(Some("rdna4")),
+        ),
+        // the card's own row by its target (the GB10's `sm121a`), else AMD's measured row
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
-            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+            Some(tenta_serving::dflash::gemma4_dflash_block_verify_rows(
+                compute_capability
+                    .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+                    .map(tenta_backend_nvidia::kernel::Target::key),
+            ))
         }
         _ => {
             let _ = shape;
@@ -2577,7 +2584,9 @@ pub(crate) fn compose_pass_rules(
     let drafter_verify_rows = match facts.drafter_table {
         DrafterTable::DSpine { devices } => dspine_verify_rows(backend, devices),
         DrafterTable::DFlash { devices } => dflash_verify_rows(backend, devices, facts.shape),
-        DrafterTable::DFlashBlock => dflash_block_verify_rows(backend, facts.shape),
+        DrafterTable::DFlashBlock => {
+            dflash_block_verify_rows(backend, facts.shape, compute_capability)
+        }
         DrafterTable::None => None,
     };
     let rules = tenta_serving::concurrent::BackendRules {
@@ -8681,10 +8690,12 @@ mod pass_rules_tests {
         );
         assert_eq!(
             gemma.drafter_verify_rows,
-            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+            Some(tenta_serving::dflash::gemma4_dflash_block_verify_rows(
+                Some("rdna4")
+            ))
         );
         assert_eq!(
-            tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS[0],
+            tenta_serving::dflash::gemma4_dflash_block_verify_rows(Some("rdna4"))[0],
             16
         );
     }
@@ -8850,7 +8861,10 @@ mod pass_rules_tests {
     #[test]
     fn nvidia_states_a_plain_dflash_table_beside_gemma4_only() {
         let shape = qwen38_27b();
-        assert_eq!(dflash_block_verify_rows(Backend::Nvidia, &shape), None);
+        assert_eq!(
+            dflash_block_verify_rows(Backend::Nvidia, &shape, None),
+            None
+        );
         let kinds = tenta_serving::plugin::ModelShapeRepr {
             kv_layout: tenta_serving::plugin::KvLayoutRepr {
                 layout_present: 1,
@@ -8859,10 +8873,19 @@ mod pass_rules_tests {
             },
             ..shape
         };
-        assert_eq!(
-            dflash_block_verify_rows(Backend::Nvidia, &kinds),
-            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
-        );
+        // a card without a row of its own reads AMD's; the GB10 its own, the lone seat's 16 kept
+        let amd = tenta_serving::dflash::gemma4_dflash_block_verify_rows(Some("rdna4"));
+        for capability in [None, Some((8, 6)), Some((8, 9))] {
+            assert_eq!(
+                dflash_block_verify_rows(Backend::Nvidia, &kinds, capability),
+                Some(amd),
+                "{capability:?}"
+            );
+        }
+        let gb10 = dflash_block_verify_rows(Backend::Nvidia, &kinds, Some((12, 1)))
+            .expect("the GB10's row");
+        assert_eq!(gb10, [16, 0, 0, 5, 0, 0, 0, 0]);
+        assert_ne!(gb10, amd);
         assert!(
             serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)
                 .first()

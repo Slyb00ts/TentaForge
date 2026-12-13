@@ -53,13 +53,38 @@ pub use tenta_speculative::drafter::{
     drafters_for, fetch,
 };
 
-/// **The verify rows a plain DFlash request's run carries beside `n` live requests on Gemma 4** (entry `n - 1`), on every
-/// backend whose Gemma 4 program hosts the drafter (AMD's and NVIDIA's dense engines; `tenta`'s backend table names the
-/// rows): one seat's only, so the table road's price gate holds a lone seat whose drafts do not pay (ADR-0006 amendment of
-/// 2026-12-07); every other count stays on the adaptive length and the round gate. Measured on AMD; NVIDIA reads the same
-/// row until its own sweep.
-pub const GEMMA4_DFLASH_BLOCK_VERIFY_ROWS: [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS] =
-    [16, 0, 0, 0, 0, 0, 0, 0];
+/// The live counts a row of [`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`] names.
+const VERIFY_SEATS: usize = tenta_execution_artifact::DSPINE_VERIFY_SEATS;
+
+/// **The verify rows a plain DFlash request's run carries beside `n` live requests on Gemma 4, by the card's target**
+/// (entry `n - 1` of a row, zero leaving the count on the adaptive length and the round gate), on every backend whose
+/// Gemma 4 program hosts the drafter (AMD's and NVIDIA's dense engines; `tenta`'s backend table names the target). A row
+/// is a function of the live count alone: the width changes what is verified, never a committed row's bits, so every
+/// T=0 text is speculation off's. The first row, measured on AMD, is every card's without a row of its own: the lone
+/// seat's 16 only, so the table road's price gate holds a lone seat whose drafts do not pay (ADR-0006 amendment of
+/// 2026-12-07). The GB10's (`sm121a`, NVIDIA's `Target::key`;
+/// `evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-draft-width-20261213.md`): five rows a run beside four live requests
+/// (four clients 41.0 -> 42.3 t/s, eight level); two and three keep the adaptive length, whose wide drafts a maths
+/// request keeps, and five to eight too: a fixed five there let the clients finish apart and lost eight clients
+/// 65 -> 62 t/s.
+pub const GEMMA4_DFLASH_BLOCK_VERIFY_ROWS: [(&str, [usize; VERIFY_SEATS]); 2] = [
+    ("rdna4", [16, 0, 0, 0, 0, 0, 0, 0]),
+    ("sm121a", [16, 0, 0, 5, 0, 0, 0, 0]),
+];
+
+/// **The Gemma 4 DFlash verify row of the card whose target is `target`** ([`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`]): its own
+/// row where the table names it, else the first (AMD's measured row).
+#[must_use]
+pub fn gemma4_dflash_block_verify_rows(target: Option<&str>) -> [usize; VERIFY_SEATS] {
+    let [(_, first), ..] = GEMMA4_DFLASH_BLOCK_VERIFY_ROWS;
+    target
+        .and_then(|target| {
+            GEMMA4_DFLASH_BLOCK_VERIFY_ROWS
+                .iter()
+                .find(|(named, _)| *named == target)
+        })
+        .map_or(first, |(_, row)| *row)
+}
 
 /// The name and version of the conversion this module performs on Mirai's lalamo export, recorded
 /// beside every image.
