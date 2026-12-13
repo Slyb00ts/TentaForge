@@ -859,8 +859,8 @@ pub(crate) fn tensor_placement(
         None => ShardModel::of_manifest(&manifest, &facts)
             .map_err(|error| refused(error.to_string()))?,
     };
-    // **whether the group splits the head**, read off the plan where the placement has one (a routed stream's head does
-    // not split, so its rank holds no buffer of logits rows); elsewhere the buffer is priced as an upper bound
+    // **whether the group splits the head**, read off the plan where the placement has one (a routed stream's row-major
+    // `Q8_0` head splits, so its rank holds a buffer of logits rows); elsewhere the buffer is priced as an upper bound
     let splits_head = stream_plan.as_ref().is_none_or(|plan| {
         crate::kernels::schedule::head_splits(&plan.head, plan.vocabulary, ranks)
     });
@@ -872,8 +872,18 @@ pub(crate) fn tensor_placement(
             let word = |value: u64| {
                 usize::try_from(value).map_err(|_| unanswered("a figure past this platform's word"))
             };
-            crate::kernels::schedule::exchange_device_bytes(
+            // (a routed stream's rank runs its engine's own pass tensor-parallel, as its cut reads it:
+            // `schedule::group_width` over `pass_tokens`)
+            let shape = shape_of(repr)?;
+            let widest = crate::kernels::schedule::group_width(
                 precision.pass,
+                shape
+                    .stream
+                    .is_some()
+                    .then(|| pass_tokens(&shape, 0, card_total, precision.pass)),
+            );
+            crate::kernels::schedule::exchange_device_bytes(
+                widest,
                 word(repr.hidden)?,
                 word(repr.vocabulary)?,
                 ranks,
@@ -882,7 +892,7 @@ pub(crate) fn tensor_placement(
             )
             // a routed group's slot of zeros its combine reads (ADR-0049 amendment of 2026-12-07)
             .saturating_add(if routed {
-                crate::kernels::schedule::exchange_slot_bytes(precision.pass, word(repr.hidden)?)
+                crate::kernels::schedule::exchange_slot_bytes(widest, word(repr.hidden)?)
                     .next_multiple_of(CHARGE.granule().max(1))
             } else {
                 0
@@ -2196,15 +2206,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             [11_795_693_568, 11_795_693_568]
         );
-        // **its exchange holds no buffer of logits rows**, since its head does not split: the partial, a peer's two receive
-        // slots and the routed combine's slot of zeros, 256 rows of 2,048 `f32` each, where the upper bound charged the
-        // 64 rows of the vocabulary too and the served pair's `vram_parts` line was 64,225,280 bytes over what a card held
+        // **its exchange**: the partial, a peer's two receive slots and the routed combine's slot of zeros, each as wide as
+        // the rank's widest pass (`schedule::group_width`: the stream's 2,048-row pass, its joined and packed prompts) of
+        // 2,048 `f32` (64 MiB), and the split `Q8_0` head's buffer of 64 whole logits rows (63,569,920 bytes in 31 granules)
         assert_eq!(
             answer
                 .iter()
                 .map(|rank| rank.exchange_bytes)
                 .collect::<Vec<_>>(),
-            [8_388_608, 8_388_608]
+            [132_120_576, 132_120_576]
         );
         assert!(
             matches!(place(None), Err(AmdPluginRefusal::SpanRefused(why)) if why == STREAM_GROUP_WITHOUT_METADATA)

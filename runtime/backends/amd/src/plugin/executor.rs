@@ -488,6 +488,42 @@ impl AmdBackend {
         }
     }
 
+    /// The blocks `seat` may map now on each card of its model (rank order).
+    #[cfg(test)]
+    pub(crate) fn mapping_room_for_a_test(&mut self, seat: &SeatContextRepr) -> Vec<usize> {
+        let model = self
+            .resident_model(seat.model.0.raw)
+            .expect("the seat's resident model");
+        let index = model.seat_of(seat.slot).expect("the seat").index();
+        std::iter::once(&model.engine)
+            .chain(model.stages.iter())
+            .map(|card| match card {
+                crate::plugin::resident::ResidentEngine::Mixed(engine) => {
+                    engine.mapping_room_for_a_test(index)
+                }
+                _ => panic!("a routed stream runs on the mixed engine"),
+            })
+            .collect()
+    }
+
+    /// The widths of the sequence prompt passes each card of `seat`'s model dispatched since the last call (rank order),
+    /// taken.
+    #[cfg(test)]
+    pub(crate) fn prompt_widths_for_a_test(&mut self, seat: &SeatContextRepr) -> Vec<Vec<usize>> {
+        let model = self
+            .resident_model(seat.model.0.raw)
+            .expect("the seat's resident model");
+        std::iter::once(&mut model.engine)
+            .chain(model.stages.iter_mut())
+            .map(|card| match card {
+                crate::plugin::resident::ResidentEngine::Mixed(engine) => {
+                    engine.take_prompt_widths_for_a_test()
+                }
+                _ => panic!("a routed stream runs on the mixed engine"),
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn peer_context_count(&self) -> usize {
         self.peer_contexts.len()

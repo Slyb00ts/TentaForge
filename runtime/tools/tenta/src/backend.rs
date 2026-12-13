@@ -1344,8 +1344,9 @@ pub(crate) struct DrafterTarget<'a> {
 /// backends are bound by their matrix units at a chunk's width (ADR-0058 section 1: two full chunks gain about 2 %) and
 /// keep one chunk a call. Only a model whose seats cannot rewind (the hybrid engines, the ones measured) packs; a dense
 /// model's engine keeps one chunk a call. AMD's mixed engine packs a routed-stream model's whole chunks (Qwen4-35B-A3B
-/// on one card) into one pass of `PACKED_PROMPT_ROWS`, and a call carries that many rows
-/// (`evidence/TF-P02-140/amd-qwen4-packed-prompts-20261211.md`).
+/// on one card, and on every rank of an in-process tensor group, each its share of the same pass) into one pass of
+/// `PACKED_PROMPT_ROWS`, and a call carries that many rows (`evidence/TF-P02-140/amd-qwen4-packed-prompts-20261211.md`);
+/// a rank that packs nothing (a grid, a remote rank, a compressed exchange) runs the call's chunks one a pass.
 pub(crate) fn packed_prefill_rows(
     backend: Backend,
     seats_rewind: bool,
@@ -1364,7 +1365,7 @@ pub(crate) fn packed_prefill_rows(
             ))
             .unwrap_or(0)
         }
-        Backend::Amd if !seats_rewind && shape.stream.stream_present == 1 && cards <= 1 => {
+        Backend::Amd if !seats_rewind && shape.stream.stream_present == 1 => {
             tenta_backend_amd::kernels::schedule::PACKED_PROMPT_ROWS
         }
         _ => 0,
@@ -2611,6 +2612,7 @@ pub(crate) fn compose_pass_rules(
             backend,
             facts.shape,
             (prefill_chunk_tokens(), facts.plan.offered_word),
+            facts.cards,
         )
         .filter(|_| prefill_call_rows > 0),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
@@ -2737,14 +2739,16 @@ pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
 /// routed-stream model (Qwen4-35B-A3B) on one card walks one record a whole chunk of its packed pass
 /// (`capability::packed_cut_runs`: the pass its engine cuts for the smallest card present over the word, eight at 2,048
 /// over 256 on an R9700), and packs a chunk of two tokens or more
-/// (`ScheduleEngine::prefill_packed_answers`); its packed calls are offered only on one card
-/// (`packed_prefill_rows`), its drafter attached or not. NVIDIA cuts a lone chunk's pass only and
+/// (`ScheduleEngine::prefill_packed_answers`), its drafter attached or not; it cuts a packed call on one whole card only
+/// (`cards`), so a tensor group, whose packed calls run whole, states no cut and its call stays capped at what the
+/// budget writes (the review of the pair's wide passes, its first Medium). NVIDIA cuts a lone chunk's pass only and
 /// runs a packed call whole, so its stays capped at what the budget writes; so does every other Apple GPU engine's. A call
 /// carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU).
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
     (chunk, offered): (usize, usize),
+    cards: u32,
 ) -> Option<tenta_serving::concurrent::PackedCut> {
     match backend {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -2757,7 +2761,7 @@ pub(crate) fn packed_cut(
                 },
             )
         }
-        Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 => {
+        Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 && cards <= 1 => {
             // (the smallest card present: the engine's pass is halved with its card)
             let card_total = tenta_backend_amd::discovery::Device::present()
                 .into_iter()
@@ -2775,7 +2779,7 @@ pub(crate) fn packed_cut(
             })
         }
         _ => {
-            let _ = (shape, chunk, offered);
+            let _ = (shape, chunk, offered, cards);
             None
         }
     }
@@ -8169,8 +8173,8 @@ mod pass_rules_tests {
     /// shared drafter attached or not); a hybrid shape none.
     ///
     /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, withheld from AMD
-    /// with a drafter attached, stated on a load whose calls do not pack, or past the records the cut walks or the words the pass
-    /// holds.
+    /// with a drafter attached, stated on a load whose calls do not pack, stated on AMD's tensor group (whose packed calls
+    /// run whole), or past the records the cut walks or the words the pass holds.
     #[test]
     fn a_packed_call_is_cut_by_the_stream_programs_alone() {
         let shape = qwen38_27b();
@@ -8205,10 +8209,11 @@ mod pass_rules_tests {
             .filter_map(tenta_backend_amd::discovery::card_memory_bytes)
             .any(|bytes| bytes < 30 << 30);
         if !small_card {
-            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 0)), eight);
-            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 256)), eight);
+            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 0), 1), eight);
+            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 0), 2), None);
+            assert_eq!(packed_cut(Backend::Amd, &stream, (256, 256), 1), eight);
             assert_eq!(
-                packed_cut(Backend::Amd, &stream, (256, 1_024)),
+                packed_cut(Backend::Amd, &stream, (256, 1_024), 1),
                 Some(tenta_serving::concurrent::PackedCut {
                     runs: 2,
                     least: 2,
@@ -8216,7 +8221,7 @@ mod pass_rules_tests {
                 })
             );
         }
-        assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0)), None);
+        assert_eq!(packed_cut(Backend::Amd, &shape, (256, 0), 1), None);
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let four = Some(tenta_serving::concurrent::PackedCut {
@@ -8231,7 +8236,7 @@ mod pass_rules_tests {
                 (&stream, (512, 512), None),
             ] {
                 assert_eq!(
-                    packed_cut(Backend::AppleGpu, shape, words),
+                    packed_cut(Backend::AppleGpu, shape, words, 1),
                     cut,
                     "stream_present {} words {words:?}",
                     shape.stream.stream_present
@@ -8268,14 +8273,14 @@ mod pass_rules_tests {
     /// engine's packed pass there, and one chunk for a model without the stream block, a model whose seats rewind or a
     /// model over two cards.
     #[test]
-    fn amd_packs_a_routed_stream_models_chunks_on_one_card() {
+    fn amd_packs_a_routed_stream_models_chunks_on_one_card_and_a_group() {
         let shape = qwen38_27b();
         let mut stream = shape;
         stream.stream.stream_present = 1;
         let packed = tenta_backend_amd::kernels::schedule::PACKED_PROMPT_ROWS;
         for (shape, rewinds, cards, rows) in [
             (&stream, false, 1, packed),
-            (&stream, false, 2, 0),
+            (&stream, false, 2, packed),
             (&stream, true, 1, 0),
             (&shape, false, 1, 0),
         ] {

@@ -1842,15 +1842,16 @@ impl LoadedModel {
             return Ok(elapsed);
         }
         // (a lone prompt's joined words run as one pass on every rank of a Gemma 4 pair, the wide wave, where the cards'
-        // rings may be promised for it: `prefill_chunk_run` asked that promise of every card before it joined them)
-        let chunk = match &self.engine {
-            ResidentEngine::Dense(engine) => engine
-                .joined_prompt_words()
-                .map_or(self.precision.pass, |(_, widest)| {
-                    widest.max(self.precision.pass)
-                }),
-            _ => self.precision.pass,
+        // rings may be promised for it: `prefill_chunk_run` asked that promise of every card before it joined them; and
+        // on every rank of a routed stream's group, whose joined pass the engine takes from `set_joined_pass`)
+        let joined = match &self.engine {
+            ResidentEngine::Dense(engine) => engine.joined_prompt_words(),
+            ResidentEngine::Mixed(engine) => engine.joined_prompt_words(),
+            _ => None,
         };
+        let chunk = joined.map_or(self.precision.pass, |(_, widest)| {
+            widest.max(self.precision.pass)
+        });
         // **The whole prompt's room is made on every card before any card writes a pass of it**
         // (the ordinary `BUSY` contract, `plugin::error`): rehearsed as one card's word over the
         // whole prompt, which makes its whole reach's room and maps its first pass on each card

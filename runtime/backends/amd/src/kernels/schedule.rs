@@ -5807,7 +5807,7 @@ pub(crate) use state_records::{ZERO_SEED_BYTES, zero_fill};
 pub(crate) use stream_layer::{CutLoad, cut_working_bytes, stream_rows, stream_working_bytes};
 pub(crate) use tensor::draft_split_fits;
 pub(crate) use tensor::shard_model;
-pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes, head_splits};
+pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes, group_width, head_splits};
 mod export_phases;
 mod kv_budget;
 pub(crate) mod kv_stage;
@@ -10397,6 +10397,11 @@ pub struct ScheduleEngine {
     /// layer whose residual holds a value that is not a number.
     #[cfg(test)]
     layer_cut: Option<usize>,
+    /// **The widths of the sequence prompt passes this engine dispatched** since the card tests last took them
+    /// ([`Self::take_prompt_widths_for_a_test`]): a test of the joined pass holds the widths it ran, so a silent fall
+    /// back to the plan's chunk fails it.
+    #[cfg(test)]
+    prompt_widths: Vec<usize>,
     /// **The cut budget of the prompt word being run** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by
     /// its layers): set by the plugin around a lone chunk's `prefill_rows`, `None` otherwise.
     prompt_cut: Option<Duration>,
@@ -12398,6 +12403,8 @@ impl ScheduleEngine {
             timing_warmup: 0,
             #[cfg(test)]
             layer_cut: None,
+            #[cfg(test)]
+            prompt_widths: Vec::new(),
             prompt_cut: None,
             cut_layers: None,
             joined_pass: None,
@@ -15668,7 +15675,31 @@ impl ScheduleEngine {
     /// its first position.
     #[must_use]
     pub(crate) fn prompt_rows(&self, tokens: usize) -> usize {
-        prompt_reach(tokens, self.chunk())
+        prompt_reach(tokens, self.prompt_pass_rows())
+    }
+
+    /// **The rows a prompt pass of this engine takes now**: a lone prompt's joined words' pass where
+    /// [`Self::set_joined_pass`] set one within the plan's pass ([`Self::joined_prompt_words`]), else the plan's chunk.
+    /// The admission, the room of a prompt's reach and a tensor group's rehearsal of it all read this one width, so a
+    /// rehearsal never proves fewer rows than its pass dispatches (the review of the pair's wide passes, its first High).
+    fn prompt_pass_rows(&self) -> usize {
+        self.joined_pass
+            .filter(|rows| *rows <= self.pass)
+            .unwrap_or_else(|| self.chunk())
+    }
+
+    /// **Whether a joined pass of `rows` rows over a prompt piece of `tokens` tokens at `base` stays inside this card's
+    /// cache**, its padding included ([`admit_prefill`]): a lone prompt's run joins its words only where it does on every
+    /// card, and runs them one a pass elsewhere (the review of the pair's wide passes, its second High: a piece resumed
+    /// near the window's end whose words fit alone padded past the cache once joined).
+    #[must_use]
+    pub(crate) fn joined_pass_fits(&self, base: usize, tokens: usize, rows: usize) -> bool {
+        let rows = if rows <= self.pass {
+            rows
+        } else {
+            self.chunk()
+        };
+        admit_prefill(self.geometry, base, tokens, rows).is_ok()
     }
 
     /// **Runs `word` as a rehearsal of its pass** (the ordinary `BUSY` contract for an in-process
@@ -16112,10 +16143,7 @@ impl ScheduleEngine {
             ));
         }
         // **the rows a pass takes**: the plan's, or a lone prompt's joined words' ([`Self::joined_prompt_words`])
-        let pass_rows = self
-            .joined_pass
-            .filter(|rows| *rows <= self.pass)
-            .unwrap_or_else(|| self.chunk());
+        let pass_rows = self.prompt_pass_rows();
         // Every position this chunk will dispatch — the padding of its last pass included, see
         // [`admit_prefill`] — is proved to be inside the cache before a single dispatch is built,
         // and the refusal names the position and the capacity.
@@ -16195,6 +16223,8 @@ impl ScheduleEngine {
                 Err(error) => return Err(error),
             };
             written += 1;
+            #[cfg(test)]
+            self.prompt_widths.push(width);
             if let Some(selected) = selected.first().copied() {
                 let values = self.read_logits()?;
                 confirm_answered(selected, &values)?;
@@ -16228,8 +16258,10 @@ impl ScheduleEngine {
 
     /// **The words a lone prompt's run joins into one pass** (ABI 72 group 48, the mixed engine's answer to the dense
     /// engine's `joined_prompt_words`): the plan's pass and [`JOINED_PROMPT_PASS`] rows, where this engine runs a routed
-    /// stream (Qwen4-35B-A3B) whole on one card under the 256-row pass, its buffers cut for the joined pass; `None`
-    /// elsewhere. A row answers the same bits in a pass of either width, alone or packed
+    /// stream (Qwen4-35B-A3B) whole on one card or as a rank of an in-process tensor group that packs prompts
+    /// ([`Self::tensor_packs_prompts`]: no grid, no remote rank, no compressed exchange) under the 256-row pass, its
+    /// buffers and its group's exchange cut for the 2,048-row packed pass; `None` elsewhere. Every rank of a group
+    /// answers the same words, so the ranks run the joined pass together and meet at its exchanges. A row answers the same bits in a pass of either width, alone or packed
     /// (`plugin::qwen4_card_tests::qwen4_rows_bits_do_not_depend_on_the_prompt_pass`), so the host's chunk grid, its
     /// prefix cache's grid and the decoders' rounds beside a prompt keep the plan's pass, and a prompt with no decoder
     /// beside it reads every routed expert's weights once for four times the rows.
@@ -16238,7 +16270,7 @@ impl ScheduleEngine {
         (self.shape.stream.is_some()
             && word == crate::kernels::working::CHUNK_TOKENS
             && self.pass >= JOINED_PROMPT_PASS
-            && self.tensor.is_none()
+            && self.tensor_packs_prompts()
             && self.grid.is_none())
         .then_some((word, JOINED_PROMPT_PASS))
     }
@@ -18702,6 +18734,18 @@ impl ScheduleEngine {
                 layout,
             )
         })
+    }
+
+    /// The blocks `seat` may map now ([`tenta_cache::kv_table::KvTable::mapping_room`]), a card test's view.
+    #[cfg(test)]
+    pub(crate) fn mapping_room_for_a_test(&self, seat: usize) -> usize {
+        self.pool.table.mapping_room(seat).expect("the seat's room")
+    }
+
+    /// The widths of the sequence prompt passes dispatched since the last call, taken.
+    #[cfg(test)]
+    pub(crate) fn take_prompt_widths_for_a_test(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.prompt_widths)
     }
 
     /// **What later reads use of `seat`'s routed-stream record at `positions` held** (a card test's view): its n-gram

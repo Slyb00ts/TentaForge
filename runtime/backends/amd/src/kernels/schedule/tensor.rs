@@ -117,9 +117,24 @@ const HEAD_SPLIT_TILE: usize = 32;
 const HEAD_SPLIT_ROWS: usize = 64;
 /// **One exchange buffer of a rank** (its partial, each receive slot, each intermediate sum of the
 /// rank tree): the widest tensor-parallel pass of `chunk` rows ([`max_tensor_width`]) of a
-/// `hidden`-wide row in `f32`.
-pub(crate) const fn exchange_slot_bytes(chunk: usize, hidden: usize) -> u64 {
-    (max_tensor_width(chunk) * hidden * 4) as u64
+/// `hidden`-wide row in `f32`, for a group whose widest pass is `widest` rows ([`group_width`]; a chunk's rows are
+/// read as [`max_tensor_width`] reads them).
+pub(crate) const fn exchange_slot_bytes(widest: usize, hidden: usize) -> u64 {
+    (max_tensor_width(widest) * hidden * 4) as u64
+}
+
+/// **The widest pass a rank of a group runs tensor-parallel**: a routed stream's rank runs its engine's own pass
+/// (`stream_pass`, `schedule::pass_tokens`: the packed pass of several seats' whole chunks and a lone prompt's joined
+/// words, `PACKED_PROMPT_ROWS` halved with the card), which its stream and routed buffers are already cut for, so its
+/// exchange slots and slot of zeros are cut that wide too; every other engine a chunk of a prompt
+/// ([`max_tensor_width`]). At a 256-row pass a rank of Qwen4-35B-A3B read every expert's share again for about eight
+/// rows an expert, and the pair ran slower than one card's joined and packed passes
+/// (`evidence/TF-P02-140/amd-qwen4-pair-wide-passes-20261213.md`).
+pub(crate) const fn group_width(chunk: usize, stream_pass: Option<usize>) -> usize {
+    match stream_pass {
+        Some(pass) if pass > max_tensor_width(chunk) => pass,
+        _ => max_tensor_width(chunk),
+    }
 }
 
 /// **The buffer of whole logits rows a card of a split head holds** ([`HEAD_SPLIT_ROWS`] rows of
@@ -134,13 +149,13 @@ pub(crate) const fn head_logits_bytes(vocabulary: usize) -> u64 {
 /// sender ([`crate::kernels::group::ReceiveSlots`]), the rank tree's `ranks − 2` intermediate sums
 /// (one allocation), all [`exchange_slot_bytes`] wide, and the split head's buffer of whole logits
 /// rows ([`head_logits_bytes`]) where `splits_head` ([`head_splits`]): a head that does not split (an
-/// MXFP4 or `Q8_0` one, the routed stream's) leaves it unallocated. A caller that cannot read the head
+/// MXFP4 one, or an interleaved `Q8_0` one) leaves it unallocated. A caller that cannot read the head
 /// passes `true`, an upper bound of [`head_logits_bytes`]; the signal banks are host memory and a sender whose peer mapping is
 /// refused gets host slots, so neither is the card's. It replaced the fixed
 /// `residency::PAIR_EXCHANGE_BYTES` (256 MiB, "with room to spare") for this engine: the 27B's pair
 /// holds 189,399,040 bytes (2026-11-16, `--diagnostics memory-trace`).
 pub(crate) fn exchange_device_bytes(
-    chunk: usize,
+    widest: usize,
     hidden: usize,
     vocabulary: usize,
     ranks: usize,
@@ -148,11 +163,11 @@ pub(crate) fn exchange_device_bytes(
     splits_head: bool,
 ) -> u64 {
     let charged = |bytes: u64| bytes.next_multiple_of(granule.max(1));
-    let slot = charged(exchange_slot_bytes(chunk, hidden));
+    let slot = charged(exchange_slot_bytes(widest, hidden));
     let senders = ranks.saturating_sub(1) as u64;
     let tree = match ranks {
         0..=2 => 0,
-        _ => charged(exchange_slot_bytes(chunk, hidden) * (ranks as u64 - 2)),
+        _ => charged(exchange_slot_bytes(widest, hidden) * (ranks as u64 - 2)),
     };
     slot.saturating_mul(1 + 2 * senders)
         .saturating_add(tree)
@@ -164,13 +179,16 @@ pub(crate) fn exchange_device_bytes(
 }
 
 /// **Whether a group of `ranks` splits the head `head` by its rows** (ADR-0049 rule 1 over the head's tiles): a tiled
-/// `Q4_K`, `Q6_K`, BF16 or FP8 plane of every row of the vocabulary whose shares are whole tiles on every rank. The
-/// cut and the placement's price of the logits rows' buffer ([`exchange_device_bytes`]) read this one rule.
+/// `Q4_K`, `Q6_K`, BF16 or FP8 plane, or a row-major `Q8_0` one (Qwen4-35B-A3B's head: its steps carry their scales,
+/// so a run of whole rows is a plane of its own, `rows_share`), of every row of the vocabulary whose shares are whole
+/// tiles on every rank. The cut and the placement's price of the logits rows' buffer ([`exchange_device_bytes`]) read
+/// this one rule. Unsplit, the Qwen4 pair's rank 0 read the whole 540 MB `Q8_0` head alone after the last exchange,
+/// 1.34 ms of a 9.3 ms decode round while its peer waited (`evidence/TF-P02-140/amd-qwen4-pair-head-split-20261213.md`).
 pub(crate) fn head_splits(head: &Plane, vocabulary: usize, ranks: usize) -> bool {
     head.rows == vocabulary
-        && head.group_shift != 0
+        && (head.group_shift != 0 || head.kind == Kind::Q8)
         // a row of the head depends on its own weights alone, BF16's included
-        && matches!(head.kind, Kind::Q4 | Kind::Q6 | Kind::Bf16 | Kind::Fp8)
+        && matches!(head.kind, Kind::Q4 | Kind::Q6 | Kind::Q8 | Kind::Bf16 | Kind::Fp8)
         // every rank cuts its share whole, or no rank splits the head: decided before anything
         // is allocated, the same on every card
         && (0..ranks).all(|rank| {
@@ -1926,7 +1944,7 @@ impl ScheduleEngine {
         if let Some(decode) = self.w4a8_decode.as_mut().filter(|_| splits_gather) {
             decode.allocate_gather(&context)?;
         }
-        let exchange = exchange_slot_bytes(self.chunk(), hidden);
+        let exchange = exchange_slot_bytes(self.group_width(), hidden);
         // **A grid's merge exchange moves through the same slots** (ADR-0049 S24-8): a card sends
         // each peer of its key-head group the records of the heads that peer projects, for the
         // widest pass its records are cut for; refused by name when they would not fit a slot
@@ -2670,11 +2688,21 @@ impl ScheduleEngine {
         })
     }
 
-    /// **The rows of the widest pass this card runs tensor-parallel**: what the startup
-    /// measurement times a prompt chunk's exchange at (ADR-0049 S24-9).
+    /// **The rows of a prompt chunk's pass this card runs tensor-parallel**: what the startup
+    /// measurement times a prompt chunk's exchange at (ADR-0049 S24-9); a routed stream's wider passes
+    /// ([`Self::group_width`]) take the same choice.
     #[must_use]
     pub fn tensor_widest_rows(&self) -> usize {
         max_tensor_width(self.chunk())
+    }
+
+    /// **The widest pass this card runs tensor-parallel** ([`group_width`]): a routed stream's engine pass, else a
+    /// chunk's.
+    pub(super) fn group_width(&self) -> usize {
+        group_width(
+            self.chunk(),
+            self.shape.stream.is_some().then_some(self.pass),
+        )
     }
 
     /// **`rounds` all-reduces of `rows` rows by `algorithm`, timed on this card** (ADR-0049 S24-9,
@@ -2847,9 +2875,7 @@ impl ScheduleEngine {
     /// before a token is uploaded.
     pub(super) fn runs_tensor_parallel(&self, width: usize) -> bool {
         self.tensor.as_ref().is_some_and(|state| {
-            state.map.is_some()
-                && state.meeting.is_some()
-                && width <= max_tensor_width(self.chunk())
+            state.map.is_some() && state.meeting.is_some() && width <= self.group_width()
         })
     }
 
@@ -2904,7 +2930,7 @@ impl ScheduleEngine {
         self.tensor.as_ref().is_some_and(|state| {
             state.map.is_some()
                 && state.meeting.is_some()
-                && width <= max_tensor_width(self.chunk())
+                && width <= self.group_width()
                 && state.attention.len() == self.layers.len()
                 && self
                     .layers
@@ -2936,7 +2962,7 @@ impl ScheduleEngine {
             Some(page) if page > 0 => state.chain_map.is_some(),
             _ => state.map.is_some(),
         };
-        map && state.meeting.is_some() && width <= max_tensor_width(self.chunk())
+        map && state.meeting.is_some() && width <= self.group_width()
     }
 
     pub(super) fn tensor_frame(
@@ -2944,7 +2970,7 @@ impl ScheduleEngine {
         width: usize,
         chain: Option<usize>,
     ) -> io::Result<Option<TensorStep>> {
-        let widest = max_tensor_width(self.chunk());
+        let widest = self.group_width();
         // the lossy decode mode's second level sends a pair's partials as E4M3 (S19; ABI 22's
         // `tensor-parallel-exchange` role of this model's plan), and a larger group's where the
         // plan names its size (ADR-0049 S24-9)

@@ -82,6 +82,17 @@ fn load_on(
     questions: &[&str],
     pair: bool,
 ) -> Option<Loaded> {
+    load_pooled(plan, None, context, questions, pair)
+}
+
+/// [`load_on`], the workspace's pool kind and bytes `pool` where given (`POOL_ONE_BUDGET` and `P`).
+fn load_pooled(
+    plan: Option<Vec<PrecisionRoleRepr>>,
+    pool: Option<(u32, u64)>,
+    context: u64,
+    questions: &[&str],
+    pair: bool,
+) -> Option<Loaded> {
     let file = std::path::PathBuf::from(tenta_test_models::path(
         "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
     ));
@@ -109,6 +120,7 @@ fn load_on(
         Host::open()
     };
     host.plan = plan;
+    host.pool = pool;
     let text = host.load_spanning(
         produced.manifest(),
         &snapshot,
@@ -399,9 +411,23 @@ const PACKED_ORDER: [usize; SEATS] = [5, 2, 7, 0, 3, 6, 1, 4];
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
 fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes() {
+    packed_bits(false);
+}
+
+/// **[`qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes`] on an in-process tensor pair**: every rank runs
+/// the same packed pass of the same chunks, its share of every product, and meets the other at its exchanges; every
+/// prompt and decode row is the pair's own chunk-a-call run's, bit for bit.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes_on_a_pair() {
+    packed_bits(true);
+}
+
+/// The body of [`qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes`], on one card or the pair.
+fn packed_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load(None, 2_048) else {
+    let Some(mut loaded) = load_on(None, 2_048, &QUESTIONS, pair) else {
         return;
     };
     let chunk = crate::kernels::working::CHUNK_TOKENS;
@@ -516,7 +542,7 @@ fn qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes() {
         }
     }
     println!(
-        "qwen4 packed-pass prompt_differing={prompt_differing} decode_differing={decode_differing}"
+        "qwen4 packed-pass pair={pair} prompt_differing={prompt_differing} decode_differing={decode_differing}"
     );
     assert_eq!(prompt_differing, 0, "a prompt row of a packed pass");
     assert_eq!(decode_differing, 0, "a decode row after a packed pass");
@@ -543,10 +569,23 @@ const PASS_PROMPTS: [usize; 6] = [2_600, 2_048, 1_100, 2_100, 800, 200];
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
 fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
+    pass_width_bits(false);
+}
+
+/// **[`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`] on an in-process tensor pair**: every rank joins the same
+/// words into one 1,024-row pass and the ranks meet at its exchanges; every row is the pair's one-chunk-a-call run's.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass_on_a_pair() {
+    pass_width_bits(true);
+}
+
+/// The body of [`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`], on one card or the pair.
+fn pass_width_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
     let context = 4_096_u64;
-    let Some(mut loaded) = load(None, context) else {
+    let Some(mut loaded) = load_on(None, context, &QUESTIONS, pair) else {
         return;
     };
     let chunk = crate::kernels::working::CHUNK_TOKENS;
@@ -578,6 +617,16 @@ fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
             )]);
         }
         let calls = began.elapsed();
+        let narrow_widths: Vec<usize> = prompt
+            .chunks(chunk)
+            .map(|tokens| crate::kernels::schedule::prefill_width(tokens.len(), chunk))
+            .collect();
+        for (rank, widths) in loaded.widths().into_iter().enumerate() {
+            assert_eq!(
+                widths, narrow_widths,
+                "rank {rank}: one chunk a call runs the plan's passes"
+            );
+        }
         let narrow = last.into_iter().next().expect("the prompt's row");
         assert!(
             narrow.iter().all(|value| value.is_finite()),
@@ -601,6 +650,14 @@ fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
         let began = std::time::Instant::now();
         let joined = loaded.prompt_run(slot, prompt);
         let run = began.elapsed();
+        // (every card ran the joined passes, so a silent fall back to the plan's pass fails here)
+        for (rank, widths) in loaded.widths().into_iter().enumerate() {
+            assert_eq!(
+                widths,
+                joined_widths(prompt.len()),
+                "rank {rank}: the run's words joined"
+            );
+        }
         let prompt_rows = differing(&joined, &narrow);
         let decode_rows: usize = tokens
             .iter()
@@ -615,7 +672,7 @@ fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
             })
             .sum();
         println!(
-            "qwen4 pass-width slot={slot} length={} tokens={tokens:?} calls_ms={:.1} run_ms={:.1} \
+            "qwen4 pass-width pair={pair} slot={slot} length={} tokens={tokens:?} calls_ms={:.1} run_ms={:.1} \
              prompt_differing={prompt_rows} decode_differing={decode_rows}",
             prompt.len(),
             calls.as_secs_f64() * 1e3,
@@ -626,6 +683,161 @@ fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
     }
     assert_eq!(prompt_differing, 0, "a prompt row of a joined run");
     assert_eq!(decode_differing, 0, "a decode row after a joined run");
+    drop(loaded);
+    executor::reset();
+}
+
+/// **The passes a lone prompt's run of `length` tokens from position zero dispatches**: its 256-row words joined four a
+/// [`crate::kernels::schedule::JOINED_PROMPT_PASS`]-row pass, a group of one word its own pass, each padded as the
+/// engine pads it.
+fn joined_widths(length: usize) -> Vec<usize> {
+    let chunk = crate::kernels::working::CHUNK_TOKENS;
+    let joined = crate::kernels::schedule::JOINED_PROMPT_PASS;
+    let mut widths = Vec::new();
+    let mut at = 0;
+    while at < length {
+        let group = (length - at).min(joined);
+        widths.push(crate::kernels::schedule::prefill_width(
+            group,
+            if group > chunk { joined } else { chunk },
+        ));
+        at += group;
+    }
+    widths
+}
+
+/// The one byte budget `P` the bounds test loads its pool under: a pool of some hundreds of blocks, so the other seats'
+/// promises can leave the seat under test the room it needs.
+const BOUNDS_POOL: u64 = 1 << 30;
+
+/// The one byte budget of the bounds test's room-short half: the pool's floor (103 blocks a card on one card, 207 on the
+/// pair, measured), which the other seats' prompts then fill.
+const BOUNDS_SHORT_POOL: u64 = 400 << 20;
+
+/// **A lone prompt's run joins its words only where the joined pass fits, on one card and on every rank of a pair** (the
+/// review of the pair's wide passes, its two Highs). Under a 4,096-position window, a prompt resumed at 3,328 with
+/// chunks of 256, 256 and 128 tokens fits chunk by chunk, but joined whole it pads to 1,024 rows, past the cache's
+/// 4,112 positions: the run joins two words (512 rows) and runs the last chunk alone, and its row is the chunk-a-call
+/// run's. A seat holding one word (its state page taken) and three whole words to come, with 48 to 63 blocks of room
+/// (the narrow passes' 48, short of the joined pass's 64): the joined pass is refused for room before any card writes
+/// or meets (the ordinary `BUSY`; on a pair, the rehearsal of the joined width), the words run one a pass, and the row is
+/// the chunk-a-call run's.
+///
+/// **Mutation caught:** the join admitted at the narrow width (the resumed run refused as past the cache, a refusal
+/// after earlier chunks wrote, never `BUSY`), a group's rehearsal reach at the narrow width (the pair's pass refused
+/// for room after a card met, the model fenced), the join or its fall back dispatching other widths.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_joined_pass_holds_its_cache_and_its_room() {
+    joined_bounds(false);
+}
+
+/// [`qwen4_joined_pass_holds_its_cache_and_its_room`] on an in-process tensor pair.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_joined_pass_holds_its_cache_and_its_room_on_a_pair() {
+    joined_bounds(true);
+}
+
+/// The body of [`qwen4_joined_pass_holds_its_cache_and_its_room`], on one card or the pair.
+fn joined_bounds(pair: bool) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let context = 4_096_u64;
+    // a load under the one byte budget `P = pool`
+    let load = |pool: u64| {
+        let plan = vec![PrecisionRoleRepr::request(
+            precision_role::POOL_ACCOUNTING,
+            PrecisionRoleRepr::REQUIRED,
+            PrecisionRoleRepr::NATIVE,
+            [1, 0, 0, 0],
+        )];
+        let pool = Some((
+            tenta_device::plugin::repr::WorkspacePolicyRepr::POOL_ONE_BUDGET,
+            pool,
+        ));
+        load_pooled(Some(plan), pool, context, &QUESTIONS, pair)
+    };
+    let Some(mut loaded) = load(BOUNDS_POOL) else {
+        return;
+    };
+    let chunk = crate::kernels::working::CHUNK_TOKENS;
+    let prompt: Vec<u32> = (0..)
+        .flat_map(|at| loaded.prompts[at % SEATS].clone())
+        .take(3_968)
+        .collect();
+    // the chunk-a-call run's last row of `prompt[..end]` on seat 0, promised `promise` positions
+    let narrow = |loaded: &mut Loaded, end: usize, promise: u64| {
+        loaded.side.release(0);
+        loaded.host.fresh_seat(&loaded.text, 0, promise);
+        let mut last = Vec::new();
+        for (at, tokens) in prompt[..end].chunks(chunk).enumerate() {
+            last = loaded.chunk_call(&[(0, (at * chunk) as u64, tokens.to_vec(), end as u64)]);
+        }
+        loaded.widths();
+        last.into_iter().next().expect("the prompt's row")
+    };
+    // seat 0 cut to nothing, promised `promise` positions, holding the prompt's first word: the blocks it may map then
+    let one_word = |loaded: &mut Loaded, promise: u64| {
+        loaded.side.release(0);
+        loaded.host.fresh_seat(&loaded.text, 0, promise);
+        loaded.run_from(0, &prompt[..chunk], 0);
+        loaded.widths();
+        loaded.room(0).into_iter().min().expect("a card")
+    };
+    // ---- resumed near the window's end: the join shrinks to what the cache holds ----------------------------------
+    let reference = narrow(&mut loaded, 3_968, context);
+    loaded.prompt_run(0, &prompt[..3_328]);
+    loaded.widths();
+    let resumed = loaded.run_from(0, &prompt, 3_328);
+    for (rank, widths) in loaded.widths().into_iter().enumerate() {
+        assert_eq!(
+            widths,
+            [512, 128],
+            "rank {rank}: two words joined, the last chunk alone"
+        );
+    }
+    let near_end = differing(&resumed, &reference);
+    println!("qwen4 joined-bounds pair={pair} near_end_differing={near_end}");
+    assert_eq!(near_end, 0, "the resumed run's row");
+    // ---- a seat short of the joined pass's room: the words run one a pass ------------------------------------------
+    // (a small `P`, and the other seats' prompts held, so seat 0, holding one word, may map the narrow passes' 48
+    // blocks and fewer than the joined pass's 64: the pool backs whole granules, so `P` alone cannot place it there)
+    drop(loaded);
+    executor::reset();
+    let mut loaded = load(BOUNDS_SHORT_POOL).expect("the model");
+    let promise = 1_024_u64;
+    let reference = narrow(&mut loaded, 1_024, promise);
+    let mut room = one_word(&mut loaded, promise);
+    for other in 1..SEATS {
+        if room <= 63 {
+            break;
+        }
+        let tokens = ((room - 55) * 16).min(3_968);
+        loaded.side.release(other as u32);
+        loaded
+            .host
+            .fresh_seat(&loaded.text, other as u32, tokens as u64);
+        for (at, piece) in prompt[..tokens].chunks(chunk).enumerate() {
+            loaded.chunk_call(&[(other, (at * chunk) as u64, piece.to_vec(), tokens as u64)]);
+        }
+        loaded.widths();
+        room = loaded.room(0).into_iter().min().expect("a card");
+        println!(
+            "qwen4 joined-bounds pair={pair} seat {other} holds {tokens} positions: room {room}"
+        );
+    }
+    assert!(
+        (48..=63).contains(&room),
+        "seat 0's room is {room} blocks: the budget or the other seats want sizing"
+    );
+    let short = loaded.run_from(0, &prompt[..1_024], chunk);
+    for (rank, widths) in loaded.widths().into_iter().enumerate() {
+        assert_eq!(widths, [256, 256, 256], "rank {rank}: the words one a pass");
+    }
+    let room_short = differing(&short, &reference);
+    println!("qwen4 joined-bounds pair={pair} room={room} room_short_differing={room_short}");
+    assert_eq!(room_short, 0, "the room-short run's row");
     drop(loaded);
     executor::reset();
 }
@@ -1772,10 +1984,17 @@ impl Loaded {
     fn prompt_run(&mut self, slot: usize, prompt: &[u32]) -> Vec<f32> {
         self.side.release(slot as u32);
         self.host.fresh_seat(&self.text, slot as u32, 4_096);
+        self.run_from(slot, prompt, 0)
+    }
+
+    /// `prompt`'s tokens from position `from` on prefilled on seat `slot`, which holds the ones before, in one
+    /// `prefill_chunk_run` word of chunks of [`crate::kernels::working::CHUNK_TOKENS`], answering the prompt's last row.
+    fn run_from(&mut self, slot: usize, prompt: &[u32], from: usize) -> Vec<f32> {
         let chunk = crate::kernels::working::CHUNK_TOKENS;
         let keys: Vec<SideRowKey> = prompt
             .iter()
             .enumerate()
+            .skip(from)
             .map(|(position, token)| SideRowKey {
                 slot: slot as u32,
                 token: *token,
@@ -1783,14 +2002,14 @@ impl Loaded {
             })
             .collect();
         let histories = self.stage(&keys);
-        let inputs: Vec<PrefillChunkInput<'_>> = prompt
+        let inputs: Vec<PrefillChunkInput<'_>> = prompt[from..]
             .chunks(chunk)
             .enumerate()
             .map(|(at, tokens)| PrefillChunkInput {
                 slot: slot as u32,
-                decides: at * chunk + tokens.len() == prompt.len(),
+                decides: from + at * chunk + tokens.len() == prompt.len(),
                 decode_row: false,
-                first_position: (at * chunk) as u64,
+                first_position: (from + at * chunk) as u64,
                 tokens,
                 prompt_end: prompt.len() as u64,
             })
@@ -1811,6 +2030,18 @@ impl Loaded {
         assert_eq!(completed, inputs.len() as u64, "every chunk written");
         self.side.commit(histories);
         row
+    }
+
+    /// The widths of the prompt passes every card of the model dispatched since the last call (rank order), taken.
+    fn widths(&mut self) -> Vec<Vec<usize>> {
+        let seat = self.host.seat(&self.text, 0);
+        executor::backend().prompt_widths_for_a_test(&seat)
+    }
+
+    /// The blocks seat `slot` may map now on every card of the model (rank order).
+    fn room(&mut self, slot: usize) -> Vec<usize> {
+        let seat = self.host.seat(&self.text, slot as u32);
+        executor::backend().mapping_room_for_a_test(&seat)
     }
 }
 

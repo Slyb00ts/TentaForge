@@ -7327,7 +7327,7 @@ impl LoadedModel {
     /// consecutive chunks, admitted whole at the boundary (`repr::admit_prefill_chunk_run`), each bit for bit the
     /// [`Self::prefill_rows`] call of that one chunk. Where the engine runs a lone prompt's joined words in one pass
     /// (Gemma 4's FP8 prompt on a whole card or every rank of an in-process pair, and the mixed engine's routed stream
-    /// on one card, `joined_prompt_words`), whole words that decide nothing and the chunk after them, up to the widest
+    /// on one card or every rank of an in-process group, `joined_prompt_words`), whole words that decide nothing and the chunk after them, up to the widest
     /// word, run as one chunk: on Gemma 4 every wave of that pass is cut on the word grid and every row reads what its
     /// own word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`); on the routed stream a row answers
     /// the same bits in a pass of either width (`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`). A pair is offered only where its seat's
@@ -7352,7 +7352,8 @@ impl LoadedModel {
 
     /// [`Self::prefill_chunk_run`]'s chunks, whole words and the chunk after them joined, up to the widest word, where
     /// every card runs them as one wave: Gemma 4's pairs on the dense engine, and on the mixed engine's routed stream
-    /// (Qwen4-35B-A3B on one card) up to four 256-row words a pass (`ScheduleEngine::joined_prompt_words`).
+    /// (Qwen4-35B-A3B on one card or every rank of an in-process group) up to four 256-row words a pass
+    /// (`ScheduleEngine::joined_prompt_words`).
     fn prefill_chunk_run_joined(
         &mut self,
         chunks: &[SeatPrefillChunk],
@@ -7393,6 +7394,20 @@ impl LoadedModel {
                     }
                     joined_rows += next.tokens.len();
                     count += 1;
+                }
+                // (and no more than every card's cache holds at the joined pass's padding: a piece resumed near the
+                // window's end whose words fit alone may pad past it once joined, so the join shrinks, down to the
+                // chunk alone; the review of the pair's wide passes, its second High, on one card as on a group)
+                let base = usize::try_from(chunk.first).unwrap_or(usize::MAX);
+                while count > 1 {
+                    let tokens = chunks[at..at + count]
+                        .iter()
+                        .map(|piece| piece.tokens.len())
+                        .sum();
+                    if self.joined_pass_fits(base, tokens, widest) {
+                        break;
+                    }
+                    count -= 1;
                 }
                 count
             });
@@ -7480,6 +7495,18 @@ impl LoadedModel {
             at += 1;
         }
         Ok(())
+    }
+
+    /// **Whether a joined pass of `widest` rows over `tokens` prompt tokens at `base` stays inside every card's cache**
+    /// (`ScheduleEngine::joined_pass_fits`, its padding included); the dense engine pads a joined wave no further than
+    /// its words alone (`chunk::dense_prompt_reach` cuts at the same 256-row pieces), so it always does.
+    fn joined_pass_fits(&self, base: usize, tokens: usize, widest: usize) -> bool {
+        std::iter::once(&self.engine)
+            .chain(self.stages.iter())
+            .all(|card| match card {
+                ResidentEngine::Mixed(engine) => engine.joined_pass_fits(base, tokens, widest),
+                _ => true,
+            })
     }
 
     /// **The rows the mixed engine's joined words take a pass** (`ScheduleEngine::set_joined_pass`), on every card that
