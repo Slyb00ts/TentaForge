@@ -93,6 +93,7 @@ fn a_workspace_cuts_its_seats_over_a_pool_its_policy_sizes() {
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         }
     );
     assert_eq!(
@@ -201,6 +202,7 @@ fn a_one_budget_workspace_is_an_address_range_under_its_budget() {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         }
     );
     // 1,024 ids of 32,768 positions are 2,097,152 blocks of address, cut at the table's ceiling

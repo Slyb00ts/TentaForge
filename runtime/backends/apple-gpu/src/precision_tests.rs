@@ -895,6 +895,40 @@ fn the_stream_programs_prompt_roads_are_named_in_the_plan() {
     );
 }
 
+/// **`--prompt-precision bf16` is the Stream program's word alone** (ADR-0050 amendment of 2026-12-13): a required `BF16`
+/// prompt entry turns the bf16 activation road and its `f32` recurrent state on for schedule class 5, is refused by name
+/// for any other schedule or with a parameter, and the default asks neither.
+///
+/// **Mutation caught:** the road or the `f32` state on by default, or the word admitted for another schedule.
+#[test]
+fn the_bf16_activation_road_is_the_stream_programs_word() {
+    use crate::precision::resolve_plan_of;
+    use tenta_core_types::encoding_code::PLAN_BF16;
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let shape = crate::plugin_tests::qwen35_shape(24, 1_024, 3_584, 8, 2, 16);
+    let stream = Some(tenta_execution_artifact::STREAM_SCHEDULE_CLASS);
+    let bf16 = |parameters: [u64; 4]| {
+        [Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::REQUIRED,
+            PLAN_BF16,
+            parameters,
+        )]
+    };
+    let asked = resolve_plan_of(&bf16([0; 4]), Some(&shape), stream).expect("the word");
+    assert!(asked.prompt_bf16 && asked.stream_state_f32() && !asked.prompt_exact);
+    let plain = resolve_plan_of(&[], Some(&shape), stream).expect("the default");
+    assert!(!plain.prompt_bf16 && !plain.stream_state_f32());
+    let other = resolve_plan_of(
+        &bf16([0; 4]),
+        Some(&shape),
+        Some(tenta_execution_artifact::STREAM_SCHEDULE_CLASS + 1),
+    )
+    .expect_err("another schedule");
+    assert!(other.contains("Metal Stream program"), "{other}");
+    resolve_plan_of(&bf16([1, 0, 0, 0]), Some(&shape), stream).expect_err("a parameter");
+}
+
 /// **The widest word a seat is offered** (`prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08): zero names
 /// none; a word of the Stream program's table (`STREAM_WIDE_PASS_WORDS`) is kept and echoed in the answer and the
 /// effective plan, which the host admits; any other word is refused by name, preferred or required.

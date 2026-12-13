@@ -978,6 +978,7 @@ impl VisionTowerModel {
                 budget,
                 account_cap,
                 owner,
+                recurrent_state_f32: false,
             },
         )?;
         if let Some(bytes) = budget {

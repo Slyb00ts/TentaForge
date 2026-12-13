@@ -36,6 +36,11 @@ pub(crate) enum Prompt {
     /// a row (the Apple GPU W8A8 prompt product, `--prompt-precision w8a8`; owner decision of 2026-11-09: a supported option,
     /// never a default). Required in the plan, so a backend that does not compute it refuses it by name.
     W8a8,
+    /// Every activation of the Metal Stream program's prompt pass kept in bf16 with `f32` sums and its recurrent state in
+    /// `f32`, as oMLX keeps them (`--prompt-precision bf16`, ADR-0050 amendment of 2026-12-13): lossy, the operator's word
+    /// until the road holds oMLX's own bar against the oracle. Required in the plan, so a backend or a model that does not
+    /// compute it refuses it by name.
+    Bf16,
 }
 
 /// The decode passes' head and exchange.
@@ -245,7 +250,8 @@ impl Options {
                     "fp8" => Prompt::Fp8,
                     "q8" => Prompt::Q8,
                     "w8a8" => Prompt::W8a8,
-                    _ => return Err(unknown("exact, fp8, q8, w8a8")),
+                    "bf16" => Prompt::Bf16,
+                    _ => return Err(unknown("exact, fp8, q8, w8a8, bf16")),
                 });
             }
             "--decode-precision" => {
@@ -733,6 +739,8 @@ pub(crate) fn plan_of(
         Q8_BLOCKS
     } else if resolved.prompt.0 == Prompt::W8a8 {
         INT8
+    } else if resolved.prompt.0 == Prompt::Bf16 {
+        tenta_serving::plugin::PLAN_BF16
     } else if exact_is_f32 && resolved.prompt.1 == Chooser::Option {
         // an operator's `exact` on a backend whose native products are not the exact ones (the CPU encoders): `f32` activations
         F32_ACTIVATION
@@ -1605,6 +1613,7 @@ impl Prompt {
             Self::Fp8 => "fp8",
             Self::Q8 => "q8",
             Self::W8a8 => "w8a8",
+            Self::Bf16 => "bf16",
         }
     }
 }
@@ -5217,6 +5226,60 @@ mod tests {
         let plain = resolve(&Options::default(), &[Q4], true, false).expect("auto");
         let plan = plan_of(&plain, pass_of(&plain, None), false, false);
         assert!(plan.iter().all(|entry| entry.encoding != INT8));
+    }
+
+    /// **`--prompt-precision bf16` is a required `BF16` prompt activation** (ADR-0050 amendment of 2026-12-13: the Metal
+    /// Stream program's bf16 activation road, the operator's word until it holds oMLX's bar): the plan requires the `BF16`
+    /// code for the prompt activation, the effective line names `bf16`, a backend whose `fp8` is the cache alone (NVIDIA)
+    /// refuses it by name, and nobody who does not write it is asked for it.
+    ///
+    /// **Mutation caught:** `bf16` sent preferred (a backend would fall back silently) or folded into the native entry.
+    #[test]
+    fn bf16_is_a_required_bf16_prompt_activation() {
+        let bf16 = resolve(
+            &options(&[("--prompt-precision", "bf16")]).unwrap(),
+            &[Q4],
+            true,
+            false,
+        )
+        .expect("bf16");
+        assert_eq!(bf16.prompt, (Prompt::Bf16, Chooser::Option));
+        assert_eq!(bf16.prompt.0.as_str(), "bf16");
+        let plan = plan_of(&bf16, pass_of(&bf16, None), false, false);
+        tenta_serving::plugin::admit_precision_plan(
+            &plan,
+            tenta_serving::plugin::GroupFunction::SetPrecisionPlan,
+        )
+        .expect("an admitted plan");
+        let prompt = *plan
+            .iter()
+            .find(|entry| entry.role == role::PROMPT_ACTIVATION)
+            .expect("role");
+        assert_eq!(
+            (prompt.encoding, prompt.requirement),
+            (tenta_serving::plugin::PLAN_BF16, Role::REQUIRED)
+        );
+        let effective = [Role::answer(
+            &prompt,
+            tenta_serving::plugin::PLAN_BF16,
+            [0; 4],
+            Role::REASON_HONOURED,
+        )];
+        assert_eq!(effective_of(&effective).prompt.0, "bf16");
+        let refused = resolve(
+            &options(&[("--prompt-precision", "bf16")]).unwrap(),
+            &[Q4],
+            true,
+            true,
+        )
+        .expect_err("refused");
+        assert!(refused.contains("--prompt-precision"), "{refused}");
+        let plain = resolve(&Options::default(), &[Q4], true, false).expect("auto");
+        let plan = plan_of(&plain, pass_of(&plain, None), false, false);
+        assert!(
+            plan.iter()
+                .all(|entry| entry.encoding != tenta_serving::plugin::PLAN_BF16)
+        );
     }
 
     /// **The load-time `Q8_0` copy is asked by default where the backend's table names the release, and not under the

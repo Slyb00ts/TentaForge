@@ -472,6 +472,7 @@ impl PostNormEngine {
                 budget: None,
                 account_cap,
                 owner,
+                recurrent_state_f32: false,
             },
         )?;
         Ok(Self {

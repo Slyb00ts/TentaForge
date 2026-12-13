@@ -255,7 +255,7 @@ fn a_routed_stream_image_is_planned_at_this_backends_strides() {
 #[test]
 fn qwen4_35b_a3b_s_seat_page_and_position_are_its_shapes() {
     let f = StreamFigures::of(&qwen4_35b_a3b_shape()).expect("the figures");
-    let seat = stream_seat_bytes(&f).expect("the page");
+    let seat = stream_seat_bytes(&f, false).expect("the page");
     assert_eq!(seat.recurrent.len(), 60);
     assert_eq!(
         seat.total(),
@@ -1022,6 +1022,7 @@ fn the_small_image_lands_into_a_metal_buffer() {
                     budget: None,
                     account_cap: 0,
                     owner: 0,
+                    recurrent_state_f32: false,
                 },
                 None,
             );

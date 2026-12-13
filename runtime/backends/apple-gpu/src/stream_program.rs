@@ -162,6 +162,18 @@ pub(crate) struct StreamProgramPlan {
 }
 
 impl StreamProgramPlan {
+    /// **The plan with its seats' recurrent state in `f32`** where `state_f32` (the bf16 activation road, ADR-0050
+    /// amendment of 2026-12-13: oMLX's state), else as planned (half at a head width of 128): each Gated DeltaNet
+    /// layer's state priced at the width its record is cut at.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::ModelManifest`] for figures past `u64`.
+    pub(crate) fn with_recurrent_state(mut self, state_f32: bool) -> AppleResult<Self> {
+        self.seat = stream_seat_bytes(&self.figures, state_f32)?;
+        Ok(self)
+    }
+
     /// **The bytes the load reserves** (one device buffer): the plan's arena, then its vector arena, `f32` values from
     /// [`Self::vectors_at`].
     ///
@@ -242,7 +254,7 @@ pub(crate) fn stream_program_plan(metadata: &ResidentMetadata) -> AppleResult<St
     })?;
     admit_figures(&figures)?;
     Ok(StreamProgramPlan {
-        seat: stream_seat_bytes(&figures)?,
+        seat: stream_seat_bytes(&figures, false)?,
         #[cfg(test)]
         position_bytes: stream_position_bytes(&figures)?,
         figures,
@@ -351,7 +363,10 @@ fn admit_figures(f: &StreamFigures) -> AppleResult<()> {
 /// # Errors
 ///
 /// [`AppleRefusal::ModelManifest`] for a figure past this host's addresses.
-pub(crate) fn stream_seat_bytes(f: &StreamFigures) -> AppleResult<StreamSeatBytes> {
+pub(crate) fn stream_seat_bytes(
+    f: &StreamFigures,
+    state_f32: bool,
+) -> AppleResult<StreamSeatBytes> {
     let size = |value: u64| {
         usize::try_from(value).map_err(|_| refused("a routed-stream figure exceeds a usize"))
     };
@@ -371,7 +386,8 @@ pub(crate) fn stream_seat_bytes(f: &StreamFigures) -> AppleResult<StreamSeatByte
     };
     let recurrent_layers = (f.layers - f.attention_layers()) as u64;
     let overflow = || refused("a seat's recurrent page overflows");
-    let recurrent = hybrid_seat_state_buffers(&widths, recurrent_layers).ok_or_else(overflow)?;
+    let recurrent =
+        hybrid_seat_state_buffers(&widths, recurrent_layers, state_f32).ok_or_else(overflow)?;
     let history = f
         .history_rows()
         .checked_mul(f.stream_width())
@@ -764,9 +780,10 @@ pub(crate) fn stream_pass_scratch(
 }
 
 /// **The code the Stream program's kernels take on the device** when the engine compiles them (`StreamKernels::compile`):
-/// one of Metal's 8 MiB code chunks, measured on the M5 Max (2026-12-10: the compile took 8,388,608 bytes in a process
-/// that had landed Qwen4-35B-A3B, `evidence/TF-P02-140/apple-stream-decode-speed-20261210.md`).
-pub(crate) const STREAM_KERNEL_CODE_BYTES: u64 = 8 << 20;
+/// two of Metal's 8 MiB code chunks since the bf16 activation road's kernels joined them, measured on the M5 Max
+/// (2026-12-13: the engine test's gap grew by 8,794,112 bytes over one chunk;
+/// `evidence/TF-P02-140/apple-qwen4-bf16-activations-20261213.md`; one chunk on 2026-12-10).
+pub(crate) const STREAM_KERNEL_CODE_BYTES: u64 = 16 << 20;
 
 /// **The records a prompt pass cut at a layer's end walks** (ABI 80; ABI 82, the ADR-0013 amendment of 2026-12-11 on a
 /// packed call's cut): one a run of the widest packed pass of whole chunks, the widest pass's rows over the prompt

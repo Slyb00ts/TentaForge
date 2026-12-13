@@ -313,6 +313,7 @@ fn plan(seats: usize, window: usize, cache: CacheKind) -> SeatPlan {
         budget: None,
         account_cap: 0,
         owner: 0,
+        recurrent_state_f32: false,
     }
 }
 

@@ -1168,6 +1168,8 @@ impl AppleBackend {
                 tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
                     .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
                     .and_then(|metadata| crate::stream_program::stream_program_plan(&metadata))
+                    // the records a cut pass walks are a seat's, its state `f32` on the bf16 road
+                    .and_then(|program| program.with_recurrent_state(precision.stream_state_f32()))
                     .and_then(|program| {
                         // the pass scratch at the widest pass the load runs: the offered word where one is (a fixed
                         // part of the working set, the coordinator's ruling of 2026-12-10), else the chunk
@@ -3643,6 +3645,10 @@ fn cut_engine(
     seats.account_cap = model.precision.account_cap;
     // the pool's account of the device's ledger is this workspace's
     seats.owner = owner;
+    // the Stream program's bf16 road keeps its recurrent state in `f32` (ADR-0050 amendment of 2026-12-13)
+    seats.recurrent_state_f32 = model.metadata.schedule_class
+        == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+        && model.precision.stream_state_f32();
     if seats.window != capacity {
         return Err(AppleRefusal::OutOfRange);
     }

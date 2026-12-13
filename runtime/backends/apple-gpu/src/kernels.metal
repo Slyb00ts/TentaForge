@@ -304,9 +304,10 @@ struct RmsNormParams {
     uint input_stride;
 };
 
-kernel void rms_norm_f32(device const float *input [[buffer(0)]],
+template <typename I, typename O>
+kernel void rms_norm_t(device const I *input [[buffer(0)]],
                          device const float *weight [[buffer(1)]],
-                         device float *output [[buffer(2)]],
+                         device O *output [[buffer(2)]],
                          constant RmsNormParams &params [[buffer(3)]],
                          uint row [[threadgroup_position_in_grid]],
                          uint thread_index [[thread_index_in_threadgroup]],
@@ -315,12 +316,12 @@ kernel void rms_norm_f32(device const float *input [[buffer(0)]],
                          uint simd_group [[simdgroup_index_in_threadgroup]],
                          uint simd_groups [[simdgroups_per_threadgroup]]) {
     threadgroup float partial[32];
-    device const float *x = input + ulong(row) * params.input_stride;
-    device float *y = output + ulong(row) * params.columns;
+    device const I *x = input + ulong(row) * params.input_stride;
+    device O *y = output + ulong(row) * params.columns;
 
     float sum = 0.0f;
     for (uint column = thread_index; column < params.columns; column += threads) {
-        float value = x[column];
+        float value = float(x[column]);
         sum += value * value;
     }
     sum = simd_sum(sum);
@@ -339,9 +340,22 @@ kernel void rms_norm_f32(device const float *input [[buffer(0)]],
 
     float inverse = 1.0f / sqrt(partial[0] / float(params.columns) + params.epsilon);
     for (uint column = thread_index; column < params.columns; column += threads) {
-        y[column] = x[column] * inverse * weight[column];
+        y[column] = O(float(x[column]) * inverse * weight[column]);
     }
 }
+
+#define RMS_NORM_INSTANCE(NAME, I, O)                                                                \
+    template [[host_name(NAME)]] kernel void rms_norm_t<I, O>(                                       \
+        device const I *input [[buffer(0)]], device const float *weight [[buffer(1)]],               \
+        device O *output [[buffer(2)]], constant RmsNormParams &params [[buffer(3)]],                \
+        uint row [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]], \
+        uint threads [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],           \
+        uint simd_group [[simdgroup_index_in_threadgroup]],                                          \
+        uint simd_groups [[simdgroups_per_threadgroup]]);
+RMS_NORM_INSTANCE("rms_norm_f32", float, float)
+// the Stream program's bf16 activation road (ADR-0050 amendment of 2026-12-13): bf16 rows normed into `f32` ones (the
+// attention's query and key heads, which rotate, attend and append in `f32` as on the exact road)
+RMS_NORM_INSTANCE("rms_norm_bf16_f32", bfloat, float)
 
 // gemma4_post_norm_f32: Gemma 4's `h += rms(x) * w` after the attention, the feed-forward and the per-layer input, in
 // one dispatch (one threadgroup a row): `rms_norm_f32` of `x`, `residual_add_f32` of `h` and that norm into `sum_out`,
@@ -908,6 +922,24 @@ kernel void affine_rows_f32(device const uchar *weights [[buffer(0)]],
     }
 }
 
+// `affine_rows_f32`'s rows rounded once to bf16 (the bf16 activation road's stream, as MLX's bf16 embedding gives them)
+kernel void affine_rows_bf16(device const uchar *weights [[buffer(0)]],
+                             device const uint *tokens [[buffer(1)]],
+                             device bfloat *output [[buffer(2)]],
+                             constant AffineGatherParams &params [[buffer(3)]],
+                             uint token [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    uint columns = params.steps * 128;
+    uint row = tokens[token];
+    if (row >= params.vocabulary) {
+        return;
+    }
+    for (uint column = tid; column < columns; column += 256) {
+        output[ulong(token) * columns + column] = bfloat(affine_weight(
+            weights, row, column, params.steps, params.shift, params.bits, params.group, params.header));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The resident BF16, MXFP4 and NVFP4 steps (ADR-0016 amendments; the Quark MXFP4 and the NVFP4
 // profiles). All three are 256-element steps, rows interleaved by `group_shift` like every other
@@ -1087,16 +1119,25 @@ struct CountParams {
     uint count;
 };
 
-kernel void gated_silu_f32(device const float *gate [[buffer(0)]],
-                           device const float *up [[buffer(1)]],
-                           device float *output [[buffer(2)]],
+template <typename S>
+kernel void gated_silu_t(device const S *gate [[buffer(0)]],
+                           device const S *up [[buffer(1)]],
+                           device S *output [[buffer(2)]],
                            constant CountParams &params [[buffer(3)]],
                            uint index [[thread_position_in_grid]]) {
     if (index < params.count) {
-        float g = gate[index];
-        output[index] = (g / (1.0f + exp(-g))) * up[index];
+        float g = float(gate[index]);
+        output[index] = S((g / (1.0f + exp(-g))) * float(up[index]));
     }
 }
+
+#define GATED_SILU_INSTANCE(NAME, S)                                                                 \
+    template [[host_name(NAME)]] kernel void gated_silu_t<S>(                                        \
+        device const S *gate [[buffer(0)]], device const S *up [[buffer(1)]],                        \
+        device S *output [[buffer(2)]], constant CountParams &params [[buffer(3)]],                  \
+        uint index [[thread_position_in_grid]]);
+GATED_SILU_INSTANCE("gated_silu_f32", float)
+GATED_SILU_INSTANCE("gated_silu_bf16", bfloat)
 
 kernel void residual_add_f32(device const float *left [[buffer(0)]],
                              device const float *right [[buffer(1)]],
@@ -1145,6 +1186,7 @@ kernel void rotary_f32(device float *values [[buffer(0)]],
     base[low_index] = low * cosine - high * sine;
     base[high_index] = low * sine + high * cosine;
 }
+
 
 // gemma4_rotary_f32: every head of every row turned by the host's angle table (`tenta_schedule::rotary`, two words a
 // pair: cosine, sine), pair `p` the elements `p` and `p + pairs`, each product rounded before the sum as the CPU
@@ -2862,7 +2904,8 @@ struct PagedAppendParams {
     uint block_positions;
 };
 
-kernel void kv_append_paged_f16(device const float *source [[buffer(0)]],
+template <typename S>
+kernel void kv_append_paged_t(device const S *source [[buffer(0)]],
                                 device const uint *table [[buffer(1)]],
                                 device half *cache [[buffer(2)]],
                                 constant PagedAppendParams &params [[buffer(3)]],
@@ -2879,16 +2922,25 @@ kernel void kv_append_paged_f16(device const float *source [[buffer(0)]],
         device half *row = cache + paged.row(position) * params.row_elements + first % params.row_elements;
         #pragma unroll
         for (uint i = 0; i < 8; ++i) {
-            row[i] = half(source[first + i]);
+            row[i] = half(float(source[first + i]));
         }
         return;
     }
     for (uint index = first; index < min(first + 8, params.count); ++index) {
         uint position = params.first_position + index / params.row_elements;
         uint element = index % params.row_elements;
-        cache[paged.row(position) * params.row_elements + element] = half(source[index]);
+        cache[paged.row(position) * params.row_elements + element] = half(float(source[index]));
     }
 }
+
+#define KV_APPEND_PAGED_INSTANCE(NAME, S)                                                            \
+    template [[host_name(NAME)]] kernel void kv_append_paged_t<S>(                                   \
+        device const S *source [[buffer(0)]], device const uint *table [[buffer(1)]],                \
+        device half *cache [[buffer(2)]], constant PagedAppendParams &params [[buffer(3)]],          \
+        uint thread_index [[thread_position_in_grid]]);
+KV_APPEND_PAGED_INSTANCE("kv_append_paged_f16", float)
+// the bf16 road's rows, each rounded to half once from its exact `f32` widening
+KV_APPEND_PAGED_INSTANCE("kv_append_paged_bf16_f16", bfloat)
 
 // ---------------------------------------------------------------------------------------------
 // kv_append_rows_f16: row `r` of `source` (`row_elements` floats), rounded to half, into the paged
@@ -3125,6 +3177,23 @@ kernel void sigmoid_gate_f32(device const float *gate [[buffer(0)]],
     }
 }
 
+// `sigmoid_gate_f16` on the bf16 activation road: the gates bf16 (the query product's rows), the attended values `f32`
+// gated in place, and each gated value rounded to bf16 at its place of `copy` (the output product's operand).
+kernel void sigmoid_gate_bf16(device const bfloat *gate [[buffer(0)]],
+                              device float *values [[buffer(1)]],
+                              device bfloat *copy [[buffer(2)]],
+                              constant GateParams &params [[buffer(3)]],
+                              uint index [[thread_position_in_grid]]) {
+    if (index < params.count) {
+        uint row = index / params.width;
+        uint element = index % params.width;
+        float g = float(gate[ulong(row) * params.gate_stride + element]);
+        float value = values[index] * (1.0f / (1.0f + exp(-g)));
+        values[index] = value;
+        copy[index] = bfloat(value);
+    }
+}
+
 // `sigmoid_gate_f32` and `f32_to_f16` in one pass: each gated value written in place and rounded to half at its place of
 // `copy`, the half copy the output product on the matrix units reads, the same bits the two kernels give in turn.
 kernel void sigmoid_gate_f16(device const float *gate [[buffer(0)]],
@@ -3265,9 +3334,9 @@ struct PreworkParams {
 
 // The body for TAPS taps and COLUMNS of a lane's columns, both known at compile time, so the window and the weights stay
 // in registers (a runtime count indexes the arrays in memory).
-template <uint TAPS, uint COLUMNS>
-static void gdn_prework_body(device const float *input, device const float *weight, device float *history,
-                             device float *output, constant PreworkParams &params, uint head, uint first,
+template <uint TAPS, uint COLUMNS, typename S>
+static void gdn_prework_body(device const S *input, device const float *weight, device float *history,
+                             device S *output, constant PreworkParams &params, uint head, uint first,
                              uint lane) {
     const uint channels = params.channels;
     const bool normed = head < params.normed_heads;
@@ -3280,7 +3349,7 @@ static void gdn_prework_body(device const float *input, device const float *weig
         }
         for (uint tap = 0; tap + 1 < TAPS; ++tap) {
             const uint behind = TAPS - 1 - tap;
-            window[k][tap] = first >= behind ? input[ulong(first - behind) * channels + channel]
+            window[k][tap] = first >= behind ? float(input[ulong(first - behind) * channels + channel])
                                              : history[ulong(tap + first) * channels + channel];
         }
     }
@@ -3288,7 +3357,7 @@ static void gdn_prework_body(device const float *input, device const float *weig
     for (uint token = first; token < last; ++token) {
         float value[COLUMNS];
         for (uint k = 0; k < COLUMNS; ++k) {
-            window[k][TAPS - 1] = input[ulong(token) * channels + head * params.width + k * 32 + lane];
+            window[k][TAPS - 1] = float(input[ulong(token) * channels + head * params.width + k * 32 + lane]);
         }
         for (uint k = 0; k < COLUMNS; ++k) {
             float sum = 0.0f;
@@ -3313,7 +3382,7 @@ static void gdn_prework_body(device const float *input, device const float *weig
             }
         }
         for (uint k = 0; k < COLUMNS; ++k) {
-            output[ulong(token) * channels + head * params.width + k * 32 + lane] = value[k];
+            output[ulong(token) * channels + head * params.width + k * 32 + lane] = S(value[k]);
         }
     }
     if (first != 0) {
@@ -3324,28 +3393,29 @@ static void gdn_prework_body(device const float *input, device const float *weig
         for (uint tap = 0; tap + 1 < TAPS; ++tap) {
             const uint behind = TAPS - 1 - tap;
             history[ulong(tap) * channels + channel] =
-                params.tokens >= behind ? input[ulong(params.tokens - behind) * channels + channel]
+                params.tokens >= behind ? float(input[ulong(params.tokens - behind) * channels + channel])
                                         : window[k][tap];
         }
     }
 }
 
-template <uint TAPS>
-static void gdn_prework_columns(device const float *input, device const float *weight, device float *history,
-                                device float *output, constant PreworkParams &params, uint head, uint first,
+template <uint TAPS, typename S>
+static void gdn_prework_columns(device const S *input, device const float *weight, device float *history,
+                                device S *output, constant PreworkParams &params, uint head, uint first,
                                 uint lane) {
     switch (params.width / 32) {
-    case 1: gdn_prework_body<TAPS, 1>(input, weight, history, output, params, head, first, lane); break;
-    case 2: gdn_prework_body<TAPS, 2>(input, weight, history, output, params, head, first, lane); break;
-    case 3: gdn_prework_body<TAPS, 3>(input, weight, history, output, params, head, first, lane); break;
-    default: gdn_prework_body<TAPS, 4>(input, weight, history, output, params, head, first, lane); break;
+    case 1: gdn_prework_body<TAPS, 1, S>(input, weight, history, output, params, head, first, lane); break;
+    case 2: gdn_prework_body<TAPS, 2, S>(input, weight, history, output, params, head, first, lane); break;
+    case 3: gdn_prework_body<TAPS, 3, S>(input, weight, history, output, params, head, first, lane); break;
+    default: gdn_prework_body<TAPS, 4, S>(input, weight, history, output, params, head, first, lane); break;
     }
 }
 
-kernel void gdn_prework_f32(device const float *input [[buffer(0)]],
+template <typename S>
+kernel void gdn_prework_t(device const S *input [[buffer(0)]],
                             device const float *weight [[buffer(1)]],
                             device float *history [[buffer(2)]],
-                            device float *output [[buffer(3)]],
+                            device S *output [[buffer(3)]],
                             constant PreworkParams &params [[buffer(4)]],
                             uint group_index [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]],
@@ -3361,15 +3431,26 @@ kernel void gdn_prework_f32(device const float *input [[buffer(0)]],
     const uint head = item % heads;
     const uint first = (item / heads) * CONV_TOKEN_BLOCK;
     switch (params.kernel_size) {
-    case 2: gdn_prework_columns<2>(input, weight, history, output, params, head, first, lane); break;
-    case 3: gdn_prework_columns<3>(input, weight, history, output, params, head, first, lane); break;
-    case 4: gdn_prework_columns<4>(input, weight, history, output, params, head, first, lane); break;
-    case 5: gdn_prework_columns<5>(input, weight, history, output, params, head, first, lane); break;
-    case 6: gdn_prework_columns<6>(input, weight, history, output, params, head, first, lane); break;
-    case 7: gdn_prework_columns<7>(input, weight, history, output, params, head, first, lane); break;
-    default: gdn_prework_columns<8>(input, weight, history, output, params, head, first, lane); break;
+    case 2: gdn_prework_columns<2, S>(input, weight, history, output, params, head, first, lane); break;
+    case 3: gdn_prework_columns<3, S>(input, weight, history, output, params, head, first, lane); break;
+    case 4: gdn_prework_columns<4, S>(input, weight, history, output, params, head, first, lane); break;
+    case 5: gdn_prework_columns<5, S>(input, weight, history, output, params, head, first, lane); break;
+    case 6: gdn_prework_columns<6, S>(input, weight, history, output, params, head, first, lane); break;
+    case 7: gdn_prework_columns<7, S>(input, weight, history, output, params, head, first, lane); break;
+    default: gdn_prework_columns<8, S>(input, weight, history, output, params, head, first, lane); break;
     }
 }
+
+#define GDN_PREWORK_INSTANCE(NAME, S)                                                                \
+    template [[host_name(NAME)]] kernel void gdn_prework_t<S>(                                       \
+        device const S *input [[buffer(0)]], device const float *weight [[buffer(1)]],               \
+        device float *history [[buffer(2)]], device S *output [[buffer(3)]],                         \
+        constant PreworkParams &params [[buffer(4)]], uint group_index [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], \
+        uint simd_groups [[simdgroups_per_threadgroup]]);
+GDN_PREWORK_INSTANCE("gdn_prework_f32", float)
+// the bf16 road: bf16 rows in and out, the window (a seat's record) and every sum `f32`
+GDN_PREWORK_INSTANCE("gdn_prework_bf16", bfloat)
 
 // ---------------------------------------------------------------------------------------------
 // gated_delta_f32: the Qwen gated delta rule over `tokens` steps, every value head at once.
@@ -3489,88 +3570,12 @@ kernel void gated_delta_f32(device const float *mixed [[buffer(0)]],
     }
 }
 
-// ---- the same for heads of exactly 128 (every Qwen3.5/3.8 and the shape this runs): each thread's
-// 32 rows are a compile-time count, so the state stays in registers. With the row count read from
-// the parameters the compiler kept `slots` addressable (in memory): the recurrence over 256 prompt
-// tokens took 85 ms a layer pass set against 14 ms here (M5 Max, 27B). Same operations, same order.
-kernel void gated_delta_w128_f32(device const float *mixed [[buffer(0)]],
-                            device const float *alpha [[buffer(1)]],
-                            device const float *beta_raw [[buffer(2)]],
-                            device const float *dt_bias [[buffer(3)]],
-                            device const float *decay_scale [[buffer(4)]],
-                            device float *state [[buffer(5)]],
-                            device float *output [[buffer(6)]],
-                            constant DeltaParams &params [[buffer(7)]],
-                            uint head [[threadgroup_position_in_grid]],
-                            uint thread_index [[thread_index_in_threadgroup]]) {
-    // Column j of a head's state belongs to the DELTA_SPLIT adjacent threads j * DELTA_SPLIT ..,
-    // each holding a quarter of its rows in registers for the whole call: the state is read once
-    // and written once, not swept twice per token. The quarter sums of the read and of the output
-    // meet through lane shuffles within the four threads, which share a SIMD group because 32 is a
-    // multiple of DELTA_SPLIT. Threads past the width still take part in the shuffles.
-    uint width = params.width;
-    uint column = thread_index / DELTA_SPLIT;
-    uint part = thread_index % DELTA_SPLIT;
-    bool active = column < width;
-    constexpr uint rows_per_part = 32;
-    uint first_row = part * rows_per_part;
-    uint key_head = delta_key_head(head, params);
-    ulong key_span = ulong(params.key_heads) * width;
-    ulong channels = 2 * key_span + ulong(params.value_heads) * width;
-    device float *s = state + ulong(head) * width * width;
-
-    float slots[DELTA_MAX_ROWS];
-    for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-        uint i = first_row + r;
-        slots[r] = (active && r < rows_per_part && i < width) ? s[ulong(i) * width + column] : 0.0f;
-    }
-    for (uint token = 0; token < params.tokens; ++token) {
-        device const float *row = mixed + ulong(token) * channels;
-        device const float *q = row + ulong(key_head) * width;
-        device const float *k = row + key_span + ulong(key_head) * width;
-        ulong gate_index = ulong(token) * params.value_heads + head;
-        float gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
-        float beta = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
-        float decay = exp(gate);
-        float read = 0.0f;
-        #pragma unroll
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            uint i = first_row + r;
-            {
-                slots[r] *= decay;
-                read += slots[r] * k[i];
-            }
-        }
-        read += simd_shuffle_xor(read, 1);
-        read += simd_shuffle_xor(read, 2);
-        float v = active ? row[2 * key_span + ulong(head) * width + column] : 0.0f;
-        float correction = beta * (v - read);
-        float out = 0.0f;
-        #pragma unroll
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            uint i = first_row + r;
-            {
-                slots[r] += k[i] * correction;
-                out += slots[r] * (q[i] * params.query_scale);
-            }
-        }
-        out += simd_shuffle_xor(out, 1);
-        out += simd_shuffle_xor(out, 2);
-        if (active && part == 0) {
-            output[(ulong(token) * params.value_heads + head) * width + column] = out;
-        }
-    }
-    for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-        uint i = first_row + r;
-        if (active && r < rows_per_part && i < width) {
-            s[ulong(i) * width + column] = slots[r];
-        }
-    }
-}
-
-// gated_delta_w128_h16: the same recurrence with the STATE KEPT IN HALF between calls (read and written once a call,
-// so a decode step moves half the bytes; the sums inside a call stay float). The default for heads of 128;
-// gated_delta_w128_f32 serves the tests that compare with the float state.
+// gated_delta_w128_t: the recurrence for heads of exactly 128 (every Qwen3.5/3.8 and Qwen4), each thread's 32 rows a
+// compile-time count so the state stays in registers, its state of type `H` between calls: `gated_delta_w128_h16` keeps
+// it in HALF (read and written once a call, so a decode step moves half the bytes; the sums inside a call stay float),
+// the default for heads of 128; `gated_delta_w128_f32` keeps it in float (the tests that compare with the float state),
+// and `gated_delta_w128_bf16` keeps it in float over bf16 rows (the bf16 road, oMLX's `f32` state, ADR-0050 amendment of
+// 2026-12-13).
 //
 // **Staged in blocks of DELTA_STAGE_TOKENS tokens** (oMLX's `gated_delta_pipelined` staging,
 // omlx/custom_kernels/attention/gated_delta.py, Apache-2.0): the threadgroup copies a block's query and key rows of its
@@ -3604,13 +3609,23 @@ inline uint delta_staged(uint i) {
     return i + (i / 32) * 4;
 }
 
-kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
-                            device const float *alpha [[buffer(1)]],
-                            device const float *beta_raw [[buffer(2)]],
+// Four of a row's values as `f32`: the `f32` rows' own words, or bf16 rows (the bf16 activation road) widened exactly.
+inline float4 delta_load4(device const float *at) {
+    return float4(*(device const packed_float4 *)at);
+}
+
+inline float4 delta_load4(device const bfloat *at) {
+    return float4(*(device const bfloat4 *)at);
+}
+
+template <typename S, typename H>
+kernel void gated_delta_w128_t(device const S *mixed [[buffer(0)]],
+                            device const S *alpha [[buffer(1)]],
+                            device const S *beta_raw [[buffer(2)]],
                             device const float *dt_bias [[buffer(3)]],
                             device const float *decay_scale [[buffer(4)]],
-                            device half *state [[buffer(5)]],
-                            device float *output [[buffer(6)]],
+                            device H *state [[buffer(5)]],
+                            device S *output [[buffer(6)]],
                             constant DeltaParams &params [[buffer(7)]],
                             uint2 group [[threadgroup_position_in_grid]],
                             uint thread_index [[thread_index_in_threadgroup]],
@@ -3640,15 +3655,15 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
     uint key_head = delta_key_head(head, params);
     ulong key_span = ulong(params.key_heads) * width;
     ulong channels = 2 * key_span + ulong(params.value_heads) * width;
-    device half *s = state + ulong(head) * width * width;
+    device H *s = state + ulong(head) * width * width;
 
-    // The state between tokens, held in half: the value each step's rounding leaves (below), so a token's float sums
-    // start from it as they started from `float(half(slots))`.
-    half held[DELTA_MAX_ROWS];
+    // The state between tokens, held as `H`: the value each step's rounding leaves (below), so a token's float sums
+    // start from it as they started from `float(H(slots))` (a float state rounds nothing).
+    H held[DELTA_MAX_ROWS];
     float slots[DELTA_MAX_ROWS];
     for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
         uint i = first_row + r;
-        held[r] = (active && r < rows_per_part && i < width) ? s[ulong(i) * width + column] : half(0.0f);
+        held[r] = (active && r < rows_per_part && i < width) ? s[ulong(i) * width + column] : H(0.0f);
     }
     // a block's rows copied in, `threads` apart: its key and query rows (DELTA_STAGE_TOKENS x 128 each), its columns'
     // values (DELTA_STAGE_TOKENS x columns_here) and, on the block's first threads, each token's decay and beta
@@ -3660,28 +3675,28 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
         for (uint at = thread_index; at < here * 64; at += threads) {
             uint t = at / 64;
             uint piece = at % 64;
-            device const float *row = mixed + ulong(block + t) * channels;
+            device const S *row = mixed + ulong(block + t) * channels;
             if (piece < 32) {
                 // the query's term `q[i] * query_scale`, the product every column's thread took, taken once
-                float4 query = float4(*(device const packed_float4 *)(row + ulong(key_head) * 128 + 4 * piece));
+                float4 query = delta_load4(row + ulong(key_head) * 128 + 4 * piece);
                 *(threadgroup float4 *)(q_staged + t * DELTA_STAGE_ROW + delta_staged(4 * piece)) =
                     query * params.query_scale;
             } else {
                 *(threadgroup float4 *)(k_staged + t * DELTA_STAGE_ROW + delta_staged(4 * (piece - 32))) =
-                    float4(*(device const packed_float4 *)(row + key_span + ulong(key_head) * 128 + 4 * (piece - 32)));
+                    delta_load4(row + key_span + ulong(key_head) * 128 + 4 * (piece - 32));
             }
         }
         uint value_pieces = columns_here / 4;
         for (uint at = thread_index; at < here * value_pieces; at += threads) {
             uint t = at / value_pieces;
             uint piece = at % value_pieces;
-            *(threadgroup float4 *)(v_staged + t * 128 + 4 * piece) = float4(*(device const packed_float4 *)(
-                mixed + ulong(block + t) * channels + 2 * key_span + ulong(head) * 128 + first_column + 4 * piece));
+            *(threadgroup float4 *)(v_staged + t * 128 + 4 * piece) = delta_load4(
+                mixed + ulong(block + t) * channels + 2 * key_span + ulong(head) * 128 + first_column + 4 * piece);
         }
         if (thread_index < here) {
             ulong gate_index = ulong(block + thread_index) * params.value_heads + head;
-            float gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
-            beta_staged[thread_index] = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
+            float gate = delta_softplus(float(alpha[gate_index]) + dt_bias[head]) * decay_scale[head];
+            beta_staged[thread_index] = 1.0f / (1.0f + exp(-float(beta_raw[gate_index])));
             decay_staged[thread_index] = exp(gate);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3733,12 +3748,12 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
                 // The state a single step leaves is the half the next step reads: round it here between the
                 // tokens of a call too, so a pass of several rows (a verify, a prefill chunk) is bit for bit
                 // the same number of single steps.
-                held[r] = half(slots[r]);
+                held[r] = H(slots[r]);
             }
             out += simd_shuffle_xor(out, 1);
             out += simd_shuffle_xor(out, 2);
             if (active && part == 0) {
-                output[(ulong(token) * params.value_heads + head) * width + column] = out;
+                output[(ulong(token) * params.value_heads + head) * width + column] = S(out);
             }
         }
     }
@@ -3749,6 +3764,20 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
         }
     }
 }
+
+#define GATED_DELTA_W128_INSTANCE(NAME, S, H)                                                        \
+    template [[host_name(NAME)]] kernel void gated_delta_w128_t<S, H>(                               \
+        device const S *mixed [[buffer(0)]], device const S *alpha [[buffer(1)]],                    \
+        device const S *beta_raw [[buffer(2)]], device const float *dt_bias [[buffer(3)]],           \
+        device const float *decay_scale [[buffer(4)]], device H *state [[buffer(5)]],                \
+        device S *output [[buffer(6)]], constant DeltaParams &params [[buffer(7)]],                  \
+        uint2 group [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]], \
+        uint2 threadgroup_size [[threads_per_threadgroup]]);
+GATED_DELTA_W128_INSTANCE("gated_delta_w128_h16", float, half)
+GATED_DELTA_W128_INSTANCE("gated_delta_w128_f32", float, float)
+// the bf16 road: the rows (query, key, value, the gates' inputs) and the output bf16, the state `f32` as oMLX keeps it
+// and every sum `f32`
+GATED_DELTA_W128_INSTANCE("gated_delta_w128_bf16", bfloat, float)
 
 // gated_delta_w128_h16_parts: `gated_delta_w128_h16`'s sums bit for bit with its rows' four parts on four SIMD groups
 // and a SIMD group's lanes on 32 adjacent columns (threadgroup (value head, 32-column block), 128 threads), so a row's
@@ -4101,5 +4130,19 @@ kernel void copy_f32(device const float4 *source [[buffer(0)]],
                      uint index [[thread_position_in_grid]]) {
     if (index < quads) {
         destination[index] = source[index];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// widen_bf16_f32: `count` bf16 values widened exactly to `f32` (the bf16 activation road's rows handed to an `f32`
+// reader: a DFlash tap, the head's row). One thread per value.
+// ---------------------------------------------------------------------------------------------
+
+kernel void widen_bf16_f32(device const bfloat *source [[buffer(0)]],
+                           device float *destination [[buffer(1)]],
+                           constant CountParams &params [[buffer(2)]],
+                           uint index [[thread_position_in_grid]]) {
+    if (index < params.count) {
+        destination[index] = float(source[index]);
     }
 }

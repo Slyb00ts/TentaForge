@@ -1071,6 +1071,10 @@ pub(crate) struct SeatPlan {
     pub(crate) pool_blocks: usize,
     /// The format the pool's key and value caches are cut in.
     pub(crate) cache: CacheKind,
+    /// **A recurrent state of heads of 128 kept in `f32`, not half** (the Metal Stream program's bf16 activation road,
+    /// ADR-0050 amendment of 2026-12-13: oMLX's state): every seat's record is cut, priced and stepped so; `false` keeps
+    /// the half state every other road holds.
+    pub(crate) recurrent_state_f32: bool,
     /// **`OneBudget(P)`**: the bytes of one budget over everything a request holds (ABI 50's
     /// `POOL_ONE_BUDGET`, [`pool_mode`]); `pool_blocks` is then the address range, not memory.
     /// `None` is every other pool kind's pool.
@@ -1238,6 +1242,7 @@ pub(crate) fn seat_plan(
         budget: (pool_mode(policy) == PoolMode::OneBudget).then_some(policy.pool_value),
         account_cap: 0,
         owner: 0,
+        recurrent_state_f32: false,
     })
 }
 
@@ -1417,15 +1422,17 @@ pub(crate) const fn hybrid_vector_elements(
 }
 
 /// **The recurrent buffers one seat's state is made of**: per recurrent layer its state (in half
-/// where the kernels keep it so, `recurrent_state_is_half`) and its convolution window, in bytes.
+/// where the kernels keep it so, `recurrent_state_is_half`, and `f32` under `state_f32`) and its convolution window, in
+/// bytes.
 /// The hybrid engine holds one resident set from the cut and cuts one set a seat at `acquire_seat`
 /// for every seat past the first that owns state (81,395,712 bytes a seat on the Qwen 3.8 27B).
 pub(crate) fn hybrid_seat_state_buffers(
     widths: &HybridWidths,
     recurrent_layers: u64,
+    state_f32: bool,
 ) -> Option<Vec<u64>> {
     let word = |elements: usize| u64::try_from(elements).ok()?.checked_mul(4);
-    let state_bytes = if recurrent_state_is_half(u32::try_from(widths.state).ok()?) {
+    let state_bytes = if !state_f32 && recurrent_state_is_half(u32::try_from(widths.state).ok()?) {
         u64::try_from(widths.state_elements())
             .ok()?
             .checked_mul(2)?
@@ -1485,7 +1492,7 @@ pub(crate) fn hybrid_verify_buffers(
             .ok()?
             .checked_mul(4)
     };
-    let mut buffers = hybrid_seat_state_buffers(widths, recurrent_layers)?;
+    let mut buffers = hybrid_seat_state_buffers(widths, recurrent_layers, false)?;
     for _ in 0..recurrent_layers {
         buffers.extend([
             rows(widths.channels())?,
@@ -1505,7 +1512,7 @@ pub(crate) fn hybrid_verify_buffers(
 pub fn one_budget_seat_record_buffers(shape: &ModelShapeRepr, verifies: bool) -> Option<Vec<u64>> {
     let (widths, attention_layers) = hybrid_widths_of(shape)?;
     let recurrent_layers = shape.layers.checked_sub(attention_layers)?;
-    let mut buffers = hybrid_seat_state_buffers(&widths, recurrent_layers)?;
+    let mut buffers = hybrid_seat_state_buffers(&widths, recurrent_layers, false)?;
     if verifies {
         buffers.extend(hybrid_verify_buffers(&widths, recurrent_layers)?);
     }
@@ -1542,7 +1549,7 @@ pub(crate) fn hybrid_engine_buffers(
     // **One resident set of recurrent buffers**: the engine cuts a seat's own state when the seat is
     // taken (`acquire_seat`, `crate::hybrid::HybridEngine::own_state`); the working set prices the
     // other seats' states apart ([`hybrid_seat_state_buffers`], [`working_set`]).
-    buffers.extend(hybrid_seat_state_buffers(widths, recurrent_layers)?);
+    buffers.extend(hybrid_seat_state_buffers(widths, recurrent_layers, false)?);
     buffers.push(word(hybrid_vector_elements(
         widths,
         usize::try_from(layers).ok()?,
@@ -1931,8 +1938,8 @@ fn working_set_and_parts_of(
             .layers
             .checked_sub(*attention_layers)
             .ok_or_else(past_sixty_four)?;
-        let states =
-            hybrid_seat_state_buffers(widths, recurrent_layers).ok_or_else(past_sixty_four)?;
+        let states = hybrid_seat_state_buffers(widths, recurrent_layers, false)
+            .ok_or_else(past_sixty_four)?;
         // **Every seat that verifies keeps a checkpoint of its own** (`hybrid_verify_buffers`), the
         // first included, priced as a slope a seat as AMD prices its verify shadows: the bytes are
         // held from a seat's first verify until it is retired.

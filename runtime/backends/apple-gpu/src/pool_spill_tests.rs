@@ -112,6 +112,7 @@ fn host_sealed(device: &MetalDevice, pool_blocks: usize, slots: u64, sealed: boo
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         },
     )
     .expect("a pool");
@@ -732,6 +733,7 @@ fn budgeted(device: &MetalDevice, p: u64, record: u64, slots: u64) -> OneLayer {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         },
     )
     .expect("a pool");

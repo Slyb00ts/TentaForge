@@ -825,6 +825,7 @@ impl SeatPool {
             budget: _,
             account_cap,
             owner,
+            recurrent_state_f32: _,
         } = plan;
         let block = CACHE_BLOCK_POSITIONS as usize;
         let window = window.div_ceil(block).max(1) * block;
@@ -3763,6 +3764,7 @@ mod tests {
                     budget: None,
                     account_cap: 0,
                     owner: 0,
+                    recurrent_state_f32: false,
                 },
             )
             .expect("a pool");
@@ -3831,6 +3833,7 @@ mod tests {
                 budget: Some(p),
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
         )
         .expect("a pool");
@@ -3902,6 +3905,7 @@ mod tests {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
             Some((&lanes, word)),
         )
@@ -3998,6 +4002,7 @@ mod tests {
             budget: Some(p),
             account_cap: 32 * MIB,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
         // the first cut is sized within the cap, not within `P`
@@ -4066,6 +4071,7 @@ mod tests {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let pool = || {
             let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
@@ -4163,6 +4169,7 @@ mod tests {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
         pool.start_lazy(256, 2).expect("256 blocks cut");
@@ -4233,6 +4240,7 @@ mod tests {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
         pool.start_lazy(256, 2).expect("256 blocks cut");
@@ -4299,6 +4307,7 @@ mod tests {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
         pool.start_lazy(256, 2).expect("256 blocks cut");
@@ -4364,6 +4373,7 @@ mod tests {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let pool = || {
             let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
@@ -4461,6 +4471,7 @@ mod tests {
             budget: Some(p),
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         };
         let pool = |blocks: usize| {
             let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
@@ -4547,6 +4558,7 @@ mod tests {
             budget: Some(64 << 20),
             account_cap: 0,
             owner,
+            recurrent_state_f32: false,
         };
         let ledger = DeviceLedger::new();
         let mut owned = SeatPool::new(&device, 1024, 128, plan(41, 16_384, 2048)).expect("a pool");
@@ -4609,6 +4621,7 @@ mod tests {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
         )
         .expect("a pool");
@@ -4667,6 +4680,7 @@ mod tests {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
         )
         .expect("a pool");
@@ -4753,6 +4767,7 @@ mod tests {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
         )
         .expect("a pool");
@@ -4820,6 +4835,7 @@ mod tests {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
         )
         .expect("a pool");
@@ -4875,6 +4891,7 @@ mod tests {
                 budget: Some(256 << 20),
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
         )
         .expect("a pool");

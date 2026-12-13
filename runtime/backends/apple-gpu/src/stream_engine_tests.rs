@@ -35,7 +35,7 @@ const SEAT_WINDOW: usize = 1_024;
 /// The decode steps after each prompt.
 const DECODES: usize = 8;
 
-/// The prompt pass's width: the prompt runs as a pass of 32 rows (the prefill product) and a shorter one.
+/// The layer-by-layer check's cut of its prompt: a pass of 32 rows beside a shorter one.
 const PROMPT_PASS: usize = 32;
 
 /// The prompt: a sentence to continue.
@@ -379,16 +379,51 @@ fn key(seat: usize, token: u32, position: usize) -> tenta_device::plugin::repr::
     }
 }
 
+/// **oMLX's own distance from the oracle** at each of the oracle test's steps (KL, worst |d|): mlx-vlm's bf16 model on the
+/// same weights, teacher-forced on the bf16 road's greedy picks of the served prompt (the ADR-0050 amendment of
+/// 2026-12-13, its table).
+const OMLX_BOUNDS: [(f64, f32); 8] = [
+    (0.02146, 1.473),
+    (0.00253, 2.492),
+    (0.01211, 1.514),
+    (0.04654, 1.824),
+    (0.05717, 1.721),
+    (0.03482, 1.991),
+    (0.04052, 2.153),
+    (0.03454, 1.539),
+];
+
+/// **How far under the oracle's top a pick may stand** (logits): the bf16 road moves a pair by up to a quarter logit, as
+/// oMLX's does (the ADR-0050 amendment of 2026-12-13).
+const FLIP_MARGIN: f32 = 0.25;
+
 /// **Qwen4-35B-A3B on the Metal Stream program answers the oracle's greedy tokens, a decode row's bits alone and in a
-/// batch of seats, and a coherent continuation.** Its rule is AMD's for the model
+/// batch of seats, and a coherent continuation** (the served default road). Its rule is AMD's for the model
 /// (`tenta-backend-amd`'s `plugin::qwen4_card_tests::qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight`:
-/// rows of numbers, a row's bits its own alone and in a batch), and every pick the oracle's argmax. The lone order's
-/// rows and the batch order's hold this device class's golden digests, each road its own file
+/// rows of numbers, a row's bits its own alone and in a batch, every pick the oracle's argmax). The lone order's rows and
+/// the batch order's hold this device class's golden digests, each road its own file
 /// (`evidence/TF-P02-140/qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`, `qwen4-35b-a3b-digests-apple-<class>.txt`).
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
-#[allow(clippy::too_many_lines)]
 fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
+    oracle_road(false);
+}
+
+/// **The bf16 activation road against oMLX's own bar** (`--prompt-precision bf16`, the ADR-0050 amendment of 2026-12-13):
+/// the same seats on the road, its rows of numbers and its bits alone and in a batch, and at every step against the
+/// oracle a KL and a worst |d| no larger than oMLX's own on the same weights and the same context (`OMLX_BOUNDS`), a pick
+/// off the oracle's argmax only within `FLIP_MARGIN` of its top. The road becomes the default once this holds; on
+/// 2026-12-13 it fails at steps 5 (worst |d| 2.310 against 1.991) and 6 (a flip 0.258 logit under the top).
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_bf16_road_holds_omlxs_bar() {
+    oracle_road(true);
+}
+
+/// [`qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program`] on the default road or, under `bf16`, on the bf16
+/// activation road (its `f32` recurrent state and oMLX's bar; no golden is kept for it until it is the default).
+#[allow(clippy::too_many_lines)]
+fn oracle_road(bf16: bool) {
     let opened = open!();
     let device = &opened.device;
     let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
@@ -400,7 +435,6 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     }
     let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
     let prompt = tokenizer.encode(TEXT);
-    assert!(prompt.len() > PROMPT_PASS, "{} prompt tokens", prompt.len());
     let landed = land(device, &directory);
     let vocabulary = landed.metadata.shape.vocabulary;
     let before_the_engine = device.device_allocated_bytes();
@@ -417,6 +451,7 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: bf16,
         },
         None,
     )
@@ -425,7 +460,9 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     // the window): the engine's kept scratch is the priced part, page for page, and no pass grows it
     let chunk = crate::placement::METAL_PROMPT_PASS;
     engine.cut_pass_scratch(device, chunk).expect("the cut");
-    let program = crate::stream_program::stream_program_plan(&landed.metadata).expect("the plan");
+    let program = crate::stream_program::stream_program_plan(&landed.metadata)
+        .and_then(|program| program.with_recurrent_state(bf16))
+        .expect("the plan");
     let shape = crate::placement::shape_repr(&landed.metadata.shape);
     let page = crate::ffi::page_bytes() as u64;
     let held = crate::stream_program::stream_held(
@@ -489,11 +526,14 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     let (a, b, c, d) = (seats[0], seats[1], seats[2], seats[3]);
     // the served default (plan role 23): a pass of one decode row runs its MLX affine products in its own order
     engine.set_lone_decode_row(true);
-    // seat a: the prompt in passes of PROMPT_PASS, then DECODES greedy steps, each its own pass
+    // seat a: the prompt as the server runs it (chunks of the load's prompt pass, each marked a prompt chunk's, so the
+    // whole prompt takes the prompt road: its routed tiles and, by default, the bf16 activations), then DECODES greedy
+    // steps, each its own pass
     let started = std::time::Instant::now();
     let mut held = 0_usize;
     let mut answers = None;
-    for pass in prompt.chunks(PROMPT_PASS) {
+    engine.set_prompt_rows(true);
+    for pass in prompt.chunks(crate::placement::METAL_PROMPT_PASS as usize) {
         let keys: Vec<_> = pass
             .iter()
             .enumerate()
@@ -508,6 +548,7 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
         side.commit(histories);
         held += pass.len();
     }
+    engine.set_prompt_rows(false);
     let prompt_seconds = started.elapsed().as_secs_f64();
     let first_row = answers.expect("answers").rows;
     assert_eq!(first_row.len(), vocabulary);
@@ -571,9 +612,10 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     // **A decode row alone and in a batch**: seats b, c and d take the prompt alone (the same passes as a); c's first
     // decode row runs alone in its own order, as a's did (role 23); d's runs alone under `--decode-precision exact` and
     // b's beside another seat's row, and those two rows' bits are equal.
+    engine.set_prompt_rows(true);
     for &seat in &[b, c, d] {
         let mut at = 0_usize;
-        for pass in prompt.chunks(PROMPT_PASS) {
+        for pass in prompt.chunks(crate::placement::METAL_PROMPT_PASS as usize) {
             let keys: Vec<_> = pass
                 .iter()
                 .enumerate()
@@ -587,6 +629,7 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
             at += pass.len();
         }
     }
+    engine.set_prompt_rows(false);
     let token = generated[0];
     let at = prompt.len();
     let histories = staged(&mut side, &mut engine, &[key(c, token, at)]);
@@ -657,9 +700,11 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     })
     .expect("the oracle")
     .remove(0);
-    // **The rule**, AMD's for this model (`plugin::qwen4_card_tests::qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight`):
-    // every row is a row of numbers and a row's bits are its own alone and in a batch (both held above); and, against the
-    // oracle, every greedy pick is the oracle's argmax, no tie allowed. The KL is printed, never a bar.
+    // **The rule**: every row is a row of numbers and a row's bits are its own alone and in a batch (both held above);
+    // against the oracle, on the default road every greedy pick is the oracle's argmax, no tie allowed (the KL printed,
+    // never a bar), and on the bf16 road (the ADR-0050 amendment of 2026-12-13) each step's KL and worst |d| are no larger
+    // than oMLX's own on the same weights and the same context (`OMLX_BOUNDS`), and a greedy pick may differ from the
+    // oracle's argmax only where the oracle puts it within `FLIP_MARGIN` logits of its own top.
     let log_softmax = |row: &[f32]| -> Vec<f64> {
         let peak = row
             .iter()
@@ -691,9 +736,22 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
         eprintln!(
             "step {step}: engine {picked} oracle {oracle_pick}, worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
         );
-        assert_eq!(
-            *picked, oracle_pick as u32,
-            "step {step}: the engine's pick is the oracle's"
+        if !bf16 {
+            assert_eq!(
+                *picked, oracle_pick as u32,
+                "step {step}: the engine's pick is the oracle's"
+            );
+            continue;
+        }
+        let (omlx_kl, omlx_worst) = OMLX_BOUNDS[step];
+        assert!(
+            kl <= omlx_kl && worst <= omlx_worst,
+            "step {step}: KL {kl:.5} and worst |d| {worst:.4} pass oMLX's own {omlx_kl:.5} and {omlx_worst:.4}"
+        );
+        let flip = want[oracle_pick] - want[*picked as usize];
+        assert!(
+            flip < FLIP_MARGIN,
+            "step {step}: the engine's pick {picked} stands {flip:.4} logits under the oracle's {oracle_pick}"
         );
     }
     // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
@@ -702,6 +760,9 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     // `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the rows of the batch's order (d's decode row alone under
     // `--decode-precision exact`, and a and b in one pass) against `qwen4-35b-a3b-digests-apple-<class>.txt` (a's row
     // there reads the history its lone steps wrote, so it moves with the lone order; d's never does)
+    if bf16 {
+        return;
+    }
     let class = crate::capability::opened_device_class().expect("a device with matrix units");
     let mut lone_lines = Vec::new();
     for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {
@@ -812,6 +873,7 @@ fn qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer() {
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: true,
         },
         None,
     )
@@ -976,6 +1038,8 @@ fn road_seat(
             budget: None,
             account_cap: 0,
             owner: 0,
+            // the served road's state: `f32` on the bf16 road, half on the exact one (`LoadPrecision::stream_state_f32`)
+            recurrent_state_f32: matches!(operands, crate::kernels::ExpertOperands::Bf16),
         },
         None,
     )
@@ -1631,6 +1695,7 @@ fn qwen4_35b_a3b_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         },
         None,
     )
@@ -1891,6 +1956,7 @@ fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
             None,
         )
@@ -1984,6 +2050,152 @@ fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
     }
 }
 
+/// **Every prompt row takes one numerical road whatever its pass's width, its tail's length or a prefix before it** (the
+/// default road and the bf16 activation road, ADR-0050 amendment of 2026-12-13, each on its own): prompts of 256 and 512 tokens plus tails of 1, 17 and 31 rows
+/// (each tail under the matrix units' 32-row floor) are written in passes of 512, in passes of 256, and as 256 rows then
+/// the rest in one pass (the passes a prefix hit at 256 leaves), each marked a prompt chunk's as the server marks it, each
+/// on its own engine. The last prompt row and the next four greedy decode rows are the same bits on every road.
+/// Mutation: the bf16 road taken only by a pass of 32 rows or more (the floor the review's H2 found) fails it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_a_prompts_rows_take_one_road_at_any_pass_width -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_a_prompts_rows_take_one_road_at_any_pass_width() {
+    const DECODES: usize = 4;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    // the passes of a road: `first` rows, then passes of `pass` rows to the prompt's end
+    let cut = |length: usize, first: usize, pass: usize| -> Vec<usize> {
+        let mut passes = vec![first.min(length)];
+        let mut at = passes[0];
+        while at < length {
+            passes.push(pass.min(length - at));
+            at += passes[passes.len() - 1];
+        }
+        passes
+    };
+    for (bf16, base) in [false, true]
+        .into_iter()
+        .flat_map(|bf16| [256_usize, 512].map(|base| (bf16, base)))
+    {
+        for tail in [1_usize, 17, 31] {
+            let length = base + tail;
+            let prompt: Vec<u32> = tokenizer
+                .encode(TEXT)
+                .into_iter()
+                .cycle()
+                .take(length)
+                .collect();
+            let mut roads: Vec<(&str, Vec<usize>)> = vec![
+                ("passes of 512", cut(length, 512, 512)),
+                ("passes of 256", cut(length, 256, 256)),
+            ];
+            if length - 256 <= 512 {
+                roads.push(("256 then the rest", cut(length, 256, 512)));
+            }
+            let mut answers: Vec<(&str, Vec<Vec<u32>>)> = Vec::new();
+            for (label, passes) in roads {
+                let mut engine = HybridEngine::new(
+                    device,
+                    &landed.metadata,
+                    &landed.constants,
+                    0,
+                    SeatPlan {
+                        seats: 1,
+                        window: length + 512,
+                        pool_blocks: (length + 512)
+                            / crate::placement::METAL_BLOCK_POSITIONS as usize,
+                        cache: CacheKind::Half,
+                        budget: None,
+                        account_cap: 0,
+                        owner: 0,
+                        recurrent_state_f32: bf16,
+                    },
+                    None,
+                )
+                .expect("the engine");
+                engine.set_lone_decode_row(true);
+                engine.set_expert_operands(RATE_OPERANDS);
+                engine
+                    .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+                    .expect("the cut");
+                engine.touch_arena(device, &arena).expect("the arena bound");
+                let seat = engine
+                    .acquire(device)
+                    .expect("acquired")
+                    .expect("a free seat");
+                engine
+                    .reserve(device, seat, length + 256)
+                    .expect("the promise");
+                let mut held = 0_usize;
+                let mut rows = Vec::new();
+                let mut token = 0_u32;
+                for pass in &passes {
+                    let tokens = &prompt[held..held + pass];
+                    let keys: Vec<_> = tokens
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, token)| key(seat, *token, held + offset))
+                        .collect();
+                    let histories = staged(&mut side, &mut engine, &keys);
+                    engine.set_prompt_rows(true);
+                    let answer = engine
+                        .step_from(device, &arena, seat, held, tokens, *pass, Pick::Logits)
+                        .expect("a prompt pass");
+                    engine.set_prompt_rows(false);
+                    side.commit(histories);
+                    held += pass;
+                    if held == length {
+                        token = argmax(&answer.rows) as u32;
+                        rows.push(bits(&answer.rows));
+                    }
+                }
+                for _ in 0..DECODES {
+                    let histories = staged(&mut side, &mut engine, &[key(seat, token, held)]);
+                    let answer = engine
+                        .step_batch(device, &arena, &[(seat, held, token)], &[Pick::Logits])
+                        .expect("a decode step");
+                    side.commit(histories);
+                    token = argmax(&answer.rows) as u32;
+                    rows.push(bits(&answer.rows));
+                    held += 1;
+                }
+                eprintln!(
+                    "bf16 road {bf16}, {length} tokens, {label} {passes:?}: last token {token}"
+                );
+                answers.push((label, rows));
+                drop(engine);
+            }
+            let (first, reference) = &answers[0];
+            for (label, rows) in &answers[1..] {
+                for (index, (row, expected)) in rows.iter().zip(reference).enumerate() {
+                    assert!(
+                        row == expected,
+                        "bf16 road {bf16}, {length} tokens: {label}'s row {index} (0 the last prompt row) differs from {first}'s"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// **Qwen4-35B-A3B's decode rows past the indexer's budget are their own bits alone and in batches of 2 and 8**: eight
 /// seats each take a distinct prompt of code ([`code_text`], 2,300 to 2,930 tokens, past the 2,048 positions the
 /// indexer selects, so every decode row attends its selection through `stream_masked_attention_f16`), written in the
@@ -2046,6 +2258,7 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
                 budget: None,
                 account_cap: 0,
                 owner: 0,
+                recurrent_state_f32: false,
             },
             None,
         )
@@ -2165,6 +2378,7 @@ fn wide_engine(
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         },
         None,
     )
@@ -3181,6 +3395,7 @@ fn verify_engine(
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         },
         None,
     )
@@ -4073,6 +4288,7 @@ fn prefilled_engine(
             budget: None,
             account_cap: 0,
             owner: 0,
+            recurrent_state_f32: false,
         },
         None,
     )

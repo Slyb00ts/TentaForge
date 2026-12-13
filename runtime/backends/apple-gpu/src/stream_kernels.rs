@@ -46,7 +46,23 @@ use crate::kernels::ByHeader;
 const SIMD_WIDTH: usize = 32;
 
 /// **The compiled kernels.**
+/// [`StreamKernels`]'s bf16 road (its `bf16` field).
+struct StreamBf16 {
+    norm: MetalPipeline,
+    write_norm: MetalPipeline,
+    mix_scalars: MetalPipeline,
+    route_logits_prompt: MetalPipeline,
+    combine: MetalPipeline,
+    norm_gate: MetalPipeline,
+    qsa_prep: MetalPipeline,
+    qsa_ring: MetalPipeline,
+    ngram_gate: MetalPipeline,
+    ngram_conv: MetalPipeline,
+}
+
 pub(crate) struct StreamKernels {
+    /// The bf16 activation road's kernels (ADR-0050 amendment of 2026-12-13): each its `f32` stem over bf16 rows.
+    bf16: StreamBf16,
     norm: MetalPipeline,
     norm_half: MetalPipeline,
     write_norm: MetalPipeline,
@@ -453,6 +469,18 @@ impl StreamKernels {
         let lone_route_gate_up = lone_routed("route_gate_up")?.written_for(LONE_ROUTED_THREADS);
         let lone_down_combine = lone_routed("down_combine")?;
         Ok(Self {
+            bf16: StreamBf16 {
+                norm: pipeline("stream_norm_bf16")?,
+                write_norm: pipeline("stream_write_norm_bf16")?,
+                mix_scalars: pipeline("stream_mix_scalars_bf16")?,
+                route_logits_prompt: pipeline("stream_route_logits_prompt_bf16")?,
+                combine: pipeline("stream_combine_bf16")?,
+                norm_gate: pipeline("stream_norm_gate_bf16")?,
+                qsa_prep: pipeline("stream_qsa_prep_bf16")?,
+                qsa_ring: pipeline("stream_qsa_ring_bf16")?,
+                ngram_gate: pipeline("stream_ngram_gate_bf16")?,
+                ngram_conv: pipeline("stream_ngram_conv_bf16")?,
+            },
             norm: pipeline("stream_norm_f32")?,
             norm_half: pipeline("stream_norm_f16")?,
             write_norm: pipeline("stream_write_norm_f32")?,
@@ -983,6 +1011,419 @@ impl StreamKernels {
             ],
             [shape.hidden() / READ_BRANCH_COLUMNS, 1, 1],
             [fixed_threads(pipeline, READ_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// **The bf16 activation road's stream kernels** (ADR-0050 amendment of 2026-12-13): each the dispatch of its `f32`
+    /// stem over bf16 rows (a bf16 buffer half the `f32` bytes), every sum `f32`.
+    ///
+    /// [`Self::stream_norm`] of the bf16 stream into bf16 rows (`stream_norm_bf16`).
+    pub(crate) fn stream_norm_bf16<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        stream: impl KernelInput<'a>,
+        gain: impl KernelInput<'a>,
+        normed: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("stream", stream.byte_len(), shape.stream_bytes() / 2)?;
+        at_least("gain", gain.byte_len(), shape.gain_bytes())?;
+        at_least("normed", normed.byte_len(), shape.stream_bytes() / 2)?;
+        let pipeline = &self.bf16.norm;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                stream.bind(),
+                gain.bind(),
+                normed.bind(),
+                MetalBinding::Inline(shape.norm_words()),
+            ],
+            shape.norm_groups(),
+            [fixed_threads(pipeline, STREAM_NORM_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// [`Self::stream_write_norm`] on the bf16 road (`stream_write_norm_bf16`): the bf16 block output into the bf16
+    /// stream, each sum rounded once where it is stored, then the stored stream normed into bf16 rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_write_norm_bf16<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        stream: impl KernelOutput<'a>,
+        output: impl KernelInput<'a>,
+        scalars: impl KernelInput<'a>,
+        gain: impl KernelInput<'a>,
+        normed: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("stream", stream.byte_len(), shape.stream_bytes() / 2)?;
+        at_least("output", output.byte_len(), shape.hidden_bytes() / 2)?;
+        at_least("scalars", scalars.byte_len(), shape.write_scalar_bytes())?;
+        at_least("gain", gain.byte_len(), shape.gain_bytes())?;
+        at_least("normed", normed.byte_len(), shape.stream_bytes() / 2)?;
+        let pipeline = &self.bf16.write_norm;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                stream.bind(),
+                output.bind(),
+                scalars.bind(),
+                gain.bind(),
+                normed.bind(),
+                MetalBinding::Inline(shape.norm_words()),
+            ],
+            shape.norm_groups(),
+            [fixed_threads(pipeline, STREAM_NORM_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// [`Self::stream_mix_scalars`] on the bf16 road (`stream_mix_scalars_bf16`): the `[down | inject]` product's bf16
+    /// rows in, the activations bf16, the write scalars `f32`.
+    pub(crate) fn stream_mix_scalars_bf16<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        di: impl KernelInput<'a>,
+        low: impl KernelOutput<'a>,
+        scalars: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("di", di.byte_len(), shape.di_bytes() / 2)?;
+        at_least("low", low.byte_len(), shape.low_bytes() / 2)?;
+        at_least("scalars", scalars.byte_len(), shape.scalar_bytes())?;
+        let pipeline = &self.bf16.mix_scalars;
+        let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                di.bind(),
+                low.bind(),
+                scalars.bind(),
+                MetalBinding::Inline(shape.mix_scalars_words()),
+            ],
+            [
+                (shape.rows() * (shape.rank() + shape.injects())).div_ceil(threads),
+                1,
+                1,
+            ],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// A prompt chunk's [`Self::route_logits`] over the bf16 block input (`stream_route_logits_prompt_bf16`), the
+    /// logits `f32`.
+    pub(crate) fn route_logits_prompt_bf16<'a>(
+        &'a self,
+        shape: RoutedShape,
+        input: impl KernelInput<'a>,
+        router: impl KernelInput<'a>,
+        shared_gate: impl KernelInput<'a>,
+        logits: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_route_logits_prompt_bf16";
+        at_least("input", input.byte_len(), shape.hidden_bytes() / 2)?;
+        at_least("router", router.byte_len(), shape.router_bytes())?;
+        at_least("shared_gate", shared_gate.byte_len(), shape.hidden() * 4)?;
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        if !shape.hidden().is_multiple_of(ROUTE_TILE) {
+            return Err(MetalError::InvalidShape {
+                kernel: k,
+                reason: format!(
+                    "a hidden size of {} is not whole {ROUTE_TILE}-column stages",
+                    shape.hidden()
+                ),
+            });
+        }
+        let pipeline = &self.bf16.route_logits_prompt;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                input.bind(),
+                router.bind(),
+                shared_gate.bind(),
+                logits.bind(),
+                MetalBinding::Inline(shape.route_words()),
+                MetalBinding::Inline(crate::stream_shape::words(&[u32::try_from(shape.rows())
+                    .map_err(|_| {
+                    MetalError::InvalidShape {
+                        kernel: k,
+                        reason: "rows past 32 bits".to_owned(),
+                    }
+                })?])),
+            ],
+            shape.route_logit_tiles(),
+            [fixed_threads(pipeline, ROUTE_TILE_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// [`Self::combine`] on the bf16 road (`stream_combine_bf16`): the shared expert's rows and the block output bf16.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn combine_bf16<'a>(
+        &'a self,
+        shape: RoutedShape,
+        outputs: impl KernelInput<'a>,
+        slot_of: impl KernelInput<'a>,
+        weights: impl KernelInput<'a>,
+        shared: impl KernelInput<'a>,
+        gates: impl KernelInput<'a>,
+        combined: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("outputs", outputs.byte_len(), shape.output_bytes())?;
+        at_least("slot_of", slot_of.byte_len(), shape.slot_bytes())?;
+        at_least("weights", weights.byte_len(), shape.slot_bytes())?;
+        at_least("shared", shared.byte_len(), shape.hidden_bytes() / 2)?;
+        at_least("gates", gates.byte_len(), shape.gate_bytes())?;
+        at_least("combined", combined.byte_len(), shape.hidden_bytes() / 2)?;
+        let pipeline = &self.bf16.combine;
+        let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                outputs.bind(),
+                slot_of.bind(),
+                weights.bind(),
+                shared.bind(),
+                gates.bind(),
+                combined.bind(),
+                MetalBinding::Inline(shape.combine_words()),
+            ],
+            [(shape.rows() * shape.hidden()).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::norm_gate`] on the bf16 road (`stream_norm_gate_bf16`): the delta rule's rows, the gates and the gated
+    /// rows bf16.
+    pub(crate) fn norm_gate_bf16<'a>(
+        &'a self,
+        norm: crate::shape::RmsNormShape,
+        gated: crate::shape::GateShape,
+        (input, weight, gate): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if gated.gate_stride() != gated.width()
+            || norm.input_stride() != norm.columns()
+            || u64::from(norm.rows()) * u64::from(norm.columns())
+                != u64::from(gated.rows()) * u64::from(gated.width())
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_norm_gate_bf16",
+                reason: format!("{norm:?} beside {gated:?}: the gate is not at the values' places"),
+            });
+        }
+        at_least("input", input.byte_len(), norm.input_bytes() / 2)?;
+        at_least("weight", weight.byte_len(), norm.weight_bytes())?;
+        at_least("gate", gate.byte_len(), gated.gate_bytes() / 2)?;
+        at_least("output", output.byte_len(), norm.matrix_bytes() / 2)?;
+        let pipeline = &self.bf16.norm_gate;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                input.bind(),
+                weight.bind(),
+                gate.bind(),
+                output.bind(),
+                MetalBinding::Inline(crate::stream_shape::words(&[
+                    norm.columns(),
+                    norm.epsilon().to_bits(),
+                    norm.input_stride(),
+                ])),
+            ],
+            [norm.rows() as usize, 1, 1],
+            [
+                fixed_threads(pipeline, crate::kernels::RMS_NORM_THREADS)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// [`Self::qsa_prep`] over the bf16 road's projected index rows (`stream_qsa_prep_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_prep_bf16<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        projected: impl KernelInput<'a>,
+        turns: impl KernelInput<'a>,
+        [query_gain, key_gain]: [impl KernelInput<'a>; 2],
+        ring: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        queries: impl KernelOutput<'a>,
+        index_keys: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_qsa_prep_bf16";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        let count = rows.rows();
+        at_least(
+            "projected",
+            projected.byte_len(),
+            count * shape.projected_stride() * 2,
+        )?;
+        at_least("turns", turns.byte_len(), count * QSA_TURNS * 4)?;
+        at_least("query_gain", query_gain.byte_len(), INDEX_WIDTH * 4)?;
+        at_least("key_gain", key_gain.byte_len(), INDEX_WIDTH * 4)?;
+        at_least(
+            "ring",
+            ring.byte_len(),
+            rows.records() * shape.ring_stride() * 4,
+        )?;
+        at_least(
+            "queries",
+            queries.byte_len(),
+            count * INDEX_HEADS * INDEX_WIDTH * 4,
+        )?;
+        rows.hold_table(
+            k,
+            table.host_bytes(),
+            index_keys.byte_len() / QSA_LANE_BLOCK_BYTES,
+        )?;
+        let pipeline = &self.bf16.qsa_prep;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                projected.bind(),
+                rows_buffer.bind(),
+                turns.bind(),
+                query_gain.bind(),
+                key_gain.bind(),
+                ring.bind(),
+                table.bind(),
+                queries.bind(),
+                index_keys.bind(),
+                MetalBinding::Inline(shape.prep_words(rows)),
+            ],
+            [count, 1, 1],
+            [fixed_threads(pipeline, QSA_PREP_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// [`Self::qsa_ring`] over the bf16 road's projected index rows (`stream_qsa_ring_bf16`).
+    pub(crate) fn qsa_ring_bf16<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        projected: impl KernelInput<'a>,
+        ring: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        held_rows("stream_qsa_ring_bf16", rows, rows_buffer.host_bytes())?;
+        at_least(
+            "projected",
+            projected.byte_len(),
+            rows.rows() * shape.projected_stride() * 2,
+        )?;
+        at_least(
+            "ring",
+            ring.byte_len(),
+            rows.records() * shape.ring_stride() * 4,
+        )?;
+        let pipeline = &self.bf16.qsa_ring;
+        let (groups, threads) = element_groups(pipeline, rows.rows() * INDEX_WIDTH);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                projected.bind(),
+                rows_buffer.bind(),
+                ring.bind(),
+                MetalBinding::Inline(shape.ring_words(rows)),
+            ],
+            groups,
+            threads,
+        ))
+    }
+
+    /// [`Self::ngram_gate`] on the bf16 road (`stream_ngram_gate_bf16`): the stream and the key and value products'
+    /// rows bf16, the gated and normed rows (the history's) `f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ngram_gate_bf16<'a>(
+        &'a self,
+        shape: NgramShape,
+        rows: &StreamRows,
+        stream: impl KernelInput<'a>,
+        keys: impl KernelInput<'a>,
+        values: impl KernelInput<'a>,
+        [key_gain, query_gain, conv_gain]: [impl KernelInput<'a>; 3],
+        gated: impl KernelOutput<'a>,
+        normed: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let count = rows.rows();
+        let width = shape.width();
+        at_least("stream", stream.byte_len(), count * width * 2)?;
+        at_least("keys", keys.byte_len(), count * shape.key_stride() * 2)?;
+        at_least(
+            "values",
+            values.byte_len(),
+            count * shape.value_stride() * 2,
+        )?;
+        for (argument, gain) in [
+            ("key_gain", key_gain.byte_len()),
+            ("query_gain", query_gain.byte_len()),
+            ("conv_gain", conv_gain.byte_len()),
+        ] {
+            at_least(argument, gain, width * 4)?;
+        }
+        at_least("gated", gated.byte_len(), count * width * 4)?;
+        at_least("normed", normed.byte_len(), count * width * 4)?;
+        let pipeline = &self.bf16.ngram_gate;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                stream.bind(),
+                keys.bind(),
+                values.bind(),
+                key_gain.bind(),
+                query_gain.bind(),
+                conv_gain.bind(),
+                gated.bind(),
+                normed.bind(),
+                MetalBinding::Inline(shape.gate_words()),
+            ],
+            [shape.branches(), count, 1],
+            [fixed_threads(pipeline, STREAM_NORM_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// [`Self::ngram_conv`] into the bf16 stream (`stream_ngram_conv_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ngram_conv_bf16<'a>(
+        &'a self,
+        shape: NgramShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        gated: impl KernelInput<'a>,
+        history: impl KernelInput<'a>,
+        conv: impl KernelInput<'a>,
+        stream: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        held_rows("stream_ngram_conv_bf16", rows, rows_buffer.host_bytes())?;
+        let (count, width) = (rows.rows(), shape.width());
+        at_least("normed", normed.byte_len(), count * width * 4)?;
+        at_least("gated", gated.byte_len(), count * width * 4)?;
+        at_least(
+            "history",
+            history.byte_len(),
+            rows.records() * shape.history_stride() * 4,
+        )?;
+        at_least("conv", conv.byte_len(), width * shape.taps() * 4)?;
+        at_least("stream", stream.byte_len(), count * width * 2)?;
+        let pipeline = &self.bf16.ngram_conv;
+        let (groups, threads) = element_groups(pipeline, count * width);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                normed.bind(),
+                gated.bind(),
+                history.bind(),
+                conv.bind(),
+                rows_buffer.bind(),
+                stream.bind(),
+                MetalBinding::Inline(shape.conv_words(rows)),
+            ],
+            groups,
+            threads,
         ))
     }
 

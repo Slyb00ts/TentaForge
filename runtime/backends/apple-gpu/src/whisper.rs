@@ -744,6 +744,7 @@ pub(crate) fn speech_seat_plan(seats: usize, window: usize) -> crate::placement:
         budget: None,
         account_cap: 0,
         owner: 0,
+        recurrent_state_f32: false,
     }
 }
 

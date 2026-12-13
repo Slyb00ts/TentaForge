@@ -837,6 +837,18 @@ fn expert_prompt_pipeline<'a>(
 }
 
 /// The matrix-unit pipelines of [`MPP_SOURCE`].
+/// [`KernelSet`]'s bf16 activation road (its `bf16` field).
+struct Bf16Pipelines {
+    rms_norm_f32: MetalPipeline,
+    gated_silu: MetalPipeline,
+    sigmoid_gate: MetalPipeline,
+    gdn_prework: MetalPipeline,
+    gated_delta_w128: MetalPipeline,
+    kv_append_paged_f16: MetalPipeline,
+    affine_rows: MetalPipeline,
+    widen_f32: MetalPipeline,
+}
+
 struct MppKernels {
     chunk: Vec<ChunkPipelines>,
     chunk_combine: MetalPipeline,
@@ -928,6 +940,12 @@ struct MppKernels {
     /// The same over the stream, its norm's gain and inverses (`nax_affine_mix_read_stream_t`,
     /// [`KernelSet::gemm_affine_mix_read_stream`]).
     nax_affine_mix_read_stream: ByHeader,
+    /// The bf16 activation road's prompt product (`nax_affine_gemm_bf16_*`, `nax_affine_gemm_one_bf16_*`: bf16
+    /// operand, bf16 output, [`KernelSet::gemm_affine_bf16`]) and its fused read (`nax_affine_mix_read_bf16_*`,
+    /// [`KernelSet::gemm_affine_mix_read_bf16`]), laid out as their exact twins.
+    nax_affine_gemm_bf16: ByHeader,
+    nax_affine_gemm_one_bf16: ByHeader,
+    nax_affine_mix_read_bf16: ByHeader,
     /// A prompt chunk's grouped MLX affine expert products of the Stream program (`nax_expert_*_affine_prompt_*`), one
     /// pipeline a width and group in `crate::stream_shape::affine_expert_index`'s order.
     nax_expert_gate_up_prompt: ByHeader,
@@ -975,6 +993,9 @@ pub struct KernelSet {
     mpp: Option<MppKernels>,
     fill_u32: MetalPipeline,
     rms_norm_f32: MetalPipeline,
+    /// The bf16 activation road's kernels (ADR-0050 amendment of 2026-12-13; the Stream program's prompt pass): each the
+    /// `f32` kernel of its stem over bf16 rows, every sum `f32`.
+    bf16: Bf16Pipelines,
     residual_rms_norm_f32: MetalPipeline,
     /// `gemma4_post_norm_f32`'s sixteen variants, at `wide * 8 + half * 4 + scaled * 2 + next`: plain, `NEXT`,
     /// `SCALED`, both, then the same four writing the half copy; the narrow form (16 columns a thread held) first, then
@@ -1497,6 +1518,18 @@ impl KernelSet {
                         &tenta_execution_artifact::AFFINE_BITS,
                         "nax_affine_mix_read_stream",
                     )?,
+                    nax_affine_gemm_bf16: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_affine_gemm_bf16",
+                    )?,
+                    nax_affine_gemm_one_bf16: by_header(
+                        &AFFINE_ONE_BITS,
+                        "nax_affine_gemm_one_bf16",
+                    )?,
+                    nax_affine_mix_read_bf16: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_affine_mix_read_bf16",
+                    )?,
                     nax_expert_gate_up_prompt: by_header(
                         &tenta_execution_artifact::AFFINE_BITS,
                         "nax_expert_gate_up_affine_prompt_bf16",
@@ -1550,6 +1583,16 @@ impl KernelSet {
             mpp: Some(mpp),
             fill_u32: pipeline("fill_u32")?,
             rms_norm_f32: pipeline("rms_norm_f32")?,
+            bf16: Bf16Pipelines {
+                rms_norm_f32: pipeline("rms_norm_bf16_f32")?,
+                gated_silu: pipeline("gated_silu_bf16")?,
+                sigmoid_gate: pipeline("sigmoid_gate_bf16")?,
+                gdn_prework: pipeline("gdn_prework_bf16")?,
+                gated_delta_w128: pipeline("gated_delta_w128_bf16")?,
+                kv_append_paged_f16: pipeline("kv_append_paged_bf16_f16")?,
+                affine_rows: pipeline("affine_rows_bf16")?,
+                widen_f32: pipeline("widen_bf16_f32")?,
+            },
             residual_rms_norm_f32: pipeline("residual_rms_norm_f32")?,
             gemma4_head_norm: [
                 pipeline("gemma4_head_norm_rotary_f32")?,
@@ -5707,7 +5750,7 @@ impl KernelSet {
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
         if matches!(matrix.format(), BlockFormat::Affine(_)) {
-            return self.gemm_affine(shape, weights, input, output);
+            return self.gemm_affine(shape, false, weights, input, output);
         }
         let steps = self.step_order(matrix.format());
         let tiles = match matrix.format() {
@@ -5774,9 +5817,12 @@ impl KernelSet {
     /// **The affine prompt product** (MLX 2-8 bit, `nax_affine_gemm_t`): 64 tokens by 64 weight rows a threadgroup of
     /// four SIMD groups whatever the token tile, so either tile answers its bits; the decode tile's order
     /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
+    /// Under `bf16` the bf16 activation road's twin (`nax_affine_gemm_bf16_*`): the same walk over a bf16 operand, its
+    /// weights dequantised to bf16 as MLX's (`fma(code, scale, bias)` rounded once), the `f32` sums written as bf16.
     fn gemm_affine<'a>(
         &'a self,
         shape: GemmShape,
+        bf16: bool,
         weights: impl KernelInput<'a>,
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
@@ -5799,13 +5845,23 @@ impl KernelSet {
                         "an affine width of {bits} bits has no one-accumulator product"
                     ),
                 })?;
-            mpp.nax_affine_gemm_one.at(
+            let family = if bf16 {
+                &mpp.nax_affine_gemm_one_bf16
+            } else {
+                &mpp.nax_affine_gemm_one
+            };
+            family.at(
                 "nax_affine_gemm",
                 one * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
                 setting,
             )?
         } else {
-            mpp.nax_affine_gemm.at(
+            let family = if bf16 {
+                &mpp.nax_affine_gemm_bf16
+            } else {
+                &mpp.nax_affine_gemm
+            };
+            family.at(
                 "nax_affine_gemm",
                 width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
                 setting,
@@ -5817,7 +5873,11 @@ impl KernelSet {
             input.byte_len(),
             shape.tokens() as usize * matrix.columns() as usize * 2,
         )?;
-        at_least("output", output.byte_len(), shape.output_bytes())?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.output_bytes() / if bf16 { 2 } else { 1 },
+        )?;
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -6029,6 +6089,108 @@ impl KernelSet {
         ))
     }
 
+    /// **The bf16 activation road's prompt product** (ADR-0050 amendment of 2026-12-13): an MLX affine matrix the prompt
+    /// product runs ([`Self::mpp_gemm_serves`]) over the bf16 rows `input`, its `f32` sums written as bf16 to `output`
+    /// (MLX's `qmm_t` over a bf16 model), the split and the tile [`Self::gemm_mpp_f16`]'s.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] for another format or a shape the prompt product does not run.
+    pub(crate) fn gemm_affine_bf16<'a>(
+        &'a self,
+        shape: GemmShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let matrix = shape.matrix();
+        if !matches!(matrix.format(), BlockFormat::Affine(_))
+            || !self.mpp_bf16_serves(matrix.format(), shape.tokens(), matrix.columns())
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "nax_affine_gemm_bf16",
+                reason: format!(
+                    "{:?} of {} columns over {} tokens is no affine prompt product",
+                    matrix.format(),
+                    matrix.columns(),
+                    shape.tokens()
+                ),
+            });
+        }
+        self.gemm_affine(shape, true, weights, input, output)
+    }
+
+    /// **The bf16 activation road's read** (`nax_affine_mix_read_bf16_*`): [`Self::gemm_affine_mix_read`] over the bf16
+    /// activations `input` and the bf16 normed stream `normed`, the block input written once, as bf16, to `mixed`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::gemm_affine_mix_read`].
+    pub(crate) fn gemm_affine_mix_read_bf16<'a>(
+        &'a self,
+        shape: GemmShape,
+        read: crate::stream_shape::StreamReadShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        mixed: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let matrix = shape.matrix();
+        if !self.mix_read_product_serves_bf16(shape, read) {
+            return Err(MetalError::InvalidShape {
+                kernel: "nax_affine_mix_read_bf16",
+                reason: "no four-branch `up` product of a split K".to_owned(),
+            });
+        }
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "nax_affine_mix_read_bf16",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let (setting, width, grouping) =
+            affine_gemm_entry(matrix.format(), "nax_affine_mix_read_bf16")?;
+        let [bits, group, header] = affine_setting(matrix.format());
+        let pipeline = mpp.nax_affine_mix_read_bf16.at(
+            "nax_affine_mix_read_bf16",
+            width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping,
+            setting,
+        )?;
+        let tokens = shape.tokens() as usize;
+        let hidden = u32::try_from(read.hidden()).map_err(|_| MetalError::InvalidShape {
+            kernel: "nax_affine_mix_read_bf16",
+            reason: "a hidden size past 32 bits".to_owned(),
+        })?;
+        at_least("weights", weights.byte_len(), matrix.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            tokens * matrix.columns() as usize * 2,
+        )?;
+        at_least("normed", normed.byte_len(), read.stream_bytes() / 2)?;
+        at_least("mixed", mixed.byte_len(), read.hidden_bytes() / 2)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                normed.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    matrix.rows(),
+                    matrix.columns(),
+                    matrix.group_shift(),
+                    bits,
+                    group,
+                    self.product_split_of(matrix) as u32,
+                    header,
+                ])),
+                mixed.bind(),
+                MetalBinding::Inline(words(&[hidden, 0])),
+            ],
+            [read.hidden() / 16, tokens.div_ceil(64), 1],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
     /// Whether [`Self::gemm_affine_mix_read`] runs the `up` product `shape` of the read `read`: an MLX affine matrix the
     /// prompt product runs ([`Self::mpp_gemm_serves`]) in K groups (a split past one: `nax_affine_gemm_b*`, never the
     /// one-accumulator product), of `branches · hidden` rows over the read's `rows` tokens, four branches of whole
@@ -6039,9 +6201,38 @@ impl KernelSet {
         shape: GemmShape,
         read: crate::stream_shape::StreamReadShape,
     ) -> bool {
+        self.mpp_gemm_serves(
+            shape.matrix().format(),
+            shape.tokens(),
+            shape.matrix().columns(),
+        ) && self.mix_read_folds(shape, read)
+    }
+
+    /// [`Self::mix_read_product_serves`] on the bf16 road, at any number of rows ([`Self::mpp_bf16_serves`]).
+    pub(crate) fn mix_read_product_serves_bf16(
+        &self,
+        shape: GemmShape,
+        read: crate::stream_shape::StreamReadShape,
+    ) -> bool {
+        self.mpp_bf16_serves(
+            shape.matrix().format(),
+            shape.tokens(),
+            shape.matrix().columns(),
+        ) && self.mix_read_folds(shape, read)
+    }
+
+    /// **Whether the bf16 activation road's products serve `format` over `tokens` rows** (ADR-0050 amendment of
+    /// 2026-12-13): [`Self::mpp_gemm_serves`] without its prompt-size floor, since the road runs every prompt row in the
+    /// one product whatever its pass's width (the tile of 64 rows is cut at the pass's rows).
+    #[must_use]
+    pub fn mpp_bf16_serves(&self, format: BlockFormat, tokens: u32, columns: u32) -> bool {
+        tokens >= 1 && self.mpp_gemm_serves(format, tokens.max(MPP_MIN_TOKENS), columns)
+    }
+
+    /// The fold's own conditions on the read (the product's rows the read's `branches · hidden`, four branches).
+    fn mix_read_folds(&self, shape: GemmShape, read: crate::stream_shape::StreamReadShape) -> bool {
         let matrix = shape.matrix();
         matches!(matrix.format(), BlockFormat::Affine(_))
-            && self.mpp_gemm_serves(matrix.format(), shape.tokens(), matrix.columns())
             && self.product_split_of(matrix) != 1
             && read.branches() == 4
             && read.hidden().is_multiple_of(16)
@@ -6229,8 +6420,325 @@ impl KernelSet {
         ))
     }
 
-    /// Selects, for a test, whether a recurrent state of heads of 128 is kept in half or in float.
-    #[cfg(test)]
+    /// **The bf16 activation road's dispatches** (ADR-0050 amendment of 2026-12-13): each the `f32` dispatch of its stem
+    /// over bf16 rows, a bf16 buffer half the `f32` bytes, every sum `f32`.
+    ///
+    /// [`Self::rms_norm_f32`] of bf16 rows into `f32` ones (`rms_norm_bf16_f32`).
+    pub(crate) fn rms_norm_bf16_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("input", input.byte_len(), shape.input_bytes() / 2)?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("output", output.byte_len(), shape.matrix_bytes())?;
+        let pipeline = &self.bf16.rms_norm_f32;
+        let threads = RMS_NORM_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                input.bind(),
+                weight.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    shape.input_stride(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::gated_silu_f32`] over bf16 rows (`gated_silu_bf16`).
+    pub(crate) fn gated_silu_bf16<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        gate: impl KernelInput<'a>,
+        up: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let pipeline = &self.bf16.gated_silu;
+        at_least("gate", gate.byte_len(), shape.bytes() / 2)?;
+        at_least("up", up.byte_len(), shape.bytes() / 2)?;
+        at_least("output", output.byte_len(), shape.bytes() / 2)?;
+        let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                gate.bind(),
+                up.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[shape.count()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::sigmoid_gate_f16`] on the bf16 road (`sigmoid_gate_bf16`): bf16 gates, the `f32` values gated in place,
+    /// each one's bf16 rounding written to `copy`.
+    pub(crate) fn sigmoid_gate_bf16<'a>(
+        &'a self,
+        shape: GateShape,
+        gate: impl KernelInput<'a>,
+        values: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let pipeline = &self.bf16.sigmoid_gate;
+        at_least("gate", gate.byte_len(), shape.gate_bytes() / 2)?;
+        at_least("values", values.byte_len(), shape.value_bytes())?;
+        at_least("copy", copy.byte_len(), shape.value_bytes() / 2)?;
+        let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                gate.bind(),
+                values.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[shape.count(), shape.width(), shape.gate_stride()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::gdn_prework_f32`] over bf16 rows (`gdn_prework_bf16`): the window, a seat's record, `f32` as ever.
+    pub(crate) fn gdn_prework_bf16<'a>(
+        &'a self,
+        shape: PreworkShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        history: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let conv = shape.conv();
+        let pipeline = &self.bf16.gdn_prework;
+        at_least("input", input.byte_len(), conv.rows_bytes() / 2)?;
+        at_least("weight", weight.byte_len(), conv.weight_bytes())?;
+        at_least("history", history.byte_len(), conv.history_bytes())?;
+        at_least("output", output.byte_len(), conv.rows_bytes() / 2)?;
+        let threads = fixed_threads(pipeline, PREWORK_HEADS_PER_THREADGROUP * SIMD_WIDTH)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                input.bind(),
+                weight.bind(),
+                history.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    conv.tokens(),
+                    conv.channels(),
+                    conv.kernel(),
+                    shape.width(),
+                    shape.normed_heads(),
+                    shape.epsilon().to_bits(),
+                ])),
+            ],
+            [
+                shape
+                    .items(CONV_TOKEN_BLOCK as u32)
+                    .div_ceil(PREWORK_HEADS_PER_THREADGROUP),
+                1,
+                1,
+            ],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// The prompt pass's delta rule on the bf16 road (`gated_delta_w128_bf16`): [`Self::gated_delta_blocks`]'s
+    /// width-128 kernel over bf16 rows and gates, its output bf16 and its state `f32` (oMLX's, ADR-0050 amendment of
+    /// 2026-12-13). Refused for another width or a half state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gated_delta_bf16<'a>(
+        &'a self,
+        shape: DeltaShape,
+        mixed: impl KernelInput<'a>,
+        alpha: impl KernelInput<'a>,
+        beta: impl KernelInput<'a>,
+        dt_bias: impl KernelInput<'a>,
+        decay_scale: impl KernelInput<'a>,
+        state: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.width() != 128 || self.state_is_half(128) {
+            return Err(MetalError::InvalidShape {
+                kernel: "gated_delta_w128_bf16",
+                reason: format!(
+                    "width {} or a half state (the bf16 road's delta rule is the width-128 `f32` state's)",
+                    shape.width()
+                ),
+            });
+        }
+        at_least("mixed", mixed.byte_len(), shape.mixed_bytes() / 2)?;
+        at_least("alpha", alpha.byte_len(), shape.gate_bytes() / 2)?;
+        at_least("beta", beta.byte_len(), shape.gate_bytes() / 2)?;
+        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
+        at_least("state", state.byte_len(), shape.state_bytes())?;
+        at_least("output", output.byte_len(), shape.output_bytes() / 2)?;
+        let pipeline = &self.bf16.gated_delta_w128;
+        let blocks = DELTA_COLUMN_BLOCKS;
+        let threads = fixed_threads(
+            pipeline,
+            (shape.width() as usize * DELTA_SPLIT / blocks).next_multiple_of(SIMD_WIDTH),
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                mixed.bind(),
+                alpha.bind(),
+                beta.bind(),
+                dt_bias.bind(),
+                decay_scale.bind(),
+                state.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    shape.key_heads(),
+                    shape.value_heads(),
+                    shape.width(),
+                    shape.query_scale().to_bits(),
+                    blocks as u32,
+                    u32::from(shape.order() == ValueHeadOrder::Grouped),
+                ])),
+            ],
+            [shape.value_heads() as usize, blocks, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::kv_append_paged`] of bf16 rows into a half pool (`kv_append_paged_bf16_f16`): each value rounded to half
+    /// once from its exact widening. Refused for an FP8 pool.
+    pub(crate) fn kv_append_paged_bf16<'a>(
+        &'a self,
+        shape: PagedAppendShape,
+        plane: KvPlane,
+        source: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        cache: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let paging = shape.paging();
+        if !matches!(paging.format(), KvCacheFormat::Half) {
+            return Err(MetalError::InvalidShape {
+                kernel: "kv_append_paged_bf16_f16",
+                reason: "the bf16 road appends to a half pool only".to_owned(),
+            });
+        }
+        paging.admit_table(table.host_bytes(), shape.positions())?;
+        at_least("source", source.byte_len(), shape.source_bytes() / 2)?;
+        at_least(
+            "cache",
+            cache.byte_len(),
+            match plane {
+                KvPlane::Key => paging.key_cache_bytes(),
+                KvPlane::Value => paging.value_cache_bytes(),
+            },
+        )?;
+        let pipeline = &self.bf16.kv_append_paged_f16;
+        let count = shape.count();
+        let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                source.bind(),
+                table.bind(),
+                cache.bind(),
+                MetalBinding::Inline(words(&[
+                    count,
+                    paging.row_elements(),
+                    shape.first_position(),
+                    paging.block_positions(),
+                ])),
+            ],
+            [(count as usize).div_ceil(8).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// [`Self::gather_rows_f32`] of an MLX affine table into bf16 rows (`affine_rows_bf16`, each the `f32` row's one
+    /// rounding): the bf16 road's stream.
+    pub(crate) fn gather_rows_bf16<'a>(
+        &'a self,
+        shape: GatherShape,
+        table: impl KernelInput<'a>,
+        tokens: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !matches!(shape.format(), BlockFormat::Affine(_)) {
+            return Err(MetalError::InvalidShape {
+                kernel: "affine_rows_bf16",
+                reason: format!("{:?} is no affine table", shape.format()),
+            });
+        }
+        at_least("table", table.byte_len(), shape.table_bytes())?;
+        at_least("tokens", tokens.byte_len(), shape.token_bytes())?;
+        at_least("output", output.byte_len(), shape.output_bytes() / 2)?;
+        if let Some(token) = tokens.host_bytes()[..shape.token_bytes()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .find(|token| *token >= shape.vocabulary())
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "affine_rows_bf16",
+                reason: format!(
+                    "token {token} is outside a {}-row vocabulary",
+                    shape.vocabulary()
+                ),
+            });
+        }
+        let pipeline = &self.bf16.affine_rows;
+        let mut parameters = vec![
+            shape.tokens(),
+            shape.blocks_per_row(),
+            shape.vocabulary(),
+            shape.group_shift(),
+        ];
+        parameters.extend(affine_setting(shape.format()));
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                table.bind(),
+                tokens.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&parameters)),
+            ],
+            [shape.tokens() as usize, 1, 1],
+            [fixed_threads(pipeline, GATHER_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// `count` bf16 values widened exactly into `f32` ones (`widen_bf16_f32`).
+    pub(crate) fn widen_bf16_f32<'a>(
+        &'a self,
+        count: u32,
+        source: impl KernelInput<'a>,
+        destination: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("source", source.byte_len(), count as usize * 2)?;
+        at_least("destination", destination.byte_len(), count as usize * 4)?;
+        let pipeline = &self.bf16.widen_f32;
+        let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                source.bind(),
+                destination.bind(),
+                MetalBinding::Inline(words(&[count])),
+            ],
+            [(count as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Selects whether a recurrent state of heads of 128 is kept in half (the default) or in float: the Stream
+    /// program's bf16 road keeps it in float, as oMLX does (`SeatPlan::recurrent_state_f32`, ADR-0050 amendment of
+    /// 2026-12-13), and the tests compare both.
     pub(crate) fn set_recurrent_state_half(&mut self, half: bool) {
         self.state_f16 = half;
     }
@@ -6345,7 +6853,7 @@ impl KernelSet {
     }
 
     /// [`Self::gated_delta_f32`] with the threadgroups a head's columns are cut over named (a divisor of 16 for the
-    /// width-128 half-state kernel, one for every other): the columns' sums are independent, so the cut moves no bit.
+    /// width-128 kernels, half or `f32` state, one for every other): the columns' sums are independent, so the cut moves no bit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gated_delta_blocks<'a>(
         &'a self,
@@ -6378,11 +6886,7 @@ impl KernelSet {
         } else {
             &self.gated_delta_w128_f32
         };
-        let blocks = if shape.width() == 128 && half_state {
-            blocks
-        } else {
-            1
-        };
+        let blocks = if shape.width() == 128 { blocks } else { 1 };
         let threads = fixed_threads(
             pipeline,
             (shape.width() as usize * DELTA_SPLIT / blocks).next_multiple_of(SIMD_WIDTH),

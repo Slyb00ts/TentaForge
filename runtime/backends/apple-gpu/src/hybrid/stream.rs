@@ -209,6 +209,9 @@ pub(crate) struct MetalStream {
     /// Tests: the layer a pass stops before, its stream left in the scratch's `STREAM` role (a layer-by-layer check).
     #[cfg(test)]
     pub(crate) cut_before: Option<usize>,
+    /// Tests: whether the pass stopped at `cut_before` ran the bf16 road, its `STREAM` role then bf16 words.
+    #[cfg(test)]
+    pub(crate) cut_bf16: std::cell::Cell<bool>,
     /// Tests: the layers every cut segment runs, in place of what its budget fits.
     #[cfg(test)]
     pub(crate) segment_layers: Option<usize>,
@@ -320,6 +323,8 @@ impl MetalStream {
             segments_run: 0,
             #[cfg(test)]
             cut_before: None,
+            #[cfg(test)]
+            cut_bf16: std::cell::Cell::new(false),
             #[cfg(test)]
             segment_layers: None,
         })
@@ -499,7 +504,23 @@ impl HybridEngine {
 
     /// Tests: the last pass's stream (`[rows][branches · hidden]`), as the scratch kept it.
     pub(crate) fn last_stream(&self, rows: usize, width: usize) -> Vec<f32> {
-        self.kept_floats(STREAM, rows * width)
+        let values = rows * width;
+        let program = self.program.as_deref();
+        if program.is_some_and(|program| program.cut_bf16.get()) {
+            // the bf16 road's stream: each word widened, as every kernel reads it
+            return program
+                .and_then(|program| program.scratch.kept(STREAM))
+                .map(|buffer| {
+                    buffer.as_bytes()[..values * 2]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|word| f32::from_bits(u32::from(u16::from_le_bytes(*word)) << 16))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        self.kept_floats(STREAM, values)
     }
 
     /// Tests: the last pass's last routed layer's expert choices (`[rows][top_k]`).
@@ -1411,11 +1432,24 @@ impl HybridEngine {
                 mask_bytes: mask_end,
             },
         )?;
+        // **The bf16 activation road** (ADR-0050 amendment of 2026-12-13): a prompt chunk's pass keeps its activations in
+        // bf16 where oMLX keeps them (the stream and its normed rows, every product's input and output, the delta rule's
+        // rows, the block inputs, the n-gram layer's embedded rows), every sum `f32`; the seats' records, the attention's
+        // query and key heads and the head's row stay `f32`. Plan role 2 answering bf16 (the default) runs it;
+        // `--prompt-precision exact` keeps every activation `f32`.
+        let bf16 = prompt_pass && !lone && self.bf16_road()?;
         let uploads: [(usize, Vec<u8>); 5] = [
             (RUN_ROWS, run_rows_bytes),
             (TURNS, floats_of(&turns)),
             (ROTARY, floats_of(&rotary_table)),
-            (EMBEDDED, floats_of(&embedded)),
+            (
+                EMBEDDED,
+                if bf16 {
+                    bf16_bytes(&embedded)
+                } else {
+                    floats_of(&embedded)
+                },
+            ),
             (TOKENS, words_of(&tokens)),
         ];
         let held_picks = match chain {
@@ -1477,6 +1511,7 @@ impl HybridEngine {
         let mut captures = false;
         let mut saves_at = 0_usize;
         self.fresh_product_group();
+        self.bf16_words.set(bf16);
         self.i8_ready.set(false);
         self.rows_mode
             .set(verify || (runs.len() > 1 && !prompt_pass));
@@ -1770,7 +1805,12 @@ impl HybridEngine {
                     )
                 })?;
             }
-            if !goes_on {
+            if !goes_on && bf16 {
+                batch.encode(move |set| {
+                    let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
+                    kernels.gather_rows_bf16(gather, embedding, tokens, output)
+                })?;
+            } else if !goes_on {
                 batch.encode(move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
                     kernels.gather_rows_f32(gather, embedding, tokens, output)
@@ -1789,14 +1829,16 @@ impl HybridEngine {
             // pass on the matrix units): the bits `f32_to_f16` gives the same floats, one launch and one sweep of the
             // normed stream fewer a read. A pass starts with no half copy given (a cut pass that goes on finds its
             // segment's copy gone with the passes between).
-            let norm_half = this.prompt_reads_half(
-                parts
-                    .layers
-                    .first()
-                    .map(|layer| layer.attn.down_inject)
-                    .ok_or_else(|| malformed("a routed-stream plan of no layers".to_owned()))?,
-                rows as usize,
-            ) && !lone;
+            let norm_half = !bf16
+                && this.prompt_reads_half(
+                    parts
+                        .layers
+                        .first()
+                        .map(|layer| layer.attn.down_inject)
+                        .ok_or_else(|| malformed("a routed-stream plan of no layers".to_owned()))?,
+                    rows as usize,
+                )
+                && !lone;
             this.half_given.set(false);
             let half_slot = slot(HALF);
             // **A lone decode row's reads in two launches each** (split by branch, `stream_read_down_by_branch_affine` and
@@ -1881,6 +1923,11 @@ impl HybridEngine {
                         sk.stream_norm(read_shape, stream, gain(first_gain)?, normed, Some(half))
                     })?;
                     this.half_given.set(true);
+                } else if bf16 {
+                    batch.encode(move |set| {
+                        let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
+                        sk.stream_norm_bf16(read_shape, stream, gain(first_gain)?, normed)
+                    })?;
                 } else {
                     batch.encode(move |set| {
                         let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
@@ -1971,6 +2018,36 @@ impl HybridEngine {
                         this.half_given.set(false);
                         this.qdq_pending.set(false);
                         let _ = gives;
+                    } else if bf16 {
+                    // (the bf16 road) the `[down | inject]` product into bf16 rows, the mix's activations bf16, and the
+                    // `up` product with the block input, written once as bf16, in its epilogue
+                    let _ = (copy, gives);
+                    let up_shape = this.bf16_up_shape(read.up, width, rows, shape)?;
+                    this.stream_product(
+                        &mut batch,
+                        lone,
+                        arena,
+                        read.down_inject,
+                        rank + $injects,
+                        rows,
+                        slot(NORMED),
+                        slot(DI),
+                        slot(HALF),
+                        true,
+                    )?;
+                    let (di, low, scalars) = (slot(DI), slot(UP), slot(SCALARS));
+                    batch.encode(move |set| {
+                        let ([di], [low, scalars]) = set.slots([di], [low, scalars])?;
+                        sk.stream_mix_scalars_bf16(shape, di, low, scalars)
+                    })?;
+                    let up_weights = this.weights(arena, read.up)?;
+                    let (normed, mixed) = (slot(NORMED), slot(BLOCK_INPUT));
+                    batch.encode(move |set| {
+                        let ([low, normed], [mixed]) = set.slots([low, normed], [mixed])?;
+                        kernels.gemm_affine_mix_read_bf16(
+                            up_shape, shape, up_weights, low, normed, mixed,
+                        )
+                    })?;
                     } else if let Some(up_shape) = this.mix_read_fuses(lone, read.up, width, rows, shape)? {
                     this.stream_product(
                         &mut batch,
@@ -2124,6 +2201,19 @@ impl HybridEngine {
                             )
                         })?;
                         this.half_given.set(true);
+                    } else if bf16 {
+                        batch.encode(move |set| {
+                            let ([output, scalars], [stream, normed]) =
+                                set.slots([output, scalars], [stream, normed])?;
+                            sk.stream_write_norm_bf16(
+                                read_shape,
+                                stream,
+                                output,
+                                scalars,
+                                gain(next)?,
+                                normed,
+                            )
+                        })?;
                     } else {
                         batch.encode(move |set| {
                             let ([output, scalars], [stream, normed]) =
@@ -2159,6 +2249,7 @@ impl HybridEngine {
                     if std::mem::take(&mut pending_write) {
                         write_stream!(stream_layer.attn.norm, true);
                     }
+                    program.cut_bf16.set(bf16);
                     break;
                 }
                 // **a cut pass's segment runs its own layers** (ABI 80): the ones before it ran in the segments before,
@@ -2237,6 +2328,22 @@ impl HybridEngine {
                             [stream_slot, keys_slot, values_slot],
                             [gated_slot, nnormed_slot],
                         )?;
+                        if bf16 {
+                            return sk.ngram_gate_bf16(
+                                ngram_shape,
+                                &gated_rows,
+                                stream,
+                                keys,
+                                values,
+                                [
+                                    gain(ngram.norm_key)?,
+                                    gain(ngram.norm_query)?,
+                                    gain(ngram.norm_conv)?,
+                                ],
+                                gated,
+                                normed,
+                            );
+                        }
                         sk.ngram_gate(
                             ngram_shape,
                             &gated_rows,
@@ -2259,6 +2366,10 @@ impl HybridEngine {
                         let history_slot = place_slot(run, history)?;
                         let run_rows = info.rows.clone();
                         let (at, length) = (info.offset * width * 4, info.count * width * 4);
+                        // the stream's own rows (two bytes a value on the bf16 road)
+                        let word = if bf16 { 2 } else { 4 };
+                        let (stream_at, stream_length) =
+                            (info.offset * width * word, info.count * width * word);
                         let rows_at = info.offset * STREAM_ROW_WORDS * 4;
                         let rows_length = info.count * STREAM_ROW_WORDS * 4;
                         let rows_slot = slot(RUN_ROWS);
@@ -2267,15 +2378,34 @@ impl HybridEngine {
                                 [rows_slot, nnormed_slot, gated_slot, history_slot],
                                 [stream_slot],
                             )?;
-                            sk.ngram_conv(
-                                ngram_shape,
-                                &run_rows,
+                            let (rows_view, normed, gated, conv, stream) = (
                                 MetalView::new(rows_buffer, rows_at, rows_length)?,
                                 MetalView::new(normed, at, length)?,
                                 MetalView::new(gated, at, length)?,
-                                history,
                                 vector_view(vectors, ngram.conv, width * taps)?,
-                                MetalViewMut::new(stream, at, length)?,
+                                MetalViewMut::new(stream, stream_at, stream_length)?,
+                            );
+                            if bf16 {
+                                return sk.ngram_conv_bf16(
+                                    ngram_shape,
+                                    &run_rows,
+                                    rows_view,
+                                    normed,
+                                    gated,
+                                    history,
+                                    conv,
+                                    stream,
+                                );
+                            }
+                            sk.ngram_conv(
+                                ngram_shape,
+                                &run_rows,
+                                rows_view,
+                                normed,
+                                gated,
+                                history,
+                                conv,
+                                stream,
                             )
                         })?;
                         let run_rows = info.rows.clone();
@@ -2313,6 +2443,11 @@ impl HybridEngine {
                             sk.stream_norm(read_shape, stream, gain(norm)?, normed, Some(half))
                         })?;
                         this.half_given.set(true);
+                    } else if bf16 {
+                        batch.encode(move |set| {
+                            let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
+                            sk.stream_norm_bf16(read_shape, stream, gain(norm)?, normed)
+                        })?;
                     } else {
                         batch.encode(move |set| {
                             let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
@@ -2339,11 +2474,16 @@ impl HybridEngine {
                     let words = narrow(count * hidden, "capture")?;
                     batch.encode(move |set| {
                         let ([source], [target]) = set.slots([source_slot], [capture_slot])?;
-                        kernels.copy_f32(
-                            words,
-                            MetalView::new(source, 0, row_bytes)?,
-                            MetalViewMut::new(target, at_bytes, row_bytes)?,
-                        )
+                        let target = MetalViewMut::new(target, at_bytes, row_bytes)?;
+                        // the drafter reads `f32` taps: the bf16 road's block input widened exactly
+                        if bf16 {
+                            return kernels.widen_bf16_f32(
+                                words,
+                                MetalView::new(source, 0, row_bytes / 2)?,
+                                target,
+                            );
+                        }
+                        kernels.copy_f32(words, MetalView::new(source, 0, row_bytes)?, target)
                     })?;
                 }
                 match (*kind, layer.qkv, layer.query) {
@@ -2494,8 +2634,10 @@ impl HybridEngine {
                             let (conv_weight, ssm_a, dt_bias, ssm_norm) =
                                 (layer.conv, layer.ssm_a, layer.dt_bias, layer.ssm_norm);
                             let taps = size(f.conv_kernel)?;
+                            // a row's bytes in the activations' word (two on the bf16 road)
+                            let word = if bf16 { 2 } else { 4 };
                             let (channel_row, gate_row, inner_row) =
-                                (channels * 4, value_heads * 4, inner * 4);
+                                (channels * word, value_heads * word, inner * word);
                             // a verify's inputs of the recurrence, which a shorter commit replays from
                             let saves = saves_at + 3 * recurrent_ordinal;
                             save_rows!(mixed, saves, channel_row);
@@ -2535,9 +2677,19 @@ impl HybridEngine {
                                         MetalViewMut::new(output, at, length)?,
                                     );
                                     match prework {
+                                        Some(prework) if bf16 => kernels.gdn_prework_bf16(
+                                            prework, input, weight, history, output,
+                                        ),
                                         Some(prework) => kernels.gdn_prework_f32(
                                             prework, input, weight, history, output,
                                         ),
+                                        None if bf16 => {
+                                            Err(crate::error::MetalError::InvalidShape {
+                                                kernel: "gdn_prework_bf16",
+                                                reason: "the bf16 road's heads are whole SIMD rows"
+                                                    .to_owned(),
+                                            })
+                                        }
                                         None => kernels.causal_conv_silu_f32(
                                             conv_shape, input, weight, history, output,
                                         ),
@@ -2584,6 +2736,18 @@ impl HybridEngine {
                                 encode_grouped!(batch, first_dispatch, |set| {
                                     let ([input, alpha, beta], [state, output]) = set
                                         .slots([convolved, alpha, beta], [state_slot, delta_out])?;
+                                    if bf16 {
+                                        return kernels.gated_delta_bf16(
+                                            delta,
+                                            MetalView::new(input, at, length)?,
+                                            MetalView::new(alpha, gate_at, gate_length)?,
+                                            MetalView::new(beta, gate_at, gate_length)?,
+                                            vector_view(vectors, dt_bias, value_heads)?,
+                                            vector_view(vectors, ssm_a, value_heads)?,
+                                            state,
+                                            MetalViewMut::new(output, out_at, out_length)?,
+                                        );
+                                    }
                                     kernels.gated_delta_f32(
                                         delta,
                                         MetalView::new(input, at, length)?,
@@ -2600,7 +2764,18 @@ impl HybridEngine {
                             // the output norm and its sigmoid gate in one launch (`stream_norm_gate_f32`, the two kernels'
                             // words), with the half copy the output product reads where it reads one
                             // (`stream_norm_gate_f16`, `f32_to_f16`'s bits)
-                            if this.product_reads_half(lone, out_plane, hidden, rows) {
+                            if bf16 {
+                                batch.encode(move |set| {
+                                    let ([input, gate], [output]) =
+                                        set.slots([delta_out, z], [attended])?;
+                                    sk.norm_gate_bf16(
+                                        delta_norm,
+                                        delta_gate,
+                                        (input, vector_view(vectors, ssm_norm, state)?, gate),
+                                        output,
+                                    )
+                                })?;
+                            } else if this.product_reads_half(lone, out_plane, hidden, rows) {
                                 let half = slot(HALF);
                                 batch.encode(move |set| {
                                     let ([input, gate], [output, half]) =
@@ -2718,6 +2893,10 @@ impl HybridEngine {
                                 batch.$encode(move |set| {
                                     let ([input], [output]) = set.slots([key], [key_normed])?;
                                     let weight = vector_view(vectors, k_norm, head_dim)?;
+                                    if bf16 {
+                                        return kernels
+                                            .rms_norm_bf16_f32(key_norm, input, weight, output);
+                                    }
                                     kernels.rms_norm_f32(key_norm, input, weight, output)
                                 })?;
                             }};
@@ -2735,6 +2914,10 @@ impl HybridEngine {
                             batch.encode(move |set| {
                                 let ([input], [output]) = set.slots([projection], [query])?;
                                 let weight = vector_view(vectors, q_norm, head_dim)?;
+                                if bf16 {
+                                    return kernels
+                                        .rms_norm_bf16_f32(query_norm, input, weight, output);
+                                }
                                 kernels.rms_norm_f32(query_norm, input, weight, output)
                             })?;
                             key_launches!(encode_unordered);
@@ -2744,12 +2927,13 @@ impl HybridEngine {
                             })?;
                             key_launches!(encode_unordered, rotary);
                         }
-                        let kv_row_bytes = kv * 4;
                         let mut first_dispatch = true;
-                        for (source_slot, cache, plane) in [
-                            (key_normed, keys, KvPlane::Key),
-                            (value, values, KvPlane::Value),
+                        // the normed keys are `f32` on either road, the values bf16 on the bf16 road
+                        for (source_slot, cache, plane, source_bf16) in [
+                            (key_normed, keys, KvPlane::Key, false),
+                            (value, values, KvPlane::Value, bf16),
                         ] {
+                            let kv_row_bytes = kv * if source_bf16 { 2 } else { 4 };
                             for (run, info) in infos.iter().enumerate() {
                                 let table = tables[run];
                                 let append = PagedAppendShape::new(
@@ -2761,6 +2945,15 @@ impl HybridEngine {
                                     (info.offset * kv_row_bytes, info.count * kv_row_bytes);
                                 encode_grouped!(batch, first_dispatch, |set| {
                                     let ([source], [cache]) = set.slots([source_slot], [cache])?;
+                                    if source_bf16 {
+                                        return kernels.kv_append_paged_bf16(
+                                            append,
+                                            plane,
+                                            MetalView::new(source, at, length)?,
+                                            table,
+                                            cache,
+                                        );
+                                    }
                                     kernels.kv_append_paged(
                                         append,
                                         plane,
@@ -2795,8 +2988,11 @@ impl HybridEngine {
                             let n = info.count;
                             let rows_view =
                                 (info.offset * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
-                            let projected =
-                                (info.offset * QSA_PROJECTED * 4, n * QSA_PROJECTED * 4);
+                            let projected_word = if bf16 { 2 } else { 4 };
+                            let projected = (
+                                info.offset * QSA_PROJECTED * projected_word,
+                                n * QSA_PROJECTED * projected_word,
+                            );
                             let turns_view = (info.offset * QSA_TURNS * 4, n * QSA_TURNS * 4);
                             let index_queries = (
                                 info.offset * INDEX_HEADS * INDEX_WIDTH * 4,
@@ -2812,9 +3008,7 @@ impl HybridEngine {
                                         [rows_slot, index_slot, turns_slot, ring_slot],
                                         [queries_slot, lane],
                                     )?;
-                                sk.qsa_prep(
-                                    qsa,
-                                    &run_rows,
+                                let (rows_buffer, projected_buffer, turns, gains, queries) = (
                                     MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
                                     MetalView::new(projected_buffer, projected.0, projected.1)?,
                                     MetalView::new(turns, turns_view.0, turns_view.1)?,
@@ -2822,9 +3016,32 @@ impl HybridEngine {
                                         vector_view(vectors, query_gain, INDEX_WIDTH)?,
                                         vector_view(vectors, key_gain, INDEX_WIDTH)?,
                                     ],
+                                    MetalViewMut::new(queries, index_queries.0, index_queries.1)?,
+                                );
+                                if bf16 {
+                                    return sk.qsa_prep_bf16(
+                                        qsa,
+                                        &run_rows,
+                                        rows_buffer,
+                                        projected_buffer,
+                                        turns,
+                                        gains,
+                                        ring,
+                                        table,
+                                        queries,
+                                        lane,
+                                    );
+                                }
+                                sk.qsa_prep(
+                                    qsa,
+                                    &run_rows,
+                                    rows_buffer,
+                                    projected_buffer,
+                                    turns,
+                                    gains,
                                     ring,
                                     table,
-                                    MetalViewMut::new(queries, index_queries.0, index_queries.1)?,
+                                    queries,
                                     lane,
                                 )
                             })?;
@@ -2832,13 +3049,20 @@ impl HybridEngine {
                             batch.encode(move |set| {
                                 let ([rows_buffer, projected_buffer], [ring]) =
                                     set.slots([rows_slot, index_slot], [ring_slot])?;
-                                sk.qsa_ring(
-                                    qsa,
-                                    &run_rows,
+                                let (rows_buffer, projected_buffer) = (
                                     MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
                                     MetalView::new(projected_buffer, projected.0, projected.1)?,
-                                    ring,
-                                )
+                                );
+                                if bf16 {
+                                    return sk.qsa_ring_bf16(
+                                        qsa,
+                                        &run_rows,
+                                        rows_buffer,
+                                        projected_buffer,
+                                        ring,
+                                    );
+                                }
+                                sk.qsa_ring(qsa, &run_rows, rows_buffer, projected_buffer, ring)
                             })?;
                             // (item 6) the lane and the ring written, the tail's rows attend nothing
                             if tail {
@@ -2991,8 +3215,22 @@ impl HybridEngine {
                         }
                         let gate_offset = head_dim * 4;
                         // with the half copy the output product reads where it reads one (`sigmoid_gate_f16`,
-                        // `f32_to_f16`'s bits)
-                        if this.product_reads_half(lone, output_plane, hidden, rows) {
+                        // `f32_to_f16`'s bits); on the bf16 road the gates are the query product's bf16 rows and the
+                        // gated rows' bf16 rounding, in `HALF`, is the output product's operand
+                        let gated_input = if bf16 { slot(HALF) } else { attended };
+                        if bf16 {
+                            let half = slot(HALF);
+                            batch.encode(move |set| {
+                                let ([projection], [values, copy]) =
+                                    set.slots([projection], [attended, half])?;
+                                let gates = MetalView::new(
+                                    projection,
+                                    head_dim * 2,
+                                    attention_gate.gate_bytes() / 2,
+                                )?;
+                                kernels.sigmoid_gate_bf16(attention_gate, gates, values, copy)
+                            })?;
+                        } else if this.product_reads_half(lone, output_plane, hidden, rows) {
                             let half = slot(HALF);
                             batch.encode(move |set| {
                                 let ([projection], [values, half]) =
@@ -3024,7 +3262,7 @@ impl HybridEngine {
                             output_plane,
                             hidden,
                             rows,
-                            attended,
+                            gated_input,
                             slot(Y),
                             slot(HALF),
                             true,
@@ -3048,7 +3286,9 @@ impl HybridEngine {
                 // **A prompt chunk's MLX affine expert tiles** (the delta rule) on bf16 operands read the block input's
                 // bf16 copy, written beside it by the read (`stream_mix_read_bf16`)
                 let prompt_tiles = prompt_pass && gate_stack.is_affine() && down_stack.is_affine();
+                // (the bf16 road's block input is that copy itself)
                 let tiles_copy = (prompt_tiles
+                    && !bf16
                     && matches!(expert_operands, crate::kernels::ExpertOperands::Bf16))
                 .then(|| slot(BLOCK_INPUT_BF16));
                 read!(stream_layer.ffn, read_shape, branches, tiles_copy);
@@ -3208,6 +3448,15 @@ impl HybridEngine {
                 }
                 batch.encode_unordered(move |set| {
                     let ([input], [logits]) = set.slots([x], [route_logits])?;
+                    if bf16 {
+                        return sk.route_logits_prompt_bf16(
+                            routed_shape,
+                            input,
+                            vector_view(vectors, router, experts * hidden)?,
+                            vector_view(vectors, shared_gate, hidden)?,
+                            logits,
+                        );
+                    }
                     sk.route_logits(
                         routed_shape,
                         prompt_pass,
@@ -3235,9 +3484,15 @@ impl HybridEngine {
                     && sk.routed_one_row_serves(routed_shape, (gate_stack, up_stack, down_stack));
                 // with the half copy the shared down product reads where it reads one (`gated_silu_f16`,
                 // `f32_to_f16`'s bits); no dispatch between them makes or reads another copy
-                let shared_half =
-                    !shared_fused && this.product_reads_half(lone, shared_down_plane, hidden, rows);
-                if shared_half {
+                let shared_half = !bf16
+                    && !shared_fused
+                    && this.product_reads_half(lone, shared_down_plane, hidden, rows);
+                if bf16 {
+                    batch.encode(move |set| {
+                        let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
+                        kernels.gated_silu_bf16(shared_activation, gate, up, output)
+                    })?;
+                } else if shared_half {
                     let half = slot(HALF);
                     batch.encode(move |set| {
                         let ([gate, up], [output, half]) = set.slots([sgate, sup], [sact, half])?;
@@ -3476,6 +3731,17 @@ impl HybridEngine {
                     batch.encode(move |set| {
                         let ([outputs, slot_of, weights, shared, gates], [combined]) =
                             set.slots([outputs, slot_of, weights, shared, gates], [y])?;
+                        if bf16 {
+                            return sk.combine_bf16(
+                                routed_shape,
+                                outputs,
+                                slot_of,
+                                weights,
+                                shared,
+                                gates,
+                                combined,
+                            );
+                        }
                         sk.combine(
                             routed_shape,
                             outputs,
@@ -3510,7 +3776,59 @@ impl HybridEngine {
                 read!(parts.final_mix, final_shape, 0, None, all_rows);
             }
             let (x, last, logits) = (slot(BLOCK_INPUT), slot(LAST), slot(LOGITS));
-            if !headless && !cutting {
+            // the head reads `f32` rows on either road: the bf16 road's block input is widened exactly into `LAST`, and
+            // the head's product is the exact road's
+            this.bf16_words.set(false);
+            if !headless && !cutting && bf16 {
+                let widened: Vec<(usize, usize, usize)> = if all_rows {
+                    vec![(0, 0, count)]
+                } else if each_run {
+                    deciding
+                        .iter()
+                        .enumerate()
+                        .map(|(row, run)| {
+                            let info = &infos[*run];
+                            (info.offset + info.count - 1, row, 1)
+                        })
+                        .collect()
+                } else {
+                    vec![(count - 1, 0, 1)]
+                };
+                for (from, to, many) in widened {
+                    let words = narrow(many * hidden, "hidden")?;
+                    batch.encode(move |set| {
+                        let ([source], [target]) = set.slots([x], [last])?;
+                        kernels.widen_bf16_f32(
+                            words,
+                            MetalView::new(source, from * hidden * 2, many * hidden * 2)?,
+                            MetalViewMut::new(target, to * hidden * 4, many * hidden * 4)?,
+                        )
+                    })?;
+                }
+                if each_run {
+                    this.rows_mode.set(true);
+                }
+                this.stream_product(
+                    &mut batch,
+                    lone,
+                    arena,
+                    this.plan.head,
+                    vocabulary,
+                    narrow(answer_rows, "answered rows")?,
+                    last,
+                    logits,
+                    slot(HALF),
+                    true,
+                )?;
+                encode_picks(
+                    &mut batch,
+                    kernels,
+                    &pick_list,
+                    vocabulary,
+                    pick_params,
+                    (logits, pick_indices, pick_records),
+                )?;
+            } else if !headless && !cutting {
                 let input = if all_rows {
                     x
                 } else if each_run {
@@ -3800,6 +4118,36 @@ impl HybridEngine {
     ) -> AppleResult<()> {
         let format = format_of(plane.kind)?;
         let columns = narrow(plane.columns, "plane columns")?;
+        // **the bf16 road's product** (ADR-0050 amendment of 2026-12-13): the affine prompt product over the bf16 rows of
+        // `input` into bf16 rows of `output`, no half copy made or read (`bf16_road` admitted every plane before the pass)
+        if self.bf16_words.get() {
+            let shape =
+                crate::shape::GemmShape::new(format, tokens, narrow(rows, "plane rows")?, columns)?
+                    .with_group_shift(plane.group_shift)?;
+            if plane.tensor_scale.to_bits() != 1.0_f32.to_bits() {
+                return Err(malformed(
+                    "a bf16 road's product of a plane with a tensor scale".to_owned(),
+                ));
+            }
+            let weights = self.weights(arena, plane)?;
+            let kernels = &self.kernels;
+            if convert {
+                batch.encode(move |set| {
+                    let ([source], [target]) = set.slots([input], [output])?;
+                    kernels.gemm_affine_bf16(shape, weights, source, target)
+                })?;
+            } else {
+                batch.encode_unordered(move |set| {
+                    let ([source], [target]) = set.slots([input], [output])?;
+                    kernels.gemm_affine_bf16(shape, weights, source, target)
+                })?;
+            }
+            let _ = half;
+            self.half_ready.set(false);
+            self.half_given.set(false);
+            self.qdq_pending.set(false);
+            return Ok(());
+        }
         if lone
             && tokens == 1
             && matches!(format, BlockFormat::Affine(_))
@@ -3841,6 +4189,142 @@ impl HybridEngine {
             half,
             convert,
         )
+    }
+
+    /// **Whether this engine's prompt passes run the bf16 activation road** (ADR-0050 amendment of 2026-12-13): plan role
+    /// 2 answering bf16 (`--prompt-precision exact` keeps the `f32` road), no int8 product, MTP head, DSpine drafter or
+    /// feature dump beside the passes, an MLX affine embedding table, a half pool and an `f32` recurrent state of heads of
+    /// 128, every dense product of a pass an affine matrix-unit product (no tensor scale) whose every read folds its
+    /// block input into its `up` product, and every routed layer's experts MLX affine stacks its prompt tiles read (gate
+    /// paired with up). It is the engine's answer, never a pass's: every prompt row takes the road whatever the pass's
+    /// width, its tail's length or a prefix hit before it (the products of a pass under the matrix units' floor run the
+    /// same kernels, `KernelSet::gemm_affine_bf16`).
+    pub(super) fn bf16_road(&self) -> AppleResult<bool> {
+        let Some(program) = self.program.as_deref() else {
+            return Ok(false);
+        };
+        let f = program.figures;
+        if !matches!(self.expert_operands, crate::kernels::ExpertOperands::Bf16)
+            || self.i8.is_some()
+            || self.mtp.is_some()
+            || self.dspine.is_some()
+            || self.dump.is_some()
+            || !matches!(
+                format_of(self.plan.embedding_kind),
+                Ok(BlockFormat::Affine(_))
+            )
+            || !matches!(
+                self.pool.paging().format(),
+                crate::shape::KvCacheFormat::Half
+            )
+            || f.state != 128
+            || self.kernels.state_is_half(128)
+        {
+            return Ok(false);
+        }
+        let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+        let (hidden, branches, rank) = (size(f.hidden)?, size(f.branches)?, size(f.rank)?);
+        let rows = crate::kernels::MPP_MIN_TOKENS as usize;
+        let read_shape =
+            StreamReadShape::new(rows, hidden, branches, rank, branches, self.epsilon)?;
+        let final_shape = StreamReadShape::new(rows, hidden, branches, rank, 0, self.epsilon)?;
+        let serves = |plane: Plane| {
+            plane.tensor_scale.to_bits() == 1.0_f32.to_bits()
+                && plane.kind != tenta_schedule::plane::Kind::Mxfp4
+                && format_of(plane.kind).is_ok_and(|format| {
+                    matches!(format, BlockFormat::Affine(_))
+                        && u32::try_from(plane.columns)
+                            .is_ok_and(|columns| self.kernels.mpp_bf16_serves(format, 1, columns))
+                })
+        };
+        let parts = &program.parts;
+        let mut reads = Vec::new();
+        for layer in &parts.layers {
+            reads.push((layer.attn, read_shape));
+            reads.push((layer.ffn, read_shape));
+        }
+        reads.push((parts.final_mix, final_shape));
+        for (read, shape) in reads {
+            if !serves(read.down_inject)
+                || self
+                    .bf16_up_shape(read.up, hidden * branches, rows as u32, shape)
+                    .is_err()
+            {
+                return Ok(false);
+            }
+        }
+        let mut planes = vec![parts.ngram.key, parts.ngram.value];
+        for (layer, stream_layer) in self.plan.layers.iter().zip(&parts.layers) {
+            // the routed block's prompt tiles read the bf16 block input (`prompt_tiles`): MLX affine stacks, the gate
+            // paired with the up
+            let stack = |plane: Plane| {
+                format_of(plane.kind)
+                    .ok()
+                    .and_then(|format| ExpertStack::of(&plane, format).ok())
+            };
+            let affine_experts = layer.routed.is_some()
+                && match (
+                    stack(layer.ffn_gate),
+                    stack(layer.ffn_up),
+                    stack(layer.ffn_down),
+                ) {
+                    (Some(gate), Some(up), Some(down)) => {
+                        gate.is_affine() && gate.pairs_with(up) && down.is_affine()
+                    }
+                    _ => false,
+                };
+            if !affine_experts {
+                return Ok(false);
+            }
+            planes.extend(
+                [
+                    layer.qkv,
+                    layer.gate,
+                    layer.alpha,
+                    layer.beta,
+                    layer.ssm_out,
+                    layer.query,
+                    layer.key,
+                    layer.value,
+                    layer.output,
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            planes.extend(stream_layer.shared);
+        }
+        planes.extend(program.index_planes.iter().flatten());
+        Ok(planes.into_iter().all(serves))
+    }
+
+    /// **The bf16 road's `up` product shape for a read** ([`crate::kernels::KernelSet::gemm_affine_mix_read_bf16`]): an
+    /// MLX affine plane with no tensor scale whose folded product takes the read `read` at any number of rows (no decode
+    /// tile, no lone road: the road's every prompt row runs the one product).
+    fn bf16_up_shape(
+        &self,
+        plane: Plane,
+        rows: usize,
+        tokens: u32,
+        read: StreamReadShape,
+    ) -> AppleResult<crate::shape::GemmShape> {
+        let format = format_of(plane.kind)?;
+        let columns = narrow(plane.columns, "plane columns")?;
+        if plane.kind == tenta_schedule::plane::Kind::Mxfp4
+            || plane.tensor_scale.to_bits() != 1.0_f32.to_bits()
+        {
+            return Err(malformed(
+                "a bf16 read's `up` plane is no affine plane".to_owned(),
+            ));
+        }
+        let shape =
+            crate::shape::GemmShape::new(format, tokens, narrow(rows, "plane rows")?, columns)?
+                .with_group_shift(plane.group_shift)?;
+        if !self.kernels.mix_read_product_serves_bf16(shape, read) {
+            return Err(malformed(
+                "a bf16 read whose `up` product does not fold".to_owned(),
+            ));
+        }
+        Ok(shape)
     }
 
     /// **The `up` product's shape where a read folds the block input into it** ([`crate::kernels::KernelSet::gemm_affine_mix_read`]):
@@ -4030,6 +4514,21 @@ impl HybridEngine {
             .ok_or(AppleRefusal::OutOfRange)?;
         Ok((stack, arena.view(offset, stack.stack_bytes(experts))?))
     }
+}
+
+/// `values` as bf16 words (round to nearest even, a NaN kept a quiet NaN), the bytes `bfloat(float)` writes on the device.
+fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    for value in values {
+        let bits = value.to_bits();
+        let word = if value.is_nan() {
+            (bits >> 16) | 0x40
+        } else {
+            (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+        };
+        bytes.extend((word as u16).to_le_bytes());
+    }
+    bytes
 }
 
 #[cfg(test)]

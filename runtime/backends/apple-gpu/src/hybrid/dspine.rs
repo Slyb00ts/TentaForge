@@ -833,6 +833,7 @@ impl HybridEngine {
     /// No group of products shares a conversion with what came before this one: the next product
     /// makes its own half copy, and quantizes it only if its plane asks.
     pub(super) fn fresh_product_group(&self) {
+        self.bf16_words.set(false);
         self.half_given.set(false);
         self.half_ready.set(false);
         self.qdq_pending.set(false);

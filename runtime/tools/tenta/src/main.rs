@@ -250,7 +250,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      Q6_K, MLX affine; the down projection stays half precision) on activations
                      quantised to int8 a 32-column block at a time against the weights' own codes:
                      not exact, opt-in, refused by name where the model's engine or the backend
-                     does not compute it
+                     does not compute it. `bf16` keeps every activation of the Metal Stream program's
+                     prompt pass in bf16 and its recurrent state in f32, as oMLX does (Qwen4-35B-A3B):
+                     not exact, opt-in, refused by name elsewhere
   --decode-precision <p>  `exact`, `fp8` (the vocabulary head read from its MXFP4 copy, each
                      slice's sixteen largest logits recomputed on the BF16 head) or `fp8-exchange`
                      (that, and a card pair's verify partials crossing the bus as E4M3; one card

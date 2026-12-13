@@ -54,7 +54,7 @@
 
 use crate::placement::{CacheKind, METAL_BLOCK_POSITIONS, METAL_PROMPT_PASS, PoolMode};
 use tenta_core_types::encoding_code::{
-    PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8,
+    PLAN_BF16 as BF16, PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8,
 };
 use tenta_device::plugin::repr::{
     ModelShapeRepr, PrecisionCapabilityRepr as Row, PrecisionRoleRepr as Role,
@@ -72,7 +72,7 @@ const ONE_BUDGET: u64 = 1;
 pub(crate) fn capability_rows() -> Vec<Row> {
     vec![
         Row::native(role::WEIGHT_STORAGE),
-        Row::native(role::PROMPT_ACTIVATION).with(INT8),
+        Row::native(role::PROMPT_ACTIVATION).with(INT8).with(BF16),
         Row::native(role::DECODE_ACTIVATION),
         Row::native(role::VOCABULARY_HEAD),
         Row::native(role::ATTENTION_QK),
@@ -145,11 +145,25 @@ pub(crate) struct LoadPrecision {
     /// `prompt-activation` entry): the Stream program's prompt expert products then take `f32` operands, where its default
     /// is bf16 (`kernels::ExpertOperands`, ADR-0050 amendment of 2026-12-10). Handed to the engine.
     pub(crate) prompt_exact: bool,
+    /// **Whether the operator asked the bf16 activation road** (`--prompt-precision bf16`: a required `BF16`
+    /// `prompt-activation` entry, ADR-0050 amendment of 2026-12-13): the Stream program's prompt passes keep every
+    /// activation in bf16 and its recurrent state in `f32`, as oMLX does. Off by default until the road holds oMLX's own
+    /// bar against the oracle; refused for any other schedule.
+    pub(crate) prompt_bf16: bool,
     /// The answers to the plan's entries, in the plan's order; empty for a load with no plan.
     pub(crate) answers: Vec<Role>,
 }
 
 impl LoadPrecision {
+    /// **Whether a Stream program's recurrent state is kept in `f32`** (`placement::SeatPlan::recurrent_state_f32`, ADR-0050
+    /// amendment of 2026-12-13): on its bf16 road, the operator's `--prompt-precision bf16`, the Gated DeltaNet state is
+    /// oMLX's `f32`, and the engine takes the road only over that state; the cut engine and the priced records of `P`
+    /// read this one answer.
+    #[must_use]
+    pub(crate) const fn stream_state_f32(&self) -> bool {
+        self.prompt_bf16
+    }
+
     /// The accounting the plan prices a working set under: one budget where it names
     /// `pool-accounting`, every other pool kind's where it does not.
     #[must_use]
@@ -198,7 +212,7 @@ impl LoadPrecision {
                     role::PROMPT_ACTIVATION => {
                         entry.encoding = match prompt {
                             PromptProduct::Int8 => INT8,
-                            PromptProduct::Bf16 => tenta_core_types::encoding_code::PLAN_BF16,
+                            PromptProduct::Bf16 => BF16,
                             PromptProduct::Native => Role::NATIVE,
                         };
                         if self.prompt_int8 && !int8_runs {
@@ -634,6 +648,26 @@ pub(crate) fn resolve_plan_of(
             && entry.requirement == Role::REQUIRED
             && entry.parameters == [0; 4]
     });
+    // **The bf16 activation road** (ADR-0050 amendment of 2026-12-13): the operator's required `BF16` entry, the Metal
+    // Stream program's alone
+    let prompt_bf16 = match named(role::PROMPT_ACTIVATION) {
+        Some(entry) if entry.encoding == BF16 => {
+            if entry.parameters != [0; 4] {
+                return refuse(entry, "does not compute (the bf16 road takes no parameter)");
+            }
+            if schedule_class
+                .is_some_and(|class| class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS)
+            {
+                return refuse(
+                    entry,
+                    "does not compute for this model (the bf16 activation road is the Metal Stream program's, \
+                     schedule class 5)",
+                );
+            }
+            true
+        }
+        _ => false,
+    };
     // **The answer to each entry.**
     let rows = capability_rows();
     let mut answers = Vec::with_capacity(plan.len());
@@ -677,6 +711,7 @@ pub(crate) fn resolve_plan_of(
         kv_disk_seal,
         lone_decode_row,
         prompt_exact,
+        prompt_bf16,
         answers,
     })
 }

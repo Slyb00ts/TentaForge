@@ -494,6 +494,9 @@ pub(crate) struct HybridEngine {
     half_ready: std::cell::Cell<bool>,
     /// The activation that made the next product's half copy has made it (dense engine's `half_given`).
     half_given: std::cell::Cell<bool>,
+    /// **The Stream program's bf16 activation road** (ADR-0050 amendment of 2026-12-13): set for the products of a pass
+    /// that runs it, each an affine prompt product over bf16 rows into bf16 rows (`stream_product`).
+    bf16_words: std::cell::Cell<bool>,
     /// An MXFP4 group's input still to be quantized: the first product of the group sets it, and
     /// the branch of `encode_product_view` that runs consumes it (fused with the half copy where one
     /// is made, alone otherwise).
@@ -1166,7 +1169,10 @@ impl HybridEngine {
             )),
             None => None,
         };
-        let kernels = KernelSet::compile(device)?;
+        let mut kernels = KernelSet::compile(device)?;
+        // the Stream program's bf16 road keeps the recurrent state in `f32`, as oMLX does (ADR-0050 amendment of
+        // 2026-12-13): the records of `P` are twice as large, the exact road's stays half
+        kernels.set_recurrent_state_half(!seats.recurrent_state_f32);
         let state_element_bytes = if kernels.state_is_half(narrow(widths.state, "state width")?) {
             2
         } else {
@@ -1384,6 +1390,7 @@ impl HybridEngine {
             expert_operands: crate::kernels::ExpertOperands::Bf16,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
+            bf16_words: std::cell::Cell::new(false),
             qdq_pending: std::cell::Cell::new(false),
             pool,
         })

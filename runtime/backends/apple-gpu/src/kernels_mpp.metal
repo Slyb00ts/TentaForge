@@ -4509,6 +4509,68 @@ inline void naxa_mma(thread float (&c0)[8], thread float (&c1)[8], thread const 
     }
 }
 
+// One 16 x 32 x 16 operation over `T` operands (bfloat), as `naxa_mma` lays them out.
+template <typename T>
+inline void naxe_mma(thread float (&c0)[8], thread float (&c1)[8], thread const T (&a)[8], thread const T (&b0)[8],
+                     thread const T (&b1)[8]) {
+    constexpr auto descriptor = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto ct_a = op.get_left_input_cooperative_tensor<T, T, float>();
+    auto ct_b = op.get_right_input_cooperative_tensor<T, T, float>();
+    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        ct_a[i] = a[i];
+        ct_b[i] = b0[i];
+        ct_b[8 + i] = b1[i];
+        ct_c[i] = c0[i];
+        ct_c[8 + i] = c1[i];
+    }
+    op.run(ct_a, ct_b, ct_c);
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        c0[i] = ct_c[i];
+        c1[i] = ct_c[8 + i];
+    }
+}
+
+// **The bf16 operation** (the Stream program's bf16 activation road, ADR-0050 amendment of 2026-12-13): `naxa_mma` over
+// bfloat operands.
+inline void naxa_mma(thread float (&c0)[8], thread float (&c1)[8], thread const bfloat (&a)[8],
+                     thread const bfloat (&b0)[8], thread const bfloat (&b1)[8]) {
+    naxe_mma<bfloat>(c0, c1, a, b0, b1);
+}
+
+// A loader's stage as `T` weights (`NaxaLoader::store`'s places): the `f32` weight `fma(code, scale, bias)` rounded once,
+// as MLX dequantises to bf16.
+template <typename T, uint BITS, uint GROUP>
+inline void naxe_store(thread const NaxaLoader<BITS, GROUP> &loader, threadgroup T *destination) {
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; ++j) {
+        const int from = j * BITS;
+        const ulong low = loader.run[from / 4];
+        const ulong high = from / 4 + 1 < int(BITS) ? ulong(loader.run[from / 4 + 1]) : 0ul;
+        const ulong packed = ((high << 32) | low) >> (8 * (from % 4));
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 8; ++e) {
+            destination[16 * j + e] = T(fma(float(affine_code<BITS>(packed, e)), loader.scale[j / 2], loader.bias[j / 2]));
+        }
+    }
+}
+
+// A loader's stage in the walk's operand word: half as `NaxaLoader::store` always staged it, or bfloat as MLX
+// dequantises (`naxe_store`).
+template <uint BITS, uint GROUP>
+inline void naxa_stage(thread const NaxaLoader<BITS, GROUP> &loader, threadgroup half *destination) {
+    loader.store(destination);
+}
+
+template <uint BITS, uint GROUP>
+inline void naxa_stage(thread const NaxaLoader<BITS, GROUP> &loader, threadgroup bfloat *destination) {
+    naxe_store<bfloat, BITS, GROUP>(loader, destination);
+}
+
 #if !MATRIX_HAND_LAYOUT
 // Off the hand layout: where element e of the 16 x 32 x 16 operands and destination sit, read from the device.
 struct NaxaMap {
@@ -4550,11 +4612,11 @@ inline NaxaMap naxa_map() {
 // weight row `loader_row` as the tile's row `thread_index / 2`, left in `sum` (`sum[j][e]`: operation column j's
 // destination, element e in the device's order). Which weight rows a tile holds moves no sum: each is its own row's K
 // walk in the same order. Answers whether the SIMD group holds tokens of the tile.
-template <uint BITS, uint GROUP, bool ONE>
+template <uint BITS, uint GROUP, bool ONE, typename T = half>
 inline bool naxa_walk(device const uchar *weights,
-                      device const half *input,
+                      device const T *input,
                       constant AffineGemmParams &params,
-                      threadgroup half *staged,
+                      threadgroup T *staged,
                       const int first_token,
                       const int loader_row,
                       uint thread_index,
@@ -4569,14 +4631,14 @@ inline bool naxa_walk(device const uchar *weights,
     const int sm = 16 * int(simd_gid);
     const bool busy = sm < tile_tokens;
     NaxaLoader<BITS, GROUP> loader(weights, loader_row, rows, int(thread_index % 2), steps, params.header);
-    threadgroup half *own = staged + (thread_index / 2) * NAXA_LD + 8 * (thread_index % 2);
+    threadgroup T *own = staged + (thread_index / 2) * NAXA_LD + 8 * (thread_index % 2);
 #if MATRIX_HAND_LAYOUT
     const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
     const int fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
-    device const half *x0 = input + ulong(first_token + min(sm + fm, tile_tokens - 1)) * columns + fn;
-    device const half *x1 = input + ulong(first_token + min(sm + fm + 8, tile_tokens - 1)) * columns + fn;
-    half4 a_now[4][2];
-    half4 a_next[4][2];
+    device const T *x0 = input + ulong(first_token + min(sm + fm, tile_tokens - 1)) * columns + fn;
+    device const T *x1 = input + ulong(first_token + min(sm + fm + 8, tile_tokens - 1)) * columns + fn;
+    vec<T, 4> a_now[4][2];
+    vec<T, 4> a_next[4][2];
 #else
     const NaxaMap map = naxa_map();
 #endif
@@ -4591,13 +4653,13 @@ inline bool naxa_walk(device const uchar *weights,
         }
     }
     loader.fetch(0, int(params.group_shift));
-    loader.store(own);
+    naxa_stage(loader, own);
 #if MATRIX_HAND_LAYOUT
     if (busy) {
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 4; ++s) {
-            a_now[s][0] = *(device const half4 *)(x0 + 16 * s);
-            a_now[s][1] = *(device const half4 *)(x1 + 16 * s);
+            a_now[s][0] = *(device const vec<T, 4> *)(x0 + 16 * s);
+            a_now[s][1] = *(device const vec<T, 4> *)(x1 + 16 * s);
         }
     }
 #endif
@@ -4626,18 +4688,18 @@ inline bool naxa_walk(device const uchar *weights,
             loader.fetch(k_next, int(params.group_shift));
         }
         if (busy) {
-            threadgroup const half *tile_now = staged + (stage & 1) * NAXA_TILE;
+            threadgroup const T *tile_now = staged + (stage & 1) * NAXA_TILE;
 #if MATRIX_HAND_LAYOUT
             const int kn = more ? k_next : k;
             _Pragma("clang loop unroll(full)")
             for (int s = 0; s < 4; ++s) {
-                a_next[s][0] = *(device const half4 *)(x0 + kn + 16 * s);
-                a_next[s][1] = *(device const half4 *)(x1 + kn + 16 * s);
+                a_next[s][0] = *(device const vec<T, 4> *)(x0 + kn + 16 * s);
+                a_next[s][1] = *(device const vec<T, 4> *)(x1 + kn + 16 * s);
             }
-            threadgroup const half *ws = tile_now + fm * NAXA_LD + fn;
+            threadgroup const T *ws = tile_now + fm * NAXA_LD + fn;
             _Pragma("clang loop unroll(full)")
             for (int s = 0; s < 4; ++s) {
-                half a[8];
+                T a[8];
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < 4; ++c) {
                     a[c] = a_now[s][0][c];
@@ -4645,14 +4707,14 @@ inline bool naxa_walk(device const uchar *weights,
                 }
                 _Pragma("clang loop unroll(full)")
                 for (int j = 0; j < 4; j += 2) {
-                    threadgroup const half *p0 = ws + (j * 16) * NAXA_LD + 16 * s;
-                    threadgroup const half *p1 = p0 + 16 * NAXA_LD;
-                    half b0[8];
-                    half b1[8];
+                    threadgroup const T *p0 = ws + (j * 16) * NAXA_LD + 16 * s;
+                    threadgroup const T *p1 = p0 + 16 * NAXA_LD;
+                    T b0[8];
+                    T b1[8];
                     _Pragma("clang loop unroll(full)")
                     for (int r = 0; r < 2; ++r) {
-                        const half4 u0 = *(threadgroup const half4 *)(p0 + r * 8 * NAXA_LD);
-                        const half4 u1 = *(threadgroup const half4 *)(p1 + r * 8 * NAXA_LD);
+                        const vec<T, 4> u0 = *(threadgroup const vec<T, 4> *)(p0 + r * 8 * NAXA_LD);
+                        const vec<T, 4> u1 = *(threadgroup const vec<T, 4> *)(p1 + r * 8 * NAXA_LD);
                         _Pragma("clang loop unroll(full)")
                         for (int c = 0; c < 4; ++c) {
                             b0[4 * r + c] = u0[c];
@@ -4670,23 +4732,23 @@ inline bool naxa_walk(device const uchar *weights,
 #else
             _Pragma("clang loop unroll(full)")
             for (int s = 0; s < 4; ++s) {
-                half a[8];
+                T a[8];
                 _Pragma("clang loop unroll(full)")
                 for (int e = 0; e < 8; ++e) {
                     const int token = first_token + min(sm + map.a_row[e], tile_tokens - 1);
-                    a[e] = map.a_valid[e] ? input[ulong(token) * columns + k + 16 * s + map.a_k[e]] : 0.0h;
+                    a[e] = map.a_valid[e] ? input[ulong(token) * columns + k + 16 * s + map.a_k[e]] : T(0.0f);
                 }
                 _Pragma("clang loop unroll(full)")
                 for (int j = 0; j < 4; j += 2) {
-                    half b0[8];
-                    half b1[8];
+                    T b0[8];
+                    T b1[8];
                     _Pragma("clang loop unroll(full)")
                     for (int e = 0; e < 8; ++e) {
                         b0[e] = map.b_valid[e] ? tile_now[(j * 16 + map.b_row[e]) * NAXA_LD + 16 * s + map.b_k[e]]
-                                               : 0.0h;
+                                               : T(0.0f);
                         b1[e] = map.b_valid[8 + e]
                             ? tile_now[(j * 16 + map.b_row[8 + e]) * NAXA_LD + 16 * s + map.b_k[8 + e]]
-                            : 0.0h;
+                            : T(0.0f);
                     }
                     naxa_mma(acc[j], acc[j + 1], a, b0, b1);
                 }
@@ -4705,7 +4767,7 @@ inline bool naxa_walk(device const uchar *weights,
             }
         }
         if (more) {
-            loader.store(own + ((stage + 1) & 1) * NAXA_TILE);
+            naxa_stage(loader, own + ((stage + 1) & 1) * NAXA_TILE);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         k = k_next;
@@ -4723,23 +4785,23 @@ inline bool naxa_walk(device const uchar *weights,
     return busy;
 }
 
-template <uint BITS, uint GROUP, bool ONE>
+template <uint BITS, uint GROUP, bool ONE, typename T = half, typename O = float>
 kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
-                              device const half *input [[buffer(1)]],
-                              device float *output [[buffer(2)]],
+                              device const T *input [[buffer(1)]],
+                              device O *output [[buffer(2)]],
                               constant AffineGemmParams &params [[buffer(3)]],
                               uint2 tile [[threadgroup_position_in_grid]],
                               uint thread_index [[thread_index_in_threadgroup]],
                               uint simd_gid [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half staged[2 * NAXA_TILE];
+    threadgroup T staged[2 * NAXA_TILE];
     const int first_row = int(tile.x * NAX_BN);
     const int first_token = int(tile.y * NAXA_BM);
     const int rows = int(params.rows);
     const int tile_tokens = min(int(NAXA_BM), int(params.tokens) - first_token);
     const int sm = 16 * int(simd_gid);
     float sum[4][8];
-    if (!naxa_walk<BITS, GROUP, ONE>(weights, input, params, staged, first_token, first_row + int(thread_index / 2),
+    if (!naxa_walk<BITS, GROUP, ONE, T>(weights, input, params, staged, first_token, first_row + int(thread_index / 2),
                                      thread_index, simd_gid, lane, sum)) {
         return;
     }
@@ -4753,15 +4815,15 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
             const int token = sm + fm + 8 * r;
             const int column = first_row + 16 * j + fn;
             if (token < tile_tokens) {
-                device float *destination = output + ulong(first_token + token) * rows + column;
+                device O *destination = output + ulong(first_token + token) * rows + column;
                 if (column + 4 <= rows) {
-                    *(device float4 *)destination = float4(sum[j][4 * r + 0], sum[j][4 * r + 1],
-                                                           sum[j][4 * r + 2], sum[j][4 * r + 3]);
+                    *(device vec<O, 4> *)destination = vec<O, 4>(float4(sum[j][4 * r + 0], sum[j][4 * r + 1],
+                                                                        sum[j][4 * r + 2], sum[j][4 * r + 3]));
                 } else {
                     _Pragma("clang loop unroll(full)")
                     for (int c = 0; c < 4; ++c) {
                         if (column + c < rows) {
-                            destination[c] = sum[j][4 * r + c];
+                            destination[c] = O(sum[j][4 * r + c]);
                         }
                     }
                 }
@@ -4777,20 +4839,27 @@ kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
             const int token = sm + map.c_row[e];
             const int column = first_row + 16 * j + map.c_col[e];
             if (map.c_valid[e] && token < tile_tokens && column < rows) {
-                output[ulong(first_token + token) * rows + column] = e < 8 ? sum[j][e] : sum[j + 1][e - 8];
+                output[ulong(first_token + token) * rows + column] = O(e < 8 ? sum[j][e] : sum[j + 1][e - 8]);
             }
         }
     }
 #endif
 }
 
-#define NAXA_NAMED(name, bits, group, one)                                                           \
-    template [[host_name(name)]] kernel void nax_affine_gemm_t<bits, group, one>(                     \
-        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],        \
-        device float *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],      \
+#define NAXA_TYPED(name, bits, group, one, T, O)                                                     \
+    template [[host_name(name)]] kernel void nax_affine_gemm_t<bits, group, one, T, O>(               \
+        device const uchar *weights [[buffer(0)]], device const T *input [[buffer(1)]],           \
+        device O *output [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],          \
         uint2 tile [[threadgroup_position_in_grid]],                                              \
         uint thread_index [[thread_index_in_threadgroup]],                                        \
         uint simd_gid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);
+#define NAXA_NAMED(name, bits, group, one) NAXA_TYPED(name, bits, group, one, half, float)
+// The bf16 road's product (ADR-0050 amendment of 2026-12-13): bf16 operand and bf16 output, as MLX's `qmm_t` over a
+// bf16 model, the sums `f32`.
+#define NAXA_BF16_INSTANCE(bits, group)                                                              \
+    NAXA_TYPED("nax_affine_gemm_bf16_b" #bits "_g" #group, bits, group, false, bfloat, bfloat)
+#define NAXA_ONE_BF16_INSTANCE(bits, group)                                                          \
+    NAXA_TYPED("nax_affine_gemm_one_bf16_b" #bits "_g" #group, bits, group, true, bfloat, bfloat)
 #define NAXA_INSTANCE(bits, group) NAXA_NAMED("nax_affine_gemm_b" #bits "_g" #group, bits, group, false)
 // The one-accumulator product, for the widths `product_split` gives a split of one (`AFFINE_ONE_BITS`).
 #define NAXA_ONE_INSTANCE(bits, group) NAXA_NAMED("nax_affine_gemm_one_b" #bits "_g" #group, bits, group, true)
@@ -4818,6 +4887,30 @@ NAXA_ONE_INSTANCE(4, 128)
 NAXA_ONE_INSTANCE(8, 32)
 NAXA_ONE_INSTANCE(8, 64)
 NAXA_ONE_INSTANCE(8, 128)
+NAXA_BF16_INSTANCE(2, 32)
+NAXA_BF16_INSTANCE(2, 64)
+NAXA_BF16_INSTANCE(2, 128)
+NAXA_BF16_INSTANCE(3, 32)
+NAXA_BF16_INSTANCE(3, 64)
+NAXA_BF16_INSTANCE(3, 128)
+NAXA_BF16_INSTANCE(4, 32)
+NAXA_BF16_INSTANCE(4, 64)
+NAXA_BF16_INSTANCE(4, 128)
+NAXA_BF16_INSTANCE(5, 32)
+NAXA_BF16_INSTANCE(5, 64)
+NAXA_BF16_INSTANCE(5, 128)
+NAXA_BF16_INSTANCE(6, 32)
+NAXA_BF16_INSTANCE(6, 64)
+NAXA_BF16_INSTANCE(6, 128)
+NAXA_BF16_INSTANCE(8, 32)
+NAXA_BF16_INSTANCE(8, 64)
+NAXA_BF16_INSTANCE(8, 128)
+NAXA_ONE_BF16_INSTANCE(4, 32)
+NAXA_ONE_BF16_INSTANCE(4, 64)
+NAXA_ONE_BF16_INSTANCE(4, 128)
+NAXA_ONE_BF16_INSTANCE(8, 32)
+NAXA_ONE_BF16_INSTANCE(8, 64)
+NAXA_ONE_BF16_INSTANCE(8, 128)
 
 // ---------------------------------------------------------------------------------------------
 // **The gated residual's `up` product with the block input in its epilogue** (the Stream program's prompt read;
@@ -4850,14 +4943,14 @@ inline float naxa_mix_sigmoid(float x) {
 // column in branch 0, the other branches `hidden` apart. FROM_STREAM: `n` is the stream's value instead, and each normed
 // value is made again as the norm made it, `(x · inverse_b) · g_b` (`stream_norm_body`), `g` the gain at the column in
 // branch 0.
-template <bool FROM_STREAM>
-inline float naxa_mix_value(thread const float (&u)[NAXA_MIX_BRANCHES], device const float *n, device const float *g,
+template <bool FROM_STREAM, typename N = float>
+inline float naxa_mix_value(thread const float (&u)[NAXA_MIX_BRANCHES], device const N *n, device const float *g,
                             thread const float (&inverse)[NAXA_MIX_BRANCHES], int hidden) {
     #pragma clang fp contract(off)
     float sum = 0.0f;
     _Pragma("clang loop unroll(full)")
     for (int b = 0; b < int(NAXA_MIX_BRANCHES); ++b) {
-        const float normed = FROM_STREAM ? (n[b * hidden] * inverse[b]) * g[b * hidden] : n[b * hidden];
+        const float normed = FROM_STREAM ? (float(n[b * hidden]) * inverse[b]) * g[b * hidden] : float(n[b * hidden]);
         float term = naxa_mix_sigmoid(u[b]) * normed;
         sum = b == 0 ? term : sum + term;
     }
@@ -4865,11 +4958,12 @@ inline float naxa_mix_value(thread const float (&u)[NAXA_MIX_BRANCHES], device c
 }
 
 // The folded read's body: `rows` the normed stream, or under FROM_STREAM the stream with `gain` (branch-major) and
-// `inverses` (`branches` a token) beside it.
-template <uint BITS, uint GROUP, bool FROM_STREAM>
+// `inverses` (`branches` a token) beside it. On the bf16 activation road (`T` and `N` bfloat) the operand and the normed
+// rows are bf16 and the block input is written once, as bf16, at `copy` (no `f32` rows, no half copy).
+template <uint BITS, uint GROUP, bool FROM_STREAM, typename T = half, typename N = float>
 inline void naxa_mix_read_body(device const uchar *weights,
-                               device const half *input,
-                               device const float *rows,
+                               device const T *input,
+                               device const N *rows,
                                device const float *gain,
                                device const float *inverses,
                                constant AffineGemmParams &params,
@@ -4877,7 +4971,7 @@ inline void naxa_mix_read_body(device const uchar *weights,
                                device half *half_mixed,
                                device bfloat *copy,
                                constant NaxaMixParams &mix,
-                               threadgroup half *staged,
+                               threadgroup T *staged,
                                uint2 tile,
                                uint thread_index,
                                uint simd_gid,
@@ -4889,7 +4983,8 @@ inline void naxa_mix_read_body(device const uchar *weights,
     const int sm = 16 * int(simd_gid);
     const int own = int(thread_index / 2);
     float sum[4][8];
-    const bool busy = naxa_walk<BITS, GROUP, false>(weights, input, params, staged, first_token,
+    constexpr bool BF16_ROAD = !is_same_v<N, float>;
+    const bool busy = naxa_walk<BITS, GROUP, false, T>(weights, input, params, staged, first_token,
                                                     (own / 16) * hidden + first_column + own % 16, thread_index,
                                                     simd_gid, lane, sum);
 #if MATRIX_HAND_LAYOUT
@@ -4904,7 +4999,7 @@ inline void naxa_mix_read_body(device const uchar *weights,
         if (token < tile_tokens) {
             const ulong row = ulong(first_token + token);
             const int column = first_column + fn;
-            device const float *n = rows + row * NAXA_MIX_BRANCHES * ulong(hidden) + column;
+            device const N *n = rows + row * NAXA_MIX_BRANCHES * ulong(hidden) + column;
             float inverse[NAXA_MIX_BRANCHES] = {0.0f, 0.0f, 0.0f, 0.0f};
             if (FROM_STREAM) {
                 const float4 held = *(device const float4 *)(inverses + row * NAXA_MIX_BRANCHES);
@@ -4918,9 +5013,13 @@ inline void naxa_mix_read_body(device const uchar *weights,
             for (int c = 0; c < 4; ++c) {
                 const float u[NAXA_MIX_BRANCHES] = {sum[0][4 * r + c], sum[1][4 * r + c], sum[2][4 * r + c],
                                                     sum[3][4 * r + c]};
-                x[c] = naxa_mix_value<FROM_STREAM>(u, n + c, gain + column + c, inverse, hidden);
+                x[c] = naxa_mix_value<FROM_STREAM, N>(u, n + c, gain + column + c, inverse, hidden);
             }
             const ulong at = row * ulong(hidden) + column;
+            if (BF16_ROAD) {
+                *(device bfloat4 *)(copy + at) = bfloat4(x);
+                continue;
+            }
             *(device float4 *)(mixed + at) = x;
             *(device half4 *)(half_mixed + at) = half4(x);
             if (mix.copy != 0) {
@@ -4962,10 +5061,14 @@ inline void naxa_mix_read_body(device const uchar *weights,
                     inverse[b] = inverses[row * NAXA_MIX_BRANCHES + b];
                 }
             }
-            const float value = naxa_mix_value<FROM_STREAM>(
+            const float value = naxa_mix_value<FROM_STREAM, N>(
                 u, rows + row * NAXA_MIX_BRANCHES * ulong(hidden) + first_column + c, gain + first_column + c, inverse,
                 hidden);
             const ulong at = row * ulong(hidden) + first_column + c;
+            if (BF16_ROAD) {
+                copy[at] = bfloat(value);
+                continue;
+            }
             mixed[at] = value;
             half_mixed[at] = half(value);
             if (mix.copy != 0) {
@@ -5015,6 +5118,52 @@ kernel void nax_affine_mix_read_stream_t(device const uchar *weights [[buffer(0)
     naxa_mix_read_body<BITS, GROUP, true>(weights, input, stream, gain, inverses, params, mixed, half_mixed, copy, mix,
                                           staged, tile, thread_index, simd_gid, lane);
 }
+
+// The bf16 activation road's read (ADR-0050 amendment of 2026-12-13): the mix's activations and the normed rows bf16, the
+// block input written as bf16 alone (`mixed`).
+template <uint BITS, uint GROUP>
+kernel void nax_affine_mix_read_bf16_t(device const uchar *weights [[buffer(0)]],
+                                       device const bfloat *input [[buffer(1)]],
+                                       device const bfloat *normed [[buffer(2)]],
+                                       constant AffineGemmParams &params [[buffer(3)]],
+                                       device bfloat *mixed [[buffer(4)]],
+                                       constant NaxaMixParams &mix [[buffer(5)]],
+                                       uint2 tile [[threadgroup_position_in_grid]],
+                                       uint thread_index [[thread_index_in_threadgroup]],
+                                       uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat staged[2 * NAXA_TILE];
+    naxa_mix_read_body<BITS, GROUP, false, bfloat, bfloat>(weights, input, normed, nullptr, nullptr, params, nullptr,
+                                                           nullptr, mixed, mix, staged, tile, thread_index, simd_gid,
+                                                           lane);
+}
+
+#define NAXA_MIX_BF16_INSTANCE(bits, group)                                                               \
+    template [[host_name("nax_affine_mix_read_bf16_b" #bits "_g" #group)]] kernel void                    \
+    nax_affine_mix_read_bf16_t<bits, group>(                                                              \
+        device const uchar *weights [[buffer(0)]], device const bfloat *input [[buffer(1)]],              \
+        device const bfloat *normed [[buffer(2)]], constant AffineGemmParams &params [[buffer(3)]],       \
+        device bfloat *mixed [[buffer(4)]], constant NaxaMixParams &mix [[buffer(5)]],                    \
+        uint2 tile [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]],   \
+        uint simd_gid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);
+NAXA_MIX_BF16_INSTANCE(2, 32)
+NAXA_MIX_BF16_INSTANCE(2, 64)
+NAXA_MIX_BF16_INSTANCE(2, 128)
+NAXA_MIX_BF16_INSTANCE(3, 32)
+NAXA_MIX_BF16_INSTANCE(3, 64)
+NAXA_MIX_BF16_INSTANCE(3, 128)
+NAXA_MIX_BF16_INSTANCE(4, 32)
+NAXA_MIX_BF16_INSTANCE(4, 64)
+NAXA_MIX_BF16_INSTANCE(4, 128)
+NAXA_MIX_BF16_INSTANCE(5, 32)
+NAXA_MIX_BF16_INSTANCE(5, 64)
+NAXA_MIX_BF16_INSTANCE(5, 128)
+NAXA_MIX_BF16_INSTANCE(6, 32)
+NAXA_MIX_BF16_INSTANCE(6, 64)
+NAXA_MIX_BF16_INSTANCE(6, 128)
+NAXA_MIX_BF16_INSTANCE(8, 32)
+NAXA_MIX_BF16_INSTANCE(8, 64)
+NAXA_MIX_BF16_INSTANCE(8, 128)
 
 #define NAXA_MIX_INSTANCE(bits, group)                                                                    \
     template [[host_name("nax_affine_mix_read_b" #bits "_g" #group)]] kernel void                         \
@@ -5094,48 +5243,7 @@ struct ExpertPromptParams {
 
 constant uint NAXE_BM = 64;
 
-// One 16 x 32 x 16 operation over `T` operands (bfloat), as `naxa_mma` lays them out.
-template <typename T>
-inline void naxe_mma(thread float (&c0)[8], thread float (&c1)[8], thread const T (&a)[8], thread const T (&b0)[8],
-                     thread const T (&b1)[8]) {
-    constexpr auto descriptor = matmul2d_descriptor(
-        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<descriptor, execution_simdgroup> op;
-    auto ct_a = op.get_left_input_cooperative_tensor<T, T, float>();
-    auto ct_b = op.get_right_input_cooperative_tensor<T, T, float>();
-    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 8; ++i) {
-        ct_a[i] = a[i];
-        ct_b[i] = b0[i];
-        ct_b[8 + i] = b1[i];
-        ct_c[i] = c0[i];
-        ct_c[8 + i] = c1[i];
-    }
-    op.run(ct_a, ct_b, ct_c);
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 8; ++i) {
-        c0[i] = ct_c[i];
-        c1[i] = ct_c[8 + i];
-    }
-}
 
-// A loader's stage as `T` weights (`NaxaLoader::store`'s places): the `f32` weight `fma(code, scale, bias)` rounded once,
-// as MLX dequantises to bf16.
-template <typename T, uint BITS, uint GROUP>
-inline void naxe_store(thread const NaxaLoader<BITS, GROUP> &loader, threadgroup T *destination) {
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 4; ++j) {
-        const int from = j * BITS;
-        const ulong low = loader.run[from / 4];
-        const ulong high = from / 4 + 1 < int(BITS) ? ulong(loader.run[from / 4 + 1]) : 0ul;
-        const ulong packed = ((high << 32) | low) >> (8 * (from % 4));
-        _Pragma("clang loop unroll(full)")
-        for (int e = 0; e < 8; ++e) {
-            destination[16 * j + e] = T(fma(float(affine_code<BITS>(packed, e)), loader.scale[j / 2], loader.bias[j / 2]));
-        }
-    }
-}
 
 // **Tile `tile`'s run** (MLX's `schedule_row_tile`): its expert, its first sorted position and its positions; false past
 // the pass's last run. Every lane of a SIMD group answers the same.

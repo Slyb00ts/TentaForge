@@ -63,10 +63,10 @@ inline float stream_block_total(float partial, threadgroup float *sums, uint lan
 // Under INVERSE (`stream_norm_inverse_f16`, with HALF) the normed values are written only as their half copy, and the
 // branch's `inverse` at `(row, branch)` of `normed` (`branches` a row): the folded read
 // (`nax_affine_mix_read_stream_*`) makes each normed value again from the stream, `(x * inverse) * g`, the same word.
-template <bool HALF, bool INVERSE>
-inline void stream_norm_body(device const float *stream,
+template <bool HALF, bool INVERSE, typename S = float, typename N = float>
+inline void stream_norm_body(device const S *stream,
                              device const float *gain,
-                             device float *normed,
+                             device N *normed,
                              device half *half_normed,
                              constant StreamNormParams &params,
                              uint2 group,
@@ -76,21 +76,21 @@ inline void stream_norm_body(device const float *stream,
                              threadgroup float *sums) {
     #pragma clang fp contract(off)
     ulong at = (ulong(group.y) * params.branches + group.x) * params.hidden;
-    device const float *x = stream + at;
+    device const S *x = stream + at;
     float partial = 0.0f;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
-        partial += x[i] * x[i];
+        partial += float(x[i]) * float(x[i]);
     }
     float total = stream_block_total(partial, sums, lane, simd_group);
     float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
     if (INVERSE && tid == 0) {
-        normed[ulong(group.y) * params.branches + group.x] = inverse;
+        normed[ulong(group.y) * params.branches + group.x] = N(inverse);
     }
     device const float *g = gain + ulong(group.x) * params.hidden;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
-        float value = (x[i] * inverse) * g[i];
+        float value = (float(x[i]) * inverse) * g[i];
         if (!INVERSE) {
-            normed[at + i] = value;
+            normed[at + i] = N(value);
         }
         if (HALF) {
             half_normed[at + i] = half(value);
@@ -123,15 +123,30 @@ kernel void stream_norm_f16(device const float *stream [[buffer(0)]],
     stream_norm_body<true, false>(stream, gain, normed, half_normed, params, group, tid, lane, simd_group, sums);
 }
 
+// The bf16 activation road's norm (ADR-0050 amendment of 2026-12-13): the bf16 stream normed into bf16 rows, the sums
+// `f32` (MLX's `rms_norm` over a bf16 model).
+kernel void stream_norm_bf16(device const bfloat *stream [[buffer(0)]],
+                             device const float *gain [[buffer(1)]],
+                             device bfloat *normed [[buffer(2)]],
+                             constant StreamNormParams &params [[buffer(3)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_norm_body<false, false, bfloat, bfloat>(stream, gain, normed, nullptr, params, group, tid, lane, simd_group,
+                                                   sums);
+}
+
 // **The write, then the next read's norm** (threadgroup (branch, row)): `R_b = R_b + y * s_b` for each element the
 // thread owns, written back, and the norm of the written values as `stream_norm_f32` takes it (under HALF its half
 // copy too, as `stream_norm_f16` writes it).
-template <bool HALF, bool INVERSE>
-inline void stream_write_norm_body(device float *stream,
-                                   device const float *output,
+template <bool HALF, bool INVERSE, typename S = float, typename N = float>
+inline void stream_write_norm_body(device S *stream,
+                                   device const S *output,
                                    device const float *scalars,
                                    device const float *gain,
-                                   device float *normed,
+                                   device N *normed,
                                    device half *half_normed,
                                    constant StreamNormParams &params,
                                    uint2 group,
@@ -141,26 +156,27 @@ inline void stream_write_norm_body(device float *stream,
                                    threadgroup float *sums) {
     #pragma clang fp contract(off)
     ulong at = (ulong(group.y) * params.branches + group.x) * params.hidden;
-    device float *x = stream + at;
-    device const float *y = output + ulong(group.y) * params.hidden;
+    device S *x = stream + at;
+    device const S *y = output + ulong(group.y) * params.hidden;
     float s = scalars[ulong(group.y) * params.scalar_stride + group.x];
     float partial = 0.0f;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
-        float term = y[i] * s;
-        float value = x[i] + term;
-        x[i] = value;
+        // (bf16) the sum rounded once where it is stored, its norm the stored value's
+        float term = float(y[i]) * s;
+        float value = float(S(float(x[i]) + term));
+        x[i] = S(value);
         partial += value * value;
     }
     float total = stream_block_total(partial, sums, lane, simd_group);
     float inverse = 1.0f / sqrt(total / float(params.hidden) + params.epsilon);
     if (INVERSE && tid == 0) {
-        normed[ulong(group.y) * params.branches + group.x] = inverse;
+        normed[ulong(group.y) * params.branches + group.x] = N(inverse);
     }
     device const float *g = gain + ulong(group.x) * params.hidden;
     for (uint i = tid; i < params.hidden; i += STREAM_NORM_THREADS) {
-        float value = (x[i] * inverse) * g[i];
+        float value = (float(x[i]) * inverse) * g[i];
         if (!INVERSE) {
-            normed[at + i] = value;
+            normed[at + i] = N(value);
         }
         if (HALF) {
             half_normed[at + i] = half(value);
@@ -197,6 +213,23 @@ kernel void stream_write_norm_f16(device float *stream [[buffer(0)]],
     threadgroup float sums[STREAM_NORM_THREADS / 32];
     stream_write_norm_body<true, false>(stream, output, scalars, gain, normed, half_normed, params, group, tid, lane,
                                         simd_group, sums);
+}
+
+// The bf16 activation road's write and norm: the bf16 block output written into the bf16 stream, each sum rounded once
+// to bf16 where it is stored (MLX's `_hc_write`), then the stored stream normed into bf16 rows.
+kernel void stream_write_norm_bf16(device bfloat *stream [[buffer(0)]],
+                                   device const bfloat *output [[buffer(1)]],
+                                   device const float *scalars [[buffer(2)]],
+                                   device const float *gain [[buffer(3)]],
+                                   device bfloat *normed [[buffer(4)]],
+                                   constant StreamNormParams &params [[buffer(5)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    stream_write_norm_body<false, false, bfloat, bfloat>(stream, output, scalars, gain, normed, nullptr, params, group,
+                                                         tid, lane, simd_group, sums);
 }
 
 // The norms of a pass whose reads are folded into their `up` products from the stream: the half copy and each branch's
@@ -248,8 +281,8 @@ inline float stream_sigmoid(float x) {
 // `v = d[r] / branches`, and `s[b] = 2 * sigmoid(i[b] / branches)`. `Low` is `float`, or `half` (`stream_mix_scalars_f16`):
 // each activation written only as its rounding to half, the bits `f32_to_f16` gives the `float` one, the copy the `up`
 // product on the matrix units reads.
-template <typename Low>
-inline void stream_mix_scalars_body(device const float *di, device Low *low, device float *scalars,
+template <typename Low, typename D = float>
+inline void stream_mix_scalars_body(device const D *di, device Low *low, device float *scalars,
                                     constant MixScalarsParams &params, uint index) {
     #pragma clang fp contract(off)
     uint per_row = params.rank + params.injects;
@@ -258,7 +291,7 @@ inline void stream_mix_scalars_body(device const float *di, device Low *low, dev
     }
     uint row = index / per_row;
     uint i = index % per_row;
-    float v = di[ulong(row) * params.di_stride + i] / params.branches;
+    float v = float(di[ulong(row) * params.di_stride + i]) / params.branches;
     float sigmoid = stream_sigmoid(v);
     if (i < params.rank) {
         const float activation = v * sigmoid;
@@ -282,6 +315,16 @@ kernel void stream_mix_scalars_f16(device const float *di [[buffer(0)]],
                                    constant MixScalarsParams &params [[buffer(3)]],
                                    uint index [[thread_position_in_grid]]) {
     stream_mix_scalars_body<half>(di, low, scalars, params, index);
+}
+
+// The bf16 activation road's mix scalars: the `[down | inject]` product's bf16 rows in, the activations bf16 (the `up`
+// product's operand), the write scalars `f32`.
+kernel void stream_mix_scalars_bf16(device const bfloat *di [[buffer(0)]],
+                                    device bfloat *low [[buffer(1)]],
+                                    device float *scalars [[buffer(2)]],
+                                    constant MixScalarsParams &params [[buffer(3)]],
+                                    uint index [[thread_position_in_grid]]) {
+    stream_mix_scalars_body<bfloat, bfloat>(di, low, scalars, params, index);
 }
 
 struct MixReadParams {
@@ -427,7 +470,8 @@ kernel void stream_route_logits_f32(device const float *input [[buffer(0)]],
 constant uint ROUTE_TILE = 32;
 constant uint ROUTE_TILE_THREADS = 128;
 
-kernel void stream_route_logits_prompt_f32(device const float *input [[buffer(0)]],
+template <typename I>
+kernel void stream_route_logits_prompt_t(device const I *input [[buffer(0)]],
                                            device const float *router [[buffer(1)]],
                                            device const float *shared_gate [[buffer(2)]],
                                            device float *logits [[buffer(3)]],
@@ -447,7 +491,7 @@ kernel void stream_route_logits_prompt_f32(device const float *input [[buffer(0)
     const uint part = 8 * (tid % 4);
     const uint row = first_row + line;
     const uint logit = first_logit + line;
-    device const float *x_row = row < rows ? input + ulong(row) * hidden : nullptr;
+    device const I *x_row = row < rows ? input + ulong(row) * hidden : nullptr;
     device const float *w_row = logit < params.experts ? router + ulong(logit) * hidden
                                 : logit == params.experts ? shared_gate
                                                           : nullptr;
@@ -458,9 +502,9 @@ kernel void stream_route_logits_prompt_f32(device const float *input [[buffer(0)
     for (uint k = 0; k < hidden; k += ROUTE_TILE) {
         const float4 zero = float4(0.0f);
         *(threadgroup float4 *)(x_tile + line * ROUTE_TILE + part) =
-            x_row != nullptr ? *(device const float4 *)(x_row + k + part) : zero;
+            x_row != nullptr ? float4(*(device const vec<I, 4> *)(x_row + k + part)) : zero;
         *(threadgroup float4 *)(x_tile + line * ROUTE_TILE + part + 4) =
-            x_row != nullptr ? *(device const float4 *)(x_row + k + part + 4) : zero;
+            x_row != nullptr ? float4(*(device const vec<I, 4> *)(x_row + k + part + 4)) : zero;
         *(threadgroup float4 *)(w_tile + line * ROUTE_TILE + part) =
             w_row != nullptr ? *(device const float4 *)(w_row + k + part) : zero;
         *(threadgroup float4 *)(w_tile + line * ROUTE_TILE + part + 4) =
@@ -489,6 +533,17 @@ kernel void stream_route_logits_prompt_f32(device const float *input [[buffer(0)
         }
     }
 }
+
+#define ROUTE_LOGITS_PROMPT_INSTANCE(NAME, I)                                                        \
+    template [[host_name(NAME)]] kernel void stream_route_logits_prompt_t<I>(                        \
+        device const I *input [[buffer(0)]], device const float *router [[buffer(1)]],               \
+        device const float *shared_gate [[buffer(2)]], device float *logits [[buffer(3)]],           \
+        constant RouteParams &params [[buffer(4)]], constant uint &rows [[buffer(5)]],               \
+        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],      \
+        uint simd_group [[simdgroup_index_in_threadgroup]]);
+ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_f32", float)
+// the bf16 road's block input, widened exactly as it is staged; the logits `f32`
+ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_bf16", bfloat)
 
 // **One row's route** (threadgroup a row, 256 threads) from its logits (`stream_route_logits_f32`):
 // - the largest logit `mx` (a NaN is never larger; exact in any order);
@@ -1480,11 +1535,11 @@ STREAM_EXPERT_AFFINE_WIDTH(8)
 // ---------------------------------------------------------------------------------------------
 // Under HALF each gated value is also written rounded to half at its place of `half_output` (`stream_norm_gate_f16`): the
 // half copy the output product on the matrix units reads, the bits `f32_to_f16` gives the same float.
-template <bool HALF>
-inline void stream_norm_gate_body(device const float *input,
+template <bool HALF, typename S = float>
+inline void stream_norm_gate_body(device const S *input,
                                   device const float *weight,
-                                  device const float *gate,
-                                  device float *output,
+                                  device const S *gate,
+                                  device S *output,
                                   device half *half_output,
                                   constant RmsNormParams &params,
                                   uint row,
@@ -1494,13 +1549,13 @@ inline void stream_norm_gate_body(device const float *input,
                                   uint simd_group,
                                   uint simd_groups,
                                   threadgroup float *partial) {
-    device const float *x = input + ulong(row) * params.input_stride;
-    device float *y = output + ulong(row) * params.columns;
-    device const float *g = gate + ulong(row) * params.columns;
+    device const S *x = input + ulong(row) * params.input_stride;
+    device S *y = output + ulong(row) * params.columns;
+    device const S *g = gate + ulong(row) * params.columns;
 
     float sum = 0.0f;
     for (uint column = thread_index; column < params.columns; column += threads) {
-        float value = x[column];
+        float value = float(x[column]);
         sum += value * value;
     }
     sum = simd_sum(sum);
@@ -1519,9 +1574,9 @@ inline void stream_norm_gate_body(device const float *input,
 
     float inverse = 1.0f / sqrt(partial[0] / float(params.columns) + params.epsilon);
     for (uint column = thread_index; column < params.columns; column += threads) {
-        float normed = x[column] * inverse * weight[column];
-        float value = normed * (1.0f / (1.0f + exp(-g[column])));
-        y[column] = value;
+        float normed = float(x[column]) * inverse * weight[column];
+        float value = normed * (1.0f / (1.0f + exp(-float(g[column]))));
+        y[column] = S(value);
         if (HALF) {
             half_output[ulong(row) * params.columns + column] = half(value);
         }
@@ -1559,6 +1614,24 @@ kernel void stream_norm_gate_f16(device const float *input [[buffer(0)]],
     threadgroup float partial[32];
     stream_norm_gate_body<true>(input, weight, gate, output, half_output, params, row, thread_index, threads, lane,
                                 simd_group, simd_groups, partial);
+}
+
+// The bf16 activation road's gated output norm: the delta rule's rows and the gates bf16, the gated rows bf16 (the
+// output product's operand), every sum `f32` (MLX's `RMSNormGated` over a bf16 model).
+kernel void stream_norm_gate_bf16(device const bfloat *input [[buffer(0)]],
+                                  device const float *weight [[buffer(1)]],
+                                  device const bfloat *gate [[buffer(2)]],
+                                  device bfloat *output [[buffer(3)]],
+                                  constant RmsNormParams &params [[buffer(4)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  uint thread_index [[thread_index_in_threadgroup]],
+                                  uint threads [[threads_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]],
+                                  uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    stream_norm_gate_body<false, bfloat>(input, weight, gate, output, nullptr, params, row, thread_index, threads, lane,
+                                         simd_group, simd_groups, partial);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2565,12 +2638,13 @@ struct CombineParams {
 
 // **The combine** (a thread an output; `tenta_schedule::routed::combine_row` bit for bit): `y = +0`, then for each rank
 // in ascending order (so experts ascending) `y = y + w_rank * o[slot_of(row, rank)][c]`, then `y + gate * shared[c]`.
-kernel void stream_combine_f32(device const float *outputs [[buffer(0)]],
+template <typename S>
+kernel void stream_combine_t(device const float *outputs [[buffer(0)]],
                                device const uint *slot_of [[buffer(1)]],
                                device const float *weights [[buffer(2)]],
-                               device const float *shared [[buffer(3)]],
+                               device const S *shared [[buffer(3)]],
                                device const float *gates [[buffer(4)]],
-                               device float *combined [[buffer(5)]],
+                               device S *combined [[buffer(5)]],
                                constant CombineParams &params [[buffer(6)]],
                                uint index [[thread_position_in_grid]]) {
     #pragma clang fp contract(off)
@@ -2585,9 +2659,19 @@ kernel void stream_combine_f32(device const float *outputs [[buffer(0)]],
         float term = weights[slot] * outputs[ulong(slot_of[slot]) * params.hidden + c];
         sum += term;
     }
-    float shared_term = gates[row] * shared[index];
-    combined[index] = sum + shared_term;
+    float shared_term = gates[row] * float(shared[index]);
+    combined[index] = S(sum + shared_term);
 }
+
+#define STREAM_COMBINE_INSTANCE(NAME, S)                                                             \
+    template [[host_name(NAME)]] kernel void stream_combine_t<S>(                                    \
+        device const float *outputs [[buffer(0)]], device const uint *slot_of [[buffer(1)]],         \
+        device const float *weights [[buffer(2)]], device const S *shared [[buffer(3)]],             \
+        device const float *gates [[buffer(4)]], device S *combined [[buffer(5)]],                   \
+        constant CombineParams &params [[buffer(6)]], uint index [[thread_position_in_grid]]);
+STREAM_COMBINE_INSTANCE("stream_combine_f32", float)
+// the bf16 road: the shared expert's rows and the block's output bf16, the experts' rows and every sum `f32`
+STREAM_COMBINE_INSTANCE("stream_combine_bf16", bfloat)
 
 // ---------------------------------------------------------------------------------------------
 // A pass's rows, as the indexer, the masked attention and the n-gram layer read them (slice 4): five words a row,
@@ -2716,7 +2800,8 @@ inline float qsa_rotate(float value, uint t, device const float *angles, threadg
 }
 
 // `turns`: four times 32 values a row, the cosines and sines at the row's position, then at its block's first.
-kernel void stream_qsa_prep_f32(device const float *projected [[buffer(0)]],
+template <typename P>
+kernel void stream_qsa_prep_t(device const P *projected [[buffer(0)]],
                                 device const uint *rows [[buffer(1)]],
                                 device const float *turns [[buffer(2)]],
                                 device const float *query_gain [[buffer(3)]],
@@ -2735,9 +2820,9 @@ kernel void stream_qsa_prep_f32(device const float *projected [[buffer(0)]],
     threadgroup float slab[QSA_WIDTH];
     StreamRow r = stream_row(rows, row);
     device const float *angles = turns + ulong(row) * 4 * QSA_PAIRS;
-    device const float *input = projected + ulong(row) * params.projected_stride;
+    device const P *input = projected + ulong(row) * params.projected_stride;
     for (uint h = 0; h < QSA_HEADS; ++h) {
-        float n = qsa_norm(input[h * QSA_WIDTH + t], query_gain[t], params.epsilon, sums, lane, simd_group);
+        float n = qsa_norm(float(input[h * QSA_WIDTH + t]), query_gain[t], params.epsilon, sums, lane, simd_group);
         queries[(ulong(row) * QSA_HEADS + h) * QSA_WIDTH + t] = qsa_rotate(n, t, angles, slab);
     }
     if ((r.position + 1) % QSA_BLOCK != 0) {
@@ -2749,7 +2834,7 @@ kernel void stream_qsa_prep_f32(device const float *projected [[buffer(0)]],
     for (uint i = 0; i < QSA_BLOCK; ++i) {
         uint q = block_first + i;
         float value = q >= seat_first
-            ? projected[ulong(r.first_row + (q - seat_first)) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t]
+            ? float(projected[ulong(r.first_row + (q - seat_first)) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t])
             : ring[ulong(r.record) * params.ring_stride + (q % QSA_BLOCK) * QSA_WIDTH + t];
         sum = sum + value;
     }
@@ -2761,6 +2846,19 @@ kernel void stream_qsa_prep_f32(device const float *projected [[buffer(0)]],
     index_keys[(ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH + t] = half(key);
 }
 
+#define QSA_PREP_INSTANCE(NAME, P)                                                                   \
+    template [[host_name(NAME)]] kernel void stream_qsa_prep_t<P>(                                   \
+        device const P *projected [[buffer(0)]], device const uint *rows [[buffer(1)]],              \
+        device const float *turns [[buffer(2)]], device const float *query_gain [[buffer(3)]],       \
+        device const float *key_gain [[buffer(4)]], device const float *ring [[buffer(5)]],          \
+        device const uint *table [[buffer(6)]], device float *queries [[buffer(7)]],                 \
+        device half *index_keys [[buffer(8)]], constant QsaPrepParams &params [[buffer(9)]],         \
+        uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],           \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+QSA_PREP_INSTANCE("stream_qsa_prep_f32", float)
+// the bf16 road's projected index rows, widened exactly; the queries, the ring and every sum `f32`
+QSA_PREP_INSTANCE("stream_qsa_prep_bf16", bfloat)
+
 struct QsaRingParams {
     uint rows;
     uint projected_stride;
@@ -2768,7 +2866,8 @@ struct QsaRingParams {
 };
 
 // A thread an element of a row: the raw key of a row whose block is still open at its seat's last row of the pass.
-kernel void stream_qsa_ring_f32(device const float *projected [[buffer(0)]],
+template <typename P>
+kernel void stream_qsa_ring_t(device const P *projected [[buffer(0)]],
                                 device const uint *rows [[buffer(1)]],
                                 device float *ring [[buffer(2)]],
                                 constant QsaRingParams &params [[buffer(3)]],
@@ -2784,8 +2883,16 @@ kernel void stream_qsa_ring_f32(device const float *projected [[buffer(0)]],
         return;
     }
     ring[ulong(r.record) * params.ring_stride + (r.position % QSA_BLOCK) * QSA_WIDTH + t] =
-        projected[ulong(row) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t];
+        float(projected[ulong(row) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t]);
 }
+
+#define QSA_RING_INSTANCE(NAME, P)                                                                   \
+    template [[host_name(NAME)]] kernel void stream_qsa_ring_t<P>(                                   \
+        device const P *projected [[buffer(0)]], device const uint *rows [[buffer(1)]],              \
+        device float *ring [[buffer(2)]], constant QsaRingParams &params [[buffer(3)]],              \
+        uint index [[thread_position_in_grid]]);
+QSA_RING_INSTANCE("stream_qsa_ring_f32", float)
+QSA_RING_INSTANCE("stream_qsa_ring_bf16", bfloat)
 
 struct QsaScoreParams {
     uint rows;
@@ -3300,9 +3407,10 @@ struct NgramGateParams {
     float root;
 };
 
-kernel void stream_ngram_gate_f32(device const float *stream [[buffer(0)]],
-                                  device const float *keys [[buffer(1)]],
-                                  device const float *values [[buffer(2)]],
+template <typename S>
+kernel void stream_ngram_gate_t(device const S *stream [[buffer(0)]],
+                                  device const S *keys [[buffer(1)]],
+                                  device const S *values [[buffer(2)]],
                                   device const float *key_gain [[buffer(3)]],
                                   device const float *query_gain [[buffer(4)]],
                                   device const float *conv_gain [[buffer(5)]],
@@ -3320,27 +3428,27 @@ kernel void stream_ngram_gate_f32(device const float *stream [[buffer(0)]],
     uint row = group.y;
     ulong at = (ulong(row) * params.branches + branch) * hidden;
     ulong gain_at = ulong(branch) * hidden;
-    device const float *x = stream + at;
-    device const float *k = keys + ulong(row) * params.key_stride + gain_at;
-    device const float *v = values + ulong(row) * params.value_stride;
+    device const S *x = stream + at;
+    device const S *k = keys + ulong(row) * params.key_stride + gain_at;
+    device const S *v = values + ulong(row) * params.value_stride;
     float partial = 0.0f;
     for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
-        partial += k[i] * k[i];
+        partial += float(k[i]) * float(k[i]);
     }
     float key_inverse = 1.0f / sqrt(stream_block_total(partial, sums, lane, simd_group) / float(hidden)
                                     + params.epsilon);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     partial = 0.0f;
     for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
-        partial += x[i] * x[i];
+        partial += float(x[i]) * float(x[i]);
     }
     float query_inverse = 1.0f / sqrt(stream_block_total(partial, sums, lane, simd_group) / float(hidden)
                                       + params.epsilon);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     partial = 0.0f;
     for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
-        float key = (k[i] * key_inverse) * key_gain[gain_at + i];
-        float query = (x[i] * query_inverse) * query_gain[gain_at + i];
+        float key = (float(k[i]) * key_inverse) * key_gain[gain_at + i];
+        float query = (float(x[i]) * query_inverse) * query_gain[gain_at + i];
         partial += key * query;
     }
     float gate = stream_block_total(partial, sums, lane, simd_group) / params.root;
@@ -3349,17 +3457,30 @@ kernel void stream_ngram_gate_f32(device const float *stream [[buffer(0)]],
     float scale = stream_sigmoid(gate);
     partial = 0.0f;
     for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
-        float u = scale * v[i];
+        float u = scale * float(v[i]);
         partial += u * u;
     }
     float conv_inverse = 1.0f / sqrt(stream_block_total(partial, sums, lane, simd_group) / float(hidden)
                                      + params.epsilon);
     for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
-        float u = scale * v[i];
+        float u = scale * float(v[i]);
         gated[at + i] = u;
         normed[at + i] = (u * conv_inverse) * conv_gain[gain_at + i];
     }
 }
+
+#define NGRAM_GATE_INSTANCE(NAME, S)                                                                 \
+    template [[host_name(NAME)]] kernel void stream_ngram_gate_t<S>(                                 \
+        device const S *stream [[buffer(0)]], device const S *keys [[buffer(1)]],                    \
+        device const S *values [[buffer(2)]], device const float *key_gain [[buffer(3)]],            \
+        device const float *query_gain [[buffer(4)]], device const float *conv_gain [[buffer(5)]],   \
+        device float *gated [[buffer(6)]], device float *normed [[buffer(7)]],                       \
+        constant NgramGateParams &params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]], \
+        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],           \
+        uint simd_group [[simdgroup_index_in_threadgroup]]);
+NGRAM_GATE_INSTANCE("stream_ngram_gate_f32", float)
+// the bf16 road: the stream and the key and value products' rows bf16, the gated and normed rows (the history's) `f32`
+NGRAM_GATE_INSTANCE("stream_ngram_gate_bf16", bfloat)
 
 struct NgramConvParams {
     uint rows;
@@ -3372,12 +3493,13 @@ struct NgramConvParams {
     uint history_stride;
 };
 
-kernel void stream_ngram_conv_f32(device const float *normed [[buffer(0)]],
+template <typename S>
+kernel void stream_ngram_conv_t(device const float *normed [[buffer(0)]],
                                   device const float *gated [[buffer(1)]],
                                   device const float *history [[buffer(2)]],
                                   device const float *conv [[buffer(3)]],
                                   device const uint *rows [[buffer(4)]],
-                                  device float *stream [[buffer(5)]],
+                                  device S *stream [[buffer(5)]],
                                   constant NgramConvParams &params [[buffer(6)]],
                                   uint index [[thread_position_in_grid]]) {
     #pragma clang fp contract(off)
@@ -3403,8 +3525,17 @@ kernel void stream_ngram_conv_f32(device const float *normed [[buffer(0)]],
     }
     float activated = sum * stream_sigmoid(sum);
     float added = gated[index] + activated;
-    stream[index] = stream[index] + added;
+    stream[index] = S(float(stream[index]) + added);
 }
+
+#define NGRAM_CONV_INSTANCE(NAME, S)                                                                 \
+    template [[host_name(NAME)]] kernel void stream_ngram_conv_t<S>(                                 \
+        device const float *normed [[buffer(0)]], device const float *gated [[buffer(1)]],           \
+        device const float *history [[buffer(2)]], device const float *conv [[buffer(3)]],           \
+        device const uint *rows [[buffer(4)]], device S *stream [[buffer(5)]],                       \
+        constant NgramConvParams &params [[buffer(6)]], uint index [[thread_position_in_grid]]);
+NGRAM_CONV_INSTANCE("stream_ngram_conv_f32", float)
+NGRAM_CONV_INSTANCE("stream_ngram_conv_bf16", bfloat)
 
 // A thread a value of a row among its seat's last `history_rows` of the pass.
 kernel void stream_ngram_keep_f32(device const float *normed [[buffer(0)]],
