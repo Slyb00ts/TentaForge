@@ -67,6 +67,10 @@ pub(crate) struct PassAttention<'a> {
     pub(crate) scale: f32,
     pub(crate) place: Option<WindowedPlace>,
     pub(crate) select: Option<(&'a DeviceBuffer, u32)>,
+    /// **The rows' run words** (`DenseBuffers::runs`), where a one-row pass's rows may be runs of a seat: a launch over
+    /// the pools takes [`FlashDecode::stacked`] with them where the engine loaded it, every row the bits of the
+    /// one-row kernel alone; `None` the one-row kernel.
+    pub(crate) runs: Option<&'a DeviceBuffer>,
     pub(crate) store: Option<(u64, u64, u32)>,
 }
 
@@ -103,6 +107,7 @@ pub(crate) fn selected_flash_decode(
                 paged_flash_decode::flash_split_rule(t).selected_prompt.tile,
             ),
         )?),
+        stacked: None,
         multiprocessors: card.info().multiprocessors,
         plan,
     })
@@ -406,6 +411,17 @@ impl PassAttention<'_> {
                     work_of(from, count)?,
                 );
                 let rows_select = self.selection_rows(from, count)?;
+                // a stack of a run's rows a block where the engine loaded the stacked kernel and the pass names its runs
+                // (a launch over the pools: a streamed row's spans start at their own splits)
+                let stacked = fd
+                    .stacked
+                    .as_ref()
+                    .zip(self.runs)
+                    .filter(|_| ring.is_none() && rows_select.is_none());
+                let rows_runs = match stacked {
+                    Some((_, runs)) => Some(rows_of(runs, 1, from, count)?),
+                    None => None,
+                };
                 let mut args = vec![
                     Arg::View(&rows_q),
                     keys,
@@ -429,7 +445,13 @@ impl PassAttention<'_> {
                     args.extend([Arg::View(select), Arg::U32(*words)]);
                 }
                 args.extend(self.attention_tail(from));
-                fd.decode.launch(grid, fc.block, 0, &args, Some(stream))?;
+                match (stacked, &rows_runs) {
+                    (Some((kernel, _)), Some(runs)) => {
+                        args.push(Arg::View(runs));
+                        kernel.launch(grid, fc.block, 0, &args, Some(stream))?;
+                    }
+                    _ => fd.decode.launch(grid, fc.block, 0, &args, Some(stream))?,
+                }
                 Ok(())
             };
             match ring {

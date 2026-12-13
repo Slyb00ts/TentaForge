@@ -443,6 +443,40 @@ pub(super) fn emit_tier_select(
     k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
 }
 
+/// Builds `paged_flash_decode_split_f16_d{head_dim}_win_stk`: [`paged_flash_decode_split_windowed_f16`] whose block takes a
+/// **stack** of a seat's consecutive rows (a verify run's), the mma tile's sixteen rows (row, head) pairs: row `i / group`
+/// of the stack and head `i % group` of the key head's group, so a block reads each key and value tile once for
+/// `16 / group` rows (eight at Gemma 4's sliding heads, two at its full heads). Its parameters are that kernel's, then
+/// `runs` (one `u32` a row of the launch: its offset in its seat's run in the low 16 bits, the rows left in the run from
+/// it, itself included, in the high 16; the host's `stack_words`). Block `y` takes a stack where row `y` begins one (the
+/// launch's first row, a row whose offset is a multiple of `16 / group`, or a row whose effective split is not the row
+/// before it's), of the rows from it to the next such row, within its run and the launch; any other block returns at
+/// once. Every row of a stack has one effective split ([`super::paged_flash_split::emit_effective_split`] of its own
+/// length), so a stack's blocks are the splits each of its rows takes alone. Each row keeps its own length, first
+/// visible position and walk: a key tile the row does not walk alone (below the tile of its first visible position or
+/// past its length) scores `-inf` at every position, and its rescale is one, so its state is the state it had; its record
+/// is written only where its split holds a position it sees. A row of a stack answers the bits of the kernel without
+/// stacks at its own length while the values of the sequence its tiles hold are finite: a tile's zero weights multiply
+/// the values between the stack's first row's window and its own, and between its length and the stack's last row's (the
+/// prompt tile kernel's rule, [`super::paged_flash_split::paged_flash_prompt_split_windowed_f16`]). A launch of runs of
+/// one row is the kernel without stacks, block for block. Built over an f16 pool with `f32` accumulators.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, half accumulators, or a builder error.
+pub fn paged_flash_decode_split_stacked_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    decode_split_built(
+        target,
+        head_dim,
+        (false, accumulate, true),
+        RecordColumns::of(accumulate),
+        (false, true),
+    )
+}
+
 /// The decode kernel whose records keep their output's columns as `record` says: the builders pass the accumulation's
 /// own ([`RecordColumns::of`]); `f32` columns under half accumulators are built for the test that holds the two to the
 /// same bits alone. `selected` reads each row's selection ([`paged_flash_decode_split_selected_f16`]).
@@ -456,6 +490,29 @@ pub(super) fn paged_flash_decode_split(
     record: RecordColumns,
     selected: bool,
 ) -> Result<PtxKernel, EmitError> {
+    decode_split_built(
+        target,
+        head_dim,
+        (e4m3, accumulate, windowed),
+        record,
+        (selected, false),
+    )
+}
+
+/// [`paged_flash_decode_split`], and (`stacked`) [`paged_flash_decode_split_stacked_f16`].
+#[allow(clippy::too_many_lines)]
+fn decode_split_built(
+    target: Target,
+    head_dim: u32,
+    (e4m3, accumulate, windowed): (bool, AttentionAccumulate, bool),
+    record: RecordColumns,
+    (selected, stacked): (bool, bool),
+) -> Result<PtxKernel, EmitError> {
+    if stacked && (e4m3 || !windowed || selected || accumulate != AttentionAccumulate::F32) {
+        return Err(EmitError::BadOperand(
+            "a stack of rows is built over an f16 pool with a window and f32 accumulators",
+        ));
+    }
     if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
         return Err(EmitError::BadOperand(
             "records of half columns hold half accumulators only",
@@ -505,12 +562,13 @@ pub(super) fn paged_flash_decode_split(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_decode_split_{}_d{d}{}{}{}{}",
+            "paged_flash_decode_split_{}_d{d}{}{}{}{}{}",
             if e4m3 { "e4m3" } else { "f16" },
             accumulate.suffix(),
             record.suffix(),
             if windowed { "_win" } else { "" },
-            if selected { "_sel" } else { "" }
+            if selected { "_sel" } else { "" },
+            if stacked { "_stk" } else { "" }
         ),
     )?;
     k.exact_block([128, 1, 1])?;
@@ -558,6 +616,9 @@ pub(super) fn paged_flash_decode_split(
         // position `p` at entry `(p >> 4) - origins[row]`
         k.param("origins", ArgKind::Ptr)?;
     }
+    if stacked {
+        k.param("runs", ArgKind::Ptr)?;
+    }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
         k.ld_param("k_pool")?,
@@ -603,21 +664,135 @@ pub(super) fn paged_flash_decode_split(
     let (head0, head1, len, kmax) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let (ok0, ok1, lead) = (p(&mut k), p(&mut k), p(&mut k));
     let la = rd(&mut k);
-    k.line(format!("setp.lt.u32 {ok0}, {g}, {group};"));
-    k.line(format!("add.u32 {tmp}, {g}, 8;"));
-    k.line(format!("setp.lt.u32 {ok1}, {tmp}, {group};"));
-    k.line(format!("setp.eq.u32 {lead}, {wid}, 0;"));
-    k.line(format!("and.pred {ok0}, {ok0}, {lead};"));
-    k.line(format!("and.pred {ok1}, {ok1}, {lead};"));
-    k.line(format!("sub.u32 {tmp2}, {group}, 1;"));
-    k.line(format!("min.u32 {head0}, {g}, {tmp2};"));
-    k.line(format!("min.u32 {head1}, {tmp}, {tmp2};"));
-    k.line(format!("mad.lo.u32 {head0}, {kvh}, {group}, {head0};"));
-    k.line(format!("mad.lo.u32 {head1}, {kvh}, {group}, {head1};"));
-    k.line(format!("mad.wide.u32 {la}, {row}, 4, {lens};"));
-    k.line(format!("ld.global.u32 {len}, [{la}];"));
-    k.line(format!("mov.u32 {kmax}, {len};"));
-    let (len0, len1) = (len, len);
+    // a stack: the lane's two tile rows are (row, head) pairs of the stack's rows (`row` its first), each its own length
+    let (row0, row1, len0, len1, valid0, valid1) = if stacked {
+        (
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            p(&mut k),
+            p(&mut k),
+        )
+    } else {
+        (row, row, len, len, ok0, ok1)
+    };
+    if stacked {
+        let runs = k.ld_param("runs")?;
+        let (word, offset, left, rps, count, cut, at) = (
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            rd(&mut k),
+        );
+        let (begins, short) = (p(&mut k), p(&mut k));
+        let (first_split, rows_left) = (r(&mut k), r(&mut k));
+        k.line(format!("div.u32 {rps}, 16, {group};"));
+        k.line(format!("mad.wide.u32 {at}, {row}, 4, {runs};"));
+        k.line(format!("ld.global.nc.u32 {word}, [{at}];"));
+        k.line(format!("and.b32 {offset}, {word}, 65535;"));
+        k.line(format!("shr.u32 {left}, {word}, 16;"));
+        // the rows the stack may take: to the run's end, the launch's end and the next multiple of the stack's rows
+        k.line(format!("rem.u32 {tmp}, {offset}, {rps};"));
+        k.line(format!("setp.eq.u32 {begins}, {tmp}, 0;"));
+        k.line(format!("setp.eq.or.u32 {begins}, {row}, 0, {begins};"));
+        k.line(format!("sub.u32 {count}, {rps}, {tmp};"));
+        k.line(format!("min.u32 {count}, {count}, {left};"));
+        k.line(format!("mov.u32 {rows_left}, %nctaid.y;"));
+        k.line(format!("sub.u32 {rows_left}, {rows_left}, {row};"));
+        k.line(format!("min.u32 {count}, {count}, {rows_left};"));
+        k.line(format!("max.u32 {count}, {count}, 1;"));
+        // a row whose effective split is not the row before it's begins a stack (its own run's rows keep theirs)
+        k.line(format!("mad.wide.u32 {la}, {row}, 4, {lens};"));
+        k.line(format!("ld.global.u32 {len}, [{la}];"));
+        let own = super::paged_flash_split::emit_effective_split(
+            &mut k,
+            len,
+            split,
+            splits,
+            "STACK_OWN",
+        )?;
+        k.line(format!("mov.u32 {first_split}, {own};"));
+        k.line(format!("setp.eq.u32 {short}, {offset}, 0;"));
+        k.line(format!("@{short} bra STACK_HEAD_DONE;"));
+        k.line(format!("sub.u64 {at}, {la}, 4;"));
+        k.line(format!("ld.global.u32 {tmp2}, [{at}];"));
+        let before = super::paged_flash_split::emit_effective_split(
+            &mut k,
+            tmp2,
+            split,
+            splits,
+            "STACK_BEFORE",
+        )?;
+        k.line(format!(
+            "setp.ne.or.u32 {begins}, {before}, {first_split}, {begins};"
+        ));
+        k.label("STACK_HEAD_DONE")?;
+        k.line(format!("@!{begins} ret;"));
+        // the stack ends before the first of its rows whose effective split is not its first row's
+        k.label("STACK_CUT")?;
+        k.line(format!("setp.le.u32 {short}, {count}, 1;"));
+        k.line(format!("@{short} bra STACK_CUT_DONE;"));
+        k.line(format!("sub.u32 {cut}, {count}, 1;"));
+        k.line(format!("mul.wide.u32 {at}, {cut}, 4;"));
+        k.line(format!("add.u64 {at}, {at}, {la};"));
+        k.line(format!("ld.global.u32 {tmp2}, [{at}];"));
+        let last = super::paged_flash_split::emit_effective_split(
+            &mut k,
+            tmp2,
+            split,
+            splits,
+            "STACK_LAST",
+        )?;
+        k.line(format!("setp.eq.u32 {short}, {last}, {first_split};"));
+        k.line(format!("@{short} bra STACK_CUT_DONE;"));
+        k.line(format!("mov.u32 {count}, {cut};"));
+        k.line("bra STACK_CUT;");
+        k.label("STACK_CUT_DONE")?;
+        // the lane's (row, head) pairs: tile row `i` is row `i / group` of the stack (clamped to its last) and head
+        // `i % group`; a pair past the stack is a copy, never stored
+        for (i, (rr, hd, ln, valid)) in [(row0, head0, len0, valid0), (row1, head1, len1, valid1)]
+            .into_iter()
+            .enumerate()
+        {
+            k.line(format!("add.u32 {tmp}, {g}, {};", 8 * i));
+            k.line(format!("div.u32 {rr}, {tmp}, {group};"));
+            k.line(format!("rem.u32 {hd}, {tmp}, {group};"));
+            k.line(format!("setp.lt.u32 {valid}, {rr}, {count};"));
+            k.line(format!("sub.u32 {tmp2}, {count}, 1;"));
+            k.line(format!("min.u32 {rr}, {rr}, {tmp2};"));
+            k.line(format!("add.u32 {rr}, {rr}, {row};"));
+            k.line(format!("mad.lo.u32 {hd}, {kvh}, {group}, {hd};"));
+            k.line(format!("mad.wide.u32 {at}, {rr}, 4, {lens};"));
+            k.line(format!("ld.global.u32 {ln}, [{at}];"));
+        }
+        k.line(format!("setp.eq.u32 {lead}, {wid}, 0;"));
+        k.line(format!("and.pred {ok0}, {valid0}, {lead};"));
+        k.line(format!("and.pred {ok1}, {valid1}, {lead};"));
+        // the stack's last row is its longest: the block's walk reaches its length
+        k.line(format!("sub.u32 {tmp}, {count}, 1;"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {row};"));
+        k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {lens};"));
+        k.line(format!("ld.global.u32 {kmax}, [{at}];"));
+    } else {
+        k.line(format!("setp.lt.u32 {ok0}, {g}, {group};"));
+        k.line(format!("add.u32 {tmp}, {g}, 8;"));
+        k.line(format!("setp.lt.u32 {ok1}, {tmp}, {group};"));
+        k.line(format!("setp.eq.u32 {lead}, {wid}, 0;"));
+        k.line(format!("and.pred {ok0}, {ok0}, {lead};"));
+        k.line(format!("and.pred {ok1}, {ok1}, {lead};"));
+        k.line(format!("sub.u32 {tmp2}, {group}, 1;"));
+        k.line(format!("min.u32 {head0}, {g}, {tmp2};"));
+        k.line(format!("min.u32 {head1}, {tmp}, {tmp2};"));
+        k.line(format!("mad.lo.u32 {head0}, {kvh}, {group}, {head0};"));
+        k.line(format!("mad.lo.u32 {head1}, {kvh}, {group}, {head1};"));
+        k.line(format!("mad.wide.u32 {la}, {row}, 4, {lens};"));
+        k.line(format!("ld.global.u32 {len}, [{la}];"));
+        k.line(format!("mov.u32 {kmax}, {len};"));
+    }
     // the split's positions: a block whose split starts past the row's length has nothing to add
     let (z, start, end) = (r(&mut k), r(&mut k), r(&mut k));
     let idle = p(&mut k);
@@ -671,6 +846,32 @@ pub(super) fn paged_flash_decode_split(
         k.line(format!("setp.le.u32 {idle}, {end}, {low};"));
         k.line(format!("@{idle} ret;"));
     }
+    // a stack's rows: each its own first visible position, the first tile it walks alone, the end of its split, and
+    // whether its split holds a position it sees (else its record is never written, as its block alone would return)
+    let own_rows = if stacked {
+        let window = k.ld_param("window")?;
+        let mut rows = Vec::new();
+        for (ln, ok, okc) in [(len0, ok0, valid0), (len1, ok1, valid1)] {
+            let (lw, first, last, short, seen) =
+                (r(&mut k), r(&mut k), r(&mut k), p(&mut k), p(&mut k));
+            k.line(format!("sub.u32 {lw}, {ln}, {window};"));
+            k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
+            k.line(format!("setp.gt.and.u32 {short}, {ln}, {window}, {short};"));
+            k.line(format!("selp.b32 {lw}, {lw}, 0, {short};"));
+            k.line(format!("and.b32 {first}, {lw}, {};", !(key_tile - 1)));
+            k.line(format!("max.u32 {first}, {first}, {start};"));
+            k.line(format!("add.u32 {last}, {start}, {split};"));
+            k.line(format!("min.u32 {last}, {last}, {ln};"));
+            k.line(format!("setp.lt.u32 {seen}, {start}, {ln};"));
+            k.line(format!("setp.gt.and.u32 {seen}, {last}, {lw}, {seen};"));
+            k.line(format!("and.pred {ok}, {ok}, {seen};"));
+            k.line(format!("and.pred {okc}, {okc}, {seen};"));
+            rows.push((lw, first, last));
+        }
+        Some([rows[0], rows[1]])
+    } else {
+        None
+    };
 
     // the half of the head width this warp's scores take (heads of 512)
     let half_of = if wide_head {
@@ -689,8 +890,8 @@ pub(super) fn paged_flash_decode_split(
     {
         let (a0, a1) = (rd(&mut k), rd(&mut k));
         let (lo, hi) = (fr(&mut k), fr(&mut k));
-        for (hd, a) in [(head0, a0), (head1, a1)] {
-            k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {hd};"));
+        for (hd, a, rr) in [(head0, a0, row0), (head1, a1, row1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {rr}, {q_heads}, {hd};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
             k.line(format!("mad.wide.u32 {a}, {tmp}, {q_bytes}, {q};"));
@@ -1185,7 +1386,10 @@ pub(super) fn paged_flash_decode_split(
                     "setp.ge.u32 {bad}, {key}, {};",
                     if i < 2 { len0 } else { len1 }
                 ));
-                if let Some(low) = low {
+                if let Some(rows) = own_rows {
+                    let low = rows[usize::from(i >= 2)].0;
+                    k.line(format!("setp.lt.or.u32 {bad}, {key}, {low}, {bad};"));
+                } else if let Some(low) = low {
                     k.line(format!("setp.lt.or.u32 {bad}, {key}, {low}, {bad};"));
                 }
                 k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
@@ -1237,6 +1441,16 @@ pub(super) fn paged_flash_decode_split(
         k.line(format!("sub.rn.f32 {alpha}, {m}, {msafe};"));
         k.line(format!("ex2.approx.ftz.f32 {alpha}, {alpha};"));
         k.line(format!("mov.b32 {m}, {mnew};"));
+    }
+    // a stack's row that does not walk the tile alone (every score of it `-inf`): its rescale is one, so its sums and
+    // output are what they were
+    if let Some(rows) = own_rows {
+        let walks = p(&mut k);
+        for ((_, first, last), alpha) in rows.into_iter().zip([alpha0, alpha1]) {
+            k.line(format!("setp.ge.u32 {walks}, {ts}, {first};"));
+            k.line(format!("setp.lt.and.u32 {walks}, {ts}, {last}, {walks};"));
+            k.line(format!("@!{walks} mov.b32 {alpha}, 0f3F800000;"));
+        }
     }
     for c in &s {
         for (i, reg) in c.iter().enumerate() {
@@ -1387,17 +1601,22 @@ pub(super) fn paged_flash_decode_split(
         // the rows' own heads (any warp) store the columns it owns; the lead warp alone stores m and l
         let (okc0, okc1) = if split_columns {
             let (c0, c1) = (p(&mut k), p(&mut k));
-            k.line(format!("setp.lt.u32 {c0}, {g}, {group};"));
-            k.line(format!("add.u32 {tmp}, {g}, 8;"));
-            k.line(format!("setp.lt.u32 {c1}, {tmp}, {group};"));
+            if stacked {
+                k.line(format!("mov.pred {c0}, {valid0};"));
+                k.line(format!("mov.pred {c1}, {valid1};"));
+            } else {
+                k.line(format!("setp.lt.u32 {c0}, {g}, {group};"));
+                k.line(format!("add.u32 {tmp}, {g}, 8;"));
+                k.line(format!("setp.lt.u32 {c1}, {tmp}, {group};"));
+            }
             (c0, c1)
         } else {
             (ok0, ok1)
         };
         k.line(format!("setp.eq.u32 {first_lane}, {t}, 0;"));
         k.line(format!("mad.lo.u32 {tmp2}, {t}, {}, 16;", 2 * column));
-        for (hd, a, oa) in [(head0, a0, o0), (head1, a1, o1)] {
-            k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {hd};"));
+        for (hd, a, oa, rr) in [(head0, a0, o0, row0), (head1, a1, o1, row1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {rr}, {q_heads}, {hd};"));
             k.line(format!("mad.lo.u32 {tmp}, {tmp}, {splits}, {z};"));
             k.line(format!(
                 "mul.lo.u32 {tmp}, {tmp}, {};",

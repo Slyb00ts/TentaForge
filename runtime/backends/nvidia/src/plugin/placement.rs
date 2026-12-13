@@ -66,6 +66,48 @@ pub const fn prompt_cut_grid(gemma4: bool) -> u64 {
 pub(crate) const PACKED_PROMPT_ROWS: u64 = 1024;
 /// The narrowest packed pass: a lone prefill chunk's rows.
 const PACKED_PROMPT_ROWS_FLOOR: u64 = 256;
+/// **The decode rows a Gemma 4 program's pass holds past a whole prompt chunk** (ADR-0062's riders: a mixed pass carries a
+/// chunk of the prompt grid and the decode rows of the seats beside it, `DenseEngine::step_runs`): the host's mixed rounds
+/// need room for at least 32 riders beside a chunk (`tenta`'s `MIXED_RIDERS_MIN`), and 64 hold every seat of an
+/// eight-client burst with room. On one card only: a tensor group's program runs no mixed pass.
+pub const GEMMA4_RIDER_ROWS: u64 = 64;
+
+/// [`GEMMA4_RIDER_ROWS`] for a program that runs a mixed pass (`mixes`, [`dense_mixed_pass`]: Gemma 4 with no per-layer
+/// inputs) on `ranks` cards, zero for any other program (E2B, E4B) and any group: one rule for the build, the price and the
+/// host.
+#[must_use]
+pub const fn gemma4_rider_rows(mixes: bool, ranks: u64) -> u64 {
+    if mixes && ranks == 1 {
+        GEMMA4_RIDER_ROWS
+    } else {
+        0
+    }
+}
+
+/// [`gemma4_rider_rows`] of a model of `shape`: its riders where its program runs a mixed pass.
+#[must_use]
+pub fn rider_rows(shape: &ModelShapeRepr, ranks: u64) -> u64 {
+    gemma4_rider_rows(dense_mixed_pass(shape), ranks)
+}
+
+/// **Whether the dense engine runs a mixed pass for a model of `shape`** (`DenseEngine::packs_prompt_runs`): a Gemma 4
+/// text model with no per-layer inputs (the 12B, the 31B); E2B, E4B and every other dense program run none.
+#[must_use]
+pub fn dense_mixed_pass(shape: &ModelShapeRepr) -> bool {
+    matches!(
+        tenta_pool_runtime::gemma4_of(shape),
+        Ok(Some((_, block))) if block.per_layer_input == 0
+    )
+}
+
+/// `limits` with `riders` rows past its widest pass ([`gemma4_rider_rows`]).
+#[must_use]
+pub(crate) fn with_riders(limits: &EngineLimits, riders: u64) -> EngineLimits {
+    EngineLimits {
+        max_rows: limits.max_rows + riders as usize,
+        ..*limits
+    }
+}
 /// A dense engine's packed pass is narrowed while the working set it adds over the floor's is more than this
 /// fraction of the card's memory.
 const PACKED_ROWS_CARD_FRACTION: u64 = 8;
@@ -1018,6 +1060,7 @@ pub fn engine_pass_rows(
     });
     engine_limits_rows(1, 1, chunk_tokens.max(1), packed, None)
         .map_or(packed, |limits| limits.max_rows as u64)
+        + rider_rows(shape, ranks)
 }
 
 /// The rows of the packed pass of a model of `shape` on a card, the environment variable included; the serving host reads
@@ -1898,11 +1941,14 @@ pub(crate) fn gemma4_working_parts(
     if let Some(offered) = offered {
         limits.max_rows = offered_pass_rows(limits.max_rows, query.chunk_tokens, offered)?;
     }
+    // the decode rows a mixed pass holds past a whole chunk, as the seal adds them (`models::engine_limits`)
+    let riders = gemma4_rider_rows(block.per_layer_input == 0, 1);
+    limits = with_riders(&limits, riders);
     let floor = pass_scratch_floor(
         (query.mode == PoolMode::OneBudget, query.integrated),
         offered,
         limits.max_rows,
-        query.chunk_tokens,
+        query.chunk_tokens + riders,
     )?;
     gemma4_parts_at((honest, block), &engine, &limits, floor, query)
 }

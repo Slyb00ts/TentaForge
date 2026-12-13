@@ -557,16 +557,31 @@ impl Gemma4Part {
 
     /// **The rows of a pass of `m` rows of `per_seat` a seat** before the cut of decision 7: the step's state, per-layer
     /// inputs, positions, lengths and every lane's table rows (`io`, the engine's buffers).
-    fn rows_of<'a>(&'a self, io: &'a DenseBuffers, m: u32, per_seat: usize) -> R<Rows<'a>> {
+    fn rows_of<'a>(
+        &'a self,
+        io: &'a DenseBuffers,
+        m: u32,
+        per_seat: usize,
+        groups: Option<&'a [RunGroup]>,
+    ) -> R<Rows<'a>> {
         Ok(Rows {
             m,
             per_seat: u32::try_from(per_seat).map_err(fail)?,
+            groups,
             x: &self.buffers.x,
             inputs: &self.buffers.inputs,
             positions: &io.pos,
             lens: &io.lens,
+            runs: (groups.is_none() && per_seat == 1).then_some(&io.runs),
             lanes: self.step_lanes(&io.table),
         })
+    }
+
+    /// **Whether the program runs a prompt pass over runs of different lengths** (`DenseEngine::step_prompt_runs`): a
+    /// program with no per-layer inputs (the 12B, the 31B), whose only launches that read a run as a whole are the
+    /// attention and the cut, both taken by group.
+    pub(super) const fn packs_prompt_runs(&self) -> bool {
+        self.per_layer == 0
     }
 
     /// **The state and per-layer inputs of a cut pass's `m` rows, and the bytes of each** (ABI 80): what a segment's end
@@ -681,13 +696,7 @@ impl Gemma4Part {
         m: u32,
         stream: &Stream,
     ) -> R<()> {
-        let MatrixWeights::Nvfp4 {
-            data,
-            scale,
-            product_scale,
-            input_scale,
-        } = &matrix.weights
-        else {
+        let MatrixWeights::Nvfp4 { input_scale, .. } = &matrix.weights else {
             return Err("an NVFP4 product of a matrix of another encoding".into());
         };
         let kernels = self
@@ -695,16 +704,16 @@ impl Gemma4Part {
             .nvfp4
             .as_ref()
             .ok_or("an NVFP4 matrix of a program without its products")?;
-        let (k, n) = (matrix.k, matrix.n);
+        let k = matrix.k;
         let (codes_len, scales_len) = (m as usize * k as usize / 2, m as usize * k as usize / 16);
         if codes_len + scales_len > scratch.len() || m as usize * k as usize * 4 > x.len() {
             return Err("an NVFP4 product's activations pass their buffers".into());
         }
-        let (codes, scales) = (
-            view(scratch, 0, codes_len)?,
-            view(scratch, codes_len, scales_len)?,
-        );
         if quantised.map(f32::to_bits) != Some(input_scale.to_bits()) {
+            let (codes, scales) = (
+                view(scratch, 0, codes_len)?,
+                view(scratch, codes_len, scales_len)?,
+            );
             launch(
                 &kernels.quantize,
                 mxfp4_quantize::launch_config(k, m)
@@ -720,6 +729,52 @@ impl Gemma4Part {
                 stream,
             )?;
         }
+        let tail = nvfp4_tail_rows(k, m);
+        for (from, count) in [(0, m - tail), (m - tail, tail)] {
+            if count > 0 {
+                self.nvfp4_product_rows(matrix, scratch, out, (m, from, count), stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **The NVFP4 product of rows `[from, from + count)` of a pass of `m` rows** whose activations `scratch` holds
+    /// quantised (`k / 2` code bytes a row from byte 0, then `k / 16` scale bytes a row), into those rows of `out`: the
+    /// kernel the part's own row count names (`nvfp4_pipelined_for`'s tile, else `block_scaled_kernel`'s). Every NVFP4
+    /// product kernel gives a row the same bits (`tests/nvfp4_gemm_identity.rs`), so a part's rows are the bits of the
+    /// pass whole.
+    fn nvfp4_product_rows(
+        &self,
+        matrix: &Gemma4Matrix,
+        scratch: &DeviceBuffer,
+        out: &DeviceBuffer,
+        (m, from, count): (u32, u32, u32),
+        stream: &Stream,
+    ) -> R<()> {
+        let MatrixWeights::Nvfp4 {
+            data,
+            scale,
+            product_scale,
+            ..
+        } = &matrix.weights
+        else {
+            return Err("an NVFP4 product of a matrix of another encoding".into());
+        };
+        let kernels = self
+            .kernels
+            .nvfp4
+            .as_ref()
+            .ok_or("an NVFP4 matrix of a program without its products")?;
+        let (k, n) = (matrix.k, matrix.n);
+        let (code_row, scale_row) = (k as usize / 2, k as usize / 16);
+        let codes = view(scratch, from as usize * code_row, count as usize * code_row)?;
+        let scales = view(
+            scratch,
+            m as usize * code_row + from as usize * scale_row,
+            count as usize * scale_row,
+        )?;
+        let rows_out = rows_view(out, n * 4, from, count)?;
+        let m = count;
         let shown = |refusal| EngineError(format!("an NVFP4 product: {refusal}"));
         let (function, config) = if crate::engine::nvfp4_pipelined_for(k, m) {
             let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
@@ -752,7 +807,7 @@ impl Gemma4Part {
                 Arg::Ptr(scale),
                 Arg::View(&codes),
                 Arg::View(&scales),
-                Arg::Ptr(out),
+                Arg::View(&rows_out),
                 Arg::U32(k),
                 Arg::U32(n),
                 Arg::U32(m),
@@ -796,7 +851,7 @@ impl Gemma4Part {
             },
         ) = (&gate.weights, &up.weights, &down.weights)
             && up_input.to_bits() == input_scale.to_bits()
-            && crate::engine::nvfp4_pipelined_for(gate.k, m)
+            && crate::engine::nvfp4_pipelined_for(gate.k, m - nvfp4_tail_rows(gate.k, m))
             && gate.n == up.n
             && gate.k == up.k
             && down.k == gate.n
@@ -836,14 +891,22 @@ impl Gemma4Part {
                 ],
                 stream,
             )?;
+            // **the whole 128-row tiles in the fused kernel, a tail of 1 to 63 rows past them apart** (`nvfp4_tail_rows`):
+            // the tail's two products, its GeGLU and its quantiser, the bytes the fused kernel writes a row
+            let tail = nvfp4_tail_rows(k, m);
+            let head = m - tail;
+            let (xd, xs) = (
+                view(&b.records, 0, head as usize * k as usize / 2)?,
+                view(&b.records, x_codes, head as usize * k as usize / 16)?,
+            );
             let (ad, scales) = (
-                view(&b.codes, 0, a_codes)?,
-                view(&b.codes, a_codes, a_scales)?,
+                view(&b.codes, 0, head as usize * ffn as usize / 2)?,
+                view(&b.codes, a_codes, head as usize * ffn as usize / 16)?,
             );
             let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
             launch(
                 &kernels.geglu,
-                mxfp4_gemm::launch_config_nvfp4_pipelined_silu(k, ffn, m, tokens, stages)
+                mxfp4_gemm::launch_config_nvfp4_pipelined_silu(k, ffn, head, tokens, stages)
                     .map_err(|refusal| EngineError(format!("an NVFP4 GeGLU: {refusal:?}")))?,
                 &[
                     Arg::Ptr(gate_data),
@@ -856,13 +919,58 @@ impl Gemma4Part {
                     Arg::View(&scales),
                     Arg::U32(k),
                     Arg::U32(ffn),
-                    Arg::U32(m),
+                    Arg::U32(head),
                     f(*gate_product),
                     f(*up_product),
                     f(*down_input),
                 ],
                 stream,
             )?;
+            if tail > 0 {
+                let part = (m, head, tail);
+                self.nvfp4_product_rows(gate, &b.records, &b.gate, part, stream)?;
+                self.nvfp4_product_rows(up, &b.records, &b.up, part, stream)?;
+                let gated = rows_view(&b.gate, ffn * 4, head, tail)?;
+                launch(
+                    &self.kernels.geglu,
+                    gemma4_kernels::geglu_launch_config(ffn, tail, ffn, ffn)
+                        .ok_or("a GeGLU's launch")?,
+                    &[
+                        Arg::View(&gated),
+                        Arg::View(&rows_view(&b.up, ffn * 4, head, tail)?),
+                        Arg::View(&gated),
+                        Arg::View(&gated),
+                        Arg::U32(ffn),
+                        Arg::U32(ffn),
+                        Arg::U32(ffn),
+                        Arg::U32(tail),
+                    ],
+                    stream,
+                )?;
+                launch(
+                    &kernels.quantize,
+                    mxfp4_quantize::launch_config(ffn, tail).map_err(|refusal| {
+                        EngineError(format!("the NVFP4 quantiser: {refusal:?}"))
+                    })?,
+                    &[
+                        Arg::View(&gated),
+                        Arg::View(&view(
+                            &b.codes,
+                            head as usize * ffn as usize / 2,
+                            tail as usize * ffn as usize / 2,
+                        )?),
+                        Arg::View(&view(
+                            &b.codes,
+                            a_codes + head as usize * ffn as usize / 16,
+                            tail as usize * ffn as usize / 16,
+                        )?),
+                        Arg::U32(ffn),
+                        Arg::U32(tail),
+                        f(*down_input),
+                    ],
+                    stream,
+                )?;
+            }
             return self.nvfp4_product(
                 down,
                 (&b.gate, &b.codes, Some(*down_input)),
@@ -1736,11 +1844,63 @@ pub(crate) const GEMMA4_BLOCK_OFFSET: tenta_pool_runtime::BlockOffset =
 struct Rows<'a> {
     m: u32,
     per_seat: u32,
+    /// A packed prompt pass's groups of runs of one length ([`RunGroup`]) before the cut; `None` where every seat
+    /// carries `per_seat` rows.
+    groups: Option<&'a [RunGroup]>,
     x: &'a DeviceBuffer,
     inputs: &'a DeviceBuffer,
     positions: &'a DeviceBuffer,
     lens: &'a DeviceBuffer,
+    /// The rows' run words (`DenseBuffers::runs`) of a pass of one row a seat before the cut, `None` elsewhere.
+    runs: Option<&'a DeviceBuffer>,
     lanes: LaneRows<'a>,
+}
+
+/// **A group of a packed prompt pass's runs of one length** (`DenseEngine::step_prompt_runs`): `seats` consecutive runs of
+/// `len` rows from the pass's row `row`, the first of them the pass's `seat`-th run. A group takes the attention as a pass
+/// of its runs alone would (its own rows, length and first positions), the cut gathers each group's last rows in run
+/// order, and every other launch of the pass is a row's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunGroup {
+    pub(super) row: u32,
+    pub(super) len: u32,
+    pub(super) seats: u32,
+    pub(super) seat: u32,
+}
+
+impl RunGroup {
+    /// The groups of `runs` (each run's rows, in row order): consecutive runs of one length share a group.
+    ///
+    /// # Errors
+    /// A run past `u32`.
+    pub(super) fn of_runs(runs: &[usize]) -> R<Vec<Self>> {
+        let mut groups: Vec<Self> = Vec::new();
+        let (mut row, mut seat) = (0_u32, 0_u32);
+        for &run in runs {
+            let len = u32::try_from(run).map_err(fail)?;
+            match groups.last_mut() {
+                Some(group) if group.len == len => group.seats += 1,
+                _ => groups.push(Self {
+                    row,
+                    len,
+                    seats: 1,
+                    seat,
+                }),
+            }
+            row += len;
+            seat += 1;
+        }
+        Ok(groups)
+    }
+
+    /// **The logit row of the pass's row `row`**: its run's place where it is that run's last row, else `None`.
+    pub(super) fn logit_row(groups: &[Self], row: usize) -> Option<usize> {
+        groups.iter().find_map(|group| {
+            let (len, rel) = (group.len as usize, row.checked_sub(group.row as usize)?);
+            (rel < group.seats as usize * len && rel % len == len - 1)
+                .then_some(group.seat as usize + rel / len)
+        })
+    }
 }
 
 /// **Each lane's table rows and origins for a pass's rows** (one a row: the entry its table row begins at,
@@ -1956,6 +2116,21 @@ fn q8_copy(
         k,
         n: u32::try_from(rows).map_err(fail)?,
     })
+}
+
+/// **The rows of an NVFP4 pass of `m` rows over a contraction of `k` that run apart from the pipelined tile**: from 512
+/// rows, a tail of 1 to 63 rows past whole 128-row tiles (the tiles take the pipelined tile and, in Gemma 4's feed-forward,
+/// the fused GeGLU; the tail the kernel its own row count names), else none. A pass the pipelined tile does not take whole
+/// ran every row on the deep tile, 163 ms of a 1,030-row pass's 765 on the GB10 (a 1,024-row chunk and six riders). Every
+/// NVFP4 product kernel, the fused GeGLU and the five launches give a row the same bits, so the cut moves time only
+/// (`tests/gemma4_step.rs`' `the_fused_geglus_boundary_moves_no_rows_bits`).
+pub(crate) const fn nvfp4_tail_rows(k: u32, m: u32) -> u32 {
+    let tail = m % 128;
+    if k.is_multiple_of(128) && m >= 512 && tail > 0 && tail < 64 {
+        tail
+    } else {
+        0
+    }
 }
 
 fn rows_view(buffer: &DeviceBuffer, row_bytes: u32, from: u32, count: u32) -> R<DeviceView<'_>> {
@@ -3047,9 +3222,12 @@ impl DenseEngine {
                 .map_err(|refusal| EngineError(format!("a table gather: {refusal:?}")))
         };
         let (from, to) = self.prompt_cut.segment.unwrap_or((0, gemma.layers.len()));
+        if self.packed_groups().is_some() && !gemma.packs_prompt_runs() {
+            return Err("a packed prompt pass of a program with per-layer inputs".into());
+        }
         if from > 0 {
             gemma.rows_back(m, stream)?;
-            let rows = gemma.rows_of(&self.buffers, m, per_seat)?;
+            let rows = gemma.rows_of(&self.buffers, m, per_seat, self.packed_groups())?;
             gemma.angles(&rows, stream)?;
             return self.gemma4_layers_from(gemma, rows, (from, to));
         }
@@ -3186,7 +3364,7 @@ impl DenseEngine {
                 gemma.per_layer_inputs(m / per, [per - 1, per], [skip, last_row], stream)?;
             }
         }
-        let rows = gemma.rows_of(&self.buffers, m, per_seat)?;
+        let rows = gemma.rows_of(&self.buffers, m, per_seat, self.packed_groups())?;
         gemma.angles(&rows, stream)?;
         self.gemma4_layers_from(gemma, rows, (0, to))
     }
@@ -3274,7 +3452,10 @@ impl DenseEngine {
             RowsRead::Last => {}
         }
         let (b, stream) = (&gemma.buffers, &self.stream);
-        let seats = rows.m / rows.per_seat;
+        let seats = match rows.groups {
+            Some(groups) => groups.iter().map(|group| group.seats).sum(),
+            None => rows.m / rows.per_seat,
+        };
         let hidden = gemma.shape.hidden;
         let width = gemma.layers.len() as u32 * gemma.per_layer;
         let kept_lanes = LaneRows {
@@ -3302,27 +3483,58 @@ impl DenseEngine {
             if row_width == 0 {
                 continue;
             }
-            let n = seats * row_width;
-            launch(
-                &gemma.kernels.gather_last,
-                elementwise_config(n),
-                &[
-                    Arg::Ptr(from),
-                    Arg::Ptr(to),
-                    Arg::U32(rows.per_seat),
-                    Arg::U32(row_width),
-                    Arg::U32(n),
-                ],
-                stream,
-            )?;
+            let Some(groups) = rows.groups else {
+                let n = seats * row_width;
+                launch(
+                    &gemma.kernels.gather_last,
+                    elementwise_config(n),
+                    &[
+                        Arg::Ptr(from),
+                        Arg::Ptr(to),
+                        Arg::U32(rows.per_seat),
+                        Arg::U32(row_width),
+                        Arg::U32(n),
+                    ],
+                    stream,
+                )?;
+                continue;
+            };
+            // a packed pass: each group's runs' last rows, into their runs' places (every row a 32-bit word wide)
+            let bytes = row_width as usize * 4;
+            for group in groups {
+                let source = from
+                    .alias(
+                        group.row as usize * bytes,
+                        (group.seats * group.len) as usize * bytes,
+                    )
+                    .map_err(fail)?;
+                let place = to
+                    .alias(group.seat as usize * bytes, group.seats as usize * bytes)
+                    .map_err(fail)?;
+                let n = group.seats * row_width;
+                launch(
+                    &gemma.kernels.gather_last,
+                    elementwise_config(n),
+                    &[
+                        Arg::Ptr(&source),
+                        Arg::Ptr(&place),
+                        Arg::U32(group.len),
+                        Arg::U32(row_width),
+                        Arg::U32(n),
+                    ],
+                    stream,
+                )?;
+            }
         }
         let kept = Rows {
             m: seats,
             per_seat: 1,
+            groups: None,
             x: &b.x_cut,
             inputs: &b.inputs_cut,
             positions: &b.positions_cut,
             lens: &b.lens_cut,
+            runs: None,
             lanes: kept_lanes,
         };
         gemma.angles(&kept, stream)?;
@@ -3448,7 +3660,7 @@ impl DenseEngine {
                 ),
             )
         };
-        let quantised = PassAttention {
+        let attention = PassAttention {
             stream,
             fd: if layer.sliding { &k.sliding } else { &k.full },
             target: target_of(&self.card)?,
@@ -3489,8 +3701,74 @@ impl DenseEngine {
             }),
             select: None,
             store: None,
-        }
-        .pass(k_pool, v_pool, None, staged.as_ref())?;
+            runs: rows.runs,
+        };
+        let quantised = match rows.groups {
+            None => attention.pass(k_pool, v_pool, None, staged.as_ref())?,
+            Some(groups) => {
+                if staged.is_some() {
+                    return Err("a packed prompt pass reads no staged layer".into());
+                }
+                // each group as a pass of its runs alone: its rows of the queries, tables, lengths, origins, output and
+                // the combine's activations, its length and its runs' first positions; one workspace, in stream order
+                let width = (q_heads * head) as usize;
+                let (code_bytes, record_bytes) = gemma.kernels.blocks.row_bytes(width);
+                let mut fused = None;
+                for group in groups {
+                    let (base, count) = (group.row as usize, (group.seats * group.len) as usize);
+                    let rows_at = |buffer: &DeviceBuffer, bytes: usize| {
+                        buffer.alias(base * bytes, count * bytes).map_err(fail)
+                    };
+                    let query = rows_at(&b.query_half, width * 2)?;
+                    let group_table = rows_at(table, table_blocks as usize * 4)?;
+                    let lens = rows_at(rows.lens, 4)?;
+                    let out = rows_at(&b.attention, width * 4)?;
+                    // an `f32` program's combine writes no codes and no records (its output product reads the
+                    // attention's rows): the buffers are named whole and never read
+                    let (codes, records) = if gemma.kernels.blocks == ActivationBlocks::F32 {
+                        (
+                            b.codes.alias(0, b.codes.len()).map_err(fail)?,
+                            b.records.alias(0, b.records.len()).map_err(fail)?,
+                        )
+                    } else {
+                        (
+                            rows_at(&b.codes, code_bytes)?,
+                            rows_at(&b.records, record_bytes)?,
+                        )
+                    };
+                    let firsts = self
+                        .pass_firsts
+                        .get(group.seat as usize..(group.seat + group.seats) as usize)
+                        .ok_or("a packed group past the pass's runs")?;
+                    let place = attention.place.map(|place| WindowedPlace {
+                        origins: place.origins + 4 * base as u64,
+                        ..place
+                    });
+                    let one = PassAttention {
+                        q: &query,
+                        table: &group_table,
+                        lens: &lens,
+                        out: &out,
+                        m: u32::try_from(count).map_err(fail)?,
+                        tokens_per: group.len,
+                        pass_firsts: firsts,
+                        prompt_tiles: group.len > 1,
+                        quantized: Some(QuantisedRows::Blocks(
+                            gemma.kernels.blocks,
+                            [&codes, &records],
+                        )),
+                        place,
+                        runs: None,
+                        ..attention
+                    }
+                    .pass(k_pool, v_pool, None, None)?;
+                    if fused.replace(one).is_some_and(|was| was != one) {
+                        return Err("a packed pass's groups combine in different forms".into());
+                    }
+                }
+                fused.unwrap_or(false)
+            }
+        };
         // an `f32` program's output product reads the attention's rows as they are
         let f32_rows = gemma.kernels.blocks == ActivationBlocks::F32;
         if !quantised && !f32_rows {
@@ -4038,6 +4316,11 @@ impl DenseEngine {
 
     /// **Whether a pass of `rows` gives up the kept pass** ([`pass_gives_up_cut`]) while `prompt` (a prompt pass) of
     /// `per_seat` rows a seat is queued.
+    /// The groups of the packed prompt pass in flight, `None` for any other pass.
+    pub(super) fn packed_groups(&self) -> Option<&[RunGroup]> {
+        (!self.pass_groups.is_empty()).then_some(&self.pass_groups[..])
+    }
+
     pub(super) fn pass_gives_up_cut(
         &self,
         rows: &[crate::engine::StepRow],
@@ -4327,6 +4610,23 @@ impl Gemma4Kernels {
                     None
                 },
                 prompt_tiles: Some(load_kernel(card, e(tiles)?, &mut keep)?),
+                // a verify run's rows a stack a block where the accumulation is `f32` (the stacked kernel's only build)
+                stacked: if windowed
+                    && plan.accumulate
+                        == crate::emitter::kernels::paged_flash::AttentionAccumulate::F32
+                {
+                    Some(load_kernel(
+                        card,
+                        e(paged_flash_decode::paged_flash_decode_split_stacked_f16(
+                            t,
+                            width,
+                            plan.accumulate,
+                        ))?,
+                        &mut keep,
+                    )?)
+                } else {
+                    None
+                },
                 multiprocessors: card.info().multiprocessors,
                 plan,
             })
@@ -5753,6 +6053,11 @@ mod tests {
                         target, width, accumulate,
                     ));
                 }
+                kernels.push(paged_flash_decode::paged_flash_decode_split_stacked_f16(
+                    target,
+                    width,
+                    AttentionAccumulate::F32,
+                ));
             }
             for head in [256, 512] {
                 kernels.push(gemma4_kernels::gemma4_head_prep_f32(target, head, true));

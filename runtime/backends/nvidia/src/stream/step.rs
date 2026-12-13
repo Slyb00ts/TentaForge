@@ -1782,6 +1782,7 @@ impl NvidiaStreamEngine {
         };
         let select_words = self.index(qsa, s, piece, ik, lanes)?;
         PassAttention {
+            runs: None,
             stream: &self.stream,
             fd: &self.kernels.flash,
             target: self.target,

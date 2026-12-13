@@ -6115,6 +6115,94 @@ mod flash_order {
         };
         decode_rows(&outs[0], 0, m, plan.rows);
         decode_rows(&outs[1], 0, m, 1);
+        // **the stacked decode kernel** (a windowed f16 pool under `f32` accumulators and records): each seat's rows one
+        // run, in launches of the plan's rows and of five rows (a stack cut by its launch), each row's output the bits of
+        // the row alone
+        if window.is_some()
+            && !e4m3
+            && plan.accumulate == AttentionAccumulate::F32
+            && columns == RecordColumns::F32
+        {
+            let stacked = load(
+                crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_stacked_f16(
+                    t,
+                    head_dim,
+                    plan.accumulate,
+                ),
+            );
+            let runs = up(&(0..m)
+                .flat_map(|r| {
+                    let offset = r % per_seat;
+                    (offset | (per_seat - offset) << 16).to_le_bytes()
+                })
+                .collect::<Vec<u8>>());
+            let mut alone = vec![0u8; m as usize * width * 4];
+            outs[1].read(&mut alone).unwrap();
+            let out = card.alloc(m as usize * width * 4).expect("out");
+            for chunk in [plan.rows, 5] {
+                out.write(&vec![0xa5u8; m as usize * width * 4]).unwrap();
+                let mut first = 0;
+                while first < m {
+                    let count = (m - first).min(chunk);
+                    let (r, n) = (first as usize, count as usize);
+                    let v_q = q_buffer.view(r * width * 2, n * width * 2).unwrap();
+                    let v_table = table.view(r * max_blocks * 4, n * max_blocks * 4).unwrap();
+                    let v_len = lens_buffer.view(r * 4, n * 4).unwrap();
+                    let v_runs = runs.view(r * 4, n * 4).unwrap();
+                    let v_out = out.view(r * width * 4, n * width * 4).unwrap();
+                    let fc =
+                        paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
+                    let mut args = vec![
+                        Arg::View(&v_q),
+                        Arg::View(&k_layer),
+                        Arg::View(&v_layer),
+                        Arg::View(&v_table),
+                        Arg::View(&v_len),
+                        Arg::Ptr(&work),
+                        Arg::U32(q_heads),
+                        Arg::U32(kv_heads),
+                        Arg::U32(max_blocks as u32),
+                        Arg::U32(1),
+                        Arg::U32(plan.splits),
+                        Arg::U32(plan.split),
+                        Arg::U32(0),
+                        Arg::U32(scale.to_bits()),
+                        Arg::U64(tier.0),
+                        Arg::U64(tier.1),
+                        Arg::U32(tier.2),
+                    ];
+                    args.extend(pool_tail(r));
+                    args.push(Arg::View(&v_runs));
+                    stacked.launch(fc.grid, fc.block, 0, &args, None).unwrap();
+                    let cc = paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
+                    let mut args = vec![
+                        Arg::Ptr(&work),
+                        Arg::View(&v_len),
+                        Arg::View(&v_out),
+                        Arg::U32(q_heads),
+                        Arg::U32(plan.splits),
+                        Arg::U32(plan.split),
+                        Arg::U32(0),
+                        Arg::U32(0),
+                        Arg::U32(q_heads),
+                    ];
+                    args.extend(tail(0));
+                    combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
+                    card.synchronize().unwrap();
+                    first += count;
+                }
+                let mut got = vec![0u8; m as usize * width * 4];
+                out.read(&mut got).unwrap();
+                for (row, len) in lens.iter().enumerate().take(m as usize) {
+                    let span = row * width * 4..(row + 1) * width * 4;
+                    assert!(
+                        got[span.clone()] == alone[span],
+                        "d{head_dim} {q_heads}/{kv_heads} window {window:?}: row {row} (length {len}) of a \
+                         stacked launch of {chunk} rows against the row alone"
+                    );
+                }
+            }
+        }
         let (mut tiled, mut first_splits, mut tile_blocks) = (0, Vec::new(), 0u64);
         let (mut launches, mut records) = (Vec::new(), Vec::new());
         let cut_by = match layout.walk {

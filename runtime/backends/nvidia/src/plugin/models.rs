@@ -863,11 +863,15 @@ fn plan_workspace(
     let room = report.device_free.saturating_sub(report.driver_headroom);
     // on a card that shares the host's memory the arena is a host buffer of that same memory, held through the seal
     let integrated = device.card.info().integrated;
+    // the working set at the seal's rows: a Gemma 4 program's riders past its widest pass (`engine_limits`), what the
+    // pool's spare, the load's peak and the arena's place all read (the seal allocates those rows)
+    let riders = placement::rider_rows(&snapshot.shape, 1);
+    let sealed_working = |limits: &EngineLimits| working(&placement::with_riders(limits, riders));
     let spare = pool_spare(
         room,
         arena_bytes,
         !streams && (arena_on_card || integrated),
-        working(&limits)?,
+        sealed_working(&limits)?,
     );
     // a Gemma 4 pool's blocks are placed in 64 bits: the table's reach
     let gemma4 = matches!(tenta_pool_runtime::gemma4_of(&snapshot.shape), Ok(Some(_)));
@@ -938,7 +942,7 @@ fn plan_workspace(
             blocks.saturating_mul(block_bytes)
         };
         let beside = arena_bytes
-            .saturating_add(working(&limits)?)
+            .saturating_add(sealed_working(&limits)?)
             .saturating_add(seal_pool);
         if load_peak(arena_held, beside) > room {
             return Err(NvidiaRefusal::LoadPeakShort {
@@ -952,7 +956,7 @@ fn plan_workspace(
         && arena_bytes
             .saturating_mul(2)
             .saturating_add(blocks.saturating_mul(block_bytes))
-            .saturating_add(working(&limits)?)
+            .saturating_add(sealed_working(&limits)?)
             <= room;
     Ok((limits, window, arena_on_card))
 }
@@ -969,16 +973,19 @@ struct SealPlan {
         crate::emitter::kernels::paged_flash::AttentionAccumulate,
         bool,
     )>,
+    /// The program runs a mixed pass (Gemma 4 with no per-layer inputs), so one card's engine holds its riders.
+    mixes: bool,
 }
 
 impl SealPlan {
-    fn of(record: &LoadRecord) -> Self {
+    fn of(record: &LoadRecord, metadata: &tenta_execution_artifact::ResidentMetadata) -> Self {
         Self {
             one_budget: record.one_budget,
             kv_e4m3: record.kv_e4m3,
             lanes: record.verify_lanes,
             offered: record.offered_word,
             accumulate: record.attention_accumulate,
+            mixes: mixes_of(metadata),
         }
     }
 }
@@ -992,6 +999,14 @@ impl SealPlan {
 /// eleven against twenty-one): a pool the host named (`POOL_POSITIONS`, `POOL_WHOLE`) is asked again in their terms
 /// ([`lane_pool_policy`]), as the workspace asked it, so its blocks are the bytes the host priced. A lane's block is the
 /// same bytes either way, so a pool fitted to bytes keeps its blocks.
+/// Whether a model of `metadata` runs a mixed pass ([`placement::dense_mixed_pass`]): Gemma 4 with no per-layer inputs.
+fn mixes_of(metadata: &tenta_execution_artifact::ResidentMetadata) -> bool {
+    metadata
+        .gemma4
+        .as_ref()
+        .is_some_and(|block| block.per_layer_input == 0)
+}
+
 fn engine_limits(
     workspace: &WorkspaceRecord,
     plan: SealPlan,
@@ -1076,11 +1091,17 @@ fn engine_limits(
     if profile == crate::plugin::model_load::NVIDIA_STREAM_PROFILE {
         limits.max_rows = limits.max_rows.min(crate::stream::STREAM_MAX_ROWS);
     }
+    // **a Gemma 4 program on one card holds the decode rows a mixed pass carries past a whole chunk** (ADR-0062's riders)
+    let riders = placement::gemma4_rider_rows(
+        plan.mixes && profile == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE,
+        if tensor.is_none() { 1 } else { 2 },
+    );
+    limits = placement::with_riders(&limits, riders);
     let floor = placement::pass_scratch_floor(
         (plan.one_budget && tensor.is_none(), card.info().integrated),
         plan.offered,
         limits.max_rows,
-        policy.prefill_chunk_tokens,
+        policy.prefill_chunk_tokens + riders,
     )?;
     Ok((limits, pool_budget, floor))
 }
@@ -1101,7 +1122,7 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
     let view = session.view()?;
     let (limits, _, scratch_floor) = engine_limits(
         workspace,
-        SealPlan::of(record),
+        SealPlan::of(record, &view.metadata),
         &view.shape,
         view.profile.name,
         (None, &record.card, None),
@@ -1746,6 +1767,7 @@ impl Models {
             lanes: planned_lanes,
             offered: planned_offered,
             accumulate: planned_accumulate,
+            mixes: mixes_of(&sealed.metadata),
         };
         let rank_lanes = match (&tensor, &dense_model, &sealed.metadata.gemma4) {
             (Some(cards), Some(model), Some(_)) => Some(

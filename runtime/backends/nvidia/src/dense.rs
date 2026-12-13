@@ -370,19 +370,16 @@ impl DenseShape {
             widest * rows,
             widest / 32 * 4 * rows,
             widest / 32 * 4 * rows,
-            u64::from(self.vocabulary) * 4 * limits.logit_rows() as u64,
-            16 * rows,
-            16 * rows,
-            4 * rows,
-            4 * rows,
-            4 * rows,
-            4 * rows,
-            4 * rows * limits.max_blocks as u64,
-            sampled_pick::PARAMS_BYTES as u64 * rows,
-            sampled_pick::SAMPLED_RECORD_BYTES as u64 * rows,
-            rotary,
-            rotary,
         ]
+        .into_iter()
+        // the engine's own step buffers, as [`DenseBuffers::new`] allocates them (the run words among them)
+        .chain(DenseBuffers::sizes(
+            limits,
+            self.vocabulary,
+            limits.max_blocks,
+        ))
+        .chain([rotary, rotary])
+        .collect()
     }
 }
 
@@ -666,6 +663,7 @@ impl KvE4m3Kernels {
                                 ))?,
                                 &mut keep,
                             )?),
+                            stacked: None,
                             multiprocessors: card.info().multiprocessors,
                             plan,
                         })
@@ -697,6 +695,34 @@ struct LlamaBuffers {
 }
 
 /// The step buffers every program's step reads: the logits, the picks and the rows' words and table rows.
+/// **Each row's word of [`DenseBuffers::runs`]**: its offset in its run (the rows before it of the same seat at the
+/// positions just before its own) in the low 16 bits and the rows left in the run from it, itself included, in the high
+/// 16 (a run past 65,535 rows is cut there).
+fn run_words(rows: &[StepRow]) -> Vec<u32> {
+    let follows = |at: usize| {
+        at > 0
+            && rows[at - 1].slot == rows[at].slot
+            && rows[at - 1].position.checked_add(1) == Some(rows[at].position)
+    };
+    let mut offsets = vec![0u32; rows.len()];
+    for at in 1..rows.len() {
+        if follows(at) && offsets[at - 1] < u32::from(u16::MAX) - 1 {
+            offsets[at] = offsets[at - 1] + 1;
+        }
+    }
+    let mut left = vec![1u32; rows.len()];
+    for at in (0..rows.len().saturating_sub(1)).rev() {
+        if offsets[at + 1] == offsets[at] + 1 && offsets[at + 1] != 0 {
+            left[at] = left[at + 1] + 1;
+        }
+    }
+    offsets
+        .iter()
+        .zip(&left)
+        .map(|(offset, left)| offset | left << 16)
+        .collect()
+}
+
 struct DenseBuffers {
     logits: DeviceBuffer,
     /// The pick records of the pick kernels, two slots: a chained ticket alternates them, every other step uses the
@@ -707,6 +733,10 @@ struct DenseBuffers {
     chain_src: DeviceBuffer,
     pos: DeviceBuffer,
     lens: DeviceBuffer,
+    /// **Each row's place in its seat's run** (a verify run's consecutive rows of one seat): its offset in the low 16 bits,
+    /// the rows left in the run from it in the high 16, what the stacked decode attention reads
+    /// (`paged_flash_decode_split_stacked_f16`); a decode step's rows are runs of one.
+    runs: DeviceBuffer,
     table: DeviceBuffer,
     /// The sampled pick kernel and its parameter and record buffers (ABI 45 group 42, the soft-cap of ABI 71).
     sampler: crate::sampled_picker::SampledPicker,
@@ -718,12 +748,13 @@ impl DenseBuffers {
     /// order (the two pick records apart, the sampled picker's parameters and records last), the table rows
     /// `table_blocks` entries each (`max_blocks`, or the stride of Gemma 4's lane 0): what [`Self::new`] allocates and a
     /// program's working set prices.
-    fn sizes(limits: &EngineLimits, vocabulary: u32, table_blocks: usize) -> [u64; 10] {
+    fn sizes(limits: &EngineLimits, vocabulary: u32, table_blocks: usize) -> [u64; 11] {
         let rows = limits.max_rows as u64;
         [
             u64::from(vocabulary) * 4 * limits.logit_rows() as u64,
             16 * rows,
             16 * rows,
+            4 * rows,
             4 * rows,
             4 * rows,
             4 * rows,
@@ -756,6 +787,7 @@ impl DenseBuffers {
             chain_src,
             pos,
             lens,
+            runs,
             table,
             _,
             _,
@@ -770,7 +802,8 @@ impl DenseBuffers {
             chain_src: tails.zeros(card, low[4], chain_src)?,
             pos: tails.zeros(card, low[5], pos)?,
             lens: tails.zeros(card, low[6], lens)?,
-            table: tails.zeros(card, low[7], table)?,
+            runs: tails.zeros(card, low[7], runs)?,
+            table: tails.zeros(card, low[8], table)?,
             sampler: crate::sampled_picker::SampledPicker::new(
                 card,
                 target_of(card)?,
@@ -1171,6 +1204,12 @@ pub struct DenseEngine {
     half_prompt: bool,
     /// The position of the first row of each seat of the step in flight.
     pass_firsts: Vec<u32>,
+    /// **The groups of equal-length runs of a packed prompt pass in flight** ([`Self::step_prompt_runs`]): empty for
+    /// every other pass, whose seats all carry `last_per_seat` rows.
+    pass_groups: Vec<gemma4::RunGroup>,
+    /// **The head rows of the mixed pass in flight** ([`Self::step_runs`]), the pass's rows whose logits `head_logits`
+    /// answers in order, each with its row of the logits buffer; empty for every other pass.
+    mixed_heads: Vec<(usize, usize)>,
     /// The E4M3 cache's kernels where the pools hold E4M3 rows ([`kv_e4m3`], the scale after each row), else the f16 pool.
     kv_e4m3: Option<KvE4m3Kernels>,
     /// The recorded graphs of a decode step's launches by its rows, and what the next recording may take.
@@ -1616,6 +1655,7 @@ impl DenseEngine {
                                 ))?,
                                 &mut keep,
                             )?),
+                            stacked: None,
                             multiprocessors: card.info().multiprocessors,
                             plan,
                         })
@@ -1861,6 +1901,8 @@ impl DenseEngine {
             table_entries: vec![0; limits.seats * lanes],
             half_prompt: false,
             pass_firsts: Vec::new(),
+            pass_groups: Vec::new(),
+            mixed_heads: Vec::new(),
             kv_e4m3: kv_kernels,
             last_per_seat: 1,
             read: RowsRead::Last,
@@ -2660,7 +2702,13 @@ impl DenseEngine {
                 ));
             }
         };
-        let row = if per > 1 {
+        let row = if self.read == RowsRead::Last && !self.pass_groups.is_empty() {
+            gemma4::RunGroup::logit_row(&self.pass_groups, row).ok_or_else(|| {
+                EngineError(format!(
+                    "row {row} has no logits: the last step was a packed prompt pass answering each run's last row"
+                ))
+            })?
+        } else if per > 1 {
             if row % per != per - 1 {
                 return Err(EngineError(format!(
                     "row {row} has no logits: the last step carried {per} rows a seat and answers each seat's last"
@@ -2760,13 +2808,20 @@ impl DenseEngine {
         let mut held = Vec::with_capacity(picks.len());
         for (row, params) in picks {
             let row = *row as usize;
-            if row >= self.limits.max_rows || row % per != per - 1 || row / per >= self.logits_kept
-            {
+            let packed = (self.read == RowsRead::Last && !self.pass_groups.is_empty())
+                .then(|| gemma4::RunGroup::logit_row(&self.pass_groups, row));
+            let logit_row = match packed {
+                Some(found) => found,
+                None => (row % per == per - 1).then_some(row / per),
+            };
+            let Some(logit_row) =
+                logit_row.filter(|at| row < self.limits.max_rows && *at < self.logits_kept)
+            else {
                 return Err(EngineError(format!(
                     "row {row} has no logits to draw from (the last step carried {per} rows a seat)"
                 )));
-            }
-            held.push(((row / per) as u32, *params));
+            };
+            held.push((logit_row as u32, *params));
         }
         self.buffers.sampler.pick(
             &self.stream,
@@ -2958,6 +3013,7 @@ impl DenseEngine {
         put(&b.ids, &words(&mut rows.iter().map(|r| r.token)))?;
         put(&b.pos, &words(&mut rows.iter().map(|r| r.position)))?;
         put(&b.lens, &words(&mut rows.iter().map(|r| r.position + 1)))?;
+        put(&b.runs, &words(&mut run_words(rows).into_iter()))?;
         if let Some(plan) = &self.chain {
             put(&b.chain_src, &words(&mut plan.sources.iter().copied()))?;
         }
@@ -3150,6 +3206,23 @@ impl DenseEngine {
         self.settle()
     }
 
+    /// **A verify pass of seats whose runs are each `per_seat` rows** (Gemma 4's program): every row's logits, as
+    /// [`Self::step`] over the same rows one a seat answers them, bit for bit. A run's rows take the prompt tile road
+    /// (`PassAttention`'s tiles hold every row to the one-row decode attention of its own length), so a seat's keys and
+    /// values are read once a tile for all of its rows instead of once a row.
+    ///
+    /// # Errors
+    /// As [`Self::step`], and the Llama-family program, which reads each seat's last row only.
+    pub fn step_verify_runs(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
+        if matches!(self.program, DenseProgram::Llama(_)) {
+            return Err(EngineError(
+                "the Llama-family program answers each seat's last row or none".into(),
+            ));
+        }
+        self.queue_reading(rows, per_seat, false, RowsRead::Every)?;
+        self.settle()
+    }
+
     /// **Keeps the logits of `rows` rows** (at most the limits' rows), for a reading of every row of a pass wider than
     /// [`EngineLimits::logit_rows`]: a card test comparing every prompt row's bits. A served engine keeps the logit rows
     /// alone (a pass reads each seat's last row, a decode step's or a verify segment's rows), as its working set prices.
@@ -3180,6 +3253,144 @@ impl DenseEngine {
         self.queue_reading(rows, per_seat, prompt, RowsRead::Last)
     }
 
+    /// **A prompt pass over runs of different lengths** (`runs[i]` rows of one seat at consecutive positions, the runs
+    /// in row order, every seat once), each run's last row's logits answered ([`Self::logits`] numbers a row as the pass
+    /// does): Gemma 4's program where it [`gemma4::Gemma4Part::packs_prompt_runs`]. Each group of consecutive runs of one
+    /// length takes the attention as a pass of that length alone (`gemma4::RunGroup`), and every other launch is a row's
+    /// own, so each run's rows are the bits its chunk answers alone. Runs of one length are the ordinary pass
+    /// ([`Self::step_reading`]).
+    ///
+    /// # Errors
+    /// A program that does not pack, runs that are not the rows, a run that is not one seat's consecutive positions, a
+    /// seat named twice, or as [`Self::step`].
+    pub fn step_prompt_runs(&mut self, rows: &[StepRow], runs: &[usize]) -> R<()> {
+        if !self.packs_prompt_runs() {
+            return Err(EngineError(
+                "this program runs no prompt pass over runs of different lengths".into(),
+            ));
+        }
+        if runs.contains(&0) || runs.iter().sum::<usize>() != rows.len() {
+            return Err(EngineError(format!(
+                "runs of {runs:?} rows are not a pass of {} rows",
+                rows.len()
+            )));
+        }
+        let mut seats = std::collections::HashSet::new();
+        let mut at = 0;
+        for &run in runs {
+            if !seats.insert(rows[at].slot) {
+                return Err(EngineError(format!(
+                    "a packed pass names seat {} twice",
+                    rows[at].slot
+                )));
+            }
+            at += run;
+        }
+        if let Some(&first) = runs.first()
+            && runs.iter().all(|&run| run == first)
+        {
+            return self.step_reading(rows, first, RowsRead::Last);
+        }
+        self.queue_runs(rows, runs)?;
+        self.settle()
+    }
+
+    /// **One pass over runs of different lengths beside each other** (ADR-0062's mixed pass; Gemma 4's program where it
+    /// [`Self::packs_prompt_runs`]): a prompt chunk is a run of its length and a decode row a run of one token, every seat
+    /// once, and `head_rows` (each a run's last row, in the pass's row numbering) are the rows whose logits
+    /// [`Self::head_logits`] answers, in order. The program has no recurrence, so a run's class changes nothing: a run of
+    /// one row takes the decode attention and a longer one the tile road, each run's rows the bits of its own pass alone
+    /// (a decode row its lone step's, a chunk its plain pass's).
+    ///
+    /// # Errors
+    /// A head row that is not a run's last row, or as [`Self::step_prompt_runs`].
+    pub fn step_runs(&mut self, runs: &[crate::engine::MixedRun<'_>], head_rows: &[u32]) -> R<()> {
+        let mut rows = Vec::with_capacity(runs.iter().map(|run| run.tokens.len()).sum());
+        let mut lengths = Vec::with_capacity(runs.len());
+        let mut ends = std::collections::HashSet::new();
+        for run in runs {
+            for (at, &token) in run.tokens.iter().enumerate() {
+                rows.push(StepRow {
+                    slot: run.slot,
+                    token,
+                    position: run.first + at as u32,
+                });
+            }
+            lengths.push(run.tokens.len());
+            ends.insert(rows.len().wrapping_sub(1));
+        }
+        if let Some(head) = head_rows
+            .iter()
+            .find(|&&head| !ends.contains(&(head as usize)))
+        {
+            return Err(EngineError(format!(
+                "head row {head} is not a run's last row: a mixed pass answers each run's last row"
+            )));
+        }
+        self.step_prompt_runs(&rows, &lengths)?;
+        let per = self.last_per_seat;
+        self.mixed_heads = head_rows
+            .iter()
+            .map(|&head| {
+                let head = head as usize;
+                let logit = if self.pass_groups.is_empty() {
+                    head / per
+                } else {
+                    gemma4::RunGroup::logit_row(&self.pass_groups, head).unwrap_or(usize::MAX)
+                };
+                (head, logit)
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// **The logits of the mixed pass's `j`-th head row** ([`Self::step_runs`]), or of row `j` of any other pass.
+    ///
+    /// # Errors
+    /// As [`Self::logits`].
+    pub fn head_logits(&self, j: usize) -> R<Vec<f32>> {
+        match self.mixed_heads.get(j) {
+            Some(&(row, _)) => self.logits(row),
+            None if self.mixed_heads.is_empty() => self.logits(j),
+            None => Err(EngineError(format!(
+                "head {j} past the mixed pass's {} heads",
+                self.mixed_heads.len()
+            ))),
+        }
+    }
+
+    /// **The greedy picks of the first `rows` heads of the last pass**: [`Self::greedy_picks`] where the heads are the
+    /// logits buffer's first rows in order (every pass but a mixed one whose heads skip a run), else `None` (the caller
+    /// reads the rows).
+    ///
+    /// # Errors
+    /// As [`Self::greedy_picks`].
+    pub fn head_picks(&self, rows: usize) -> R<Option<Vec<[u32; 4]>>> {
+        let in_order = self.mixed_heads.is_empty()
+            || self
+                .mixed_heads
+                .iter()
+                .take(rows)
+                .enumerate()
+                .all(|(at, &(_, logit))| logit == at);
+        if in_order {
+            self.greedy_picks(rows).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// **Whether [`Self::step_prompt_runs`] takes runs of different lengths**: Gemma 4's program with no per-layer inputs,
+    /// on one card, under the exact prompt attention.
+    #[must_use]
+    pub fn packs_prompt_runs(&self) -> bool {
+        let packs = match &self.program {
+            DenseProgram::Gemma4(gemma) => gemma.packs_prompt_runs(),
+            DenseProgram::Llama(_) => false,
+        };
+        packs && self.group.is_none() && !self.half_prompt
+    }
+
     /// [`Self::queue_with`] answering the logits of `read`'s rows of each seat ([`Self::step_reading`]).
     fn queue_reading(
         &mut self,
@@ -3188,9 +3399,34 @@ impl DenseEngine {
         prompt: bool,
         read: RowsRead,
     ) -> R<()> {
+        self.queue_pass(rows, per_seat, None, prompt, read)
+    }
+
+    /// The packed prompt pass of [`Self::step_prompt_runs`], its runs checked there.
+    fn queue_runs(&mut self, rows: &[StepRow], runs: &[usize]) -> R<()> {
+        let widest = runs.iter().copied().max().unwrap_or(1);
+        self.queue_pass(rows, widest, Some(runs), true, RowsRead::Last)
+    }
+
+    /// **Queues a pass**: rows of `per_seat` a seat, or (`runs`, a packed prompt pass) the runs' rows, `per_seat` then
+    /// the widest run's.
+    fn queue_pass(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        runs: Option<&[usize]>,
+        prompt: bool,
+        read: RowsRead,
+    ) -> R<()> {
+        let uniform = [per_seat];
+        let lengths: Vec<usize> = match runs {
+            Some(runs) => runs.to_vec(),
+            None if per_seat > 0 => uniform.repeat(rows.len() / per_seat),
+            None => Vec::new(),
+        };
         if rows.is_empty()
             || per_seat == 0
-            || !rows.len().is_multiple_of(per_seat)
+            || (runs.is_none() && !rows.len().is_multiple_of(per_seat))
             || rows.len() > self.tails.mapped_rows()
         {
             return Err(EngineError(format!(
@@ -3203,7 +3439,7 @@ impl DenseEngine {
         // a prompt pass, every row of a decode step or a verify segment
         let logit_rows = match read {
             RowsRead::None => 0,
-            RowsRead::Last => rows.len() / per_seat,
+            RowsRead::Last => lengths.len(),
             RowsRead::Every => rows.len(),
         };
         if logit_rows > self.logits_kept {
@@ -3224,7 +3460,10 @@ impl DenseEngine {
                 )));
             }
         }
-        for chunk in rows.chunks(per_seat) {
+        let mut starts = Vec::with_capacity(lengths.len());
+        let mut at = 0;
+        for &length in &lengths {
+            let chunk = &rows[at..at + length];
             if chunk
                 .windows(2)
                 .any(|w| w[1].slot != w[0].slot || w[1].position != w[0].position + 1)
@@ -3233,14 +3472,17 @@ impl DenseEngine {
                     "a chunk is not one seat's tokens at consecutive positions".into(),
                 ));
             }
+            starts.push(chunk[0].position);
+            at += length;
         }
         self.last_per_seat = per_seat;
         self.read = read;
-        self.pass_firsts = rows
-            .iter()
-            .step_by(per_seat)
-            .map(|row| row.position)
-            .collect();
+        self.mixed_heads.clear();
+        self.pass_groups = match runs {
+            Some(runs) => gemma4::RunGroup::of_runs(runs)?,
+            None => Vec::new(),
+        };
+        self.pass_firsts = starts;
         // a streamed pass's plan comes first: the rows' pool tables are written over it; the dense engine has no disk
         // tier below its store, so no row names a deep slot
         let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
@@ -3922,6 +4164,7 @@ impl DenseEngine {
                         flash.launch(at.grid, at.block, 0, &args, Some(stream))?;
                     } else if let Some(fd) = flash_decode {
                         quantised = PassAttention {
+                            runs: None,
                             stream,
                             fd,
                             target: target_of(&self.card)?,
@@ -4236,6 +4479,45 @@ impl crate::engine::pool_device::PoolEngine for DenseEngine {
 
 #[cfg(test)]
 mod tests {
+
+    /// **A row's run word names its offset and the rows left in its seat's run** (`run_words`): a seat's rows at
+    /// consecutive positions are one run, a seat named again at a later position or after another seat begins a new one.
+    #[test]
+    fn a_rows_run_word_names_its_place_in_its_seats_run() {
+        let rows: Vec<StepRow> = [
+            (0, 10),
+            (0, 11),
+            (0, 12),
+            (1, 5),
+            (2, 7),
+            (2, 8),
+            (2, 10),
+            (0, 13),
+        ]
+        .into_iter()
+        .map(|(slot, position)| StepRow {
+            slot,
+            token: 1,
+            position,
+        })
+        .collect();
+        let words = super::run_words(&rows);
+        let split: Vec<(u32, u32)> = words.iter().map(|w| (w & 0xffff, w >> 16)).collect();
+        assert_eq!(
+            split,
+            [
+                (0, 3),
+                (1, 2),
+                (2, 1),
+                (0, 1),
+                (0, 2),
+                (1, 1),
+                (0, 1),
+                (0, 1)
+            ]
+        );
+        assert_eq!(super::run_words(&rows[..1]), [1 << 16]);
+    }
     /// **A dense engine's graph set keeps the wait of a set nothing prices** (TF-P02-104, 2026-11-16): the working set
     /// does not charge the dense engine's graphs, so a count records only after its eager steps, never at first use.
     ///

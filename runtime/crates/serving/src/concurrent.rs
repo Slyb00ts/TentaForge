@@ -3388,7 +3388,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             Some(remaining) if remaining > 0 => SliceStep::Carry(head),
             // Written: the slice hands on only to a prompt whose whole remainder fits.
             _ => {
-                let left = slice.hold.left(now);
+                // a written prompt's first token waits for the slice's end: where decode rows ride the next prompt's
+                // call, hand on only to a prompt no longer than what the slice has run
+                let left = tenta_schedule::planner::hand_on_hold(
+                    self.rules.mixed.is_some(),
+                    slice.hold.left(now),
+                    slice.hold.elapsed(now),
+                );
                 let fits = self.prefill_choice().is_some_and(|next| {
                     self.seated.get(next).is_some_and(|seat| {
                         tenta_schedule::planner::prompt_fits(

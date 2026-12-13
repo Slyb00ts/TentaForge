@@ -98,6 +98,13 @@ impl Slice {
             .saturating_sub(now.saturating_duration_since(self.started))
     }
 
+    /// **The prompt time the slice has run at `now`**: what its written prompts cost, which [`hand_on_hold`] bounds the
+    /// next prompt by.
+    #[must_use]
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
     /// **The slice goes on after a decode round of `paused`** ([`decode_round_due`]): the hold counts prompt time only,
     /// so its start moves by the pause.
     pub fn resume(&mut self, paused: Duration) {
@@ -347,6 +354,18 @@ pub fn stated_prompt_cost(row: &PassCostRow, left: PromptLeft) -> Option<Duratio
         row.prompt_call([chunk])
             .map(|cost| sum.saturating_add(cost))
     })
+}
+
+/// **What a slice that has just written a prompt may spend on the next one** (the GB10 burst of 2026-12-13): a written
+/// prompt's first token is answered when the slice's turn ends, so a slice handing on to a long prompt holds it back by
+/// that whole prompt (a 185-token prompt's first token 0.21 -> 1.11 s behind a 1,533-token one). Where the backend
+/// rides decode rows in its prompt calls (`riders`, [`BackendRules::mixed`]) the slice hands on only to a prompt that
+/// costs no more than the slice has run so far (`elapsed`), so a written prompt's first token waits at most twice what
+/// the slice spent to reach it; a longer prompt starts in the next turn's call with the written seats riding it, and no
+/// prompt time is lost. Elsewhere the hold's `left` stands, as before.
+#[must_use]
+pub fn hand_on_hold(riders: bool, left: Duration, elapsed: Duration) -> Duration {
+    if riders { left.min(elapsed) } else { left }
 }
 
 /// **Whether a prompt with `left` to write is written in the same slice** (row 3; S6-1d): by the backend's stated row
@@ -1612,11 +1631,26 @@ mod tests {
         DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS, PassCost,
         PassCostRow, PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice,
         StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
-        decode_round_due, lane_cut, multi_token_runs, offer_stands, pack_mixed, pack_prompts,
-        packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes,
-        prompt_fits, reads_picks, run_ends_the_slice, stated_prompt_cost, verify_calls,
-        verify_gate_inputs, verify_width,
+        decode_round_due, hand_on_hold, lane_cut, multi_token_runs, offer_stands, pack_mixed,
+        pack_prompts, packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify,
+        plan_verify_lanes, prompt_fits, reads_picks, run_ends_the_slice, stated_prompt_cost,
+        verify_calls, verify_gate_inputs, verify_width,
     };
+
+    /// [`hand_on_hold`]: where decode rows ride, a written prompt's slice hands on only within what it has run (a short
+    /// prompt's first token never waits past twice its slice behind a long one); elsewhere the hold's rest stands.
+    #[test]
+    fn a_slice_hands_on_within_what_it_ran_where_decode_rows_ride() {
+        let ms = Duration::from_millis;
+        assert_eq!(hand_on_hold(true, ms(2_000), ms(215)), ms(215));
+        assert_eq!(hand_on_hold(true, ms(100), ms(215)), ms(100));
+        assert_eq!(hand_on_hold(false, ms(2_000), ms(215)), ms(2_000));
+        // a 1,533-token prompt priced at a 185-token prompt's 215 ms does not fit what the slice ran
+        let mut observed = ObservedCost::default();
+        observed.observe(185, ms(215));
+        assert!(!observed.fits(2, 1_533, hand_on_hold(true, ms(2_000), ms(215))));
+        assert!(observed.fits(2, 1_533, hand_on_hold(false, ms(2_000), ms(215))));
+    }
     use super::{CUT_FLOOR, pack_cut_prompts, packed_rows_while_decoders_wait};
     use std::time::{Duration, Instant};
 

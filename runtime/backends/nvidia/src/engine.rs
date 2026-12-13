@@ -2526,6 +2526,10 @@ pub(crate) struct FlashDecode {
     pub(crate) combine_quantized: Option<Function>,
     /// The key-split tile kernel of a prompt pass (the half-precision cache), whose rows take the decode attention's bits.
     pub(crate) prompt_tiles: Option<Function>,
+    /// **The stacked decode kernel** (`paged_flash_decode_split_stacked_f16`, a windowed f16 pool under `f32`
+    /// accumulators): a block takes a stack of a seat's run's rows, each row the bits of [`Self::decode`] alone; launched
+    /// where a pass names its rows' run words (`PassAttention::runs`).
+    pub(crate) stacked: Option<Function>,
     /// The card's SMs, over which a tile launch spreads its walking blocks (`PromptSplitLaunch::spread`).
     pub(crate) multiprocessors: u32,
     pub(crate) plan: FlashDecodePlan,
@@ -3520,6 +3524,7 @@ impl Engine {
                                 })?,
                                 &mut keep,
                             )?),
+                            stacked: None,
                             multiprocessors: card.info().multiprocessors,
                             plan,
                         })
@@ -9357,6 +9362,7 @@ impl Engine {
                                 launch_flash(flash, k_pool, v_pool)?;
                             } else if let Some(fd) = &kernels.flash_decode {
                                 pass_attention::PassAttention {
+                                    runs: None,
                                     stream,
                                     fd,
                                     target: target_of(&self.card)?,

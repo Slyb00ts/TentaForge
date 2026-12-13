@@ -1575,6 +1575,7 @@ pub(crate) fn cpu_system_memory() -> tenta_serving::placement::SystemMemory {
 /// rows; 512 rows take a chunk and up to 256 riders in one pass.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 fn nvidia_mixed_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, cards: u32) -> usize {
+    // a Gemma 4 program on one card holds the decode rows a mixed pass carries past a whole chunk (ADR-0062's riders)
     cut_to_the_offered_word(
         usize::try_from(tenta_backend_nvidia::plugin::packed_pass_rows(
             shape,
@@ -1583,7 +1584,11 @@ fn nvidia_mixed_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, cards: 
             u64::from(cards),
         ))
         .unwrap_or(256),
-    )
+    ) + usize::try_from(tenta_backend_nvidia::plugin::rider_rows(
+        shape,
+        u64::from(cards),
+    ))
+    .unwrap_or(0)
 }
 
 /// **`rows` of a pass no wider than the widest prompt word the selected model offers a seat** (`precision::offered_word`,
@@ -1635,6 +1640,9 @@ pub(crate) struct MixedScope {
     pub(crate) drafter: bool,
     /// A vision tower is attached (`--mmproj`).
     pub(crate) tower: bool,
+    /// The dense engine runs a mixed pass for the model (`tenta_backend_nvidia::plugin::dense_mixed_pass`: Gemma 4 with
+    /// no per-layer inputs).
+    pub(crate) dense_mixes: bool,
 }
 
 /// One proven entry of the NVIDIA hybrid mixed-round proof ([`NVIDIA_MIXED_PROVEN`]).
@@ -1739,6 +1747,48 @@ pub(crate) fn nvidia_mixed_proven(scope: MixedScope) -> Result<(), &'static str>
     } else {
         Err(
             "this card architecture, cache encoding, tower and number of cards have no solo-equality proof yet (TF-P02-104)",
+        )
+    }
+}
+
+/// **The proven entries of the NVIDIA dense engine's mixed rounds** (Gemma 4 with no per-layer inputs on one card): a card
+/// architecture with a cache encoding, its drafter attached or not, proven by the engine's permanent mixed-pass test
+/// (`gemma4_step::a_mixed_passs_runs_answer_their_own_passes_bits`: every run the bits of its own pass), the served
+/// burst's texts and its tokens a verify round (the drafter appends a mixed pass's rows as it appends any pass wider than
+/// its narrow capture, from half-precision taps: a context the target never reads, its quality seen in acceptance).
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+const NVIDIA_DENSE_MIXED_PROVEN: &[MixedProof] = &[MixedProof {
+    compute_capability: (12, 1),
+    kv_cache: "f16",
+    tower: false,
+    cards: 1,
+    evidence: "evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-riders-20261213.md",
+}];
+
+/// [`NVIDIA_DENSE_MIXED_PROVEN`]'s scope: `Ok` where an entry covers it (a drafter attached or not), else the name of what
+/// is outside it.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) fn nvidia_dense_mixed_proven(scope: MixedScope) -> Result<(), &'static str> {
+    let Some(capability) = scope.compute_capability else {
+        return Err("the card's compute capability could not be read");
+    };
+    if NVIDIA_DENSE_MIXED_PROVEN.iter().any(|proof| {
+        proof.compute_capability == capability
+            && proof.kv_cache == scope.kv_cache
+            && proof.tower == scope.tower
+            && proof.cards == scope.cards
+            && !proof.evidence.is_empty()
+    }) {
+        Ok(())
+    } else {
+        Err(
+            "the dense engine's mixed pass has no proof on this card architecture and cache encoding yet (TF-P02-104)",
         )
     }
 }
@@ -2164,10 +2214,23 @@ pub(crate) fn mixed_rounds_declared(
              got slower (TTFT mean 3.2 -> 4.5 s, decode 24.5 -> 18.4 tok/s a client; PERF-EXCHANGE, \
              ADR-0062 S5)",
         ),
+        // The dense engine's mixed pass (`DenseEngine::step_runs`): Gemma 4 with no per-layer inputs on one card, each run
+        // the bits of its own pass alone (a decode row its lone step's, a chunk its plain pass's), its drafter fed by the
+        // pass's rows; proven per entry of `NVIDIA_DENSE_MIXED_PROVEN`.
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if seats_rewind && scope.dense_mixes && scope.cards == 1 => {
+            let mixed = tenta_serving::concurrent::MixedRounds {
+                pass_rows: scope.pass_rows,
+            };
+            match nvidia_dense_mixed_proven(scope) {
+                Ok(()) => MixedRoundsDeclaration::Declared(mixed),
+                Err(pending) => MixedRoundsDeclaration::Unproven { pending },
+            }
+        }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia if seats_rewind => MixedRoundsDeclaration::Refused(
-            "the dense engine's prompt attention under half_prompt is not the step's, and it \
-             refuses chunks of several seats in one pass (ADR-0062 S4)",
+            "the dense engine runs a mixed pass for Gemma 4 without per-layer inputs on one card only: \
+             a tensor group, E2B and E4B, and every other dense program refuse it (ADR-0062 S4)",
         ),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         // Proven bit for bit against the solo answers once the attention order is one (TF-P02-104,
@@ -2241,6 +2304,19 @@ pub(crate) fn mixed_pass_feeds_drafter(backend: Backend) -> bool {
     }
 }
 
+/// Whether the NVIDIA dense engine runs a mixed pass for the model of `shape` (`plugin::dense_mixed_pass`).
+fn dense_mixes(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    {
+        tenta_backend_nvidia::plugin::dense_mixed_pass(shape)
+    }
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    {
+        let _ = shape;
+        false
+    }
+}
+
 /// **Whether this server's rounds mix, and the start-up line's words for why** (TF-P02-128).
 ///
 /// The backend's declaration ([`mixed_rounds_declared`]), held to the model's effective plan: a
@@ -2298,6 +2374,7 @@ fn mixed_rounds(
                 drafter: drafter_attached,
                 tower,
                 pass_rows: engine_pass_rows,
+                dense_mixes: dense_mixes(facts.shape),
             },
         ),
         exact_plan,
@@ -5330,6 +5407,7 @@ mod tests {
         drafter: false,
         tower: false,
         pass_rows: 256,
+        dense_mixes: false,
     };
 
     const PROVEN: MixedScope = MixedScope {
@@ -5339,6 +5417,7 @@ mod tests {
         drafter: false,
         tower: false,
         pass_rows: 1024,
+        dense_mixes: false,
     };
 
     /// **The NVIDIA hybrid mixed-round proof covers the entries of `NVIDIA_MIXED_PROVEN` and every other scope is unproven by
@@ -8639,7 +8718,9 @@ mod pass_rules_tests {
         );
         assert_eq!(dense.mixed, None);
         assert!(
-            line.starts_with("mixed_rounds=off reason=\"the dense engine's prompt attention"),
+            line.starts_with(
+                "mixed_rounds=off reason=\"the dense engine runs a mixed pass for Gemma 4"
+            ),
             "{line}"
         );
         let (gb10, line) = compose_pass_rules(

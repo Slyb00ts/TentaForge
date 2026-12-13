@@ -1830,6 +1830,8 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::mixed_pass(&**engine),
             Self::Group(group) => group.engine.mixed_pass(),
+            // the dense Gemma 4 program on one card (a group of it runs no mixed pass)
+            Self::Dense(engine) => StepEngine::mixed_pass(&**engine),
             _ => false,
         }
     }
@@ -1851,6 +1853,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::step_runs(&mut **engine, runs, head_rows),
             Self::Group(group) => group.told(|engine| engine.step_runs(runs, head_rows)),
+            Self::Dense(engine) => StepEngine::step_runs(&mut **engine, runs, head_rows),
             _ => Err("this engine runs no mixed pass".into()),
         }
     }

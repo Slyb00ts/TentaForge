@@ -102,7 +102,19 @@ impl StepEngine for DenseEngine {
     }
 
     fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
-        Self::logits(self, row)
+        Self::head_logits(self, row)
+    }
+
+    fn mixed_pass(&self) -> bool {
+        Self::packs_prompt_runs(self)
+    }
+
+    fn step_runs(
+        &mut self,
+        runs: &[crate::engine::MixedRun<'_>],
+        head_rows: &[u32],
+    ) -> Result<(), EngineError> {
+        Self::step_runs(self, runs, head_rows)
     }
 
     fn defers_steps(&self) -> bool {
@@ -159,7 +171,7 @@ impl StepEngine for DenseEngine {
     }
 
     fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
-        Self::greedy_picks(self, rows).map(Some)
+        Self::head_picks(self, rows)
     }
 
     fn step_picks(&mut self, rows: &[StepRow]) -> Result<Option<Vec<[u32; 4]>>, EngineError> {

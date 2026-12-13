@@ -796,20 +796,36 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
 
 /// **The fused GeGLU's boundary moves no row's bits** (ignored: a card and the 31B NVFP4 release): the dense engine takes
 /// the fused gate, up and GeGLU kernel on a pass the pipelined tile takes (`nvfp4_pipelined_for`: 321 to 383, 449 to 511
-/// rows, then from 512 whole tiles or a tail of 64 or more) and the two products, the GeGLU and the quantiser on every
-/// other pass. A prompt stepped as one pass on one side of the boundary and as passes on the other answers its last row
-/// and the decode after it with the same bits: 321 against 320 + 1, 384 (excluded) against 321 + 63, 449 against
-/// 448 + 1, 512 against 256 + 256, 513 (excluded) against 512 + 1, 544 (excluded) against 512 + 32. The last row attends every
-/// key and value the rows before it wrote, so every row's feed-forward under either road reaches it.
+/// rows, then from 512 whole tiles or a tail of 64 or more), and from 512 rows a tail of 1 to 63 rows past whole tiles
+/// apart (`nvfp4_tail_rows`: the whole tiles fused, the tail's two products, GeGLU and quantiser on its own rows), and
+/// the two products, the GeGLU and the quantiser on every other pass. A prompt stepped as one pass on one side of the
+/// boundary and as passes on the other answers its last row and the decode after it with the same bits: 321 against
+/// 320 + 1, 384 (excluded) against 321 + 63, 449 against 448 + 1, 512 against 256 + 256, 513 and 519 (a tail apart)
+/// against 512 + 1 and 512 + 7, 544 (excluded) against 512 + 32, 1,025, 1,031 and 1,087 (a tail apart: a 1,024-row
+/// chunk and its riders) against 1,024 + 1, + 7 and + 63. The last row attends every key and value the rows before it
+/// wrote, so every row's feed-forward under either road reaches it.
 #[test]
 #[ignore = "a card and the 31B NVFP4 release"]
 fn the_fused_geglus_boundary_moves_no_rows_bits() {
     let card = card();
     for model in present(&[MODEL_31B_NVFP4]) {
         let image = Image::of(model);
-        let mut engine = image.engine(&card, None);
+        let max_blocks = 80;
+        let mut engine = image.engine_with(
+            &card,
+            EngineLimits {
+                seats: SEATS,
+                pool_blocks: SEATS * image.lanes() * max_blocks,
+                max_blocks,
+                max_rows: 1_088,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: None,
+            },
+            None,
+        );
         let vocabulary = image.vocabulary();
-        let long = prompt(51, 544);
+        let long = prompt(51, 1_088);
         let next = 4_321_u32 % vocabulary;
         // the first `whole` tokens as passes of `widths`, each reading nothing but the last; the last row and the decode
         // after it
@@ -818,6 +834,7 @@ fn the_fused_geglus_boundary_moves_no_rows_bits() {
             let mut first = 0;
             for (at, &width) in widths.iter().enumerate() {
                 let last = at + 1 == widths.len();
+                hold_rings(&mut engine, 1, first, width, max_blocks);
                 engine
                     .step_reading(
                         &rows_of(1, &long[first..first + width], first),
@@ -830,6 +847,7 @@ fn the_fused_geglus_boundary_moves_no_rows_bits() {
             // a pass's logits are indexed by its rows: the last pass's last row
             let last_width = widths[widths.len() - 1];
             let row = bits(&engine.logits(last_width - 1).expect("the last row"));
+            hold_rings(&mut engine, 1, total, 1, max_blocks);
             engine
                 .step(&rows_of(1, &[next], total), 1)
                 .expect("the decode after the prompt");
@@ -841,7 +859,11 @@ fn the_fused_geglus_boundary_moves_no_rows_bits() {
             (449, [448, 1]),
             (512, [256, 256]),
             (513, [512, 1]),
+            (519, [512, 7]),
             (544, [512, 32]),
+            (1_025, [1_024, 1]),
+            (1_031, [1_024, 7]),
+            (1_087, [1_024, 63]),
         ] {
             let one = answer(&[whole]);
             let two = answer(&split);
@@ -2760,4 +2782,430 @@ fn the_q8_copy_of_the_head_holds_the_fixed_bar_against_the_exact_program() {
         answers[0], answers[1],
         "a copied decode row's bits alone and beside two seats"
     );
+}
+
+/// **A verify run's rows answer the bits of the same rows stepped one a seat, alone and beside other seats**
+/// ([`DenseEngine::step_verify_runs`], the tile road of a verify pass; ignored: a card and the 31B NVFP4 release, the
+/// 12B and the 31B Q4_0 where present). Three seats' runs of sixteen rows: one across the split's doubling at 2,048
+/// positions (its rows' splits 256 and 512, the tile road's runs cut there) and across a key tile, one across the
+/// sliding window's edge at 1,024 (its first visible position moving row by row), one short. Each row's logits are
+/// compared with the pass of every row one a seat, with its run's pass alone, and with the row stepped alone.
+#[test]
+#[ignore = "a card and the 31B NVFP4 release; the 12B and the 31B Q4_0 where present"]
+fn a_verify_runs_rows_answer_the_one_row_steps_bits() {
+    const RUN: usize = 16;
+    let card = card();
+    for model in present(&[MODEL_31B_NVFP4, MODEL_12B, MODEL_31B]) {
+        let image = Image::of(model);
+        let max_blocks = 140;
+        let mut engine = image.engine_with(
+            &card,
+            EngineLimits {
+                seats: SEATS,
+                pool_blocks: SEATS * image.lanes() * max_blocks,
+                max_blocks,
+                max_rows: LONG_PROMPT,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: None,
+            },
+            None,
+        );
+        // (seat, prompt length): the run starts where the prompt ends
+        let seats: [(u32, usize); 3] = [(0, 2_040), (1, 1_020), (2, 100)];
+        let mut runs: Vec<Vec<StepRow>> = Vec::new();
+        for (slot, length) in seats {
+            let tokens = prompt(60 + slot, length + RUN);
+            let mut first = 0;
+            while first < length {
+                let width = (length - first).min(LONG_PROMPT);
+                hold_rings(&mut engine, slot as usize, first, width, max_blocks);
+                engine
+                    .step_reading(
+                        &rows_of(slot, &tokens[first..first + width], first),
+                        width,
+                        RowsRead::None,
+                    )
+                    .expect("a pass of the prompt");
+                first += width;
+            }
+            runs.push(rows_of(slot, &tokens[length..], length));
+        }
+        let every: Vec<StepRow> = runs.iter().flatten().copied().collect();
+        let read = |engine: &DenseEngine, count: usize| -> Vec<Vec<u32>> {
+            (0..count)
+                .map(|row| bits(&engine.logits(row).expect("a row's logits")))
+                .collect()
+        };
+        let hold_runs = |engine: &mut DenseEngine| {
+            for (slot, length) in seats {
+                hold_rings(engine, slot as usize, length, RUN, max_blocks);
+            }
+        };
+        hold_runs(&mut engine);
+        engine.step(&every, 1).expect("the rows one a seat");
+        let want = read(&engine, every.len());
+        engine
+            .step_verify_runs(&every, RUN)
+            .expect("the runs in one pass");
+        let together = read(&engine, every.len());
+        for (row, (got, want)) in together.iter().zip(&want).enumerate() {
+            assert_eq!(
+                got, want,
+                "{model}: row {row} of the three runs in one pass"
+            );
+        }
+        for (seat, run) in runs.iter().enumerate() {
+            hold_runs(&mut engine);
+            engine.step_verify_runs(run, RUN).expect("a run alone");
+            let alone = read(&engine, RUN);
+            for (at, row) in run.iter().enumerate() {
+                assert_eq!(
+                    alone[at],
+                    want[seat * RUN + at],
+                    "{model}: seat {seat}'s row at {} in its run alone",
+                    row.position
+                );
+            }
+            for (at, row) in run.iter().enumerate() {
+                hold_rings(&mut engine, seat, row.position as usize, 1, max_blocks);
+                engine.step(&[*row], 1).expect("a row alone");
+                assert_eq!(
+                    bits(&engine.logits(0).expect("the row's logits")),
+                    want[seat * RUN + at],
+                    "{model}: seat {seat}'s row at {} alone",
+                    row.position
+                );
+            }
+        }
+        println!(
+            "{model}: {} verify rows (runs across 2,048 and the window's edge) answer the one-row steps' bits",
+            every.len()
+        );
+    }
+}
+
+/// **A packed prompt pass answers each run's rows alone** (ignored: a card and a Gemma 4 release whose program packs,
+/// the 12B, the 31B and the 31B NVFP4 where present): three seats' prompt chunks of different lengths in one pass
+/// (`DenseEngine::step_prompt_runs`: 200 rows from position 0, 37 from 300, 300 from 0; 537 rows, three groups of one
+/// length and the attention launched per group) answer each run's last row and the decode step after it
+/// with the bits of the same chunk stepped alone over the same history. A program with per-layer inputs refuses runs of
+/// different lengths by name.
+#[test]
+#[ignore = "a card and a Gemma 4 release whose program packs"]
+fn a_packed_prompt_pass_answers_each_runs_rows_alone() {
+    let card = card();
+    for model in present(&MODELS) {
+        let image = Image::of(model);
+        let mut engine = image.engine(&card, None);
+        let vocabulary = image.vocabulary();
+        // (seat, history stepped before, run)
+        let plan: [(u32, usize, usize); 3] = [(0, 0, 200), (1, 300, 37), (2, 0, 300)];
+        let prompts: Vec<Vec<u32>> = plan
+            .iter()
+            .map(|&(seat, before, run)| prompt(61 + seat, before + run))
+            .collect();
+        if !engine.packs_prompt_runs() {
+            let rows: Vec<StepRow> = plan
+                .iter()
+                .zip(&prompts)
+                .flat_map(|(&(seat, before, _), tokens)| rows_of(seat, &tokens[before..], before))
+                .collect();
+            let runs: Vec<usize> = plan.iter().map(|&(_, _, run)| run).collect();
+            assert!(
+                engine.step_prompt_runs(&rows, &runs).is_err(),
+                "{model}: a program that does not pack took runs of different lengths"
+            );
+            println!("{model}: refuses a packed pass (per-layer inputs)");
+            continue;
+        }
+        let history = |engine: &mut DenseEngine| {
+            for (&(seat, before, _), tokens) in plan.iter().zip(&prompts) {
+                if before > 0 {
+                    engine
+                        .step_reading(&rows_of(seat, &tokens[..before], 0), before, RowsRead::None)
+                        .expect("a seat's history");
+                }
+            }
+        };
+        let decode_rows: Vec<StepRow> = plan
+            .iter()
+            .map(|&(seat, before, run)| StepRow {
+                slot: seat,
+                token: (7_919 * (seat + 1)) % vocabulary,
+                position: (before + run) as u32,
+            })
+            .collect();
+        // each run alone, then its decode alone
+        let mut alone = Vec::new();
+        history(&mut engine);
+        for (&(seat, before, run), tokens) in plan.iter().zip(&prompts) {
+            engine
+                .step_reading(
+                    &rows_of(seat, &tokens[before..], before),
+                    run,
+                    RowsRead::Last,
+                )
+                .expect("a run alone");
+            let row = bits(&engine.logits(run - 1).expect("a run's last row alone"));
+            engine
+                .step(&decode_rows[seat as usize..=seat as usize], 1)
+                .expect("a decode alone");
+            alone.push((
+                row,
+                bits(&engine.logits(0).expect("the decode's row alone")),
+            ));
+        }
+        // the four runs in one pass, then their decodes in one step
+        history(&mut engine);
+        let rows: Vec<StepRow> = plan
+            .iter()
+            .zip(&prompts)
+            .flat_map(|(&(seat, before, _), tokens)| rows_of(seat, &tokens[before..], before))
+            .collect();
+        let runs: Vec<usize> = plan.iter().map(|&(_, _, run)| run).collect();
+        engine
+            .step_prompt_runs(&rows, &runs)
+            .expect("the packed pass");
+        let mut last = 0;
+        for (at, &run) in runs.iter().enumerate() {
+            last += run;
+            assert_eq!(
+                bits(&engine.logits(last - 1).expect("a run's last row packed")),
+                alone[at].0,
+                "{model}: run {at} ({run} rows) packed against alone"
+            );
+        }
+        engine.step(&decode_rows, 1).expect("the decodes together");
+        for (at, (_, decode)) in alone.iter().enumerate().take(plan.len()) {
+            assert_eq!(
+                bits(&engine.logits(at).expect("a decode's row")),
+                *decode,
+                "{model}: the decode after run {at} packed against alone"
+            );
+        }
+        println!("{model}: runs of {runs:?} in one pass answer their rows alone");
+    }
+}
+
+/// **A mixed pass's runs answer their own passes' bits** (ADR-0062's riders on the dense engine,
+/// [`DenseEngine::step_runs`]; ignored: a card and the 31B NVFP4 release, the 12B and the 31B Q4_0 where present; E2B
+/// refuses it by name). A prompt chunk between two decode rows of other seats, in one pass: each decode row's logits are
+/// its lone decode step's, the chunk's last row its plain pass's, and every seat's next decode after the pass reads what
+/// it reads after the separate words (each run wrote its own keys and values). Two passes: a 512-row chunk from position
+/// zero beside a short seat and one past the sliding window; a 37-row chunk past the window beside the first two seats.
+#[test]
+#[ignore = "a card and the 31B NVFP4 release; the 12B and the 31B Q4_0 where present; E2B refuses"]
+fn a_mixed_passs_runs_answer_their_own_passes_bits() {
+    use tenta_backend_nvidia::engine::MixedRun;
+    let card = card();
+    for model in present(&[MODEL_31B_NVFP4, MODEL_12B, MODEL_31B, MODEL]) {
+        let image = Image::of(model);
+        let max_blocks = 140;
+        let mut engine = image.engine_with(
+            &card,
+            EngineLimits {
+                seats: SEATS,
+                pool_blocks: SEATS * image.lanes() * max_blocks,
+                max_blocks,
+                max_rows: LONG_PROMPT,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: None,
+            },
+            None,
+        );
+        if !engine.packs_prompt_runs() {
+            let refused = engine.step_runs(
+                &[
+                    MixedRun {
+                        slot: 0,
+                        first: 0,
+                        tokens: &[2],
+                        decode: false,
+                    },
+                    MixedRun {
+                        slot: 1,
+                        first: 0,
+                        tokens: &[2, 1_000],
+                        decode: false,
+                    },
+                ],
+                &[0, 2],
+            );
+            assert!(
+                refused.is_err(),
+                "{model}: a program with per-layer inputs refuses a mixed pass"
+            );
+            println!("{model}: refuses a mixed pass by name");
+            continue;
+        }
+        // seats 0 and 2 hold prompts of 40 and 1,300 tokens (seat 2 past the 1,024-position window)
+        for (slot, length) in [(0_u32, 40_usize), (2, 1_300)] {
+            let tokens = prompt(90 + slot, length);
+            let mut first = 0;
+            while first < length {
+                let width = (length - first).min(LONG_PROMPT);
+                hold_rings(&mut engine, slot as usize, first, width, max_blocks);
+                engine
+                    .step_reading(
+                        &rows_of(slot, &tokens[first..first + width], first),
+                        width,
+                        RowsRead::None,
+                    )
+                    .expect("a pass of a prompt");
+                first += width;
+            }
+        }
+        // (the two decoding seats at their positions, the chunk's seat, its first position and width): each case leaves
+        // every seat's positions contiguous for the next (a decode row, then the decode after the pass)
+        type Case = ([(u32, u32); 2], (u32, usize, usize));
+        let cases: [Case; 2] = [
+            ([(0, 40), (2, 1_300)], (1, 0, 512)),
+            ([(0, 42), (1, 513)], (2, 1_302, 37)),
+        ];
+        for (case, (decoders, (chunk_seat, from, width))) in cases.into_iter().enumerate() {
+            let decode_rows: Vec<StepRow> = decoders
+                .iter()
+                .map(|&(slot, position)| StepRow {
+                    slot,
+                    token: 1_000 + 37 * slot + case as u32,
+                    position,
+                })
+                .collect();
+            let chunk_ids = prompt(80 + case as u32, width);
+            let chunk = rows_of(chunk_seat, &chunk_ids, from);
+            let hold = |engine: &mut DenseEngine| {
+                for row in &decode_rows {
+                    hold_rings(
+                        engine,
+                        row.slot as usize,
+                        row.position as usize,
+                        1,
+                        max_blocks,
+                    );
+                }
+                hold_rings(engine, chunk_seat as usize, from, width, max_blocks);
+            };
+            let separate = |engine: &mut DenseEngine| -> (Vec<Vec<u32>>, Vec<u32>) {
+                let mut alone = Vec::new();
+                for row in &decode_rows {
+                    hold(engine);
+                    engine.step(&[*row], 1).expect("a decode row alone");
+                    alone.push(bits(&engine.logits(0).expect("its row")));
+                }
+                hold(engine);
+                engine
+                    .step_reading(&chunk, width, RowsRead::Last)
+                    .expect("the chunk's plain pass");
+                (
+                    alone,
+                    bits(&engine.logits(width - 1).expect("the chunk's last row")),
+                )
+            };
+            // every seat's next decode: what each run wrote, read
+            let after = |engine: &mut DenseEngine| -> Vec<Vec<u32>> {
+                let mut rows: Vec<StepRow> = decode_rows
+                    .iter()
+                    .map(|row| StepRow {
+                        slot: row.slot,
+                        token: 7_777,
+                        position: row.position + 1,
+                    })
+                    .collect();
+                rows.push(StepRow {
+                    slot: chunk_seat,
+                    token: 7_777,
+                    position: (from + width) as u32,
+                });
+                rows.iter()
+                    .map(|row| {
+                        hold_rings(
+                            engine,
+                            row.slot as usize,
+                            row.position as usize,
+                            1,
+                            max_blocks,
+                        );
+                        engine.step(&[*row], 1).expect("the next decode");
+                        bits(&engine.logits(0).expect("its row"))
+                    })
+                    .collect()
+            };
+            let (alone, plain) = separate(&mut engine);
+            let separate_next = after(&mut engine);
+            // the mixed pass: a decode row, the chunk, a decode row
+            let (one, two) = ([decode_rows[0].token], [decode_rows[1].token]);
+            let runs = [
+                MixedRun {
+                    slot: decode_rows[0].slot,
+                    first: decode_rows[0].position,
+                    tokens: &one,
+                    decode: true,
+                },
+                MixedRun {
+                    slot: chunk_seat,
+                    first: from as u32,
+                    tokens: &chunk_ids,
+                    decode: false,
+                },
+                MixedRun {
+                    slot: decode_rows[1].slot,
+                    first: decode_rows[1].position,
+                    tokens: &two,
+                    decode: true,
+                },
+            ];
+            let heads = [0, width as u32, width as u32 + 1];
+            // **the positions the mixed pass writes hold other keys and values first** (the review's M3): the separate
+            // passes wrote the same positions, so a run that wrote none would read theirs; other tokens there make a
+            // missing write show in the pass's own rows and in every next decode
+            for row in &decode_rows {
+                hold(&mut engine);
+                engine
+                    .step(
+                        &[StepRow {
+                            token: 5_555,
+                            ..*row
+                        }],
+                        1,
+                    )
+                    .expect("a poisoning decode row");
+            }
+            hold(&mut engine);
+            engine
+                .step_reading(
+                    &rows_of(chunk_seat, &prompt(170 + case as u32, width), from),
+                    width,
+                    RowsRead::None,
+                )
+                .expect("a poisoning chunk");
+            hold(&mut engine);
+            engine.step_runs(&runs, &heads).expect("the mixed pass");
+            let mixed: Vec<Vec<u32>> = (0..heads.len())
+                .map(|j| bits(&engine.head_logits(j).expect("a head's row")))
+                .collect();
+            assert_eq!(
+                mixed[0], alone[0],
+                "{model} case {case}: the first decode row against its lone step"
+            );
+            assert_eq!(
+                mixed[1], plain,
+                "{model} case {case}: the chunk's last row against its plain pass"
+            );
+            assert_eq!(
+                mixed[2], alone[1],
+                "{model} case {case}: the second decode row against its lone step"
+            );
+            assert_eq!(
+                after(&mut engine),
+                separate_next,
+                "{model} case {case}: every seat's decode after the pass"
+            );
+            println!(
+                "{model} case {case}: a mixed pass of {} rows answers its runs' own bits",
+                width + 2
+            );
+        }
+    }
 }
