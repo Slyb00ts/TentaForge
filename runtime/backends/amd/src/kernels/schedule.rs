@@ -8316,7 +8316,20 @@ struct PrebuiltStep {
     folds: Vec<(usize, usize)>,
     rows: (RowVa, RowVa),
     slot: Option<usize>,
+    /// **The shared drafter's appends the plan carries** (`Gemma4Drafter::take_pass_append`), settled at the step's
+    /// submission: left in the drafter, the next pass planned before it ran dropped them, so the seat's context fell
+    /// behind its first chained step and it drafted nothing more (every one-card Qwen4 seat since `08c482cca`).
+    drafter_appended: Vec<tenta_pool_runtime::draft_contexts::ContextAppend>,
+    /// **The drafter's context generation the plan was built at** (`Gemma4Drafter::context_generation`), `None` with no
+    /// drafter: the append names the rows its seat's context stood at, so a context released, cut, attached or adopted
+    /// since (a park and a restore that gave its ring to another seat) leaves the plan stale, and it is planned again.
+    drafter_generation: Option<u64>,
 }
+
+/// **Kept steps submitted carrying a drafter append** (`submit_prebuilt`'s road; a card test reads it to know the road
+/// was taken). One relaxed add a kept step.
+pub(crate) static PREBUILT_DRAFTER_APPENDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// **A step pass left in flight** (ADR-0064, group 35), from
 /// [`ScheduleEngine::decode_batch_submit`] or [`ScheduleEngine::decode_logits_submit`]: what
@@ -17815,6 +17828,10 @@ impl ScheduleEngine {
         let next = self.chain_next.as_ref()?;
         if built.seat != seat
             || built.position != position
+            // (a drafter context moved since the plan, or a drafter attached or detached: its append is stale)
+            || self.shared_drafter.as_deref().map(
+                crate::kernels::gemma4::dflash::Gemma4Drafter::context_generation,
+            ) != built.drafter_generation
             || next.sources.as_slice() != [CHAIN_SOURCE_NONE]
             || !self.chained.is_empty()
             || self.tensor.is_some()
@@ -17889,6 +17906,13 @@ impl ScheduleEngine {
         self.weights.submitting();
         let submitted = self.runner.submit_chained(&built.plan, page);
         settle_folds(&mut self.state_positions, &built.folds, submitted.is_ok());
+        // (the drafter's appends the kept plan carries move only now that it is on the card)
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.settle_appends(&built.drafter_appended, submitted.is_ok());
+        }
+        if submitted.is_ok() && !built.drafter_appended.is_empty() {
+            PREBUILT_DRAFTER_APPENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let submitted = match submitted {
             Ok(submitted) => submitted,
             Err(error) => return Some(Err(error)),
@@ -24372,6 +24396,15 @@ impl ScheduleEngine {
                 folds,
                 rows: (block_row, append_block_row),
                 slot: self.state_pages.own(seat),
+                drafter_appended: self
+                    .shared_drafter
+                    .as_deref_mut()
+                    .map(crate::kernels::gemma4::dflash::Gemma4Drafter::take_pass_append)
+                    .unwrap_or_default(),
+                drafter_generation: self
+                    .shared_drafter
+                    .as_deref()
+                    .map(crate::kernels::gemma4::dflash::Gemma4Drafter::context_generation),
             });
             return Ok(Vec::new());
         }

@@ -370,6 +370,11 @@ pub(crate) struct Gemma4Drafter {
     /// **A mixed engine's pass append planned and not yet run** ([`Self::pass_append`]): its seats' contexts move only
     /// once the pass ran ([`Self::settle_pass_append`]), never at the plan, which the target may still refuse.
     pass_appended: Vec<draft_contexts::ContextAppend>,
+    /// **Counts every move of a seat's context other than an append** (a release, a cut, a let-go, an attach, an image
+    /// adopted, an extent unmapped): a plan kept with an append in it (`ScheduleEngine::prebuild_chained`) names the
+    /// rows its seat's context stood at, so it is submitted only where this has not moved since
+    /// ([`Self::context_generation`]).
+    context_generation: u64,
     /// **An ordinary step's append left in flight** ([`Self::append`]): its submission, its plan and the seats it
     /// appends to. Waited for ([`Self::settle`]) before anything else writes the drafter's tables or submits.
     in_flight: Option<(SubmittedPlan, Vec<Dispatch>, Vec<usize>)>,
@@ -667,6 +672,7 @@ impl Gemma4Drafter {
             capture: device(context, sizes.capture)?,
             second_capture: false,
             pass_appended: Vec::new(),
+            context_generation: 0,
             in_flight: None,
             accumulated: device(context, sizes.accumulated)?,
             part: device(context, sizes.part)?,
@@ -758,6 +764,7 @@ impl Gemma4Drafter {
 
     /// **The pool's memory given back at the detach**: every extent unmapped and the ledger drawn on no more.
     fn give_back_contexts(&mut self) {
+        self.context_moved();
         let _ = self.contexts.shrink_to(0);
         let rings: Vec<usize> = (0..self.group_slots(true)).collect();
         let _ = self.contexts.ring_given_back(&rings);
@@ -850,6 +857,9 @@ impl Gemma4Drafter {
 
     /// Unmaps `extents` of every arena of one group (a slot with no memory is passed over).
     fn unmap_extents(&mut self, extents: std::ops::Range<usize>, ring: bool) {
+        if !extents.is_empty() {
+            self.context_moved();
+        }
         let card = self.card.clone();
         if ring && let Some(arena) = self.ring_arena.as_mut() {
             for extent in extents {
@@ -1209,6 +1219,13 @@ impl Gemma4Drafter {
 
     /// **A verify's commit**: `seat` keeps `positions` of its context (the shared bookkeeping's).
     pub(crate) fn keep(&mut self, seat: usize, positions: usize) {
+        if self
+            .contexts
+            .held(seat)
+            .is_some_and(|held| held > positions)
+        {
+            self.context_moved();
+        }
         self.contexts.keep(seat, positions);
     }
 
@@ -1220,7 +1237,19 @@ impl Gemma4Drafter {
 
     /// **A seat let go** (its release, or an image imported into it): the shared bookkeeping's.
     pub(crate) fn release(&mut self, seat: usize) {
+        self.context_moved();
         self.contexts.release(seat);
+    }
+
+    /// **The count of moves of a seat's context other than an append** (`context_generation`): a kept plan carrying an
+    /// append is stamped with it and submitted only where it still answers the same.
+    pub(crate) const fn context_generation(&self) -> u64 {
+        self.context_generation
+    }
+
+    /// A seat's context moved other than by an append: every kept plan's append is stale.
+    fn context_moved(&mut self) {
+        self.context_generation = self.context_generation.wrapping_add(1);
     }
 
     /// **Why a chained step of `seat` at `position` is refused** (the shared rule,
@@ -1245,6 +1274,9 @@ impl Gemma4Drafter {
                 .copied()
                 .filter(|seat| !self.young(*seat))
                 .collect();
+            if !old.is_empty() {
+                self.context_moved();
+            }
             self.contexts.let_go(&old);
         }
     }
@@ -1354,6 +1386,7 @@ impl Gemma4Drafter {
     /// seat drafts from its first row; a copy that fails leaves the seat drafting nothing until it starts again.
     pub(crate) fn attach(&mut self, seat: usize, handle: u64, positions: usize) {
         self.settle();
+        self.context_moved();
         if self.contexts.keeps_window(handle) {
             self.back_blocks(0, self.contexts.window_blocks(handle));
         }
@@ -1431,6 +1464,7 @@ impl Gemma4Drafter {
         positions: usize,
     ) -> Option<DraftContextImage> {
         self.settle();
+        self.context_moved();
         let wanted = self.contexts.blocks_for([(seat, positions + BLOCK, false)]);
         self.back_blocks(wanted, RING_BLOCKS);
         let Self {
@@ -1529,9 +1563,21 @@ impl Gemma4Drafter {
     /// **The pass the last [`Self::pass_append`] rode ran, or did not**: its seats' contexts move where it `ran`, and
     /// stand where they stood where the pass was refused after its plan or its submission failed.
     pub(crate) fn settle_pass_append(&mut self, ran: bool) {
-        let planned = std::mem::take(&mut self.pass_appended);
+        let planned = self.take_pass_append();
+        self.settle_appends(&planned, ran);
+    }
+
+    /// **The last [`Self::pass_append`]'s planned appends, taken out unsettled**: a chained step planned ahead keeps
+    /// them beside its plan (`ScheduleEngine::prebuild_chained`), so a pass planned before its submission does not drop
+    /// them, and settles them at its submission ([`Self::settle_appends`]).
+    pub(crate) fn take_pass_append(&mut self) -> Vec<draft_contexts::ContextAppend> {
+        std::mem::take(&mut self.pass_appended)
+    }
+
+    /// **Appends planned by a pass that ran, or did not**: `planned`'s seats' contexts move where it `ran`.
+    pub(crate) fn settle_appends(&mut self, planned: &[draft_contexts::ContextAppend], ran: bool) {
         if ran {
-            self.contexts.appended(&planned);
+            self.contexts.appended(planned);
         }
     }
 

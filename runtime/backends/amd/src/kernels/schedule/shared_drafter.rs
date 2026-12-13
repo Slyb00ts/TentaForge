@@ -97,6 +97,8 @@ impl ScheduleEngine {
         if let Err(error) = drawn {
             return Err((error, drafter));
         }
+        // (a step kept before the attach carries no drafter tap: it is planned again)
+        self.prebuilt = None;
         self.shared_drafter = Some(drafter);
         Ok(())
     }
@@ -105,6 +107,8 @@ impl ScheduleEngine {
     /// it drops).
     pub(crate) fn detach_shared_drafter(&mut self) -> Option<Box<Gemma4Drafter>> {
         let drafter = self.shared_drafter.take()?;
+        // (a step kept with the drafter's append names its rows: it is planned again)
+        self.prebuilt = None;
         self.group_drafts = false;
         if let Err(error) = self
             .runner

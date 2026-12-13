@@ -296,7 +296,8 @@ fn f16_value(bits: u16) -> f32 {
 /// row's byte offset from the file's header, the rows read by sixteen threads a pass.
 /// **The n-gram gate keeps a NaN** (Qwen4-35B-A3B's and Flash-Next's `StreamPleGate`): `u_b = sigmoid(ssqrt(K̂_b · Q_b /
 /// sqrt(H))) · v` over two rows of four branches of 256, against its host definition; then one key element of row 1's
-/// branch 2 made a NaN, and that branch's every element is a NaN while every other element keeps its bits.
+/// branch 2 made a NaN, and that branch's every element is a NaN while every other element keeps its bits; and one branch's
+/// keys made zero, whose dot is exactly zero: its gate is `sigmoid(+0)`, every element exactly half its value.
 ///
 /// **Mutation caught:** the signed root's floor taken as the maximum of the floor and a NaN (the gate a finite
 /// `sigmoid(±sqrt(floor))`, the NaN gone from the branch), or the NaN's select reaching another branch or row.
@@ -329,25 +330,56 @@ fn the_ngram_gate_keeps_a_nan() {
             .expect("the gate runs");
         u.read_f32(0, rows * branches * hidden).expect("read")
     };
+    // (the card's signed root: a NaN dot kept, a zero dot `+0`, so its gate `sigmoid(0)`, exactly one half)
+    let host = |keys: &[f32]| -> Vec<f32> {
+        (0..rows * branches)
+            .flat_map(|at| {
+                let (row, span) = (at / branches, at * hidden..(at + 1) * hidden);
+                let g = keys[span.clone()]
+                    .iter()
+                    .zip(&queries[span])
+                    .map(|(k, q)| k * q)
+                    .sum::<f32>()
+                    / (hidden as f32).sqrt();
+                let g = if g.is_nan() {
+                    g
+                } else if g == 0.0 {
+                    0.0
+                } else {
+                    g.abs().max(1e-6).sqrt().copysign(g)
+                };
+                let scale = sigmoid(g);
+                value[row * hidden..(row + 1) * hidden]
+                    .iter()
+                    .map(move |v| scale * v)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
     let whole = run(&mut runner, &keys);
-    let host: Vec<f32> = (0..rows * branches)
-        .flat_map(|at| {
-            let (row, span) = (at / branches, at * hidden..(at + 1) * hidden);
-            let g = keys[span.clone()]
-                .iter()
-                .zip(&queries[span])
-                .map(|(k, q)| k * q)
-                .sum::<f32>()
-                / (hidden as f32).sqrt();
-            let g = g.abs().max(1e-6).sqrt().copysign(g);
-            let scale = sigmoid(g);
-            value[row * hidden..(row + 1) * hidden]
-                .iter()
-                .map(move |v| scale * v)
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    close(&whole, &host, 1e-4, "ngram gate");
+    close(&whole, &host(&keys), 1e-4, "ngram gate");
+    // a zero dot: one branch's keys all zero, its gate exactly one half
+    let zero_branch = 1;
+    let mut zeroed = keys.clone();
+    zeroed[zero_branch * hidden..(zero_branch + 1) * hidden].fill(0.0);
+    let gated = run(&mut runner, &zeroed);
+    close(&gated, &host(&zeroed), 1e-4, "ngram gate, a zero dot");
+    for (at, got) in gated.iter().enumerate() {
+        if at / hidden == zero_branch {
+            // (row 0: its values are the first `hidden`)
+            assert_eq!(
+                got.to_bits(),
+                (0.5 * value[at % hidden]).to_bits(),
+                "element {at} of the zero dot's branch"
+            );
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                whole[at].to_bits(),
+                "element {at} beside the zero dot"
+            );
+        }
+    }
     let poisoned_branch = branches + 2;
     let mut poisoned = keys.clone();
     poisoned[poisoned_branch * hidden + 7] = f32::NAN;

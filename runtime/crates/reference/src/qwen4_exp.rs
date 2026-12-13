@@ -1200,7 +1200,7 @@ impl Ple {
         let mut gated = Vec::with_capacity(width);
         for (key, query) in keys.chunks(hidden).zip(queries.chunks(hidden)) {
             let gate = dot(key, query) / root;
-            let gate = gate.abs().max(PLE_GATE_FLOOR).sqrt() * sign(gate);
+            let gate = ple_signed_root(gate);
             let scale = sigmoid(gate);
             gated.extend(value.iter().map(|value| scale * value));
         }
@@ -1230,6 +1230,19 @@ impl Ple {
 }
 
 /// `torch.sign`: `-1`, `0` or `1`.
+/// **The n-gram gate's signed root** `ssqrt(g) = sign(g) * sqrt(max(|g|, floor))`, as AMD's `StreamPleGate` computes it:
+/// a zero dot answers `+0` (its gate `sigmoid(0)`, one half), and a NaN dot answers itself, so the branch carries it
+/// (the floor's maximum alone would answer the floor beside a NaN, and the gate a finite one half).
+fn ple_signed_root(gate: f32) -> f32 {
+    if gate.is_nan() {
+        return gate;
+    }
+    if gate == 0.0 {
+        return 0.0;
+    }
+    gate.abs().max(PLE_GATE_FLOOR).sqrt() * sign(gate)
+}
+
 fn sign(value: f32) -> f32 {
     if value > 0.0 {
         1.0
@@ -2349,3 +2362,23 @@ impl From<OlmoeError> for Qwen4ExpError {
 #[cfg(test)]
 #[path = "qwen4_exp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ple_signed_root_tests {
+    use super::*;
+
+    /// **The signed root keeps a NaN and answers `+0` for a zero dot**, as the card's gate does; every other dot is
+    /// `sign(g) * sqrt(max(|g|, floor))`.
+    ///
+    /// **Mutation caught:** the NaN taken by the floor's maximum (a gate of one half), or a zero dot given the floor's root.
+    #[test]
+    fn the_signed_root_keeps_a_nan_and_a_zero() {
+        assert!(ple_signed_root(f32::NAN).is_nan());
+        assert_eq!(ple_signed_root(0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(ple_signed_root(-0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(ple_signed_root(4.0), 2.0);
+        assert_eq!(ple_signed_root(-4.0), -2.0);
+        assert_eq!(ple_signed_root(1e-9), PLE_GATE_FLOOR.sqrt());
+        assert_eq!(ple_signed_root(-1e-9), -PLE_GATE_FLOOR.sqrt());
+    }
+}

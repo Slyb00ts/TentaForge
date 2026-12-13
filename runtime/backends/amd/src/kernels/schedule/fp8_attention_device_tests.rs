@@ -1978,6 +1978,118 @@ fn fp8_attention_records_are_finite_and_inside_their_values_range() {
     }
 }
 
+// ---- T8: a NaN key reaches every row that attends it -----------------------------------------
+
+/// Positions T8's pools hold.
+const NAN_POSITIONS: usize = 4_096;
+
+/// **T8: a NaN score makes its row NaN and nothing else** (the NaN rule: a NaN propagates to the
+/// no-token pick). Seat zero's key codes are made E4M3 NaN (`0x7f`) at one key head: one key of the
+/// first tile, a whole first tile (every score of the tile NaN, so the tile's maximum is a NaN and
+/// the rescale factor takes the clamp at 64 before its exponential), and a whole tile of a later slice
+/// (the fold over slices). Every query head of that key head whose row reaches a poisoned position
+/// answers a NaN in every element; every other head, and every row that stops before the poison,
+/// keeps the clean pool's bits. Single steps and a verify run, on the pair's geometry and one card's.
+///
+/// **Mutation caught:** a factor or a fold weight that takes a NaN maximum to a finite number while
+/// the scores it scales are dropped (the row finite), or a NaN that reaches another key head's rows.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn fp8_attention_carries_a_nan_key_to_its_rows() {
+    let runs = [
+        SeatRun {
+            seat: 0,
+            first: 0,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 15,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 16,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 700,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 1_030,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 1_039,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 2_000,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 4_000,
+            rows: 1,
+        },
+        SeatRun {
+            seat: 0,
+            first: 1_028,
+            rows: 16,
+        },
+    ];
+    for geometry in [Geometry::PAIR, Geometry::CARD] {
+        let kv = geometry.kv_heads;
+        let mut world = World::new(geometry, NAN_POSITIONS, 1);
+        world.fill(Corpus::Random);
+        let clean: Vec<Vec<Vec<f32>>> = runs.iter().map(|run| world.attend(&[*run])).collect();
+        // (label, key head, poisoned positions)
+        let cases: [(&str, usize, std::ops::Range<usize>); 3] = [
+            ("one key of the first tile", kv - 1, 0..1),
+            ("the whole first tile", kv - 1, 0..16),
+            ("a whole tile of a later slice", 0, 1_024..1_040),
+        ];
+        for (label, head, poisoned) in cases {
+            world.fill(Corpus::Random);
+            let bytes = geometry.block_bytes();
+            for position in poisoned.clone() {
+                let at = (position / 16) * bytes + geometry.key_code(position % 16, head, 3);
+                world.pools[0].keys.write(at, &[0x7f]).expect("a NaN code");
+            }
+            for (run, clean) in runs.iter().zip(&clean) {
+                let answer = world.attend(&[*run]);
+                for (offset, (got, clean)) in answer.iter().zip(clean).enumerate() {
+                    let position = run.first + offset;
+                    for query_head in 0..geometry.heads() {
+                        let span = query_head * HEAD_DIM..(query_head + 1) * HEAD_DIM;
+                        let reached = query_head / FP8_GROUP == head && position >= poisoned.start;
+                        let where_ =
+                            format!("kv{kv} {label}: position {position} head {query_head}");
+                        if reached {
+                            assert!(
+                                got[span].iter().all(|value| value.is_nan()),
+                                "{where_} reaches a NaN key and holds a number"
+                            );
+                        } else {
+                            assert_eq!(
+                                differing(&got[span.clone()], &clean[span]),
+                                0,
+                                "{where_} reaches no NaN and moved"
+                            );
+                        }
+                    }
+                }
+            }
+            println!("fp8-t8 kv={kv} {label}: ok");
+        }
+    }
+}
+
 // ---- T6: the kernel's price at long context (diagnostic) ---------------------------------------
 
 /// The harness's cells and repetitions: a run of `rows` rows whose last row stands at `context - 1`

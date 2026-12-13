@@ -2288,3 +2288,131 @@ fn qwen4_shared_drafter_drafts_its_seats_own_continuation() {
 }
 
 mod prefix;
+
+/// Plain steps before a seat's draft is compared on the chained road (fewer than the drafter's idle limit).
+const CHAINED_AHEAD: usize = 12;
+
+/// **A seat drafted once keeps its drafter context through chained steps planned ahead, and drafts again after them**
+/// (ABI 44 group 41; `ScheduleEngine::prebuild_chained` and `submit_prebuilt`).
+///
+/// The code prompt is prefilled alone and drafted before each of [`CHAINED_AHEAD`] plain one-row steps (the reference
+/// drafts and tokens). Then it is prefilled again, drafted once (so the seat has asked and keeps feeding the drafter),
+/// and stepped [`CHAINED_AHEAD`] greedy tokens in chained rounds of one step, each enqueued with the token the round
+/// before picked, its side rows staged first: the card plans each round's successor while it runs, and the successor is
+/// the kept plan. After them a draft must be the reference's draft at that position: non-empty, its proposals the same.
+/// The chained picks must be the plain steps' tokens, and at least one round must have been the kept plan carrying a
+/// drafter append (`PREBUILT_DRAFTER_APPENDS`), so the test cannot pass on rounds that were all planned at submission.
+///
+/// **Mutation caught:** a kept plan's drafter append left in the drafter and dropped by the next pass planned (the
+/// seat's context falls behind its first chained step and every draft after it is empty: served one-card Qwen4 drafted
+/// nothing past its first plain round from `08c482cca` on).
+#[test]
+#[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
+fn qwen4_shared_drafter_keeps_up_with_chained_steps_planned_ahead() {
+    use tenta_device::plugin::repr::{CHAINED_TOKEN_GIVEN, ChainedStepRepr, GreedyPickRepr};
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let dir = std::path::PathBuf::from(tenta_test_models::path(
+        "drafter-cache/radixark-qwen4-35b-a3b-dflash2",
+    ));
+    if !dir.join("model.safetensors").exists() {
+        eprintln!("SKIPPED: {} is absent", dir.display());
+        return;
+    }
+    let Some(mut loaded) = load_asking(None, 4_096, &DRAFT_QUESTIONS) else {
+        return;
+    };
+    let target = loaded.host.seat(&loaded.text, 0);
+    let (drafter, _) =
+        executor::load_shared_dflash_for_a_test(&target, &dir, SEATS, 4_096).expect("the drafter");
+    executor::backend()
+        .attach_drafter(&target, &drafter)
+        .expect("the drafter attached");
+    let slot = DRAFT_SEATS[0];
+    let prompt = loaded.prompts[slot].clone();
+    // the reference: a draft before every plain step
+    let row = loaded.prompts_packed(&[slot]).remove(0);
+    let mut tokens = vec![argmax(&row)];
+    let mut drafts = Vec::new();
+    for step in 0..=CHAINED_AHEAD {
+        drafts.push(loaded.draft(slot, tokens[step]));
+        if step < CHAINED_AHEAD {
+            let rows = loaded.steps(&[(slot, tokens[step], (prompt.len() + step) as u64)]);
+            tokens.push(argmax(&rows[0]));
+        }
+    }
+    assert!(
+        !drafts[CHAINED_AHEAD].is_empty(),
+        "the plain road's draft after its steps is empty"
+    );
+    // the chained road: one draft, then chained rounds of one step, each the plan kept while the round before ran
+    let row = loaded.prompts_packed(&[slot]).remove(0);
+    let mut chained = vec![argmax(&row)];
+    assert_eq!(
+        loaded.draft(slot, chained[0]),
+        drafts[0],
+        "the first draft is not the plain road's"
+    );
+    let kept_before = crate::kernels::schedule::PREBUILT_DRAFTER_APPENDS
+        .load(std::sync::atomic::Ordering::Relaxed);
+    for step in 0..CHAINED_AHEAD {
+        let position = (prompt.len() + step) as u64;
+        let histories = loaded.stage(&[SideRowKey {
+            slot: slot as u32,
+            token: chained[step],
+            position,
+        }]);
+        let seat = loaded.host.seat(&loaded.text, 0);
+        let ticket = 7_000 + step as u64;
+        loaded
+            .host
+            .adapter
+            .enqueue_step_greedy(
+                loaded.text.executable,
+                &seat,
+                &[ChainedStepRepr {
+                    struct_size: std::mem::size_of::<ChainedStepRepr>(),
+                    slot: slot as u32,
+                    token: chained[step],
+                    position,
+                    token_source: CHAINED_TOKEN_GIVEN,
+                    reserved: 0,
+                }],
+                ticket,
+            )
+            .unwrap_or_else(|refusal| panic!("round {step} enqueued: {refusal:?}"));
+        let mut picks = [GreedyPickRepr::default()];
+        let written = loaded
+            .host
+            .adapter
+            .collect_step_greedy(loaded.text.executable, ticket, &mut picks)
+            .unwrap_or_else(|refusal| panic!("round {step} collected: {refusal:?}"));
+        assert_eq!(written, 1);
+        loaded.side.commit(histories);
+        chained.push(picks[0].token);
+    }
+    assert_eq!(
+        chained, tokens,
+        "the chained picks are not the plain steps' tokens"
+    );
+    let kept = crate::kernels::schedule::PREBUILT_DRAFTER_APPENDS
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - kept_before;
+    assert!(
+        kept > 0,
+        "no chained round was the kept plan with a drafter append in it: the test never took the road it holds"
+    );
+    let after = loaded.draft(slot, chained[CHAINED_AHEAD]);
+    eprintln!(
+        "chained ahead: {CHAINED_AHEAD} rounds, {kept} of them the kept plan with its append, draft after them {} \
+         proposals, the plain road's {}",
+        after.len(),
+        drafts[CHAINED_AHEAD].len()
+    );
+    assert_eq!(
+        after, drafts[CHAINED_AHEAD],
+        "the draft after chained steps planned ahead is not the plain road's"
+    );
+    drop(loaded);
+    executor::reset();
+}
