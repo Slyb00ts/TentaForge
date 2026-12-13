@@ -14,7 +14,8 @@
 //!
 //! - `g_b = <norm_key(K)_b, norm_query(R)_b> / sqrt(hidden)`, both norms grouped by `hidden` with their stored
 //!   `1 + w`;
-//! - `g_b = sqrt(max(|g_b|, 1e-6)) * sign(g_b)` (`sign(0) = 0`);
+//! - `g_b = sqrt(max(|g_b|, 1e-6)) * sign(g_b)` (`sign(0) = 0`; a NaN `g_b` stays itself, as the rule that a NaN
+//!   reaches the no-token pick asks: the floor's `max` answers the number beside a NaN and its sign would be 0);
 //! - `gated_b = sigmoid(g_b) * V`;
 //!
 //! then `normed = norm_conv(gated)` (grouped, `1 + w`), and for every channel `c` of the stream
@@ -297,11 +298,14 @@ pub fn ngram_gate_f32(target: Target) -> Result<PtxKernel, EmitError> {
     // g = dot / sqrt(hidden); g = sqrt(max(|g|, 1e-6)) * sign(g); scale = sigmoid(g)
     let (root, g, magnitude, sign) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k));
     let (positive, negative) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    let (raw, nan) = (f(&mut k), k.reg(RegClass::Pred));
     k.line(format!("cvt.rn.f32.u32 {root}, {hidden};"));
     k.line(format!("sqrt.rn.f32 {root}, {root};"));
     k.line(format!("div.rn.f32 {g}, {total_d}, {root};"));
+    // a NaN dot stays itself past the floor and the sign below (`max` answers the number beside a NaN)
+    k.line(format!("mov.b32 {raw}, {g};"));
+    k.line(format!("testp.notanumber.f32 {nan}, {g};"));
     k.line(format!("abs.f32 {magnitude}, {g};"));
-    // `max` answers the number beside a NaN, as Rust's `f32::max` the oracle calls
     k.line(format!(
         "max.f32 {magnitude}, {magnitude}, 0f{:08X};",
         GATE_FLOOR.to_bits()
@@ -313,6 +317,7 @@ pub fn ngram_gate_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{positive} mov.b32 {sign}, 0f3F800000;"));
     k.line(format!("@{negative} mov.b32 {sign}, 0fBF800000;"));
     k.line(format!("mul.rn.f32 {g}, {magnitude}, {sign};"));
+    k.line(format!("@{nan} mov.b32 {g}, {raw};"));
     let scale = emit_sigmoid(&mut k, g);
     let (vv, gv, sc) = (f(&mut k), f(&mut k), f(&mut k));
     k.line(format!("mov.b32 {sc}, 0f00000000;"));
@@ -576,7 +581,11 @@ pub fn ngram_gate_reference(
         } else {
             0.0
         };
-        let g = g.abs().max(GATE_FLOOR).sqrt() * sign;
+        let g = if g.is_nan() {
+            g
+        } else {
+            g.abs().max(GATE_FLOOR).sqrt() * sign
+        };
         let scale = sigmoid_reference(g);
         let branch: Vec<f32> = value.iter().map(|v| scale * v).collect();
         let inv_c = inverse_rms_reference(&branch, eps);
@@ -751,7 +760,11 @@ mod tests {
             } else {
                 0.0
             };
-            let gate = gate.abs().max(GATE_FLOOR).sqrt() * sign;
+            let gate = if gate.is_nan() {
+                gate
+            } else {
+                gate.abs().max(GATE_FLOOR).sqrt() * sign
+            };
             let scale = oracle_sigmoid(gate);
             want.extend(value.iter().map(|v| scale * v));
         }
@@ -770,6 +783,41 @@ mod tests {
                 (n - m).abs() <= 1e-5 * m.abs().max(1.0),
                 "normed[{i}] {n} against {m}"
             );
+        }
+    }
+
+    /// **A NaN dot passes the floor**: one NaN in one branch's key makes that branch's gated and normed values NaN
+    /// (the floor's `max` and a sign of 0 had answered `sigmoid(0)`, a plausible half), and every other branch keeps
+    /// a clean run's bits.
+    ///
+    /// **Mutation caught:** the floor taken of a NaN (`g.abs().max(GATE_FLOOR)` unguarded).
+    #[test]
+    fn a_nan_in_one_branchs_key_reaches_that_branch_alone() {
+        let (hidden, branches) = (2048, 4);
+        let width = hidden * branches;
+        let eps = 1e-6;
+        let keys = values(width, 3, 4.0);
+        let value = values(hidden, 5, 2.0);
+        let stream = values(width, 7, 9.0);
+        let stored =
+            |seed| -> Vec<f32> { values(width, seed, 0.2).iter().map(|w| 1.0 + w).collect() };
+        let (wk, wq, wc) = (stored(11), stored(13), stored(17));
+        let (clean_g, clean_n) =
+            ngram_gate_reference(&keys, &value, &stream, [&wk, &wq, &wc], hidden, eps);
+        let mut poisoned = keys.clone();
+        poisoned[hidden + 5] = f32::NAN;
+        let (g, n) = ngram_gate_reference(&poisoned, &value, &stream, [&wk, &wq, &wc], hidden, eps);
+        for branch in 0..branches {
+            let span = branch * hidden..(branch + 1) * hidden;
+            if branch == 1 {
+                assert!(g[span.clone()].iter().all(|v| v.is_nan()), "gated");
+                assert!(n[span].iter().all(|v| v.is_nan()), "normed");
+            } else {
+                for i in span {
+                    assert_eq!(g[i].to_bits(), clean_g[i].to_bits(), "gated[{i}]");
+                    assert_eq!(n[i].to_bits(), clean_n[i].to_bits(), "normed[{i}]");
+                }
+            }
         }
     }
 

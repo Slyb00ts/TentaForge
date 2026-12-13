@@ -491,9 +491,36 @@ fn emit_score(k: &mut KernelBuilder, score: Reg, dots: &[Reg], clipped: Reg) {
     ));
 }
 
+/// **The block ids whose lanes lie in the lane arena** (ADR-0069 amendment of 2026-12-13): the `u32` at `lane_reach`,
+/// `tier_from` where the pointer is null (no store, a staged pass). Read once a thread: the host writes the word between
+/// passes on the pass's stream.
+fn emit_lane_reach(k: &mut KernelBuilder, tier_from: Reg) -> Result<Reg, EmitError> {
+    let pointer = k.ld_param("lane_reach")?;
+    let (reach, some) = (k.reg(RegClass::B32), k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {reach}, {tier_from};"));
+    k.line(format!("setp.ne.u64 {some}, {pointer}, 0;"));
+    k.line(format!("@{some} ld.global.u32 {reach}, [{pointer}];"));
+    Ok(reach)
+}
+
+/// **Where a lane's block lies**: an entry at or past the reach reads the store's slot `entry - tier_from` from `tier`,
+/// any other the arena (`pool`) at the entry itself, a store slot below the reach included; the bits are the lane's
+/// wherever it lies.
+fn emit_lane_select(
+    k: &mut KernelBuilder,
+    (blk, deep, base): (Reg, Reg, Reg),
+    (reach, tier_from): (Reg, Reg),
+    (tier, pool): (Reg, Reg),
+) {
+    k.line(format!("setp.ge.u32 {deep}, {blk}, {reach};"));
+    k.line(format!("@{deep} sub.u32 {blk}, {blk}, {tier_from};"));
+    k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
+}
+
 /// Builds `qsa_index_scores` for `target`: **the scores of a tile of one seat's rows**, its queries held in shared
 /// memory and its seat's block keys streamed once a tile, 64 blocks a step, over a chunk of [`SCORE_BLOCK_SPAN`] blocks. Parameters
-/// `iqr, index_keys, pos, table, scores, per, max_blocks, score_stride`, then the lane's tier `lanes_tier`, `tier_from`:
+/// `iqr, index_keys, pos, table, scores, per, max_blocks, score_stride`, then the lane's tier `lanes_tier`, `tier_from`
+/// and the reach word `lane_reach` ([`emit_lane_reach`]; a stored entry below it reads the arena at its own id):
 /// a table entry at or past `tier_from` names slot `entry - tier_from` of a host store read in place, whose slots hold
 /// the layer's lane at the pool's own bytes a block from `lanes_tier` (`u32::MAX` for none; only the base moves, so the
 /// bits do not depend on where a block lies). Writes `scores[row][j]` for every `j < nb(row)` of the chunk, nothing
@@ -516,6 +543,7 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.param("lanes_tier", ArgKind::Ptr)?;
     k.param("tier_from", ArgKind::U32)?;
+    k.param("lane_reach", ArgKind::Ptr)?;
     let (iqr, index_keys, pos, table, scores) = (
         k.ld_param("iqr")?,
         k.ld_param("index_keys")?,
@@ -529,6 +557,7 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("score_stride")?,
     );
     let (lanes_tier, tier_from) = (k.ld_param("lanes_tier")?, k.ld_param("tier_from")?);
+    let reach = emit_lane_reach(&mut k, tier_from)?;
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -675,10 +704,10 @@ pub fn qsa_index_scores(target: Target) -> Result<PtxKernel, EmitError> {
             "@{kvalid} mad.wide.u32 {kaddr}, {entry}, 4, {table};"
         ));
         k.line(format!("@{kvalid} ld.global.u32 {pool_block}, [{kaddr}];"));
-        super::paged_flash_decode::emit_tier_select(
+        emit_lane_select(
             k,
             (pool_block, deep, lane_base),
-            tier_from,
+            (reach, tier_from),
             (lanes_tier, index_keys),
         );
         k.line(format!("and.b32 {kidx}, {j}, 3;"));
@@ -832,6 +861,7 @@ pub fn qsa_index_scores_row(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.param("lanes_tier", ArgKind::Ptr)?;
     k.param("tier_from", ArgKind::U32)?;
+    k.param("lane_reach", ArgKind::Ptr)?;
     let (iqr, index_keys, pos, table, scores) = (
         k.ld_param("iqr")?,
         k.ld_param("index_keys")?,
@@ -841,6 +871,7 @@ pub fn qsa_index_scores_row(target: Target) -> Result<PtxKernel, EmitError> {
     );
     let (max_blocks, stride) = (k.ld_param("max_blocks")?, k.ld_param("score_stride")?);
     let (lanes_tier, tier_from) = (k.ld_param("lanes_tier")?, k.ld_param("tier_from")?);
+    let reach = emit_lane_reach(&mut k, tier_from)?;
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
@@ -893,10 +924,10 @@ pub fn qsa_index_scores_row(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.wide.u32 {a}, {idx}, 4, {table};"));
     k.line(format!("ld.global.u32 {block}, [{a}];"));
     let (deep, lane_base) = (k.reg(RegClass::Pred), rd(&mut k));
-    super::paged_flash_decode::emit_tier_select(
+    emit_lane_select(
         &mut k,
         (block, deep, lane_base),
-        tier_from,
+        (reach, tier_from),
         (lanes_tier, index_keys),
     );
     k.line(format!("and.b32 {idx}, {j}, 3;"));
@@ -1516,14 +1547,14 @@ mod tests {
             assert_eq!(prep.descriptor.bounds.exact_block, Some([640, 1, 1]));
             assert_eq!(qsa_index_ring(target).unwrap().descriptor.args.len(), 5);
             let tile = qsa_index_scores(target).unwrap();
-            assert_eq!(tile.descriptor.args.len(), 10);
+            assert_eq!(tile.descriptor.args.len(), 11);
             assert_eq!(
                 tile.descriptor.bounds.max_dynamic_shared_bytes,
                 SCORE_SHARED_BYTES
             );
             assert_eq!(
                 qsa_index_scores_row(target).unwrap().descriptor.args.len(),
-                9
+                10
             );
             assert_eq!(qsa_index_select(target).unwrap().descriptor.args.len(), 5);
         }
@@ -2000,12 +2031,22 @@ mod card {
         }
     }
 
+    /// Where a test's lanes lie: the pool alone, the store, or the store with its first slots' lanes on the card.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Lanes {
+        Pool,
+        Store,
+        Cached,
+    }
+
     /// Runs both score kernels and the select over one layout; checks every visible score's bits against the host
     /// and the select's words against the host's selection of the host's scores. `stored`: every odd pool block's lane
     /// lies in a mapped host store at slot `id / 2` (slots of the lane's 1,024 bytes from the lane region's base), the
     /// table naming the store's id `pool_blocks + id / 2` and the pool's copy NaN, so a lane read from the pool reaches a
-    /// score; the host's scores are the pool's.
-    fn check_scores(firsts: &[u32], per: usize, rng: &mut Rng, stored: bool) {
+    /// score; the host's scores are the pool's. [`Lanes::Cached`]: the same store, its first half of slots' lanes also on
+    /// the card at the store's ids (their host copies NaN) below a reach word, the rest on the card NaN.
+    fn check_scores(firsts: &[u32], per: usize, rng: &mut Rng, lanes: Lanes) {
+        let (stored, cached) = (lanes != Lanes::Pool, lanes == Lanes::Cached);
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
         let mut keep = Vec::new();
@@ -2041,15 +2082,31 @@ mod card {
         let (mut store, lanes_tier) = card
             .alloc_pinned_mapped(l.pool_blocks.div_ceil(2) * lane * 2)
             .expect("a mapped store");
+        let slots = l.pool_blocks.div_ceil(2);
+        let covered = if cached { slots / 2 } else { 0 };
+        let reach_buf = up(&bytes_u32(&[pool_blocks + covered as u32]));
+        let reach_at = if cached { reach_buf.address() } else { 0 };
         let (keys_buf, table_buf, tier_from) = if stored {
             let mut pool = keys.clone();
+            if cached {
+                pool.resize((l.pool_blocks + slots) * lane, 0x7e00);
+            }
+            let nan = bytes_u16(&vec![0x7e00; lane]);
             for id in (1..l.pool_blocks).step_by(2) {
-                store
-                    .copy_in(
-                        id / 2 * lane * 2,
-                        &bytes_u16(&keys[id * lane..(id + 1) * lane]),
-                    )
-                    .expect("the store's slot");
+                let lane_bytes = bytes_u16(&keys[id * lane..(id + 1) * lane]);
+                let slot = id / 2;
+                if slot < covered {
+                    // below the reach: the card's copy at the store's id is read, the host's never
+                    let at = (l.pool_blocks + slot) * lane;
+                    pool[at..at + lane].copy_from_slice(&keys[id * lane..(id + 1) * lane]);
+                    store
+                        .copy_in(slot * lane * 2, &nan)
+                        .expect("the store's slot");
+                } else {
+                    store
+                        .copy_in(slot * lane * 2, &lane_bytes)
+                        .expect("the store's slot");
+                }
                 pool[id * lane..(id + 1) * lane].fill(0x7e00);
             }
             let table: Vec<u32> = l
@@ -2088,6 +2145,7 @@ mod card {
                             Arg::U32(stride as u32),
                             Arg::U64(lanes_tier),
                             Arg::U32(tier_from),
+                            Arg::U64(reach_at),
                         ],
                         None,
                     )
@@ -2109,6 +2167,7 @@ mod card {
                             Arg::U32(stride as u32),
                             Arg::U64(lanes_tier),
                             Arg::U32(tier_from),
+                            Arg::U64(reach_at),
                         ],
                         None,
                     )
@@ -2135,11 +2194,13 @@ mod card {
             card.synchronize().unwrap();
             let device = read_f32(&scores, m * stride);
             let words = read_u32(&select, m * select_words);
-            let kernel = match (tile, stored) {
-                (true, false) => "tile",
-                (false, false) => "row",
-                (true, true) => "tile over the store",
-                (false, true) => "row over the store",
+            let kernel = match (tile, lanes) {
+                (true, Lanes::Pool) => "tile",
+                (false, Lanes::Pool) => "row",
+                (true, Lanes::Store) => "tile over the store",
+                (false, Lanes::Store) => "row over the store",
+                (true, Lanes::Cached) => "tile over the store's lanes on the card",
+                (false, Lanes::Cached) => "row over the store's lanes on the card",
             };
             for (row, expected) in host.iter().enumerate() {
                 let got = &device[row * stride..(row + 1) * stride];
@@ -2168,10 +2229,10 @@ mod card {
     fn the_scores_answer_the_host_from_no_block_to_two_thousand() {
         let mut rng = Rng(0x5c0e_5000_0000_0003);
         // nb 0 .. 128, 511 .. 639, 1023 .. 1151, 1871 .. 1999 over whole tiles
-        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, false);
+        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, Lanes::Pool);
         // tiles cut short (45 rows a seat), a lone row a seat
-        check_scores(&[0, 1998, 7000], 45, &mut rng, false);
-        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, false);
+        check_scores(&[0, 1998, 7000], 45, &mut rng, Lanes::Pool);
+        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, Lanes::Pool);
     }
 
     /// **A block's lane read from a host store mapped in place answers the pool's bits** (ignored: a card): both score
@@ -2182,9 +2243,25 @@ mod card {
     #[ignore = "opens card 0"]
     fn a_lane_read_from_the_store_answers_the_pools_bits() {
         let mut rng = Rng(0x5c0e_5000_0000_0007);
-        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, true);
-        check_scores(&[0, 1998, 7000], 45, &mut rng, true);
-        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, true);
+        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, Lanes::Store);
+        check_scores(&[0, 1998, 7000], 45, &mut rng, Lanes::Store);
+        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, Lanes::Store);
+    }
+
+    /// **A stored lane kept on the card below the reach answers the pool's bits** (ADR-0069 amendment of 2026-12-13):
+    /// the odd blocks in the store, the first half of its slots' lanes on the card at their store ids with their host
+    /// copies NaN, the rest on the host with their card copies NaN, so a lane read on the wrong side reaches a score;
+    /// whole tiles, tiles cut short and lone rows a seat.
+    ///
+    /// **Mutation caught:** the reach not read (every stored lane over the host: NaN scores below it), the reach read
+    /// as the tier's first id (the card's NaN copies past it).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_stored_lane_kept_on_the_card_answers_the_pools_bits() {
+        let mut rng = Rng(0x5c0e_5000_0000_000b);
+        check_scores(&[0, 2045, 4094, 7487], 512, &mut rng, Lanes::Cached);
+        check_scores(&[0, 1998, 7000], 45, &mut rng, Lanes::Cached);
+        check_scores(&[2, 3, 2047, 2048, 7999], 1, &mut rng, Lanes::Cached);
     }
 
     /// Runs the select over rows of the given `(nb, scores)` and compares every word with the host's.
@@ -2373,6 +2450,7 @@ mod card {
                             Arg::U32(stride as u32),
                             Arg::U64(0),
                             Arg::U32(u32::MAX),
+                            Arg::U64(0),
                         ],
                         None,
                     )

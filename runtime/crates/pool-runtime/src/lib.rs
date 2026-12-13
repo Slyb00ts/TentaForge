@@ -107,6 +107,8 @@ pub mod spill_roads;
 pub mod stage_reads;
 pub mod staged_legs;
 pub mod staged_pass;
+pub mod stored_hold;
+pub mod stored_lanes;
 pub mod stream_plan;
 pub mod tickets;
 pub mod transfer;
@@ -182,6 +184,8 @@ pub use spill_roads::{
     prefix_store_room, window_reach,
 };
 pub use staged_legs::{SPILL_SETS, TierStaging};
+pub use stored_hold::StoredHold;
+pub use stored_lanes::{LaneLanding, StoredLanes};
 pub use tickets::{
     ChainedAsk, ChainedCollected, ChainedPick, ChainedRounds, ChainedStep, ChainedWord, Collected,
     FlightSlot, StepPoll, TicketAnswer, TicketBook, TicketErrors, TicketKey, TicketLimits,

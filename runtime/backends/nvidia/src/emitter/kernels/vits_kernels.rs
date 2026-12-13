@@ -72,9 +72,11 @@ fn emit_log(k: &mut KernelBuilder, dst: Reg, src: Reg) {
     k.line(format!("mul.rn.f32 {dst}, {dst}, {LN_2};"));
 }
 
-/// `dst = tanh(src)`: `sign(x) (1 - 2 / (exp(2 |x|) + 1))`, the exponent clamped so it stays finite.
+/// `dst = tanh(src)`: `sign(x) (1 - 2 / (exp(2 |x|) + 1))`, the exponent clamped so it stays finite; a NaN answers
+/// itself (the clamp's `min` answers the number beside it).
 fn emit_tanh(k: &mut KernelBuilder, dst: Reg, src: Reg) {
-    let (a, e) = (rf(k), rf(k));
+    let (a, e, nan) = (rf(k), rf(k), rp(k));
+    k.line(format!("testp.notanumber.f32 {nan}, {src};"));
     k.line(format!("abs.f32 {a}, {src};"));
     k.line(format!("mul.rn.f32 {a}, {a}, 0f40000000;"));
     k.line(format!("min.f32 {a}, {a}, 0f42B00000;"));
@@ -83,16 +85,19 @@ fn emit_tanh(k: &mut KernelBuilder, dst: Reg, src: Reg) {
     k.line(format!("div.rn.f32 {e}, 0f40000000, {e};"));
     k.line(format!("sub.rn.f32 {e}, 0f3F800000, {e};"));
     k.line(format!("copysign.f32 {dst}, {src}, {e};"));
+    k.line(format!("@{nan} mov.b32 {dst}, {src};"));
 }
 
-/// `dst = 1 / (1 + exp(-src))`.
+/// `dst = 1 / (1 + exp(-src))`; a NaN answers itself (the clamp's `min` answers the number beside it).
 fn emit_sigmoid(k: &mut KernelBuilder, dst: Reg, src: Reg) {
-    let n = rf(k);
+    let (n, nan) = (rf(k), rp(k));
+    k.line(format!("testp.notanumber.f32 {nan}, {src};"));
     k.line(format!("neg.f32 {n}, {src};"));
     k.line(format!("min.f32 {n}, {n}, 0f42B00000;"));
     emit_exp(k, dst, n);
     k.line(format!("add.rn.f32 {dst}, {dst}, 0f3F800000;"));
     k.line(format!("rcp.rn.f32 {dst}, {dst};"));
+    k.line(format!("@{nan} mov.b32 {dst}, {n};"));
 }
 
 /// `x >= 0 ? x : x * slope` in place.
@@ -725,7 +730,10 @@ pub fn vits_unary_f32(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.line("bra store;");
     k.label("relu")?;
+    // a NaN answers itself: `max` answers the zero beside it
+    k.line(format!("testp.notanumber.f32 {is}, {v};"));
     k.line(format!("max.f32 {o}, {v}, 0f00000000;"));
+    k.line(format!("@{is} mov.b32 {o}, {v};"));
     k.line("bra store;");
     k.label("gelu")?;
     let t = [rf(&mut k), rf(&mut k), rf(&mut k), rf(&mut k)];
@@ -1265,12 +1273,14 @@ pub fn vits_spline_f32(target: Target) -> Result<PtxKernel, EmitError> {
     // c = -delta dx
     k.line(format!("mul.rn.f32 {c}, {delta}, {dx};"));
     k.line(format!("neg.f32 {c}, {c};"));
-    // disc = max(b b - 4 a c, 0)
+    let is_nan = rp(&mut k);
+    // disc = max(b b - 4 a c, 0), a NaN kept (`max` answers the zero beside it)
     k.line(format!("mul.rn.f32 {disc}, {b}, {b};"));
     k.line(format!("mul.rn.f32 {tmp}, {a}, {c};"));
     k.line(format!("mul.rn.f32 {tmp}, {tmp}, 0f40800000;"));
     k.line(format!("sub.rn.f32 {disc}, {disc}, {tmp};"));
-    k.line(format!("max.f32 {disc}, {disc}, 0f00000000;"));
+    k.line(format!("testp.notanumber.f32 {is_nan}, {disc};"));
+    k.line(format!("@!{is_nan} max.f32 {disc}, {disc}, 0f00000000;"));
     // root = 2c / (-b - sqrt(disc)); y = root bw + w0
     k.line(format!("sqrt.rn.f32 {disc}, {disc};"));
     k.line(format!("neg.f32 {tmp}, {b};"));
@@ -1502,6 +1512,7 @@ pub mod reference {
     #[must_use]
     pub fn unary(x: f32, op: u32, a: f32, b: f32) -> f32 {
         match op {
+            super::VITS_RELU if x.is_nan() => x,
             super::VITS_RELU => x.max(0.0),
             super::VITS_GELU => gelu(x),
             super::VITS_LEAKY => leaky(x, a),
@@ -1620,7 +1631,8 @@ pub mod reference {
         let a = dx * sum2 + bh * (delta - d0);
         let b = bh * d0 - dx * sum2;
         let c = -(delta * dx);
-        let disc = (b * b - (a * c) * 4.0).max(0.0);
+        let disc = b * b - (a * c) * 4.0;
+        let disc = if disc.is_nan() { disc } else { disc.max(0.0) };
         let root = (c * 2.0) / (-b - disc.sqrt());
         root * bw + w0
     }

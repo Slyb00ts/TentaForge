@@ -3,8 +3,7 @@
 // Description: The causal attention of a prompt pass over the engine's paged half-precision key/value pool on the matrix
 //              unit, with half-precision probabilities: a tile of 64 query rows of one seat a block, key tiles of 64
 //              positions (32 for heads of 256) staged through the seat's block table, QK^T and P V as `mma.m16n8k16.f16` with an online
-//              softmax in the base-2 domain. Not the bits of `prompt_attention_f16` (that kernel is the decode
-//              attention's exact definition); an opt-in precision of the compute-precision plan, with its own invariances.
+//              softmax in the base-2 domain; an opt-in precision of the compute-precision plan, with its own invariances.
 // Example: paged_flash_prompt_f16(Target::Sm121a, 128)?
 // =============================================================================
 

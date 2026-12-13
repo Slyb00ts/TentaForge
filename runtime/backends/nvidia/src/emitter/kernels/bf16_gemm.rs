@@ -113,6 +113,25 @@ pub fn bf16_gemm_sliced(target: Target) -> Result<PtxKernel, EmitError> {
     )
 }
 
+/// Builds `bf16_gemm_sliced_bf16` for `target`: [`bf16_gemm_sliced`] over activations already rounded to BF16 (`x`
+/// BF16 rows `[M, K]`, [`round_rows_bf16`] or `cvt.rn.bf16.f32` of the `f32` rows). **The same bits**: every slice's
+/// accumulator is the same chain of `mma` steps over the same weight and activation values. Launch
+/// [`launch_config_sliced`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn bf16_gemm_sliced_bf16(target: Target) -> Result<PtxKernel, EmitError> {
+    build(
+        target,
+        "bf16_gemm_sliced_bf16",
+        1,
+        1,
+        true,
+        0,
+        SLICED_CHUNKS_IN_FLIGHT,
+    )
+}
+
 /// The launch of [`bf16_gemm_sliced`] for `K`, `N`, `M` and `slices`: block `(128, 1, 1)`, grid `(ceil(M / 8),
 /// ceil(N / 64), slices)`.
 ///
@@ -1135,6 +1154,10 @@ mod tests {
             assert!(!grouped.image.text().contains("cvt.rn.bf16x2.f32"));
             let round = round_rows_bf16(target).unwrap();
             assert!(round.image.text().contains("cvt.rn.bf16x2.f32"));
+            let sliced_bf16 = bf16_gemm_sliced_bf16(target).unwrap();
+            assert_eq!(sliced_bf16.descriptor.name, "bf16_gemm_sliced_bf16");
+            assert!(!sliced_bf16.image.text().contains("cvt.rn.bf16x2.f32"));
+            assert!(sliced_bf16.image.text().contains("m16n8k16"));
         }
         assert_eq!(
             launch_config_grouped(5120, 248_320, 32).unwrap().grid,
@@ -1286,6 +1309,8 @@ mod card {
 
     struct Kernels {
         plain: Function,
+        sliced: Function,
+        sliced_bf16: Function,
         round: Function,
         tiled: Vec<(TiledBlock, Function)>,
     }
@@ -1294,6 +1319,8 @@ mod card {
         let t = crate::engine::target_of(card).expect("a served card");
         Kernels {
             plain: load_kernel(card, bf16_gemm(t).unwrap(), keep).unwrap(),
+            sliced: load_kernel(card, bf16_gemm_sliced(t).unwrap(), keep).unwrap(),
+            sliced_bf16: load_kernel(card, bf16_gemm_sliced_bf16(t).unwrap(), keep).unwrap(),
             round: load_kernel(card, round_rows_bf16(t).unwrap(), keep).unwrap(),
             tiled: TiledBlock::ALL
                 .iter()
@@ -1333,6 +1360,38 @@ mod card {
                     None,
                 )
                 .unwrap();
+        }
+
+        fn sliced(
+            &self,
+            bf16_x: bool,
+            w: &DeviceBuffer,
+            x: &DeviceBuffer,
+            out: &DeviceBuffer,
+            (k, n): (u32, u32),
+            (m, slices): (u32, u32),
+        ) {
+            let f = if bf16_x {
+                &self.sliced_bf16
+            } else {
+                &self.sliced
+            };
+            let c = launch_config_sliced(k, n, m, slices).unwrap();
+            f.launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    Arg::Ptr(w),
+                    Arg::Ptr(x),
+                    Arg::Ptr(out),
+                    Arg::U32(k),
+                    Arg::U32(n),
+                    Arg::U32(m),
+                ],
+                None,
+            )
+            .unwrap();
         }
 
         fn round(&self, x: &DeviceBuffer, xh: &DeviceBuffer, k: u32, m: u32) {
@@ -1423,6 +1482,28 @@ mod card {
                         .filter(|(a, b)| a != b)
                         .count();
                     assert_eq!(differ, 0, "k={k} n={n} m={m} {block:?}: outputs differ");
+                }
+                if m <= 8 {
+                    let slices = crate::emitter::kernels::k_slices::k_slices(
+                        crate::engine::target_of(&card).expect("a served card"),
+                        k,
+                        n,
+                    );
+                    let plane_bytes = (slices * m * n * 4) as usize;
+                    let (want_s, got_s) = (
+                        card.alloc(plane_bytes).unwrap(),
+                        card.alloc(plane_bytes).unwrap(),
+                    );
+                    want_s.fill(0x5a).unwrap();
+                    got_s.fill(0xa5).unwrap();
+                    ks.sliced(false, &wb, &xb, &want_s, (k, n), (m, slices));
+                    ks.sliced(true, &wb, &xh, &got_s, (k, n), (m, slices));
+                    card.synchronize().unwrap();
+                    assert_eq!(
+                        read(&got_s, plane_bytes),
+                        read(&want_s, plane_bytes),
+                        "k={k} n={n} m={m} slices={slices}: sliced_bf16 differs"
+                    );
                 }
                 let nan = want
                     .as_chunks::<4>()

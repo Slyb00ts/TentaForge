@@ -143,6 +143,9 @@ pub struct SeatPool {
     /// of backing may reach on this rank while its group runs one word ([`crate::GroupCaps`]),
     /// `None` for a pool that is no rank of a group, or between a group's words.
     pub group_caps: Option<crate::GroupCaps>,
+    /// **The card bytes a stored block keeps** (ADR-0069 amendment of 2026-12-13, [`crate::StoredHold`]): none at the
+    /// cut; a device whose stored blocks keep a part on the card states it once.
+    pub(crate) stored_hold: crate::StoredHold,
 }
 
 /// **What a backing did** ([`back_kv`], [`back_kv_past_records`]; ADR-0069 2b-A, ask 7): the
@@ -276,6 +279,7 @@ impl SeatPool {
             stepped_seats: Vec::new(),
             pushed_out: vec![None; seats],
             group_caps: None,
+            stored_hold: crate::StoredHold::default(),
         }
     }
 
@@ -745,7 +749,7 @@ impl SeatPool {
             seat,
             account,
             (keep, seats),
-            records.records_still_wanted(Some(seat), false),
+            self.with_stored_hold(records.records_still_wanted(Some(seat), false)),
             holds,
         )
     }
@@ -774,7 +778,7 @@ impl SeatPool {
         records: &R,
         holds: &M,
     ) -> Result<bool, (usize, usize)> {
-        let wanted = records.records_still_wanted(Some(seat), false);
+        let wanted = self.with_stored_hold(records.records_still_wanted(Some(seat), false));
         let drafted = self.store_promise_past(seat, account, (keep, seats), wanted, holds);
         // the budget's free bytes hold `bytes` of records as the ledger's hold rounds them
         let affords = |bytes: u64| {
@@ -852,7 +856,8 @@ impl SeatPool {
                 .extents_for(self.table.block_limit() + short)
                 .saturating_sub(extents.backed)
         };
-        records.records_still_wanted(None, false) + self.more_extents_charge(account, extents_short)
+        self.with_stored_hold(records.records_still_wanted(None, false))
+            + self.more_extents_charge(account, extents_short)
     }
 
     /// **Holds ahead the records the promised seats will still map** (`Account::hold_ahead`, the
@@ -867,7 +872,7 @@ impl SeatPool {
     ) -> Result<(), Shortfall> {
         match (self.extents, account) {
             (Some(_), Some(account)) => {
-                account.hold_ahead(records.records_still_wanted(None, false))
+                account.hold_ahead(self.with_stored_hold(records.records_still_wanted(None, false)))
             }
             _ => Ok(()),
         }
@@ -1340,6 +1345,7 @@ pub fn back_kv_past_records<H: PoolHost>(
         return Ok(Backing::Backed);
     };
     let wanted = host.records_still_wanted(None, optional);
+    let wanted = host.pool_mut().with_stored_hold(wanted);
     let (limit, target, dry) = {
         let (pool, arena) = host.pool_and_arena();
         let account = arena.account();

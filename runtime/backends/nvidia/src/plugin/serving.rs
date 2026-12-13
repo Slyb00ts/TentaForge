@@ -164,6 +164,35 @@ pub(crate) trait StepEngine {
     fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
         None
     }
+    /// **The card bytes one stored block keeps on the card and the store slots one map of them covers** (ADR-0069
+    /// amendment of 2026-12-13, `tenta_pool_runtime::StoredHold`): `None` for an engine whose stored blocks keep nothing.
+    fn stored_lane_hold(&self) -> Option<(u64, usize, usize)> {
+        None
+    }
+    /// **Maps the stored blocks' card parts of the store's first `slots` slots and lands those of the `extent` slots the
+    /// store holds** (`tenta_pool_runtime::stored_lanes`, a card job numbered by `next_id`; `quiet`: the store holds
+    /// nothing and no copy is in flight, so what lies past them is given back) and answers the bytes mapped for stored
+    /// blocks.
+    ///
+    /// # Errors
+    /// A driver refusal other than the room's, or the landing's enqueue.
+    fn hold_store_lanes(
+        &mut self,
+        _slots: usize,
+        _quiet: bool,
+        _extent: usize,
+        _next_id: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, EngineError> {
+        Ok(0)
+    }
+    /// **Gives the stored blocks' card parts up** (a disk tier opened below the store): every stored block is read where
+    /// it lies.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn drop_store_lanes(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// **The pass scratch's bytes past the floor for each of `words`** (the coordinator's design of 2026-12-08): `None` for
     /// an engine whose step buffers are whole (no floor named at its build).
     fn pass_scratch_words(&self, _words: &[usize]) -> Option<tenta_pool_runtime::PassScratchWords> {
@@ -2646,7 +2675,71 @@ impl<E: StepEngine> ServedModel<E> {
                 NvidiaRefusal::NotComputed(error.0)
             })?;
         self.disk_tier = opened.then_some((ask.bytes, ask.sealed));
+        if opened {
+            // a deep id lies past every lane's reservation: the stored lanes are read where they lie
+            self.engine
+                .drop_store_lanes()
+                .map_err(engine_failed("engine-store-lanes"))?;
+            self.seats
+                .shared_mut()
+                .hold_for_stored_blocks(tenta_pool_runtime::StoredHold::default());
+        }
         Ok(opened)
+    }
+
+    /// **Maps the stored blocks' card parts the pool holds room for and lands those already stored** (ADR-0069 amendment
+    /// of 2026-12-13) before the room road reads the budget: what is mapped leaves the hold's wanted bytes and enters the
+    /// account's, so the road's free card is the same either way; nothing is mapped or landed while a seat writes its
+    /// prompt (its room is held among its spills); with
+    /// the store quiet (no slot held, no mirror, no spill job) what lies past the hold goes back.
+    ///
+    /// # Errors
+    /// The engine's refusal.
+    fn hold_store_lanes(&mut self) -> NvidiaResult<()> {
+        // the engine states the hold (a stored block's indexer lanes kept on the card) wherever the pool holds none: a
+        // pool cut again keeps the word, and a disk tier's open drops the engine's lanes, so it states nothing after
+        if self.seats.shared().stored_hold().bytes == 0 {
+            let (Some((bytes, granule_slots, covered_slots)), Some(block_bytes)) = (
+                self.engine.stored_lane_hold(),
+                self.engine.pool_block_bytes(),
+            ) else {
+                return Ok(());
+            };
+            self.seats
+                .shared_mut()
+                .hold_for_stored_blocks(tenta_pool_runtime::StoredHold::of(
+                    bytes,
+                    granule_slots,
+                    covered_slots,
+                    block_bytes,
+                ));
+        }
+        // the room is held all along (the prompt's spills keep it free), the lanes mapped and landed once no seat writes
+        // its prompt: a prompt's pass makes no map and lands nothing
+        // and no granule is mapped past what the budget leaves beside every record the promised seats still want
+        let writing = !self.staging_prompts.is_empty();
+        let records = tenta_pool_runtime::RecordDemand::records_still_wanted(self, None, false);
+        let account = self
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.account.clone());
+        let pool = self.seats.shared_mut();
+        let slots = if writing {
+            0
+        } else {
+            pool.stored_hold_map_slots(account.as_deref(), records)
+        };
+        let extent = pool.table.store_extent();
+        let quiet = pool.table.store_held() == 0
+            && pool.table.mirrored_slots() == 0
+            && pool.spill_jobs.is_empty();
+        let spill_jobs = &mut pool.spill_jobs;
+        let backed = self
+            .engine
+            .hold_store_lanes(slots, quiet, extent, &mut || spill_jobs.next_id())
+            .map_err(engine_failed("engine-store-lanes"))?;
+        self.seats.shared_mut().note_stored_hold_backed(backed);
+        Ok(())
     }
 
     /// **Opens the pool's store as the key/value disk tier** (one depth, `engine::tier_store`): the store's slots are the
@@ -3000,6 +3093,8 @@ impl<E: StepEngine> ServedModel<E> {
     /// # Errors
     /// A driver refusal while unmapping.
     fn trim_released(&mut self) -> NvidiaResult<()> {
+        // the stored lanes past what the store still holds go back with the store quiet (a landing in flight waited for)
+        self.hold_store_lanes()?;
         // the promises that stand are held as they are (a cut or a dropped prefix moves their reach), also where the early
         // return below trims nothing
         let _ = self.hold_promises();
@@ -4610,10 +4705,13 @@ impl<E: StepEngine> ServedModel<E> {
                     .and_then(|budget| budget.account.as_deref()),
                 wanted,
             ) as u64;
+            // the stored blocks' lanes mapped on the card past the card's own granules, counted here once (the state's
+            // records leave them out, `lanes_mapped_bytes`)
             report.cache_bytes = self
                 .engine
                 .pool_mapped_bytes(self.seats.block_bytes())
-                .saturating_add(self.engine.one_budget_state_mapped());
+                .saturating_add(self.engine.one_budget_state_mapped())
+                .saturating_add(self.seats.shared().stored_hold().backed);
         }
         Ok((capacity, report))
     }
@@ -5292,6 +5390,7 @@ impl<E: StepEngine> ServedModel<E> {
             members.push(seat);
         }
         self.rise_for_pass(&members)?;
+        self.hold_store_lanes()?;
         let bases: Vec<(usize, usize)> = std::iter::once((seat, first))
             .chain(writes.iter().copied().filter(|&(member, _)| member != seat))
             .collect();

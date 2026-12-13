@@ -684,6 +684,8 @@ impl NvidiaSeatPool {
             .map_err(|_| NvidiaRefusal::TooLarge)?;
         pool.kv_use = std::mem::take(&mut self.pool.kv_use);
         pool.granted = std::mem::take(&mut self.pool.granted);
+        // the card bytes a stored block keeps (ADR-0069 amendment of 2026-12-13) stay the device's word
+        pool.hold_for_stored_blocks(self.pool.stored_hold());
         self.pool = pool;
         Ok(())
     }

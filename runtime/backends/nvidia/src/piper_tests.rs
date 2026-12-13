@@ -764,6 +764,95 @@ fn a_real_voice_speaks_what_the_reference_voice_speaks() {
     );
 }
 
+/// **A real voice speaks its architecture's golden samples**: the two sentences of
+/// [`a_real_voice_speaks_what_the_reference_voice_speaks`] at zero noise and at the voice's own noise with seed 11, each
+/// sample's bits digested (SHA-256 of the little-endian words, its first eight bytes), against the golden file of the
+/// card's architecture (`evidence/TF-P02-104/piper-darkman-samples-<arch>.txt`, written from the tree before the NaN
+/// guards of 2026-12-13 with `TENTA_WRITE_DIGESTS=1`). A change that keeps every finite input's bits keeps the file.
+///
+/// **Mutation.** A clamp moved, a tap or an operation reordered: a digest differs.
+#[test]
+#[ignore = "opens a NVIDIA card and reads a Piper voice (TENTA_PIPER_ONNX)"]
+fn a_real_voice_speaks_its_architectures_golden_samples() {
+    use sha2::Digest as _;
+    let path = voice_path();
+    let artifact =
+        tenta_serving::piper_artifact::voice_artifact_from_path(&path).expect("the artifact");
+    let config = tenta_tts::config::PiperConfig::parse(
+        &std::fs::read_to_string(format!("{}.json", path.display())).expect("the config"),
+    )
+    .expect("the config parses");
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let (major, minor) = card.info().compute_capability;
+    let architecture = if (major, minor) == (12, 1) {
+        "sm121a".to_owned()
+    } else {
+        format!("sm{major}{minor}")
+    };
+    let mut voice =
+        NvidiaVoice::from_resident(&card, &artifact.metadata, &artifact.stream).expect("the voice");
+    let facts = *voice.facts();
+    let texts = [
+        "Dzień dobry.",
+        "Szedł szedł po szosie i zastanawiał się, co zrobić z tak pięknie zaczętego dnia, \
+         kiedy słońce świeciło nad polami, a wiatr niósł zapach skoszonej trawy.",
+    ];
+    let mut lines = String::new();
+    for (index, text) in texts.iter().enumerate() {
+        let phonemes = tenta_tts::polish::PolishPhonemizer.phonemize(text);
+        let ids: Vec<u32> = config
+            .ids(&phonemes)
+            .expect("ids")
+            .into_iter()
+            .map(|id| id as u32)
+            .collect();
+        let mut out =
+            vec![0.0_f32; ids.len() * facts.max_frames_per_id as usize * facts.hop as usize];
+        let cases = [
+            ("zero", [0.0, config.length_scale, 0.0], 7),
+            (
+                "noise",
+                [config.noise_scale, config.length_scale, config.noise_w],
+                11,
+            ),
+        ];
+        for (label, scales, seed) in cases {
+            let written = voice
+                .synthesize(&ids, scales, seed, &mut out)
+                .expect("spoken");
+            let mut hash = sha2::Sha256::new();
+            for sample in &out[..written] {
+                hash.update(sample.to_bits().to_le_bytes());
+            }
+            let digest: String = hash
+                .finalize()
+                .iter()
+                .take(8)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            lines.push_str(&format!(
+                "sentence {index} {label} samples={written} {digest}\n"
+            ));
+        }
+    }
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../evidence/TF-P02-104/piper-darkman-samples-{architecture}.txt"
+    ));
+    if std::env::var_os("TENTA_WRITE_DIGESTS").is_some() {
+        std::fs::write(&file, &lines).expect("the golden file is written");
+        println!("wrote {}:\n{lines}", file.display());
+        return;
+    }
+    let golden = std::fs::read_to_string(&file)
+        .unwrap_or_else(|error| panic!("no golden samples for {architecture}: {error}"));
+    assert_eq!(
+        lines,
+        golden,
+        "the voice's samples against {}",
+        file.display()
+    );
+}
+
 /// **Only the refusal of a figure past a kernel word is the caller's input** (`input_refusal`): it crosses as
 /// `SpeechInputRefused`, recorded OTHER, with its sentence unchanged; every other voice error is `None`, its road's own.
 ///

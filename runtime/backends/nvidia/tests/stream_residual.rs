@@ -460,6 +460,27 @@ fn the_ngram_kernels_answer_their_definitions_and_a_row_alone() {
         same_bits(&ga, &g, "gated alone");
         same_bits(&na, &n, "normed alone");
     }
+    // a NaN in row 0's branch 1 key: that branch's gated and normed values are NaN (the floor's `max` and the
+    // clamped exp of the sigmoid had made a plausible half of it), every other value a clean run's bits
+    let mut poisoned = keys.clone();
+    poisoned[HIDDEN + 5] = f32::NAN;
+    let (pg, pn) = run_gate(&poisoned, &value, &stream, ROWS);
+    for i in 0..ROWS * WIDTH {
+        if i / HIDDEN == 1 {
+            assert!(pg[i].is_nan() && pn[i].is_nan(), "row 0 branch 1 [{i}]");
+        } else {
+            assert_eq!(
+                pg[i].to_bits(),
+                gated[i].to_bits(),
+                "gated[{i}] beside a NaN"
+            );
+            assert_eq!(
+                pn[i].to_bits(),
+                normed[i].to_bits(),
+                "normed[{i}] beside a NaN"
+            );
+        }
+    }
 
     // ---- the convolution: seat 2 runs rows 0..5, seat 0 row 5, a padded run ----
     let conv = function(

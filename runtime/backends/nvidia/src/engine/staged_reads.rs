@@ -166,9 +166,11 @@ fn staging_sizes(
 /// promised `promised` positions whose word reads through `through`.
 fn windows_reach(parts: &StagedParts, promised: usize, through: usize) -> usize {
     match parts {
+        // `through` past every position (a staged prompt's whole history, `usize::MAX`) reads as the promise
         StagedParts::Whole => through
             .max(1)
-            .next_multiple_of(WHOLE_WINDOW_STEP)
+            .checked_next_multiple_of(WHOLE_WINDOW_STEP)
+            .unwrap_or(usize::MAX)
             .min(promised),
         StagedParts::Splits(_) => promised,
     }
@@ -775,6 +777,32 @@ mod tests {
         }
         assert_eq!(
             windows_reach(&StagedParts::Splits(SHAPE), promised, 2_048),
+            promised
+        );
+    }
+}
+
+#[cfg(test)]
+mod windows_reach_tests {
+    use super::{StagedParts, WHOLE_WINDOW_STEP, windows_reach};
+
+    /// **A whole history's reach is the word's `through` in whole steps, at most the promise**, and a `through` past every
+    /// position (a staged prompt's whole history) is the promise, never a wrapped step.
+    ///
+    /// **Mutation caught:** the unchecked step (a debug build's overflow at `usize::MAX`, a release build's wrap to zero).
+    #[test]
+    fn a_whole_historys_reach_is_through_in_steps_and_the_promise_past_it() {
+        let promised = 20 * WHOLE_WINDOW_STEP;
+        assert_eq!(
+            windows_reach(&StagedParts::Whole, promised, 1),
+            WHOLE_WINDOW_STEP
+        );
+        assert_eq!(
+            windows_reach(&StagedParts::Whole, promised, WHOLE_WINDOW_STEP + 1),
+            2 * WHOLE_WINDOW_STEP
+        );
+        assert_eq!(
+            windows_reach(&StagedParts::Whole, promised, usize::MAX),
             promised
         );
     }

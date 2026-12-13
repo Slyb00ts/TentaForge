@@ -169,6 +169,8 @@ pub(crate) struct TransferJobs {
     pages: Vec<(u64, PageSpot)>,
     next_page: u32,
     stream: Option<BankStream>,
+    /// **The host store's indexer lanes on the card** ([`tenta_pool_runtime::stored_lanes`]), lent to every copy view of the card.
+    lanes: Option<tenta_pool_runtime::StoredLanes>,
 }
 
 impl TransferJobs {
@@ -188,7 +190,13 @@ impl TransferJobs {
             pages: Vec::new(),
             next_page: TIER_SET_PAGES,
             stream: None,
+            lanes: None,
         })
+    }
+
+    /// **The host store's lanes kept on the card** (`None`: every stored lane is read where it lies).
+    pub(crate) fn hold_stored_lanes(&mut self, lanes: Option<tenta_pool_runtime::StoredLanes>) {
+        self.lanes = lanes;
     }
 
     /// Whether the card lost its copy queue uncertainly: its copies may still write what they named.
@@ -263,13 +271,18 @@ impl TransferJobs {
         ));
         let legs_only = self.store_tier.is_some();
         let Self {
-            side, jobs, deep, ..
+            side,
+            jobs,
+            deep,
+            lanes,
+            ..
         } = self;
         call(
             jobs,
             side.queue(compute, &resolve)
                 .beside(deep.as_mut())
-                .legs_only(legs_only),
+                .legs_only(legs_only)
+                .with_lanes(lanes.as_ref()),
         )
     }
 }

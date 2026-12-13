@@ -29,9 +29,14 @@ const TAYLOR: [u32; 8] = [
     0x3F80_0000, // 1
 ];
 
-/// `exp(t)` for `t` clamped to `[-87, 88]`, in the kernel's exact sequence.
+/// `exp(t)` for `t` clamped to `[-87, 88]`, in the kernel's exact sequence; **a NaN answers itself** (the clamp's
+/// `min` and `max` answer the number beside a NaN, so a NaN would come out finite: the rule that a NaN reaches the
+/// no-token pick on every road).
 #[must_use]
 pub fn exp_reference(t: f32) -> f32 {
+    if t.is_nan() {
+        return t;
+    }
     let t = t
         .min(f32::from_bits(CLAMP_HIGH))
         .max(f32::from_bits(CLAMP_LOW));
@@ -67,6 +72,10 @@ pub(crate) fn emit_exp(k: &mut KernelBuilder, t: crate::emitter::Reg) -> crate::
     k.line(format!("shl.b32 {bits}, {ki}, 23;"));
     k.line(format!("mov.b32 {scale}, {bits};"));
     k.line(format!("mul.rn.f32 {e}, {p}, {scale};"));
+    // a NaN answers itself (`exp_reference`): the clamp alone would make it finite; a finite input's bits are untouched
+    let nan = k.reg(RegClass::Pred);
+    k.line(format!("testp.notanumber.f32 {nan}, {t};"));
+    k.line(format!("@{nan} mov.b32 {e}, {t};"));
     e
 }
 
@@ -614,6 +623,36 @@ mod tests {
             y = y * 1.37 + 0.001;
         }
         assert_eq!(ln_reference(1.0), 0.0);
+    }
+
+    /// **A NaN answers itself and every other input keeps its bits**: `exp` of a NaN is that NaN (and so is a sigmoid
+    /// of it), past the clamp's top an input still answers the top's value, and the emitted kernel tests for a NaN.
+    ///
+    /// **Mutation caught:** the NaN guard dropped (`exp` of a NaN answers `exp(88)`).
+    #[test]
+    fn a_nan_answers_itself_and_a_finite_input_keeps_its_bits() {
+        assert_eq!(exp_reference(f32::NAN).to_bits(), f32::NAN.to_bits());
+        assert!(super::super::stream_residual::sigmoid_reference(f32::NAN).is_nan());
+        assert!(super::super::stream_residual::silu_reference(f32::NAN).is_nan());
+        assert_eq!(
+            exp_reference(100.0).to_bits(),
+            exp_reference(88.0).to_bits()
+        );
+        assert_eq!(
+            exp_reference(f32::INFINITY).to_bits(),
+            exp_reference(88.0).to_bits()
+        );
+        assert_eq!(
+            exp_reference(-1_000.0).to_bits(),
+            exp_reference(-87.0).to_bits()
+        );
+        assert!(
+            sigmoid_mul_f32(Target::Sm86)
+                .unwrap()
+                .image
+                .text()
+                .contains("testp.notanumber.f32")
+        );
     }
 
     #[test]

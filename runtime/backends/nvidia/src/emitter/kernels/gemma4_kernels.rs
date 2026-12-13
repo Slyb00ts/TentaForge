@@ -197,8 +197,11 @@ pub enum ActivationBlocks {
     /// The W4A4 product's MXFP4 blocks ([`super::mxfp4_quantize`]'s quantiser, Quark's `even_round` scale and
     /// half-even codes): `x_codes` the code bytes, `K / 2` a row, `x_blocks` the E8M0 scale bytes, `K / 32` a row.
     Mxfp4,
-    /// The `f32` values themselves into `x_codes` (`K` a row; `x_blocks` unread): a `BF16` head's input.
+    /// The `f32` values themselves into `x_codes` (`K` a row; `x_blocks` unread): a `BF16` head's or NVFP4 feed-forward's input.
     F32,
+    /// The `BF16` values (rounded to nearest even, `cvt.rn.bf16.f32`, `round_rows_bf16`'s bits) into `x_codes` (`2 * K`
+    /// bytes a row; `x_blocks` unread): a `BF16` attention product's input.
+    Bf16,
 }
 
 impl ActivationBlocks {
@@ -209,15 +212,17 @@ impl ActivationBlocks {
             Self::Q8 => (width, width / 32 * BLOCK_RECORD_BYTES as usize),
             Self::Mxfp4 => (width / 2, width / 32),
             Self::F32 => (width * 4, 0),
+            Self::Bf16 => (width * 2, 0),
         }
     }
 
-    /// The kernel name's mark of the form: `q8`, `mx` or `out`.
+    /// The kernel name's mark of the form: `q8`, `mx`, `out` or `bf16`.
     pub(super) const fn mark(self) -> &'static str {
         match self {
             Self::Q8 => "q8",
             Self::Mxfp4 => "mx",
             Self::F32 => "out",
+            Self::Bf16 => "bf16",
         }
     }
 }
@@ -249,6 +254,15 @@ pub(super) fn emit_activation(
             k.line(format!("mad.lo.u32 {index}, {row}, {w}, {element};"));
             k.line(format!("mad.wide.u32 {at}, {index}, 4, {codes};"));
             k.line(format!("st.global.f32 [{at}], {v};"));
+        }
+        ActivationBlocks::Bf16 => {
+            let index = k.reg(RegClass::B32);
+            let at = k.reg(RegClass::B64);
+            let half = k.reg(RegClass::B16);
+            k.line(format!("mad.lo.u32 {index}, {row}, {w}, {element};"));
+            k.line(format!("mad.wide.u32 {at}, {index}, 2, {codes};"));
+            k.line(format!("cvt.rn.bf16.f32 {half}, {v};"));
+            k.line(format!("st.global.b16 [{at}], {half};"));
         }
     }
     Ok(())
@@ -379,6 +393,7 @@ pub fn gemma4_sandwich_f32(
             ActivationBlocks::Q8 => "",
             ActivationBlocks::Mxfp4 => "_mx",
             ActivationBlocks::F32 => "_out",
+            ActivationBlocks::Bf16 => "_bf16",
         },
         columns.map_or(String::new(), |c| format!("_c{c}"))
     );
@@ -1168,6 +1183,7 @@ mod tests {
             ActivationBlocks::Q8,
             ActivationBlocks::Mxfp4,
             ActivationBlocks::F32,
+            ActivationBlocks::Bf16,
         ];
         let mut kernels = vec![
             gemma4_head_prep_f32(Target::Sm86, 256, true),
@@ -1215,6 +1231,24 @@ mod tests {
                 .name,
             "gemma4_entry_norm_q8_f32"
         );
+        let bf16_norm =
+            gemma4_norm_f32(Target::Sm121a, true, ActivationBlocks::Bf16).expect("bf16");
+        assert_eq!(bf16_norm.descriptor.name, "gemma4_entry_norm_bf16_f32");
+        assert!(bf16_norm.image.text().contains("cvt.rn.bf16.f32"));
+        let bf16_sandwich = gemma4_sandwich_f32(
+            Target::Sm121a,
+            SandwichThen::Norm,
+            true,
+            Some(21),
+            ActivationBlocks::Bf16,
+            None,
+        )
+        .expect("bf16 sandwich");
+        assert_eq!(
+            bf16_sandwich.descriptor.name,
+            "gemma4_sandwich_norm_scaled_bf16_c21_f32"
+        );
+        assert!(bf16_sandwich.image.text().contains("cvt.rn.bf16.f32"));
         for kernel in kernels {
             let kernel = kernel.expect("kernel");
             assert!(

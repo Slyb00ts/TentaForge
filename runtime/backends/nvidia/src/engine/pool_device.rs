@@ -458,6 +458,18 @@ pub(crate) trait PoolEngine {
     fn tier_staging(&self) -> Option<tenta_pool_runtime::TierStaging> {
         None
     }
+    /// **The host store's indexer lanes kept on the card** ([`tenta_pool_runtime::stored_lanes`]), `None` for an engine that keeps none.
+    fn stored_lanes(&self) -> Option<&tenta_pool_runtime::StoredLanes> {
+        None
+    }
+    /// **Waits for the stored lanes' landing in flight** (`StoredLanes::landing_covers`): a synchronous copy into a slot
+    /// it covers is issued only after it.
+    ///
+    /// # Errors
+    /// A landing that did not end.
+    fn wait_stored_landing(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// The store chunk `index`, registered; `None` where it is not (or there is no store).
     fn store_chunk(&self, index: usize) -> Option<&PinnedBuffer>;
     /// **Whether store extent `index` was newly registered** ([`PoolArena::map_host_extent`]'s body): never, the store
@@ -1347,6 +1359,20 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
                 code: 700,
             });
         }
+        // a copy into a stored lane the landing in flight covers waits for it: the landing may read the slot's old host
+        // bytes on the transfer stream and land them over this copy's card lane (`tenta_pool_runtime::stored_lanes`)
+        if self.engine.stored_lanes().is_some_and(|lanes| {
+            copies
+                .iter()
+                .any(|copy| lanes.landing_covers(copy.dst, copy.bytes))
+        }) {
+            self.engine
+                .wait_stored_landing()
+                .map_err(|_| NvidiaRefusal::Driver {
+                    call: "stored-lanes-landing",
+                    code: -1,
+                })?;
+        }
         let resolve = &self.resolve;
         let pools = self.engine.arena_buffers();
         let engine = &*self.engine;
@@ -1385,6 +1411,32 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
                     pool(arena, at)?
                         .read_async(chunk(index)?, to, stream)
                         .map_err(refused)?;
+                    // a store lane's copy lands at the slot's id on the card too, inside the map (`tenta_pool_runtime::stored_lanes`'s rule)
+                    if let Some((lane, to_card, card_bytes)) = engine
+                        .stored_lanes()
+                        .and_then(|lanes| lanes.card_part(copy.dst, copy.bytes))
+                    {
+                        let size = |value: u64| {
+                            usize::try_from(value).map_err(|_| NvidiaRefusal::TooLarge)
+                        };
+                        let (from, to_card, card_bytes) =
+                            (size(at)?, size(to_card)?, size(card_bytes)?);
+                        let arena_of = |arena: usize| {
+                            pools
+                                .get(arena)
+                                .ok_or(NvidiaRefusal::InvalidCall("a copy past the pools"))
+                        };
+                        arena_of(arena)?
+                            .view(from, card_bytes)
+                            .map_err(range)?
+                            .copy_to_async(
+                                &arena_of(lane.0 as usize)?
+                                    .view(to_card, card_bytes)
+                                    .map_err(range)?,
+                                stream,
+                            )
+                            .map_err(refused)?;
+                    }
                 }
                 (
                     Located::Store {

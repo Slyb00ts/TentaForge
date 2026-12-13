@@ -202,6 +202,10 @@ struct Gemma4Kernels {
     _modules: Vec<Arc<LoadedModule>>,
     /// The activation blocks every product of the program reads (one form a program: its matrices' one encoding).
     blocks: ActivationBlocks,
+    /// True where every attention matrix of an `f32` program is `BF16` (not a layer `Q8_0` copy): the entry norm, the
+    /// plain norm, the scaled sandwich and the attention combine write `BF16` rows (`ActivationBlocks::Bf16`) directly
+    /// into `codes` and `attention`, and `bf16_product` reads them without launching `round_rows_bf16`.
+    bf16_attention: bool,
     quantize: Function,
     /// The block-scaled W4A4 products of an MXFP4 program, one for each [`BlockScaledKernel`].
     mxfp4: Option<Mxfp4Kernels>,
@@ -316,7 +320,8 @@ struct CopyKernels {
 struct Bf16Kernels {
     sliced: Function,
     sum: Function,
-    round: Function,
+    /// Loaded only when `bf16_attention` is false (when `bf16_product` still receives `f32` rows).
+    round: Option<Function>,
     /// One a [`bf16_gemm::TiledBlock::ALL`] block, in its order.
     tiled: Vec<Function>,
 }
@@ -1294,9 +1299,10 @@ impl Gemma4Part {
         self.product_from(matrix, &self.buffers.codes, out, span, stream)
     }
 
-    /// **A `BF16` matrix's product** of the `f32` rows `span` of `x` into the same rows of `out`, by [`Bf16Kernels`]. A
-    /// pass past eight rows rounds its rows into the step's `f16` queries (`query_half`, free while the projections
-    /// before the head preparation and the output product after the attention run); a pass of up to eight rows with a
+    /// **A `BF16` matrix's product** of rows `span` of `x` into the same rows of `out`, by [`Bf16Kernels`]. Where
+    /// `bf16_attention` holds, the norms and the attention combine already wrote `BF16` rows into `x`, so both the
+    /// tiled prompt product and `bf16_gemm_sliced_bf16` read `x` directly without launching `round_rows_bf16`.
+    /// Otherwise `x` holds `f32` rows, rounded into `query_half` past eight rows; a pass of up to eight rows with a
     /// split contraction writes its slices' planes into the step's records (an `f32` program's quantised blocks, free
     /// outside its feed-forward).
     fn bf16_product(
@@ -1317,26 +1323,51 @@ impl Gemma4Part {
         let (k, n, m) = (matrix.k, matrix.n, span.m);
         let refused = |refusal| EngineError(format!("a BF16 product: {refusal:?}"));
         let slices = k_slices::k_slices(self.kernels.target, k, n);
-        let rows = rows_view(x, k * 4, span.from, m)?;
+        let row_bytes = if self.kernels.bf16_attention {
+            k * 2
+        } else {
+            k * 4
+        };
+        let rows = rows_view(x, row_bytes, span.from, m)?;
         let into = rows_view(out, n * 4, span.from, m)?;
         if m > crate::stream::SLICED_DECODE_ROWS {
-            let pairs = k * m / 2;
-            if u64::from(k) * u64::from(m) * 2 > b.query_half.len() as u64 {
-                return Err("a BF16 product's rounded rows past the step's queries".into());
-            }
-            let c = bf16_gemm::round_rows_launch_config(pairs).ok_or("a BF16 rounding launch")?;
-            launch(
-                &kernels.round,
-                c,
-                &[Arg::View(&rows), Arg::Ptr(&b.query_half), Arg::U32(pairs)],
-                stream,
-            )?;
             let block = bf16_gemm::TiledBlock::of_rows(n);
             let at = bf16_gemm::TiledBlock::ALL
                 .iter()
                 .position(|each| *each == block)
                 .ok_or("a tiled block the program did not load")?;
             let c = bf16_gemm::launch_config_tiled(k, n, m, block).map_err(refused)?;
+            if self.kernels.bf16_attention {
+                return launch(
+                    &kernels.tiled[at],
+                    c,
+                    &[
+                        Arg::Ptr(weights),
+                        Arg::View(&rows),
+                        Arg::View(&into),
+                        Arg::U32(k),
+                        Arg::U32(n),
+                        Arg::U32(m),
+                        Arg::U32(k / 64 / slices),
+                    ],
+                    stream,
+                );
+            }
+            let round = kernels
+                .round
+                .as_ref()
+                .ok_or("a BF16 product's rounding kernel not loaded")?;
+            let pairs = k * m / 2;
+            if u64::from(k) * u64::from(m) * 2 > b.query_half.len() as u64 {
+                return Err("a BF16 product's rounded rows past the step's queries".into());
+            }
+            let rc = bf16_gemm::round_rows_launch_config(pairs).ok_or("a BF16 rounding launch")?;
+            launch(
+                round,
+                rc,
+                &[Arg::View(&rows), Arg::Ptr(&b.query_half), Arg::U32(pairs)],
+                stream,
+            )?;
             return launch(
                 &kernels.tiled[at],
                 c,
@@ -1767,7 +1798,7 @@ impl Gemma4Part {
         let b = &self.buffers;
         let config = match self.kernels.blocks {
             ActivationBlocks::Mxfp4 => mxfp4_quantize::launch_config(k, m).ok(),
-            ActivationBlocks::F32 => {
+            ActivationBlocks::F32 | ActivationBlocks::Bf16 => {
                 return Err("an `f32` program's rows are read as they are, never quantised".into());
             }
             ActivationBlocks::Q8 => q4_0_gemm::quantize_launch_config(k, m),
@@ -3159,6 +3190,11 @@ impl DenseEngine {
             None
         };
         let target = target_of(card)?;
+        let attention_blocks = if part.kernels.bf16_attention {
+            ActivationBlocks::Bf16
+        } else {
+            activation_blocks
+        };
         let group = place
             .map(|place| -> R<super::DenseRank> {
                 let mut rank = super::DenseRank::of(
@@ -3178,7 +3214,11 @@ impl DenseEngine {
                                 then,
                                 scaled,
                                 gemma4_kernels::register_columns(hidden),
-                                activation_blocks,
+                                if scaled {
+                                    attention_blocks
+                                } else {
+                                    activation_blocks
+                                },
                                 Some(prelude),
                             ))
                         })
@@ -3660,6 +3700,16 @@ impl DenseEngine {
                 ),
             )
         };
+        let combine_blocks = if k.bf16_attention {
+            ActivationBlocks::Bf16
+        } else {
+            k.blocks
+        };
+        let combine_codes = if k.bf16_attention {
+            &b.attention
+        } else {
+            &b.codes
+        };
         let attention = PassAttention {
             stream,
             fd: if layer.sliding { &k.sliding } else { &k.full },
@@ -3682,8 +3732,8 @@ impl DenseEngine {
             prompt_tiles: rows.per_seat > 1,
             // the combine writes the output product's activations where it can (every combine of the pass or none)
             quantized: Some(QuantisedRows::Blocks(
-                gemma.kernels.blocks,
-                [&b.codes, &b.records],
+                combine_blocks,
+                [combine_codes, &b.records],
             )),
             scale: 1.0,
             // every layer is read at its place; a full layer's window is 0, every position
@@ -3712,7 +3762,7 @@ impl DenseEngine {
                 // each group as a pass of its runs alone: its rows of the queries, tables, lengths, origins, output and
                 // the combine's activations, its length and its runs' first positions; one workspace, in stream order
                 let width = (q_heads * head) as usize;
-                let (code_bytes, record_bytes) = gemma.kernels.blocks.row_bytes(width);
+                let (code_bytes, record_bytes) = combine_blocks.row_bytes(width);
                 let mut fused = None;
                 for group in groups {
                     let (base, count) = (group.row as usize, (group.seats * group.len) as usize);
@@ -3723,18 +3773,21 @@ impl DenseEngine {
                     let group_table = rows_at(table, table_blocks as usize * 4)?;
                     let lens = rows_at(rows.lens, 4)?;
                     let out = rows_at(&b.attention, width * 4)?;
-                    // an `f32` program's combine writes no codes and no records (its output product reads the
-                    // attention's rows): the buffers are named whole and never read
-                    let (codes, records) = if gemma.kernels.blocks == ActivationBlocks::F32 {
-                        (
+                    // an `f32` program without BF16 attention writes no codes and no records; a BF16 combine writes
+                    // `b.attention` with no records (the unread buffer is named whole)
+                    let (codes, records) = match combine_blocks {
+                        ActivationBlocks::F32 => (
                             b.codes.alias(0, b.codes.len()).map_err(fail)?,
                             b.records.alias(0, b.records.len()).map_err(fail)?,
-                        )
-                    } else {
-                        (
+                        ),
+                        ActivationBlocks::Bf16 => (
+                            rows_at(&b.attention, code_bytes)?,
+                            b.records.alias(0, b.records.len()).map_err(fail)?,
+                        ),
+                        ActivationBlocks::Q8 | ActivationBlocks::Mxfp4 => (
                             rows_at(&b.codes, code_bytes)?,
                             rows_at(&b.records, record_bytes)?,
-                        )
+                        ),
                     };
                     let firsts = self
                         .pass_firsts
@@ -3753,10 +3806,7 @@ impl DenseEngine {
                         tokens_per: group.len,
                         pass_firsts: firsts,
                         prompt_tiles: group.len > 1,
-                        quantized: Some(QuantisedRows::Blocks(
-                            gemma.kernels.blocks,
-                            [&codes, &records],
-                        )),
+                        quantized: Some(QuantisedRows::Blocks(combine_blocks, [&codes, &records])),
                         place,
                         runs: None,
                         ..attention
@@ -3769,7 +3819,10 @@ impl DenseEngine {
                 fused.unwrap_or(false)
             }
         };
-        // an `f32` program's output product reads the attention's rows as they are
+        if k.bf16_attention && !quantised {
+            return Err("a BF16 attention combine wrote f32 rows".into());
+        }
+        // an `f32` program's output product reads the attention's rows (in `BF16` where `bf16_attention` holds)
         let f32_rows = gemma.kernels.blocks == ActivationBlocks::F32;
         if !quantised && !f32_rows {
             gemma.quantize(&b.attention, q_heads * head, m, stream)?;
@@ -4464,6 +4517,23 @@ impl Gemma4Kernels {
                     .into(),
             );
         }
+        let bf16_attention = blocks == ActivationBlocks::F32
+            && !layers.is_empty()
+            && layers.iter().all(|layer| {
+                matches!(layer.query.weights, MatrixWeights::Bf16(_))
+                    && matches!(layer.output.weights, MatrixWeights::Bf16(_))
+                    && layer.key_value.as_ref().is_none_or(|(key, value, _)| {
+                        matches!(key.weights, MatrixWeights::Bf16(_))
+                            && value
+                                .as_ref()
+                                .is_none_or(|value| matches!(value.weights, MatrixWeights::Bf16(_)))
+                    })
+            });
+        let attention_blocks = if bf16_attention {
+            ActivationBlocks::Bf16
+        } else {
+            blocks
+        };
         let copied = head_copy
             || all
                 .iter()
@@ -4595,14 +4665,14 @@ impl Gemma4Kernels {
                 combine: load_kernel(card, e(combine)?, &mut keep)?,
                 combine_gated: None,
                 // the output product's activations written by the combine (`QuantisedRows::Blocks`), a windowed place's
-                combine_quantized: if windowed && blocks != ActivationBlocks::F32 {
+                combine_quantized: if windowed && attention_blocks != ActivationBlocks::F32 {
                     Some(load_kernel(
                         card,
                         e(paged_flash_split::paged_flash_combine_blocks_windowed_f32(
                             t,
                             width,
                             plan.accumulate,
-                            blocks,
+                            attention_blocks,
                         ))?,
                         &mut keep,
                     )?)
@@ -4683,9 +4753,17 @@ impl Gemma4Kernels {
         };
         let bf16 = if blocks == ActivationBlocks::F32 {
             Some(Bf16Kernels {
-                sliced: load(bf16_gemm::bf16_gemm_sliced(t))?,
+                sliced: load(if bf16_attention {
+                    bf16_gemm::bf16_gemm_sliced_bf16(t)
+                } else {
+                    bf16_gemm::bf16_gemm_sliced(t)
+                })?,
                 sum: load(k_slices::sum_slices(t))?,
-                round: load(bf16_gemm::round_rows_bf16(t))?,
+                round: if bf16_attention {
+                    None
+                } else {
+                    Some(load(bf16_gemm::round_rows_bf16(t))?)
+                },
                 tiled: bf16_gemm::TiledBlock::ALL
                     .iter()
                     .map(|block| load(bf16_gemm::bf16_gemm_tiled(t, *block)))
@@ -4710,6 +4788,7 @@ impl Gemma4Kernels {
         };
         Ok(Self {
             blocks,
+            bf16_attention,
             mxfp4,
             nvfp4,
             bf16,
@@ -4734,8 +4813,8 @@ impl Gemma4Kernels {
                 })
                 .collect::<R<Vec<_>>>()?,
             target: t,
-            entry_norm: load(gemma4_kernels::gemma4_norm_f32(t, true, blocks))?,
-            norm: load(gemma4_kernels::gemma4_norm_f32(t, false, blocks))?,
+            entry_norm: load(gemma4_kernels::gemma4_norm_f32(t, true, attention_blocks))?,
+            norm: load(gemma4_kernels::gemma4_norm_f32(t, false, attention_blocks))?,
             sandwich: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Norm,
@@ -4749,7 +4828,7 @@ impl Gemma4Kernels {
                 SandwichThen::Norm,
                 true,
                 gemma4_kernels::register_columns(hidden),
-                blocks,
+                attention_blocks,
                 None,
             ))?,
             sandwich_plain: load(gemma4_kernels::gemma4_sandwich_f32(

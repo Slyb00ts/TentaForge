@@ -136,6 +136,8 @@ fn way_of(resolve: &NvidiaResolve, copies: &[CopyOp]) -> CopyWay {
         Loc::Record { .. } => false,
     };
     match copies.first() {
+        // a landing reads the store and writes the card's copy of a stored lane alone
+        Some(copy) if tenta_pool_runtime::StoredLanes::is_landing(copy) => CopyWay::ToCard,
         Some(copy) if host(copy.src) && !host(copy.dst) => CopyWay::ToCard,
         _ => CopyWay::ToHost,
     }
@@ -508,6 +510,7 @@ impl TransferSide {
             legs_only: false,
             compute,
             resolve,
+            lanes: None,
         }
     }
 }
@@ -525,9 +528,22 @@ pub(crate) struct NvidiaCopies<'a> {
     legs_only: bool,
     compute: &'a Stream,
     resolve: &'a NvidiaResolve,
+    /// **The host store's indexer lanes on the card** ([`tenta_pool_runtime::stored_lanes`]): a copy into a store slot's lane lands at the
+    /// slot's id in the card's lane arena too, where the reach covers it.
+    lanes: Option<&'a tenta_pool_runtime::StoredLanes>,
 }
 
 impl<'a> NvidiaCopies<'a> {
+    /// The same, a store lane's copy landing on the card too where `lanes` cover it ([`tenta_pool_runtime::stored_lanes`]).
+    #[must_use]
+    pub(crate) const fn with_lanes(
+        mut self,
+        lanes: Option<&'a tenta_pool_runtime::StoredLanes>,
+    ) -> Self {
+        self.lanes = lanes;
+        self
+    }
+
     /// The same beside the card's queue over the disk tier, where it has one.
     #[must_use]
     pub(crate) fn beside(mut self, deep: Option<&'a mut NvidiaDeepQueue>) -> Self {
@@ -771,6 +787,31 @@ impl CopyQueue for NvidiaCopies<'_> {
                 ));
             }
             total = total.saturating_add(copy.bytes);
+            // a landing (`tenta_pool_runtime::stored_lanes`): a stored lane copied onto its card copy alone, wholly
+            // inside the map, behind every copy this queue took before it
+            if tenta_pool_runtime::StoredLanes::is_landing(copy) {
+                let (Some(source), Some((arena, at, card_bytes))) = (
+                    self.address(copy.src, copy.bytes),
+                    self.lanes
+                        .and_then(|lanes| lanes.card_part(copy.dst, copy.bytes)),
+                ) else {
+                    return Err(NvidiaRefusal::InvalidCall(
+                        "a landing of no stored lane this card keeps",
+                    ));
+                };
+                if card_bytes != copy.bytes {
+                    return Err(NvidiaRefusal::InvalidCall("a landing past the lanes' map"));
+                }
+                let base = self
+                    .resolve
+                    .pools
+                    .get(arena.0 as usize)
+                    .copied()
+                    .ok_or(NvidiaRefusal::InvalidCall("a lane past the pools"))?;
+                let bytes = usize::try_from(copy.bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
+                resolved.push((base.saturating_add(at), source, bytes));
+                continue;
+            }
             let (Some(source), Some(target)) = (
                 self.address(copy.src, copy.bytes),
                 self.address(copy.dst, copy.bytes),
@@ -788,6 +829,22 @@ impl CopyQueue for NvidiaCopies<'_> {
             }
             let bytes = usize::try_from(copy.bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
             resolved.push((target, source, bytes));
+            // a store lane's copy lands at the slot's id on the card too, inside the map (`tenta_pool_runtime::stored_lanes`'s rule): on the
+            // same stream before the same event, so a row naming the slot after the spill committed reads equal bytes
+            if let Some((arena, at, card_bytes)) = self
+                .lanes
+                .and_then(|lanes| lanes.card_part(copy.dst, copy.bytes))
+            {
+                let base = self
+                    .resolve
+                    .pools
+                    .get(arena.0 as usize)
+                    .copied()
+                    .ok_or(NvidiaRefusal::InvalidCall("a lane past the pools"))?;
+                let card_bytes =
+                    usize::try_from(card_bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
+                resolved.push((base.saturating_add(at), source, card_bytes));
+            }
         }
         if total > batch {
             return Err(NvidiaRefusal::InvalidCall(

@@ -186,6 +186,24 @@ impl StepEngine for NvidiaStreamEngine {
 
     /// The page arenas' mapped bytes: the one budget's records of `P` beside the blocks (zero outside it).
     /// The state pages mapped, the indexer lanes (mapped whole, outside a block's price) and the staging windows mapped.
+    fn stored_lane_hold(&self) -> Option<(u64, usize, usize)> {
+        Self::stored_lane_hold(self)
+    }
+
+    fn hold_store_lanes(
+        &mut self,
+        slots: usize,
+        quiet: bool,
+        extent: usize,
+        next_id: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, EngineError> {
+        Self::hold_store_lanes(self, slots, quiet, extent, next_id)
+    }
+
+    fn drop_store_lanes(&mut self) -> Result<(), EngineError> {
+        Self::drop_store_lanes(self)
+    }
+
     fn one_budget_state_mapped(&self) -> u64 {
         self.pages_mapped_bytes()
             + self.lanes_mapped_bytes()

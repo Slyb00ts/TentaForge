@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::PtxKernel;
+use tenta_backend_nvidia::emitter::kernels::bf16_gemm::f32_to_bf16_bits;
 use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::{
     ActivationBlocks, PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference,
     gemma4_geglu_f32, gemma4_head_prep_f32, gemma4_norm_f32, gemma4_per_layer_inputs_f32,
@@ -178,11 +179,12 @@ fn assert_floats(what: &str, got: &[f32], want: &[f32]) {
     );
 }
 
-/// The three activation forms a row kernel writes.
-const FORMS: [ActivationBlocks; 3] = [
+/// The four activation forms a row kernel writes.
+const FORMS: [ActivationBlocks; 4] = [
     ActivationBlocks::Q8,
     ActivationBlocks::Mxfp4,
     ActivationBlocks::F32,
+    ActivationBlocks::Bf16,
 ];
 
 /// **What a row kernel wrote in `form` is the form of `values`** (`m` rows of `w`): the oracle's `Q8` blocks, the device
@@ -201,6 +203,13 @@ fn assert_form(
     match form {
         ActivationBlocks::Q8 => assert_blocks(what, codes, records, values, m, w),
         ActivationBlocks::F32 => assert_floats(what, &read_floats(codes, w * m), values),
+        ActivationBlocks::Bf16 => {
+            let want: Vec<u8> = values
+                .iter()
+                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            assert_eq!(read_bytes(codes, w * m * 2), want, "{what}: BF16 rows");
+        }
         ActivationBlocks::Mxfp4 => {
             let (_module, quantize) = bench
                 .load(mxfp4_quantize::mxfp4_quantize_f32(bench.target).expect("the quantiser"));

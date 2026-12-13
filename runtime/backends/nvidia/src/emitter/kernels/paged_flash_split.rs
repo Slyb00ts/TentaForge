@@ -2828,7 +2828,7 @@ pub fn paged_flash_combine_quantize_f32(
     )
 }
 
-/// Builds `paged_flash_combine_{q8,mx,out}_f32_d{head_dim}_win`: [`paged_flash_combine_windowed_f32`] whose output
+/// Builds `paged_flash_combine_{q8,mx,out,bf16}_f32_d{head_dim}_win`: [`paged_flash_combine_windowed_f32`] whose output
 /// row is written in `blocks`' form for the output product, by the row kernels' own instructions
 /// ([`super::gemma4_kernels::emit_activation`]): a warp of the combine holds one 32-value block of a head, and the
 /// combined values are exactly the `f32`s the plain kernel stores, so the chain combine -> quantise is one launch with
@@ -4090,6 +4090,21 @@ mod tests {
             135_266_304
         );
         assert_eq!(prompt_tile_all_heads_bytes(8, 512, 128, half), 68_157_440);
+        for d in [256, PAGED_FLASH_WIDE_HEAD] {
+            let bf16_combine = paged_flash_combine_blocks_windowed_f32(
+                Target::Sm121a,
+                d,
+                single,
+                ActivationBlocks::Bf16,
+            )
+            .expect("bf16 combine builds");
+            assert_eq!(
+                bf16_combine.descriptor.name,
+                format!("paged_flash_combine_bf16_f32_d{d}_win")
+            );
+            assert!(bf16_combine.image.text().contains("cvt.rn.bf16.f32"));
+            assert!(bf16_combine.image.text().contains("st.global.b16"));
+        }
     }
 
     /// The SHA-256 of the PTX text of every split attention kernel without a selection for `target`, in a fixed order:
@@ -4269,9 +4284,9 @@ mod tests {
         assert_eq!(
             [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
             [
-                "1e124afc5d239c89e1fe20cd86a86a8c14d0266b693d026dfcb0b167b774bc69",
-                "1e124afc5d239c89e1fe20cd86a86a8c14d0266b693d026dfcb0b167b774bc69",
-                "62a5d64ae00f1513f72ae0644509f718f2cf8bfe83275dda27e9ffb4ac464e9a",
+                "54113602cf644a1fbe37d0bdd2dca5ad6c8f7f4c287786ea62dfe8a40ed2e6ba",
+                "54113602cf644a1fbe37d0bdd2dca5ad6c8f7f4c287786ea62dfe8a40ed2e6ba",
+                "e75cf438986c0aa8ce9e0415a59a502e4b4e5ce058896f5303f2cf181ccfb7c1",
             ]
             .map(str::to_owned)
         );
@@ -7754,7 +7769,7 @@ mod flash_order {
     #[ignore = "opens card 0"]
     #[allow(clippy::too_many_lines)]
     fn the_combine_writing_activation_blocks_equals_the_combine_and_its_quantiser() {
-        use crate::emitter::kernels::{mxfp4_quantize, q4_0_gemm};
+        use crate::emitter::kernels::{bf16_gemm, mxfp4_quantize, q4_0_gemm};
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
         let mut keep = Vec::new();
@@ -7767,6 +7782,7 @@ mod flash_order {
                 load(mxfp4_quantize::mxfp4_quantize_f32(t)),
             ),
             (ActivationBlocks::Q8, load(q4_0_gemm::q4_0_quantize_f32(t))),
+            (ActivationBlocks::Bf16, load(bf16_gemm::round_rows_bf16(t))),
         ];
         let up = |bytes: &[u8]| {
             let b = card.alloc(bytes.len().max(16)).expect("alloc");
@@ -7873,29 +7889,47 @@ mod flash_order {
                             (m as usize * code_bytes, m as usize * block_bytes);
                         let (codes_a, blocks_a) =
                             (up(&vec![0x5a; code_len]), up(&vec![0x5a; block_len]));
-                        let config = match blocks {
-                            ActivationBlocks::Mxfp4 => {
-                                mxfp4_quantize::launch_config(width as u32, m).expect("launch")
+                        match blocks {
+                            ActivationBlocks::Bf16 => {
+                                let pairs = m * width as u32 / 2;
+                                let config = bf16_gemm::round_rows_launch_config(pairs)
+                                    .expect("round launch");
+                                quantiser
+                                    .launch(
+                                        config.grid,
+                                        config.block,
+                                        0,
+                                        &[Arg::Ptr(&out), Arg::Ptr(&codes_a), Arg::U32(pairs)],
+                                        None,
+                                    )
+                                    .expect("round");
                             }
                             _ => {
-                                q4_0_gemm::quantize_launch_config(width as u32, m).expect("launch")
+                                let config = match blocks {
+                                    ActivationBlocks::Mxfp4 => {
+                                        mxfp4_quantize::launch_config(width as u32, m)
+                                            .expect("launch")
+                                    }
+                                    _ => q4_0_gemm::quantize_launch_config(width as u32, m)
+                                        .expect("launch"),
+                                };
+                                quantiser
+                                    .launch(
+                                        config.grid,
+                                        config.block,
+                                        0,
+                                        &[
+                                            Arg::Ptr(&out),
+                                            Arg::Ptr(&codes_a),
+                                            Arg::Ptr(&blocks_a),
+                                            Arg::U32(width as u32),
+                                            Arg::U32(m),
+                                        ],
+                                        None,
+                                    )
+                                    .expect("quantiser");
                             }
-                        };
-                        quantiser
-                            .launch(
-                                config.grid,
-                                config.block,
-                                0,
-                                &[
-                                    Arg::Ptr(&out),
-                                    Arg::Ptr(&codes_a),
-                                    Arg::Ptr(&blocks_a),
-                                    Arg::U32(width as u32),
-                                    Arg::U32(m),
-                                ],
-                                None,
-                            )
-                            .expect("quantiser");
+                        }
                         card.synchronize().expect("sync");
                         let fused = load(paged_flash_combine_blocks_windowed_f32(
                             t,

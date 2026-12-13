@@ -8,9 +8,7 @@
 
 /// **How many entries past a row's last mapped block NVIDIA's attention reads in a block table** (the bound
 /// `tenta_cache::BlockTable::SLACK_ENTRIES` holds every backend to): none. Every kernel that walks a row clamps the
-/// position to the row's last before it loads the entry: `decode_attention` (attention.rs, the `selp` of a position past
-/// `len` to the stream's own), `decode_attention_wide` (attention.rs, `min` to the last position), `prompt_attention`
-/// (attention.rs, its prefetch clamped to `lmax - 1`), `paged_flash_prompt` (paged_flash.rs, `min(pos, kmax - 1)` before
+/// position to the row's last before it loads the entry: `paged_flash_prompt` (paged_flash.rs, `min(pos, kmax - 1)` before
 /// the entry), `paged_flash_decode` (paged_flash_decode.rs, the same) and `paged_flash_split` (paged_flash_split.rs, the
 /// hoisted entries `min(block, (kmax - 1) >> 4)`); the drafter reads its own ring, never the table.
 pub const TABLE_ENTRIES_READ_PAST: usize = 0;

@@ -227,6 +227,15 @@ impl KvTable {
         }
     }
 
+    /// [`BlockTable::store_extent`]: one past the highest store slot a row holds (a grid card holds none).
+    #[must_use]
+    pub fn store_extent(&self) -> usize {
+        match self {
+            Self::Whole(table) => table.store_extent(),
+            Self::Sliced { .. } => 0,
+        }
+    }
+
     /// The store's slots that hold a spilled block now (a landed write-through copy's slot is free room,
     /// [`BlockTable::store_free`]).
     pub fn store_held(&self) -> usize {

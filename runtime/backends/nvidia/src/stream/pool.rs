@@ -487,10 +487,15 @@ impl NvidiaStreamEngine {
     /// **The bytes the indexer lanes hold mapped** (whole from the start under the one budget, [`lane_arena`]): held by
     /// the account beside the blocks, outside a block's price, so counted with the state's records.
     pub(crate) fn lanes_mapped_bytes(&self) -> u64 {
-        self.lane_maps
+        let mapped: u64 = self
+            .lane_maps
             .iter()
             .map(|lane| lane.mapped_bytes() as u64)
-            .sum()
+            .sum();
+        // the store's part is the pool's stored hold (`tenta_pool_runtime::StoredHold`), never a record of the state
+        mapped.saturating_sub(self.lane_store.as_ref().map_or(0, |store| {
+            ((store.mapped_end - store.card_end) * self.lane_maps.len()) as u64
+        }))
     }
 
     /// The bytes the pool arenas hold mapped now.
@@ -657,7 +662,372 @@ impl NvidiaStreamEngine {
             (slots, self.pool_block_size(), lane, 0),
             (0, crate::engine::staged_reads::StagedParts::Whole),
             self.ledger.as_ref(),
-        )
+        )?;
+        self.lay_lanes_over_the_store(total_blocks)
+    }
+
+    /// **Lays every QSA layer's indexer lane over every block id** (the card's blocks, then the store's slots; ADR-0069
+    /// amendment of 2026-12-13): a reservation of whole granules, each granule its own map, the card's part mapped now as
+    /// before and the store's part mapped by the pool's stored hold ([`Self::hold_store_lanes`]). Nothing under a plain
+    /// allocation (outside the one budget): the lanes stay the card's alone and a stored lane is read where it lies.
+    ///
+    /// # Errors
+    /// The reservation or the card part's map refused, or the reach word's allocation.
+    fn lay_lanes_over_the_store(&mut self, total_blocks: usize) -> R<()> {
+        if self.lane_maps.is_empty() {
+            return Ok(());
+        }
+        let lane = usize::try_from(self.shape.index_lane_bytes()).map_err(fail)?;
+        let granule = usize::try_from(self.growable_granule_bytes())
+            .map_err(fail)?
+            .max(1);
+        let resident = self.limits.pool_blocks;
+        let card_end = (resident.max(1) * lane).next_multiple_of(granule);
+        let reserved = (total_blocks * lane)
+            .next_multiple_of(granule)
+            .max(card_end);
+        let mut laid = Vec::with_capacity(self.lane_maps.len());
+        for _ in &self.lane_maps {
+            let mut arena = self
+                ._card
+                .reserve_growable(reserved, granule)
+                .map_err(fail)?;
+            arena.map(0, card_end).map_err(fail)?;
+            laid.push(arena);
+        }
+        let mut lanes = laid.iter();
+        for layer in &mut self.layers {
+            if let super::StreamMixer::Qsa(qsa) = &mut layer.mixer {
+                qsa.index_keys = lanes
+                    .next()
+                    .ok_or_else(|| EngineError("a QSA layer past the lanes".into()))?
+                    .buffer();
+            }
+        }
+        // the lanes laid at the build go (their maps given back to the account) and the new ones are charged
+        self.lane_maps = laid;
+        if let Some(account) = &self.ledger {
+            for arena in &mut self.lane_maps {
+                arena.attach_account(Arc::clone(account)).map_err(fail)?;
+            }
+        }
+        let first = u32::try_from(resident).map_err(fail)?;
+        let card = tenta_pool_runtime::StoredLanes::new(
+            u32::try_from(2 * self.shape.engine.attention_layers()).map_err(fail)?,
+            u32::try_from(self.lane_maps.len()).map_err(fail)?,
+            first,
+            lane as u64,
+        );
+        // the slots past the card's blocks inside its last granule are mapped already: a copy writes their lanes too
+        card.set_mapped(u32::try_from((card_end / lane).saturating_sub(resident)).map_err(fail)?);
+        let reach_word = crate::engine::zeros(&self._card, 4)?;
+        reach_word
+            .view(0, 4)
+            .map_err(fail)?
+            .write_on(&first.to_le_bytes(), &self.stream)
+            .map_err(fail)?;
+        self.transfer.hold_stored_lanes(Some(card.clone()));
+        self.lane_store = Some(LaneStore {
+            lanes: card,
+            landing: tenta_pool_runtime::LaneLanding::default(),
+            card_end,
+            mapped_end: card_end,
+            reserved,
+            granule,
+            reach_word,
+            reach_written: first,
+            refused_at: None,
+        });
+        Ok(())
+    }
+
+    /// **The card bytes one stored block keeps** (every QSA layer's lane), the store slots one granule of them maps, and
+    /// the store slots the card's own map covers already (its last granule past the card's blocks, the origin the
+    /// granules are counted from); `None` without the lanes laid over the store.
+    pub(crate) fn stored_lane_hold(&self) -> Option<(u64, usize, usize)> {
+        let store = self.lane_store.as_ref()?;
+        let lane = store.lanes.part_bytes();
+        Some((
+            lane * self.lane_maps.len() as u64,
+            usize::try_from(store.granule as u64 / lane.max(1)).ok()?,
+            (store.card_end / usize::try_from(lane.max(1)).ok()?)
+                .saturating_sub(store.lanes.resident() as usize),
+        ))
+    }
+
+    /// **Settles the landing in flight** (`tenta_pool_runtime::stored_lanes`): the card's jobs are advanced first, so a
+    /// fence the copy queue completed is read now and not only at the next spill's advance; with `wait` a landing still
+    /// pending is waited for. Done, the map it was planned over has landed; ended moving nothing, nothing more did.
+    ///
+    /// # Errors
+    /// A landing waited for that did not end.
+    fn settle_landing(&mut self, wait: bool) -> R<()> {
+        let Some(id) = self
+            .lane_store
+            .as_ref()
+            .and_then(|store| store.landing.in_flight())
+        else {
+            return Ok(());
+        };
+        let key = tenta_pool_runtime::JobKey::Engine(id);
+        let resolve = crate::engine::pool_device::resolve_of(&*self);
+        let progress = self
+            .transfer
+            .with_queue(&self.stream, &resolve, |jobs, mut queue| {
+                jobs.advance(&mut queue, tenta_pool_runtime::BatchAt::Elsewhere);
+                let mut progress = jobs.job(key);
+                if wait
+                    && progress
+                        .is_some_and(|job| job.state == tenta_pool_runtime::JobState::Pending)
+                {
+                    progress = jobs.wait(
+                        &mut queue,
+                        key,
+                        std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    );
+                }
+                if progress.is_some_and(|job| job.state != tenta_pool_runtime::JobState::Pending) {
+                    jobs.retire(&mut queue, key);
+                }
+                progress
+            });
+        let store = self
+            .lane_store
+            .as_mut()
+            .ok_or_else(|| EngineError("the lanes went".into()))?;
+        match progress.map(|job| job.state) {
+            Some(tenta_pool_runtime::JobState::Pending) if wait => {
+                return Err(EngineError("the stored lanes' landing did not end".into()));
+            }
+            Some(tenta_pool_runtime::JobState::Pending) => {}
+            Some(tenta_pool_runtime::JobState::Done) => store.landing.finish(&store.lanes),
+            _ => store.landing.cancel(&store.lanes),
+        }
+        Ok(())
+    }
+
+    /// **Waits for the landing in flight** before a synchronous copy into a slot it covers
+    /// (`StoredLanes::landing_covers`): the landing could otherwise land a slot's old host bytes over the copy's card
+    /// lane.
+    ///
+    /// # Errors
+    /// As [`Self::settle_landing`].
+    pub(crate) fn wait_stored_landing(&mut self) -> R<()> {
+        self.settle_landing(true)
+    }
+
+    /// **Maps the lanes of the store's first `slots` slots on the card** (the pool's stored hold, its map slots: none
+    /// while a seat writes its prompt, none past what the budget leaves beside the promised records) and **lands the
+    /// lanes the store held** (`extent`, one past its highest held slot) as a job of the card's one job table
+    /// (`tenta_pool_runtime::stored_lanes`'s rule), numbered by `next_id`; the reach the kernels read rises over the
+    /// landed slots once that job is done. `quiet` (the store holds nothing and no copy is in flight) waits for a landing
+    /// in flight and gives back what is mapped past `slots`. A granule the card or the budget refuses is left to the
+    /// link: what is mapped stays; a refusal of another kind gives back what this call mapped. Answers the bytes the
+    /// store's slots hold mapped in every lane past the card's own granules (the hold's `backed`).
+    ///
+    /// # Errors
+    /// A driver refusal other than the budget's or the card's room, the landing's enqueue or wait, or the reach word's
+    /// write.
+    pub(crate) fn hold_store_lanes(
+        &mut self,
+        slots: usize,
+        quiet: bool,
+        extent: usize,
+        next_id: &mut dyn FnMut() -> u64,
+    ) -> R<u64> {
+        if self.lane_store.is_none() {
+            return Ok(0);
+        }
+        self.settle_landing(quiet)?;
+        let Some(store) = self.lane_store.as_mut() else {
+            return Ok(0);
+        };
+        let lane = store.lanes.part_bytes() as usize;
+        let resident = store.lanes.resident() as usize;
+        let want = ((resident + slots) * lane)
+            .next_multiple_of(store.granule)
+            .clamp(store.card_end, store.reserved);
+        let entry_end = store.mapped_end;
+        let mut failed = None;
+        while store.mapped_end < want {
+            let at = store.mapped_end;
+            let mut refused = None;
+            for index in 0..self.lane_maps.len() {
+                if let Err(error) = self.lane_maps[index].map(at, store.granule) {
+                    let _ = self.lane_maps[index].take_budget_shortfall();
+                    refused = Some((index, error));
+                    break;
+                }
+            }
+            if let Some((index, error)) = refused {
+                for done in &mut self.lane_maps[..index] {
+                    done.unmap(at, store.granule).map_err(fail)?;
+                }
+                if error.is_budget_short() || error.is_out_of_memory() {
+                    // named once an offset: the room road asks again at every pass while the budget is short
+                    if store.refused_at != Some(at) {
+                        store.refused_at = Some(at);
+                        eprintln!(
+                            "tenta-backend-nvidia store_lanes refused at={at} want={want} budget_short={} out_of_memory={} \
+                         cut=\"the rest of the store's lanes is read over the link\"",
+                            error.is_budget_short(),
+                            error.is_out_of_memory()
+                        );
+                    }
+                    break;
+                }
+                failed = Some(fail(error));
+                break;
+            }
+            store.mapped_end += store.granule;
+        }
+        if let Some(error) = failed {
+            // what this call mapped goes back, so the hold's backed bytes noted last stay what is mapped
+            if store.mapped_end > entry_end {
+                for arena in &mut self.lane_maps {
+                    arena
+                        .unmap(entry_end, store.mapped_end - entry_end)
+                        .map_err(fail)?;
+                }
+                store.mapped_end = entry_end;
+            }
+            return Err(error);
+        }
+        let slots_of =
+            |end: usize| u32::try_from((end / lane).saturating_sub(resident)).map_err(fail);
+        // a copy into a slot below the map writes the card's lane too from here on (`StoredLanes::card_part`)
+        store.lanes.set_mapped(slots_of(store.mapped_end)?);
+        if quiet && store.landing.in_flight().is_none() && want < store.mapped_end {
+            // no row names a slot and no copy writes one: the map falls first, then the reach, then the lanes past it go
+            let kept = slots_of(want)?;
+            store.lanes.set_mapped(kept);
+            store.landing.cut(kept);
+            let reach = store.landing.reach(store.lanes.resident());
+            Self::write_reach(store, &self.stream, reach)?;
+            for arena in &mut self.lane_maps {
+                arena.unmap(want, store.mapped_end - want).map_err(fail)?;
+            }
+            store.mapped_end = want;
+        }
+        // the lanes the store held when the map was made are landed by one job behind every copy queued before it
+        let mapped = store.lanes.mapped();
+        let held = u32::try_from(extent).map_err(fail)?;
+        if slots > 0
+            && let Some((from, to)) = store.landing.next(mapped, held)
+        {
+            let id = next_id();
+            let lanes = store.lanes.clone();
+            let resolve = crate::engine::pool_device::resolve_of(&*self);
+            let first = lanes.resident();
+            let part = lanes.part_bytes();
+            self.transfer
+                .with_queue(&self.stream, &resolve, |jobs, mut queue| {
+                    use tenta_pool_runtime::CopyQueue as _;
+                    use tenta_pool_runtime::device::Resolve as _;
+                    let most = queue.copy_bytes_most().min(
+                        queue
+                            .max_batch_bytes(
+                                tenta_pool_runtime::transfer::CopyDirection::In,
+                                tenta_pool_runtime::BatchAt::Elsewhere,
+                            )
+                            .unwrap_or(u64::MAX),
+                    );
+                    let copies = lanes.landing_copies((from, to), most, |arena, slot, count| {
+                        resolve
+                            .pieces(
+                                tenta_pool_runtime::place::ArenaId(arena),
+                                first + slot,
+                                count,
+                            )
+                            .first()
+                            .map_or(1, |&(_, bytes)| {
+                                u32::try_from(bytes / part.max(1)).unwrap_or(1)
+                            })
+                    });
+                    queue.after_compute()?;
+                    jobs.enqueue(
+                        &mut queue,
+                        tenta_pool_runtime::BatchAt::Elsewhere,
+                        tenta_pool_runtime::JobKey::Engine(id),
+                        Some(tenta_pool_runtime::transfer::CopyDirection::In),
+                        copies,
+                        Vec::new(),
+                    )
+                })
+                .map_err(|error| EngineError(format!("the stored lanes' landing: {error:?}")))?;
+            let store = self
+                .lane_store
+                .as_mut()
+                .ok_or_else(|| EngineError("the lanes went".into()))?;
+            store.landing.start(&store.lanes, id, mapped, (from, to));
+        }
+        let store = self
+            .lane_store
+            .as_mut()
+            .ok_or_else(|| EngineError("the lanes went".into()))?;
+        let reach = store.landing.reach(store.lanes.resident());
+        Self::write_reach(store, &self.stream, reach)?;
+        Ok(((store.mapped_end - store.card_end) * self.lane_maps.len()) as u64)
+    }
+
+    /// **Gives the store's lanes on the card up** (a disk tier opened below the store): the kernels read every stored
+    /// lane where it lies, no copy lands on the card, a landing in flight is cancelled (what it submitted drains on the
+    /// card's one queue before any later copy), and the store's part is unmapped once the card's copies are done.
+    ///
+    /// # Errors
+    /// The reach word's write, the card's wait, or a driver refusal of the unmap.
+    pub(crate) fn drop_store_lanes(&mut self) -> R<()> {
+        let Some(mut store) = self.lane_store.take() else {
+            return Ok(());
+        };
+        store.lanes.set_mapped(0);
+        self.transfer.hold_stored_lanes(None);
+        if let Some(id) = store.landing.in_flight() {
+            // a landing's copies already submitted still write the lanes: they end before the unmap
+            let resolve = crate::engine::pool_device::resolve_of(&*self);
+            let key = tenta_pool_runtime::JobKey::Engine(id);
+            let progress = self
+                .transfer
+                .with_queue(&self.stream, &resolve, |jobs, mut queue| {
+                    jobs.cancel(key);
+                    let progress = jobs.wait(
+                        &mut queue,
+                        key,
+                        std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    );
+                    jobs.retire(&mut queue, key);
+                    progress
+                });
+            if progress
+                .is_none_or(|progress| progress.state == tenta_pool_runtime::JobState::Pending)
+            {
+                return Err(EngineError("the stored lanes' landing did not end".into()));
+            }
+            store.landing.cancel(&store.lanes);
+        }
+        let resident = store.lanes.resident();
+        Self::write_reach(&mut store, &self.stream, resident)?;
+        for arena in &mut self.lane_maps {
+            arena
+                .unmap(store.card_end, store.mapped_end - store.card_end)
+                .map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    /// The reach the kernels read, written where it changed (the word on the compute stream, behind every pass queued
+    /// there).
+    fn write_reach(store: &mut LaneStore, stream: &crate::driver::Stream, reach: u32) -> R<()> {
+        if reach != store.reach_written {
+            store
+                .reach_word
+                .view(0, 4)
+                .map_err(fail)?
+                .write_on(&reach.to_le_bytes(), stream)
+                .map_err(fail)?;
+            store.reach_written = reach;
+        }
+        Ok(())
     }
 
     /// The QSA layers' key and value pools, in layer order.
@@ -670,6 +1040,30 @@ impl NvidiaStreamEngine {
             })
             .collect()
     }
+}
+
+/// **The host store's indexer lanes on the card** (ADR-0069 amendment of 2026-12-13, [`tenta_pool_runtime::stored_lanes`]):
+/// every lane arena is reserved over every block id, its card part mapped at `card_end` and its store part up to
+/// `mapped_end` (whole granules, each its own map), and the kernels read a stored lane on the card below the reach word.
+pub(crate) struct LaneStore {
+    /// The stored lanes as every copy reads them: their arenas and the slots mapped.
+    pub lanes: tenta_pool_runtime::StoredLanes,
+    /// The landing of the lanes stored before their map: the slots landed (the reach) and the job in flight.
+    pub landing: tenta_pool_runtime::LaneLanding,
+    /// The bytes of every lane the card's blocks map (whole granules).
+    pub card_end: usize,
+    /// The bytes of every lane mapped from its start: the card's part and the store's.
+    pub mapped_end: usize,
+    /// The bytes every lane reserves (every block id's lane).
+    pub reserved: usize,
+    /// The card's granule.
+    pub granule: usize,
+    /// The reach the kernels read (one `u32` on the card).
+    pub reach_word: DeviceBuffer,
+    /// The reach written in the word last.
+    pub reach_written: u32,
+    /// The offset whose map the budget or the card refused last (named once on stderr).
+    pub refused_at: Option<usize>,
 }
 
 /// **The stream engine as the shared pool manager's device's engine** (ADR-0069): its arenas are every QSA layer's keys
@@ -760,6 +1154,14 @@ impl PoolEngine for NvidiaStreamEngine {
 
     fn streams_a_store(&self) -> bool {
         self.kv.streams()
+    }
+
+    fn stored_lanes(&self) -> Option<&tenta_pool_runtime::StoredLanes> {
+        self.lane_store.as_ref().map(|store| &store.lanes)
+    }
+
+    fn wait_stored_landing(&mut self) -> Result<(), EngineError> {
+        Self::wait_stored_landing(self)
     }
 
     fn store_chunk(&self, index: usize) -> Option<&PinnedBuffer> {

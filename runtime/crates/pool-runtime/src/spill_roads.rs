@@ -272,7 +272,8 @@ impl SeatPool {
         let Some(extents) = self.extents else {
             return free;
         };
-        let spare = crate::budget_free(account).saturating_sub(wanted);
+        // the stored blocks' card parts are records of `P` beside the seats' (ADR-0069 amendment of 2026-12-13)
+        let spare = crate::budget_free(account).saturating_sub(self.with_stored_hold(wanted));
         let backable = extents.backed + self.extents_a_spare_backs(account, spare);
         free + extents
             .limit(backable)
@@ -1302,7 +1303,9 @@ impl SeatPool {
             let account = device.arena().account();
             let (_, high) = pool.free_marks(account, device.constants(), shadow);
             // (the promises' side is each seat's own figure, `fill_keeps`, read at its plan)
-            let base = high.saturating_add(pool.blocks_a_record_cut_frees(account, records));
+            let base = high.saturating_add(
+                pool.blocks_a_record_cut_frees(account, pool.with_stored_hold(records)),
+            );
             let mut seats = pool.kv_use.least_recent_first(usize::MAX);
             seats.reverse();
             seats.retain(|&seat| pool.granted.get(seat).is_some_and(|granted| *granted > 0));

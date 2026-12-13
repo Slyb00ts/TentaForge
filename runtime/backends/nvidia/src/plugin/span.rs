@@ -1685,6 +1685,35 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn stored_lane_hold(&self) -> Option<(u64, usize, usize)> {
+        match self {
+            Self::Stream(engine) => StepEngine::stored_lane_hold(&**engine),
+            _ => None,
+        }
+    }
+
+    fn hold_store_lanes(
+        &mut self,
+        slots: usize,
+        quiet: bool,
+        extent: usize,
+        next_id: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, EngineError> {
+        match self {
+            Self::Stream(engine) => {
+                StepEngine::hold_store_lanes(&mut **engine, slots, quiet, extent, next_id)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn drop_store_lanes(&mut self) -> Result<(), EngineError> {
+        match self {
+            Self::Stream(engine) => StepEngine::drop_store_lanes(&mut **engine),
+            _ => Ok(()),
+        }
+    }
+
     fn pass_scratch_mapped(&self) -> u64 {
         match self {
             Self::Dense(engine) => StepEngine::pass_scratch_mapped(&**engine),

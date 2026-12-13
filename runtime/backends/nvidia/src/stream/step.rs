@@ -1780,7 +1780,13 @@ impl NvidiaStreamEngine {
                 .ok_or("a staged QSA layer without its lanes")?,
             None => self.kv.lane_in_place(at).unwrap_or((0, u32::MAX)),
         };
-        let select_words = self.index(qsa, s, piece, ik, lanes)?;
+        // a store read in place keeps its lanes on the card below the reach word (`pool::LaneStore`); a staged pass reads
+        // its window's lanes
+        let reach = match (staged, &self.lane_store) {
+            (None, Some(store)) if lanes.1 != u32::MAX => store.reach_word.address(),
+            _ => 0,
+        };
+        let select_words = self.index(qsa, s, piece, ik, (lanes.0, lanes.1, reach))?;
         PassAttention {
             runs: None,
             stream: &self.stream,
@@ -1823,7 +1829,8 @@ impl NvidiaStreamEngine {
     /// and each row's selection in `select`, whose words a row it answers. At every length: below 2,051 positions every
     /// block is selected, so the attention is the dense one's, and a row's selection is its own alone or in a batch.
     /// A block of the host store is scored from its slot's lane, read in place or staged (`(lanes_tier, tier_from)`: the
-    /// lanes' base an entry at or past `tier_from` reads its slot over), the pool's bits.
+    /// lanes' base an entry at or past `tier_from` reads its slot over, `lane_reach` the word below which a stored entry
+    /// reads its lane on the card at its own id, zero none), the pool's bits.
     #[allow(clippy::too_many_lines)]
     fn index(
         &self,
@@ -1831,7 +1838,7 @@ impl NvidiaStreamEngine {
         s: &PassShape,
         piece: &Piece,
         ik: &DeviceBuffer,
-        (lanes_tier, tier_from): (u64, u32),
+        (lanes_tier, tier_from, lane_reach): (u64, u32, u64),
     ) -> R<u32> {
         let b = &self.buffers;
         let st = Some(&self.stream);
@@ -1957,6 +1964,7 @@ impl NvidiaStreamEngine {
                         Arg::U32(score_stride),
                         Arg::U64(lanes_tier),
                         Arg::U32(tier_from),
+                        Arg::U64(lane_reach),
                     ],
                     st,
                 )?;
@@ -1977,6 +1985,7 @@ impl NvidiaStreamEngine {
                         Arg::U32(score_stride),
                         Arg::U64(lanes_tier),
                         Arg::U32(tier_from),
+                        Arg::U64(lane_reach),
                     ],
                     st,
                 )?;

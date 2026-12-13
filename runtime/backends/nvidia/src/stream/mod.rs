@@ -1270,6 +1270,9 @@ pub struct NvidiaStreamEngine {
     /// **Every QSA layer's indexer lane under the one budget**, mapped whole at the build for every block of the pool and
     /// charged to the card's account with the pools (records of `P`, `pool::lane_arena`); empty outside it.
     pub(crate) lane_maps: Vec<crate::driver::GrowableBuffer>,
+    /// **The host store's indexer lanes on the card** (`pool::LaneStore`, ADR-0069 amendment of 2026-12-13): `None`
+    /// until a store is enabled under the one budget, and again once a disk tier opens below it.
+    pub(crate) lane_store: Option<pool::LaneStore>,
     /// The pool blocks mapped in every arena from block zero (the one budget's frontier).
     pub(crate) pool_frontier: usize,
     /// The card's transfer jobs the pool device lends the shared spill roads (a spill into the host store is a job on it).
@@ -1671,6 +1674,7 @@ impl NvidiaStreamEngine {
                 }),
                 pool_maps: kv_maps,
                 lane_maps,
+                lane_store: None,
                 pool_frontier: 0,
                 transfer,
                 kv: crate::engine::kv_stream::KvStreamSide::default(),
