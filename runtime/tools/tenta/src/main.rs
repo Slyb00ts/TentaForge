@@ -622,6 +622,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      nvidia-tp-overlap-probe  a tensor group's prompt passes by rows: each layer
                        kind's products and exchanges, and a shadow of the down product and an
                        exchange alone and at once, one line a pass and rank (diagnostic)
+                     nvidia-drafter-trace  Gemma 4's DFlash drafter: a prompt capture's largest
+                       tap and its values past half precision, and every draft's position,
+                       anchor and proposals (diagnostic)
                      CPU:
                      stage-times  the hybrid engine prints each pass's host time per stage (the
                        products by kind, attention, convolution, delta rule, norms, residuals,

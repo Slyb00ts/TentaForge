@@ -21,6 +21,7 @@ static ENCODE_TRACE: AtomicBool = AtomicBool::new(false);
 static WHISPER_TIMING: AtomicBool = AtomicBool::new(false);
 static COPY_CLOCK: AtomicBool = AtomicBool::new(false);
 static TP_OVERLAP_PROBE: AtomicBool = AtomicBool::new(false);
+static DRAFTER_TRACE: AtomicBool = AtomicBool::new(false);
 static SKIP_KERNELS: OnceLock<Vec<String>> = OnceLock::new();
 static TP_FAULT: OnceLock<(usize, u32)> = OnceLock::new();
 
@@ -156,6 +157,21 @@ pub fn tp_overlap_probe() {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn tp_overlap_probe_on() -> bool {
     TP_OVERLAP_PROBE.load(Ordering::Relaxed)
+}
+
+/// **Traces Gemma 4's DFlash drafter** on stderr: for each prompt pass that captures its six taps in half precision,
+/// each tap's largest magnitude and how many of its values lie past half precision's 65,504 or are not numbers
+/// (`tenta drafter_taps ...`), read back from the `f32` residual before it is halved; and for each draft pass every
+/// seat's position, anchor and proposals (`tenta drafter_draft ...`), so a round's acceptance is the next draft's position
+/// less this one's, less one. Diagnostic, never a gate figure: the tap lines wait for their pass.
+pub fn drafter_trace() {
+    DRAFTER_TRACE.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`drafter_trace`] was asked.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn drafter_trace_on() -> bool {
+    DRAFTER_TRACE.load(Ordering::Relaxed)
 }
 
 /// **A tensor graph's run launches none of the named kernel kinds** (`Name+Name`, the plan's kernel names): what the

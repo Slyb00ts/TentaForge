@@ -821,7 +821,9 @@ impl TensorGroup<Engine> {
         let rows: Arc<[StepRow]> = rows.into();
         let picks = self.together(move |rank| rank.step_picks(&rows))?;
         let bases = self.pick_bases();
-        Ok(join_picks(&picks, &bases, count))
+        Ok(crate::emitter::kernels::greedy_pick::join_picks(
+            &picks, &bases, count,
+        ))
     }
 
     /// The first column of each rank's block of the vocabulary.
@@ -1047,7 +1049,11 @@ impl TensorGroup<Engine> {
     /// A fenced group, or a rank's refusal.
     pub fn greedy_picks(&mut self, rows: usize) -> R<Vec<[u32; 4]>> {
         let picks = self.together(move |rank| rank.greedy_picks(rows))?;
-        Ok(join_picks(&picks, &self.pick_bases(), rows))
+        Ok(crate::emitter::kernels::greedy_pick::join_picks(
+            &picks,
+            &self.pick_bases(),
+            rows,
+        ))
     }
 
     /// **The sampled pick of each listed row of the last step** (ABI 45 group 42), `(row, parameters)` each, rows
@@ -1966,39 +1972,6 @@ pub(crate) struct MeasuredPeerLink {
     pub(crate) bytes_per_second: u64,
 }
 
-/// **The picks of a split vocabulary joined**: `picks[rank][row]` is rank `rank`'s pick of its own columns of the
-/// row (token counted from the rank's first column, `u32::MAX` when it held no equal to its largest), `bases[rank]`
-/// that first column. The value is the fold `v > best` over the ranks in order from negative infinity, the token the
-/// first rank's (so the lowest index among equals) that holds the value, the candidates the sum; a row nobody
-/// holds a number in answers `u32::MAX`. The pick rule of the whole row, bit for bit.
-fn join_picks(picks: &[Vec<[u32; 4]>], bases: &[u32], rows: usize) -> Vec<[u32; 4]> {
-    (0..rows)
-        .map(|row| {
-            let mut best = f32::NEG_INFINITY;
-            let mut best_bits = f32::NEG_INFINITY.to_bits();
-            let mut candidates = 0u32;
-            for rank in picks {
-                let [token, count, bits, _] = rank[row];
-                candidates += count;
-                let value = f32::from_bits(bits);
-                if token != u32::MAX && value > best {
-                    best = value;
-                    best_bits = bits;
-                }
-            }
-            let token = picks
-                .iter()
-                .zip(bases)
-                .find_map(|(rank, base)| {
-                    let [token, _, bits, _] = rank[row];
-                    (token != u32::MAX && f32::from_bits(bits) == best).then(|| base + token)
-                })
-                .unwrap_or(u32::MAX);
-            [token, candidates, best_bits, 0]
-        })
-        .collect()
-}
-
 /// **Every rank's engine shape of a group of `ranks`**, from the whole model's shape alone (the plan the load cuts).
 ///
 /// # Errors
@@ -2104,7 +2077,7 @@ mod tests {
                 })
                 .collect();
             let bases: Vec<u32> = edges[..edges.len() - 1].iter().map(|e| *e as u32).collect();
-            let joined = join_picks(&parts, &bases, 1)[0];
+            let joined = crate::emitter::kernels::greedy_pick::join_picks(&parts, &bases, 1)[0];
             let whole = GreedyPickRepr::of_row(&row);
             assert_eq!(
                 joined,

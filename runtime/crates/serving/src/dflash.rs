@@ -64,12 +64,13 @@ const VERIFY_SEATS: usize = tenta_execution_artifact::DSPINE_VERIFY_SEATS;
 /// seat's 16 only, so the table road's price gate holds a lone seat whose drafts do not pay (ADR-0006 amendment of
 /// 2026-12-07). The GB10's (`sm121a`, NVIDIA's `Target::key`;
 /// `evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-draft-width-20261213.md`): five rows a run beside four live requests
-/// (four clients 41.0 -> 42.3 t/s, eight level); two and three keep the adaptive length, whose wide drafts a maths
-/// request keeps, and five to eight too: a fixed five there let the clients finish apart and lost eight clients
-/// 65 -> 62 t/s.
+/// (four clients 41.0 -> 42.3 t/s, eight level) and sixteen beside two, every proposal the block holds
+/// (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fifteen-a-seat-20261213.md`: two clients 30.0/30.6 -> 31.2/31.2 t/s);
+/// three keeps the adaptive length, and five to eight too: a fixed five there let the clients finish apart and lost
+/// eight clients 65 -> 62 t/s, and sixteen at eight seats takes two verify calls a round (42 against 67 t/s).
 pub const GEMMA4_DFLASH_BLOCK_VERIFY_ROWS: [(&str, [usize; VERIFY_SEATS]); 2] = [
     ("rdna4", [16, 0, 0, 0, 0, 0, 0, 0]),
-    ("sm121a", [16, 0, 0, 5, 0, 0, 0, 0]),
+    ("sm121a", [16, 16, 0, 5, 0, 0, 0, 0]),
 ];
 
 /// **The Gemma 4 DFlash verify row of the card whose target is `target`** ([`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`]): its own

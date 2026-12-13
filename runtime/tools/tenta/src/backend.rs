@@ -1110,6 +1110,7 @@ pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Resu
                 "nvidia-encode-trace" => tenta_backend_nvidia::diagnostics::encode_trace(),
                 "nvidia-whisper-timing" => tenta_backend_nvidia::diagnostics::whisper_timing(),
                 "nvidia-copy-clock" => tenta_backend_nvidia::diagnostics::copy_clock(),
+                "nvidia-drafter-trace" => tenta_backend_nvidia::diagnostics::drafter_trace(),
                 "nvidia-tp-overlap-probe" => tenta_backend_nvidia::diagnostics::tp_overlap_probe(),
                 "nvidia-skip-kernels" => {
                     let list = list.text(known.name).unwrap_or_default();
@@ -8884,7 +8885,7 @@ mod pass_rules_tests {
         }
         let gb10 = dflash_block_verify_rows(Backend::Nvidia, &kinds, Some((12, 1)))
             .expect("the GB10's row");
-        assert_eq!(gb10, [16, 0, 0, 5, 0, 0, 0, 0]);
+        assert_eq!(gb10, [16, 16, 0, 5, 0, 0, 0, 0]);
         assert_ne!(gb10, amd);
         assert!(
             serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)

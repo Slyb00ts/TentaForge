@@ -85,6 +85,9 @@ pub(crate) const GEMMA4_STAGED_PASS_REFUSED: &str = "a Gemma 4 pass over a seat 
 
 /// The most rows a launch of the per-layer projection's matrix-vector product or of the head carries.
 const ROWS_A_LAUNCH: u32 = 8;
+/// **The rows a window of the head starts at a multiple of** ([`Gemma4Part::head_rows`]): the `Q6_K` table's interleave
+/// groups (`gemma4_head`'s 32 rows), a whole number of the `Q8_0` copy's 16-row tiles and of every product's row tiles.
+pub(super) const HEAD_WINDOW_ALIGN: u32 = 32;
 
 /// The `f16` elements of the 16-byte piece a layer's place and the pool's pitch are whole multiples of: the key/value
 /// write copies 32-bit words and the attention reads its keys and values in 16-byte pieces from the pools' bases.
@@ -935,112 +938,134 @@ impl Gemma4Part {
         Ok(())
     }
 
-    /// **The tied head's logits of `m` rows** (`x`) into `logits`: the rows normed by `norm` under `eps`, then the word
-    /// table's product in the encoding the release holds (`Q6_K`, affine or `BF16`): the pass's head and Gemma 4's drafter's.
+    /// **The tied head's logits of `m` rows** (`x`), a window of `window` words of the vocabulary at a time (the last
+    /// one what is left): the rows normed by `norm` under `eps` (and quantised) once, then for each window the word
+    /// table's product in the encoding the release holds (`Q6_K`, affine, `BF16` or its load-time `Q8_0` copy) into the
+    /// first `m` rows of `words` of `logits`, and `each(from, words)` before the next window takes them. A window
+    /// starts at a whole number of every table's row groups ([`HEAD_WINDOW_ALIGN`]: the `Q6_K` interleave's 32 rows,
+    /// the copy's 16-row tiles), its weights the view of the table's rows from its first, and every product computes
+    /// an output from its input row and its weight row alone: a window's logits are the whole head's columns, bit for
+    /// bit. The pass's head is one window of the whole vocabulary; Gemma 4's drafter reads the head once for every
+    /// proposal row of a draft, a window at a time, and picks each window before the next.
     pub(super) fn head_rows(
         &self,
         (x, norm, eps): (Arg<'_>, Arg<'_>, f32),
-        logits: &DeviceBuffer,
+        (logits, window): (&DeviceBuffer, u32),
         m: u32,
         stream: &Stream,
+        mut each: impl FnMut(u32, u32) -> R<()>,
     ) -> R<()> {
         let (k, b) = (&self.kernels, &self.buffers);
         let (hidden, vocabulary) = (self.shape.hidden, self.shape.vocabulary);
-        let table = match &self.word_table {
-            WordTable::Q6K(table) => table,
+        if window == 0 || (window < vocabulary && !window.is_multiple_of(HEAD_WINDOW_ALIGN)) {
+            return Err(EngineError(format!(
+                "a head window of {window} words (a multiple of {HEAD_WINDOW_ALIGN})"
+            )));
+        }
+        let windows = || {
+            (0..vocabulary)
+                .step_by(window as usize)
+                .map(move |from| (from, (vocabulary - from).min(window)))
+        };
+        let norm_into = |function: &Function, outputs: &[Arg<'_>]| {
+            let mut args = vec![x, norm];
+            args.extend_from_slice(outputs);
+            args.extend([Arg::U32(hidden), f(eps)]);
+            launch(
+                function,
+                gemma4_kernels::row_launch_config(hidden, m).ok_or("the output norm's launch")?,
+                &args,
+                stream,
+            )
+        };
+        match &self.word_table {
             WordTable::Affine(matrix) => {
                 // the output norm's rows quantised as every product's input, then the table's affine product
-                launch(
-                    &k.norm,
-                    gemma4_kernels::row_launch_config(hidden, m)
-                        .ok_or("the output norm's launch")?,
-                    &[
-                        x,
-                        norm,
-                        Arg::Ptr(&b.codes),
-                        Arg::Ptr(&b.records),
-                        Arg::U32(hidden),
-                        f(eps),
-                    ],
-                    stream,
-                )?;
-                return self.product(matrix, logits, Span::whole(m), stream);
+                norm_into(&k.norm, &[Arg::Ptr(&b.codes), Arg::Ptr(&b.records)])?;
+                for (from, words) in windows() {
+                    self.product_window(matrix, logits, m, (from, words), stream)?;
+                    each(from, words)?;
+                }
             }
             WordTable::Bf16(table) => {
                 // the output norm's `f32` rows (into the update's rows, free past the last layer), then the table's
-                // `BF16` product: the rows rounded to `BF16` as it loads them
-                launch(
-                    &k.head_norm,
-                    gemma4_kernels::row_launch_config(hidden, m)
-                        .ok_or("the output norm's launch")?,
-                    &[
-                        x,
-                        norm,
-                        Arg::Ptr(&b.update),
-                        Arg::Ptr(&b.records),
-                        Arg::U32(hidden),
-                        f(eps),
-                    ],
-                    stream,
-                )?;
-                // the head's load-time `Q8_0` copy where the plan asked it (role 26's head scope)
+                // `BF16` product (the rows rounded to `BF16` as it loads them), or its load-time `Q8_0` copy's where the
+                // plan asked it (role 26's head scope) over the rows quantised once
+                norm_into(&k.head_norm, &[Arg::Ptr(&b.update), Arg::Ptr(&b.records)])?;
                 if let Some(copy) = &self.head_copy {
-                    return self.product_from(copy, &b.update, logits, Span::whole(m), stream);
+                    let quantised =
+                        self.copy_quantise(copy.k, &b.update, Span::whole(m), stream)?;
+                    for (from, words) in windows() {
+                        self.copy_window(copy, &quantised, logits, m, (from, words), stream)?;
+                        each(from, words)?;
+                    }
+                    return Ok(());
                 }
-                return launch(
-                    k.head.first().ok_or("the BF16 head not loaded")?,
-                    bf16_gemm::launch_config(hidden, vocabulary, m)
-                        .map_err(|refusal| EngineError(format!("the head: {refusal:?}")))?,
-                    &[
-                        Arg::Ptr(table),
-                        Arg::Ptr(&b.update),
-                        Arg::Ptr(logits),
-                        Arg::U32(hidden),
-                        Arg::U32(vocabulary),
-                        Arg::U32(m),
-                    ],
-                    stream,
-                );
+                for (from, words) in windows() {
+                    let rows = view(
+                        table,
+                        from as usize * hidden as usize * 2,
+                        words as usize * hidden as usize * 2,
+                    )?;
+                    launch(
+                        k.head.first().ok_or("the BF16 head not loaded")?,
+                        bf16_gemm::launch_config(hidden, words, m)
+                            .map_err(|refusal| EngineError(format!("the head: {refusal:?}")))?,
+                        &[
+                            Arg::View(&rows),
+                            Arg::Ptr(&b.update),
+                            Arg::Ptr(logits),
+                            Arg::U32(hidden),
+                            Arg::U32(words),
+                            Arg::U32(m),
+                        ],
+                        stream,
+                    )?;
+                    each(from, words)?;
+                }
             }
-        };
-        launch(
-            &k.head_norm,
-            gemma4_kernels::row_launch_config(hidden, m).ok_or("the output norm's launch")?,
-            &[
-                x,
-                norm,
-                Arg::Ptr(&b.head_codes),
-                Arg::Ptr(&b.head_scales),
-                Arg::Ptr(&b.head_sums),
-                Arg::U32(hidden),
-                f(eps),
-            ],
-            stream,
-        )?;
-        for from in (0..m).step_by(ROWS_A_LAUNCH as usize) {
-            let count = (m - from).min(ROWS_A_LAUNCH);
-            let (codes, scales, sums, logits) = (
-                rows_view(&b.head_codes, hidden, from, count)?,
-                rows_view(&b.head_scales, hidden / 256 * 4, from, count)?,
-                rows_view(&b.head_sums, hidden / 16 * 4, from, count)?,
-                rows_view(logits, vocabulary * 4, from, count)?,
-            );
-            launch(
-                &k.head[count as usize - 1],
-                gemma4_head::head_launch_config(hidden, vocabulary, count, count)
-                    .ok_or("the head's launch")?,
-                &[
-                    Arg::Ptr(table),
-                    Arg::View(&codes),
-                    Arg::View(&scales),
-                    Arg::View(&sums),
-                    Arg::View(&logits),
-                    Arg::U32(hidden),
-                    Arg::U32(vocabulary),
-                    Arg::U32(count),
-                ],
-                stream,
-            )?;
+            WordTable::Q6K(table) => {
+                norm_into(
+                    &k.head_norm,
+                    &[
+                        Arg::Ptr(&b.head_codes),
+                        Arg::Ptr(&b.head_scales),
+                        Arg::Ptr(&b.head_sums),
+                    ],
+                )?;
+                for (from, words) in windows() {
+                    let rows = view_from(
+                        table,
+                        gemma4_head::interleaved_bytes(from as usize, hidden as usize),
+                    )?;
+                    for at in (0..m).step_by(ROWS_A_LAUNCH as usize) {
+                        let count = (m - at).min(ROWS_A_LAUNCH);
+                        let (codes, scales, sums, logits) = (
+                            rows_view(&b.head_codes, hidden, at, count)?,
+                            rows_view(&b.head_scales, hidden / 256 * 4, at, count)?,
+                            rows_view(&b.head_sums, hidden / 16 * 4, at, count)?,
+                            rows_view(logits, words * 4, at, count)?,
+                        );
+                        launch(
+                            &k.head[count as usize - 1],
+                            gemma4_head::head_launch_config(hidden, words, count, count)
+                                .ok_or("the head's launch")?,
+                            &[
+                                Arg::View(&rows),
+                                Arg::View(&codes),
+                                Arg::View(&scales),
+                                Arg::View(&sums),
+                                Arg::View(&logits),
+                                Arg::U32(hidden),
+                                Arg::U32(words),
+                                Arg::U32(count),
+                            ],
+                            stream,
+                        )?;
+                    }
+                    each(from, words)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1163,30 +1188,40 @@ impl Gemma4Part {
         )
     }
 
-    /// **A load-time `Q8_0` copy's product** (plan role 26) of the `f32` rows `span` of `x` into the same rows of `out`:
-    /// the rows quantised to `Q8_0` blocks into the step's `f16` queries' bytes (`query_half`, free while the products
-    /// before the head preparation, the output product after the attention and the head run: the codes first, the
-    /// scales past them), then the products of [`CopyKernels`] in the slices of [`k_slices::k_slices`] (the matrix's,
-    /// never the pass's), a decode pass's planes in the step's records (an `f32` program's quantised blocks, free
-    /// outside its feed-forward).
+    /// **The product of a `BF16` matrix's load-time `Q8_0` copy** (plan role 26's `weight-copy`) by the `f32` rows `span`
+    /// of `x` into the same rows of `out`: the rows quantised by [`Self::copy_quantise`], then [`Self::copy_window`] of
+    /// every output row of the matrix.
     fn copy_product(
         &self,
-        (codes, scales): (&DeviceBuffer, &DeviceBuffer),
-        matrix: &Gemma4Matrix,
+        copy: &Gemma4Matrix,
         x: &DeviceBuffer,
         out: &DeviceBuffer,
         span: Span,
         stream: &Stream,
     ) -> R<()> {
+        let quantised = self.copy_quantise(copy.k, x, span, stream)?;
+        let at = span.from as usize * copy.n as usize * 4;
+        self.copy_launch(copy, &quantised, (out, at), span.m, (0, copy.n), stream)
+    }
+
+    /// **The `f32` rows `span` of `x` (of `k` values) quantised to `Q8_0` blocks** for a copy's products, into the
+    /// step's `f16` queries' bytes (`query_half`, free while the products before the head preparation, the output
+    /// product after the attention and the head run: the codes first, the scales past them); their two views.
+    fn copy_quantise(
+        &self,
+        k: u32,
+        x: &DeviceBuffer,
+        span: Span,
+        stream: &Stream,
+    ) -> R<[DeviceView<'_>; 2]> {
         let kernels = self
             .kernels
             .copy
             .as_ref()
             .ok_or("a Q8_0 copy of a program without its products")?;
         let b = &self.buffers;
-        let (k, n, m) = (matrix.k, matrix.n, span.m);
+        let m = span.m;
         let rows = rows_view(x, k * 4, span.from, m)?;
-        let into = rows_view(out, n * 4, span.from, m)?;
         let code_bytes = u64::from(k) * u64::from(m);
         let scale_at = code_bytes.next_multiple_of(256);
         let scale_bytes = u64::from(k / 32) * u64::from(m) * 4;
@@ -1207,14 +1242,66 @@ impl Gemma4Part {
             ],
             stream,
         )?;
+        Ok([x_codes, x_scales])
+    }
+
+    /// **The copy's output rows `[from, from + words)` of `m` quantised rows** into the first `m` rows of `words` of
+    /// `out`, by the products of [`CopyKernels`] in the slices of [`k_slices::k_slices`] of the whole matrix (never the
+    /// window's or the pass's): the rows' views of the copy's 16-row tiles and its scales, every output the whole
+    /// product's.
+    fn copy_window(
+        &self,
+        copy: &Gemma4Matrix,
+        quantised: &[DeviceView<'_>; 2],
+        out: &DeviceBuffer,
+        m: u32,
+        window: (u32, u32),
+        stream: &Stream,
+    ) -> R<()> {
+        self.copy_launch(copy, quantised, (out, 0), m, window, stream)
+    }
+
+    /// [`copy_launches`] of the copy's output rows `[from, from + words)` into `out` from byte `at`.
+    fn copy_launch(
+        &self,
+        copy: &Gemma4Matrix,
+        [x_codes, x_scales]: &[DeviceView<'_>; 2],
+        (out, at): (&DeviceBuffer, usize),
+        m: u32,
+        (from, words): (u32, u32),
+        stream: &Stream,
+    ) -> R<()> {
+        let kernels = self
+            .kernels
+            .copy
+            .as_ref()
+            .ok_or("a Q8_0 copy of a program without its products")?;
+        let MatrixWeights::Q8Copy { codes, scales } = &copy.weights else {
+            return Err("a copy's product of another matrix".into());
+        };
+        let (k, n) = (copy.k, copy.n);
+        if !from.is_multiple_of(16) || from + words > n {
+            return Err(EngineError(format!(
+                "rows {from} + {words} of a copy of {n} rows"
+            )));
+        }
+        let (code_row, scale_row) = (k as usize, (k / 32 * 2) as usize);
+        let codes = view(codes, from as usize * code_row, words as usize * code_row)?;
+        let scales = view(
+            scales,
+            from as usize * scale_row,
+            words as usize * scale_row,
+        )?;
+        let into = view(out, at, m as usize * words as usize * 4)?;
         copy_launches(
             kernels,
             self.kernels.target,
-            (codes, scales),
-            (&x_codes, &x_scales),
+            (&codes, &scales),
+            (x_codes, x_scales),
             &into,
-            &b.records,
-            (k, n, m),
+            &self.buffers.records,
+            (k, words, m),
+            k_slices::k_slices(self.kernels.target, k, n),
             stream,
         )
     }
@@ -1233,8 +1320,12 @@ impl Gemma4Part {
         let m = span.m;
         // a `Q4_0` matrix's nibbles and scales, or an affine one's codes and group words, and the builds' code width
         let (weights, scales, bits) = match &matrix.weights {
-            MatrixWeights::Q4_0 { nibbles, scales } => (nibbles, scales, 0),
-            MatrixWeights::Affine { codes, pairs, bits } => (codes, pairs, *bits),
+            MatrixWeights::Q4_0 { nibbles, scales } => {
+                (view_from(nibbles, 0)?, view_from(scales, 0)?, 0)
+            }
+            MatrixWeights::Affine { codes, pairs, bits } => {
+                (view_from(codes, 0)?, view_from(pairs, 0)?, *bits)
+            }
             MatrixWeights::Mxfp4 { .. } if span.from == 0 => {
                 return self.mxfp4_product(
                     matrix,
@@ -1250,18 +1341,66 @@ impl Gemma4Part {
             MatrixWeights::Bf16(weights) => {
                 return self.bf16_product(weights, matrix, x, out, span, stream);
             }
-            MatrixWeights::Q8Copy { codes, scales } => {
-                return self.copy_product((codes, scales), matrix, x, out, span, stream);
+            MatrixWeights::Q8Copy { .. } => {
+                return self.copy_product(matrix, x, out, span, stream);
             }
             MatrixWeights::Nvfp4 { .. } => {
                 return Err("an NVFP4 product outside the feed-forward".into());
             }
         };
+        self.packed_product(
+            (&weights, &scales, bits),
+            (matrix.k, matrix.n),
+            out,
+            span,
+            stream,
+        )
+    }
+
+    /// **The affine word table's output rows `[from, from + words)`** of the step's quantised rows `0..m` into the
+    /// first `m` rows of `words` of `out`: [`Self::packed_product`] of the views of those rows (an affine matrix's rows
+    /// lie in order, `k * bits / 8` code bytes and a group word a 64 columns each), every output the whole product's.
+    fn product_window(
+        &self,
+        matrix: &Gemma4Matrix,
+        out: &DeviceBuffer,
+        m: u32,
+        (from, words): (u32, u32),
+        stream: &Stream,
+    ) -> R<()> {
+        let MatrixWeights::Affine { codes, pairs, bits } = &matrix.weights else {
+            return Err("a window of a word table that is not affine".into());
+        };
+        let k = matrix.k as usize;
+        let (code_row, pair_row) = (k * *bits as usize / 8, k / 64 * 4);
+        let codes = view(codes, from as usize * code_row, words as usize * code_row)?;
+        let pairs = view(pairs, from as usize * pair_row, words as usize * pair_row)?;
+        self.packed_product(
+            (&codes, &pairs, *bits),
+            (matrix.k, words),
+            out,
+            Span::whole(m),
+            stream,
+        )
+    }
+
+    /// **A `Q4_0` or affine product** (code width `bits`, zero for `Q4_0`) of `n` weight rows of `k` (`weights` and
+    /// `scales`) by the quantised rows `span` of the step's codes into the same rows of `out` (`n` outputs a row).
+    fn packed_product(
+        &self,
+        (weights, scales, bits): (&DeviceView<'_>, &DeviceView<'_>, u32),
+        (k, n): (u32, u32),
+        out: &DeviceBuffer,
+        span: Span,
+        stream: &Stream,
+    ) -> R<()> {
+        let b = &self.buffers;
+        let m = span.m;
         let target = self.kernels.target;
         let tiling = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
-            super::q40_decode_tiling(target, matrix.k, matrix.n, m)
+            super::q40_decode_tiling(target, k, n, m)
         } else {
-            Some(super::q40_tiling(target, matrix.n, span.pass))
+            Some(super::q40_tiling(target, n, span.pass))
         };
         let (function, config) = if let Some(tiling) = tiling {
             (
@@ -1272,16 +1411,16 @@ impl Gemma4Part {
                     .find(|(loaded, _)| *loaded == (bits, tiling.0, tiling.1))
                     .ok_or("a tiling the program did not load")?
                     .1,
-                kquant_gemm::product_launch_config(matrix.k, matrix.n, m, tiling.0, tiling.1).ok(),
+                kquant_gemm::product_launch_config(k, n, m, tiling.0, tiling.1).ok(),
             )
         } else {
-            let (width, rows) = q4_0_gemm::gemv_shape(target, matrix.k, m);
+            let (width, rows) = q4_0_gemm::gemv_shape(target, k, m);
             (
                 self.kernels
                     .gemv
                     .get(&(bits, m, width, rows))
                     .ok_or("a matrix-vector product the program did not load")?,
-                q4_0_gemm::gemv_launch_config(target, matrix.k, matrix.n, m, m, width, rows),
+                q4_0_gemm::gemv_launch_config(target, k, n, m, m, width, rows),
             )
         };
         let config = config.ok_or("a product's launch")?;
@@ -1289,13 +1428,13 @@ impl Gemma4Part {
             function,
             config,
             &[
-                Arg::Ptr(weights),
-                Arg::Ptr(scales),
-                Arg::View(&rows_view(&b.codes, matrix.k, span.from, m)?),
-                Arg::View(&rows_view(&b.records, matrix.k / 4, span.from, m)?),
-                Arg::View(&rows_view(out, matrix.n * 4, span.from, m)?),
-                Arg::U32(matrix.k),
-                Arg::U32(matrix.n),
+                Arg::View(weights),
+                Arg::View(scales),
+                Arg::View(&rows_view(&b.codes, k, span.from, m)?),
+                Arg::View(&rows_view(&b.records, k / 4, span.from, m)?),
+                Arg::View(&rows_view(out, n * 4, span.from, m)?),
+                Arg::U32(k),
+                Arg::U32(n),
                 Arg::U32(m),
             ],
             stream,
@@ -1551,23 +1690,25 @@ impl<'a> LaneRows<'a> {
 /// past [`crate::stream::SLICED_DECODE_ROWS`] rows the tile, else the decode product where [`k_slices::k_slices`] does not
 /// cut the contraction and the sliced product with its planes summed in order where it does: every choice a function of the
 /// matrix's shape and the row count alone, and every one a row's own bits
-/// (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`).
+/// (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`). `codes` and `scales` are `n` of the matrix's rows
+/// (all of them, or a window of the head from a whole tile) and `slices` the whole matrix's [`k_slices::k_slices`]: a
+/// window's outputs are the whole matrix's columns, bit for bit (the same test).
 #[allow(clippy::too_many_arguments)]
 fn copy_launches(
     kernels: &CopyKernels,
     target: Target,
-    (codes, scales): (&DeviceBuffer, &DeviceBuffer),
+    (codes, scales): (&DeviceView<'_>, &DeviceView<'_>),
     (x_codes, x_scales): (&DeviceView<'_>, &DeviceView<'_>),
     into: &DeviceView<'_>,
     records: &DeviceBuffer,
     (k, n, m): (u32, u32, u32),
+    slices: u32,
     stream: &Stream,
 ) -> R<()> {
-    let slices = k_slices::k_slices(target, k, n);
     let operands = |out| {
         vec![
-            Arg::Ptr(codes),
-            Arg::Ptr(scales),
+            Arg::View(codes),
+            Arg::View(scales),
             Arg::View(x_codes),
             Arg::View(x_scales),
             out,
@@ -3004,9 +3145,10 @@ impl DenseEngine {
                 Arg::Ptr(&gemma.output_norm),
                 gemma.epsilon,
             ),
-            &io.logits,
+            (&io.logits, gemma.shape.vocabulary),
             rows.m,
             stream,
+            |_, _| Ok(()),
         )?;
         Ok(())
     }
@@ -4668,6 +4810,139 @@ impl Gemma4LaneBuffers {
 mod tests {
     use super::*;
 
+    /// **Gemma 4's drafter's picks a window at a time are the whole row's** (`Gemma4Part::head_rows`, the draft pass's
+    /// windows): the card's pick kernel over each window of a logits row, joined in order (`greedy_pick::join_picks`),
+    /// answers the kernel's pick of the whole row and the rule's (`greedy_pick_reference`, `GreedyPickRepr::of_row`'s),
+    /// on rows of noise and on a tie across two windows (the lower index), the two zeros across windows, NaN beside
+    /// numbers, a row of nothing but NaN (the no-token pick) and a row of negative infinity.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_head_windows_picks_joined_are_the_whole_rows() {
+        let card = crate::driver::Driver::load()
+            .expect("driver")
+            .open(0)
+            .expect("card 0");
+        let t = target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let pick = load_kernel(
+            &card,
+            e(greedy_pick::greedy_pick_f32(t)).expect("built"),
+            &mut keep,
+        )
+        .expect("loaded");
+        let stream = card
+            .create_stream(crate::driver::StreamKind::blocking())
+            .expect("a stream");
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const WIDTH: usize = 262_144;
+        let (nan, ninf) = (f32::NAN, f32::NEG_INFINITY);
+        let mut rows: Vec<Vec<f32>> = (0..12)
+            .map(|_| {
+                (0..WIDTH)
+                    .map(|_| (noise() % 2001) as f32 * 0.01 - 10.0)
+                    .collect()
+            })
+            .collect();
+        let tie: usize = 3 * 8192 + 5;
+        rows.push(
+            (0..WIDTH)
+                .map(|i| {
+                    if i == tie || i == tie + 8192 {
+                        99.0
+                    } else {
+                        1.0
+                    }
+                })
+                .collect(),
+        );
+        rows.push(
+            (0..WIDTH)
+                .map(|i| {
+                    if i == 8191 {
+                        -0.0
+                    } else if i < 8192 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        );
+        rows.push(
+            (0..WIDTH)
+                .map(|i| if i % 5 == 0 { nan } else { (i % 977) as f32 })
+                .collect(),
+        );
+        rows.push(vec![nan; WIDTH]);
+        rows.push(vec![ninf; WIDTH]);
+        let m = rows.len();
+        let picks_of = |values: &[f32], width: usize| -> Vec<[u32; 4]> {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let logits = card.alloc(bytes.len()).expect("alloc");
+            logits.write(&bytes).expect("write");
+            let out = card.alloc(m * 16).expect("alloc");
+            let config = greedy_pick::launch_config(m as u32).expect("a launch");
+            pick.launch(
+                config.grid,
+                config.block,
+                0,
+                &[Arg::Ptr(&logits), Arg::Ptr(&out), Arg::U32(width as u32)],
+                Some(&stream),
+            )
+            .expect("launched");
+            stream.synchronize().expect("ran");
+            let mut records = vec![0_u8; m * 16];
+            out.read(&mut records).expect("read");
+            records
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|r| {
+                    std::array::from_fn(|w| {
+                        u32::from_le_bytes([r[4 * w], r[4 * w + 1], r[4 * w + 2], r[4 * w + 3]])
+                    })
+                })
+                .collect()
+        };
+        let whole = picks_of(&rows.concat(), WIDTH);
+        for window in [8192_usize, 32_768] {
+            let bases: Vec<u32> = (0..WIDTH).step_by(window).map(|from| from as u32).collect();
+            let parts: Vec<Vec<[u32; 4]>> = bases
+                .iter()
+                .map(|&from| {
+                    let from = from as usize;
+                    let values: Vec<f32> = rows
+                        .iter()
+                        .flat_map(|row| row[from..from + window].iter().copied())
+                        .collect();
+                    picks_of(&values, window)
+                })
+                .collect();
+            let joined = greedy_pick::join_picks(&parts, &bases, m);
+            for (row, (joined, whole)) in rows.iter().zip(joined.iter().zip(&whole)) {
+                let (token, candidates, bits) = greedy_pick::greedy_pick_reference(row);
+                assert_eq!(
+                    *joined, *whole,
+                    "windows of {window}: the joined pick is not the whole row's"
+                );
+                assert_eq!(
+                    *joined,
+                    [token, candidates, bits, 0],
+                    "windows of {window}: not the rule's pick"
+                );
+            }
+        }
+        assert_eq!(whole[12][0], tie as u32);
+        assert_eq!((whole[13][0], whole[13][2]), (8191, (-0.0_f32).to_bits()));
+        assert_eq!(whole[15][0], u32::MAX);
+    }
+
     /// **A copied matrix's product is a row's own bits alone and in every row count** (plan role 26 over the layers' scope,
     /// `--decode-precision q8-copy`; CLAUDE.md's batch invariance): [`copy_launches`] takes the decode or the sliced product
     /// with its planes summed in order for 1 to [`crate::stream::SLICED_DECODE_ROWS`] rows and the tile past them, and every
@@ -4748,8 +5023,9 @@ mod tests {
             let x_codes = card.alloc((MOST * k) as usize).expect("codes");
             let x_scales = card.alloc((MOST * k / 32 * 4) as usize).expect("scales");
             let out = card.alloc((MOST * n * 4) as usize).expect("out");
-            // the rows `from..from + m` through the copy's quantiser and products; their outputs' bytes
-            let run = |from: u32, m: u32| {
+            // the rows `from..from + m` through the copy's quantiser and products of the matrix's rows `[at, at +
+            // words)` (a window of the head's, or all of them); their outputs' bytes
+            let run_window = |from: u32, m: u32, (at, words): (u32, u32)| {
                 out.fill(0x5a).unwrap();
                 let rows = rows_view(&x, k * 4, from, m).unwrap();
                 let (codes_view, scales_view) = (
@@ -4769,21 +5045,28 @@ mod tests {
                     &stream,
                 )
                 .unwrap();
-                let into = view(&out, 0, (m * n * 4) as usize).unwrap();
+                let into = view(&out, 0, (m * words * 4) as usize).unwrap();
+                let (code_row, scale_row) = (k as usize, (k / 32 * 2) as usize);
                 copy_launches(
                     &kernels,
                     t,
-                    (&codes, &scales),
+                    (
+                        &view(&codes, at as usize * code_row, words as usize * code_row).unwrap(),
+                        &view(&scales, at as usize * scale_row, words as usize * scale_row)
+                            .unwrap(),
+                    ),
                     (&codes_view, &scales_view),
                     &into,
                     &records,
-                    (k, n, m),
+                    (k, words, m),
+                    slices,
                     &stream,
                 )
                 .unwrap();
                 stream.synchronize().unwrap();
-                read(&out, (m * n * 4) as usize)
+                read(&out, (m * words * 4) as usize)
             };
+            let run = |from: u32, m: u32| run_window(from, m, (0, n));
             let alone: Vec<Vec<u8>> = (0..MOST).map(|row| run(row, 1)).collect();
             for m in (2..=crate::stream::SLICED_DECODE_ROWS).chain([9, 64, MOST]) {
                 let batch = run(0, m);
@@ -4795,8 +5078,24 @@ mod tests {
                     );
                 }
             }
+            // a window of the matrix's rows (Gemma 4's drafter's head, `Gemma4Part::head_rows`) from a whole tile, at
+            // the whole matrix's slices: its outputs are the whole product's columns, bit for bit, at every row count
+            for m in [1, 3, 8, 9, 64, MOST] {
+                let whole = run(0, m);
+                for (at, words) in [(0, 1024), (n / 2, 512), (n - 2048, 2048), (16, 32)] {
+                    let window = run_window(0, m, (at, words));
+                    for row in 0..m as usize {
+                        let (w, o) = (row * (words * 4) as usize, row * (n * 4) as usize);
+                        assert!(
+                            window[w..w + (words * 4) as usize]
+                                == whole[o + (at * 4) as usize..o + ((at + words) * 4) as usize],
+                            "k {k} n {n}: row {row} of {m}, the window of rows {at} + {words}, is not the whole's columns"
+                        );
+                    }
+                }
+            }
             eprintln!(
-                "copy {k} x {n} ({slices} slices): rows of 1 to 8, 9, 64 and 129 their own bits"
+                "copy {k} x {n} ({slices} slices): rows of 1 to 8, 9, 64 and 129 their own bits, windows the whole's columns"
             );
         }
     }

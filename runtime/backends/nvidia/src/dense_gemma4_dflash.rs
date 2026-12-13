@@ -85,24 +85,33 @@ use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_
 /// 170 ms against a plain step of 121, and the round gate stepped plain. A draft's proposals are the only thing that reads
 /// them: the target's bits never do.
 const SMALL_PRODUCT_ROWS: u32 = 64;
-/// **The proposal rows the head's logits hold at once** where no selector reads every row's logits behind the head (Gemma
-/// 4's drafter): the head runs over the proposals a piece at a time and each piece's rows are picked before the next, so
-/// its logits take 16 rows of the vocabulary (16.8 MB at Gemma 4's 262,144 words) where every proposal row's took 125.8
-/// MB (eight requests of fifteen rows), the one-card 31B's default start short of room for its drafter by 618 MB
-/// (2026-12-11). A whole number of the head's own launches (`ROWS_A_LAUNCH`), so every launch carries the rows it carried
-/// over the whole pass, and a row's pick is its own: the same picks, bit for bit.
-const HEAD_PIECE_ROWS: usize = 16;
-const _: () = assert!(HEAD_PIECE_ROWS.is_multiple_of(super::ROWS_A_LAUNCH as usize));
+/// **The vocabulary words a window of Gemma 4's drafter's head takes** (`Gemma4Part::head_rows`): the head runs over every
+/// proposal row of a draft at once, a window of the vocabulary at a time, and each window's rows are picked before the
+/// next window takes the logits; the host joins the windows' picks in order (`greedy_pick::join_picks`, the whole row's
+/// pick bit for bit). So the head's weights are read once a draft, where pieces of 16 proposal rows read the 1.4 GB `Q8_0`
+/// head copy once a piece (eight pieces, 85 ms of a 233 ms round at eight requests of fifteen proposals on the GB10,
+/// 2026-12-13), and the logits take every proposal row at 8,192 words (3.9 MB) where 16 rows of the vocabulary took 16.8
+/// MB. A whole number of every table's row groups (`HEAD_WINDOW_ALIGN`), and a window's logits are the whole head's
+/// columns, bit for bit (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`).
+const HEAD_WINDOW_WORDS: u32 = 8192;
+const _: () = assert!(HEAD_WINDOW_WORDS.is_multiple_of(super::HEAD_WINDOW_ALIGN));
 
-/// **The proposal rows the head's logits buffer holds** for `shape`: every proposal row of a draft pass where a DFlash 2
-/// selector reads them all behind the head, else [`HEAD_PIECE_ROWS`].
-fn head_logit_rows(shape: &DFlashShape) -> usize {
+/// **The head's logits buffer of `shape`**, `(rows, words)`: every proposal row of a draft pass, at the whole vocabulary
+/// where a DFlash 2 selector reads them all behind the head, else at a window of [`HEAD_WINDOW_WORDS`].
+fn head_logits(shape: &DFlashShape) -> (usize, usize) {
     let proposals = DRAFT_REQUESTS * shape.block_size.saturating_sub(1);
+    let vocabulary = shape.vocabulary as usize;
     if shape.selector.is_some() {
-        proposals
+        (proposals, vocabulary)
     } else {
-        HEAD_PIECE_ROWS.min(proposals)
+        (proposals, vocabulary.min(HEAD_WINDOW_WORDS as usize))
     }
+}
+
+/// **The head's pick records of `shape`**: a proposal row's for each window of the vocabulary.
+fn head_pick_bytes(shape: &DFlashShape) -> usize {
+    let (rows, words) = head_logits(shape);
+    rows * (shape.vocabulary as usize).div_ceil(words.max(1)) * PICK_RECORD_BYTES
 }
 /// **The prompt passes whose appends wait for the drafter's next use at most** (module doc): a slot each, its six taps in half
 /// precision, its positions and its append items (66 MB a slot at Gemma 4 31B's 1,024-row prompt pass). Eight hold a prompt
@@ -207,8 +216,8 @@ pub fn gemma4_drafter_buffer_sizes(
     // the head's logits and picks
     if head {
         sizes.extend([
-            (head_logit_rows(shape) * shape.vocabulary as usize * 4) as u64,
-            (DRAFT_REQUESTS * (block - 1) * PICK_RECORD_BYTES) as u64,
+            (head_logits(shape).0 * head_logits(shape).1 * 4) as u64,
+            head_pick_bytes(shape) as u64,
         ]);
     }
     // a DFlash 2 drafter's convolutions (the coefficients and the convolved rows) and selector (its projected rows and
@@ -728,8 +737,8 @@ impl Gemma4Drafter {
             items: alloc(ITEMS_BYTES)?,
             head: if rank == 0 {
                 Some(HeadWork {
-                    logits: alloc(head_logit_rows(shape) * shape.vocabulary as usize * 4)?,
-                    picks: alloc(DRAFT_REQUESTS * (block - 1) * PICK_RECORD_BYTES)?,
+                    logits: alloc(head_logits(shape).0 * head_logits(shape).1 * 4)?,
+                    picks: alloc(head_pick_bytes(shape))?,
                 })
             } else {
                 None
@@ -1553,6 +1562,9 @@ impl Gemma4Drafter {
             .capture
             .view(index * self.capture_rows * d * 2, words as usize * 2)
             .map_err(fail)?;
+        if crate::diagnostics::drafter_trace_on() {
+            trace_taps(stream, x, ordinal, rows, words)?;
+        }
         self.to_half(stream, Arg::Ptr(x), Arg::View(&to), words)
     }
 
@@ -3255,56 +3267,70 @@ impl super::super::DenseEngine {
             return Ok(vec![Vec::new(); requests]);
         };
         // the proposal rows of every block side by side, then the drafter's final norm through Gemma's head norm (its
-        // quantised rows for the tied head) and the head in launches of at most eight rows
+        // quantised rows for the tied head) and the head over every proposal row, a window of the vocabulary at a time
+        // ([`HEAD_WINDOW_WORDS`]), each window's rows picked before the next takes the logits
         drafter.compact(stream, requests, want)?;
         let read = (requests * want) as u32;
         let output_norm = drafter.vector(DFlashVector::OutputNorm, 0)?;
         let k = &gemma.kernels;
-        // the head a piece of the proposals at a time, each piece's rows picked before the next takes the logits
-        let piece = head_logit_rows(shape) as u32;
-        for from in (0..read).step_by(piece as usize) {
-            let count = (read - from).min(piece);
-            let rows = super::rows_view(&w.compact, shape.model_dim as u32 * 4, from, count)?;
-            gemma.head_rows(
-                (Arg::View(&rows), Arg::View(&output_norm), shape.epsilon),
-                &head.logits,
-                count,
-                stream,
-            )?;
-            let picks = view(
-                &head.picks,
-                from as usize * PICK_RECORD_BYTES,
-                count as usize * PICK_RECORD_BYTES,
-            )?;
-            let pick = greedy_pick::launch_config(count).ok_or("the drafter's pick launch")?;
-            k.greedy_pick.launch(
-                pick.grid,
-                pick.block,
-                0,
-                &[
-                    Arg::Ptr(&head.logits),
-                    Arg::View(&picks),
-                    Arg::U32(vocabulary),
-                ],
-                Some(stream),
-            )?;
-        }
+        let rows = super::rows_view(&w.compact, shape.model_dim as u32 * 4, 0, read)?;
+        let window_bytes = read as usize * PICK_RECORD_BYTES;
+        let pick = greedy_pick::launch_config(read).ok_or("the drafter's pick launch")?;
+        let mut bases = Vec::new();
+        gemma.head_rows(
+            (Arg::View(&rows), Arg::View(&output_norm), shape.epsilon),
+            (&head.logits, head_logits(shape).1 as u32),
+            read,
+            stream,
+            |from, words| {
+                let picks = view(&head.picks, bases.len() * window_bytes, window_bytes)?;
+                bases.push(from);
+                k.greedy_pick.launch(
+                    pick.grid,
+                    pick.block,
+                    0,
+                    &[Arg::Ptr(&head.logits), Arg::View(&picks), Arg::U32(words)],
+                    Some(stream),
+                )?;
+                Ok(())
+            },
+        )?;
         stream.synchronize().map_err(fail)?;
         if let Some(rank) = group {
             rank.exchange.borrow().check()?;
         }
-        let mut bytes = vec![0_u8; read as usize * PICK_RECORD_BYTES];
+        let mut bytes = vec![0_u8; bases.len() * window_bytes];
         view(&head.picks, 0, bytes.len())?
             .read(&mut bytes)
             .map_err(fail)?;
-        let picked: Vec<u32> = bytes
-            .as_chunks::<PICK_RECORD_BYTES>()
-            .0
+        let parts: Vec<Vec<[u32; 4]>> = bytes
+            .chunks(window_bytes.max(1))
+            .map(|window| {
+                window
+                    .as_chunks::<PICK_RECORD_BYTES>()
+                    .0
+                    .iter()
+                    .map(|record| {
+                        let word = |at: usize| {
+                            u32::from_le_bytes([
+                                record[at],
+                                record[at + 1],
+                                record[at + 2],
+                                record[at + 3],
+                            ])
+                        };
+                        [word(0), word(4), word(8), word(12)]
+                    })
+                    .collect()
+            })
+            .collect();
+        // the windows' picks joined in order: the whole row's pick, bit for bit
+        let picked: Vec<u32> = greedy_pick::join_picks(&parts, &bases, read as usize)
             .iter()
-            .map(|record| u32::from_le_bytes([record[0], record[1], record[2], record[3]]))
+            .map(|[token, ..]| *token)
             .collect();
         // a row with no number (a NaN) picks no token: the draft ends before it
-        Ok((0..requests)
+        let answers: Vec<Vec<u32>> = (0..requests)
             .map(|slot| {
                 picked
                     .get(slot * want..(slot + 1) * want)
@@ -3314,8 +3340,45 @@ impl super::super::DenseEngine {
                     .take_while(|token| *token < vocabulary)
                     .collect()
             })
-            .collect())
+            .collect();
+        if crate::diagnostics::drafter_trace_on() {
+            for (&(seat, position, anchor), proposals) in drafting.iter().zip(&answers) {
+                eprintln!(
+                    "tenta drafter_draft seat={seat} position={position} anchor={anchor} want={want} proposals={proposals:?}"
+                );
+            }
+        }
+        Ok(answers)
     }
+}
+
+/// **`nvidia-drafter-trace`'s tap line** (diagnostic): the pass's `words` `f32` values of target layer `ordinal`'s
+/// residual read back once the stream reaches them, their largest magnitude and how many lie past half precision's
+/// largest value or are not numbers.
+fn trace_taps(stream: &Stream, x: &DeviceBuffer, ordinal: usize, rows: u32, words: u32) -> R<()> {
+    stream.synchronize().map_err(fail)?;
+    let mut bytes = vec![0_u8; words as usize * 4];
+    view(x, 0, bytes.len())?.read(&mut bytes).map_err(fail)?;
+    let (mut largest, mut past, mut nan) = (0_f32, 0_usize, 0_usize);
+    for value in bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+    {
+        if value.is_nan() {
+            nan += 1;
+        } else {
+            largest = largest.max(value.abs());
+            if value.abs() > 65_504.0 {
+                past += 1;
+            }
+        }
+    }
+    eprintln!(
+        "tenta drafter_taps layer={ordinal} rows={rows} max_abs={largest} past_half={past} nan={nan}"
+    );
+    Ok(())
 }
 
 /// **A drafter image of Gemma 4 31B's DFlash geometry over a target of `model_dim` and `vocabulary`** (a test's): every

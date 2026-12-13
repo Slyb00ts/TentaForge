@@ -294,6 +294,13 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::Nothing,
         backend: Instrumented::Nvidia,
     },
+    // Gemma 4's DFlash drafter on NVIDIA: a prompt capture's largest tap and its values past half precision, and every
+    // draft's position, anchor and proposals (`tenta drafter_taps ...`, `tenta drafter_draft ...`)
+    Known {
+        name: "nvidia-drafter-trace",
+        takes: Takes::Nothing,
+        backend: Instrumented::Nvidia,
+    },
     // the serving round gate's speculation decisions, printed
     Known {
         name: "speculation-gate-trace",

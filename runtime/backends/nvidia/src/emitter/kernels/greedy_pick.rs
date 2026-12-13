@@ -190,6 +190,40 @@ pub fn greedy_pick_reference(row: &[f32]) -> (u32, u32, u32) {
     (token, candidates, best.to_bits())
 }
 
+#[must_use]
+/// **The picks of a split vocabulary joined**: `picks[rank][row]` is part `rank`'s pick of its own columns of the
+/// row (a rank of a tensor group's, or a window of Gemma 4's drafter's head) (token counted from the rank's first column, `u32::MAX` when it held no equal to its largest), `bases[rank]`
+/// that first column. The value is the fold `v > best` over the ranks in order from negative infinity, the token the
+/// first rank's (so the lowest index among equals) that holds the value, the candidates the sum; a row nobody
+/// holds a number in answers `u32::MAX`. The pick rule of the whole row, bit for bit.
+pub fn join_picks(picks: &[Vec<[u32; 4]>], bases: &[u32], rows: usize) -> Vec<[u32; 4]> {
+    (0..rows)
+        .map(|row| {
+            let mut best = f32::NEG_INFINITY;
+            let mut best_bits = f32::NEG_INFINITY.to_bits();
+            let mut candidates = 0u32;
+            for rank in picks {
+                let [token, count, bits, _] = rank[row];
+                candidates += count;
+                let value = f32::from_bits(bits);
+                if token != u32::MAX && value > best {
+                    best = value;
+                    best_bits = bits;
+                }
+            }
+            let token = picks
+                .iter()
+                .zip(bases)
+                .find_map(|(rank, base)| {
+                    let [token, _, bits, _] = rank[row];
+                    (token != u32::MAX && f32::from_bits(bits) == best).then(|| base + token)
+                })
+                .unwrap_or(u32::MAX);
+            [token, candidates, best_bits, 0]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +252,75 @@ mod tests {
         );
         greedy_pick_f32(Target::Sm121a).unwrap();
         assert!(launch_config(0).is_none());
+    }
+    #[test]
+    fn windows_joined_are_the_whole_rows_pick() {
+        let (nan, ninf) = (f32::NAN, f32::NEG_INFINITY);
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const WIDTH: usize = 96;
+        let mut rows: Vec<Vec<f32>> = (0..64)
+            .map(|_| (0..WIDTH).map(|_| (noise() % 7) as f32 - 3.0).collect())
+            .collect();
+        // a tie across two windows (the lower index wins), the two zeros across windows, a row of nothing but NaN (the
+        // no-token pick), NaN beside numbers, a row of negative infinity, one of NaN and negative infinity
+        rows.push(
+            (0..WIDTH)
+                .map(|i| if i == 40 || i == 70 { 2.0 } else { 1.0 })
+                .collect(),
+        );
+        rows.push(
+            (0..WIDTH)
+                .map(|i| {
+                    if i == 10 {
+                        -0.0
+                    } else if i < 40 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        );
+        rows.push(vec![nan; WIDTH]);
+        rows.push(
+            (0..WIDTH)
+                .map(|i| if i % 3 == 0 { nan } else { i as f32 })
+                .collect(),
+        );
+        rows.push(vec![ninf; WIDTH]);
+        rows.push(
+            (0..WIDTH)
+                .map(|i| if i < 50 { nan } else { ninf })
+                .collect(),
+        );
+        for window in [16, 32, 40, WIDTH] {
+            let parts: Vec<Vec<[u32; 4]>> = (0..WIDTH)
+                .step_by(window)
+                .map(|from| {
+                    rows.iter()
+                        .map(|row| {
+                            let (token, candidates, bits) =
+                                greedy_pick_reference(&row[from..(from + window).min(WIDTH)]);
+                            [token, candidates, bits, 0]
+                        })
+                        .collect()
+                })
+                .collect();
+            let bases: Vec<u32> = (0..WIDTH).step_by(window).map(|from| from as u32).collect();
+            for (row, joined) in rows.iter().zip(join_picks(&parts, &bases, rows.len())) {
+                let (token, candidates, bits) = greedy_pick_reference(row);
+                assert_eq!(
+                    joined,
+                    [token, candidates, bits, 0],
+                    "windows of {window}: {row:?}"
+                );
+            }
+        }
     }
 }
