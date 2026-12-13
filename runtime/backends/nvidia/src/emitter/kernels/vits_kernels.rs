@@ -97,7 +97,7 @@ fn emit_sigmoid(k: &mut KernelBuilder, dst: Reg, src: Reg) {
     emit_exp(k, dst, n);
     k.line(format!("add.rn.f32 {dst}, {dst}, 0f3F800000;"));
     k.line(format!("rcp.rn.f32 {dst}, {dst};"));
-    k.line(format!("@{nan} mov.b32 {dst}, {n};"));
+    k.line(format!("@{nan} mov.b32 {dst}, {src};"));
 }
 
 /// `x >= 0 ? x : x * slope` in place.

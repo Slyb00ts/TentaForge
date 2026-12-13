@@ -92,9 +92,14 @@ const LN_SERIES: [u32; 6] = [
 const SQRT_HALF_BITS: u32 = 0x3F35_04F3;
 
 /// `ln(y)` for finite `y >= 1` (a normal number), in the kernel's exact sequence: the exponent and a mantissa in
-/// `[sqrt(1/2), sqrt(2))` from the bit pattern, then the series in `s = f / (2 + f)`.
+/// `[sqrt(1/2), sqrt(2))` from the bit pattern, then the series in `s = f / (2 + f)`; **a NaN answers itself** (the
+/// bit pattern's exponent and mantissa would rebuild a finite number from it, and a softplus would then pick that
+/// finite logarithm as a decay).
 #[must_use]
 pub fn ln_reference(y: f32) -> f32 {
+    if y.is_nan() {
+        return y;
+    }
     let i = (y.to_bits().wrapping_sub(SQRT_HALF_BITS)) as i32;
     let n = (i >> 23) as f32;
     let m = f32::from_bits(((i as u32) & 0x007f_ffff).wrapping_add(SQRT_HALF_BITS));
@@ -138,6 +143,10 @@ pub(crate) fn emit_ln(k: &mut KernelBuilder, y: crate::emitter::Reg) -> crate::e
     k.line(format!("mul.rn.f32 {r}, {r}, 0f40000000;"));
     k.line(format!("fma.rn.f32 {r}, {nf}, 0f{LN2_HI:08X}, {r};"));
     k.line(format!("fma.rn.f32 {r}, {nf}, 0f{LN2_LO:08X}, {r};"));
+    // a NaN answers itself (`ln_reference`); a number's bits are untouched
+    let nan = k.reg(RegClass::Pred);
+    k.line(format!("testp.notanumber.f32 {nan}, {y};"));
+    k.line(format!("@{nan} mov.b32 {r}, {y};"));
     r
 }
 
@@ -632,6 +641,9 @@ mod tests {
     #[test]
     fn a_nan_answers_itself_and_a_finite_input_keeps_its_bits() {
         assert_eq!(exp_reference(f32::NAN).to_bits(), f32::NAN.to_bits());
+        assert!(ln_reference(f32::NAN).is_nan());
+        assert!(ln_reference(-f32::NAN).is_nan());
+        assert_eq!(ln_reference(1.0).to_bits(), 0.0_f32.to_bits());
         assert!(super::super::stream_residual::sigmoid_reference(f32::NAN).is_nan());
         assert!(super::super::stream_residual::silu_reference(f32::NAN).is_nan());
         assert_eq!(

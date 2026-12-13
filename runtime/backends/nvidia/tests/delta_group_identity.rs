@@ -618,6 +618,65 @@ fn fnv(values: &[f32]) -> u64 {
 
 /// The kernel's raw rows and final state against its host form and the serial chain (one card's shape, both roads),
 /// and its final rows bit for bit against `delta_finish_f32` and the host's `delta_group_finish` over those raw rows.
+/// **A NaN alpha or `dt_bias` reaches its own head's outputs and state, and nothing else** (the softplus's `ln` had
+/// rebuilt a finite number from a NaN's bits and the threshold's ordered compare picked it, so a poisoned head decayed
+/// by a plausible factor). Seat 1's alpha of head 5 at token 3 is NaN: that seat's head-5 outputs from token 3 on and
+/// its head-5 state are NaN (its earlier outputs share the token's 16-token group and are not held). Head 9's `dt_bias` is NaN: every row's head-9
+/// outputs and every seat's head-9 state are NaN. Every other output and state word is the clean run's bits.
+///
+/// **Mutation caught:** the NaN guard of `emit_ln` dropped.
+#[test]
+#[ignore = "opens card 0"]
+fn a_nan_alpha_or_dt_bias_reaches_its_heads_outputs_and_state_alone() {
+    let card = open();
+    for format in ROADS {
+        let kernel = group_kernel(&card, format, 1, DeltaGroupOutput::Final);
+        let (shape, seats, tokens) = (ONE_CARD, 2usize, 37usize);
+        let clean = inputs(shape, format, seats, tokens, 0x0a11_ba5e);
+        let mut poisoned = clean.clone();
+        poisoned.alpha[(tokens + 3) * shape.coef + 5] = f32::NAN;
+        poisoned.dt_bias[9] = f32::NAN;
+        let (clean_out, clean_state) = run(&card, &kernel, &clean);
+        let (out, state) = run(&card, &kernel, &poisoned);
+        let vh = shape.vh;
+        for row in 0..seats * tokens {
+            let (seat, token) = (row / tokens, row % tokens);
+            for head in 0..vh {
+                let span = (row * vh + head) * W..(row * vh + head + 1) * W;
+                if head == 9 || (head == 5 && seat == 1 && token >= 3) {
+                    assert!(
+                        out[span].iter().all(|x| x.is_nan()),
+                        "{format:?}: output row {row} head {head} holds a number"
+                    );
+                } else if !(head == 5 && seat == 1) {
+                    assert_eq!(
+                        bits(&out[span.clone()]),
+                        bits(&clean_out[span]),
+                        "{format:?}: output row {row} head {head}"
+                    );
+                }
+            }
+        }
+        let per_head = W * W;
+        for (i, value) in state.iter().enumerate() {
+            let (slot, head) = (i / (vh * per_head), (i / per_head) % vh);
+            let seated = (0..seats).find(|seat| clean.slots[*seat] as usize == slot);
+            if seated.is_some() && (head == 9 || (head == 5 && seated == Some(1))) {
+                assert!(
+                    value.is_nan(),
+                    "{format:?}: state slot {slot} head {head} word {i} is a number"
+                );
+            } else {
+                assert_eq!(
+                    value.to_bits(),
+                    clean_state[i].to_bits(),
+                    "{format:?}: state slot {slot} head {head} word {i}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "opens card 0"]
 fn delta_group_matches_its_host_form_and_the_serial_chain() {

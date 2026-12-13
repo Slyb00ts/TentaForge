@@ -23,6 +23,7 @@ use tenta_backend_nvidia::emitter::kernels::recurrence::{
     delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
     delta_rule_f32_in,
 };
+use tenta_backend_nvidia::emitter::kernels::recurrence_runs::delta_rule_runs_f32_in;
 use tenta_backend_nvidia::kernel::Target;
 
 const STATE_WIDTH: usize = 128;
@@ -59,6 +60,7 @@ impl Shape {
 }
 
 /// The host inputs of one launch: `seats` seats of `tokens` rows each, states at scattered slots.
+#[derive(Clone)]
 struct Inputs {
     shape: Shape,
     seats: usize,
@@ -228,6 +230,13 @@ fn upload(card: &Arc<Card>, inp: &Inputs) -> Loaded {
         put(bytes(&inp.norm)),
         put(bytes(&inp.state)),
         put(slots),
+        // the runs kernel's run of each seat: its first row and its row count
+        put((0..inp.seats as u32)
+            .flat_map(|s| (s * inp.tokens as u32).to_le_bytes())
+            .collect()),
+        put((0..inp.seats)
+            .flat_map(|_| (inp.tokens as u32).to_le_bytes())
+            .collect()),
     ];
     let out = card
         .alloc(inp.seats * inp.tokens * inp.shape.value_heads * STATE_WIDTH * 4)
@@ -246,6 +255,9 @@ enum Kernel {
         chain: Function,
         finish: Function,
     },
+    /// The runs kernel (`delta_rule_runs_f32`: a pass of several seats' runs, the state written in place), one run a
+    /// seat.
+    Runs(Function),
 }
 
 fn launch(kernel: &Kernel, inp: &Inputs, d: &Loaded) {
@@ -315,6 +327,44 @@ fn launch(kernel: &Kernel, inp: &Inputs, d: &Loaded) {
                     Arg::Ptr(&d.out),
                     Arg::U32(s.value_heads as u32),
                     Arg::U32(eps.to_bits()),
+                ],
+                None,
+            )
+            .unwrap();
+        return;
+    }
+    if let Kernel::Runs(kernel) = kernel {
+        let b = &d.buffers;
+        let (starts, counts) = (&b[9], &b[10]);
+        let config =
+            delta_launch_config(inp.seats as u32, s.value_heads as u32, STATE_WIDTH as u32)
+                .unwrap();
+        kernel
+            .launch(
+                config.grid,
+                config.block,
+                0,
+                &[
+                    Arg::Ptr(&b[0]),
+                    Arg::Ptr(&b[1]),
+                    Arg::Ptr(&b[2]),
+                    Arg::Ptr(&b[3]),
+                    Arg::Ptr(&b[4]),
+                    Arg::Ptr(&b[5]),
+                    Arg::Ptr(&b[6]),
+                    Arg::Ptr(&b[7]),
+                    Arg::Ptr(&b[7]),
+                    Arg::Ptr(&b[8]),
+                    Arg::Ptr(&b[8]),
+                    Arg::Ptr(starts),
+                    Arg::Ptr(counts),
+                    Arg::Ptr(&d.out),
+                    Arg::U32(s.value_heads as u32),
+                    Arg::U32(s.key_heads as u32),
+                    Arg::U32(inp.seats as u32),
+                    Arg::U32(s.coef_stride as u32),
+                    Arg::U32(1e-6f32.to_bits()),
+                    Arg::U32((1.0 / (STATE_WIDTH as f32).sqrt()).to_bits()),
                 ],
                 None,
             )
@@ -459,6 +509,82 @@ const TP_RANK: Shape = Shape {
     key_heads: 12,
     coef_stride: 16,
 };
+
+/// **A NaN alpha or `dt_bias` reaches its own head's outputs and state, and nothing else** (the softplus's `ln` had
+/// rebuilt a finite number from a NaN's bits and the threshold's ordered compare picked it, so a poisoned head decayed
+/// by a plausible factor). Seat 1's alpha of head 5 at token 3 is NaN: that seat's head-5 outputs from token 3 on and
+/// its head-5 state are NaN, its earlier outputs a clean run's bits. Head 9's `dt_bias` is NaN: every row's head-9
+/// outputs and every seat's head-9 state are NaN. Every other output and state word is the clean run's bits.
+///
+/// **Mutation caught:** the NaN guard of `emit_ln` dropped.
+#[test]
+#[ignore = "opens card 0"]
+fn a_nan_alpha_or_dt_bias_reaches_its_heads_outputs_and_state_alone() {
+    let driver = Driver::load().expect("libcuda loads");
+    let card = driver.open(0).expect("open");
+    let (decode, mut kernels) = kernels(&card);
+    kernels.insert(0, decode);
+    let runs = delta_rule_runs_f32_in(
+        target_of(&card),
+        STATE_WIDTH as u32,
+        StateFormat::F32,
+        OutputGate::Silu,
+    )
+    .unwrap();
+    let module = card.load_ptx(runs.image.text()).unwrap();
+    kernels.push(Kernel::Runs(
+        module.function(&runs.descriptor.name).unwrap(),
+    ));
+    let (shape, seats, tokens) = (ONE_CARD, 2usize, 17usize);
+    let (vh, w) = (shape.value_heads, STATE_WIDTH);
+    let clean = inputs(shape, seats, tokens, 0x0a11_ba5e_0000_0003);
+    let mut poisoned = clean.clone();
+    poisoned.alpha[(tokens + 3) * shape.coef_stride + 5] = f32::NAN;
+    poisoned.dt_bias[9] = f32::NAN;
+    let slot_of = |seat: usize| clean.slots[seat] as usize;
+    for (index, kernel) in kernels.iter().enumerate() {
+        let (clean_out, clean_state) = run(&card, kernel, &clean);
+        let (out, state) = run(&card, kernel, &poisoned);
+        let nan = |word: u32| f32::from_bits(word).is_nan();
+        for row in 0..seats * tokens {
+            let (seat, token) = (row / tokens, row % tokens);
+            for head in 0..vh {
+                let poisoned_here = head == 9 || (head == 5 && seat == 1 && token >= 3);
+                for c in 0..w {
+                    let i = (row * vh + head) * w + c;
+                    if poisoned_here {
+                        assert!(
+                            nan(out[i]),
+                            "kernel {index}: output row {row} head {head} [{c}] is a number"
+                        );
+                    } else {
+                        assert_eq!(
+                            out[i], clean_out[i],
+                            "kernel {index}: output row {row} head {head} [{c}]"
+                        );
+                    }
+                }
+            }
+        }
+        let per_head = w * w;
+        for (i, word) in state.iter().enumerate() {
+            let (slot, head) = (i / (vh * per_head), (i / per_head) % vh);
+            let seated = (0..seats).find(|seat| slot_of(*seat) == slot);
+            let poisoned_here = seated.is_some() && (head == 9 || (head == 5 && seated == Some(1)));
+            if poisoned_here {
+                assert!(
+                    nan(*word),
+                    "kernel {index}: state slot {slot} head {head} word {i} is a number"
+                );
+            } else {
+                assert_eq!(
+                    *word, clean_state[i],
+                    "kernel {index}: state slot {slot} head {head} word {i}"
+                );
+            }
+        }
+    }
+}
 
 #[test]
 #[ignore = "opens card 0"]

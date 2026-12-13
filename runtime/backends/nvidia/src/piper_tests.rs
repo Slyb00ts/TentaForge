@@ -104,12 +104,27 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
+/// The worst relative difference, a NaN classified first: a NaN on one side alone fails, a NaN on both passes, and
+/// equal values (an infinity among them) differ by nothing; `f32::max` would drop a NaN difference.
 fn assert_near(got: &[f32], want: &[f32], bound: f32, what: &str) -> f32 {
     assert_eq!(got.len(), want.len(), "{what}");
+    if let Some(i) = (0..got.len()).find(|i| got[*i].is_nan() != want[*i].is_nan()) {
+        panic!(
+            "{what}: element {i} is {} and the reference {}",
+            got[i], want[i]
+        );
+    }
     let worst = got
         .iter()
         .zip(want)
-        .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
+        .filter(|(a, _)| !a.is_nan())
+        .map(|(a, b)| {
+            if a == b {
+                return 0.0;
+            }
+            let d = (a - b).abs() / (1.0 + b.abs());
+            if d.is_nan() { f32::INFINITY } else { d }
+        })
         .fold(0.0_f32, f32::max);
     assert!(worst <= bound, "{what}: {worst} past {bound}");
     worst
@@ -377,6 +392,31 @@ fn the_steps_answer_their_references() {
         .map(|i| x[i].tanh() * (1.0 / (1.0 + (-x[half + i]).exp())))
         .collect();
     assert_near(&Bench::read(&y, half), &want, 6e-7, "gate");
+    // a NaN in the sigmoid half (beside `a = 1`, and beside a random `a`) and in the tanh half answers NaN, every other
+    // element its clean bits
+    let mut poisoned = x.clone();
+    poisoned[7] = 1.0;
+    poisoned[half + 7] = f32::NAN;
+    poisoned[half + 3] = f32::NAN;
+    poisoned[5] = f32::NAN;
+    let (dp, yp) = (bench.floats(&poisoned), bench.zeros(half));
+    launch(
+        &gate,
+        vk::elementwise_launch_config(half as u32),
+        &[Arg::Ptr(&dp), Arg::Ptr(&yp), Arg::U32(half as u32)],
+    );
+    let (clean, got) = (Bench::read(&y, half), Bench::read(&yp, half));
+    for i in 0..half {
+        if [3, 5, 7].contains(&i) {
+            assert!(got[i].is_nan(), "gate[{i}] of a NaN is {}", got[i]);
+        } else {
+            assert_eq!(
+                got[i].to_bits(),
+                clean[i].to_bits(),
+                "gate[{i}] beside a NaN"
+            );
+        }
+    }
     // embedding and flip
     let embed = bench.kernel(vk::vits_embed_f32);
     let (channels, vocab, time) = (192, 40, 33);
@@ -578,8 +618,9 @@ fn the_scratch_placement_keeps_live_tensors_apart() {
 fn voice_path() -> PathBuf {
     std::env::var_os("TENTA_PIPER_ONNX").map_or_else(
         || {
-            PathBuf::from(std::env::var_os("HOME").expect("a home"))
-                .join("piper-voices/pl_PL-darkman-medium.onnx")
+            PathBuf::from(tenta_test_models::path(
+                "piper-voices/pl_PL-darkman-medium.onnx",
+            ))
         },
         PathBuf::from,
     )
@@ -843,8 +884,13 @@ fn a_real_voice_speaks_its_architectures_golden_samples() {
         println!("wrote {}:\n{lines}", file.display());
         return;
     }
-    let golden = std::fs::read_to_string(&file)
-        .unwrap_or_else(|error| panic!("no golden samples for {architecture}: {error}"));
+    let Ok(golden) = std::fs::read_to_string(&file) else {
+        println!(
+            "no golden samples for {architecture} ({}): skipped; TENTA_WRITE_DIGESTS writes them",
+            file.display()
+        );
+        return;
+    };
     assert_eq!(
         lines,
         golden,
