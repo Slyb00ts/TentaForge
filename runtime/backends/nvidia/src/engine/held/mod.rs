@@ -58,6 +58,9 @@ struct Tally {
     large: u64,
     small: Option<(GrowableBuffer, DeviceBuffer)>,
     at: u64,
+    /// **Every buffer of the count packed end to end** ([`Held::open_packed`]): a large one too lies in the reservation,
+    /// at 256 bytes, where it would be an allocation of its own rounded to the granule.
+    packed: bool,
 }
 
 /// **What a count holds**: the weights (the ledger's), the step buffers (the working set's pass scratch) or a DFlash
@@ -103,7 +106,8 @@ pub(crate) fn held_allocations(sizes: impl IntoIterator<Item = u64>, integrated:
 }
 
 /// **The bytes the hybrid engine's weights take on one card**, priced from the manifest's `tensors` (each one's name,
-/// source dimensions, resident encoding and resident length) before the load, as the build uploads them ([`held_bytes`]): an `f32` vector its bytes, a K-quant matrix its real rows (the
+/// source dimensions, resident encoding and resident length) before the load, as the build uploads them, every one packed
+/// end to end in one reservation ([`packed_bytes`], [`Held::open_packed`]): an `f32` vector its bytes, a K-quant matrix its real rows (the
 /// resident rows less their padding) and a 16-byte scale, a Q8 matrix its real rows' codes and an `f32` scale a 32-code
 /// block, the embedding and the head their rows alone; with the embedding
 /// in host memory (`host_embedding_rows`, the engine's step rows) its rows stay off the card and the stage's identity
@@ -148,12 +152,9 @@ pub fn weights_on_card_bytes(
     let mut sizes = Vec::with_capacity(tensors.len() * 2);
     for source in tensors {
         let embedding = source.name == "token_embd.weight";
-        // a Q8 embedding is uploaded whole whatever the host asks (the build's Q8 table arm)
-        if embedding
-            && source.encoding != 6
-            && let Some(rows) = host_embedding_rows
-        {
-            sizes.push(rows.max(1) as u64 * 4);
+        // a Q8 embedding is uploaded whole whatever the host asks (the build's Q8 table arm); any other is read where it
+        // lies, in mapped host pages, and takes nothing of the card
+        if embedding && source.encoding != 6 && host_embedding_rows.is_some() {
             continue;
         }
         match source.encoding {
@@ -204,7 +205,7 @@ pub fn weights_on_card_bytes(
         let [k, n] = [0, 1].map(|axis| embedding.dimensions.get(axis).copied());
         sizes.push(n? * (k? / 256) * 210);
     }
-    Some(held_bytes(sizes, integrated))
+    Some(packed_bytes(sizes))
 }
 
 /// **The bytes the dense decoder's weights take on its card** (`dense::DenseEngine::from_source`), as its build uploads them
@@ -306,12 +307,25 @@ pub(crate) struct Held(HeldKind);
 impl Held {
     /// Opens the count of `kind` for a build on `card`.
     pub(crate) fn open(card: &Arc<Card>, kind: HeldKind) -> Self {
+        Self::opened(card, kind, false)
+    }
+
+    /// **Opens the count of `kind` for a build on `card` with every buffer packed** end to end at 256 bytes in one
+    /// reservation mapped by 2 MiB granules ([`packed_bytes`] prices it), large ones too: the hybrid engine's weights,
+    /// where an allocation of its own a matrix wasted up to a granule each (297 MB of the Qwen 3.8 27B Q4_K_M's 430
+    /// matrices on a 3090, `evidence/TF-P02-104/nvidia-27b-128k-budget-sm86-20261214.md`).
+    pub(crate) fn open_packed(card: &Arc<Card>, kind: HeldKind) -> Self {
+        Self::opened(card, kind, true)
+    }
+
+    fn opened(card: &Arc<Card>, kind: HeldKind, packed: bool) -> Self {
         OPEN.with(|open| {
             open.borrow_mut()[kind as usize] = Some(Tally {
                 card: Arc::clone(card),
                 large: 0,
                 small: None,
                 at: 0,
+                packed,
             });
         });
         Self(kind)
@@ -426,12 +440,19 @@ fn counted_as(
         else {
             return Ok(None);
         };
+        let packed = packed || tally.packed;
         if !packed && size as u64 >= GRANULE {
             let granule = allocation_granule(card.info().integrated);
             tally.large += (size as u64).div_ceil(granule) * granule;
             return Ok(None);
         }
         if tally.small.is_none() {
+            // a packed count's reservation holds every buffer of it, so it takes the packed range whoever asks first
+            let reserve = if tally.packed {
+                reserve_packed
+            } else {
+                reserve
+            };
             let reservation = reserve(card).map_err(super::fail)?;
             let view = reservation.buffer();
             tally.small = Some((reservation, view));
@@ -901,9 +922,10 @@ mod tests {
         0xe5, 0x20,
     ];
 
-    /// **The 27B Q4_K_M's weights are priced at what the card test measured them to hold** (one 3090, the memory audit's
-    /// fall of every weight allocation, `plugin::memory_parts_tests`): 16,835,936,256 bytes, 252,604,416 past the
-    /// manifest's arena; with the embedding in host memory its 715,161,600-byte table leaves and 256 identity rows come.
+    /// **The 27B Q4_K_M's weights are priced at what the card holds** (one 3090, the served start's `vram_parts` line,
+    /// `evidence/TF-P02-104/nvidia-27b-128k-budget-sm86-20261214.md`): packed end to end in one reservation, 16,538,140,672
+    /// bytes, 297,795,584 fewer than each matrix's own allocation took; with the embedding in mapped host memory its
+    /// table takes nothing of the card, 15,823,011,840 (llama.cpp's model buffer of the same file: 15,821,250,560).
     #[test]
     #[ignore = "reads the Qwen 3.8 27B Q4_K_M file"]
     fn the_27b_q4_k_m_weights_are_priced_as_the_card_holds_them() {
@@ -933,12 +955,12 @@ mod tests {
         assert_eq!(produced.weight_arena_bytes(), 16_583_331_840);
         assert_eq!(
             weights_on_card_bytes(profile, &produced.manifest().tensors, None, false, 0),
-            Some(16_835_936_256)
+            Some(16_538_140_672)
         );
         let host =
             weights_on_card_bytes(profile, &produced.manifest().tensors, Some(256), false, 0)
                 .expect("priced");
         eprintln!("host_embedding={host}");
-        assert_eq!(host, 16_835_936_256 - 717_225_984);
+        assert_eq!(host, 15_823_011_840);
     }
 }

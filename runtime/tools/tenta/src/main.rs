@@ -536,10 +536,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      --no-download, a backend that runs none) or that does not load or attach
                      (its file, its conversion, a load past its plan): one the operator did not
                      write is left out and the log says why
-  --embedding-in-host <on|off>  NVIDIA, a hybrid model's BF16 embedding: kept in host memory always
-                     (`on`: a token's row is read from it, the card's bytes go to the pool, as the 64K f16
-                     window or the 128K FP8 prefill on a 24 GB card need) or never (`off`); unwritten, it
-                     goes to host memory only where that keeps the drafter or serves more slots
+  --embedding-in-host <on|off>  NVIDIA, a hybrid model's embedding table: kept in host memory
+                     (`on`, the default on a discrete card: a token's row is read from it and the card's
+                     bytes go to the pool) or on the card (`off`)
   --drafter-id <id>  which pinned drafter, when the catalogue has several for the model: for
                      Qwen 3.8 27B `incoai-qwen3.8-27b-dflash2-fp8` (DFlash 2 FP8, block 8,
                      candidate selector; the default of `serve`) or `mirai-qwen3.8-27b-dflash2`
@@ -1027,9 +1026,9 @@ struct Arguments {
     /// on one card even where that leaves fewer than half the slots the memory serves without it,
     /// which by default yields to concurrency (ADR-0057 §4).
     drafter_forced: bool,
-    /// **`--embedding-in-host on|off`**: a hybrid NVIDIA model's BF16 embedding kept in host memory always (`on`) or
-    /// never (`off`); unwritten, the drafter's room decides (owner decision of 2026-11-02). It replaces the developer
-    /// variable `TENTA_NVIDIA_HOST_EMBEDDING` the 64K f16 window and the 128K FP8 prefill on a 24 GB card needed.
+    /// **`--embedding-in-host on|off`**: a hybrid NVIDIA model's embedding table kept in host memory (`on`) or on the
+    /// card (`off`); unwritten, in host memory wherever the backend offers it (a discrete card), whatever the drafter
+    /// (the coordinator's ruling of 2026-12-14).
     embedding_in_host: Option<bool>,
     /// **Which catalogue entry drafts**, by its id, when the operator named one (TF-P02-095);
     /// otherwise the first entry that names the model.
@@ -6830,7 +6829,14 @@ fn several_models_priced_reports(
     let workspaces: Vec<(u64, u64)> = named
         .models
         .iter()
-        .map(|(_, working)| (card, working.host_held_bytes))
+        .map(|(_, working)| {
+            (
+                card,
+                working
+                    .host_held_bytes
+                    .saturating_add(working.host_resident_weight_bytes),
+            )
+        })
         .collect();
     let Some(beside) = host_registrations_of(host, &workspaces, parked)? else {
         return Ok(Some(named));
@@ -12536,22 +12542,20 @@ fn server_seats(
             (ceiling, at_ceiling.name())
         };
         let bound = soft_cap_of(arguments)?.map_or(ceiling, |cap| cap.min(ceiling));
-        // **A drafter's embedding goes to host memory where that keeps the drafter or raises `P`** (owner decision of
-        // 2026-11-02): under one budget there is no count for it to raise, so it is the room the card leaves one sequence
-        // beside the drafter, and the pool the embedding's bytes add to `P`. **Every served model's own drafter has its
-        // room line and its own embedding decision** (AMD's per-model rule of 2026-11-17): each is weighed by that model's
-        // own fit as the one-model road weighs it, recorded by its name and asked of the backend before that model's
-        // report and load (`select_host_embedding`)
+        // **A hybrid model's embedding table is in host memory by default, whatever its drafter** (the coordinator's ruling
+        // of 2026-12-14, `evidence/TF-P02-104/nvidia-27b-128k-budget-sm86-20261214.md`): its rows are read by token, so on
+        // a discrete card the table's bytes go to `P`, as llama.cpp keeps its input layer on the host; the operator's
+        // `--embedding-in-host` decides where written. Each served model's decision is its own, recorded by its name and
+        // asked of the backend before that model's report and load (`select_host_embedding`, AMD's per-model rule of
+        // 2026-11-17); the last one asked stands for a server of one model.
+        for (declared, _, artifact) in admitted {
+            let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0;
+            decide_host_embedding(&declared.name, keep);
+            set_host_embedding(arguments.backend, keep);
+        }
+        // **every served model's own drafter has its room line**
         for (declared, _, artifact) in admitted.iter().filter(|_| drafting) {
             let context = declared.positions;
-            let encodings = backend::declared_cache_encodings(arguments.backend)?;
-            set_host_embedding(arguments.backend, false);
-            // written either way, the operator's `--embedding-in-host` decides and nothing is weighed
-            let offer = if host_embedding_written().is_some() {
-                0
-            } else {
-                backend::host_resident_offer(arguments.backend, &artifact.shape())
-            };
             let at_one = host
                 .drafter_parts_at(
                     declared,
@@ -12560,44 +12564,9 @@ fn server_seats(
                     1,
                 )
                 .0;
-            let (manifest, manifest_hash) = artifact.manifest();
-            let question = (
-                declared.name.as_str(),
-                artifact.shape(),
-                1u64,
-                context as u64,
-                manifest,
-                manifest_hash,
-                artifact.metadata(),
-            );
-            let embedding = if offer > 0 && at_one > 0 {
-                let budget = declared.budget.or(budget_of(declared_pool(arguments)?));
-                let arena = artifact.weight_arena_bytes();
-                let one = host.placement_reports(std::slice::from_ref(&question), encodings)?;
-                let (needed, room) =
-                    plugin_session::drafter_room(&one, arena, 1, at_one, budget, 0)?;
-                set_host_embedding(arguments.backend, true);
-                let again = host.placement_reports(&[question], encodings)?;
-                let (needed_now, room_now) =
-                    plugin_session::drafter_room(&again, arena, 1, at_one, budget, 0)?;
-                let take = needed_now <= room_now;
-                set_host_embedding(arguments.backend, take);
-                if take {
-                    println!(
-                        "tenta drafter host_embedding=on reason={} offer_bytes={offer} model={}",
-                        if needed <= room {
-                            "more-pool"
-                        } else {
-                            "drafter-fits-only-with-it"
-                        },
-                        declared.name
-                    );
-                }
-                take
-            } else {
-                false
-            };
-            decide_host_embedding(&declared.name, embedding);
+            let embedding = host_embedding_written()
+                .or(host_embedding_decided(&declared.name))
+                .unwrap_or(false);
             if at_one > 0 {
                 let embedding = if embedding { "host" } else { "device" };
                 let rings = backend::drafter_rings(
@@ -12796,9 +12765,11 @@ fn counted_slots(
                 artifact.metadata(),
             )
         };
-        // the reports are read with the target's embedding on the card: the host embedding is weighed only under one
-        // byte budget, where the drafter is kept (owner decision of 2026-11-02)
-        set_host_embedding(arguments.backend, false);
+        // the reports are read with the model's embedding where its default puts it, as under one byte budget (the
+        // coordinator's ruling of 2026-12-14: a hybrid's table is in host memory on a discrete card whatever its drafter)
+        let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0;
+        decide_host_embedding(&declared.name, keep);
+        set_host_embedding(arguments.backend, keep);
         let one = host.placement_reports(&[question(1)], encodings)?;
         let shape = one.window()?;
         let reference = reference_blocks(
@@ -13200,64 +13171,6 @@ fn decide_host_embedding(model: &str, keep: bool) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     decided.retain(|(name, _)| name != model);
     decided.push((model.to_owned(), keep));
-}
-
-/// **Puts `model`'s embedding back on the device where it went to host memory for a drafter that is not planned**
-/// (the owner's rule: a drafter the operator did not write never makes a start fail). An embedding nobody wrote
-/// (`--embedding-in-host`) is in host memory only for its drafter's room ([`server_seats`]: "where that keeps the
-/// drafter or raises `P`"), and every placement report counts it as held there (`host_held`); with no drafter beside
-/// it, it took host memory from the stores for nothing. The 3090's start of 2026-11-25: the 27B's 2,542,796,800 B
-/// embedding stayed in host memory after its drafter was left out for the host tier's room, and a written `--swap-ram
-/// 1GiB` was refused for exactly those bytes. Asked where no drafter was placed
-/// ([`plugin_session::PluginHost::plan_pinned_drafter`], which then asks its candidates once more) and where a planned
-/// one is left out ([`leave_the_drafter_out`]). Answers whether an embedding went back; a line says so.
-///
-/// **What the start is after it is the `--drafter off` start**: the embedding on the device and no drafter, the
-/// placement the operator gets by writing the drafter off. So a start that an unwritten drafter's side effect alone
-/// made possible (the embedding kept in host memory with the drafter gone, under a written `--weights-on-card` the
-/// device cannot hold with it) is refused as its `--drafter off` start is, and a model whose drafter is not placed has
-/// the pool of that start (the review of this change, its M2).
-///
-/// **Never beside replicas** ([`share_host_embedding_among_replicas`]): they are one model name and one backend
-/// decision, so a later replica's undo would move the embedding of a replica already planned with it in host memory
-/// (the review of this change, its H1). A replica whose drafter is not placed keeps the embedding where the first
-/// decided it; a decision per replica, selected before each one's load, is owed.
-pub(crate) fn embedding_back_without_its_drafter(backend: backend::Backend, model: &str) -> bool {
-    if !embedding_goes_back(
-        host_embedding_written(),
-        host_embedding_decided(model),
-        HOST_EMBEDDING_SHARED.load(std::sync::atomic::Ordering::Relaxed),
-    ) {
-        return false;
-    }
-    decide_host_embedding(model, false);
-    set_host_embedding(backend, false);
-    plugin_session::record_drafter_embedding(model, "device");
-    println!(
-        "tenta drafter host_embedding=off reason=no-drafter-is-planned-beside-it model={model}"
-    );
-    // (the model's `embedding_in_host=on decided_by=fit` line was printed before its drafter was planned: said again,
-    // so the last line of that name is the placement; the 3090's reading of fb7b085de)
-    println!("tenta serve embedding_in_host=off decided_by=no-drafter model={model}");
-    true
-}
-
-/// **Whether an embedding in host memory goes back to the device once no drafter is planned beside it**
-/// ([`embedding_back_without_its_drafter`]): one the model's own fit decided for the drafter's room (`decided`), never
-/// one the operator wrote either way (`written`, `--embedding-in-host`: `on` keeps it there with or without a drafter),
-/// and never one that replicas share (`shared`).
-const fn embedding_goes_back(written: Option<bool>, decided: Option<bool>, shared: bool) -> bool {
-    written.is_none() && !shared && matches!(decided, Some(true))
-}
-
-/// **Whether the model's one embedding decision is shared by replicas** ([`share_host_embedding_among_replicas`]).
-static HOST_EMBEDDING_SHARED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// **Replicas share the model's one embedding decision** (`--span replicas`: one name, one backend decision, each
-/// replica planned with it before the next), so [`embedding_back_without_its_drafter`] undoes none from here on.
-fn share_host_embedding_among_replicas() {
-    HOST_EMBEDDING_SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// **Asks `backend` for `model`'s own host-embedding decision** (on the device where none was made), before its report
@@ -13815,10 +13728,13 @@ fn replicas_priced_beside_their_registrations(
     let mut workspaces = Vec::with_capacity(planned.len());
     for (ordinal, replica) in ordinals.iter().zip(planned.iter()) {
         let reports = read(*ordinal, replica)?;
-        let held = reports
-            .models
-            .first()
-            .map_or(0, |(_, working)| working.host_held_bytes);
+        // (the embedding a replica's backend keeps in host memory is registered with its card too, so every card maps it:
+        // the review of 022d03e41, its Medium 1)
+        let held = reports.models.first().map_or(0, |(_, working)| {
+            working
+                .host_held_bytes
+                .saturating_add(working.host_resident_weight_bytes)
+        });
         workspaces.push((*ordinal, held));
     }
     let Some(beside) = host_registrations_of(host, &workspaces, swap_host_bytes(arguments)?)?
@@ -13907,7 +13823,6 @@ fn load_and_serve_replicas(
     }
     let declared = &arguments.models[0];
     let drafting = arguments.speculation && arguments.drafter;
-    share_host_embedding_among_replicas();
     // Step 1: every replica planned on its own card, each one's host figures held before the next.
     let mut first = Some(first);
     let mut planned: Vec<PlannedReplica> = Vec::with_capacity(ordinals.len());
@@ -14043,8 +13958,13 @@ fn load_and_serve_replicas(
         let drafter = host.take_drafter_plan(&declared.name);
         let store = host_store_of(true, mixed, artifact.shape().recurrence_present != 0);
         let stores = prefix_store_split(arguments, store)?;
+        // (the weights the backend keeps in host memory are each replica's own pinned pages: the split reads the arena
+        // less them, so they are held here once a replica, the review of 022d03e41, its High 1)
+        let weights_in_host = split
+            .in_host()
+            .saturating_add(working.host_resident_weight_bytes);
         let (held, pageable) = replica_host_hold(
-            split.in_host(),
+            weights_in_host,
             kv_in_host,
             prefix_store_host_bound(arguments, store)?,
             (
@@ -14064,7 +13984,7 @@ fn load_and_serve_replicas(
              stores_pageable={} staging={} drafter_host={}",
             declared.name,
             targets[replica],
-            split.in_host(),
+            weights_in_host,
             prefix_store_host_bound(arguments, store)?,
             stores.pageable,
             transfer_staging_bytes(&reports, declared.positions, stores)?,
@@ -14289,7 +14209,7 @@ fn execute_serve(
     if sources.reserves_drafter_rows() || (several && drafting) {
         // **Beside a server's other models** each drafter's room leaves their weights and working sets, which share
         // its card ([`drafters_beside`]); zero for one model
-        let mut beside = if several {
+        let beside = if several {
             drafters_beside(
                 &admitted,
                 &reports_of(&admitted.iter().collect::<Vec<_>>())?,
@@ -14332,7 +14252,6 @@ fn execute_serve(
                 continue;
             }
             let (manifest, manifest_hash) = artifact.manifest();
-            let in_host = host_embedding_decided(&declared.name) == Some(true);
             host.plan_beside(room_beside);
             host.plan_pinned_drafter(
                 &declared.path,
@@ -14351,18 +14270,6 @@ fn execute_serve(
                 encodings,
                 declared.budget.or(pool_budget),
             )?;
-            // **the others' room is read again once this model's embedding went back to the device** (the review of
-            // the embedding's undo, its M1: the figures read before the loop count it in host memory, so every model
-            // after this one would plan its drafter with card room this model's embedding now takes)
-            if several && in_host && host_embedding_decided(&declared.name) == Some(false) {
-                beside = match reports_of(&admitted.iter().collect::<Vec<_>>()) {
-                    Ok(reports) => drafters_beside(&admitted, &reports),
-                    Err(error) => {
-                        precision::restore_selection(selection);
-                        return Err(error);
-                    }
-                };
-            }
         }
         precision::restore_selection(selection);
         host.plan_beside(0);
@@ -14959,7 +14866,7 @@ fn execute_serve(
                 host.planned_drafter_on(host.loading_card()) > 0,
             ),
             name,
-            || leave_the_drafter_out(arguments.backend, &host, name),
+            || leave_the_drafter_out(&host, name),
             &mut plan,
         )?;
         // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21)
@@ -15993,20 +15900,13 @@ fn drafter_or_stream<H: DrafterAside>(
 /// and its load peak go with it) and the prefetched conversion is settled (a running one joined) and dropped before
 /// the second plan reads anything, so no column of the second plan carries the drafter. Answers whether one was
 /// planned.
-fn leave_the_drafter_out(
-    backend: backend::Backend,
-    host: &plugin_session::PluginHost,
-    name: &str,
-) -> bool {
+fn leave_the_drafter_out(host: &plugin_session::PluginHost, name: &str) -> bool {
     if host.take_drafter_plan(name).is_none() {
         return false;
     }
     // (settle first, so a conversion still running gives its image back here and not after the reading)
     let _settled = plugin_session::drafter_image_in_flight();
     plugin_session::drop_unclaimed_drafter_prefetches();
-    // (and the embedding its room took to host memory goes back to the device with it: the second plan's reports count
-    // none there)
-    let _back = embedding_back_without_its_drafter(backend, name);
     true
 }
 
@@ -17066,12 +16966,21 @@ fn one_model_plan(
     // 2026-11-21: the 1,612,312,576 bytes past the device were counted against the RAM ceiling as host weights,
     // where a device with one memory has no host tier and they are on disk; the window and the tail the streaming
     // holds are carved from the device's own memory, which the device split counts)
+    // **and the weights the backend keeps in host memory** (NVIDIA's hybrid embedding in pinned mapped pages, the review
+    // of 022d03e41, its High 1): the split reads the arena less them, so they are counted here once, in the RAM line's
+    // weights and in the room a host key/value store is cut from (a written `--ram` let the store take their bytes);
+    // the stores' cut reads them off the reading instead (`reports.host_held`), so it adds nothing
     let weights_in_host = weights_in_host_of(
         own_budget,
         one_memory,
         artifact.weight_arena_bytes(),
         split.in_host(),
-    );
+    )
+    .saturating_add(if one_memory {
+        0
+    } else {
+        working.host_resident_weight_bytes
+    });
     // **On a unified device the two ceilings are one budget** (owner rule of 2026-11-12, the GB10's
     // start that the RAM line refused for 5.3 MB): device and host memory are one physical pool, so
     // what the server holds in host memory (the drafter's host tables, a staged image, the stores at
@@ -19848,6 +19757,12 @@ fn execute_one_model(
     };
     let source = sources.original(0, &arguments.models[0])?;
     let artifact = source.prepare_original(arguments.model())?;
+    // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and
+    // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's
+    // plan and the first report, as `server_seats` decides it for a server
+    let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0;
+    decide_host_embedding(&arguments.models[0].name, keep);
+    set_host_embedding(arguments.backend, keep);
     // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`,
     // a server without a socket, keeps serve's default and notes none
     if !serves_requests(arguments.command) {
@@ -19993,7 +19908,7 @@ fn execute_one_model(
                 host.planned_drafter_on(host.loading_card()) > 0,
             ),
             name,
-            || leave_the_drafter_out(arguments.backend, &host, name),
+            || leave_the_drafter_out(&host, name),
             &mut plan,
         )?;
         // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21)
@@ -25529,9 +25444,7 @@ mod tests {
         // ADR-0061 P1) asks the same question of its one model, at the positions of its need (`PlanNeed`: `serve`'s
         // is the model's declared window, `PlanNeed::serving`); the several-model road reads once
         // more before its drafters are planned, for what the other models hold beside each model's
-        // own drafter (`drafters_beside`, AMD's order of 2026-11-17: a drafter a served model), and
-        // again after a model's embedding went back to the device for want of its drafter
-        // (`embedding_back_without_its_drafter`: the others' card figures counted it in host memory)
+        // own drafter (`drafters_beside`, AMD's order of 2026-11-17: a drafter a served model)
         assert_eq!(
             (
                 flat.matches("reports_of(").count(),
@@ -25543,9 +25456,8 @@ mod tests {
                 .count(),
                 flat.matches("read_reports()?").count()
             ),
-            (4, 1, 3),
-            "one reading per road, the several-model road's reading for its drafters' room and that reading again \
-             after an embedding went back to the device, and its reading `P` is cut beside once each model's store and the \
+            (3, 1, 3),
+            "one reading per road, the several-model road's reading for its drafters' room, and its reading `P` is cut beside once each model's store and the \
              move pool are named (`several_models_priced_reports`, which reads it again where the others' registrations \
              are told), and the one-model road's \
              room read beside no store where an earlier plan of the start named one, its \
@@ -27957,92 +27869,6 @@ mod ",
         assert!(production(serve).contains("crate::print_prefix_tiers(&model.label(), &now);"));
     }
 
-    /// **An embedding nobody wrote goes back to the device where no drafter is planned beside it** (the owner's rule: a
-    /// drafter the operator did not write never makes a start fail; the 3090's start of 2026-11-25, `--swap-ram 1GiB`
-    /// refused for the 2,542,796,800 B of an embedding kept in host memory for a drafter that was then left out): the
-    /// decision is undone once, the record `GET /v1/stats` reads says `device`, a written `--embedding-in-host` is
-    /// never undone, the drafter's candidates are asked once more after it and a drafter left out takes it along.
-    ///
-    /// **Mutation.** Keep the embedding (the rule answers `false`), undo a written one or one replicas share, leave
-    /// the decision recorded as host or the room's record, ask the candidates only once, leave the embedding in the
-    /// drafter's leave-out, drop the replicas' call, or keep the others' figures after an undo: each fails (run
-    /// 2026-11-25).
-    #[test]
-    fn an_unwritten_host_embedding_goes_back_to_the_device_without_its_drafter() {
-        // the rule: decided for the drafter's room, written by nobody and shared by no replicas
-        assert!(embedding_goes_back(None, Some(true), false));
-        assert!(!embedding_goes_back(Some(true), Some(true), false));
-        assert!(!embedding_goes_back(Some(false), Some(true), false));
-        assert!(!embedding_goes_back(None, Some(false), false));
-        assert!(!embedding_goes_back(None, None, false));
-        assert!(!embedding_goes_back(None, Some(true), true));
-        // the word (no test of this binary writes the flag): undone once, and the room's record follows
-        assert!(host_embedding_written().is_none());
-        let backend = backend::Backend::Cpu;
-        decide_host_embedding("test-embedding-back", true);
-        plugin_session::record_drafter_room("test-embedding-back", "host", 3);
-        assert!(embedding_back_without_its_drafter(
-            backend,
-            "test-embedding-back"
-        ));
-        assert_eq!(host_embedding_decided("test-embedding-back"), Some(false));
-        assert_eq!(
-            plugin_session::printed_drafter_room("test-embedding-back"),
-            Some(("device", 3))
-        );
-        assert!(!embedding_back_without_its_drafter(
-            backend,
-            "test-embedding-back"
-        ));
-        assert!(!embedding_back_without_its_drafter(
-            backend,
-            "test-embedding-never-decided"
-        ));
-        // where it is asked: after the candidates placed none (and then they are asked once more), and with a
-        // drafter the plan leaves out
-        let flat = |source: &str| source.split_whitespace().collect::<Vec<_>>().join(" ");
-        let session = flat(include_str!("plugin_session.rs"));
-        let plan = session
-            .split_once("pub(crate) fn plan_pinned_drafter(")
-            .expect("the plan")
-            .1
-            .split_once("let reason = unplanned_drafter(name, written, &skipped, kind)?;")
-            .expect("its refusal")
-            .0;
-        assert!(
-            plan.contains("for again in [false, true] { for entry in candidates.iter().copied() {")
-        );
-        assert!(plan.contains(
-            "if again || !crate::embedding_back_without_its_drafter(self.chosen, name) { break; }"
-        ));
-        assert!(plan.contains("skipped.clear(); kind = io::ErrorKind::Unsupported; }"));
-        let source = include_str!("main.rs");
-        let code = flat(source.split_once("\n#[cfg(test)]").expect("the tests").0);
-        let leave = code
-            .split_once("fn leave_the_drafter_out(")
-            .expect("the leave-out")
-            .1
-            .split_once("true }")
-            .expect("its end")
-            .0;
-        assert!(leave.contains("let _back = embedding_back_without_its_drafter(backend, name);"));
-        // replicas share the one decision (no test of this binary sets it), and a server of several reads the
-        // others' card bytes again after an undo
-        assert!(code.contains("HOST_EMBEDDING_SHARED.load(std::sync::atomic::Ordering::Relaxed),"));
-        let replicas = code
-            .split_once("fn load_and_serve_replicas(")
-            .expect("the replicas")
-            .1
-            .split_once("for (replica, ordinal) in ordinals.iter().enumerate() {")
-            .expect("their loop")
-            .0;
-        assert!(replicas.contains("share_host_embedding_among_replicas();"));
-        assert!(code.contains(
-            "if several && in_host && host_embedding_decided(&declared.name) == Some(false) { beside = match \
-             reports_of(&admitted.iter().collect::<Vec<_>>()) { Ok(reports) => drafters_beside(&admitted, &reports),"
-        ));
-    }
-
     /// **Every served model fetches its own drafter and keeps its own host-embedding decision** (AMD's per-model rule of
     /// 2026-11-17): the prefetch runs for each served model that wants a pinned drafter, a load takes only the conversion
     /// its plan names and what no load took is dropped after the loads; each model's embedding decision is recorded by its
@@ -28070,7 +27896,7 @@ mod ",
         assert!(flat.contains(
             "for declared in &arguments.models { if wants_pinned_drafter(arguments, declared) { plugin_session::prefetch_pinned_drafter("
         ));
-        assert!(flat.contains("decide_host_embedding(&declared.name, embedding);"));
+        assert!(flat.contains("decide_host_embedding(&declared.name, keep);"));
         assert!(flat.contains("select_host_embedding(arguments.backend, &declared.name);"));
         let session = include_str!("plugin_session.rs");
         let session = session.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -28441,8 +28267,11 @@ mod ",
             .join(" ");
         for statement in [
             "let store = host_store_of(true, mixed, artifact.shape().recurrence_present != 0); \
-             let stores = prefix_store_split(arguments, store)?; let (held, pageable) = \
-             replica_host_hold( split.in_host(), kv_in_host, \
+             let stores = prefix_store_split(arguments, store)?; // (the weights the backend keeps in host memory \
+             are each replica's own pinned pages: the split reads the arena // less them, so they are held here once a \
+             replica, the review of 022d03e41, its High 1) let weights_in_host = split .in_host() \
+             .saturating_add(working.host_resident_weight_bytes); let (held, pageable) = \
+             replica_host_hold( weights_in_host, kv_in_host, \
              prefix_store_host_bound(arguments, store)?, ( stores.pageable, \
              transfer_staging_bytes(&reports, declared.positions, stores)?, ), drafter .as_ref() \
              .map_or(0, plugin_session::DrafterPlan::host_bytes), ); host.hold_host(held); \
@@ -29645,7 +29474,7 @@ mod ",
             "let _settled = plugin_session::drafter_image_in_flight(); \
              plugin_session::drop_unclaimed_drafter_prefetches();"
         ));
-        assert!(flat.contains("|| leave_the_drafter_out(arguments.backend, &host, name),"));
+        assert!(flat.contains("|| leave_the_drafter_out(&host, name),"));
     }
 
     /// **The Mac's Bielik case runs once its drafter is left out** (the Mac's run at f2300b8e6: `run --prompt 64
@@ -37569,7 +37398,7 @@ fn one_budget_applies(",
         // allowance the check did not answer.
         assert!(
             one_model.contains(
-                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(arguments.backend, &host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
+                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
             ),
             "the one-model root does not read the device's reports and run the one pre-load \
              check on every road, or its plan does not take the allowance it resolved"

@@ -3482,16 +3482,6 @@ pub(crate) fn record_drafter_room(name: &str, embedding: &'static str, rings: u6
     }
 }
 
-/// **Says where the embedding of the model called `name` is held after its drafter room was printed** (it went back to
-/// the device for want of its drafter, `crate::embedding_back_without_its_drafter`): the room's record keeps its rings.
-pub(crate) fn record_drafter_embedding(name: &str, embedding: &'static str) {
-    if let Ok(mut all) = DRAFTER_ROOMS.lock()
-        && let Some(room) = all.iter_mut().find(|(known, ..)| known == name)
-    {
-        room.1 = embedding;
-    }
-}
-
 /// The drafter room printed for the model called `name`, if one was: `(embedding, rings)`.
 pub(crate) fn printed_drafter_room(name: &str) -> Option<(&'static str, u64)> {
     DRAFTER_ROOMS
@@ -6161,67 +6151,52 @@ impl PluginHost {
         }
         let mut skipped: Vec<String> = Vec::new();
         let mut kind = io::ErrorKind::Unsupported;
-        // **the candidates are asked once more where the model's embedding went back to the device for want of a
-        // drafter** (the 3090's start of 2026-11-25: the embedding nobody wrote, taken to host memory for the drafter's
-        // room, left the host tier no room for the drafter's own tables; the drafter was left out and the embedding
-        // stayed, 2,542,796,800 B counted against `--ram`, and a written `--swap-ram 1GiB` was refused for them): with
-        // no drafter placed the embedding is the device's again, and the drafter is weighed against the host tier it
-        // leaves; whatever that second asking answers, the reports of this plan count no embedding kept in host memory
-        // for a drafter that was not placed (replicas keep their one decision, `crate::embedding_back_without_its_drafter`)
-        for again in [false, true] {
-            for entry in candidates.iter().copied() {
-                let Some(target) = target.as_ref() else {
-                    continue;
-                };
-                match self.planned_drafter(
-                    entry, target, seats, question, arena, encodings, budget, written,
-                ) {
-                    Ok(Some(plan)) => {
-                        println!(
-                            "{}",
-                            drafter_plan_line(&plan.figures(), plan.attach_bytes, seats, name)
-                        );
-                        println!(
-                            "tenta drafter_choice={} id={} reason={} model={name}",
+        for entry in candidates.iter().copied() {
+            let Some(target) = target.as_ref() else {
+                continue;
+            };
+            match self.planned_drafter(
+                entry, target, seats, question, arena, encodings, budget, written,
+            ) {
+                Ok(Some(plan)) => {
+                    println!(
+                        "{}",
+                        drafter_plan_line(&plan.figures(), plan.attach_bytes, seats, name)
+                    );
+                    println!(
+                        "tenta drafter_choice={} id={} reason={} model={name}",
+                        entry.kind.name(),
+                        entry.id,
+                        drafter_choice_reason(entry, choice, self.drafter_preference.get())
+                    );
+                    let because = if skipped.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (not {})", skipped.join("; "))
+                    };
+                    record_drafter_decision(
+                        name,
+                        format!(
+                            "{}({}) reason=detected{because}",
                             entry.kind.name(),
-                            entry.id,
-                            drafter_choice_reason(entry, choice, self.drafter_preference.get())
-                        );
-                        let because = if skipped.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" (not {})", skipped.join("; "))
-                        };
-                        record_drafter_decision(
-                            name,
-                            format!(
-                                "{}({}) reason=detected{because}",
-                                entry.kind.name(),
-                                entry.id
-                            ),
-                        );
-                        self.restore_drafter_plan(name, Some(plan));
-                        return Ok(());
-                    }
-                    Ok(None) => {
-                        skipped.push(format!(
-                            "{}: not placed on this card/backend (see the line above)",
                             entry.id
-                        ));
-                    }
-                    Err(error) => {
-                        println!("tenta drafter=none reason=\"{error}\" model={name}");
-                        kind = error.kind();
-                        skipped.push(format!("{}: {error}", entry.id));
-                    }
+                        ),
+                    );
+                    self.restore_drafter_plan(name, Some(plan));
+                    return Ok(());
+                }
+                Ok(None) => {
+                    skipped.push(format!(
+                        "{}: not placed on this card/backend (see the line above)",
+                        entry.id
+                    ));
+                }
+                Err(error) => {
+                    println!("tenta drafter=none reason=\"{error}\" model={name}");
+                    kind = error.kind();
+                    skipped.push(format!("{}: {error}", entry.id));
                 }
             }
-            if again || !crate::embedding_back_without_its_drafter(self.chosen, name) {
-                break;
-            }
-            // (the second asking's own answers name the refusal: the first's were read with the embedding in host)
-            skipped.clear();
-            kind = io::ErrorKind::Unsupported;
         }
         let reason = unplanned_drafter(name, written, &skipped, kind)?;
         println!("tenta drafter=none reason=\"{reason}\" model={name}");

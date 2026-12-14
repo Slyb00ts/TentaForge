@@ -1746,10 +1746,29 @@ fn card_working_parts(
             parts.graphs = Vec::new();
         }
     }
+    // **the embedding the host keeps is registered too** (pinned pages mapped into the card, the review of 022d03e41,
+    // its Medium 1): its real length, the manifest's `token_embd.weight` where the metadata came with it, else the
+    // statement's bound
+    let embedding_pages = if parts.host_resident_weights == 0 {
+        0
+    } else {
+        beside
+            .as_ref()
+            .and_then(|beside| {
+                beside
+                    .manifest
+                    .tensors
+                    .iter()
+                    .find(|tensor| tensor.name == "token_embd.weight")
+                    .map(|tensor| tensor.length)
+            })
+            .unwrap_or(parts.host_resident_weights)
+    };
     // every host byte but the ids' block tables is registered with the card
     let registered: Vec<u64> = host_held_pieces(&engine, streamed, false)
         .into_iter()
         .chain(pinned)
+        .chain(Some(embedding_pages).filter(|bytes| *bytes > 0))
         .collect();
     parts.tables.extend(registration_tables(
         registered,

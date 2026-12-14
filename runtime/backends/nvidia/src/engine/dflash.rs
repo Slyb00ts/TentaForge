@@ -493,10 +493,6 @@ struct Work {
     key_normed: DeviceBuffer,
     // draft: rows of the blocks of the requests
     ids: DeviceBuffer,
-    /// With the target's embedding in host memory: the drafter's rows of it (`draft_rows x hidden` BF16) and the identity
-    /// ids the gather reads them by (a 16-byte placeholder each otherwise).
-    embedding_rows: DeviceBuffer,
-    embedding_identity: DeviceBuffer,
     positions: DeviceBuffer,
     hidden: DeviceBuffer,
     coef: DeviceBuffer,
@@ -1195,23 +1191,6 @@ impl Engine {
             value: fb(rows.max(draft_rows) * kv)?,
             key_normed: fb(rows.max(draft_rows) * kv)?,
             ids: fb(draft_rows)?,
-            // the staging of the target's host embedding rows, the same at every embedding's home and format (the
-            // widest K-quant row), so the attach's buffers are a function of the shapes alone
-            embedding_rows: super::held::drafter_alloc(
-                &self.card,
-                draft_rows
-                    * self
-                        .host_embedding
-                        .as_ref()
-                        .map_or(0, |host| host.row_bytes)
-                        .max(host_embedding_row_bound(d)),
-            )?,
-            embedding_identity: {
-                let identity: Vec<u8> = (0..draft_rows as u32).flat_map(u32::to_le_bytes).collect();
-                let buffer = fb(draft_rows)?;
-                buffer.write(&identity).map_err(fail)?;
-                buffer
-            },
             positions: fb(draft_rows)?,
             hidden: fb(draft_rows * d)?,
             coef: fb(draft_rows * conv_rows)?,
@@ -2459,7 +2438,6 @@ impl Engine {
             card,
             kernels,
             embedding,
-            host_embedding,
             head,
             head_rows,
             buffers,
@@ -2534,17 +2512,6 @@ impl Engine {
             })
             .collect();
         work.ids.write(&ids).map_err(fail)?;
-        if let Some(host) = host_embedding.as_ref() {
-            // the target's embedding is in host memory: the block's rows go to the drafter's own small table
-            let tokens = ids
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|word| u32::from_le_bytes(*word));
-            work.embedding_rows
-                .write(&host.rows(tokens))
-                .map_err(fail)?;
-        }
         let pos: Vec<u8> = positions
             .iter()
             .flat_map(|position| {
@@ -2555,24 +2522,21 @@ impl Engine {
         let stream: &Stream = stream;
         let rows = rows_total as u32;
         let hidden_width = self_hidden(&shape);
-        let (source_rows, source_ids) = if host_embedding.is_some() {
-            (&work.embedding_rows, &work.embedding_identity)
-        } else {
-            (
-                match embedding_table {
-                    super::Table::Bf16(t)
-                    | super::Table::Q4K(t)
-                    | super::Table::Q5K(t)
-                    | super::Table::Q6KRows(t) => t,
-                    _ => {
-                        return Err(EngineError(
-                            "the drafter reads the target's embedding".into(),
-                        ));
-                    }
-                },
-                &work.ids,
-            )
-        };
+        // (a target's embedding kept in host memory is a table in mapped host pages: read where it lies, by token)
+        let (source_rows, source_ids) = (
+            match embedding_table {
+                super::Table::Bf16(t)
+                | super::Table::Q4K(t)
+                | super::Table::Q5K(t)
+                | super::Table::Q6KRows(t) => t,
+                _ => {
+                    return Err(EngineError(
+                        "the drafter reads the target's embedding".into(),
+                    ));
+                }
+            },
+            &work.ids,
+        );
         if matches!(embedding_table, super::Table::Bf16(_)) {
             let g = crate::emitter::kernels::embedding_gather::launch_config(rows, hidden_width)
                 .ok_or("gather launch")?;
@@ -3453,12 +3417,6 @@ fn body_bytes(
         + rings as u64 * dflash_ring_bytes(shape)
 }
 
-/// **The bytes of the widest K-quant row of a `model_dim`-wide embedding** (`Q6_K`, 210 bytes a block of 256 values): the
-/// staging of the target's host embedding rows a draft pass reads.
-const fn host_embedding_row_bound(model_dim: usize) -> usize {
-    model_dim.div_ceil(256) * 210
-}
-
 /// **Every buffer an attach of a drafter of `shape` allocates**, as it asks them, beside a target stepping `rows` rows over
 /// a served `window` (each seat's row of blocks one past it): the image's card part, the work buffers of the follow and
 /// draft passes, the rotary tables over the row's positions, the follow's item table and staging, the capture of the
@@ -3492,8 +3450,6 @@ fn attach_sizes(shape: &DFlashShape, rows: usize, logit_columns: u64, window: u6
         floats(wide * kv),
         floats(wide * kv),
         floats(wide * kv),
-        floats(draft),
-        (draft * host_embedding_row_bound(d)) as u64,
         floats(draft),
         floats(draft),
         floats(draft * d),

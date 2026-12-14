@@ -1625,6 +1625,7 @@ impl Card {
             pointer,
             bytes,
             owned: true,
+            pages: None,
         })
     }
 
@@ -1987,6 +1988,7 @@ impl GrowableBuffer {
             pointer: self.base,
             bytes: self.reserved,
             owned: false,
+            pages: None,
         }
     }
 
@@ -2300,6 +2302,9 @@ pub struct DeviceBuffer {
     bytes: usize,
     /// Whether this buffer owns its allocation (an [`Self::alias`] does not and frees nothing).
     owned: bool,
+    /// **The mapped host pages this view reads** ([`Card::alloc_pinned_mapped_view`]), kept alive by every view of them
+    /// (an alias included), so no view outlives its pages.
+    pages: Option<Arc<MappedHostPages>>,
 }
 
 impl Drop for DeviceBuffer {
@@ -2315,6 +2320,12 @@ impl Drop for DeviceBuffer {
 }
 
 impl DeviceBuffer {
+    /// **The page-locked host bytes behind a mapped host view** ([`Card::alloc_pinned_mapped_view`]), zero for card
+    /// memory.
+    pub fn mapped_host_bytes(&self) -> usize {
+        self.pages.as_ref().map_or(0, |pages| pages.held_bytes())
+    }
+
     pub fn len(&self) -> usize {
         self.bytes
     }
@@ -2446,6 +2457,7 @@ impl DeviceBuffer {
                 pointer: self.pointer + offset as u64,
                 bytes: len,
                 owned: false,
+                pages: self.pages.clone(),
             }),
             _ => Err(refusal("alias", "the range leaves the buffer")),
         }
@@ -3140,6 +3152,29 @@ impl Drop for PinnedBuffer {
     }
 }
 
+/// **Pinned host pages mapped into a card's address space and reached only through it** (the owner behind
+/// [`Card::alloc_pinned_mapped_view`]'s buffer and its aliases): it lends the host nothing, so the card's reads and
+/// writes of the pages are ordered as any card buffer's are, and [`PinnedBuffer`]'s `Sync` holds (no host slice is ever
+/// taken). Dropped with the last view, it waits for every stream of the card before the pages are unregistered, so no
+/// kernel still queued reads pages given back.
+pub(crate) struct MappedHostPages {
+    pages: PinnedBuffer,
+}
+
+impl Drop for MappedHostPages {
+    fn drop(&mut self) {
+        // a failed wait (a lost card) leaves nothing queued that can still read the pages
+        let _ = self.pages.card.synchronize();
+    }
+}
+
+impl MappedHostPages {
+    /// The page-locked bytes held (the length rounded to whole pages).
+    pub fn held_bytes(&self) -> usize {
+        self.pages.pages.len()
+    }
+}
+
 impl PinnedBuffer {
     pub fn len(&self) -> usize {
         self.bytes
@@ -3420,6 +3455,28 @@ impl Card {
             (self.driver.entries.mem_host_get_device_pointer)(&mut device, buffer.pointer, 0)
         })?;
         Ok((buffer, device))
+    }
+
+    /// **[`Self::alloc_pinned_mapped`] as a buffer kernels take**: one [`DeviceBuffer`] over the pages' device address
+    /// that owns the pages ([`MappedHostPages`]), so code that reads whole buffers reads them over the link where they lie
+    /// (a hybrid model's embedding table kept in host memory). The pages are reached only through the card's address:
+    /// the host holds no slice of them, so they are written and read as any card buffer is (a weight fill's copies
+    /// included), and they are given back only once the last view of them is dropped and the card is waited.
+    ///
+    /// # Errors
+    /// The allocation's or the registration's refusal, or a card that maps no registered memory.
+    pub fn alloc_pinned_mapped_view(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<DeviceBuffer, DriverError> {
+        let (pages, address) = self.alloc_pinned_mapped(bytes.max(16))?;
+        Ok(DeviceBuffer {
+            card: Arc::clone(self),
+            pointer: address,
+            bytes: bytes.max(16),
+            owned: false,
+            pages: Some(Arc::new(MappedHostPages { pages })),
+        })
     }
 
     /// The body of [`Self::alloc_pinned`] and [`Self::alloc_pinned_mapped`]: the pages registered under `flags`.

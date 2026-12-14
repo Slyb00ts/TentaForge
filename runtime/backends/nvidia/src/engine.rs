@@ -1762,8 +1762,8 @@ struct Mxfp4 {
     scale2: f32,
 }
 
-/// The host's own request for the host embedding, made when the default drafter fits beside the target only with it
-/// (`tenta`'s slot derivation, [`keep_host_embedding_for_drafter`]).
+/// The host's own request for the host embedding (`tenta`'s slot derivation, [`keep_host_embedding_for_drafter`]): by
+/// default for every hybrid model on a discrete card.
 static HOST_EMBEDDING_FOR_DRAFTER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1775,8 +1775,8 @@ pub fn host_embedding_requested() -> bool {
     HOST_EMBEDDING_FOR_DRAFTER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// **The host asks (or stops asking) for the host embedding because the drafter needs the room** (process-wide, in
-/// process; a worker-hosted backend does not see it).
+/// **The host asks (or stops asking) for the host embedding** (process-wide, in process; a worker-hosted backend does not
+/// see it).
 pub fn keep_host_embedding_for_drafter(keep: bool) {
     HOST_EMBEDDING_FOR_DRAFTER.store(keep, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1790,34 +1790,6 @@ pub fn host_embedding_offer(vocabulary: u64, hidden: u64, hybrid: bool) -> u64 {
         vocabulary.saturating_mul(hidden).saturating_mul(2)
     } else {
         0
-    }
-}
-
-/// **The embedding table kept in host memory** (the host asked, [`host_embedding_requested`]): its BF16 rows, and the identity ids
-/// (`0, 1, 2, ..`) the gather reads the device table (`rows x hidden`, [`Engine::embedding`]) by position with.
-struct HostEmbedding {
-    bytes: Vec<u8>,
-    row_bytes: usize,
-    identity: DeviceBuffer,
-    /// The row a token past the vocabulary reads: BF16 quiet NaNs, or K-quant blocks whose `d` is a NaN (every value of the block decodes to NaN).
-    nan_row: Vec<u8>,
-}
-
-impl HostEmbedding {
-    /// The rows of the tokens `ids` name, in order; a token past the vocabulary gets the BF16 quiet NaN, which the gather
-    /// kernel widens to its own out-of-range value (`0x7fc00000`).
-    fn rows(&self, ids: impl Iterator<Item = u32>) -> Vec<u8> {
-        let vocabulary = self.bytes.len() / self.row_bytes;
-        let mut out = Vec::new();
-        for id in ids {
-            match (id as usize) < vocabulary {
-                true => out.extend_from_slice(
-                    &self.bytes[id as usize * self.row_bytes..(id as usize + 1) * self.row_bytes],
-                ),
-                false => out.extend_from_slice(&self.nan_row),
-            }
-        }
-        out
     }
 }
 
@@ -2245,8 +2217,6 @@ pub struct Engine {
     kernels: Kernels,
     layers: Vec<Layer>,
     embedding: Table,
-    /// The embedding's host rows where it does not live on the card (the device `embedding` is then the step's small table).
-    host_embedding: Option<HostEmbedding>,
     head: Table,
     /// **The bytes the weights hold on the card** ([`held`]).
     weights_held: u64,
@@ -2984,7 +2954,7 @@ impl Engine {
                 error
             }
         })
-        .map(|(engine, fill)| EngineCut::new(fill, move |fill| engine.finished(fill)))
+        .map(|(engine, fill)| EngineCut::new(fill, move |_| Ok(engine)))
     }
 
     /// [`Self::from_source`] for one rank of a tensor group: `source` answers the rank's shards, `shape` is the
@@ -3026,19 +2996,7 @@ impl Engine {
                 error
             }
         })
-        .and_then(|(engine, fill)| {
-            EngineCut::new(fill, move |fill| engine.finished(fill)).filled_from(file)
-        })
-    }
-
-    /// **The engine once its weights are whole**: an embedding the host keeps taken from its host destination.
-    fn finished(mut self, fill: &mut WeightFill) -> R<Self> {
-        if let Some(host) = self.host_embedding.as_mut() {
-            host.bytes = fill
-                .take_host("token_embd.weight")
-                .ok_or("the host embedding has no destination")?;
-        }
-        Ok(self)
+        .and_then(|(engine, fill)| EngineCut::new(fill, move |_| Ok(engine)).filled_from(file))
     }
 
     /// **The engine cut**: every kernel, step buffer, pool and weight allocated, the weights not yet written; the
@@ -3062,8 +3020,9 @@ impl Engine {
             .map_or(mxfp4_gemm_s8::CANONICAL_PIECES, |x| x.pieces());
         let layers_n = shape.layers.min(layers_limit.unwrap_or(usize::MAX));
         let t = target_of(card)?;
-        // every weight the build uploads is counted at what its allocation takes (the memory contract's C6)
-        let weights_held = held::Held::open(card, held::HeldKind::Weights);
+        // every weight the build uploads is counted at what its allocation takes (the memory contract's C6), packed end to
+        // end in one reservation
+        let weights_held = held::Held::open_packed(card, held::HeldKind::Weights);
         let steps_held = held::Held::open(card, held::HeldKind::Steps);
         let mut keep = Vec::new();
         // the model's FP4 format: layer 0's feed-forward gate is FP4 in every profile this engine runs
@@ -3648,7 +3607,6 @@ impl Engine {
             _modules: keep,
         };
         let mut fill = WeightFill::default();
-        let mut host_embedding: Option<HostEmbedding> = None;
         // a model with no `output.weight` ties its head to the Q6_K embedding's rows: their `(k, n)`
         let mut tied_embedding: Option<(u32, u32)> = None;
         let embedding = match file.kind("token_embd.weight") {
@@ -3678,10 +3636,10 @@ impl Engine {
                     )));
                 }
                 let tied = kind == WeightKind::Q6K && file.kind("output.weight").is_err();
-                let (block_bytes, d_at) = match kind {
-                    WeightKind::Q4K => (144_usize, 0_usize),
-                    WeightKind::Q5K => (176, 0),
-                    _ => (210, 208),
+                let block_bytes = match kind {
+                    WeightKind::Q4K => 144_usize,
+                    WeightKind::Q5K => 176,
+                    _ => 210,
                 };
                 let row_bytes = k as usize / 256 * block_bytes;
                 let raw_bytes = n as usize * row_bytes;
@@ -3696,28 +3654,14 @@ impl Engine {
                     tied_embedding = Some((k, n));
                 }
                 let table = if host_embedding_requested() {
-                    // **A K-quant embedding kept in host memory** (the drafter's room): each step copies the rows its tokens name, raw ggml blocks,
-                    // into a small device table and the table's own gather kernel reads them by position: the same bits as the whole table on the card
+                    // **A K-quant embedding kept in host memory** (the host asked): raw ggml blocks in mapped host pages,
+                    // read by the table's own gather kernel over the link: the same bits as the whole table on the card
                     eprintln!(
-                        "tenta host_embedding=on bytes={raw_bytes} format={kind:?} (the host asked for the drafter's room)"
+                        "tenta host_embedding=on bytes={raw_bytes} format={kind:?} (the host asked)"
                     );
-                    let stage_rows = limits.max_rows.max(1);
-                    let identity: Vec<u8> =
-                        (0..stage_rows as u32).flat_map(u32::to_le_bytes).collect();
-                    let mut nan_row = vec![0_u8; row_bytes];
-                    for block in nan_row.chunks_exact_mut(block_bytes) {
-                        block[d_at..d_at + 2].copy_from_slice(&0x7e00_u16.to_le_bytes());
-                    }
-                    let stage = zeros(card, stage_rows * row_bytes)?;
-                    fill.name_host("token_embd.weight", raw_bytes, form)?;
-                    host_embedding = Some(HostEmbedding {
-                        // filled from the fill's host destination once the weights are in
-                        bytes: Vec::new(),
-                        row_bytes,
-                        identity: held::upload_weight(card, &identity)?,
-                        nan_row,
-                    });
-                    stage
+                    let table = card.alloc_pinned_mapped_view(raw_bytes).map_err(fail)?;
+                    fill.name("token_embd.weight", &table, (0, raw_bytes), form)?;
+                    table
                 } else {
                     let table = held::weight_of(card, raw_bytes)?;
                     fill.name("token_embd.weight", &table, (0, raw_bytes), form)?;
@@ -3733,26 +3677,13 @@ impl Engine {
                 let (k, n) = file.dims("token_embd.weight")?;
                 let bytes = k as usize * n as usize * 2;
                 let form = (WeightForm::Plain { step: 512, k }, Pull::Bf16);
-                // A BF16 embedding is read one row a token. Where the host asks, the table stays in host memory:
-                // each step copies the rows its tokens name into a small device table (`rows x hidden` BF16) and the same
-                // gather kernel reads them by position, the same bits with 2.5 GB of the 27B off the card.
+                // A BF16 embedding is read one row a token. Where the host asks, the table stays in mapped host memory and
+                // the same gather kernel reads a token's row over the link: the same bits with 2.5 GB of the 27B off the card.
                 if host_embedding_requested() {
-                    eprintln!(
-                        "tenta host_embedding=on bytes={bytes} (the host asked for the drafter's room)"
-                    );
-                    let stage_rows = limits.max_rows.max(1);
-                    let identity: Vec<u8> =
-                        (0..stage_rows as u32).flat_map(u32::to_le_bytes).collect();
-                    fill.name_host("token_embd.weight", bytes, form)?;
-                    host_embedding = Some(HostEmbedding {
-                        bytes: Vec::new(),
-                        row_bytes: 2 * shape.hidden as usize,
-                        identity: held::upload_weight(card, &identity)?,
-                        nan_row: std::iter::repeat_n([0xc0u8, 0x7f], shape.hidden as usize)
-                            .flatten()
-                            .collect(),
-                    });
-                    Table::Bf16(zeros(card, stage_rows * 2 * shape.hidden as usize)?)
+                    eprintln!("tenta host_embedding=on bytes={bytes} (the host asked)");
+                    let table = card.alloc_pinned_mapped_view(bytes).map_err(fail)?;
+                    fill.name("token_embd.weight", &table, (0, bytes), form)?;
+                    Table::Bf16(table)
                 } else {
                     let table = held::weight_of(card, bytes)?;
                     fill.name("token_embd.weight", &table, (0, bytes), form)?;
@@ -4087,7 +4018,6 @@ impl Engine {
             kernels,
             state_format,
             kv_e4m3,
-            host_embedding,
             has_q8: layers.iter().any(Layer::has_q8),
             has_fp8: layers.iter().any(Layer::has_fp8),
             skip_head: false,
@@ -6300,17 +6230,6 @@ impl Engine {
             table: table_d,
             ..
         } = &self.buffers;
-        // The host-embedding rows are copied on the card's legacy stream, which a blocking stream such as the engine's
-        // waits for (and it for them); the other row buffers are filled by copies queued on the engine's stream.
-        if let (
-            Some(host),
-            Table::Bf16(stage) | Table::Q4K(stage) | Table::Q5K(stage) | Table::Q6KRows(stage),
-        ) = (&self.host_embedding, &self.embedding)
-        {
-            stage
-                .write(&host.rows(rows.iter().map(|r| r.token)))
-                .map_err(fail)?;
-        }
         // A buffer whose bytes are those of the last write is not written again (a seat's slot and block-table row
         // stay the same for many steps); a refused write leaves its buffer unknown, so the next one is made.
         let mut last = self
@@ -6494,11 +6413,10 @@ impl Engine {
     }
 
     /// Whether this engine can chain greedy decode steps: one card that leaves a step on the stream, whose rows are the
-    /// plain token and position buffers (no host-embedding rows, no shifted rotary positions of an image seat).
+    /// plain token and position buffers (no shifted rotary positions of an image seat).
     #[must_use]
     pub fn chain_supported(&self) -> bool {
         self.defers_steps()
-            && self.host_embedding.is_none()
             && self.rope_mode() == images::RopeMode::Plain
             && self.head_rows == self.shape.vocabulary
     }
@@ -7193,7 +7111,6 @@ impl Engine {
             kernels,
             layers,
             embedding,
-            host_embedding,
             head,
             head_rows,
             has_q8,
@@ -8096,12 +8013,7 @@ impl Engine {
                     0,
                     &[
                         Arg::Ptr(table),
-                        // the host rows were copied in token order: read them by position
-                        Arg::Ptr(
-                            host_embedding
-                                .as_ref()
-                                .map_or(&ids_d, |host| &host.identity),
-                        ),
+                        Arg::Ptr(&ids_d),
                         Arg::Ptr(&x),
                         Arg::U32(hidden),
                         Arg::U32(vocabulary),
@@ -8117,11 +8029,7 @@ impl Engine {
                         0,
                         &[
                             Arg::Ptr(table),
-                            Arg::Ptr(
-                                host_embedding
-                                    .as_ref()
-                                    .map_or(&ids_d, |host| &host.identity),
-                            ),
+                            Arg::Ptr(&ids_d),
                             Arg::Ptr(&x),
                             Arg::U32(hidden),
                             Arg::U32(vocabulary),
@@ -8147,11 +8055,7 @@ impl Engine {
                         0,
                         &[
                             Arg::Ptr(table),
-                            Arg::Ptr(
-                                host_embedding
-                                    .as_ref()
-                                    .map_or(&ids_d, |host| &host.identity),
-                            ),
+                            Arg::Ptr(&ids_d),
                             Arg::Ptr(&x),
                             Arg::U32(hidden),
                             Arg::U32(vocabulary),
@@ -11195,11 +11099,11 @@ mod tests {
         );
     }
 
-    /// **An embedding the host keeps is the file's rows, filled after the cut**: Qwen3.5 0.8B cut with the host asked
-    /// for the drafter's room holds the embedding's raw rows in host memory, byte for byte the file's, and its head
+    /// **An embedding the host keeps is the file's rows, filled through the card**: Qwen3.5 0.8B cut with the host asked
+    /// holds the embedding's raw rows in mapped host memory, byte for byte the file's, and its head
     /// (tied to those rows where the file has no `output.weight`) on the card.
     ///
-    /// **Mutation.** Drop the host bytes' assignment in `filled`: the host embedding holds nothing.
+    /// **Mutation.** Name the table on the card instead of the mapped pages: `mapped_host_bytes` is zero.
     #[test]
     #[ignore = "opens card 0 and reads Qwen3.5 0.8B"]
     fn an_embedding_the_host_keeps_is_the_files_rows() {
@@ -11225,9 +11129,20 @@ mod tests {
             .kquant("token_embd.weight")
             .expect("the rows")
             .raw;
-        let host = engine.host_embedding.as_ref().expect("a host embedding");
-        assert_eq!(host.bytes.len(), raw.len());
-        assert!(host.bytes == raw, "the host embedding is the file's rows");
+        let (Table::Q6KRows(table) | Table::Q4K(table) | Table::Q5K(table)) = &engine.embedding
+        else {
+            panic!("a K-quant embedding");
+        };
+        assert!(
+            table.mapped_host_bytes() >= raw.len(),
+            "the table is mapped host pages"
+        );
+        let mut rows = vec![0_u8; raw.len()];
+        table
+            .alias(0, raw.len())
+            .and_then(|whole| whole.read(&mut rows))
+            .expect("the rows read back");
+        assert!(rows == raw, "the host embedding is the file's rows");
     }
 
     /// The grid is the splits of the longest row at the effective split the kernels use: given another rule (the cap of

@@ -7952,10 +7952,10 @@ pub(crate) fn detect(facts: DetectionFacts) -> Result<&'static str, String> {
     ))
 }
 
-/// **The bytes `backend` would keep in host memory if asked, so that the default drafter fits** (the host
-/// embedding of a hybrid NVIDIA model on a discrete card; zero for every other backend, a dense shape, a
-/// unified-memory machine). The slot derivation takes it where
-/// the drafter does not fit beside the target without it, or where it serves more slots beside the drafter.
+/// **The bytes `backend` would keep in host memory if asked** (the host embedding of a hybrid NVIDIA model on a discrete
+/// card; zero for every other backend, a dense shape, a unified-memory machine). Under one byte budget a model whose
+/// backend offers it keeps its embedding there by default on every road, whatever its drafter (`server_seats`, the
+/// one-shot roads).
 pub(crate) fn host_resident_offer(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -7977,8 +7977,8 @@ pub(crate) fn host_resident_offer(
     }
 }
 
-/// **Asks `backend` to keep what [`host_resident_offer`] names in host memory (or stops asking)**, for the
-/// drafter's room; the placement reports read after it and the loads that follow carry the request.
+/// **Asks `backend` to keep what [`host_resident_offer`] names in host memory (or stops asking)**; the placement
+/// reports read after it and the loads that follow carry the request.
 pub(crate) fn request_host_resident(backend: Backend, keep: bool) {
     match backend {
         Backend::Amd | Backend::Cpu => {}
