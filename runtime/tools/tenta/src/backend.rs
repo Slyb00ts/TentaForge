@@ -2833,7 +2833,12 @@ pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
 /// (`cards`), so a tensor group, whose packed calls run whole, states no cut and its call stays capped at what the
 /// budget writes (the review of the pair's wide passes, its first Medium). NVIDIA cuts a lone chunk's pass only and
 /// runs a packed call whole, so its stays capped at what the budget writes; so does every other Apple GPU engine's. A call
-/// carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU).
+/// carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU). **The Apple
+/// GPU's row leads a burst with its shortest prompt** ([`tenta_serving::concurrent::PackedCut::burst_lead`]): under the
+/// 4,096-row word eight 1K clients seated at once filled both of the first two calls with eight chunks, so the first
+/// answered at 1.29 s against 0.70 s under 2,048 and the median 1.50 s
+/// (`evidence/TF-P02-140/apple-qwen4-omlx-series-20261214.md`); the head's prompt now crosses first, alone, and the seven
+/// pack as before. AMD's row leaves it off (its two-seat calls already carry its first seats to their first tokens).
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -2848,6 +2853,7 @@ pub(crate) fn packed_cut(
                     runs,
                     least,
                     seats: runs,
+                    burst_lead: true,
                 },
             )
         }
@@ -2866,6 +2872,7 @@ pub(crate) fn packed_cut(
                 runs,
                 least: 2,
                 seats: AMD_PACKED_CUT_SEATS.min(runs),
+                burst_lead: false,
             })
         }
         _ => {
@@ -3140,9 +3147,10 @@ pub(crate) fn apple_wide_pass_word(
 
 /// **The layouts [`apple_wide_pass_word`] offers a word, and the word**: 4,096 rows for Qwen4-35B-A3B since the
 /// series of 2026-12-13 (ADR-0050 amendment of 2026-12-13): eight clients' own 1K prompts pack into two passes where
-/// they took four, aggregate decode 322 against 283 t/s and the last first token 1.54 against 1.78 s, a lone prompt
+/// they took four, 268.6 against 255 t/s over the wall and the last first token 1.54 against 1.78 s, a lone prompt
 /// level from 2K to 64K (HTTP, rested, alternated; `evidence/TF-P02-140/apple-qwen4-omlx-series-20261214.md`). The
-/// first of the eight answers later (1.29 against 0.70 s): it waits for the pass the others ride. Its rows' bits are
+/// first of the eight leads the burst (the row's `burst_lead`, 0.22 s where it waited 1.29 s for the pass the others
+/// ride). Its rows' bits are
 /// those of passes of 512 (`stream_engine_tests::qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`, the packed
 /// tests under `SERVED_WORD`).
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -8295,7 +8303,8 @@ mod pass_rules_tests {
     /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
     /// record walked) none; any other shape there none. On AMD a routed-stream shape states one run a whole 256-row
     /// chunk of its packed pass, of two tokens or more, no more than the pass holds words, and only where calls pack (its
-    /// shared drafter attached or not); a hybrid shape none.
+    /// shared drafter attached or not); a hybrid shape none. The Apple GPU's row leads a burst with its shortest
+    /// prompt, AMD's does not.
     ///
     /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, withheld from AMD
     /// with a drafter attached, stated on a load whose calls do not pack, stated on AMD's tensor group (whose packed calls
@@ -8308,6 +8317,7 @@ mod pass_rules_tests {
             runs: 8,
             least: 2,
             seats: AMD_PACKED_CUT_SEATS,
+            burst_lead: false,
         });
         let packing = |call: usize| DeviceFigures {
             prefill_call_rows: call,
@@ -8343,6 +8353,7 @@ mod pass_rules_tests {
                     runs: 2,
                     least: 2,
                     seats: 2,
+                    burst_lead: false,
                 })
             );
         }
@@ -8353,6 +8364,7 @@ mod pass_rules_tests {
                 runs: 4,
                 least: 32,
                 seats: 4,
+                burst_lead: true,
             });
             for (shape, words, cut) in [
                 (&shape, (512, 2_048), None),

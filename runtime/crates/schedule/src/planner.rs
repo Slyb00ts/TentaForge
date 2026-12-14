@@ -453,11 +453,55 @@ pub fn pack_prompts(
 /// of all of them does where the backend's packing gains nothing past a few, so the host's order carries its first seats
 /// to their first tokens in calls of `seats` chunks before the later ones start, where a call of every waiting seat
 /// would answer them all together at the last one's time; `seats` equal to `runs` packs every waiting seat.
+///
+/// **And whether a burst's shortest prompt is written ahead of it** (`burst_lead`, the backend's row; [`burst_lead`]):
+/// eight requests seated at once, none started, fill every call to the call rows, so each prompt's chunks ride passes of
+/// every seat's rows and all eight answer together near the last; with the row on, the order's head (the fewest tokens
+/// left) is written first, alone, and the rest are packed after it as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedCut {
     pub runs: usize,
     pub least: usize,
     pub seats: usize,
+    pub burst_lead: bool,
+}
+
+/// **Whether a packed call carries the head's prompt alone, ahead of a burst** ([`PackedCut::burst_lead`]; the Apple
+/// GPU's eight simultaneous 1K clients of 2026-12-14): where the backend's row says so (`cut`, its row whether or not
+/// decoders wait), at least two prompts wait for the call (`waiting`), no seat seated has written a chunk (`started`
+/// false: a burst is led once, at its start, never seat by seat, and never beside seats already served), and the
+/// head's prompt (`head_rest` tokens, the first in the host's order: the fewest left) fits one call of `call_rows` ([`BackendRules::prefill_call_rows`]). The head is then written in passes of its own rows (one run where
+/// the backend runs one and no decoder waits) and answers its first token about one call ahead of the burst, where it
+/// waited for passes as wide as every seat's chunks; the others then pack exactly as without the lead, at the cost of
+/// one pass of the head's rows, which their own calls no longer carry. **The serving driver answers the head's first
+/// token as its call ends** (the lead's slice hands on to nothing), **and keeps no decode gap while the call it would make
+/// next carries a seat of the led burst** (a member held for room, or a call of later arrivals only, keeps the gap; the
+/// review of ead4ee887, its M2): the burst's packed calls run whole and the head decodes between them, where a cut budget split each
+/// call into segments of 75 to 220 ms beside it (a 3,499-row call 0.62 s in four pieces against about 0.45 s whole,
+/// `evidence/TF-P02-140/raw/apple-qwen4-series-end-20261214/run-lead/`). A burst of long prompts (a head past one call), a
+/// lone prompt, a burst beside started or decoding seats, and every backend whose row leaves it off pack as before.
+/// **A seat the lead's call refused and abandoned still passes over the seats seated before it** in the driver's
+/// starvation guard (the review of ead4ee887, its H1), so a stream of refused short leaders never holds a longer prompt
+/// back for good.
+///
+/// **A lead goes on until its head's prompt is written** (`head_leads`: the head is the request the lead began for; the
+/// review of ead4ee887, its M1): a run the planner stopped short (its unpriced 2,048 tokens of a 3,072-token head) or a
+/// room or snapshot cut leaves the head started, and it is still written alone, from where it stands, within each run's
+/// own bounds.
+#[must_use]
+pub fn burst_lead(
+    cut: Option<PackedCut>,
+    waiting: usize,
+    started: bool,
+    head_rest: usize,
+    call_rows: usize,
+    head_leads: bool,
+) -> bool {
+    cut.is_some_and(|cut| cut.burst_lead)
+        && waiting >= 2
+        && (!started || head_leads)
+        && head_rest > 0
+        && head_rest <= call_rows
 }
 
 /// **The chunks one packed call the backend cuts carries** (ABI 82): [`pack_prompts`] within `cut` ([`PackedCut`]): a
@@ -3200,12 +3244,45 @@ mod tests {
         );
     }
 
+    /// [`super::burst_lead`]: only where the row says so, two prompts or more wait, none has started (or the head is the
+    /// lead's own, going on), and the head's prompt fits one call; a lone prompt, a started burst, a long head or no row
+    /// packs as before.
+    ///
+    /// **Mutation caught.** Dropping any of the five conditions fails one line.
+    #[test]
+    fn a_bursts_head_leads_only_where_the_row_says_so_and_its_prompt_fits_a_call() {
+        let on = Some(super::PackedCut {
+            runs: 8,
+            least: 32,
+            seats: 8,
+            burst_lead: true,
+        });
+        let off = on.map(|cut| super::PackedCut {
+            burst_lead: false,
+            ..cut
+        });
+        assert!(super::burst_lead(on, 8, false, 905, 4_096, false));
+        assert!(super::burst_lead(on, 2, false, 4_096, 4_096, false));
+        assert!(!super::burst_lead(on, 1, false, 905, 4_096, false));
+        assert!(!super::burst_lead(on, 8, true, 905, 4_096, false));
+        assert!(!super::burst_lead(on, 8, false, 4_097, 4_096, false));
+        assert!(!super::burst_lead(on, 8, false, 0, 4_096, false));
+        assert!(!super::burst_lead(off, 8, false, 905, 4_096, false));
+        assert!(!super::burst_lead(None, 8, false, 905, 4_096, false));
+        // the lead's own head goes on leading from where its run stopped, within one call, under the row
+        assert!(super::burst_lead(on, 8, true, 1_024, 4_096, true));
+        assert!(!super::burst_lead(on, 8, true, 1_024, 4_096, false));
+        assert!(!super::burst_lead(off, 8, true, 1_024, 4_096, true));
+        assert!(!super::burst_lead(on, 8, true, 0, 4_096, true));
+    }
+
     #[test]
     fn a_packed_call_the_backend_cuts_carries_its_call_rows_beside_decoders() {
         let cut = super::PackedCut {
             runs: 4,
             least: 32,
             seats: 4,
+            burst_lead: false,
         };
         let rules = BackendRules {
             prefill_call_rows: 2_048,

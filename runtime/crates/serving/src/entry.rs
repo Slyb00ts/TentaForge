@@ -4007,6 +4007,13 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
         self.flow.prefill_remaining()
     }
 
+    /// **Whether this request's prefill has written a prompt chunk**: a prompt started, so no burst it is part of is led
+    /// ([`tenta_schedule::planner::burst_lead`]).
+    #[must_use]
+    pub const fn prompt_started(&self) -> bool {
+        self.prefilled_tokens > 0
+    }
+
     /// How many of the prompt's pinned chunks are still to run; zero once it is written.
     #[must_use]
     pub fn prefill_chunks_remaining(&self) -> usize {

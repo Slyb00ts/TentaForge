@@ -359,3 +359,345 @@ fn beside_a_decoding_seat_the_hold_is_kept() {
         "a run started at {first_run:?} while seat zero decoded"
     );
 }
+
+/// What [`a_burst`] wrote: every packed call and every run (each chunk's slot and first position), the turn at which
+/// each seat's first token was committed, the packed calls made before it, and the calls the backend was offered a cut
+/// budget for (each a segment).
+struct Burst {
+    calls: Vec<Vec<(u32, u64)>>,
+    runs: Vec<Vec<(u32, u64)>>,
+    first_token_turn: Vec<usize>,
+    calls_before_first_token: Vec<usize>,
+    segments: usize,
+}
+
+/// **A burst seated at once** (the Apple GPU's eight simultaneous clients of 2026-12-14): seat 0's 180-byte prompt
+/// (two chunks of 128) and three 360-byte prompts (three chunks each), all seated before the first turn, on a driver
+/// whose calls carry up to 512 rows (four chunks), that runs chunk runs, keeps a 250 ms decode gap, a 5 s hold, 1 ms a
+/// prompt token and cuts every budgeted pass, a packed one too, into three segments, its packed rule `burst_lead` as
+/// given.
+fn a_burst(burst_lead: bool) -> Burst {
+    let scripts: Vec<Vec<u32>> = (0..4)
+        .map(|seat| (0..6).map(|step| ((seat + step) % 2) as u32).collect())
+        .collect();
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .packing_prefill()
+        .running_chunks(None)
+        .pausing_prefill_per_token(Duration::from_millis(1))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .cutting_passes(3)
+        .cutting_packed_passes();
+    let mut world = ConcurrentWorld::over(steps).expect("a four-seat world");
+    // a hold the next prompt's chunks fit, as the cell's observed price did: the lead's slice must end on its own rule
+    world.serving.set_prefill_slice(Duration::from_secs(5));
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        chunk_run: true,
+        decode_gap: Some(Duration::from_millis(250)),
+        prompt_cut: Some(100),
+        prefill_call_rows: 512,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead,
+        }),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    for (seat, words) in [30, 60, 60, 60].into_iter().enumerate() {
+        world
+            .seat(&prompt_of(words))
+            .unwrap_or_else(|_| panic!("request {seat}"));
+    }
+    let mut first_token_turn = vec![usize::MAX; 4];
+    let mut calls_before_first_token = vec![usize::MAX; 4];
+    for turn in 0..10_000 {
+        let advanced = world.advance().expect("a turn");
+        let calls = world.steps.borrow().prefill_calls.len();
+        for (seat, progress) in world.serving.seat_progress().iter().enumerate() {
+            if progress.generated_tokens > 0
+                && let (Some(first), Some(before)) = (
+                    first_token_turn.get_mut(seat),
+                    calls_before_first_token.get_mut(seat),
+                )
+                && *first == usize::MAX
+            {
+                *first = turn;
+                *before = calls;
+            }
+        }
+        if advanced == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        world.serving.take_answers().len(),
+        4,
+        "every request answers"
+    );
+    let steps = world.steps.borrow();
+    let of = |calls: &[Vec<(u32, u64, usize, bool)>]| -> Vec<Vec<(u32, u64)>> {
+        calls
+            .iter()
+            .map(|call| call.iter().map(|chunk| (chunk.0, chunk.1)).collect())
+            .collect()
+    };
+    Burst {
+        calls: of(&steps.prefill_calls),
+        runs: of(&steps.chunk_run_calls),
+        first_token_turn,
+        calls_before_first_token,
+        segments: steps.cut_calls.len(),
+    }
+}
+
+/// **A burst's shortest prompt is written ahead of it, where the backend's row says so**
+/// ([`tenta_schedule::planner::burst_lead`]): with the row off, the first call carries every seat's first chunk and the
+/// second every seat's second, so the shortest prompt answers only once a call of four seats' rows has run twice; with
+/// it on, the shortest prompt crosses first as one run, alone, and the three others are then packed together exactly as
+/// before (their first chunks in one call, their second in the next, their tails in the last). The head's first token
+/// is answered before the burst's first packed call, and the burst's calls run whole beside its decode (no cut budget
+/// offered), the head decoding between them.
+///
+/// **Mutation.** `burst_lead` answering `false`, `chunk_run_of` keeping the burst's head beside the seats, the lead's
+/// slice handing on to the burst, or the gap kept while the led burst's prompts are unwritten: this fails.
+#[test]
+fn a_bursts_shortest_prompt_is_written_ahead_of_it() {
+    let before = a_burst(false);
+    assert!(before.runs.is_empty(), "{:?}", before.runs);
+    assert_eq!(
+        before.calls.first(),
+        Some(&vec![(0, 0), (1, 0), (2, 0), (3, 0)]),
+        "{:?}",
+        before.calls
+    );
+    let now = a_burst(true);
+    assert_eq!(
+        now.runs,
+        vec![vec![(0, 0), (0, 128)]],
+        "calls {:?}",
+        now.calls
+    );
+    assert!(
+        now.calls
+            .iter()
+            .all(|call| call.iter().all(|&(seat, _)| seat != 0)),
+        "{:?}",
+        now.calls
+    );
+    assert_eq!(
+        now.calls,
+        vec![
+            vec![(1, 0), (2, 0), (3, 0)],
+            vec![(1, 128), (2, 128), (3, 128)],
+            vec![(1, 256), (2, 256), (3, 256)],
+        ]
+    );
+    // the head answers before the others, and no later than it did without the lead
+    let head = now.first_token_turn[0];
+    assert!(
+        now.first_token_turn[1..].iter().all(|&turn| turn > head),
+        "{:?}",
+        now.first_token_turn
+    );
+    assert!(
+        head <= before.first_token_turn[0],
+        "{:?} against {:?}",
+        now.first_token_turn,
+        before.first_token_turn
+    );
+    assert_eq!(
+        now.calls_before_first_token[0], 0,
+        "the head answered after a packed call"
+    );
+    assert_eq!(now.segments, 0, "a led burst's call was offered a cut");
+}
+
+/// A packed driver with the burst lead on: calls of `call_rows`, chunk runs, and the scripted executor `steps` (four
+/// seats, packing, running chunks); `gap` keeps a 250 ms decode gap on virtual time with every budgeted pass cut in three.
+fn lead_world(steps: ScriptedSteps, call_rows: usize, gap: bool) -> ConcurrentWorld {
+    let mut steps = steps.packing_prefill().running_chunks(None);
+    if gap {
+        steps = steps
+            .pausing_prefill_per_token(Duration::from_millis(1))
+            .pausing_decode(Duration::from_millis(2))
+            .on_virtual_time()
+            .cutting_passes(3)
+            .cutting_packed_passes();
+    }
+    let mut world = ConcurrentWorld::over(steps).expect("a four-seat world");
+    world.serving.set_prefill_slice(Duration::from_secs(5));
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        chunk_run: true,
+        decode_gap: gap.then_some(Duration::from_millis(250)),
+        prompt_cut: gap.then_some(100),
+        prefill_call_rows: call_rows,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead: true,
+        }),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    world
+}
+
+fn four_scripts() -> Vec<Vec<u32>> {
+    (0..4)
+        .map(|seat| (0..6).map(|step| ((seat + step) % 2) as u32).collect())
+        .collect()
+}
+
+/// **A stream of refused burst leaders never holds a longer prompt back for good** (the review of ead4ee887, its H1):
+/// seat 0's 720-byte prompt beside seat 1's short prompt, whose every prefill the backend refuses; each turn a new short
+/// request takes the freed seat 1 and leads the burst again. The abandoned leader passes over seat 0 in the starvation
+/// guard, so seat 0 is written within the guard's count of refused leaders (and two), while they keep coming.
+///
+/// **Mutation (run).** `count_passed_over` ignoring `passed` (the refused leader's seats): seat 0 is not written behind
+/// nine refused leaders and this fails.
+#[test]
+fn refused_burst_leaders_never_starve_a_longer_prompt() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(four_scripts())
+        .failing_prefill_of(1);
+    let mut world = lead_world(steps, 512, false);
+    world
+        .seat(&prompt_of(120))
+        .expect("the long prompt, seat 0");
+    world
+        .seat(&prompt_of(10))
+        .expect("a refused short prompt, seat 1");
+    // seat 0 written while refused leaders still kept coming, within the guard's count of them
+    let written_zero = |world: &ConcurrentWorld| {
+        let steps = world.steps.borrow();
+        steps
+            .prefill_calls
+            .iter()
+            .chain(&steps.chunk_run_calls)
+            .flatten()
+            .any(|chunk| chunk.0 == 0)
+    };
+    let (mut refused, mut seated) = (0, 1);
+    while !written_zero(&world) && seated < 10 {
+        if matches!(world.advance().expect("a turn"), Turn::Failed { .. }) {
+            refused += 1;
+        }
+        if world.serving.in_flight() < 2 && !written_zero(&world) {
+            world
+                .seat(&prompt_of(10))
+                .expect("another refused short prompt, seat 1");
+            seated += 1;
+        }
+    }
+    assert!(
+        written_zero(&world),
+        "seat 0 was never written behind {refused} refused leaders"
+    );
+    assert!(
+        (1..=crate::concurrent::PREFILL_STARVATION_SLICES + 2).contains(&refused),
+        "seat 0 was written after {refused} refused leaders"
+    );
+}
+
+/// **A lead goes on until its head's prompt is written** (the review of ead4ee887, its M1): a 3,000-byte head (24
+/// chunks of 128) fits the 4,096-row call, but its first run is the unpriced 2,048 tokens; the rest is still written
+/// alone, and no chunk of the three others crosses before the head's last.
+///
+/// **Mutation.** `burst_lead` ignoring `head_leads`: the head's rest rides the others' calls and this fails.
+#[test]
+fn a_lead_goes_on_until_its_heads_prompt_is_written() {
+    let mut world = lead_world(
+        ScriptedSteps::new(Vec::new()).holding(four_scripts()),
+        4_096,
+        false,
+    );
+    world.seat(&prompt_of(500)).expect("the head, seat 0");
+    for seat in 1..4 {
+        world
+            .seat(&prompt_of(600))
+            .unwrap_or_else(|_| panic!("request {seat}"));
+    }
+    drain(&mut world);
+    assert_eq!(world.serving.take_answers().len(), 4);
+    let steps = world.steps.borrow();
+    assert!(
+        steps.chunk_run_calls.len() >= 2,
+        "{:?}",
+        steps.chunk_run_calls.len()
+    );
+    // every chunk in call order: the head's last comes before any other seat's first
+    let order: Vec<u32> = steps
+        .order
+        .iter()
+        .filter(|step| step.1 == super::StepKind::Prefill)
+        .map(|step| step.0)
+        .collect();
+    let head_last = order
+        .iter()
+        .rposition(|seat| *seat == 0)
+        .expect("the head was written");
+    let others_first = order
+        .iter()
+        .position(|seat| *seat != 0)
+        .expect("the others were written");
+    assert!(head_last < others_first, "{order:?}");
+}
+
+/// **A led burst's gap stays off only for calls that carry its seats** (the review of ead4ee887, its M2): a one-chunk
+/// head leads three 360-byte prompts on calls of 128 rows; once the head decodes, a short request seated later takes
+/// the order's head and its call carries no member of the burst, so it is offered a cut budget beside the decoder,
+/// while every call that carries a member runs whole.
+///
+/// **Mutation.** The gap kept off while any member is unwritten (the call's seats unread): the late call is never cut
+/// and this fails.
+#[test]
+fn a_led_bursts_gap_stays_off_only_for_its_own_seats_calls() {
+    let mut world = lead_world(
+        ScriptedSteps::new(Vec::new()).holding(four_scripts()),
+        128,
+        true,
+    );
+    world.seat(&prompt_of(12)).expect("the head, seat 0");
+    for seat in 1..3 {
+        world
+            .seat(&prompt_of(60))
+            .unwrap_or_else(|_| panic!("request {seat}"));
+    }
+    let mut late = None;
+    for _ in 0..10_000 {
+        let turn = world.advance().expect("a turn");
+        if late.is_none()
+            && world
+                .serving
+                .seat_progress()
+                .first()
+                .is_some_and(|seat| seat.generated_tokens > 0)
+        {
+            late = Some(world.seat(&prompt_of(12)).expect("the late request"));
+        }
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    assert!(late.is_some(), "the head never answered");
+    assert_eq!(world.serving.take_answers().len(), 4);
+    let steps = world.steps.borrow();
+    let late_slot = 3;
+    assert!(
+        steps
+            .cut_calls
+            .iter()
+            .any(|call| call.iter().any(|chunk| chunk.0 == late_slot)),
+        "the late request's call was never offered a cut: {:?}",
+        steps.cut_calls
+    );
+    assert!(
+        steps.cut_calls.iter().all(|call| call
+            .iter()
+            .all(|chunk| chunk.0 == late_slot || chunk.0 == 0)),
+        "a member's call was cut: {:?}",
+        steps.cut_calls
+    );
+}

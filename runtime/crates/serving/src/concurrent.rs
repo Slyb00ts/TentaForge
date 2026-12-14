@@ -365,6 +365,9 @@ struct PromptSlice {
     carrying: Option<RequestSlotId>,
     /// When the slice paused, by the slice clock; `None` while it runs.
     paused_at: Option<Instant>,
+    /// **The call the slice runs leads a burst** ([`ConcurrentServing::leads_the_burst`]): its head, once written, ends
+    /// the slice, so its first token goes out before the burst's first packed call.
+    leading: bool,
 }
 
 impl PromptSlice {
@@ -378,6 +381,7 @@ impl PromptSlice {
             chunks: 0,
             carrying: None,
             paused_at: None,
+            leading: false,
         }
     }
 }
@@ -654,6 +658,17 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// **A packed slice gave its boundary to a decode round** ([`Self::prefill_turn_packed`]), not again until a round
     /// that ran a device pass ends: a decoder that cannot step never starves the prompts.
     gap_yielded: bool,
+    /// **The seats of the burst the last lead was written ahead of** ([`Self::leads_the_burst`]): while one of them is
+    /// seated with its prompt left, no decode gap is kept ([`Self::gap_clock`]), so the burst's packed calls run whole
+    /// and the lead's decode rounds go between them, never cutting them.
+    led_burst: Vec<RequestId>,
+    /// **The request the last lead was written for** ([`Self::leads_the_burst`]): it goes on leading, by request, until
+    /// its prompt is written, wherever its run or a room or snapshot cut stops it first.
+    burst_leader: Option<RequestId>,
+    /// **The requests seated before a seat a slice's call refused and abandoned** (the review of ead4ee887, its H1): the
+    /// abandoned seat has left `seated` by the slice's end, so the starvation guard counts these as passed over by it,
+    /// as it would have had the seat survived ([`Self::count_passed_over_slots`]).
+    passed_by_refused: Vec<RequestId>,
     /// **What the last packed call's first cut segment ran past its budget** (ABI 82): the pass's start, taken off the
     /// next call's first budget ([`tenta_schedule::planner::packed_cut_budget`]).
     cut_start_overrun: std::time::Duration,
@@ -798,6 +813,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             last_offer: None,
             offer_before: None,
             gap_yielded: false,
+            led_burst: Vec::new(),
+            burst_leader: None,
+            passed_by_refused: Vec::new(),
             cut_start_overrun: std::time::Duration::ZERO,
             round_cost: None,
             round_spent: None,
@@ -2786,6 +2804,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// pauses for a decode round** (a packed call with none hands the turn back, `after_call`).
     fn gap_clock(&self, segment: Instant) -> Option<GapClock> {
         let gap = self.rules.decode_gap?;
+        // a led burst's prompts run whole: the lead decodes between their calls
+        if self.a_led_member_rides() {
+            return None;
+        }
         let offer = self.last_offer?;
         self.a_decoder_waits().then_some(GapClock {
             gap,
@@ -2975,9 +2997,45 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if call.is_empty() {
                 break;
             }
+            // **a call that carries a seat of the led burst runs whole** ([`Self::led_burst`], the review of ead4ee887, its
+            // M2): the slice's gap was read for its first call, so a later call of the burst's seats is chosen again
+            // without it; a call of later arrivals only keeps the gap, and a held cut goes on as it is
+            let gap = match gap {
+                Some(_)
+                    if self.held_call().as_ref() != Some(&call)
+                        && self.carries_a_led_member(&call) =>
+                {
+                    call = self.packed_call(carrying, self.rules.prefill_call_rows, false);
+                    None
+                }
+                gap => gap,
+            };
+            if call.is_empty() {
+                break;
+            }
             // **a held cut goes on alone** (ABI 80, ABI 82): the call is the held call, never a run's first nor beside
             // another chunk
             let held = self.held_cut.is_some() && self.held_call().as_ref() == Some(&call);
+            // **a call that leads a burst** ([`Self::leads_the_burst`], read before its chunks are taken): the burst's
+            // other seats are remembered, and the head's first token ends the slice
+            slice.leading =
+                !held && matches!(call.as_slice(), [(slot, _)] if self.leads_the_burst(&[*slot]));
+            if slice.leading
+                && let Some(head) = call.first().and_then(|(slot, _)| {
+                    self.seated.iter().find(|seat| seat.flight.slot() == *slot)
+                })
+                && self.burst_leader != Some(head.flight.request())
+            {
+                // a lead begins: the burst is the seats seated beside it now
+                let leader = head.flight.request();
+                self.burst_leader = Some(leader);
+                self.led_burst = self
+                    .seated
+                    .iter()
+                    .map(|seat| seat.flight.request())
+                    .filter(|request| *request != leader)
+                    .collect();
+            }
             // **One seat's next chunks as one word where the planner runs them so** (ABI 72, group 48): the call's
             // head alone, nothing else live; each chunk is still taken through its flow below, one commit a chunk.
             let (run, after) = if held {
@@ -2993,6 +3051,19 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 // A refused run is not a refused slice: the head's chunk then runs on the packed road below.
                 let ran = runtime.prepare_chunk_run(&chunks, &after).unwrap_or(0);
                 offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
+                if self.packed_call_lines {
+                    eprintln!(
+                        "tenta prompt_run end_unix_ms={} took_us={} chunks={} ran={} rows={} seats={}",
+                        unix_ms(),
+                        slice_now(runtime)
+                            .saturating_duration_since(call_started)
+                            .as_micros(),
+                        chunks.len(),
+                        ran,
+                        chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
+                        call_seats(&chunks),
+                    );
+                }
                 // never more than the run: an executor's count past it holds nothing more to take
                 if let Some(taken) = run
                     .get(..ran.min(run.len()))
@@ -3081,12 +3152,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             }
             if self.packed_call_lines {
                 eprintln!(
-                    "tenta packed_call end_unix_ms={} took_us={} chunks={} rows={} beside={} budget_ms={} held={} \
-                     answer={}",
+                    "tenta packed_call end_unix_ms={} took_us={} chunks={} rows={} seats={} beside={} budget_ms={} \
+                     held={} answer={}",
                     unix_ms(),
                     took.as_micros(),
                     chunks.len(),
                     chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
+                    call_seats(&chunks),
                     gap.is_some(),
                     budget.map_or_else(|| "none".to_owned(), |budget| budget.to_string()),
                     held,
@@ -3220,8 +3292,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let Some(seat) = self.seated.iter().find(|seat| seat.flight.slot() == *slot) else {
             return (Vec::new(), Vec::new());
         };
-        // another seat seated, or a request queued for a seat: either would wait behind the run
-        let beside = self.seated.len() > 1 || self.queued > 0;
+        // another seat seated, or a request queued for a seat: either would wait behind the run; **except a burst's
+        // head written ahead of it with no decoder waiting** ([`Self::leads_the_burst`]): the burst waits for the head's
+        // prompt whatever crosses, and no decode step waits, so its prompt crosses as one run where it would cross as a
+        // pass a chunk
+        let beside = (self.seated.len() > 1 || self.queued > 0)
+            && !(self.leads_the_burst(&[*slot]) && !self.a_decoder_waits());
         let most = tenta_schedule::planner::plan_chunk_run(
             &self.rules,
             prompt_left(seat),
@@ -3406,6 +3482,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     })
                 });
                 match (fits, due) {
+                    // a burst's lead answers at once: the burst's calls are the next slice's
+                    _ if slice.leading => SliceStep::Stop,
                     (true, true) => SliceStep::Pause(None),
                     (true, false) => SliceStep::Carry(None),
                     (false, _) => SliceStep::Stop,
@@ -3456,6 +3534,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 }
                 Err(refusal) => {
                     refused.push(*slot);
+                    // the seats seated before it were passed over for it, whether it survives the refusal or not
+                    let before: Vec<RequestId> = self
+                        .seated
+                        .iter()
+                        .take(index)
+                        .map(|seat| seat.flight.request())
+                        .collect();
+                    self.passed_by_refused.extend(before);
                     if self.refused_or_waits(index, request, refusal, runtime)? {
                         claimed.failed.get_or_insert(Turn::Failed {
                             request,
@@ -3718,8 +3804,24 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             let head = order.remove(at);
             order.insert(0, head);
         }
-        let prompts = self.prompts_ready(&order);
+        let mut prompts = self.prompts_ready(&order);
         let held = self.held_seats();
+        // **a burst's head is written ahead of it** (the backend's row, [`tenta_schedule::planner::burst_lead`]): the
+        // call carries the head's chunk alone, the head the first seat with a chunk to name that the card's room does not
+        // hold, as the planner reads it
+        let waiting: Vec<RequestSlotId> = prompts
+            .iter()
+            .filter(|prompt| prompt.chunk.is_some() && !held.contains(&prompt.seat))
+            .map(|prompt| prompt.seat)
+            .collect();
+        if self.leads_the_burst(&waiting) {
+            for prompt in prompts
+                .iter_mut()
+                .filter(|prompt| Some(&prompt.seat) != waiting.first())
+            {
+                prompt.chunk = None;
+            }
+        }
         let ready = tenta_schedule::planner::Ready {
             steps: &[],
             prompts: &prompts,
@@ -3741,6 +3843,57 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// **Whether the first of `waiting` (seats with a chunk to name, in the host's order) is written ahead of a burst**
+    /// ([`tenta_schedule::planner::burst_lead`] over the backend's row, the seats waiting beside it, whether any seat
+    /// seated has started (a burst is led once, at its start, so its later seats are not led one by one), the head's
+    /// prompt left and the backend's call rows). A call of one seat counts every seat with a prompt left as waiting
+    /// beside it.
+    fn leads_the_burst(&self, waiting: &[RequestSlotId]) -> bool {
+        let Some(head) = waiting
+            .first()
+            .and_then(|slot| self.seated.iter().find(|seat| seat.flight.slot() == *slot))
+        else {
+            return false;
+        };
+        let prompts = self
+            .seated
+            .iter()
+            .filter(|seat| seat.flight.prefill_remaining() > 0)
+            .count();
+        tenta_schedule::planner::burst_lead(
+            self.rules.packed_cut,
+            waiting.len().max(prompts),
+            // any seat seated that has written a chunk, its prompt written or not: a burst is led once, at its start
+            self.seated.iter().any(|seat| seat.flight.prompt_started()),
+            head.flight.prefill_remaining(),
+            self.rules.prefill_call_rows,
+            // the lead's own request goes on leading until its prompt is written (a run or a cut stopped it short)
+            self.burst_leader == Some(head.flight.request()),
+        )
+    }
+
+    /// **Whether the call the slice would make next carries a member of the last led burst** ([`Self::led_burst`]): the
+    /// call a whole slice makes from the paused slice's seat on ([`Self::packed_call`], no gap), its seats those the
+    /// card's room holds left out. A member held for room, or a call of new arrivals only, keeps the gap (the review of
+    /// ead4ee887, its M2).
+    fn a_led_member_rides(&self) -> bool {
+        if self.led_burst.is_empty() {
+            return false;
+        }
+        let carrying = self.open_slice.as_ref().and_then(|slice| slice.carrying);
+        self.carries_a_led_member(&self.packed_call(carrying, self.rules.prefill_call_rows, false))
+    }
+
+    /// **Whether `call` carries a seat of the last led burst** ([`Self::led_burst`]).
+    fn carries_a_led_member(&self, call: &[(RequestSlotId, crate::execute::PrefillChunk)]) -> bool {
+        !self.led_burst.is_empty()
+            && call.iter().any(|(slot, _)| {
+                self.seated.iter().any(|seat| {
+                    seat.flight.slot() == *slot && self.led_burst.contains(&seat.flight.request())
+                })
+            })
     }
 
     /// **What the planner reads of the seats of `order`**: each seat's slot and its next prompt chunk (its tokens and
@@ -3849,7 +4002,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .filter(|(_, seat)| written.contains(&seat.flight.slot()))
             .map(|(index, _)| index)
             .collect();
-        self.count_passed_over(&indices);
+        let passed = std::mem::take(&mut self.passed_by_refused);
+        self.count_passed_over(&indices, &passed);
     }
 
     /// **The starvation guard's count after a slice that wrote the seats at `written`** (indices
@@ -3861,14 +4015,22 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// behind the one being written are not starved by it, and counting them made the guard share
     /// slices round-robin among equal prompts, which put every first token at the end (measured:
     /// seven simultaneous 2k prompts' mean time to first token 3.6 s -> 5.8 s).
-    fn count_passed_over(&mut self, written: &[usize]) {
-        let Some(&latest) = written.iter().max() else {
+    ///
+    /// **And a seat seated before one the slice's call refused and abandoned** (`passed`, by request): the abandoned seat
+    /// was written over it as much as a surviving one, so a stream of refused short arrivals never holds an earlier
+    /// prompt back for good (the review of ead4ee887, its H1).
+    fn count_passed_over(&mut self, written: &[usize], passed: &[RequestId]) {
+        let latest = written.iter().max().copied();
+        if latest.is_none() && passed.is_empty() {
             return;
-        };
+        }
         for (index, seat) in self.seated.iter_mut().enumerate() {
             if written.contains(&index) {
                 seat.prefill_passed_over = 0;
-            } else if index < latest && seat.flight.prefill_remaining() > 0 {
+            } else if (latest.is_some_and(|latest| index < latest)
+                || passed.contains(&seat.flight.request()))
+                && seat.flight.prefill_remaining() > 0
+            {
                 seat.prefill_passed_over += 1;
             }
         }
@@ -4750,6 +4912,23 @@ fn prompt_left<R: FlowRuntime>(seat: &Seat<R>) -> tenta_schedule::planner::Promp
         grid: seat.flight.prefill_chunk_tokens(),
         end: seat.prompt.len() as u64,
     }
+}
+
+/// **The seats of a prompt call as the `packed-calls` diagnostic prints them**: each chunk's slot, its first position and
+/// its rows, `slot@position+rows`, comma-separated in call order.
+fn call_seats(chunks: &[crate::execute::PrefillChunk]) -> String {
+    chunks
+        .iter()
+        .map(|chunk| {
+            format!(
+                "{}@{}+{}",
+                chunk.slot.get(),
+                chunk.first_position,
+                chunk.tokens.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// **The `pass_cost` line of one prompt call** (ADR-0069 step 6, slice S6-1d, the coordinator's D4: the observed cost
