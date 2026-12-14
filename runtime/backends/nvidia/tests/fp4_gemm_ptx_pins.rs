@@ -80,10 +80,12 @@ fn the_pipelined_fp4_and_tiled_fp8_products_are_the_frozen_ptx() {
         ("mxfp4 pipelined 64:3:4:2", 0x267b_9b5e_e040_2c9e),
         ("mxfp4 pipelined silu 128:3:2", 0xea39_cf7e_deea_c0eb),
         ("mxfp4 pipelined silu 64:3:4", 0xda6e_fb97_4ace_91a2),
-        ("mxfp4 pipelined geglu 128:3:2", 0x8643_9363_26aa_6e0e),
-        ("mxfp4 pipelined geglu 64:3:4", 0xdcc8_d9bb_5856_b077),
-        ("nvfp4 pipelined 128:3:2", 0x3e27_d0e1_83ed_7193),
-        ("nvfp4 pipelined silu 128:3", 0xfb9b_4767_efe7_5f84),
+        // moved by 33c92fefb: emit_exp keeps a NaN where it clamped, and the GeGLU reads it through emit_gelu
+        ("mxfp4 pipelined geglu 128:3:2", 0x8b2f_5dd5_21d9_1bf9),
+        ("mxfp4 pipelined geglu 64:3:4", 0x60ac_3176_d5a6_fd18),
+        // moved by the masked copy of the main loop for the tile a pass ends inside (a partial last tile)
+        ("nvfp4 pipelined 128:3:2", 0x1f0a_a880_c8a1_11f5),
+        ("nvfp4 pipelined silu 128:3", 0x17aa_3200_934b_3468),
         ("fp8 tiled stages 3", 0xb3fa_e6a7_79dd_3181),
         ("fp8 tiled wide 3", 0x295b_f52d_9679_8f07),
     ];

@@ -43,16 +43,16 @@ fn upload(card: &Arc<Card>, data: &[u8]) -> DeviceBuffer {
 /// (256), tails of 1, 64, 65 and 127 tokens past whole 128-token tiles, the prompt's 462-row pass, a long
 /// contraction's first pipelined pass (512), the tail of 64 rows from which a pass past 512 is pipelined (575, 576),
 /// and a whole pass (1,024).
-const ROW_COUNTS: [usize; 21] = [
-    1, 8, 9, 128, 129, 255, 256, 257, 320, 321, 383, 384, 462, 511, 512, 513, 575, 576, 577, 1023,
-    1024,
+const ROW_COUNTS: [usize; 25] = [
+    1, 8, 9, 128, 129, 255, 256, 257, 320, 321, 383, 384, 462, 511, 512, 513, 519, 575, 576, 577,
+    1023, 1024, 1025, 1031, 1087,
 ];
 
 /// **Every NVFP4 product kernel answers a row the same bytes, at every row count and alone** (the owner's rule
 /// for a kernel chosen by a pass's row count). For the feed-forward's real shapes (Qwen 3.8's `K` 5,120 into 17,408
 /// columns and 17,408 into 5,120, Gemma 4 31B's 5,376 into 21,504 and 21,504 into 5,376) and a small shape whose columns are not whole 128-row tiles, over weights and
 /// activations with random codes, saturated codes, zero scale bytes and the E4M3 `NaN` scale byte, and a tensor
-/// scale that is not a power of two: the tiled kernel's answer over 1,024 rows is the reference; at each row count
+/// scale that is not a power of two: the tiled kernel's answer over 1,087 rows (a 1,024-row chunk and 63 riders) is the reference; at each row count
 /// of [`ROW_COUNTS`] every kernel that takes the shape answers the reference's first rows byte for byte; and rows
 /// taken alone (one-row passes over a copy of the row) answer the bytes they have inside the pass.
 ///

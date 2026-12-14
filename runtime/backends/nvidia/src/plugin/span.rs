@@ -2000,6 +2000,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn step_picks(&mut self, rows: &[StepRow]) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::step_picks(&mut **engine, rows),
+            Self::Dense(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Whisper(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Stream(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Vision(engine) => StepEngine::step_picks(&mut **engine, rows),
@@ -2015,6 +2016,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::greedy_picks(&mut **engine, rows),
+            Self::Dense(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Whisper(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Stream(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Vision(engine) => StepEngine::greedy_picks(&mut **engine, rows),

@@ -3628,6 +3628,11 @@ pub struct AdapterModelStepExecutor {
     drafter_verify_rows: Vec<usize>,
     /// Where the attached drafter's drafts stop paying ([`ModelStepExecutor::set_pass_rules`]).
     draft_break_even: Option<DraftBreakEven>,
+    /// The plain rounds the first probe waits before any verify round beside other requests was measured
+    /// ([`ModelStepExecutor::set_pass_rules`], `BackendRules::first_probe_after`), `None` the ordinary wait.
+    first_probe_after: Option<usize>,
+    /// Whether a verify round over several seats was ever dispatched (the gate then has had a price).
+    verified_beside_others: bool,
     /// The card's verify round cost model for that drafter, the verify part of its stated row
     /// ([`ModelStepExecutor::set_pass_rules`], `BackendRules::pass_cost`).
     drafter_verify_cost: Option<PassCost>,
@@ -4218,6 +4223,8 @@ impl AdapterModelStepExecutor {
             whole_block_drafter: 0,
             drafter_verify_rows: Vec::new(),
             draft_break_even: None,
+            first_probe_after: None,
+            verified_beside_others: false,
             drafter_verify_cost: None,
             mixed_feeds_drafter: false,
             timing_free_policy: false,
@@ -7955,7 +7962,7 @@ impl AdapterModelStepExecutor {
         // its own (eight of 8.7 ms beside a 55 ms verify pass, measured on two cards), where
         // seats that keep drafting are drafted for together, a pass ahead. Those drafts are priced
         // in the rounds that follow, if drafting resumes.
-        let probed = verify && was_due;
+        let probed = probe_priced(verify, seats, was_due);
         let drafted = if probed { 0.0 } else { drafted };
         // A probe is priced without its drafts (above), so it stands for a warm round.
         self.round_warm = verify && (opened_by_verify || probed);
@@ -7979,6 +7986,7 @@ impl AdapterModelStepExecutor {
         self.plain_rounds_since_verify = count;
         self.probe_backoff = backoff;
         // a verify pass over several seats is the probe the load's move asked for; a plain round leaves it due a while
+        self.verified_beside_others |= verify && seats > 1;
         self.probe_now = if verify && seats > 1 {
             0
         } else {
@@ -9883,12 +9891,18 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn round_probe_due(&self) -> bool {
+        // **the first probe** (`BackendRules::first_probe_after`): before any verify round beside other requests the
+        // gate has no price and every round waits for the probe, so where the backend's row says so the probe comes
+        // after the row's plain rounds; a probe that verified nothing doubles the backoff as ever
+        let wait = probe_wait(
+            self.first_probe_after.filter(|_| self.drafter_attached),
+            self.verified_beside_others,
+            self.probe_backoff,
+            || self.probe_budget_rounds(),
+        );
         !self.timing_free_policy
             && self.last_seats > 1
-            && (self.probe_now > 0
-                || self.plain_rounds_since_verify
-                    >= (ROUND_PROBE_PLAIN_ROUNDS * self.probe_backoff)
-                        .max(self.probe_budget_rounds()))
+            && (self.probe_now > 0 || self.plain_rounds_since_verify >= wait)
     }
 
     fn restart_round_clock(&mut self) {
@@ -10433,6 +10447,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // the verify part of the card's stated row, the one figure (the coordinator's ruling after S6-1d)
         self.drafter_verify_cost = rules.pass_cost.and_then(|row| row.verify);
         self.draft_break_even = rules.draft_break_even;
+        self.first_probe_after = rules.first_probe_after;
     }
 
     /// **[`VERIFY_ROUND_CALLS`] where the backend verifies** (TF-P02-026, 128 clients): a verify
@@ -16395,6 +16410,32 @@ pub const fn plain_rounds_after(previous: usize, verify: bool, seats: usize) -> 
         (true, _) => 0,
         (false, true) => previous.saturating_add(1),
         (false, false) => previous,
+    }
+}
+
+/// **Whether a round is the coordinated probe, priced without its drafts** (TF-P02-095 S9): a verify round over several
+/// seats dispatched while a probe was due. A lone seat's verify is never the probe, even right after a probe fell due over
+/// several seats (`due` is read at the seats the round before had), so its drafts are priced and it is no warm round.
+#[must_use]
+pub const fn probe_priced(verify: bool, seats: usize, due: bool) -> bool {
+    verify && seats > 1 && due
+}
+
+/// **The plain rounds over several seats the coordinated probe waits** (TF-P02-130): before any verify round beside
+/// other requests (`verified` false) a backend's measured row (`first`, `BackendRules::first_probe_after`) times the
+/// backoff; else [`ROUND_PROBE_PLAIN_ROUNDS`] times the backoff, and at least the probe's budget (`budget`).
+#[must_use]
+pub fn probe_wait(
+    first: Option<usize>,
+    verified: bool,
+    backoff: usize,
+    budget: impl FnOnce() -> usize,
+) -> usize {
+    match first {
+        Some(rounds) if !verified => rounds.saturating_mul(backoff),
+        _ => ROUND_PROBE_PLAIN_ROUNDS
+            .saturating_mul(backoff)
+            .max(budget()),
     }
 }
 
@@ -33720,6 +33761,38 @@ mod adaptive_draft_tests {
             .map(|_| tally.table_cut(&[sure, new], None))
             .sum();
         assert_eq!(held, 0);
+    }
+
+    /// **A lone verify is never the probe** (the review of b0f5d29ea, Medium): a verify over one seat right after a probe
+    /// fell due over several pays its drafts and is no warm round; a verify over several seats while due is the probe.
+    #[test]
+    fn a_lone_verify_is_never_the_probe() {
+        use crate::execute::probe_priced;
+        assert!(probe_priced(true, 2, true));
+        assert!(probe_priced(true, 8, true));
+        assert!(
+            !probe_priced(true, 1, true),
+            "a lone verify right after a due probe pays its drafts"
+        );
+        assert!(!probe_priced(false, 8, true));
+        assert!(!probe_priced(true, 8, false));
+    }
+
+    /// **The first probe waits the backend's row, and only before any verify round beside others**: a row of one
+    /// plain round probes after one (two after a probe that verified nothing), the ordinary wait once a verify round
+    /// over several seats was dispatched, and no row waits as before.
+    #[test]
+    fn the_first_probe_waits_the_backends_row_only_before_a_price() {
+        use crate::execute::{ROUND_PROBE_PLAIN_ROUNDS, probe_wait};
+        assert_eq!(probe_wait(Some(1), false, 1, || 99), 1);
+        assert_eq!(probe_wait(Some(1), false, 2, || 99), 2);
+        assert_eq!(probe_wait(Some(1), true, 1, || 0), ROUND_PROBE_PLAIN_ROUNDS);
+        assert_eq!(probe_wait(Some(1), true, 1, || 40), 40);
+        assert_eq!(probe_wait(None, false, 1, || 0), ROUND_PROBE_PLAIN_ROUNDS);
+        assert_eq!(
+            probe_wait(None, false, 2, || 0),
+            2 * ROUND_PROBE_PLAIN_ROUNDS
+        );
     }
 
     /// **The card's verify width table decides a DSpine run's rows** (TF-P02-104 S4, window

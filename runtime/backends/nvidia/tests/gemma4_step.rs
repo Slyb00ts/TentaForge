@@ -818,13 +818,12 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
 
 /// **The fused GeGLU's boundary moves no row's bits** (ignored: a card and the 31B NVFP4 release): the dense engine takes
 /// the fused gate, up and GeGLU kernel on a pass the pipelined tile takes (`nvfp4_pipelined_for`: 321 to 383, 449 to 511
-/// rows, then from 512 whole tiles or a tail of 64 or more), and from 512 rows a tail of 1 to 63 rows past whole tiles
-/// apart (`nvfp4_tail_rows`: the whole tiles fused, the tail's two products, GeGLU and quantiser on its own rows), and
-/// the two products, the GeGLU and the quantiser on every other pass. A prompt stepped as one pass on one side of the
+/// rows, then every pass from 512, its last tile partial), and the two products, the GeGLU and the quantiser on every
+/// other pass. A prompt stepped as one pass on one side of the
 /// boundary and as passes on the other answers its last row and the decode after it with the same bits: 321 against
-/// 320 + 1, 384 (excluded) against 321 + 63, 449 against 448 + 1, 512 against 256 + 256, 513 and 519 (a tail apart)
-/// against 512 + 1 and 512 + 7, 544 (excluded) against 512 + 32, 1,025, 1,031 and 1,087 (a tail apart: a 1,024-row
-/// chunk and its riders) against 1,024 + 1, + 7 and + 63. The last row attends every key and value the rows before it
+/// 320 + 1, 384 (excluded) against 321 + 63, 449 against 448 + 1, 512 against 256 + 256, 513 and 519 (a partial last
+/// tile) against 512 + 1 and 512 + 7, 544 against 512 + 32, 1,025, 1,031 and 1,087 (a 1,024-row chunk and its riders
+/// in one weight sweep) against 1,024 + 1, + 7 and + 63. The last row attends every key and value the rows before it
 /// wrote, so every row's feed-forward under either road reaches it.
 #[test]
 #[ignore = "a card and the 31B NVFP4 release"]

@@ -2707,6 +2707,7 @@ pub(crate) fn compose_pass_rules(
         )
         .filter(|_| prefill_call_rows > 0),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
+        first_probe_after: first_probe_after(backend, &facts, compute_capability),
     };
     (rules, line)
 }
@@ -2802,6 +2803,32 @@ fn draft_break_even(
         }
         _ => None,
     }
+}
+
+/// **The plain rounds `backend`'s first coordinated probe waits before the gate has a price**
+/// ([`tenta_serving::concurrent::BackendRules::first_probe_after`]): a measured row where one is measured, `None`
+/// elsewhere, where the probe waits its ordinary sixteen rounds. NVIDIA's row is Gemma 4 31B's DFlash drafter on one
+/// GB10 (sm_121a): eight clients of a burst stepped the sixteen unpriced rounds plain (about 1.6 s of the burst at
+/// 100 ms a round) before the probe priced a verify round the gate then drafted in every round; one plain round
+/// measures the plain price at the burst's seats, and the probe after it the verify price
+/// (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-burst-levers-20261214.md`).
+fn first_probe_after(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<usize> {
+    // (the one row is NVIDIA's, so the predicate is read only where that backend is built)
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend == Backend::Nvidia
+        && compute_capability == Some((12, 1))
+        && facts.cards == 1
+        && facts.drafter_table == DrafterTable::DFlashBlock
+        && facts.shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE
+    {
+        return Some(1);
+    }
+    let _ = (backend, facts, compute_capability);
+    None
 }
 
 /// **Whether the driver offers `backend`'s prompt calls a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
@@ -8780,6 +8807,7 @@ mod pass_rules_tests {
                 packed_cut: None,
                 draft_break_even: None,
                 run_word: 0,
+                first_probe_after: None,
             }
         );
         assert_eq!(

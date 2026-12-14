@@ -1037,8 +1037,12 @@ const fn fp8_wide_for(k: u32, n: u32, m: u32) -> bool {
 /// | 256 to 511, whole 128-token tiles (256, 384) | the wide tile (128 tokens, three stages) | the deep tile |
 /// | 256 to 511, a tail of 1 to 64 | the deep tile | the deep tile |
 /// | 256 to 511, a tail past 64 | **pipelined** | **pipelined** |
-/// | from 512, whole tiles or a tail of 64 or more | **pipelined** | **pipelined** |
-/// | from 512, a tail of 1 to 63 | the deep tile | the deep tile |
+/// | from 512, any tail | **pipelined** | **pipelined** |
+///
+/// From 512 rows the last 128-token tile may be partial: its warps whose eight-token groups all lie past `m` issue the
+/// stage copies and barriers and nothing else, so a 1,024-row prompt chunk and its decode riders (1,025 to 1,087 rows)
+/// cross the weights once, where a tail of 1 to 63 rows apart had crossed them twice (54.85 ms a 1,030-row pass on the
+/// GB10).
 ///
 /// Measured on the GB10 (`the_time_of_each_nvfp4_prompt_kernel`, us a launch, a hundred launches): `k` 5,120 into
 /// 17,408 columns at 1,024 rows wide 929 -> 822, at 462 deep 528 -> 422, at 576 deep 558 -> 506; 17,408 into 5,120 at
@@ -1049,13 +1053,7 @@ const fn fp8_wide_for(k: u32, n: u32, m: u32) -> bool {
 /// so those passes keep the wide tile; for the down product there the deep tile is as fast as any (302 and 341).
 pub(crate) const fn nvfp4_pipelined_for(k: u32, m: u32) -> bool {
     let tail = m % 128;
-    k.is_multiple_of(128)
-        && m >= 256
-        && if m >= 512 {
-            tail == 0 || tail >= 64
-        } else {
-            tail > 64
-        }
+    k.is_multiple_of(128) && m >= 256 && (m >= 512 || tail > 64)
 }
 
 /// The W4A4 product of the card's architecture: the block-scaled `mma` where there is one, else the BF16 `mma`
@@ -11510,8 +11508,8 @@ mod tests {
             (462, true, true),
             (511, true, true),
             (512, true, true),
-            (513, false, false),
-            (575, false, false),
+            (513, true, true),
+            (575, true, true),
             (576, true, true),
             (577, true, true),
             (1024, true, true),

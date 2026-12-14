@@ -2310,6 +2310,25 @@ fn pipelined(
     let (wr, wc) = (r(&mut k), r(&mut k));
     k.line(format!("rem.u32 {wr}, {wid}, {warps_m};"));
     k.line(format!("div.u32 {wc}, {wid}, {warps_m};"));
+    // **NVFP4 only: the warp's token groups below `m`** (uniform across its 32 lanes; `nvfp4_pipelined_for` takes a
+    // partial last tile, MXFP4's selection none, so its emission is unchanged): in the tile `m` ends inside, a group past
+    // `m` skips its loads and products, and a warp with none (`warp_idle`) only issues the stage copies and barriers and
+    // leaves before the epilogue. `(active_groups, warp_idle, skip_g)`.
+    let mask = if nv {
+        let active_groups = r(&mut k);
+        let (warp_has, warp_idle, skip_g) = (pr(&mut k), pr(&mut k), pr(&mut k));
+        k.line(format!("mad.lo.u32 {tmp}, {wc}, {}, {tok_base};", 8 * wn));
+        k.line(format!("setp.lt.u32 {warp_has}, {tmp}, {m};"));
+        k.line(format!("sub.u32 {tmp2}, {m}, {tmp};"));
+        k.line(format!("add.u32 {tmp2}, {tmp2}, 7;"));
+        k.line(format!("shr.u32 {active_groups}, {tmp2}, 3;"));
+        k.line(format!("min.u32 {active_groups}, {active_groups}, {wn};"));
+        k.line(format!("@!{warp_has} mov.u32 {active_groups}, 0;"));
+        k.line(format!("setp.eq.u32 {warp_idle}, {active_groups}, 0;"));
+        Some((active_groups, warp_idle, skip_g))
+    } else {
+        None
+    };
     // Accumulators: [row tile][group].
     let acc: Vec<Vec<[Reg; 4]>> = (0..row_tiles)
         .map(|_| {
@@ -2412,8 +2431,19 @@ fn pipelined(
 
     let (read_off, cnt) = (r(&mut k), r(&mut k));
     let ring = stages * stage_bytes;
-    // Loads the scale words of the stage at `off` into buffer `cb`.
-    let load_scales = |k: &mut KernelBuilder, cb: usize, off: Reg| {
+    // Loads the scale words of the stage at `off` into buffer `cb` (skipped for idle warps and
+    // out-of-bounds NVFP4 token groups).
+    let load_scales = |k: &mut KernelBuilder,
+                       cb: usize,
+                       off: Reg,
+                       tag: &str,
+                       masked: bool|
+     -> Result<(), EmitError> {
+        let done = format!("SKIP_SC_{tag}");
+        let masks = mask.filter(|_| masked);
+        if let Some((_, warp_idle, _)) = masks {
+            k.line(format!("@{warp_idle} bra {done};"));
+        }
         k.line(format!("add.u32 {tmp}, {fsa}, {off};"));
         for (i, words_of) in sa[cb].iter().enumerate() {
             let at = i as u32 * 16 * sw;
@@ -2430,6 +2460,10 @@ fn pipelined(
         if nv {
             // group `j`'s token is eight tokens on: its two step words
             for (j, words_of) in sb[cb].iter().enumerate() {
+                if let Some((active_groups, _, skip_g)) = masks.filter(|_| j > 0) {
+                    k.line(format!("setp.ge.u32 {skip_g}, {j}, {active_groups};"));
+                    k.line(format!("@{skip_g} bra {done};"));
+                }
                 k.line(format!(
                     "ld.shared.v2.u32 {{{}, {}}}, [{tmp2}+{}];",
                     words_of[0],
@@ -2437,7 +2471,10 @@ fn pipelined(
                     j as u32 * 8 * sw
                 ));
             }
-            return;
+            if masks.is_some() {
+                k.label(&done)?;
+            }
+            return Ok(());
         }
         let flat: Vec<Reg> = sb[cb].iter().flat_map(|w| w.iter().copied()).collect();
         for (q, four) in flat.chunks(4).enumerate() {
@@ -2454,9 +2491,25 @@ fn pipelined(
                 ));
             }
         }
+        if masks.is_some() {
+            k.label(&done)?;
+        }
+        Ok(())
     };
-    // Loads the fragments of step `u` of the stage at `off` into buffer `fb`.
-    let load_fragments = |k: &mut KernelBuilder, fb: usize, u: u32, off: Reg| {
+    // Loads the fragments of step `u` of the stage at `off` into buffer `fb` (skipped for idle
+    // warps and out-of-bounds token-group pairs; uniform across the warp).
+    let load_fragments = |k: &mut KernelBuilder,
+                          fb: usize,
+                          u: u32,
+                          off: Reg,
+                          tag: &str,
+                          masked: bool|
+     -> Result<(), EmitError> {
+        let done = format!("SKIP_FR_{tag}");
+        let masks = mask.filter(|_| masked);
+        if let Some((_, warp_idle, _)) = masks {
+            k.line(format!("@{warp_idle} bra {done};"));
+        }
         k.line(format!("add.u32 {tmp}, {fa0}, {off};"));
         for (i, frag) in a[fb].iter().enumerate() {
             let at = i as u32 * 512 * ksteps + 512 * u;
@@ -2467,6 +2520,10 @@ fn pipelined(
         }
         k.line(format!("add.u32 {tmp2}, {fbl}, {off};"));
         for p in 0..(wn / 2) as usize {
+            if let Some((active_groups, _, skip_g)) = masks.filter(|_| p > 0) {
+                k.line(format!("setp.ge.u32 {skip_g}, {}, {active_groups};", 2 * p));
+                k.line(format!("@{skip_g} bra {done};"));
+            }
             k.line(format!(
                 "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}, {}, {}, {}}}, [{tmp2}+{}];",
                 b[fb][2 * p][0],
@@ -2476,79 +2533,142 @@ fn pipelined(
                 p as u32 * 16 * pitch + 32 * u
             ));
         }
+        if masks.is_some() {
+            k.label(&done)?;
+        }
+        Ok(())
     };
-    let mmas = |k: &mut KernelBuilder, fb: usize, cb: usize, u: u32| -> Result<(), EmitError> {
+    // the products of step `u`: a full tile row tile by row tile (the order its scheduling was measured in); a partial
+    // tile group by group, a group past `m` and every product of an idle warp skipped (each accumulator is its own
+    // chain, so the order moves no bit)
+    let mmas = |k: &mut KernelBuilder,
+                fb: usize,
+                cb: usize,
+                u: u32,
+                tag: &str,
+                masked: bool|
+     -> Result<(), EmitError> {
+        let done = format!("SKIP_MMA_{tag}");
+        let masks = mask.filter(|_| masked);
+        if let Some((_, warp_idle, _)) = masks {
+            k.line(format!("@{warp_idle} bra {done};"));
+        }
         let word = if u < 2 { 0 } else { 1 };
         let select = if u.is_multiple_of(2) { sel } else { sel2 };
-        for i in 0..row_tiles as usize {
-            for j in 0..wn as usize {
-                if nv {
-                    // a step's scale word a side: the four E4M3 bytes of its four blocks
-                    let step = u as usize;
-                    k.mma_nvfp4_m16n8k64(
-                        acc[i][j],
-                        a[fb][i],
-                        b[fb][j],
-                        sa[cb][i][step],
-                        sb[cb][j][step],
-                        sel,
-                    )?;
-                    continue;
-                }
-                k.mma_mxfp4_m16n8k64_selected(
+        let order: Vec<(usize, usize)> = if masks.is_some() {
+            (0..wn as usize)
+                .flat_map(|j| (0..row_tiles as usize).map(move |i| (i, j)))
+                .collect()
+        } else {
+            (0..row_tiles as usize)
+                .flat_map(|i| (0..wn as usize).map(move |j| (i, j)))
+                .collect()
+        };
+        for (i, j) in order {
+            if let Some((active_groups, _, skip_g)) = masks.filter(|_| i == 0 && j > 0) {
+                k.line(format!("setp.ge.u32 {skip_g}, {j}, {active_groups};"));
+                k.line(format!("@{skip_g} bra {done};"));
+            }
+            if nv {
+                // a step's scale word a side: the four E4M3 bytes of its four blocks
+                let step = u as usize;
+                k.mma_nvfp4_m16n8k64(
                     acc[i][j],
                     a[fb][i],
                     b[fb][j],
-                    sa[cb][i][word],
-                    sb[cb][j][word],
-                    [select, sel],
+                    sa[cb][i][step],
+                    sb[cb][j][step],
+                    sel,
                 )?;
+                continue;
             }
+            k.mma_mxfp4_m16n8k64_selected(
+                acc[i][j],
+                a[fb][i],
+                b[fb][j],
+                sa[cb][i][word],
+                sb[cb][j][word],
+                [select, sel],
+            )?;
+        }
+        if masks.is_some() {
+            k.label(&done)?;
         }
         Ok(())
     };
 
-    // Stage 0 in place, the last stage of the ring refilled, stage 0's scales and first fragments read.
-    k.line(format!("cp.async.wait_group {};", stages - 2));
-    k.line("bar.sync 0;");
-    k.line(format!(
-        "mov.u32 {stage_reg}, {};",
-        (stages - 1) * stage_bytes
-    ));
-    issue_next(&mut k, stage_reg, "Q")?;
-    k.line(format!("mov.u32 {read_off}, 0;"));
-    load_scales(&mut k, 0, read_off);
-    load_fragments(&mut k, 0, 0, read_off);
-    k.line(format!("mov.u32 {cnt}, 0;"));
-    let (wrap, again) = (pr(&mut k), pr(&mut k));
-    k.label("LOOP")?;
-    for half in 0..2usize {
-        for u in 0..ksteps {
-            let fb = (u % 2) as usize;
-            if u + 1 < ksteps {
-                load_fragments(&mut k, 1 - fb, u + 1, read_off);
-            } else {
-                // every fragment of this stage is in registers: once the next stage has landed, refill this one
-                k.line(format!("cp.async.wait_group {};", stages - 2));
-                k.line("bar.sync 0;");
-                issue_next(&mut k, read_off, &format!("L{half}"))?;
-                k.line(format!("add.u32 {read_off}, {read_off}, {stage_bytes};"));
-                k.line(format!("setp.eq.u32 {wrap}, {read_off}, {ring};"));
-                k.line(format!("@{wrap} mov.u32 {read_off}, 0;"));
-                load_scales(&mut k, 1 - half, read_off);
-                load_fragments(&mut k, 1 - fb, 0, read_off);
-            }
-            mmas(&mut k, fb, half, u)?;
+    // **a whole tile runs the loop with no mask, the partial last tile its masked copy** (block-uniform): the masked
+    // loop's branches cost a whole tile's scheduling (a 1,024-row pass 9 to 13 % slower), so only the tile `m` ends
+    // inside pays them
+    // (MXFP4 runs the one loop, its labels and registers as they always were)
+    let mut tests: Option<(Reg, Reg)> = None;
+    if nv {
+        let full_tile = pr(&mut k);
+        k.line(format!("add.u32 {tmp}, {tok_base}, {tokens};"));
+        k.line(format!("setp.le.u32 {full_tile}, {tmp}, {m};"));
+        k.line(format!("@!{full_tile} bra MASKED;"));
+    }
+    let loops: &[(bool, &str)] = if nv {
+        &[(false, "F"), (true, "M")]
+    } else {
+        &[(false, "")]
+    };
+    for &(masked, sfx) in loops {
+        if masked {
+            k.label("MASKED")?;
         }
-        k.line(format!("add.u32 {cnt}, {cnt}, 1;"));
-        k.line(format!("setp.lt.u32 {again}, {cnt}, {chunks};"));
-        if half == 0 {
-            k.line(format!("@!{again} bra END;"));
-        } else {
-            k.line(format!("@{again} bra LOOP;"));
+        // Stage 0 in place, the last stage of the ring refilled, stage 0's scales and first fragments read.
+        k.line(format!("cp.async.wait_group {};", stages - 2));
+        k.line("bar.sync 0;");
+        k.line(format!(
+            "mov.u32 {stage_reg}, {};",
+            (stages - 1) * stage_bytes
+        ));
+        issue_next(&mut k, stage_reg, &format!("Q{sfx}"))?;
+        k.line(format!("mov.u32 {read_off}, 0;"));
+        load_scales(&mut k, 0, read_off, &format!("P0{sfx}"), masked)?;
+        load_fragments(&mut k, 0, 0, read_off, &format!("P0{sfx}"), masked)?;
+        k.line(format!("mov.u32 {cnt}, 0;"));
+        let (wrap, again) = *tests.get_or_insert_with(|| (pr(&mut k), pr(&mut k)));
+        k.label(&format!("LOOP{sfx}"))?;
+        for half in 0..2usize {
+            for u in 0..ksteps {
+                let fb = (u % 2) as usize;
+                let tag = format!("H{half}_U{u}{sfx}");
+                if u + 1 < ksteps {
+                    load_fragments(&mut k, 1 - fb, u + 1, read_off, &tag, masked)?;
+                } else {
+                    // every fragment of this stage is in registers: once the next stage has landed, refill this one
+                    k.line(format!("cp.async.wait_group {};", stages - 2));
+                    k.line("bar.sync 0;");
+                    issue_next(&mut k, read_off, &format!("L{half}{sfx}"))?;
+                    k.line(format!("add.u32 {read_off}, {read_off}, {stage_bytes};"));
+                    k.line(format!("setp.eq.u32 {wrap}, {read_off}, {ring};"));
+                    k.line(format!("@{wrap} mov.u32 {read_off}, 0;"));
+                    load_scales(&mut k, 1 - half, read_off, &tag, masked)?;
+                    load_fragments(&mut k, 1 - fb, 0, read_off, &tag, masked)?;
+                }
+                mmas(&mut k, fb, half, u, &tag, masked)?;
+            }
+            k.line(format!("add.u32 {cnt}, {cnt}, 1;"));
+            k.line(format!("setp.lt.u32 {again}, {cnt}, {chunks};"));
+            if half == 0 {
+                k.line(format!("@!{again} bra END{sfx};"));
+            } else {
+                k.line(format!("@{again} bra LOOP{sfx};"));
+            }
+        }
+        if nv {
+            k.label(&format!("END{sfx}"))?;
+            if !masked {
+                k.line("bra END;");
+            }
         }
     }
     k.label("END")?;
+    if let Some((_, warp_idle, _)) = mask {
+        k.line(format!("@{warp_idle} ret;"));
+    }
 
     if let Some((act_data, act_scale)) = act {
         if let (Some(gate_scale), Some(up_scale)) = (tensor_scale, up_tensor_scale) {

@@ -759,26 +759,19 @@ impl Gemma4Part {
                 stream,
             )?;
         }
-        let tail = nvfp4_tail_rows(k, m);
-        for (from, count) in [(0, m - tail), (m - tail, tail)] {
-            if count > 0 {
-                self.nvfp4_product_rows(matrix, scratch, out, (m, from, count), bf16_out, stream)?;
-            }
-        }
-        Ok(())
+        self.nvfp4_quantised_product(matrix, scratch, out, m, bf16_out, stream)
     }
 
-    /// **The NVFP4 product of rows `[from, from + count)` of a pass of `m` rows** whose activations `scratch` holds
-    /// quantised (`k / 2` code bytes a row from byte 0, then `k / 16` scale bytes a row), into those rows of `out`: the
-    /// kernel the part's own row count names (`nvfp4_pipelined_for`'s tile, else `block_scaled_kernel`'s). Every NVFP4
-    /// product kernel gives a row the same bits (`tests/nvfp4_gemm_identity.rs`), so a part's rows are the bits of the
-    /// pass whole.
-    fn nvfp4_product_rows(
+    /// **The NVFP4 product of a pass of `m` rows** whose activations `scratch` holds quantised (`k / 2` code bytes a row
+    /// from byte 0, then `k / 16` scale bytes a row), into `out`: the kernel the pass's row count names
+    /// (`nvfp4_pipelined_for`'s tile, its last tile partial, else `block_scaled_kernel`'s). Every NVFP4 product kernel
+    /// gives a row the same bits (`tests/nvfp4_gemm_identity.rs`).
+    fn nvfp4_quantised_product(
         &self,
         matrix: &Gemma4Matrix,
         scratch: &DeviceBuffer,
         out: &DeviceBuffer,
-        (m, from, count): (u32, u32, u32),
+        m: u32,
         bf16_out: bool,
         stream: &Stream,
     ) -> R<()> {
@@ -806,15 +799,10 @@ impl Gemma4Part {
         };
         let (k, n) = (matrix.k, matrix.n);
         let (code_row, scale_row) = (k as usize / 2, k as usize / 16);
-        let codes = view(scratch, from as usize * code_row, count as usize * code_row)?;
-        let scales = view(
-            scratch,
-            m as usize * code_row + from as usize * scale_row,
-            count as usize * scale_row,
-        )?;
+        let codes = view(scratch, 0, m as usize * code_row)?;
+        let scales = view(scratch, m as usize * code_row, m as usize * scale_row)?;
         let out_row_bytes = n * if bf16_out { 2 } else { 4 };
-        let rows_out = rows_view(out, out_row_bytes, from, count)?;
-        let m = count;
+        let rows_out = rows_view(out, out_row_bytes, 0, m)?;
         let shown = |refusal| EngineError(format!("an NVFP4 product: {refusal}"));
         let (function, config) = if crate::engine::nvfp4_pipelined_for(k, m) {
             let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
@@ -891,7 +879,7 @@ impl Gemma4Part {
             },
         ) = (&gate.weights, &up.weights, &down.weights)
             && up_input.to_bits() == input_scale.to_bits()
-            && crate::engine::nvfp4_pipelined_for(gate.k, m - nvfp4_tail_rows(gate.k, m))
+            && crate::engine::nvfp4_pipelined_for(gate.k, m)
             && gate.n == up.n
             && gate.k == up.k
             && down.k == gate.n
@@ -941,22 +929,14 @@ impl Gemma4Part {
                 ],
                 stream,
             )?;
-            // **the whole 128-row tiles in the fused kernel, a tail of 1 to 63 rows past them apart** (`nvfp4_tail_rows`):
-            // the tail's two products, its GeGLU and its quantiser, the bytes the fused kernel writes a row
-            let tail = nvfp4_tail_rows(k, m);
-            let head = m - tail;
-            let (xd, xs) = (
-                view(&b.records, 0, head as usize * k as usize / 2)?,
-                view(&b.records, x_codes, head as usize * k as usize / 16)?,
-            );
             let (ad, scales) = (
-                view(&b.codes, 0, head as usize * ffn as usize / 2)?,
-                view(&b.codes, a_codes, head as usize * ffn as usize / 16)?,
+                view(&b.codes, 0, a_codes)?,
+                view(&b.codes, a_codes, a_scales)?,
             );
             let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
             launch(
                 &kernels.geglu,
-                mxfp4_gemm::launch_config_nvfp4_pipelined_silu(k, ffn, head, tokens, stages)
+                mxfp4_gemm::launch_config_nvfp4_pipelined_silu(k, ffn, m, tokens, stages)
                     .map_err(|refusal| EngineError(format!("an NVFP4 GeGLU: {refusal:?}")))?,
                 &[
                     Arg::Ptr(gate_data),
@@ -969,58 +949,13 @@ impl Gemma4Part {
                     Arg::View(&scales),
                     Arg::U32(k),
                     Arg::U32(ffn),
-                    Arg::U32(head),
+                    Arg::U32(m),
                     f(*gate_product),
                     f(*up_product),
                     f(*down_input),
                 ],
                 stream,
             )?;
-            if tail > 0 {
-                let part = (m, head, tail);
-                self.nvfp4_product_rows(gate, &b.records, &b.gate, part, false, stream)?;
-                self.nvfp4_product_rows(up, &b.records, &b.up, part, false, stream)?;
-                let gated = rows_view(&b.gate, ffn * 4, head, tail)?;
-                launch(
-                    &self.kernels.geglu,
-                    gemma4_kernels::geglu_launch_config(ffn, tail, ffn, ffn)
-                        .ok_or("a GeGLU's launch")?,
-                    &[
-                        Arg::View(&gated),
-                        Arg::View(&rows_view(&b.up, ffn * 4, head, tail)?),
-                        Arg::View(&gated),
-                        Arg::View(&gated),
-                        Arg::U32(ffn),
-                        Arg::U32(ffn),
-                        Arg::U32(ffn),
-                        Arg::U32(tail),
-                    ],
-                    stream,
-                )?;
-                launch(
-                    &kernels.quantize,
-                    mxfp4_quantize::launch_config(ffn, tail).map_err(|refusal| {
-                        EngineError(format!("the NVFP4 quantiser: {refusal:?}"))
-                    })?,
-                    &[
-                        Arg::View(&gated),
-                        Arg::View(&view(
-                            &b.codes,
-                            head as usize * ffn as usize / 2,
-                            tail as usize * ffn as usize / 2,
-                        )?),
-                        Arg::View(&view(
-                            &b.codes,
-                            a_codes + head as usize * ffn as usize / 16,
-                            tail as usize * ffn as usize / 16,
-                        )?),
-                        Arg::U32(ffn),
-                        Arg::U32(tail),
-                        f(*down_input),
-                    ],
-                    stream,
-                )?;
-            }
             return self.nvfp4_product(
                 down,
                 (&b.gate, &b.codes, Some(*down_input)),
@@ -2233,21 +2168,6 @@ fn q8_copy(
         k,
         n: u32::try_from(rows).map_err(fail)?,
     })
-}
-
-/// **The rows of an NVFP4 pass of `m` rows over a contraction of `k` that run apart from the pipelined tile**: from 512
-/// rows, a tail of 1 to 63 rows past whole 128-row tiles (the tiles take the pipelined tile and, in Gemma 4's feed-forward,
-/// the fused GeGLU; the tail the kernel its own row count names), else none. A pass the pipelined tile does not take whole
-/// ran every row on the deep tile, 163 ms of a 1,030-row pass's 765 on the GB10 (a 1,024-row chunk and six riders). Every
-/// NVFP4 product kernel, the fused GeGLU and the five launches give a row the same bits, so the cut moves time only
-/// (`tests/gemma4_step.rs`' `the_fused_geglus_boundary_moves_no_rows_bits`).
-pub(crate) const fn nvfp4_tail_rows(k: u32, m: u32) -> u32 {
-    let tail = m % 128;
-    if k.is_multiple_of(128) && m >= 512 && tail > 0 && tail < 64 {
-        tail
-    } else {
-        0
-    }
 }
 
 fn rows_view(buffer: &DeviceBuffer, row_bytes: u32, from: u32, count: u32) -> R<DeviceView<'_>> {

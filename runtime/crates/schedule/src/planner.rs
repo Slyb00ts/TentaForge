@@ -1162,6 +1162,12 @@ pub struct BackendRules {
     /// not drafted starts undrafted and drafts once the measured acceptance pays at the live seats. `None` where no row
     /// is measured: the gate decides as before.
     pub draft_break_even: Option<DraftBreakEven>,
+    /// **The plain rounds over several seats the coordinated probe waits before any verify round beside other requests
+    /// was measured**, where a row is measured: the gate has no price until a probe measures one, so the first probe
+    /// comes after this many plain rounds instead of the ordinary wait (the executor's `ROUND_PROBE_PLAIN_ROUNDS`). A
+    /// probe that verified nothing backs off as every probe does. `None` where no row is measured: the probe waits as
+    /// before.
+    pub first_probe_after: Option<usize>,
 }
 
 /// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
@@ -1302,6 +1308,7 @@ impl BackendRules {
         prompt_cut: None,
         packed_cut: None,
         draft_break_even: None,
+        first_probe_after: None,
     };
 }
 

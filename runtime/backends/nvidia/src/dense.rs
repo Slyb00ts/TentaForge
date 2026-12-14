@@ -2781,7 +2781,7 @@ impl DenseEngine {
     pub fn step_picks(&mut self, rows: &[StepRow]) -> R<Vec<[u32; 4]>> {
         self.queue_with(rows, 1, false)?;
         self.queue_picks(rows.len())?;
-        self.card.synchronize()?;
+        self.settle()?;
         Ok(self.staged_picks(self.pick_slot, rows.len()))
     }
 
