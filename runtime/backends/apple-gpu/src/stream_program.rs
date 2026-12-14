@@ -770,7 +770,8 @@ pub(crate) fn stream_pass_scratch(
         (INDEX_QUERIES, count * INDEX_HEADS * INDEX_WIDTH * 4),
         (SCORES, need.score_bytes),
         (MASK, need.mask_bytes),
-        (RUN_ROWS, count * STREAM_ROW_WORDS * 4),
+        // each run's own rows, then the pass's (the seats forms of a decode step read the second)
+        (RUN_ROWS, 2 * count * STREAM_ROW_WORDS * 4),
         (TURNS, count * QSA_TURNS * 4),
         (ROTARY, rotary.table_bytes()),
         (IDS, slots * 4),

@@ -2147,6 +2147,15 @@ impl SeatPool {
         )?)
     }
 
+    /// **The whole shared table as one view, and `seat`'s row's first word in it** (the seats forms of a decode step:
+    /// every run's row read from one binding by its table word), with [`Self::row`]'s refusals.
+    pub(crate) fn row_word(&self, seat: usize) -> AppleResult<(MetalView<'_>, u32)> {
+        self.row(seat)?;
+        let at = self.map().row_offset_bytes(seat).map_err(refused)?;
+        let word = u32::try_from(at / 4).map_err(|_| AppleRefusal::OutOfRange)?;
+        Ok((MetalView::new(&self.table, 0, self.table.byte_len())?, word))
+    }
+
     /// The bytes of `seat`'s row from its `first_block`-th block on: a kernel bound to this sees
     /// position zero at that block, so an input whose keys start there is addressed as if alone.
     pub(crate) fn row_from(&self, seat: usize, first_block: usize) -> AppleResult<MetalView<'_>> {

@@ -362,6 +362,23 @@ kernel void stream_mix_read_f32(device const float *up [[buffer(0)]],
     mixed[index] = stream_mix_read_value(up, normed, params, index);
 }
 
+// **The block input and its half copy** (several decode rows or a verify, whose next product is the decode tile): the
+// same `f32` value, and its rounding to half, the bits `f32_to_f16` gives it, which that product reads in place of its
+// own conversion.
+kernel void stream_mix_read_f16(device const float *up [[buffer(0)]],
+                                device const float *normed [[buffer(1)]],
+                                device float *mixed [[buffer(2)]],
+                                device half *copy [[buffer(3)]],
+                                constant MixReadParams &params [[buffer(4)]],
+                                uint index [[thread_position_in_grid]]) {
+    if (index >= params.rows * params.hidden) {
+        return;
+    }
+    const float value = stream_mix_read_value(up, normed, params, index);
+    mixed[index] = value;
+    copy[index] = half(value);
+}
+
 // **The block input and its bf16 copy** (a prompt pass's routed block): the same `f32` value, and its one rounding to
 // bf16, the operand the prompt expert tiles (`nax_expert_gate_up_affine_prompt_*`) read in place of the `f32` row.
 kernel void stream_mix_read_bf16(device const float *up [[buffer(0)]],
@@ -2898,26 +2915,24 @@ inline float qsa_rotate(float value, uint t, device const float *angles, threadg
     return value;
 }
 
-// `turns`: four times 32 values a row, the cosines and sines at the row's position, then at its block's first.
+// **A pass's seats' own places** (the seats form of a decode step's kernels): place `r` of the table is the record buffer
+// of the pass's run `r` (its ring, its convolution window or its recurrent state), written as each buffer's address by the
+// host, which also marks each one used by the dispatch. At most a pass's rows (the host's `STREAM_MOST_PLACES`).
+constant uint STREAM_MOST_PLACES = 128;
+
+struct StreamPlaces {
+    device uchar *at[STREAM_MOST_PLACES];
+};
+
+// One row of the prep (`stream_qsa_prep_t`), its seat's ring the record `ring_record`: the one body of the kernel and
+// of its seats form, so a row's bits are the same in either.
 template <typename P>
-kernel void stream_qsa_prep_t(device const P *projected [[buffer(0)]],
-                                device const uint *rows [[buffer(1)]],
-                                device const float *turns [[buffer(2)]],
-                                device const float *query_gain [[buffer(3)]],
-                                device const float *key_gain [[buffer(4)]],
-                                device const float *ring [[buffer(5)]],
-                                device const uint *table [[buffer(6)]],
-                                device float *queries [[buffer(7)]],
-                                device half *index_keys [[buffer(8)]],
-                                constant QsaPrepParams &params [[buffer(9)]],
-                                uint row [[threadgroup_position_in_grid]],
-                                uint t [[thread_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]],
-                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+inline void qsa_prep_row(device const P *projected, device const uint *rows, device const float *turns,
+                         device const float *query_gain, device const float *key_gain,
+                         device const float *ring_record, device const uint *table, device float *queries,
+                         device half *index_keys, constant QsaPrepParams &params, StreamRow r, uint row, uint t,
+                         uint lane, uint simd_group, threadgroup float *sums, threadgroup float *slab) {
     #pragma clang fp contract(off)
-    threadgroup float sums[QSA_WIDTH / 32];
-    threadgroup float slab[QSA_WIDTH];
-    StreamRow r = stream_row(rows, row);
     device const float *angles = turns + ulong(row) * 4 * QSA_PAIRS;
     device const P *input = projected + ulong(row) * params.projected_stride;
     for (uint h = 0; h < QSA_HEADS; ++h) {
@@ -2934,7 +2949,7 @@ kernel void stream_qsa_prep_t(device const P *projected [[buffer(0)]],
         uint q = block_first + i;
         float value = q >= seat_first
             ? float(projected[ulong(r.first_row + (q - seat_first)) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t])
-            : ring[ulong(r.record) * params.ring_stride + (q % QSA_BLOCK) * QSA_WIDTH + t];
+            : ring_record[(q % QSA_BLOCK) * QSA_WIDTH + t];
         sum = sum + value;
     }
     float pooled = sum * 0.25f;
@@ -2943,6 +2958,53 @@ kernel void stream_qsa_prep_t(device const P *projected [[buffer(0)]],
     uint block = r.position / QSA_BLOCK;
     uint entry = table[r.table + r.position / STREAM_POOL_POSITIONS];
     index_keys[(ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH + t] = half(key);
+}
+
+// `turns`: four times 32 values a row, the cosines and sines at the row's position, then at its block's first.
+template <typename P>
+kernel void stream_qsa_prep_t(device const P *projected [[buffer(0)]],
+                                device const uint *rows [[buffer(1)]],
+                                device const float *turns [[buffer(2)]],
+                                device const float *query_gain [[buffer(3)]],
+                                device const float *key_gain [[buffer(4)]],
+                                device const float *ring [[buffer(5)]],
+                                device const uint *table [[buffer(6)]],
+                                device float *queries [[buffer(7)]],
+                                device half *index_keys [[buffer(8)]],
+                                constant QsaPrepParams &params [[buffer(9)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[QSA_WIDTH / 32];
+    threadgroup float slab[QSA_WIDTH];
+    StreamRow r = stream_row(rows, row);
+    qsa_prep_row<P>(projected, rows, turns, query_gain, key_gain, ring + ulong(r.record) * params.ring_stride, table,
+                    queries, index_keys, params, r, row, t, lane, simd_group, sums, slab);
+}
+
+// **The prep over several seats' runs in one launch**: a row's ring is its run's own record buffer (`places`, by the
+// row's record), every other word the kernel's.
+kernel void stream_qsa_prep_seats_f32(device const float *projected [[buffer(0)]],
+                                      device const uint *rows [[buffer(1)]],
+                                      device const float *turns [[buffer(2)]],
+                                      device const float *query_gain [[buffer(3)]],
+                                      device const float *key_gain [[buffer(4)]],
+                                      constant StreamPlaces &places [[buffer(5)]],
+                                      device const uint *table [[buffer(6)]],
+                                      device float *queries [[buffer(7)]],
+                                      device half *index_keys [[buffer(8)]],
+                                      constant QsaPrepParams &params [[buffer(9)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint t [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[QSA_WIDTH / 32];
+    threadgroup float slab[QSA_WIDTH];
+    StreamRow r = stream_row(rows, row);
+    qsa_prep_row<float>(projected, rows, turns, query_gain, key_gain,
+                        (device const float *)places.at[r.record], table, queries, index_keys, params, r, row, t,
+                        lane, simd_group, sums, slab);
 }
 
 #define QSA_PREP_INSTANCE(NAME, P)                                                                   \
@@ -2992,6 +3054,114 @@ kernel void stream_qsa_ring_t(device const P *projected [[buffer(0)]],
         uint index [[thread_position_in_grid]]);
 QSA_RING_INSTANCE("stream_qsa_ring_f32", float)
 QSA_RING_INSTANCE("stream_qsa_ring_bf16", bfloat)
+
+// **The rings over several seats' runs in one launch**: a row's ring is its run's own record buffer (`places`), every
+// other word `stream_qsa_ring_f32`'s.
+kernel void stream_qsa_ring_seats_f32(device const float *projected [[buffer(0)]],
+                                      device const uint *rows [[buffer(1)]],
+                                      constant StreamPlaces &places [[buffer(2)]],
+                                      constant QsaRingParams &params [[buffer(3)]],
+                                      uint index [[thread_position_in_grid]]) {
+    if (index >= params.rows * QSA_WIDTH) {
+        return;
+    }
+    uint row = index / QSA_WIDTH;
+    uint t = index % QSA_WIDTH;
+    StreamRow r = stream_row(rows, row);
+    uint last = r.position + (r.last_row - row);
+    if ((last + 1) % QSA_BLOCK == 0 || r.position / QSA_BLOCK != last / QSA_BLOCK) {
+        return;
+    }
+    ((device float *)places.at[r.record])[(r.position % QSA_BLOCK) * QSA_WIDTH + t] =
+        projected[ulong(row) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t];
+}
+
+// **A Gated DeltaNet layer's prework over several seats' runs in one launch** (`gdn_prework_f32` of each run, a run a
+// grid row): every run of `params.tokens` rows, run `z`'s rows from row `z * tokens` of `input` and `output`, its window
+// its own record (`places`).
+kernel void gdn_prework_seats_f32(device const float *input [[buffer(0)]],
+                                  device const float *weight [[buffer(1)]],
+                                  constant StreamPlaces &places [[buffer(2)]],
+                                  device float *output [[buffer(3)]],
+                                  constant PreworkParams &params [[buffer(4)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]],
+                                  uint simd_groups [[simdgroups_per_threadgroup]]) {
+    const ulong at = ulong(group.y) * params.tokens * params.channels;
+    gdn_prework_item<float>(input + at, weight, (device float *)places.at[group.y], output + at, params, group.x, lane,
+                            simd_group, simd_groups);
+}
+
+// **The delta rule's parts kernel over several seats' runs in one launch** (`gated_delta_w128_*_parts` of each run, a
+// run a grid layer): every run of `params.tokens` rows, its state its own record (`places`).
+template <typename H>
+kernel void gated_delta_w128_parts_seats_t(device const float *mixed [[buffer(0)]],
+                                           device const float *alpha [[buffer(1)]],
+                                           device const float *beta_raw [[buffer(2)]],
+                                           device const float *dt_bias [[buffer(3)]],
+                                           device const float *decay_scale [[buffer(4)]],
+                                           constant StreamPlaces &places [[buffer(5)]],
+                                           device float *output [[buffer(6)]],
+                                           constant DeltaParams &params [[buffer(7)]],
+                                           uint3 group [[threadgroup_position_in_grid]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint part [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float reads[DELTA_LANES][32];
+    threadgroup float outs[DELTA_LANES][32];
+    const ulong rows = ulong(group.z) * params.tokens;
+    const ulong channels = 2 * ulong(params.key_heads) * 128 + ulong(params.value_heads) * 128;
+    gated_delta_parts_body<H>(mixed + rows * channels, alpha + rows * params.value_heads,
+                              beta_raw + rows * params.value_heads, dt_bias, decay_scale,
+                              (device H *)places.at[group.z], output + rows * params.value_heads * 128, params,
+                              group.xy, lane, part, reads, outs);
+}
+
+#define GATED_DELTA_W128_PARTS_SEATS_INSTANCE(NAME, H)                                               \
+    template [[host_name(NAME)]] kernel void gated_delta_w128_parts_seats_t<H>(                      \
+        device const float *mixed [[buffer(0)]], device const float *alpha [[buffer(1)]],            \
+        device const float *beta_raw [[buffer(2)]], device const float *dt_bias [[buffer(3)]],       \
+        device const float *decay_scale [[buffer(4)]], constant StreamPlaces &places [[buffer(5)]],  \
+        device float *output [[buffer(6)]], constant DeltaParams &params [[buffer(7)]],              \
+        uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],       \
+        uint part [[simdgroup_index_in_threadgroup]]);
+GATED_DELTA_W128_PARTS_SEATS_INSTANCE("gated_delta_w128_h16_parts_seats", half)
+GATED_DELTA_W128_PARTS_SEATS_INSTANCE("gated_delta_w128_f32_parts_seats", float)
+
+// **The key and value rows of every row of a pass into the paged half cache in one launch** (`kv_append_paged_f16` of
+// each run's keys, then of its values, in one): eight elements a thread, the keys' elements first, each rounded to half
+// from its `f32` (nearest, ties to even) at its row's position in its run's table row (the row's `table` word).
+struct KvRowsParams {
+    uint rows;
+    uint row_elements;
+};
+
+kernel void stream_kv_append_rows_f16(device const float *keys [[buffer(0)]],
+                                      device const float *values [[buffer(1)]],
+                                      device const uint *table [[buffer(2)]],
+                                      device const uint *rows [[buffer(3)]],
+                                      device half *key_cache [[buffer(4)]],
+                                      device half *value_cache [[buffer(5)]],
+                                      constant KvRowsParams &params [[buffer(6)]],
+                                      uint thread_index [[thread_position_in_grid]]) {
+    const uint plane_elements = params.rows * params.row_elements;
+    uint first = thread_index * 8;
+    if (first >= 2 * plane_elements) {
+        return;
+    }
+    const bool value = first >= plane_elements;
+    first -= value ? plane_elements : 0;
+    device const float *source = value ? values : keys;
+    device half *cache = value ? value_cache : key_cache;
+    const StreamRow r = stream_row(rows, first / params.row_elements);
+    const ulong at = ulong(table[r.table + r.position / STREAM_POOL_POSITIONS]) * STREAM_POOL_POSITIONS
+                     + r.position % STREAM_POOL_POSITIONS;
+    device half *row = cache + at * params.row_elements + first % params.row_elements;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        row[i] = half(float(source[first + i]));
+    }
+}
 
 struct QsaScoreParams {
     uint rows;

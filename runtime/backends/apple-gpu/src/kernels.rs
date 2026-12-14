@@ -90,7 +90,7 @@ pub const MPP_MIN_TOKENS: u32 = 32;
 
 /// **The tokens of one channel a causal convolution thread answers** (`CONV_TOKEN_BLOCK`): at least the widest kernel's
 /// `MAX_CONV_KERNEL - 1` rows of history, so only a channel's first block reaches before the pass.
-const CONV_TOKEN_BLOCK: usize = 8;
+pub(crate) const CONV_TOKEN_BLOCK: usize = 8;
 const _: () = assert!(CONV_TOKEN_BLOCK + 1 >= crate::shape::MAX_CONV_KERNEL as usize);
 
 /// The head width the prompt's selected-blocks attention is compiled for (`attention_prompt_selected_paged_f16_*`): the
@@ -320,7 +320,7 @@ const PREFILL_ROWS: usize = 8;
 /// One SIMD group per row, four rows per threadgroup.
 const L2_NORM_ROWS_PER_THREADGROUP: usize = 4;
 /// The SIMD groups (one a head and block of tokens) of a `gdn_prework_f32` threadgroup.
-const PREWORK_HEADS_PER_THREADGROUP: usize = 4;
+pub(crate) const PREWORK_HEADS_PER_THREADGROUP: usize = 4;
 /// `DELTA_SPLIT` in the source: threads per value column of `gated_delta_f32` (heads other than 128 wide).
 const DELTA_SPLIT: usize = 4;
 /// The most rows a pass of the width-128 delta rule runs on its parts kernel (`gated_delta_w128_h16_parts`,
@@ -331,7 +331,7 @@ const DELTA_SPLIT: usize = 4;
 pub(crate) const DELTA_PARTS_MOST_TOKENS: u32 = 16;
 /// `DELTA_LANES` and `DELTA_LANE_COLUMNS` in the source: the width-128 delta rule's lanes a value column and the
 /// columns of its pipelined threadgroup (eight threadgroups a head).
-const DELTA_LANES: usize = 8;
+pub(crate) const DELTA_LANES: usize = 8;
 const DELTA_LANE_COLUMNS: usize = 16;
 /// The virtual K groups of the matrix-unit product of a matrix: the SIMD groups of its decode tile
 /// (4 for a large matrix, more for a small one, one for an affine matrix of [`AFFINE_ONE_ACCUMULATOR`]), which the

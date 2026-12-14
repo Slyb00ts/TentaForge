@@ -1299,6 +1299,90 @@ impl<'c> BatchSet<'c, '_> {
     ) -> Result<([&'c MetalBuffer; R], [&'c mut MetalBuffer; W]), MetalError> {
         slots(self.buffers, reads, writes)
     }
+
+    /// [`Self::slots`], and `places` exclusively besides (a [`MetalBinding::Places`] table's buffers, in order),
+    /// refusing a place that is also read, written or named twice.
+    #[allow(clippy::type_complexity)]
+    pub fn slots_and_places<const R: usize, const W: usize>(
+        self,
+        reads: [usize; R],
+        writes: [usize; W],
+        places: &[usize],
+    ) -> Result<
+        (
+            [&'c MetalBuffer; R],
+            [&'c mut MetalBuffer; W],
+            Vec<&'c mut MetalBuffer>,
+        ),
+        MetalError,
+    > {
+        let length = self.buffers.len();
+        for (position, place) in places.iter().enumerate() {
+            if *place >= length
+                || reads.contains(place)
+                || writes.contains(place)
+                || places[..position].contains(place)
+            {
+                return Err(MetalError::InvalidShape {
+                    kernel: "slots",
+                    reason: format!(
+                        "place {place} of a {length}-buffer set is outside it, read, written or named twice"
+                    ),
+                });
+            }
+        }
+        // the places taken out of the set first (each its own slice element), the rest borrowed as `slots` borrows
+        let mut taken: Vec<Option<&'c mut MetalBuffer>> = (0..places.len()).map(|_| None).collect();
+        let mut rest: Vec<(usize, &'c mut MetalBuffer)> = Vec::with_capacity(length);
+        for (index, buffer) in self.buffers.iter_mut().enumerate() {
+            match places.iter().position(|place| *place == index) {
+                Some(position) => taken[position] = Some(buffer),
+                None => rest.push((index, buffer)),
+            }
+        }
+        let places: Vec<&'c mut MetalBuffer> = taken.into_iter().flatten().collect();
+        let refuse = |reason: String| MetalError::InvalidShape {
+            kernel: "slots",
+            reason,
+        };
+        for (position, write) in writes.iter().enumerate() {
+            if *write >= length || reads.contains(write) || writes[..position].contains(write) {
+                return Err(refuse(format!(
+                    "slot {write} of a {length}-buffer set is outside it, read or written twice"
+                )));
+            }
+        }
+        if let Some(read) = reads.iter().find(|read| **read >= length) {
+            return Err(refuse(format!(
+                "slot {read} is outside a {length}-buffer set"
+            )));
+        }
+        let mut shared: [Option<&'c MetalBuffer>; R] = [None; R];
+        let mut exclusive: [Option<&'c mut MetalBuffer>; W] = std::array::from_fn(|_| None);
+        for (index, buffer) in rest {
+            if let Some(position) = writes.iter().position(|write| *write == index) {
+                exclusive[position] = Some(buffer);
+            } else if reads.contains(&index) {
+                let buffer: &'c MetalBuffer = buffer;
+                for (position, read) in reads.iter().enumerate() {
+                    if *read == index {
+                        shared[position] = Some(buffer);
+                    }
+                }
+            }
+        }
+        let missing = || refuse("a slot was not found".to_owned());
+        let shared = shared.map(|slot| slot.ok_or_else(missing));
+        let exclusive = exclusive.map(|slot| slot.ok_or_else(missing));
+        if shared.iter().any(Result::is_err) || exclusive.iter().any(Result::is_err) {
+            return Err(missing());
+        }
+        Ok((
+            shared.map(|slot| slot.unwrap_or_else(|_| unreachable!("checked above"))),
+            exclusive.map(|slot| slot.unwrap_or_else(|_| unreachable!("checked above"))),
+            places,
+        ))
+    }
 }
 
 /// **Borrows `reads` of `set` shared and `writes` exclusively**, refusing an index outside the set
@@ -1484,6 +1568,29 @@ pub enum MetalBinding<'a> {
     WriteAt(MetalViewMut<'a>),
     /// Up to 4 KiB copied into the command stream.
     Inline(Vec<u8>),
+    /// **A table of the pass's places** (the seats form of a decode step's kernels): [`STREAM_MOST_PLACES`] device
+    /// addresses, place `r` run `r`'s record buffer (zero past the last), copied into the command stream as
+    /// [`Self::Inline`] is; every buffer it names is marked used by the dispatch, read and written.
+    Places(Vec<u8>, Vec<&'a mut MetalBuffer>),
+}
+
+/// **The places a [`MetalBinding::Places`] table holds** (the kernels' `STREAM_MOST_PLACES`): a pass's rows at most.
+pub const STREAM_MOST_PLACES: usize = 128;
+
+impl<'a> MetalBinding<'a> {
+    /// **A table of `places`, one a run in run order** ([`MetalBinding::Places`]), or `None` where a place has no device
+    /// address (a system without Metal 3's) or there are more than [`STREAM_MOST_PLACES`].
+    pub(crate) fn places(places: Vec<&'a mut MetalBuffer>) -> Option<Self> {
+        if places.is_empty() || places.len() > STREAM_MOST_PLACES {
+            return None;
+        }
+        let mut table = vec![0_u8; STREAM_MOST_PLACES * 8];
+        for (index, place) in places.iter().enumerate() {
+            let address = place.buffer.gpu_address()?;
+            table[index * 8..index * 8 + 8].copy_from_slice(&address.to_le_bytes());
+        }
+        Some(Self::Places(table, places))
+    }
 }
 
 /// The alignment a view's offset keeps: every element a kernel of this backend reads — `f32`,
@@ -1738,7 +1845,9 @@ impl MetalDispatch<'_> {
             // reflected, for this crate's own kernels.
             // **Fail closed**: a checked dispatch whose parameter block the compiler reported no size
             // for is refused too, rather than encoded unchecked (TF-P02-077 review).
-            if let (true, MetalBinding::Inline(bytes)) = (self.checked, binding) {
+            if let (true, MetalBinding::Inline(bytes) | MetalBinding::Places(bytes, _)) =
+                (self.checked, binding)
+            {
                 let Some(expected) = self.pipeline.buffer_data_size(index) else {
                     return Err(MetalError::ParameterUnreflected {
                         function: self.pipeline.function.clone(),
@@ -1763,7 +1872,7 @@ impl MetalDispatch<'_> {
                 MetalBinding::WriteAt(view) => {
                     ffi::Argument::Buffer(&view.buffer.buffer, view.offset)
                 }
-                MetalBinding::Inline(bytes) => {
+                MetalBinding::Inline(bytes) | MetalBinding::Places(bytes, _) => {
                     if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
                         return Err(MetalError::InvalidInlineBytes { bytes: bytes.len() });
                     }
@@ -1776,9 +1885,21 @@ impl MetalDispatch<'_> {
             height,
             depth,
         };
+        let used = self
+            .bindings
+            .iter()
+            .flat_map(|binding| match binding {
+                MetalBinding::Places(_, places) => places
+                    .iter()
+                    .map(|place| (&place.buffer, true))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
         Ok(ffi::Encoded {
             pipeline: &self.pipeline.pipeline,
             arguments,
+            used,
             threadgroups: size(self.threadgroups),
             threads_per_threadgroup: size(self.threads_per_threadgroup),
         })

@@ -2241,7 +2241,10 @@ fn qwen4_35b_a3b_a_prompts_rows_take_one_road_at_any_pass_width() {
 /// indexer selects, so every decode row attends its selection through `stream_masked_attention_f16`), written in the
 /// load's prompt passes, marked as a served prompt's. Then [`SELECTED_DECODES`] greedy decode steps run three ways, each
 /// on its own engine whose seats took the same prompts: every seat alone (`--decode-precision exact`, no lone-row order),
-/// the seats in pairs, all eight in one pass. Every row is finite and each seat's rows are the same bits on the three.
+/// the seats in pairs, in threes (3, 3 and 2), all eight in one pass. Every row is finite and each seat's rows are the
+/// same bits on the four. A pass of several seats runs the seats forms (each attention and recurrent launch once over
+/// every run, a run's records by their addresses), a seat alone each run's own launches, so the test holds the one to
+/// the other.
 /// Mutation: the masked attention walking 16 SIMD groups where the pass holds more than one row (32 where it holds one)
 /// fails it.
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight -- --ignored --nocapture`
@@ -2281,7 +2284,12 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
     let chunk = crate::placement::METAL_PROMPT_PASS as usize;
     // each way's rows: `rows[seat][step]` as bits
     let mut ways: Vec<(&str, Vec<Vec<Vec<u32>>>)> = Vec::new();
-    for (label, batch) in [("alone", 1_usize), ("pairs", 2), ("eight", SEATS)] {
+    for (label, batch) in [
+        ("alone", 1_usize),
+        ("pairs", 2),
+        ("threes", 3),
+        ("eight", SEATS),
+    ] {
         let mut side =
             tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
                 .expect("the side rows");

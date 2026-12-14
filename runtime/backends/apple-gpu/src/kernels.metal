@@ -3411,16 +3411,12 @@ static void gdn_prework_columns(device const S *input, device const float *weigh
     }
 }
 
+// The prework kernel's body over one seat's rows: the kernel and its seats form (`gdn_prework_seats_f32`, a run a grid
+// row) are this one body.
 template <typename S>
-kernel void gdn_prework_t(device const S *input [[buffer(0)]],
-                            device const float *weight [[buffer(1)]],
-                            device float *history [[buffer(2)]],
-                            device S *output [[buffer(3)]],
-                            constant PreworkParams &params [[buffer(4)]],
-                            uint group_index [[threadgroup_position_in_grid]],
-                            uint lane [[thread_index_in_simdgroup]],
-                            uint simd_group [[simdgroup_index_in_threadgroup]],
-                            uint simd_groups [[simdgroups_per_threadgroup]]) {
+inline void gdn_prework_item(device const S *input, device const float *weight, device float *history, device S *output,
+                             constant PreworkParams &params, uint group_index, uint lane, uint simd_group,
+                             uint simd_groups) {
     const uint heads = params.channels / params.width;
     const uint blocks = (params.tokens + CONV_TOKEN_BLOCK - 1) / CONV_TOKEN_BLOCK;
     const uint item = group_index * simd_groups + simd_group;
@@ -3439,6 +3435,19 @@ kernel void gdn_prework_t(device const S *input [[buffer(0)]],
     case 7: gdn_prework_columns<7, S>(input, weight, history, output, params, head, first, lane); break;
     default: gdn_prework_columns<8, S>(input, weight, history, output, params, head, first, lane); break;
     }
+}
+
+template <typename S>
+kernel void gdn_prework_t(device const S *input [[buffer(0)]],
+                            device const float *weight [[buffer(1)]],
+                            device float *history [[buffer(2)]],
+                            device S *output [[buffer(3)]],
+                            constant PreworkParams &params [[buffer(4)]],
+                            uint group_index [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simd_group [[simdgroup_index_in_threadgroup]],
+                            uint simd_groups [[simdgroups_per_threadgroup]]) {
+    gdn_prework_item<S>(input, weight, history, output, params, group_index, lane, simd_group, simd_groups);
 }
 
 #define GDN_PREWORK_INSTANCE(NAME, S)                                                                \
@@ -3868,20 +3877,14 @@ GATED_DELTA_W128_INSTANCE("gated_delta_w128_bf16", bfloat, float)
 // head, 32-column block), 256 threads), so a state row's read is one run of 32 columns; the parts' partials meet in
 // threadgroup memory in the lanes' tree. The token's query and key rows are read from device memory, the same address
 // in every lane.
+// The parts kernel's body over one seat's rows: the kernel and its seats form (`gated_delta_w128_parts_seats_*`, a run a
+// grid layer) are this one body, so a row's bits are the same in either.
 template <typename H>
-kernel void gated_delta_w128_parts_t(device const float *mixed [[buffer(0)]],
-                                     device const float *alpha [[buffer(1)]],
-                                     device const float *beta_raw [[buffer(2)]],
-                                     device const float *dt_bias [[buffer(3)]],
-                                     device const float *decay_scale [[buffer(4)]],
-                                     device H *state [[buffer(5)]],
-                                     device float *output [[buffer(6)]],
-                                     constant DeltaParams &params [[buffer(7)]],
-                                     uint2 group [[threadgroup_position_in_grid]],
-                                     uint lane [[thread_index_in_simdgroup]],
-                                     uint part [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float reads[DELTA_LANES][32];
-    threadgroup float outs[DELTA_LANES][32];
+inline void gated_delta_parts_body(device const float *mixed, device const float *alpha, device const float *beta_raw,
+                                   device const float *dt_bias, device const float *decay_scale, device H *state,
+                                   device float *output, constant DeltaParams &params, uint2 group, uint lane,
+                                   uint part, threadgroup float (&reads)[DELTA_LANES][32],
+                                   threadgroup float (&outs)[DELTA_LANES][32]) {
     const uint head = group.x;
     const uint column = group.y * 32 + lane;
     const uint key_head = delta_key_head(head, params);
@@ -3932,6 +3935,24 @@ kernel void gated_delta_w128_parts_t(device const float *mixed [[buffer(0)]],
         s[ulong(row + 2) * 128 + column] = H(st[i].z);
         s[ulong(row + 3) * 128 + column] = H(st[i].w);
     }
+}
+
+template <typename H>
+kernel void gated_delta_w128_parts_t(device const float *mixed [[buffer(0)]],
+                                     device const float *alpha [[buffer(1)]],
+                                     device const float *beta_raw [[buffer(2)]],
+                                     device const float *dt_bias [[buffer(3)]],
+                                     device const float *decay_scale [[buffer(4)]],
+                                     device H *state [[buffer(5)]],
+                                     device float *output [[buffer(6)]],
+                                     constant DeltaParams &params [[buffer(7)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint part [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float reads[DELTA_LANES][32];
+    threadgroup float outs[DELTA_LANES][32];
+    gated_delta_parts_body<H>(mixed, alpha, beta_raw, dt_bias, decay_scale, state, output, params, group, lane, part,
+                              reads, outs);
 }
 
 #define GATED_DELTA_W128_PARTS_INSTANCE(NAME, H)                                                     \

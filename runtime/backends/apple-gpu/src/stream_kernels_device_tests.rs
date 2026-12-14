@@ -3944,6 +3944,25 @@ fn the_read_folded_into_its_up_product_writes_todays_launches_words() {
                 .convert_f16((rows * hidden) as u32, &plain, &mut plain_half)
                 .expect("the block input's half copy")])
             .expect("ran");
+        // several decode rows' read: the block input and its half copy in one launch, the plain read's words and
+        // `f32_to_f16`'s
+        let mut beside = zeroed(device, read.hidden_bytes());
+        let mut beside_half = zeroed(device, read.hidden_bytes() / 2);
+        device
+            .run(&[sk
+                .stream_mix_read_half(read, &up, &normed, &mut beside, &mut beside_half)
+                .expect("the read with its half copy")])
+            .expect("ran");
+        assert_eq!(
+            words(&beside, rows * hidden),
+            words(&plain, rows * hidden),
+            "{bits_}/{group}: the read with its half copy writes the plain read's block input"
+        );
+        assert_eq!(
+            beside_half.as_bytes()[..rows * hidden * 2],
+            plain_half.as_bytes()[..rows * hidden * 2],
+            "{bits_}/{group}: the read's half copy is f32_to_f16's"
+        );
         // the fold
         let mut folded_low = zeroed(device, read.low_bytes() / 2);
         let mut folded_scalars = zeroed(device, read.scalar_bytes());
@@ -5233,6 +5252,377 @@ fn prompt_expert_tile_heights_speed() {
                 median_us(down),
                 median_us(down_bf16)
             );
+        }
+    }
+}
+
+/// **The seats forms of a step of several seats are each run's own launch, bit for bit** (series 2 of the decode step):
+/// for passes of 2, 3, 8 and 128 runs (one row a run, and two a run at three), the key/value append of every run in one
+/// launch (`stream_kv_append_rows_f16`) writes the cache `kv_append_paged_f16` of each run writes; the indexer's prep and
+/// ring over every run (`stream_qsa_prep_seats_f32`, `stream_qsa_ring_seats_f32`, each run's ring its own buffer by its
+/// address) write the queries, the index lane and the rings `stream_qsa_prep_f32` and `stream_qsa_ring_f32` of each run
+/// write; and the Gated DeltaNet's prework and delta rule over every run (`gdn_prework_seats_f32`,
+/// `gated_delta_w128_*_parts_seats`, each window and state its own buffer) write the rows, windows and states
+/// `gdn_prework_f32` and `gated_delta_w128_*_parts` of each run write, on a half state and a `f32` one.
+/// Mutation: the seats prep reading its ring at record zero of every place fails it.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines, clippy::needless_range_loop)]
+fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
+    use crate::device::{MetalView, MetalViewMut};
+    use crate::shape::{ConvShape, KvPaging, KvPlane, PagedAppendShape, PreworkShape};
+    use crate::stream_pass_shape::{
+        QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES, QsaShape, StreamRows, StreamSeatRun,
+        qsa_turns,
+    };
+    let mut opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    if !stream.seats_bind() {
+        eprintln!("\n!!!!!! SKIPPED, NOT PASSED: this device binds no table of places\n");
+        return;
+    }
+    let mut numbers = Numbers(0x5eed_5ea7);
+    let (pool, kv, entries) = (16_usize, 512_usize, 16_usize);
+    let theta = 1.0e7_f32;
+    let epsilon = 1e-6_f32;
+    for (runs, per_run) in [(2_usize, 1_usize), (3, 1), (3, 2), (8, 1), (128, 1)] {
+        let count = runs * per_run;
+        // run `r` at its own position (some rows closing their block of four, some not), its table row `r * entries`
+        let firsts: Vec<usize> = (0..runs).map(|r| 61 + 5 * r % 150).collect();
+        let pool_blocks = runs * entries;
+        let mut table = vec![0_u32; pool_blocks];
+        for r in 0..runs {
+            for e in 0..entries {
+                table[r * entries + e] = ((e * runs + r) % pool_blocks) as u32;
+            }
+        }
+        let table = upload(&opened.device, &crate::stream_shape::words(&table));
+        let row_of = |r: usize| (r * entries * 4, entries * 4);
+        let seat_runs: Vec<StreamSeatRun> = (0..runs)
+            .map(|r| StreamSeatRun {
+                first_position: firsts[r] as u32,
+                rows: per_run as u32,
+                record: r as u32,
+                table: (r * entries) as u32,
+            })
+            .collect();
+        let seat_rows = StreamRows::new(&seat_runs).expect("the pass's rows");
+        let seat_rows_buffer = upload(&opened.device, &seat_rows.bytes());
+        let own_rows: Vec<StreamRows> = (0..runs)
+            .map(|r| {
+                StreamRows::new(&[StreamSeatRun {
+                    record: 0,
+                    table: 0,
+                    ..seat_runs[r]
+                }])
+                .expect("a run's rows")
+            })
+            .collect();
+        let (device, kernels) = (&opened.device, &opened.kernels);
+        // ---- the key/value append ----
+        let paging = KvPaging::new(kv as u32, pool as u32, pool_blocks as u32).expect("a paging");
+        let keys = upload(device, &bytes(&numbers.values(count * kv, 2.0)));
+        let values = upload(device, &bytes(&numbers.values(count * kv, 2.0)));
+        let cache_bytes = paging.key_cache_bytes();
+        let (mut apart_keys, mut apart_values) =
+            (zeroed(device, cache_bytes), zeroed(device, cache_bytes));
+        for r in 0..runs {
+            let append =
+                PagedAppendShape::new(paging, firsts[r] as u32, per_run as u32).expect("an append");
+            let (at, length) = (r * per_run * kv * 4, per_run * kv * 4);
+            for (source, cache, plane) in [
+                (&keys, &mut apart_keys, KvPlane::Key),
+                (&values, &mut apart_values, KvPlane::Value),
+            ] {
+                device
+                    .run(&[kernels
+                        .kv_append_paged(
+                            append,
+                            plane,
+                            MetalView::new(source, at, length).expect("a view"),
+                            MetalView::new(&table, row_of(r).0, row_of(r).1).expect("a row"),
+                            cache,
+                        )
+                        .expect("an append")])
+                    .expect("ran");
+            }
+        }
+        let (mut together_keys, mut together_values) =
+            (zeroed(device, cache_bytes), zeroed(device, cache_bytes));
+        device
+            .run(&[stream
+                .kv_append_rows(
+                    paging,
+                    &seat_rows,
+                    &seat_rows_buffer,
+                    (&keys, &values),
+                    &table,
+                    (&mut together_keys, &mut together_values),
+                )
+                .expect("the append in one launch")])
+            .expect("ran");
+        assert!(
+            apart_keys.as_bytes() == together_keys.as_bytes()
+                && apart_values.as_bytes() == together_values.as_bytes(),
+            "{runs} runs of {per_run}: the cache in one launch"
+        );
+        // ---- the indexer's prep and ring ----
+        let projected = numbers.values(count * QSA_PROJECTED, 1.0);
+        let gains = [
+            upload(
+                device,
+                &bytes(
+                    &numbers
+                        .values(128, 0.1)
+                        .iter()
+                        .map(|w| 1.0 + w)
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            upload(
+                device,
+                &bytes(
+                    &numbers
+                        .values(128, 0.1)
+                        .iter()
+                        .map(|w| 1.0 + w)
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+        ];
+        let rings: Vec<Vec<u8>> = (0..runs)
+            .map(|_| bytes(&numbers.values(QSA_RING_VALUES, 1.0)))
+            .collect();
+        let lane_bytes = pool_blocks * QSA_LANE_BLOCK_BYTES;
+        let query_values = tenta_schedule::qsa::INDEX_HEADS * tenta_schedule::qsa::INDEX_WIDTH;
+        let mut apart_lane = zeroed(device, lane_bytes);
+        let mut apart_queries = zeroed(device, count * query_values * 4);
+        let mut apart_rings: Vec<MetalBuffer> =
+            rings.iter().map(|ring| upload(device, ring)).collect();
+        for r in 0..runs {
+            let rows = &own_rows[r];
+            let qsa = QsaShape::for_rows(rows, QSA_PROJECTED, epsilon).expect("a shape");
+            let rows_buffer = upload(device, &rows.bytes());
+            let input = upload(
+                device,
+                &bytes(&projected[r * per_run * QSA_PROJECTED..(r + 1) * per_run * QSA_PROJECTED]),
+            );
+            let turns = upload(device, &bytes(&qsa_turns(rows, theta)));
+            let mut queries = zeroed(device, per_run * query_values * 4);
+            device
+                .run(&[stream
+                    .qsa_prep(
+                        qsa,
+                        rows,
+                        &rows_buffer,
+                        &input,
+                        &turns,
+                        [&gains[0], &gains[1]],
+                        &apart_rings[r],
+                        MetalView::new(&table, row_of(r).0, row_of(r).1).expect("a row"),
+                        &mut queries,
+                        &mut apart_lane,
+                    )
+                    .expect("a prep")])
+                .expect("ran");
+            device
+                .run(&[stream
+                    .qsa_ring(qsa, rows, &rows_buffer, &input, &mut apart_rings[r])
+                    .expect("a ring")])
+                .expect("ran");
+            apart_queries.as_bytes_mut()
+                [r * per_run * query_values * 4..(r + 1) * per_run * query_values * 4]
+                .copy_from_slice(&queries.as_bytes()[..per_run * query_values * 4]);
+        }
+        let qsa = QsaShape::for_rows(&seat_rows, QSA_PROJECTED, epsilon).expect("a shape");
+        let input = upload(device, &bytes(&projected));
+        let turns = upload(device, &bytes(&qsa_turns(&seat_rows, theta)));
+        let mut together_lane = zeroed(device, lane_bytes);
+        let mut together_queries = zeroed(device, count * query_values * 4);
+        let mut together_rings: Vec<MetalBuffer> =
+            rings.iter().map(|ring| upload(device, ring)).collect();
+        device
+            .run(&[stream
+                .qsa_prep_seats(
+                    qsa,
+                    &seat_rows,
+                    &seat_rows_buffer,
+                    &input,
+                    &turns,
+                    [&gains[0], &gains[1]],
+                    together_rings.iter_mut().collect(),
+                    &table,
+                    &mut together_queries,
+                    &mut together_lane,
+                )
+                .expect("the prep in one launch")])
+            .expect("ran");
+        device
+            .run(&[stream
+                .qsa_ring_seats(
+                    qsa,
+                    &seat_rows,
+                    &seat_rows_buffer,
+                    &input,
+                    together_rings.iter_mut().collect(),
+                )
+                .expect("the rings in one launch")])
+            .expect("ran");
+        assert!(
+            apart_queries.as_bytes() == together_queries.as_bytes(),
+            "{runs} runs of {per_run}: the queries in one launch"
+        );
+        assert!(
+            apart_lane.as_bytes() == together_lane.as_bytes(),
+            "{runs} runs of {per_run}: the index lane in one launch"
+        );
+        for r in 0..runs {
+            assert!(
+                apart_rings[r].as_bytes() == together_rings[r].as_bytes(),
+                "{runs} runs of {per_run}: run {r}'s ring in one launch"
+            );
+        }
+        // ---- the Gated DeltaNet's prework and delta rule ----
+        let (key_heads, value_heads, width, taps) = (2_usize, 4_usize, 128_usize, 4_u32);
+        let channels = (2 * key_heads + value_heads) * width;
+        let prework = PreworkShape::new(
+            ConvShape::new(per_run as u32, channels as u32, taps).expect("a convolution"),
+            width as u32,
+            (2 * key_heads) as u32,
+            epsilon,
+        )
+        .expect("a prework");
+        let delta = DeltaShape::new(
+            per_run as u32,
+            key_heads as u32,
+            value_heads as u32,
+            width as u32,
+            (width as f32).sqrt().recip(),
+        )
+        .and_then(|shape| shape.with_order(ValueHeadOrder::Grouped))
+        .expect("a delta rule");
+        let mixed = upload(device, &bytes(&numbers.values(count * channels, 1.0)));
+        let weight = upload(
+            device,
+            &bytes(&numbers.values(channels * taps as usize, 0.5)),
+        );
+        let alpha = upload(device, &bytes(&numbers.values(count * value_heads, 1.0)));
+        let beta = upload(device, &bytes(&numbers.values(count * value_heads, 1.0)));
+        let dt_bias = upload(device, &bytes(&numbers.values(value_heads, 0.5)));
+        let decay_scale: Vec<f32> = numbers
+            .values(value_heads, 1.0)
+            .iter()
+            .map(|a| -a.abs().exp())
+            .collect();
+        let decay_scale = upload(device, &bytes(&decay_scale));
+        let windows: Vec<Vec<u8>> = (0..runs)
+            .map(|_| bytes(&numbers.values(channels * (taps as usize - 1), 1.0)))
+            .collect();
+        for half in [true, false] {
+            opened.kernels.set_recurrent_state_half(half);
+            let (device, kernels) = (&opened.device, &opened.kernels);
+            let states: Vec<Vec<u8>> = (0..runs)
+                .map(|_| {
+                    let values = numbers.values(value_heads * width * width, 0.3);
+                    if half {
+                        values
+                            .iter()
+                            .flat_map(|value| tenta_quant::f32_to_fp16(*value).to_le_bytes())
+                            .collect()
+                    } else {
+                        bytes(&values)
+                    }
+                })
+                .collect();
+            let rows_bytes = per_run * channels * 4;
+            let mut apart_windows: Vec<MetalBuffer> =
+                windows.iter().map(|w| upload(device, w)).collect();
+            let mut apart_states: Vec<MetalBuffer> =
+                states.iter().map(|s| upload(device, s)).collect();
+            let mut apart_convolved = zeroed(device, count * channels * 4);
+            let mut apart_out = zeroed(device, count * value_heads * width * 4);
+            for r in 0..runs {
+                device
+                    .run(&[kernels
+                        .gdn_prework_f32(
+                            prework,
+                            MetalView::new(&mixed, r * rows_bytes, rows_bytes).expect("a view"),
+                            &weight,
+                            &mut apart_windows[r],
+                            MetalViewMut::new(&mut apart_convolved, r * rows_bytes, rows_bytes)
+                                .expect("a view"),
+                        )
+                        .expect("a prework")])
+                    .expect("ran");
+                let (gate_at, gate_len) =
+                    (r * per_run * value_heads * 4, per_run * value_heads * 4);
+                let (out_at, out_len) = (
+                    r * per_run * value_heads * width * 4,
+                    per_run * value_heads * width * 4,
+                );
+                device
+                    .run(&[kernels
+                        .gated_delta_parts(
+                            delta,
+                            MetalView::new(&apart_convolved, r * rows_bytes, rows_bytes)
+                                .expect("a view"),
+                            MetalView::new(&alpha, gate_at, gate_len).expect("a view"),
+                            MetalView::new(&beta, gate_at, gate_len).expect("a view"),
+                            &dt_bias,
+                            &decay_scale,
+                            &mut apart_states[r],
+                            MetalViewMut::new(&mut apart_out, out_at, out_len).expect("a view"),
+                        )
+                        .expect("a delta rule")])
+                    .expect("ran");
+            }
+            let mut together_windows: Vec<MetalBuffer> =
+                windows.iter().map(|w| upload(device, w)).collect();
+            let mut together_states: Vec<MetalBuffer> =
+                states.iter().map(|s| upload(device, s)).collect();
+            let mut together_convolved = zeroed(device, count * channels * 4);
+            let mut together_out = zeroed(device, count * value_heads * width * 4);
+            device
+                .run(&[stream
+                    .prework_seats(
+                        prework,
+                        &mixed,
+                        &weight,
+                        together_windows.iter_mut().collect(),
+                        &mut together_convolved,
+                    )
+                    .expect("the prework in one launch")])
+                .expect("ran");
+            device
+                .run(&[stream
+                    .delta_seats(
+                        delta,
+                        kernels.state_is_half(128),
+                        (&together_convolved, &alpha, &beta),
+                        (&dt_bias, &decay_scale),
+                        together_states.iter_mut().collect(),
+                        &mut together_out,
+                    )
+                    .expect("the delta rule in one launch")])
+                .expect("ran");
+            assert!(
+                apart_convolved.as_bytes() == together_convolved.as_bytes(),
+                "{runs} runs of {per_run}, half {half}: the convolved rows in one launch"
+            );
+            assert!(
+                apart_out.as_bytes() == together_out.as_bytes(),
+                "{runs} runs of {per_run}, half {half}: the delta rule's rows in one launch"
+            );
+            for r in 0..runs {
+                assert!(
+                    apart_windows[r].as_bytes() == together_windows[r].as_bytes()
+                        && apart_states[r].as_bytes() == together_states[r].as_bytes(),
+                    "{runs} runs of {per_run}, half {half}: run {r}'s window and state in one launch"
+                );
+            }
         }
     }
 }

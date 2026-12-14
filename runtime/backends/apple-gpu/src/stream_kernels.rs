@@ -22,7 +22,7 @@
 //! model's shape alone, and each kernel's sums run in an order no other row of the pass can move.
 
 use crate::device::{
-    KernelInput, KernelOutput, MetalBinding, MetalDevice, MetalDispatch, MetalPipeline,
+    KernelInput, KernelOutput, MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline,
 };
 use crate::error::MetalError;
 use crate::shape::BlockFormat;
@@ -72,6 +72,7 @@ pub(crate) struct StreamKernels {
     mix_scalars_half: MetalPipeline,
     mix_read: MetalPipeline,
     mix_read_bf16: MetalPipeline,
+    mix_read_f16: MetalPipeline,
     route_logits: MetalPipeline,
     /// A prompt chunk's router logits on the matrix units (the delta rule).
     route_logits_prompt: MetalPipeline,
@@ -136,6 +137,21 @@ pub(crate) struct StreamKernels {
     lone_route_logits: MetalPipeline,
     lone_route_gate_up: ByHeader,
     lone_down_combine: ByHeader,
+    /// **A decode step's seats in one launch** (the seats forms, [`crate::device::MetalBinding::Places`]): each the
+    /// per-run kernel's own body over every run of the step, a run's ring, window or state its own record.
+    seats: StreamSeats,
+}
+
+/// The seats forms of a decode step's per-run kernels, and whether their places can be bound.
+struct StreamSeats {
+    /// Whether a buffer of this device answers a device address (Metal 3), so a table of places can be bound.
+    addresses: bool,
+    qsa_prep: MetalPipeline,
+    qsa_ring: MetalPipeline,
+    kv_append: MetalPipeline,
+    prework: MetalPipeline,
+    delta_h16: MetalPipeline,
+    delta_f32: MetalPipeline,
 }
 
 /// The threads of a threadgroup of `stream_read_down_by_branch_affine` and `stream_read_up_by_branch_affine`.
@@ -336,6 +352,55 @@ fn fixed_threads(pipeline: &MetalPipeline, threads: usize) -> Result<usize, Meta
 }
 
 /// **The rows buffer holds `rows`' words**: the kernels read the rows the host checked, never others.
+/// The little-endian bytes of `fields`, a kernel's parameter block.
+fn words(fields: &[u32]) -> Vec<u8> {
+    fields
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect()
+}
+
+/// **A table of places, each at least `bytes`** ([`MetalBinding::places`]): refused where one is shorter, or the table
+/// cannot be bound (more places than a table holds, or no device addresses).
+fn places_of<'a>(
+    kernel: &'static str,
+    places: Vec<&'a mut MetalBuffer>,
+    bytes: usize,
+) -> Result<MetalBinding<'a>, MetalError> {
+    if places.iter().any(|place| place.byte_len() < bytes) {
+        return Err(MetalError::InvalidShape {
+            kernel,
+            reason: format!("a place shorter than {bytes} bytes"),
+        });
+    }
+    MetalBinding::places(places).ok_or_else(|| MetalError::InvalidShape {
+        kernel,
+        reason: "a table of places this device cannot bind".to_owned(),
+    })
+}
+
+/// [`places_of`] for a pass's rows: a place a run, each run's record its index in the pass.
+fn seat_places<'a>(
+    kernel: &'static str,
+    rows: &StreamRows,
+    places: Vec<&'a mut MetalBuffer>,
+    bytes: usize,
+) -> Result<MetalBinding<'a>, MetalError> {
+    if rows.runs().len() != places.len()
+        || rows
+            .runs()
+            .iter()
+            .enumerate()
+            .any(|(index, run)| run.record as usize != index)
+    {
+        return Err(MetalError::InvalidShape {
+            kernel,
+            reason: "a place a run, each run's record its index".to_owned(),
+        });
+    }
+    places_of(kernel, places, bytes)
+}
+
 fn held_rows(kernel: &'static str, rows: &StreamRows, bytes: &[u8]) -> Result<(), MetalError> {
     let words = rows.bytes();
     if bytes.get(..words.len()) != Some(&words[..]) {
@@ -508,6 +573,7 @@ impl StreamKernels {
             mix_scalars_half: pipeline("stream_mix_scalars_f16")?,
             mix_read: pipeline("stream_mix_read_f32")?,
             mix_read_bf16: pipeline("stream_mix_read_bf16")?,
+            mix_read_f16: pipeline("stream_mix_read_f16")?,
             route_logits: pipeline("stream_route_logits_f32")?,
             route_logits_prompt: pipeline("stream_route_logits_prompt_f32")?,
             route: pipeline("stream_route_f32")?,
@@ -543,7 +609,287 @@ impl StreamKernels {
             lone_route_logits: pipeline("stream_lone_route_logits_f32")?,
             lone_route_gate_up,
             lone_down_combine,
+            seats: StreamSeats {
+                addresses: device
+                    .allocate(4)
+                    .is_ok_and(|mut probe| MetalBinding::places(vec![&mut probe]).is_some()),
+                qsa_prep: pipeline("stream_qsa_prep_seats_f32")?,
+                qsa_ring: pipeline("stream_qsa_ring_seats_f32")?,
+                kv_append: pipeline("stream_kv_append_rows_f16")?,
+                prework: pipeline("gdn_prework_seats_f32")?,
+                delta_h16: pipeline("gated_delta_w128_h16_parts_seats")?,
+                delta_f32: pipeline("gated_delta_w128_f32_parts_seats")?,
+            },
         })
+    }
+
+    /// **Whether the seats forms run here** (a table of places can be bound: Metal 3's device addresses).
+    pub(crate) const fn seats_bind(&self) -> bool {
+        self.seats.addresses
+    }
+
+    /// **[`Self::qsa_prep`] over several seats' runs in one launch** (`stream_qsa_prep_seats_f32`): the rows of `rows`
+    /// a pass's (each run's record its run index, its table word its seat's row of `table`), run `r`'s ring `rings[r]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_prep_seats<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        projected: impl KernelInput<'a>,
+        turns: impl KernelInput<'a>,
+        gains: [impl KernelInput<'a>; 2],
+        rings: Vec<&'a mut MetalBuffer>,
+        table: impl KernelInput<'a>,
+        queries: impl KernelOutput<'a>,
+        index_keys: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_qsa_prep_seats_f32";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        let count = rows.rows();
+        at_least(
+            "projected",
+            projected.byte_len(),
+            count * shape.projected_stride() * 4,
+        )?;
+        at_least("turns", turns.byte_len(), count * QSA_TURNS * 4)?;
+        let [query_gain, key_gain] = gains;
+        at_least("query_gain", query_gain.byte_len(), INDEX_WIDTH * 4)?;
+        at_least("key_gain", key_gain.byte_len(), INDEX_WIDTH * 4)?;
+        let rings = seat_places(k, rows, rings, shape.ring_stride() * 4)?;
+        at_least(
+            "queries",
+            queries.byte_len(),
+            count * INDEX_HEADS * INDEX_WIDTH * 4,
+        )?;
+        rows.hold_table(
+            k,
+            table.host_bytes(),
+            index_keys.byte_len() / QSA_LANE_BLOCK_BYTES,
+        )?;
+        let pipeline = &self.seats.qsa_prep;
+        let threads = fixed_threads(pipeline, QSA_PREP_THREADS)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                projected.bind(),
+                rows_buffer.bind(),
+                turns.bind(),
+                query_gain.bind(),
+                key_gain.bind(),
+                rings,
+                table.bind(),
+                queries.bind(),
+                index_keys.bind(),
+                MetalBinding::Inline(shape.prep_words(rows)),
+            ],
+            [count, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **[`Self::qsa_ring`] over several seats' runs in one launch** (`stream_qsa_ring_seats_f32`), run `r`'s ring
+    /// `rings[r]`.
+    pub(crate) fn qsa_ring_seats<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        projected: impl KernelInput<'a>,
+        rings: Vec<&'a mut MetalBuffer>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_qsa_ring_seats_f32";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        at_least(
+            "projected",
+            projected.byte_len(),
+            rows.rows() * shape.projected_stride() * 4,
+        )?;
+        let rings = seat_places(k, rows, rings, shape.ring_stride() * 4)?;
+        let (groups, threads) = element_groups(&self.seats.qsa_ring, rows.rows() * INDEX_WIDTH);
+        Ok(MetalDispatch::checked(
+            &self.seats.qsa_ring,
+            vec![
+                projected.bind(),
+                rows_buffer.bind(),
+                rings,
+                MetalBinding::Inline(shape.ring_words(rows)),
+            ],
+            groups,
+            threads,
+        ))
+    }
+
+    /// **Every row's key and value into the paged half cache in one launch** (`stream_kv_append_rows_f16`, the bits
+    /// of `kv_append_paged_f16` of each run's keys and values): `row_elements` values a row of `keys` and `values`, at
+    /// each row's position in its seat's row of `table`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_append_rows<'a>(
+        &'a self,
+        paging: crate::shape::KvPaging,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        table: impl KernelInput<'a>,
+        (key_cache, value_cache): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_kv_append_rows_f16";
+        let row_elements = paging.row_elements() as usize;
+        if !matches!(paging.format(), crate::shape::KvCacheFormat::Half)
+            || u64::from(paging.block_positions()) != crate::placement::METAL_BLOCK_POSITIONS
+            || !row_elements.is_multiple_of(8)
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: k,
+                reason: "a half cache of the pool's blocks, its rows whole eights".to_owned(),
+            });
+        }
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        let count = rows.rows();
+        at_least("keys", keys.byte_len(), count * row_elements * 4)?;
+        at_least("values", values.byte_len(), count * row_elements * 4)?;
+        at_least("key_cache", key_cache.byte_len(), paging.key_cache_bytes())?;
+        at_least(
+            "value_cache",
+            value_cache.byte_len(),
+            paging.value_cache_bytes(),
+        )?;
+        rows.hold_table(k, table.host_bytes(), paging.blocks() as usize)?;
+        let (groups, threads) = element_groups(
+            &self.seats.kv_append,
+            (2 * count * row_elements).div_ceil(8),
+        );
+        Ok(MetalDispatch::checked(
+            &self.seats.kv_append,
+            vec![
+                keys.bind(),
+                values.bind(),
+                table.bind(),
+                rows_buffer.bind(),
+                key_cache.bind(),
+                value_cache.bind(),
+                MetalBinding::Inline(words(&[count as u32, row_elements as u32])),
+            ],
+            groups,
+            threads,
+        ))
+    }
+
+    /// **A Gated DeltaNet layer's prework over `runs` seats' runs in one launch** (`gdn_prework_seats_f32`, the bits of
+    /// `gdn_prework_f32` of each run): every run of `shape`'s tokens, run `r`'s rows from row `r * tokens` of `input`
+    /// and `output`, its window `windows[r]`.
+    pub(crate) fn prework_seats<'a>(
+        &'a self,
+        shape: crate::shape::PreworkShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        windows: Vec<&'a mut MetalBuffer>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "gdn_prework_seats_f32";
+        let conv = shape.conv();
+        let runs = windows.len();
+        at_least("input", input.byte_len(), runs * conv.rows_bytes())?;
+        at_least("weight", weight.byte_len(), conv.weight_bytes())?;
+        at_least("output", output.byte_len(), runs * conv.rows_bytes())?;
+        let windows = places_of(k, windows, conv.history_bytes())?;
+        let pipeline = &self.seats.prework;
+        let threads = fixed_threads(
+            pipeline,
+            crate::kernels::PREWORK_HEADS_PER_THREADGROUP * SIMD_WIDTH,
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                input.bind(),
+                weight.bind(),
+                windows,
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    conv.tokens(),
+                    conv.channels(),
+                    conv.kernel(),
+                    shape.width(),
+                    shape.normed_heads(),
+                    shape.epsilon().to_bits(),
+                ])),
+            ],
+            [
+                shape
+                    .items(crate::kernels::CONV_TOKEN_BLOCK as u32)
+                    .div_ceil(crate::kernels::PREWORK_HEADS_PER_THREADGROUP),
+                runs,
+                1,
+            ],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The width-128 delta rule's parts kernel over `runs` seats' runs in one launch**
+    /// (`gated_delta_w128_*_parts_seats`, the bits of `gated_delta_w128_*_parts` of each run, `half` the state's word):
+    /// every run of `shape`'s tokens, run `r`'s rows from row `r * tokens`, its state `states[r]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delta_seats<'a>(
+        &'a self,
+        shape: crate::shape::DeltaShape,
+        half: bool,
+        (mixed, alpha, beta): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        (dt_bias, decay_scale): (impl KernelInput<'a>, impl KernelInput<'a>),
+        states: Vec<&'a mut MetalBuffer>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "gated_delta_w128_parts_seats";
+        if shape.width() != 128 || shape.tokens() > crate::kernels::DELTA_PARTS_MOST_TOKENS {
+            return Err(MetalError::InvalidShape {
+                kernel: k,
+                reason: format!(
+                    "{} tokens of width {} (the parts kernel's short pass of width 128)",
+                    shape.tokens(),
+                    shape.width()
+                ),
+            });
+        }
+        let runs = states.len();
+        at_least("mixed", mixed.byte_len(), runs * shape.mixed_bytes())?;
+        at_least("alpha", alpha.byte_len(), runs * shape.gate_bytes())?;
+        at_least("beta", beta.byte_len(), runs * shape.gate_bytes())?;
+        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
+        at_least("output", output.byte_len(), runs * shape.output_bytes())?;
+        let states = places_of(k, states, shape.state_bytes() / if half { 2 } else { 1 })?;
+        let pipeline = if half {
+            &self.seats.delta_h16
+        } else {
+            &self.seats.delta_f32
+        };
+        let threads = fixed_threads(pipeline, crate::kernels::DELTA_LANES * SIMD_WIDTH)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                mixed.bind(),
+                alpha.bind(),
+                beta.bind(),
+                dt_bias.bind(),
+                decay_scale.bind(),
+                states,
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    shape.key_heads(),
+                    shape.value_heads(),
+                    shape.width(),
+                    shape.query_scale().to_bits(),
+                    (128 / SIMD_WIDTH) as u32,
+                    u32::from(shape.order() == crate::shape::ValueHeadOrder::Grouped),
+                ])),
+            ],
+            [shape.value_heads() as usize, 128 / SIMD_WIDTH, runs],
+            [threads, 1, 1],
+        ))
     }
 
     /// **The Gated DeltaNet's output norm and gate in one launch** (`stream_norm_gate_f32`): `output` the words
@@ -1643,6 +1989,41 @@ impl StreamKernels {
         Ok(MetalDispatch::checked(
             pipeline,
             bindings,
+            [(shape.rows() * shape.hidden()).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The block input and its half copy** (`stream_mix_read_f16`): [`Self::stream_mix_read`]'s values, and each one's
+    /// rounding to half written to `half`, the bits `f32_to_f16` gives, so the decode tile that reads the block input
+    /// next makes no conversion of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::BufferTooSmall`] for a short buffer.
+    pub(crate) fn stream_mix_read_half<'a>(
+        &'a self,
+        shape: StreamReadShape,
+        up: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        mixed: impl KernelOutput<'a>,
+        half: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("up", up.byte_len(), shape.up_bytes())?;
+        at_least("normed", normed.byte_len(), shape.stream_bytes())?;
+        at_least("mixed", mixed.byte_len(), shape.hidden_bytes())?;
+        at_least("half", half.byte_len(), shape.hidden_bytes() / 2)?;
+        let pipeline = &self.mix_read_f16;
+        let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                up.bind(),
+                normed.bind(),
+                mixed.bind(),
+                half.bind(),
+                MetalBinding::Inline(shape.mix_read_words()),
+            ],
             [(shape.rows() * shape.hidden()).div_ceil(threads), 1, 1],
             [threads, 1, 1],
         ))

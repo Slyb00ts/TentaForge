@@ -1443,6 +1443,40 @@ impl HybridEngine {
             mask_end += run.tokens.len() * qsa.mask_stride() * 4;
             count += run.tokens.len();
         }
+        // **The seats forms of a step of several seats** (not a prompt chunk's pass): each per-run launch of an attention
+        // layer (the key/value append, the indexer's prep and ring, the scores, the selection, the attention and its
+        // combine) and of a recurrent layer (the prework and the delta rule) runs once over every run, a run's ring,
+        // window and state its own record by its device address (`MetalBinding::Places`), its table row by its table
+        // word, each launch the per-run kernel's own body, so a row's bits are its bits alone. The pass's rows carry
+        // each run's index as its record and its seat's table word; the scores and masks are laid out at the pass's
+        // widest stride.
+        let seat_rows: Option<(StreamRows, QsaShape)> = if !prompt_pass
+            && segment.is_none()
+            && infos.len() > 1
+            && infos.len() <= crate::device::STREAM_MOST_PLACES
+            && program.kernels.seats_bind()
+            && matches!(
+                self.pool.paging().format(),
+                crate::shape::KvCacheFormat::Half
+            ) {
+            let mut seat_runs = Vec::with_capacity(infos.len());
+            for (record, info) in infos.iter().enumerate() {
+                let (_, word) = self.pool.row_word(info.seat)?;
+                seat_runs.push(StreamSeatRun {
+                    first_position: narrow(info.first, "position")?,
+                    rows: narrow(info.count, "tokens")?,
+                    record: narrow(record, "record")?,
+                    table: word,
+                });
+            }
+            let seat_rows = StreamRows::new(&seat_runs)?;
+            let qsa = QsaShape::for_rows(&seat_rows, QSA_PROJECTED, epsilon)?;
+            scores_end = count * qsa.score_stride() * 4;
+            mask_end = count * qsa.mask_stride() * 4;
+            Some((seat_rows, qsa))
+        } else {
+            None
+        };
         let rows = narrow(count, "tokens")?;
         // the host's side rows of every row, in the pass's order (keyed by seat, token and position)
         let mut keys = Vec::with_capacity(count);
@@ -1479,6 +1513,10 @@ impl HybridEngine {
         for info in &infos {
             run_rows_bytes.extend(info.rows.bytes());
             turns.extend(qsa_turns(&info.rows, self.rope_base));
+        }
+        // the pass's rows after the runs' own, where the seats forms read them
+        if let Some((seat_rows, _)) = &seat_rows {
+            run_rows_bytes.extend(seat_rows.bytes());
         }
         let rotary_dim = narrow(self.widths.rotary_dim, "rotary width")?;
         let query_rotary = RotaryShape::new(
@@ -1781,6 +1819,8 @@ impl HybridEngine {
                 .iter()
                 .map(|info| this.pool.row(info.seat))
                 .collect::<AppleResult<_>>()?;
+            // the whole shared table, which the seats forms read every run's row of by its table word
+            let whole_table = this.pool.row_word(infos[0].seat)?.0;
             let place_slot = |run: usize, place: usize| -> AppleResult<usize> {
                 match infos[run].extra_at {
                     None => Ok(place),
@@ -1944,16 +1984,40 @@ impl HybridEngine {
             // pass on the matrix units): the bits `f32_to_f16` gives the same floats, one launch and one sweep of the
             // normed stream fewer a read. A pass starts with no half copy given (a cut pass that goes on finds its
             // segment's copy gone with the passes between).
+            // **Several decode rows or a verify** (the decode tile, `rows_mode`) take the same copies where every read's
+            // `[down | inject]` product reads one: the norms write it, the mix's activations are written only as the
+            // `up` product's half copy where that product reads one, and the block input's half copy is written beside
+            // it where the product that reads it next does; each the bits `f32_to_f16` gives, so no row's bits move.
+            let decode_half = !bf16
+                && !lone
+                && this.rows_mode.get()
+                && segment.is_none()
+                && parts
+                    .layers
+                    .iter()
+                    .flat_map(|layer| [(layer.attn, read_shape), (layer.ffn, read_shape)])
+                    .chain([(parts.final_mix, final_shape)])
+                    .all(|(read, shape)| {
+                        this.product_reads_half(
+                            lone,
+                            read.down_inject,
+                            rank + shape.injects(),
+                            rows,
+                        )
+                    });
             let norm_half = !bf16
-                && this.prompt_reads_half(
-                    parts
-                        .layers
-                        .first()
-                        .map(|layer| layer.attn.down_inject)
-                        .ok_or_else(|| malformed("a routed-stream plan of no layers".to_owned()))?,
-                    rows as usize,
-                )
-                && !lone;
+                && !lone
+                && (decode_half
+                    || this.prompt_reads_half(
+                        parts
+                            .layers
+                            .first()
+                            .map(|layer| layer.attn.down_inject)
+                            .ok_or_else(|| {
+                                malformed("a routed-stream plan of no layers".to_owned())
+                            })?,
+                        rows as usize,
+                    ));
             this.half_given.set(false);
             let half_slot = slot(HALF);
             // **A lone decode row's reads in two launches each** (split by branch, `stream_read_down_by_branch_affine` and
@@ -2063,6 +2127,8 @@ impl HybridEngine {
             // half copy, in `UP`, which the folded read reads in place of its rows, and the block input's half copy is
             // written to `HALF` beside it; that copy stands for the next product where `gives` (every layer's read, and
             // the final one where the head reads the block input's every row).
+            // whether the product that reads the next read's block input reads a half copy (several decode rows)
+            let mut next_reads_half: bool;
             macro_rules! read {
                 ($read:expr, $shape:expr, $injects:expr) => {{ read!($read, $shape, $injects, None, true) }};
                 ($read:expr, $shape:expr, $injects:expr, $copy:expr) => {{
@@ -2228,7 +2294,6 @@ impl HybridEngine {
                     this.qdq_pending.set(false);
                     this.i8_ready.set(false);
                     } else {
-                    let _ = gives;
                     this.stream_product(
                         &mut batch,
                         lone,
@@ -2241,11 +2306,22 @@ impl HybridEngine {
                         slot(HALF),
                         true,
                     )?;
-                    let (di, low, scalars) = (slot(DI), slot(LOW), slot(SCALARS));
+                    // (several decode rows) the activations written only as the `up` product's half copy where it
+                    // reads one: `LOW` is read by nothing else
+                    let up_half = decode_half
+                        && this.product_reads_half(lone, read.up, width, rows);
+                    let (di, low, scalars) = (
+                        slot(DI),
+                        if up_half { slot(HALF) } else { slot(LOW) },
+                        slot(SCALARS),
+                    );
                     batch.encode(move |set| {
                         let ([di], [low, scalars]) = set.slots([di], [low, scalars])?;
-                        sk.stream_mix_scalars(shape, di, (low, false), scalars)
+                        sk.stream_mix_scalars(shape, di, (low, up_half), scalars)
                     })?;
+                    if up_half {
+                        this.half_given.set(true);
+                    }
                     this.stream_product(
                         &mut batch,
                         lone,
@@ -2265,6 +2341,15 @@ impl HybridEngine {
                                 set.slots([up, normed], [mixed, copy])?;
                             sk.stream_mix_read(shape, up, normed, mixed, Some(copy))
                         })?;
+                    } else if gives && next_reads_half {
+                        // (several decode rows) the block input's half copy for the product that reads it next
+                        let half = slot(HALF);
+                        batch.encode(move |set| {
+                            let ([up, normed], [mixed, half]) =
+                                set.slots([up, normed], [mixed, half])?;
+                            sk.stream_mix_read_half(shape, up, normed, mixed, half)
+                        })?;
+                        this.half_given.set(true);
                     } else {
                         batch.encode(move |set| {
                             let ([up, normed], [mixed]) = set.slots([up, normed], [mixed])?;
@@ -2576,6 +2661,17 @@ impl HybridEngine {
                         })?;
                     }
                 }
+                // the mixer's first product: a recurrent layer's `qkv`, an attention layer's query (its key where the
+                // last layer projects no query)
+                next_reads_half = decode_half
+                    && match (layer.qkv, layer.query, layer.key) {
+                        (Some(qkv), None, _) => this.product_reads_half(lone, qkv, channels, rows),
+                        (None, Some(query), Some(key)) => {
+                            this.product_reads_half(lone, query, 2 * attended_width, rows)
+                                && this.product_reads_half(lone, key, kv, rows)
+                        }
+                        _ => false,
+                    };
                 read!(stream_layer.attn, read_shape, branches);
                 // **A DFlash tap** (TF-P02-140): the drafter's target layer `L` is read as layer `L + 1`'s mixed stream,
                 // the block input its mixer takes, `stride` rows a tap
@@ -2762,97 +2858,179 @@ impl HybridEngine {
                             // are whole SIMD rows (`gdn_prework_f32`, the two kernels' words), else the two launches
                             let (state_width, normed_heads) =
                                 (narrow(state, "state")?, narrow(2 * key_heads, "key heads")?);
-                            // each run's own word: a run the fused launch took has its norms already
-                            let mut fused = vec![false; infos.len()];
-                            let mut first_dispatch = true;
-                            for (run, info) in infos.iter().enumerate() {
-                                let run_rows = narrow(info.count, "tokens")?;
-                                let conv_shape = ConvShape::new(
-                                    run_rows,
+                            // **(the seats form) every run's prework and delta rule in one launch each** where every run
+                            // has the same rows, its heads are whole SIMD rows and its pass is the parts kernel's
+                            let run_rows = infos.first().map_or(0, |info| info.count);
+                            let seats_prework = PreworkShape::new(
+                                ConvShape::new(
+                                    narrow(run_rows, "tokens")?,
                                     narrow(channels, "channels")?,
                                     narrow(taps, "taps")?,
-                                )?;
-                                let prework = PreworkShape::new(
-                                    conv_shape,
-                                    state_width,
-                                    normed_heads,
-                                    epsilon,
-                                )
-                                .ok();
-                                fused[run] = prework.is_some();
-                                let window_slot = place_slot(run, window)?;
-                                let (at, length) =
-                                    (info.offset * channel_row, info.count * channel_row);
-                                encode_grouped!(batch, first_dispatch, |set| {
-                                    let ([input], [history, output]) =
-                                        set.slots([mixed], [window_slot, convolved])?;
-                                    let (input, weight, output) = (
-                                        MetalView::new(input, at, length)?,
+                                )?,
+                                state_width,
+                                normed_heads,
+                                epsilon,
+                            )
+                            .ok()
+                            .filter(|_| {
+                                seat_rows.is_some()
+                                    && state == 128
+                                    && run_rows <= crate::kernels::DELTA_PARTS_MOST_TOKENS as usize
+                                    && infos.iter().all(|info| info.count == run_rows)
+                            });
+                            if let Some(prework) = seats_prework {
+                                let windows: Vec<usize> = (0..infos.len())
+                                    .map(|run| place_slot(run, window))
+                                    .collect::<AppleResult<_>>()?;
+                                let states: Vec<usize> = (0..infos.len())
+                                    .map(|run| place_slot(run, state_place))
+                                    .collect::<AppleResult<_>>()?;
+                                batch.encode(move |set| {
+                                    let ([input], [output], windows) =
+                                        set.slots_and_places([mixed], [convolved], &windows)?;
+                                    sk.prework_seats(
+                                        prework,
+                                        input,
                                         vector_view(vectors, conv_weight, channels * taps)?,
-                                        MetalViewMut::new(output, at, length)?,
-                                    );
-                                    match prework {
-                                        Some(prework) if bf16 => kernels.gdn_prework_bf16(
-                                            prework, input, weight, history, output,
-                                        ),
-                                        Some(prework) => kernels.gdn_prework_f32(
-                                            prework, input, weight, history, output,
-                                        ),
-                                        None if bf16 => {
-                                            Err(crate::error::MetalError::InvalidShape {
-                                                kernel: "gdn_prework_bf16",
-                                                reason: "the bf16 road's heads are whole SIMD rows"
-                                                    .to_owned(),
-                                            })
-                                        }
-                                        None => kernels.causal_conv_silu_f32(
-                                            conv_shape, input, weight, history, output,
-                                        ),
-                                    }
-                                });
-                            }
-                            let mut first_dispatch = true;
-                            for (_, info) in
-                                infos.iter().enumerate().filter(|(run, _)| !fused[*run])
-                            {
-                                let l2 = L2NormShape::new(
-                                    narrow(info.count * 2 * key_heads, "l2 rows")?,
-                                    narrow(state, "state")?,
-                                    epsilon,
-                                )?
-                                .grouped(
-                                    narrow(2 * key_heads, "key heads")?,
-                                    narrow(channels, "channels")?,
-                                )?;
-                                let (at, length) =
-                                    (info.offset * channel_row, info.count * channel_row);
-                                encode_grouped!(batch, first_dispatch, |set| {
-                                    let ([], [values]) = set.slots([], [convolved])?;
-                                    kernels.l2_norm_f32(l2, MetalViewMut::new(values, at, length)?)
-                                });
-                            }
-                            let mut first_dispatch = true;
-                            for (run, info) in infos.iter().enumerate() {
+                                        windows,
+                                        output,
+                                    )
+                                })?;
                                 let delta = DeltaShape::new(
-                                    narrow(info.count, "tokens")?,
+                                    narrow(run_rows, "tokens")?,
                                     narrow(key_heads, "key heads")?,
                                     narrow(value_heads, "value heads")?,
                                     narrow(state, "state")?,
                                     (state as f32).sqrt().recip(),
                                 )?
                                 .with_order(order)?;
-                                let state_slot = place_slot(run, state_place)?;
-                                let (at, length) =
-                                    (info.offset * channel_row, info.count * channel_row);
-                                let (gate_at, gate_length) =
-                                    (info.offset * gate_row, info.count * gate_row);
-                                let (out_at, out_length) =
-                                    (info.offset * inner_row, info.count * inner_row);
-                                encode_grouped!(batch, first_dispatch, |set| {
-                                    let ([input, alpha, beta], [state, output]) = set
-                                        .slots([convolved, alpha, beta], [state_slot, delta_out])?;
-                                    if bf16 {
-                                        return kernels.gated_delta_bf16(
+                                let half = kernels.state_is_half(128);
+                                batch.encode(move |set| {
+                                    let ([input, alpha, beta], [output], states) = set
+                                        .slots_and_places(
+                                            [convolved, alpha, beta],
+                                            [delta_out],
+                                            &states,
+                                        )?;
+                                    sk.delta_seats(
+                                        delta,
+                                        half,
+                                        (input, alpha, beta),
+                                        (
+                                            vector_view(vectors, dt_bias, value_heads)?,
+                                            vector_view(vectors, ssm_a, value_heads)?,
+                                        ),
+                                        states,
+                                        output,
+                                    )
+                                })?;
+                            } else {
+                                // each run's own word: a run the fused launch took has its norms already
+                                let mut fused = vec![false; infos.len()];
+                                let mut first_dispatch = true;
+                                for (run, info) in infos.iter().enumerate() {
+                                    let run_rows = narrow(info.count, "tokens")?;
+                                    let conv_shape = ConvShape::new(
+                                        run_rows,
+                                        narrow(channels, "channels")?,
+                                        narrow(taps, "taps")?,
+                                    )?;
+                                    let prework = PreworkShape::new(
+                                        conv_shape,
+                                        state_width,
+                                        normed_heads,
+                                        epsilon,
+                                    )
+                                    .ok();
+                                    fused[run] = prework.is_some();
+                                    let window_slot = place_slot(run, window)?;
+                                    let (at, length) =
+                                        (info.offset * channel_row, info.count * channel_row);
+                                    encode_grouped!(batch, first_dispatch, |set| {
+                                        let ([input], [history, output]) =
+                                            set.slots([mixed], [window_slot, convolved])?;
+                                        let (input, weight, output) = (
+                                            MetalView::new(input, at, length)?,
+                                            vector_view(vectors, conv_weight, channels * taps)?,
+                                            MetalViewMut::new(output, at, length)?,
+                                        );
+                                        match prework {
+                                            Some(prework) if bf16 => kernels.gdn_prework_bf16(
+                                                prework, input, weight, history, output,
+                                            ),
+                                            Some(prework) => kernels.gdn_prework_f32(
+                                                prework, input, weight, history, output,
+                                            ),
+                                            None if bf16 => {
+                                                Err(crate::error::MetalError::InvalidShape {
+                                                    kernel: "gdn_prework_bf16",
+                                                    reason:
+                                                        "the bf16 road's heads are whole SIMD rows"
+                                                            .to_owned(),
+                                                })
+                                            }
+                                            None => kernels.causal_conv_silu_f32(
+                                                conv_shape, input, weight, history, output,
+                                            ),
+                                        }
+                                    });
+                                }
+                                let mut first_dispatch = true;
+                                for (_, info) in
+                                    infos.iter().enumerate().filter(|(run, _)| !fused[*run])
+                                {
+                                    let l2 = L2NormShape::new(
+                                        narrow(info.count * 2 * key_heads, "l2 rows")?,
+                                        narrow(state, "state")?,
+                                        epsilon,
+                                    )?
+                                    .grouped(
+                                        narrow(2 * key_heads, "key heads")?,
+                                        narrow(channels, "channels")?,
+                                    )?;
+                                    let (at, length) =
+                                        (info.offset * channel_row, info.count * channel_row);
+                                    encode_grouped!(batch, first_dispatch, |set| {
+                                        let ([], [values]) = set.slots([], [convolved])?;
+                                        kernels
+                                            .l2_norm_f32(l2, MetalViewMut::new(values, at, length)?)
+                                    });
+                                }
+                                let mut first_dispatch = true;
+                                for (run, info) in infos.iter().enumerate() {
+                                    let delta = DeltaShape::new(
+                                        narrow(info.count, "tokens")?,
+                                        narrow(key_heads, "key heads")?,
+                                        narrow(value_heads, "value heads")?,
+                                        narrow(state, "state")?,
+                                        (state as f32).sqrt().recip(),
+                                    )?
+                                    .with_order(order)?;
+                                    let state_slot = place_slot(run, state_place)?;
+                                    let (at, length) =
+                                        (info.offset * channel_row, info.count * channel_row);
+                                    let (gate_at, gate_length) =
+                                        (info.offset * gate_row, info.count * gate_row);
+                                    let (out_at, out_length) =
+                                        (info.offset * inner_row, info.count * inner_row);
+                                    encode_grouped!(batch, first_dispatch, |set| {
+                                        let ([input, alpha, beta], [state, output]) = set.slots(
+                                            [convolved, alpha, beta],
+                                            [state_slot, delta_out],
+                                        )?;
+                                        if bf16 {
+                                            return kernels.gated_delta_bf16(
+                                                delta,
+                                                MetalView::new(input, at, length)?,
+                                                MetalView::new(alpha, gate_at, gate_length)?,
+                                                MetalView::new(beta, gate_at, gate_length)?,
+                                                vector_view(vectors, dt_bias, value_heads)?,
+                                                vector_view(vectors, ssm_a, value_heads)?,
+                                                state,
+                                                MetalViewMut::new(output, out_at, out_length)?,
+                                            );
+                                        }
+                                        kernels.gated_delta_f32(
                                             delta,
                                             MetalView::new(input, at, length)?,
                                             MetalView::new(alpha, gate_at, gate_length)?,
@@ -2861,19 +3039,9 @@ impl HybridEngine {
                                             vector_view(vectors, ssm_a, value_heads)?,
                                             state,
                                             MetalViewMut::new(output, out_at, out_length)?,
-                                        );
-                                    }
-                                    kernels.gated_delta_f32(
-                                        delta,
-                                        MetalView::new(input, at, length)?,
-                                        MetalView::new(alpha, gate_at, gate_length)?,
-                                        MetalView::new(beta, gate_at, gate_length)?,
-                                        vector_view(vectors, dt_bias, value_heads)?,
-                                        vector_view(vectors, ssm_a, value_heads)?,
-                                        state,
-                                        MetalViewMut::new(output, out_at, out_length)?,
-                                    )
-                                });
+                                        )
+                                    });
+                                }
                             }
                             recurrent_ordinal += 1;
                             // the output norm and its sigmoid gate in one launch (`stream_norm_gate_f32`, the two kernels'
@@ -3042,41 +3210,61 @@ impl HybridEngine {
                             })?;
                             key_launches!(encode_unordered, rotary);
                         }
-                        let mut first_dispatch = true;
-                        // the normed keys are `f32` on either road, the values bf16 on the bf16 road
-                        for (source_slot, cache, plane, source_bf16) in [
-                            (key_normed, keys, KvPlane::Key, false),
-                            (value, values, KvPlane::Value, bf16),
-                        ] {
-                            let kv_row_bytes = kv * if source_bf16 { 2 } else { 4 };
-                            for (run, info) in infos.iter().enumerate() {
-                                let table = tables[run];
-                                let append = PagedAppendShape::new(
+                        if let Some((seat_rows, _)) = &seat_rows {
+                            // (the seats form) every run's keys and values in one launch
+                            let rows_seats = seat_rows.clone();
+                            let rows_slot = slot(RUN_ROWS);
+                            let seats_at = count * STREAM_ROW_WORDS * 4;
+                            batch.encode(move |set| {
+                                let ([rows_buffer, keys_in, values_in], [key_cache, value_cache]) =
+                                    set.slots([rows_slot, key_normed, value], [keys, values])?;
+                                sk.kv_append_rows(
                                     paging,
-                                    narrow(info.first, "position")?,
-                                    narrow(info.count, "tokens")?,
-                                )?;
-                                let (at, length) =
-                                    (info.offset * kv_row_bytes, info.count * kv_row_bytes);
-                                encode_grouped!(batch, first_dispatch, |set| {
-                                    let ([source], [cache]) = set.slots([source_slot], [cache])?;
-                                    if source_bf16 {
-                                        return kernels.kv_append_paged_bf16(
+                                    &rows_seats,
+                                    MetalView::new(rows_buffer, seats_at, seats_at)?,
+                                    (keys_in, values_in),
+                                    whole_table,
+                                    (key_cache, value_cache),
+                                )
+                            })?;
+                        } else {
+                            let mut first_dispatch = true;
+                            // the normed keys are `f32` on either road, the values bf16 on the bf16 road
+                            for (source_slot, cache, plane, source_bf16) in [
+                                (key_normed, keys, KvPlane::Key, false),
+                                (value, values, KvPlane::Value, bf16),
+                            ] {
+                                let kv_row_bytes = kv * if source_bf16 { 2 } else { 4 };
+                                for (run, info) in infos.iter().enumerate() {
+                                    let table = tables[run];
+                                    let append = PagedAppendShape::new(
+                                        paging,
+                                        narrow(info.first, "position")?,
+                                        narrow(info.count, "tokens")?,
+                                    )?;
+                                    let (at, length) =
+                                        (info.offset * kv_row_bytes, info.count * kv_row_bytes);
+                                    encode_grouped!(batch, first_dispatch, |set| {
+                                        let ([source], [cache]) =
+                                            set.slots([source_slot], [cache])?;
+                                        if source_bf16 {
+                                            return kernels.kv_append_paged_bf16(
+                                                append,
+                                                plane,
+                                                MetalView::new(source, at, length)?,
+                                                table,
+                                                cache,
+                                            );
+                                        }
+                                        kernels.kv_append_paged(
                                             append,
                                             plane,
                                             MetalView::new(source, at, length)?,
                                             table,
                                             cache,
-                                        );
-                                    }
-                                    kernels.kv_append_paged(
-                                        append,
-                                        plane,
-                                        MetalView::new(source, at, length)?,
-                                        table,
-                                        cache,
-                                    )
-                                });
+                                        )
+                                    });
+                                }
                             }
                         }
                         let (index_slot, queries_slot, scores_slot, mask_slot) =
@@ -3090,40 +3278,41 @@ impl HybridEngine {
                             index_saves + attention_ordinal - 1,
                             QSA_PROJECTED * 4
                         );
-                        for (run, info) in infos.iter().enumerate() {
-                            let table = tables[run];
-                            let ring_slot = place_slot(run, ring)?;
-                            let qsa = info.qsa;
+                        if let Some((seat_rows, qsa)) = &seat_rows {
+                            let qsa = *qsa;
+                            let n = count;
+                            let rings: Vec<usize> = (0..infos.len())
+                                .map(|run| place_slot(run, ring))
+                                .collect::<AppleResult<_>>()?;
                             let attention = MaskedAttentionShape::new(
                                 heads,
                                 kv_heads,
                                 head_dim,
                                 qsa.mask_stride(),
                             )?;
-                            let n = info.count;
-                            let rows_view =
-                                (info.offset * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
-                            let projected_word = if bf16 { 2 } else { 4 };
-                            let projected = (
-                                info.offset * QSA_PROJECTED * projected_word,
-                                n * QSA_PROJECTED * projected_word,
-                            );
-                            let turns_view = (info.offset * QSA_TURNS * 4, n * QSA_TURNS * 4);
-                            let index_queries = (
-                                info.offset * INDEX_HEADS * INDEX_WIDTH * 4,
-                                n * INDEX_HEADS * INDEX_WIDTH * 4,
-                            );
-                            let scores = (info.scores_at, n * qsa.score_stride() * 4);
-                            let mask = (info.mask_at, n * qsa.mask_stride() * 4);
-                            let main = (info.offset * attended_width * 4, n * attended_width * 4);
-                            let run_rows = info.rows.clone();
+                            let rows_view = (n * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
+                            let projected = (0, n * QSA_PROJECTED * 4);
+                            let turns_view = (0, n * QSA_TURNS * 4);
+                            let index_queries = (0, n * INDEX_HEADS * INDEX_WIDTH * 4);
+                            let scores = (0, n * qsa.score_stride() * 4);
+                            let mask = (0, n * qsa.mask_stride() * 4);
+                            let main = (0, n * attended_width * 4);
+                            let parts = (0, attention.partial_bytes(n));
+                            let run_rows = seat_rows.clone();
+                            let prep_rings = rings.clone();
                             batch.encode(move |set| {
-                                let ([rows_buffer, projected_buffer, turns, ring], [queries, lane]) =
-                                    set.slots(
-                                        [rows_slot, index_slot, turns_slot, ring_slot],
-                                        [queries_slot, lane],
-                                    )?;
-                                let (rows_buffer, projected_buffer, turns, gains, queries) = (
+                                let (
+                                    [rows_buffer, projected_buffer, turns],
+                                    [queries, lane],
+                                    rings,
+                                ) = set.slots_and_places(
+                                    [rows_slot, index_slot, turns_slot],
+                                    [queries_slot, lane],
+                                    &prep_rings,
+                                )?;
+                                sk.qsa_prep_seats(
+                                    qsa,
+                                    &run_rows,
                                     MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
                                     MetalView::new(projected_buffer, projected.0, projected.1)?,
                                     MetalView::new(turns, turns_view.0, turns_view.1)?,
@@ -3131,10 +3320,154 @@ impl HybridEngine {
                                         vector_view(vectors, query_gain, INDEX_WIDTH)?,
                                         vector_view(vectors, key_gain, INDEX_WIDTH)?,
                                     ],
+                                    rings,
+                                    whole_table,
                                     MetalViewMut::new(queries, index_queries.0, index_queries.1)?,
+                                    lane,
+                                )
+                            })?;
+                            let run_rows = seat_rows.clone();
+                            batch.encode(move |set| {
+                                let ([rows_buffer, projected_buffer], [], rings) =
+                                    set.slots_and_places([rows_slot, index_slot], [], &rings)?;
+                                sk.qsa_ring_seats(
+                                    qsa,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(projected_buffer, projected.0, projected.1)?,
+                                    rings,
+                                )
+                            })?;
+                            // (item 6) the lanes and the rings written, the tail's rows attend nothing
+                            if !tail {
+                                let run_rows = seat_rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, queries, lane], [scores_buffer]) =
+                                        set.slots([rows_slot, queries_slot, lane], [scores_slot])?;
+                                    sk.qsa_scores(
+                                        qsa,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(queries, index_queries.0, index_queries.1)?,
+                                        lane,
+                                        whole_table,
+                                        MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
+                                    )
+                                })?;
+                                let run_rows = seat_rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, scores_buffer], [mask_buffer]) =
+                                        set.slots([rows_slot, scores_slot], [mask_slot])?;
+                                    sk.qsa_select(
+                                        qsa,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(scores_buffer, scores.0, scores.1)?,
+                                        MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
+                                    )
+                                })?;
+                                let run_rows = seat_rows.clone();
+                                batch.encode(move |set| {
+                                    let (
+                                        [rows_buffer, query_buffer, keys, values, mask_buffer],
+                                        [output, partials],
+                                    ) = set.slots(
+                                        [rows_slot, query, keys, values, mask_slot],
+                                        [attended, partials_slot],
+                                    )?;
+                                    sk.masked_attention(
+                                        attention,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(query_buffer, main.0, main.1)?,
+                                        [keys, values],
+                                        whole_table,
+                                        MetalView::new(mask_buffer, mask.0, mask.1)?,
+                                        (
+                                            MetalViewMut::new(output, main.0, main.1)?,
+                                            MetalViewMut::new(partials, parts.0, parts.1)?,
+                                        ),
+                                    )
+                                })?;
+                                let run_rows = seat_rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, partials], [output]) =
+                                        set.slots([rows_slot, partials_slot], [attended])?;
+                                    sk.masked_combine(
+                                        attention,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(partials, parts.0, parts.1)?,
+                                        MetalViewMut::new(output, main.0, main.1)?,
+                                    )
+                                })?;
+                            }
+                        } else {
+                            for (run, info) in infos.iter().enumerate() {
+                                let table = tables[run];
+                                let ring_slot = place_slot(run, ring)?;
+                                let qsa = info.qsa;
+                                let attention = MaskedAttentionShape::new(
+                                    heads,
+                                    kv_heads,
+                                    head_dim,
+                                    qsa.mask_stride(),
+                                )?;
+                                let n = info.count;
+                                let rows_view =
+                                    (info.offset * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
+                                let projected_word = if bf16 { 2 } else { 4 };
+                                let projected = (
+                                    info.offset * QSA_PROJECTED * projected_word,
+                                    n * QSA_PROJECTED * projected_word,
                                 );
-                                if bf16 {
-                                    return sk.qsa_prep_bf16(
+                                let turns_view = (info.offset * QSA_TURNS * 4, n * QSA_TURNS * 4);
+                                let index_queries = (
+                                    info.offset * INDEX_HEADS * INDEX_WIDTH * 4,
+                                    n * INDEX_HEADS * INDEX_WIDTH * 4,
+                                );
+                                let scores = (info.scores_at, n * qsa.score_stride() * 4);
+                                let mask = (info.mask_at, n * qsa.mask_stride() * 4);
+                                let main =
+                                    (info.offset * attended_width * 4, n * attended_width * 4);
+                                let run_rows = info.rows.clone();
+                                batch.encode(move |set| {
+                                    let (
+                                        [rows_buffer, projected_buffer, turns, ring],
+                                        [queries, lane],
+                                    ) = set.slots(
+                                        [rows_slot, index_slot, turns_slot, ring_slot],
+                                        [queries_slot, lane],
+                                    )?;
+                                    let (rows_buffer, projected_buffer, turns, gains, queries) = (
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(projected_buffer, projected.0, projected.1)?,
+                                        MetalView::new(turns, turns_view.0, turns_view.1)?,
+                                        [
+                                            vector_view(vectors, query_gain, INDEX_WIDTH)?,
+                                            vector_view(vectors, key_gain, INDEX_WIDTH)?,
+                                        ],
+                                        MetalViewMut::new(
+                                            queries,
+                                            index_queries.0,
+                                            index_queries.1,
+                                        )?,
+                                    );
+                                    if bf16 {
+                                        return sk.qsa_prep_bf16(
+                                            qsa,
+                                            &run_rows,
+                                            rows_buffer,
+                                            projected_buffer,
+                                            turns,
+                                            gains,
+                                            ring,
+                                            table,
+                                            queries,
+                                            lane,
+                                        );
+                                    }
+                                    sk.qsa_prep(
                                         qsa,
                                         &run_rows,
                                         rows_buffer,
@@ -3145,102 +3478,91 @@ impl HybridEngine {
                                         table,
                                         queries,
                                         lane,
+                                    )
+                                })?;
+                                let run_rows = info.rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, projected_buffer], [ring]) =
+                                        set.slots([rows_slot, index_slot], [ring_slot])?;
+                                    let (rows_buffer, projected_buffer) = (
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(projected_buffer, projected.0, projected.1)?,
                                     );
+                                    if bf16 {
+                                        return sk.qsa_ring_bf16(
+                                            qsa,
+                                            &run_rows,
+                                            rows_buffer,
+                                            projected_buffer,
+                                            ring,
+                                        );
+                                    }
+                                    sk.qsa_ring(qsa, &run_rows, rows_buffer, projected_buffer, ring)
+                                })?;
+                                // (item 6) the lane and the ring written, the tail's rows attend nothing
+                                if tail {
+                                    continue;
                                 }
-                                sk.qsa_prep(
-                                    qsa,
-                                    &run_rows,
-                                    rows_buffer,
-                                    projected_buffer,
-                                    turns,
-                                    gains,
-                                    ring,
-                                    table,
-                                    queries,
-                                    lane,
-                                )
-                            })?;
-                            let run_rows = info.rows.clone();
-                            batch.encode(move |set| {
-                                let ([rows_buffer, projected_buffer], [ring]) =
-                                    set.slots([rows_slot, index_slot], [ring_slot])?;
-                                let (rows_buffer, projected_buffer) = (
-                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                    MetalView::new(projected_buffer, projected.0, projected.1)?,
-                                );
-                                if bf16 {
-                                    return sk.qsa_ring_bf16(
+                                let run_rows = info.rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, queries, lane], [scores_buffer]) =
+                                        set.slots([rows_slot, queries_slot, lane], [scores_slot])?;
+                                    sk.qsa_scores(
                                         qsa,
                                         &run_rows,
-                                        rows_buffer,
-                                        projected_buffer,
-                                        ring,
-                                    );
-                                }
-                                sk.qsa_ring(qsa, &run_rows, rows_buffer, projected_buffer, ring)
-                            })?;
-                            // (item 6) the lane and the ring written, the tail's rows attend nothing
-                            if tail {
-                                continue;
-                            }
-                            let run_rows = info.rows.clone();
-                            batch.encode(move |set| {
-                                let ([rows_buffer, queries, lane], [scores_buffer]) =
-                                    set.slots([rows_slot, queries_slot, lane], [scores_slot])?;
-                                sk.qsa_scores(
-                                    qsa,
-                                    &run_rows,
-                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                    MetalView::new(queries, index_queries.0, index_queries.1)?,
-                                    lane,
-                                    table,
-                                    MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
-                                )
-                            })?;
-                            let run_rows = info.rows.clone();
-                            batch.encode(move |set| {
-                                let ([rows_buffer, scores_buffer], [mask_buffer]) =
-                                    set.slots([rows_slot, scores_slot], [mask_slot])?;
-                                sk.qsa_select(
-                                    qsa,
-                                    &run_rows,
-                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                    MetalView::new(scores_buffer, scores.0, scores.1)?,
-                                    MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
-                                )
-                            })?;
-                            // **A prompt chunk's rows** (the delta rule) attend on the matrix units over the blocks
-                            // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
-                            // in a decode row's own order
-                            if prompt_pass {
-                                // in one launch of each kind over the run (`causal_prompt_rows`: the rows before
-                                // `SELECTED_LIST_FROM` causal, the rest each its own list): a row's bits are its own in
-                                // any launch (its position, its mask and the cache)
-                                let mask_stride = qsa.mask_stride();
-                                let scale = 1.0 / (head_dim as f32).sqrt();
-                                let causal = crate::kernels::causal_prompt_rows(
-                                    narrow(info.first, "position")?,
-                                    narrow(n, "tokens")?,
-                                ) as usize;
-                                for (from, count) in [(0, causal), (causal, n - causal)] {
-                                    if count == 0 {
-                                        continue;
-                                    }
-                                    let selected = AttentionShape::new(
-                                        narrow(heads, "query heads")?,
-                                        narrow(kv_heads, "key heads")?,
-                                        narrow(head_dim, "a head")?,
-                                        narrow(count, "tokens")?,
-                                        narrow(info.first + from, "position")?,
-                                        scale,
-                                    )?;
-                                    let rows_view = (
-                                        main.0 + from * attended_width * 4,
-                                        count * attended_width * 4,
-                                    );
-                                    let mask_view =
-                                        (mask.0 + from * mask_stride * 4, count * mask_stride * 4);
-                                    batch.encode(move |set| {
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(queries, index_queries.0, index_queries.1)?,
+                                        lane,
+                                        table,
+                                        MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
+                                    )
+                                })?;
+                                let run_rows = info.rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, scores_buffer], [mask_buffer]) =
+                                        set.slots([rows_slot, scores_slot], [mask_slot])?;
+                                    sk.qsa_select(
+                                        qsa,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(scores_buffer, scores.0, scores.1)?,
+                                        MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
+                                    )
+                                })?;
+                                // **A prompt chunk's rows** (the delta rule) attend on the matrix units over the blocks
+                                // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
+                                // in a decode row's own order
+                                if prompt_pass {
+                                    // in one launch of each kind over the run (`causal_prompt_rows`: the rows before
+                                    // `SELECTED_LIST_FROM` causal, the rest each its own list): a row's bits are its own in
+                                    // any launch (its position, its mask and the cache)
+                                    let mask_stride = qsa.mask_stride();
+                                    let scale = 1.0 / (head_dim as f32).sqrt();
+                                    let causal = crate::kernels::causal_prompt_rows(
+                                        narrow(info.first, "position")?,
+                                        narrow(n, "tokens")?,
+                                    ) as usize;
+                                    for (from, count) in [(0, causal), (causal, n - causal)] {
+                                        if count == 0 {
+                                            continue;
+                                        }
+                                        let selected = AttentionShape::new(
+                                            narrow(heads, "query heads")?,
+                                            narrow(kv_heads, "key heads")?,
+                                            narrow(head_dim, "a head")?,
+                                            narrow(count, "tokens")?,
+                                            narrow(info.first + from, "position")?,
+                                            scale,
+                                        )?;
+                                        let rows_view = (
+                                            main.0 + from * attended_width * 4,
+                                            count * attended_width * 4,
+                                        );
+                                        let mask_view = (
+                                            mask.0 + from * mask_stride * 4,
+                                            count * mask_stride * 4,
+                                        );
+                                        batch.encode(move |set| {
                                             let (
                                                 [query_buffer, keys, values, mask_buffer],
                                                 [output],
@@ -3273,48 +3595,49 @@ impl HybridEngine {
                                                 mask_stride,
                                             )
                                         })?;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            let run_rows = info.rows.clone();
-                            let parts = (
-                                attention.partial_bytes(info.offset),
-                                attention.partial_bytes(n),
-                            );
-                            batch.encode(move |set| {
-                                let (
-                                    [rows_buffer, query_buffer, keys, values, mask_buffer],
-                                    [output, partials],
-                                ) = set.slots(
-                                    [rows_slot, query, keys, values, mask_slot],
-                                    [attended, partials_slot],
-                                )?;
-                                sk.masked_attention(
-                                    attention,
-                                    &run_rows,
-                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                    MetalView::new(query_buffer, main.0, main.1)?,
-                                    [keys, values],
-                                    table,
-                                    MetalView::new(mask_buffer, mask.0, mask.1)?,
-                                    (
+                                let run_rows = info.rows.clone();
+                                let parts = (
+                                    attention.partial_bytes(info.offset),
+                                    attention.partial_bytes(n),
+                                );
+                                batch.encode(move |set| {
+                                    let (
+                                        [rows_buffer, query_buffer, keys, values, mask_buffer],
+                                        [output, partials],
+                                    ) = set.slots(
+                                        [rows_slot, query, keys, values, mask_slot],
+                                        [attended, partials_slot],
+                                    )?;
+                                    sk.masked_attention(
+                                        attention,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(query_buffer, main.0, main.1)?,
+                                        [keys, values],
+                                        table,
+                                        MetalView::new(mask_buffer, mask.0, mask.1)?,
+                                        (
+                                            MetalViewMut::new(output, main.0, main.1)?,
+                                            MetalViewMut::new(partials, parts.0, parts.1)?,
+                                        ),
+                                    )
+                                })?;
+                                let run_rows = info.rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, partials], [output]) =
+                                        set.slots([rows_slot, partials_slot], [attended])?;
+                                    sk.masked_combine(
+                                        attention,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(partials, parts.0, parts.1)?,
                                         MetalViewMut::new(output, main.0, main.1)?,
-                                        MetalViewMut::new(partials, parts.0, parts.1)?,
-                                    ),
-                                )
-                            })?;
-                            let run_rows = info.rows.clone();
-                            batch.encode(move |set| {
-                                let ([rows_buffer, partials], [output]) =
-                                    set.slots([rows_slot, partials_slot], [attended])?;
-                                sk.masked_combine(
-                                    attention,
-                                    &run_rows,
-                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                    MetalView::new(partials, parts.0, parts.1)?,
-                                    MetalViewMut::new(output, main.0, main.1)?,
-                                )
-                            })?;
+                                    )
+                                })?;
+                            }
                         }
                         // (item 6) a tail left unrun ends the pass here: its keys, values, lane and ring are written
                         if tail {
@@ -3398,6 +3721,9 @@ impl HybridEngine {
                     && !bf16
                     && matches!(expert_operands, crate::kernels::ExpertOperands::Bf16))
                 .then(|| slot(BLOCK_INPUT_BF16));
+                // the routed block's first product: the shared expert's gate
+                next_reads_half = decode_half
+                    && this.product_reads_half(lone, stream_layer.shared[0], shared_width, rows);
                 read!(stream_layer.ffn, read_shape, branches, tiles_copy);
                 // **The routed block**: the route, the slot order, the grouped expert products, the shared expert and
                 // the combine.
@@ -3914,6 +4240,7 @@ impl HybridEngine {
             }
             // the final mixer's read: the model's last norm (there is no other), then the head
             if !cutting && !tail_unrun {
+                next_reads_half = false;
                 read!(parts.final_mix, final_shape, 0, None, all_rows);
             }
             let (x, last, logits) = (slot(BLOCK_INPUT), slot(LAST), slot(LOGITS));

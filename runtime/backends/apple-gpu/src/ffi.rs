@@ -1026,6 +1026,16 @@ mod metal {
             unsafe { send(self.0.raw(), c"allocatedSize", ()) }
         }
 
+        /// **The buffer's address on the device** (`-[MTLBuffer gpuAddress]`, Metal 3), or `None` on a system that has
+        /// none: what a kernel reading a table of the pass's places takes for this buffer.
+        pub(crate) fn gpu_address(&self) -> Option<u64> {
+            if !responds(self.0.raw(), c"gpuAddress") {
+                return None;
+            }
+            // SAFETY: answered, as just asked; `-[MTLBuffer gpuAddress]` answers `uint64_t`.
+            Some(unsafe { send::<_, u64>(self.0.raw(), c"gpuAddress", ()) })
+        }
+
         pub(crate) fn contents(&self) -> &[u8] {
             // SAFETY: a shared-storage buffer's contents are `length` bytes valid for the buffer's
             // lifetime. A kernel writes them only while the safe layer holds `&mut` of the owner, so
@@ -1232,6 +1242,9 @@ mod metal {
     pub(crate) struct Encoded<'a> {
         pub(crate) pipeline: &'a MtlPipeline,
         pub(crate) arguments: Vec<Argument<'a>>,
+        /// **Buffers the kernel reaches by their addresses alone** (a table of the pass's places), each with whether it
+        /// writes them: marked used by the dispatch (`useResource:usage:`), so they are resident and ordered.
+        pub(crate) used: Vec<(&'a MtlBuffer, bool)>,
         pub(crate) threadgroups: MtlSize,
         pub(crate) threads_per_threadgroup: MtlSize,
     }
@@ -1396,6 +1409,15 @@ mod metal {
                             (bytes.as_ptr().cast::<c_void>(), bytes.len(), index),
                         ),
                     }
+                }
+                for (buffer, writes) in &dispatch.used {
+                    // MTLResourceUsageRead (1), with MTLResourceUsageWrite (2)
+                    let usage: usize = if *writes { 3 } else { 1 };
+                    send::<_, ()>(
+                        self.encoder.raw(),
+                        c"useResource:usage:",
+                        (buffer.0.raw(), usage),
+                    );
                 }
                 send::<_, ()>(
                     self.encoder.raw(),

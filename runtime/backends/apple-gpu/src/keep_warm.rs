@@ -267,6 +267,7 @@ mod device_side {
                     let ran = queue.run(&[ffi::Encoded {
                         pipeline,
                         arguments: Vec::new(),
+                        used: Vec::new(),
                         threadgroups: one,
                         threads_per_threadgroup: one,
                     }]);
