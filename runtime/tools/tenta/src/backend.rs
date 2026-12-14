@@ -2694,6 +2694,7 @@ pub(crate) fn compose_pass_rules(
         // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
         chunk_run: facts.chunk_run
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
+        run_word: run_word(backend, facts.plan.offered_word),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
         // (a packed call only where calls pack; on AMD a drafter attached is fed too: the shared DFlash 2 drafter captures a
@@ -2708,6 +2709,23 @@ pub(crate) fn compose_pass_rules(
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
     };
     (rules, line)
+}
+
+/// **The rows a lone prompt's chunk run fills before the hold may stop it**
+/// ([`tenta_serving::concurrent::BackendRules::run_word`]): the Apple GPU's offered wide word (the Stream program runs a
+/// joined run in passes of it, [`apple_wide_pass_word`]), zero on every other backend and where no word was offered. A
+/// run cut by the hold at 2,048 rows ran an 8K prompt of Qwen4-35B-A3B as four passes of 2,048 where the word is 4,096: in
+/// runs of the word it answers its first token 1.384 to 1.397 s against 1.400 to 1.414 s (HTTP, rested, alternated; series
+/// 1 of 2026-12-14, `evidence/TF-P02-140/apple-qwen4-prompt-series1-20261214.md`), each routed expert's tile fuller.
+pub(crate) const fn run_word(backend: Backend, offered: usize) -> usize {
+    match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => offered,
+        _ => {
+            let _ = offered;
+            0
+        }
+    }
 }
 
 /// **Gemma 4 31B's DFlash drafter on a tensor group of two sm_86 cards**: a measured row
@@ -8761,6 +8779,7 @@ mod pass_rules_tests {
                 prompt_cut: Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
                 packed_cut: None,
                 draft_break_even: None,
+                run_word: 0,
             }
         );
         assert_eq!(

@@ -348,6 +348,18 @@ fn held_rows(kernel: &'static str, rows: &StreamRows, bytes: &[u8]) -> Result<()
 }
 
 /// One element a thread, `STREAM_ELEMENT_THREADS` a threadgroup.
+/// **The n-gram convolution's rows are whole fours** (`stream_ngram_conv_*`, a thread four values of a row).
+fn conv_fours(kernel: &'static str, width: usize) -> Result<(), MetalError> {
+    if width.is_multiple_of(4) {
+        Ok(())
+    } else {
+        Err(MetalError::InvalidShape {
+            kernel,
+            reason: format!("a stream row of {width} values is not whole fours"),
+        })
+    }
+}
+
 fn element_groups(pipeline: &MetalPipeline, elements: usize) -> ([usize; 3], [usize; 3]) {
     let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
     ([elements.div_ceil(threads).max(1), 1, 1], [threads, 1, 1])
@@ -1396,8 +1408,9 @@ impl StreamKernels {
         )?;
         at_least("conv", conv.byte_len(), width * shape.taps() * 4)?;
         at_least("stream", stream.byte_len(), count * width * 2)?;
+        conv_fours("stream_ngram_conv_bf16", width)?;
         let pipeline = &self.bf16.ngram_conv;
-        let (groups, threads) = element_groups(pipeline, count * width);
+        let (groups, threads) = element_groups(pipeline, count * width / 4);
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -2903,7 +2916,8 @@ impl StreamKernels {
         )?;
         at_least("conv", conv.byte_len(), width * shape.taps() * 4)?;
         at_least("stream", stream.byte_len(), count * width * 4)?;
-        let (groups, threads) = element_groups(&self.ngram_conv, count * width);
+        conv_fours("stream_ngram_conv_f32", width)?;
+        let (groups, threads) = element_groups(&self.ngram_conv, count * width / 4);
         Ok(MetalDispatch::checked(
             &self.ngram_conv,
             vec![

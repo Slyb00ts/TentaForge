@@ -6005,7 +6005,23 @@ kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
             }
             device const bfloat *x = input + ulong(row) * ulong(hidden);
             float partial = 0.0f;
-            for (int j = int(lane); j < hidden; j += 32) {
+            // sixteen terms' reads in flight at once, added in the increasing j of one at a time (series 1 of
+            // 2026-12-14: read one at a time, these threadgroups' chain of reads was the launch's tail, 167 -> 67 us at
+            // 2,048 rows, 415 -> 240 us at 8,192, the same words)
+            const int whole = hidden - hidden % 512;
+            for (int base = 0; base < whole; base += 512) {
+                float terms[16];
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < 16; ++u) {
+                    const int j = base + 32 * u + int(lane);
+                    terms[u] = float(x[j]) * shared_gate[j];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < 16; ++u) {
+                    partial += terms[u];
+                }
+            }
+            for (int j = whole + int(lane); j < hidden; j += 32) {
                 partial += float(x[j]) * shared_gate[j];
             }
             const float total = simd_sum(partial);

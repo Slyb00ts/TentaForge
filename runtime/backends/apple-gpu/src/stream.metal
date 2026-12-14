@@ -3488,7 +3488,7 @@ kernel void stream_masked_combine_f32(device const float *partials [[buffer(0)]]
 //   u_b = sigmoid(g_b) * v;  n_b = norm_c(u_b)
 //   R += u + silu(sum_tap conv[c][tap] * n[p - (taps - 1 - tap) * dilation][c])     zero before the sequence
 // `stream_ngram_gate_f32` (a branch of a row a threadgroup of 256, each sum `stream_block_total`'s) writes `u` and `n`;
-// `stream_ngram_conv_f32` (a thread a value) adds to the stream, the earlier rows' `n` from the pass where they are its
+// `stream_ngram_conv_f32` (a thread four values, each its own sums) adds to the stream, the earlier rows' `n` from the pass where they are its
 // rows, else from the seat's history (`f32[records][history_stride]`, position `q` at row `q % history_rows`);
 // `stream_ngram_keep_f32` then writes the pass's last `history_rows` rows of each seat into its history.
 // ---------------------------------------------------------------------------------------------
@@ -3592,6 +3592,8 @@ struct NgramConvParams {
     uint history_stride;
 };
 
+// A thread four consecutive values of a row (the stream's width whole fours, the host's check): each value's taps,
+// products and sums those of a thread a value, in the same order, read four at a time (series 1 of 2026-12-14).
 template <typename S>
 kernel void stream_ngram_conv_t(device const float *normed [[buffer(0)]],
                                   device const float *gated [[buffer(1)]],
@@ -3602,29 +3604,36 @@ kernel void stream_ngram_conv_t(device const float *normed [[buffer(0)]],
                                   constant NgramConvParams &params [[buffer(6)]],
                                   uint index [[thread_position_in_grid]]) {
     #pragma clang fp contract(off)
-    if (index >= params.rows * params.width) {
+    const uint quads = params.width / 4;
+    if (index >= params.rows * quads) {
         return;
     }
-    uint row = index / params.width;
-    uint c = index % params.width;
+    uint row = index / quads;
+    uint c = 4 * (index % quads);
     StreamRow r = stream_row(rows, row);
     uint seat_first = r.position - (row - r.first_row);
-    float sum = 0.0f;
+    float4 sum = float4(0.0f);
     for (uint tap = 0; tap < params.taps; ++tap) {
         uint back = (params.taps - 1 - tap) * params.dilation;
-        float value = 0.0f;
+        float4 value = float4(0.0f);
         if (back <= r.position) {
             uint q = r.position - back;
             value = q >= seat_first
-                ? normed[ulong(r.first_row + (q - seat_first)) * params.width + c]
-                : history[ulong(r.record) * params.history_stride + ulong(q % params.history_rows) * params.width + c];
+                ? *(device const float4 *)(normed + ulong(r.first_row + (q - seat_first)) * params.width + c)
+                : *(device const float4 *)(history + ulong(r.record) * params.history_stride +
+                                           ulong(q % params.history_rows) * params.width + c);
         }
-        float term = conv[ulong(c) * params.taps + tap] * value;
+        float4 weight = float4(conv[ulong(c) * params.taps + tap], conv[ulong(c + 1) * params.taps + tap],
+                               conv[ulong(c + 2) * params.taps + tap], conv[ulong(c + 3) * params.taps + tap]);
+        float4 term = weight * value;
         sum += term;
     }
-    float activated = sum * stream_sigmoid(sum);
-    float added = gated[index] + activated;
-    stream[index] = S(float(stream[index]) + added);
+    float4 activated = sum * float4(stream_sigmoid(sum.x), stream_sigmoid(sum.y), stream_sigmoid(sum.z),
+                                    stream_sigmoid(sum.w));
+    ulong at = ulong(row) * params.width + c;
+    float4 added = *(device const float4 *)(gated + at) + activated;
+    device vec<S, 4> *out = (device vec<S, 4> *)(stream + at);
+    *out = vec<S, 4>(float4(*out) + added);
 }
 
 #define NGRAM_CONV_INSTANCE(NAME, S)                                                                 \

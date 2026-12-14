@@ -1138,6 +1138,11 @@ pub struct BackendRules {
     /// set by the composition root only where the plugin declares `prompt-chunk-run` and the model's seats rewind
     /// ([`plan_chunk_run`]).
     pub chunk_run: bool,
+    /// **The rows a lone prompt's chunk run is** ([`plan_chunk_run`]): the engine's wide word where it runs a joined run
+    /// in passes of it (the Apple GPU's Stream program, the word it took, 4,096 rows for Qwen4-35B-A3B), so a run is one
+    /// whole pass, never cut short of it and never past it; clamped to [`CHUNK_RUN_MOST_TOKENS`]; zero elsewhere, where
+    /// the hold alone sets the run.
+    pub run_word: usize,
     /// **The longest a decode round waits behind prompt calls while decoders wait** (ADR-0062 amendment of
     /// 2026-12-05, [`decode_round_due`]): a slice pauses for a round before a call that would end past it, and goes on
     /// after the round with what is left of its hold. `None` runs every slice whole, as before.
@@ -1181,9 +1186,17 @@ pub const CHUNK_RUN_UNPRICED_TOKENS: usize = 2_048;
 ///
 /// Then the run is the longest prefix of the chunks left, at most [`CHUNK_RUN_MOST_CHUNKS`] and
 /// [`CHUNK_RUN_MOST_TOKENS`], whose cost [`prompt_fits`] admits in `hold_left`. Where nothing prices it (no stated row
-/// that prices prompts, no chunk observed), it is at most [`CHUNK_RUN_UNPRICED_TOKENS`]. **Where what the prompt has left
+/// that prices prompts, no chunk observed), it is at most [`CHUNK_RUN_UNPRICED_TOKENS`]. **Where the engine runs a joined
+/// run in passes of a wide word** ([`BackendRules::run_word`], clamped to [`CHUNK_RUN_MOST_TOKENS`]), the run is the
+/// word, whatever the hold and the unpriced cap say, and never more: a run cut short of the word would run its rows as a
+/// narrower pass, each routed expert's tile half filled (the Apple GPU's Stream program on Qwen4-35B-A3B: an 8K prompt in
+/// runs of 2,048 against runs of 4,096; series 1 of 2026-12-14), and a run past it would hold an arrival behind a
+/// second pass. A request or a decoder arriving meanwhile waits for that one wide pass at most (about 0.69 s at 8K on the
+/// M5 Max, more deeper in a long prompt): a run is planned only with nothing beside it, so it is offered no cut by layers
+/// (ABI 80), whose budget exists only while decoders wait. **Where what the prompt has left
 /// past that run is one chunk, the run takes it too** (the coordinator's rule of 2026-12-04, from the Mac's 2,049-token
-/// prompt: its last token crossed as a word of one row, 6.4 ms of a 77 ms first token), within the word's own bounds;
+/// prompt: its last token crossed as a word of one row, 6.4 ms of a 77 ms first token), within the word's own bounds
+/// (a worded engine's: the run with its rider stays one wide word);
 /// it is one chunk more at most, so a request arriving meanwhile still waits about one hold. What a chunk computes never
 /// changes: each is its prompt's own pinned chunk.
 #[must_use]
@@ -1200,7 +1213,11 @@ pub fn plan_chunk_run(
     }
     let start = left.end.saturating_sub(left.tokens as u64);
     let priced = observed.observed_any() || stated.is_some_and(|row| row.prices_prompts());
-    let most_tokens = if priced {
+    // the engine's wide word, within the ABI's run bound: a run of a worded engine is one wide pass at most
+    let word = rules.run_word.min(CHUNK_RUN_MOST_TOKENS);
+    let most_tokens = if word > 0 {
+        word
+    } else if priced {
         CHUNK_RUN_MOST_TOKENS
     } else {
         CHUNK_RUN_UNPRICED_TOKENS
@@ -1220,16 +1237,21 @@ pub fn plan_chunk_run(
             grid: left.grid,
             end,
         };
-        if index > 0 && !prompt_fits(stated, observed, prefix, hold_left) {
+        if index > 0 && word == 0 && !prompt_fits(stated, observed, prefix, hold_left) {
             break;
         }
         taken = index + 1;
         taken_tokens = tokens;
     }
-    // the one chunk the run would leave behind rides it, within the word's bounds
+    // the one chunk the run would leave behind rides it, within the word's bounds (a worded engine's one wide pass)
     if left.chunks == taken + 1
         && taken < CHUNK_RUN_MOST_CHUNKS
-        && left.tokens <= CHUNK_RUN_MOST_TOKENS
+        && left.tokens
+            <= if word > 0 {
+                word
+            } else {
+                CHUNK_RUN_MOST_TOKENS
+            }
         && left.tokens > taken_tokens
     {
         taken += 1;
@@ -1275,6 +1297,7 @@ impl BackendRules {
         drafter_verify_rows: None,
         pass_cost: None,
         chunk_run: false,
+        run_word: 0,
         decode_gap: None,
         prompt_cut: None,
         packed_cut: None,
@@ -3057,6 +3080,133 @@ mod tests {
                 Duration::from_millis(50)
             ),
             5
+        );
+    }
+
+    /// **A run fills the engine's wide word whatever the hold** ([`BackendRules::run_word`], series 1 of 2026-12-14): with
+    /// a 4,096-row word, a lone 8,005-token prompt cut at 512 runs eight chunks first, unpriced or priced past the hold, and
+    /// the rest (eight chunks of which the last is short) as the next run; past the word the hold sets the run again, and a
+    /// row of no word is today's.
+    ///
+    /// **Mutation.** Drop the word from the hold's check: the priced first run is one chunk and this fails; drop it from
+    /// the unpriced cap: the first run is four chunks and this fails.
+    #[test]
+    fn a_run_fills_the_engines_wide_word_whatever_the_hold() {
+        let rules = BackendRules {
+            chunk_run: true,
+            run_word: 4_096,
+            ..BackendRules::UNBATCHED
+        };
+        let prompt = PromptLeft {
+            chunks: 16,
+            tokens: 8_005,
+            grid: 512,
+            end: 8_005,
+        };
+        let hold = Duration::from_millis(50);
+        assert_eq!(
+            plan_chunk_run(
+                &rules,
+                prompt,
+                (true, false),
+                None,
+                &ObservedCost::default(),
+                hold
+            ),
+            8
+        );
+        // a chunk of 512 observed at 40 ms: the hold of 50 ms holds one, the word eight
+        let mut observed = ObservedCost::default();
+        observed.observe(512, Duration::from_millis(40));
+        assert_eq!(
+            plan_chunk_run(&rules, prompt, (true, false), None, &observed, hold),
+            8
+        );
+        let rest = PromptLeft {
+            chunks: 8,
+            tokens: 8_005 - 4_096,
+            grid: 512,
+            end: 8_005,
+        };
+        assert_eq!(
+            plan_chunk_run(&rules, rest, (true, false), None, &observed, hold),
+            8
+        );
+        // a run is one wide pass at most, however quick a chunk and long the hold: a word of 1,024 takes two chunks
+        let mut quick = ObservedCost::default();
+        quick.observe(512, Duration::from_millis(1));
+        let narrow = BackendRules {
+            run_word: 1_024,
+            ..rules
+        };
+        assert_eq!(
+            plan_chunk_run(
+                &narrow,
+                prompt,
+                (true, false),
+                None,
+                &quick,
+                Duration::from_secs(60)
+            ),
+            2
+        );
+        // a 4,608-token prompt (nine chunks) runs one word, never a wide pass and its rider: the last chunk is the next run
+        let nine = PromptLeft {
+            chunks: 9,
+            tokens: 4_608,
+            grid: 512,
+            end: 4_608,
+        };
+        assert_eq!(
+            plan_chunk_run(&rules, nine, (true, false), None, &quick, hold),
+            8
+        );
+        // a word of 4,096 rides its one chunk left inside the word (a 4,000-token prompt of eight chunks, the last short)
+        let short_rider = PromptLeft {
+            chunks: 8,
+            tokens: 4_000,
+            grid: 512,
+            end: 4_000,
+        };
+        assert_eq!(
+            plan_chunk_run(&rules, short_rider, (true, false), None, &quick, hold),
+            8
+        );
+        // no word: the hold alone, as before
+        let unworded = BackendRules {
+            run_word: 0,
+            ..rules
+        };
+        assert_eq!(
+            plan_chunk_run(&unworded, prompt, (true, false), None, &observed, hold),
+            1
+        );
+        // a word past the ABI's run bound is clamped to it: chunks of 4,096, an unbounded word, 32 chunks of 131,072 tokens
+        let unbounded = BackendRules {
+            run_word: usize::MAX,
+            ..rules
+        };
+        let long = PromptLeft {
+            chunks: 64,
+            tokens: 64 * 4_096,
+            grid: 4_096,
+            end: 64 * 4_096,
+        };
+        assert_eq!(
+            plan_chunk_run(
+                &unbounded,
+                long,
+                (true, false),
+                None,
+                &ObservedCost::default(),
+                hold
+            ),
+            super::CHUNK_RUN_MOST_TOKENS / 4_096
+        );
+        // nothing beside or not alone: no run, word or not
+        assert_eq!(
+            plan_chunk_run(&rules, prompt, (true, true), None, &observed, hold),
+            1
         );
     }
 
