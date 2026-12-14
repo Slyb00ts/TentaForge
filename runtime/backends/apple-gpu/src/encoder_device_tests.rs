@@ -457,7 +457,7 @@ fn affine_products_and_gather_read_every_exact_setting() {
 }
 
 /// **The products of a matrix summed with one accumulator** (`AFFINE_ONE_ACCUMULATOR`: a long-K reducing matrix past
-/// `NAXD_SMALL_BYTES`, split 1) against the host's definition of that order: each token's activations
+/// `NAXD_SMALL_BYTES` or an 8-bit widening one at most it, split 1) against the host's definition of that order: each token's activations
 /// rounded to half, each weight the product's (`affine_product_weight`), one `f32` accumulator from +0.0 adding the
 /// products in k order. The matrix unit adds sixteen products of an operation in its own way, so the device stands
 /// within a bound of the definition, and of the exact sum, rather than on its bits. One and three tokens take the
@@ -470,6 +470,7 @@ fn one_accumulator_products_read_their_definition(device: &MetalDevice, kernels:
         (8, 32, 2_040, 14_336),
         (4, 64, 2_070, 28_672),
         (4, 128, 2_050, 32_768),
+        (8, 64, 4_100, 2_048),
     ] {
         let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
         let gemv = GemvShape::new(format, rows as u32, columns as u32)
@@ -710,7 +711,8 @@ fn affine_resident(bits: u32, group: usize, rows: usize, columns: usize) -> Vec<
 /// **The affine decode tile writes the bits of the prompt product** (the permanent equality behind
 /// `gemv_nax_decode`'s affine route, ADR-0050's one-order rule): every setting the engines read (2 to 8 bits, groups of
 /// 32, 64 and 128), matrices of each split `product_split` gives (eight at most `NAXD_SMALL_BYTES`, four above it, one
-/// for a long-K reducing matrix above it: `AFFINE_ONE_ACCUMULATOR`), each with a row count that ends no
+/// for a long-K reducing matrix above it and an 8-bit widening one at most it: `AFFINE_ONE_ACCUMULATOR`), each with a
+/// row count that ends no
 /// tile, the tokens batched (2, 3, 5, 16 and 37: two full tiles of 16 and a tail) and each alone, against the prompt
 /// product over the same input. Every element is compared bit for bit, the sign of a zero included.
 #[test]
@@ -747,6 +749,14 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
         (4, 64, 2_070, 28_672, 1),
         (4, 32, 2_050, 24_576, 1),
         (4, 128, 2_050, 32_768, 1),
+        // at most `NAXD_SMALL_BYTES`: one for an 8-bit matrix of at least twice as many rows as its K of at least 2,048
+        // (Qwen4-35B-A3B's `qkv` and `z`), eight beside it (its output, a shorter K, fewer rows, 4 bits)
+        (8, 64, 4_100, 2_048, 1),
+        (8, 32, 8_190, 2_048, 1),
+        (8, 64, 4_000, 2_048, 8),
+        (8, 64, 2_050, 4_096, 8),
+        (8, 64, 4_100, 1_920, 8),
+        (4, 64, 4_100, 2_048, 8),
     ] {
         let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
         let bytes = affine_resident(bits, group, rows, columns);

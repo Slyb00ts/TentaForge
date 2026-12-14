@@ -127,14 +127,6 @@ pub(crate) enum PassAnswered {
     EachRun,
 }
 
-/// **The query rows one dispatch of a prompt's selected attention takes** (`attention_prompt_selected`): a run of a wide
-/// pass is walked in pieces of this many rows from its first, one after another, as its passes of the prompt pass walk
-/// them. Each row walks its own selected blocks, so a piece of 512 costs what a pass of 512 costs and a wide pass of
-/// 2,048 rows is faster than four of 512 at every depth: the figures are in
-/// `evidence/TF-P02-140/apple-qwen4-qsa-prefill-20261211.md`. A row's bits are the same in any piece
-/// (`qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
-pub(crate) const ATTENTION_PIECE_ROWS: usize = crate::placement::METAL_PROMPT_PASS as usize;
-
 /// **The most runs a packed prompt pass carries** ([`HybridEngine::step_prompts`]): the device picks it can stage at
 /// any seat count (`placement::pick_rows_capacity`'s floor), each run answering at most one row.
 pub(crate) const PACKED_PROMPT_RUNS_MOST: usize =
@@ -2509,7 +2501,7 @@ impl HybridEngine {
                             (beta_plane, value_heads, slot(BETA)),
                         ];
                         // **A lone decode row's recurrent mixer in two launches** (`stream_lone_rows_conv_affine`,
-                        // `stream_gdn_step_f32`, the launches' words): the four products with the convolution, then the
+                        // `stream_gdn_step_h16` or `_f32` by the state, the launches' words): the four products with the convolution, then the
                         // norms, the delta rule and the gated output norm, a threadgroup a value head
                         let gdn_taps = size(f.conv_kernel)?;
                         let gdn_planes = {
@@ -2525,7 +2517,6 @@ impl HybridEngine {
                         };
                         let gdn_fused = lone
                             && state == 128
-                            && kernels.state_is_half(128)
                             && infos.len() == 1
                             && infos
                                 .iter()
@@ -2535,7 +2526,7 @@ impl HybridEngine {
                                     .iter()
                                     .all(|plane| plane.columns == planes[0].columns)
                                     && u32::try_from(gdn_taps).is_ok_and(|taps| {
-                                        sk.recurrent_two_launches_serve(&planes, taps)
+                                        sk.recurrent_two_launches_serve(kernels, &planes, taps)
                                     })
                             });
                         let attended = slot(ATTENDED);
@@ -2588,6 +2579,7 @@ impl HybridEngine {
                                 let ([convolved, alpha, beta, gate], [state_view, output]) =
                                     set.slots([convolved, alpha, beta, z], [state_slot, attended])?;
                                 sk.gdn_step(
+                                    kernels,
                                     delta,
                                     (epsilon, norm_epsilon),
                                     (
@@ -3098,41 +3090,34 @@ impl HybridEngine {
                             // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
                             // in a decode row's own order
                             if prompt_pass {
-                                // in pieces of `ATTENTION_PIECE_ROWS` query rows from the run's first, one after
-                                // another, each cut where its rows' walk changes (`selected_shallow_rows`): a row's bits
-                                // are its own in any piece (its position, its mask and the cache)
+                                // in one launch of each kind over the run (`causal_prompt_rows`: the rows before
+                                // `SELECTED_LIST_FROM` causal, the rest each its own list): a row's bits are its own in
+                                // any launch (its position, its mask and the cache)
                                 let mask_stride = qsa.mask_stride();
                                 let scale = 1.0 / (head_dim as f32).sqrt();
-                                for piece in (0..n).step_by(ATTENTION_PIECE_ROWS) {
-                                    let rows_here = ATTENTION_PIECE_ROWS.min(n - piece);
-                                    let shallow = crate::kernels::selected_shallow_rows(
-                                        narrow(info.first + piece, "position")?,
-                                        narrow(rows_here, "tokens")?,
-                                    ) as usize;
-                                    for (from, count) in
-                                        [(0, shallow), (shallow, rows_here - shallow)]
-                                    {
-                                        if count == 0 {
-                                            continue;
-                                        }
-                                        let at = piece + from;
-                                        let selected = AttentionShape::new(
-                                            narrow(heads, "query heads")?,
-                                            narrow(kv_heads, "key heads")?,
-                                            narrow(head_dim, "a head")?,
-                                            narrow(count, "tokens")?,
-                                            narrow(info.first + at, "position")?,
-                                            scale,
-                                        )?;
-                                        let rows_view = (
-                                            main.0 + at * attended_width * 4,
-                                            count * attended_width * 4,
-                                        );
-                                        let mask_view = (
-                                            mask.0 + at * mask_stride * 4,
-                                            count * mask_stride * 4,
-                                        );
-                                        batch.encode(move |set| {
+                                let causal = crate::kernels::causal_prompt_rows(
+                                    narrow(info.first, "position")?,
+                                    narrow(n, "tokens")?,
+                                ) as usize;
+                                for (from, count) in [(0, causal), (causal, n - causal)] {
+                                    if count == 0 {
+                                        continue;
+                                    }
+                                    let selected = AttentionShape::new(
+                                        narrow(heads, "query heads")?,
+                                        narrow(kv_heads, "key heads")?,
+                                        narrow(head_dim, "a head")?,
+                                        narrow(count, "tokens")?,
+                                        narrow(info.first + from, "position")?,
+                                        scale,
+                                    )?;
+                                    let rows_view = (
+                                        main.0 + from * attended_width * 4,
+                                        count * attended_width * 4,
+                                    );
+                                    let mask_view =
+                                        (mask.0 + from * mask_stride * 4, count * mask_stride * 4);
+                                    batch.encode(move |set| {
                                             let (
                                                 [query_buffer, keys, values, mask_buffer],
                                                 [output],
@@ -3165,7 +3150,6 @@ impl HybridEngine {
                                                 mask_stride,
                                             )
                                         })?;
-                                    }
                                 }
                                 continue;
                             }
@@ -3449,7 +3433,8 @@ impl HybridEngine {
                 batch.encode_unordered(move |set| {
                     let ([input], [logits]) = set.slots([x], [route_logits])?;
                     if bf16 {
-                        return sk.route_logits_prompt_bf16(
+                        // the bf16 road's router on the matrix units over the bf16 block input (series item (d))
+                        return kernels.route_logits_prompt_bf16(
                             routed_shape,
                             input,
                             vector_view(vectors, router, experts * hidden)?,
@@ -3611,11 +3596,42 @@ impl HybridEngine {
                             .is_some()),
                 )?;
                 if !one_row {
-                    batch.encode_unordered(move |set| {
-                        let ([ids], [order, slot_of, offsets, work, items]) =
-                            set.slots([ids], [order_slot, slot_of, offsets, work, items])?;
-                        sk.order(routed_shape, ids, order, slot_of, offsets, work, items)
-                    })?;
+                    // a prompt chunk's slots spread over a threadgroup a block, each block's experts counted first; a
+                    // batched decode step's are one block, one launch
+                    let order_counts = slot(ORDER_COUNTS);
+                    let blocks = routed_shape.order_blocks() > 1;
+                    if blocks {
+                        batch.encode_unordered(move |set| {
+                            let ([ids], [counts]) = set.slots([ids], [order_counts])?;
+                            sk.order_count(routed_shape, ids, counts)
+                        })?;
+                    }
+                    macro_rules! place {
+                        () => {
+                            move |set| {
+                                let ([ids, counts], [order, slot_of, offsets, work, items]) = set
+                                    .slots(
+                                    [ids, order_counts],
+                                    [order_slot, slot_of, offsets, work, items],
+                                )?;
+                                sk.order(
+                                    routed_shape,
+                                    (ids, counts),
+                                    order,
+                                    slot_of,
+                                    offsets,
+                                    work,
+                                    items,
+                                )
+                            }
+                        };
+                    }
+                    // the counts' readers wait for them; one block's order runs beside the shared expert
+                    if blocks {
+                        batch.encode(place!())?;
+                    } else {
+                        batch.encode_unordered(place!())?;
+                    }
                 }
                 // **A prompt chunk's MLX affine expert products** (the delta rule) run over the pass's slots sorted by
                 // expert, as MLX's `gather_qmm`: bf16 operands on the matrix units by default, `f32` ones under
@@ -3646,7 +3662,9 @@ impl HybridEngine {
                             activated,
                             offsets,
                             outputs,
-                            expert_operands,
+                            // the bf16 road's down tiles write bf16, as oMLX's `gather_qmm` does, and its combine
+                            // reads them (series item (d))
+                            (expert_operands, bf16),
                         )
                     })?;
                 } else if routed_fused {
@@ -4224,6 +4242,10 @@ impl HybridEngine {
         }
         let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
         let (hidden, branches, rank) = (size(f.hidden)?, size(f.branches)?, size(f.rank)?);
+        // the router's logits on the matrix units (`nax_route_logits_bf16`): whole tiles of experts and columns
+        if !crate::stream_shape::router_tiles_serve(size(f.experts)?, hidden) {
+            return Ok(false);
+        }
         let rows = crate::kernels::MPP_MIN_TOKENS as usize;
         let read_shape =
             StreamReadShape::new(rows, hidden, branches, rank, branches, self.epsilon)?;

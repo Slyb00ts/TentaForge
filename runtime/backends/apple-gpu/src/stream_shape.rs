@@ -24,6 +24,9 @@ pub(crate) const ROUTE_THREADS: usize = 256;
 pub(crate) const ROUTE_MOST_EXPERTS: usize = 512;
 /// The most experts a row chooses (`ROUTE_MOST_TOP_K`).
 pub(crate) const ROUTE_MOST_TOP_K: usize = 16;
+/// **The slots a threadgroup of the slot order places** (`ORDER_BLOCK` of `stream_route_order`): a batched decode step of
+/// up to 128 rows of eight experts is one block, one launch; a prompt chunk's slots spread over a threadgroup a block.
+pub(crate) const ORDER_BLOCK: usize = 1024;
 /// The sorted positions one work item holds at most (`EXPERT_TOKENS`), the token tile the order cuts by.
 pub(crate) const EXPERT_TOKENS: usize = 8;
 /// Output rows of a block-format expert product's threadgroup, a SIMD group each (`EXPERT_SIMD_GROUPS`).
@@ -38,10 +41,84 @@ pub(crate) const EXPERT_AFFINE_ROWS: usize = 32;
 /// (32 gate rows and their 32 up rows of the gate and up product); its threads ([`PROMPT_EXPERT_THREADS`]).
 pub(crate) const PROMPT_EXPERT_TILE: usize = 64;
 pub(crate) const PROMPT_EXPERT_THREADS: usize = 128;
+
+/// **A prompt chunk's expert tile**: the most sorted positions a tile holds (its height), the layout of its grid
+/// (`across` 0 MLX's (columns, tiles), else oMLX's tile-on-x of `across` tiles a row) and its threads (two SIMD groups a
+/// 32 positions of the matrix units' tiles, `naxe_product`; four of the exact road's 64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpertTile {
+    pub(crate) height: usize,
+    /// The 16-position fragments a SIMD group holds (`RF`).
+    pub(crate) fragments: usize,
+    /// The column SIMD groups (`WN`): one holds a fragment's 64 staged rows, two 32 each.
+    pub(crate) column_groups: usize,
+    pub(crate) across: usize,
+    pub(crate) threads: usize,
+}
+
+impl ExpertTile {
+    /// The exact road's tile (`simd_expert_*_affine_prompt`, `NAXE_BM`).
+    pub(crate) const EXACT: Self = Self {
+        height: PROMPT_EXPERT_TILE,
+        fragments: 1,
+        column_groups: 1,
+        across: 0,
+        threads: PROMPT_EXPERT_THREADS,
+    };
+    /// **The matrix-unit road's tile** (`NAXE_TILE_BM`, `_RF`, `_WN` and `_GX`, which the source takes from here): 64
+    /// sorted positions by four SIMD groups of 16 positions over each 64 staged rows, laid out tile-on-x as oMLX's
+    /// `m5_gather_qmm_nax.py` lays MLX's `gather_qmm` tiles (`GX` 32: the column tiles of 32 runs side by side, so the
+    /// runs sharing an expert's planes are in flight together). MLX's 2 x 2 SIMD groups of 32 by 32 and oMLX's heights
+    /// of 96 and 128 ran slower here, chosen by `prompt_expert_tile_heights_speed` at 2,048 and 8,192 rows (series item
+    /// (d), 2026-12-13). Every tile answers the same words
+    /// (`the_prompt_expert_tiles_answer_one_word_at_every_height`).
+    pub(crate) const MATRIX: Self = Self::matrix(64, 1, 1, 32);
+
+    /// The matrix-unit tile of `height` positions, `fragments` 16-position fragments by `column_groups` column SIMD
+    /// groups a SIMD group, in the layout `across`.
+    pub(crate) const fn matrix(
+        height: usize,
+        fragments: usize,
+        column_groups: usize,
+        across: usize,
+    ) -> Self {
+        Self {
+            height,
+            fragments,
+            column_groups,
+            across,
+            threads: 2 * height * column_groups / fragments,
+        }
+    }
+
+    /// **The grid of a product of `column_tiles` column tiles over `shape`'s pass**: at most the slots' runs of the
+    /// tile's height and one more an expert that holds any ([`RoutedShape::prompt_expert_tiles`]), laid out as
+    /// `across` says; threadgroups past the pass's own runs leave at once.
+    pub(crate) const fn grid(self, shape: RoutedShape, column_tiles: usize) -> [usize; 3] {
+        let tiles = shape.prompt_expert_tiles(self.height);
+        if self.across == 0 {
+            [column_tiles, tiles, 1]
+        } else {
+            [self.across, tiles.div_ceil(self.across) * column_tiles, 1]
+        }
+    }
+}
 /// **A prompt chunk's router logits tile** (`ROUTE_TILE` of `stream_route_logits_prompt_f32`): rows by logits, and its
 /// threads.
 pub(crate) const ROUTE_TILE: usize = 32;
 pub(crate) const ROUTE_TILE_THREADS: usize = 128;
+/// **The bf16 road's router tile on the matrix units** (`NAXR_BM` and `NAXR_BN` of `nax_route_logits_bf16`): rows by
+/// experts, and the columns a stage.
+pub(crate) const ROUTER_NAX_TILE: usize = 64;
+
+/// Whether the bf16 road's router tiles take `experts` over `hidden` columns: whole tiles of each.
+pub(crate) const fn router_tiles_serve(experts: usize, hidden: usize) -> bool {
+    experts > 0
+        && experts.is_multiple_of(ROUTER_NAX_TILE)
+        && hidden > 0
+        && hidden.is_multiple_of(ROUTER_NAX_TILE)
+}
+
 /// Threads of an element-wise threadgroup.
 pub(crate) const STREAM_ELEMENT_THREADS: usize = 256;
 
@@ -402,6 +479,21 @@ impl RoutedShape {
         (self.experts() + 1) * 4
     }
 
+    /// **The blocks of [`ORDER_BLOCK`] slots the order places**, a threadgroup each: a pass of more than one counts each
+    /// block's experts first (`stream_route_order_count`).
+    pub(crate) const fn order_blocks(self) -> usize {
+        self.slots().div_ceil(ORDER_BLOCK)
+    }
+
+    /// Bytes of the blocks' expert counts (`experts` words a block; one word where the pass is one block, unread).
+    pub(crate) const fn order_count_bytes(self) -> usize {
+        if self.order_blocks() > 1 {
+            self.order_blocks() * self.experts() * 4
+        } else {
+            4
+        }
+    }
+
     /// Bytes of the work list (three words an item).
     pub(crate) const fn work_bytes(self) -> usize {
         self.work_items() * 3 * 4
@@ -444,16 +536,16 @@ impl RoutedShape {
     }
 
     /// **The most tiles of a prompt chunk's expert product** (`nax_expert_*_affine_prompt_*`): each expert's sorted
-    /// positions cut in runs of [`PROMPT_EXPERT_TILE`], so at most the slots' runs and one more an expert that holds
-    /// any; those past the pass's own runs leave at once. A function of the pass's rows and the shape alone.
-    pub(crate) const fn prompt_expert_tiles(self) -> usize {
+    /// positions cut in runs of `height`, so at most the slots' runs and one more an expert that holds any; those past
+    /// the pass's own runs leave at once. A function of the pass's rows, the shape and the height alone.
+    pub(crate) const fn prompt_expert_tiles(self, height: usize) -> usize {
         let slots = self.slots();
         let held = if self.experts() < slots {
             self.experts()
         } else {
             slots
         };
-        slots.div_ceil(PROMPT_EXPERT_TILE) + held
+        slots.div_ceil(height) + held
     }
 }
 
@@ -777,9 +869,9 @@ mod tests {
         let block = RoutedShape::new(1, 2048, 256, 8, 512).expect("one row");
         assert_eq!(block.expert_groups(grouped, 2048), [8, 64, 1]);
         // a prompt chunk's tiles: the slots' runs of 64 and one an expert that holds any, the logits 32 by 32
-        assert_eq!(block.prompt_expert_tiles(), 1 + 8);
+        assert_eq!(block.prompt_expert_tiles(PROMPT_EXPERT_TILE), 1 + 8);
         let chunk = RoutedShape::new(512, 2048, 256, 8, 512).expect("a prompt chunk");
-        assert_eq!(chunk.prompt_expert_tiles(), 64 + 256);
+        assert_eq!(chunk.prompt_expert_tiles(PROMPT_EXPERT_TILE), 64 + 256);
         assert_eq!(chunk.route_logit_tiles(), [9, 16, 1]);
     }
 }

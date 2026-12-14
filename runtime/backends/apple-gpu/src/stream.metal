@@ -542,8 +542,6 @@ kernel void stream_route_logits_prompt_t(device const I *input [[buffer(0)]],
         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],      \
         uint simd_group [[simdgroup_index_in_threadgroup]]);
 ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_f32", float)
-// the bf16 road's block input, widened exactly as it is staged; the logits `f32`
-ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_bf16", bfloat)
 
 // **One row's route** (threadgroup a row, 256 threads) from its logits (`stream_route_logits_f32`):
 // - the largest logit `mx` (a NaN is never larger; exact in any order);
@@ -752,64 +750,161 @@ struct OrderParams {
     uint tokens;
 };
 
-// **The pass's slot order and work list** (one threadgroup of 256; `tenta_schedule::routed::routed_order` bit for bit):
-// each expert counted, the offsets and each expert's first item a prefix in ascending expert order, then each expert's
-// slots placed in ascending slot order (so by row inside an expert) and its items cut by the token tile. `work` holds
-// `(expert, first position, count)` an item, `items[0]` the list's length. An id at or past `experts` is not placed.
+// The slots a threadgroup of `stream_route_order` places (`ORDER_BLOCK` on the host): a pass of more slots counts each
+// block's experts first (`stream_route_order_count`), one threadgroup a block.
+constant uint ORDER_BLOCK = 1024;
+
+// **Each block's count of each expert** (threadgroup a block of `ORDER_BLOCK` slots, 256 threads): `counts[block *
+// experts + e]`, the block's slots naming expert `e`. An id at or past `experts` is not counted.
+kernel void stream_route_order_count(device const uint *ids [[buffer(0)]],
+                                     device uint *counts [[buffer(1)]],
+                                     constant OrderParams &params [[buffer(2)]],
+                                     uint block [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint held[ROUTE_MOST_EXPERTS];
+    const uint experts = params.experts;
+    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+        atomic_store_explicit(&held[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint first = block * ORDER_BLOCK;
+    const uint last = min(params.slots, first + ORDER_BLOCK);
+    for (uint s = first + tid; s < last; s += ROUTE_THREADS) {
+        const uint e = ids[s];
+        if (e < experts) {
+            atomic_fetch_add_explicit(&held[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+        counts[ulong(block) * experts + e] = atomic_load_explicit(&held[e], memory_order_relaxed);
+    }
+}
+
+// **The exclusive prefix of `values[0 .. count)` in ascending order** (`count` at most `ROUTE_MOST_EXPERTS`, every
+// thread of a 256-thread group calling): thread t sums its run of `ROUTE_MOST_EXPERTS / ROUTE_THREADS` values, the runs'
+// sums are prefixed inside each SIMD group and across the groups, then each run is written. Integer sums, so the
+// prefix is the serial one's whatever the order. Ends with a barrier.
+inline void stream_order_prefix(threadgroup uint *values, uint count, uint tid, uint lane, uint simd_group,
+                                threadgroup uint *group_totals) {
+    constexpr uint RUN = ROUTE_MOST_EXPERTS / ROUTE_THREADS;
+    constexpr uint GROUPS = ROUTE_THREADS / 32;
+    uint run = 0;
+    _Pragma("unroll") for (uint j = 0; j < RUN; ++j) {
+        const uint e = tid * RUN + j;
+        run += e < count ? values[e] : 0u;
+    }
+    const uint inside = simd_prefix_exclusive_sum(run);
+    if (lane == 31) {
+        group_totals[simd_group] = inside + run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = inside;
+    for (uint g = 0; g < simd_group; ++g) {
+        before += group_totals[g];
+    }
+    _Pragma("unroll") for (uint j = 0; j < RUN; ++j) {
+        const uint e = tid * RUN + j;
+        if (e < count) {
+            const uint value = values[e];
+            values[e] = before;
+            before += value;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// **The pass's slot order and work list** (threadgroup a block of `ORDER_BLOCK` slots, 256 threads;
+// `tenta_schedule::routed::routed_order` bit for bit): each expert's count over the pass and over the blocks before this
+// one (its own block's counted here where the pass is one block, else read off `stream_route_order_count`'s `counts`),
+// the offsets and each expert's first item a prefix in ascending expert order, then the block's slots of each expert
+// placed in ascending slot order (so by row inside an expert) behind the blocks before it. The first threadgroup writes
+// the offsets and the work list, each expert's items cut by the token tile: `work` holds `(expert, first position,
+// count)` an item, `items[0]` the list's length. An id at or past `experts` is not placed.
 //
-// The slots are placed 256 at a time, a slot a thread: a slot's place inside its expert is the expert's slots placed
-// before the block, those of its expert in the SIMD groups before its own, then those on the lanes before its own. Every
-// figure is a count, so the order is the definition's whatever the threads' timing.
+// The block's slots are placed 256 at a time, a slot a thread: a slot's place inside its expert is the expert's slots in
+// the blocks before, those placed before the 256, those of its expert in the SIMD groups before its own, then those on
+// the lanes before its own. Every figure is a count, so the order is the definition's whatever the threads' timing or
+// the number of blocks.
 kernel void stream_route_order(device const uint *ids [[buffer(0)]],
-                               device uint *order [[buffer(1)]],
-                               device uint *slot_of [[buffer(2)]],
-                               device uint *offsets [[buffer(3)]],
-                               device uint *work [[buffer(4)]],
-                               device uint *items [[buffer(5)]],
-                               constant OrderParams &params [[buffer(6)]],
+                               device const uint *counts [[buffer(1)]],
+                               device uint *order [[buffer(2)]],
+                               device uint *slot_of [[buffer(3)]],
+                               device uint *offsets [[buffer(4)]],
+                               device uint *work [[buffer(5)]],
+                               device uint *items [[buffer(6)]],
+                               constant OrderParams &params [[buffer(7)]],
+                               uint block [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]],
                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
     constexpr uint GROUPS = ROUTE_THREADS / 32;
-    threadgroup atomic_uint counts[ROUTE_MOST_EXPERTS];
+    threadgroup atomic_uint own[ROUTE_MOST_EXPERTS];
     threadgroup uint firsts[ROUTE_MOST_EXPERTS];
     threadgroup uint first_items[ROUTE_MOST_EXPERTS];
     threadgroup uint placed[ROUTE_MOST_EXPERTS];
     threadgroup uint group_counts[GROUPS][ROUTE_MOST_EXPERTS];
+    threadgroup uint group_totals[2][GROUPS];
     const uint experts = params.experts;
+    const uint blocks = (params.slots + ORDER_BLOCK - 1) / ORDER_BLOCK;
+    const uint first = block * ORDER_BLOCK;
+    const uint last = min(params.slots, first + ORDER_BLOCK);
     for (uint e = tid; e < experts; e += ROUTE_THREADS) {
-        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
-        placed[e] = 0;
+        atomic_store_explicit(&own[e], 0u, memory_order_relaxed);
         for (uint g = 0; g < GROUPS; ++g) {
             group_counts[g][e] = 0;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = tid; s < params.slots; s += ROUTE_THREADS) {
-        const uint e = ids[s];
-        if (e < experts) {
-            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+    if (blocks == 1) {
+        for (uint s = tid; s < params.slots; s += ROUTE_THREADS) {
+            const uint e = ids[s];
+            if (e < experts) {
+                atomic_fetch_add_explicit(&own[e], 1u, memory_order_relaxed);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // each expert's count over the pass (`firsts`, prefixed below) and over the blocks before this one (`placed`)
+    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+        uint total = 0;
+        uint before = 0;
+        if (blocks == 1) {
+            total = atomic_load_explicit(&own[e], memory_order_relaxed);
+        } else {
+            for (uint b = 0; b < blocks; ++b) {
+                const uint count = counts[ulong(b) * experts + e];
+                before += b < block ? count : 0u;
+                total += count;
+            }
+        }
+        firsts[e] = total;
+        first_items[e] = (total + params.tokens - 1) / params.tokens;
+        placed[e] = before;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint running = 0;
-        uint running_items = 0;
-        for (uint e = 0; e < experts; ++e) {
-            const uint count = atomic_load_explicit(&counts[e], memory_order_relaxed);
-            firsts[e] = running;
-            first_items[e] = running_items;
-            offsets[e] = running;
-            running += count;
-            running_items += (count + params.tokens - 1) / params.tokens;
+    if (block == 0) {
+        // each expert's whole count, which the work list below and the pass's totals read
+        for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+            atomic_store_explicit(&own[e], firsts[e], memory_order_relaxed);
         }
-        offsets[experts] = running;
-        items[0] = running_items;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint base = 0; base < params.slots; base += ROUTE_THREADS) {
+    stream_order_prefix(firsts, experts, tid, lane, simd_group, group_totals[0]);
+    stream_order_prefix(first_items, experts, tid, lane, simd_group, group_totals[1]);
+    if (block == 0) {
+        for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+            offsets[e] = firsts[e];
+        }
+        if (tid == 0) {
+            // the last expert's prefix and its own figures
+            const uint count = atomic_load_explicit(&own[experts - 1], memory_order_relaxed);
+            offsets[experts] = firsts[experts - 1] + count;
+            items[0] = first_items[experts - 1] + (count + params.tokens - 1) / params.tokens;
+        }
+    }
+    for (uint base = first; base < last; base += ROUTE_THREADS) {
         const uint s = base + tid;
-        const uint e = s < params.slots ? ids[s] : experts;
+        const uint e = s < last ? ids[s] : experts;
         uint before = 0;
         uint same = 0;
         for (uint l = 0; l < 32; ++l) {
@@ -834,11 +929,11 @@ kernel void stream_route_order(device const uint *ids [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint x = tid; x < experts; x += ROUTE_THREADS) {
-            uint block = 0;
+            uint held = 0;
             for (uint g = 0; g < GROUPS; ++g) {
-                block += group_counts[g][x];
+                held += group_counts[g][x];
             }
-            placed[x] += block;
+            placed[x] += held;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (counter) {
@@ -846,14 +941,16 @@ kernel void stream_route_order(device const uint *ids [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
-        const uint count = placed[e];
-        uint item = first_items[e];
-        for (uint done = 0; done < count; done += params.tokens) {
-            work[3 * item] = e;
-            work[3 * item + 1] = firsts[e] + done;
-            work[3 * item + 2] = min(params.tokens, count - done);
-            ++item;
+    if (block == 0) {
+        for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+            const uint count = atomic_load_explicit(&own[e], memory_order_relaxed);
+            uint item = first_items[e];
+            for (uint done = 0; done < count; done += params.tokens) {
+                work[3 * item] = e;
+                work[3 * item + 1] = firsts[e] + done;
+                work[3 * item + 2] = min(params.tokens, count - done);
+                ++item;
+            }
         }
     }
 }
@@ -1639,13 +1736,13 @@ kernel void stream_norm_gate_bf16(device const bfloat *input [[buffer(0)]],
 // threadgroup a value head, GDN_STEP_THREADS threads), every word the launches' it replaces, each part written as the
 // kernel it stands for (outside this file's contract pragmas, under those kernels' rule):
 // - the head's key row and query row L2-normed as `l2_norm_f32` norms a row (a SIMD group a row) into threadgroup memory;
-// - the delta rule as `gated_delta_w128_h16_parts` runs one token, its four 32-column blocks' threadgroups as four
-//   blocks of four SIMD groups here, the parts' sums meeting in threadgroup memory in that kernel's order, the state read
-//   and written in half;
+// - the delta rule as `gated_delta_w128_h16_parts` or `gated_delta_w128_f32_parts` runs one token (the state `H`, half
+//   or `f32`), its four 32-column blocks' threadgroups as four blocks of eight SIMD groups here, the parts' partials
+//   meeting in threadgroup memory in that kernel's tree, the state read and written in its own type;
 // - the head's output norm and gate as `stream_norm_gate_f32` writes them, its 256 threads the first 256 here.
-// The width-128 half state alone (`GatedDeltaStep` on the host refuses any other).
+// The width-128 state alone (the host refuses any other width).
 // ---------------------------------------------------------------------------------------------
-constant uint GDN_STEP_THREADS = 512;
+constant uint GDN_STEP_THREADS = 1024;
 constant uint GDN_WIDTH = 128;
 
 struct GdnStepParams {
@@ -1657,12 +1754,13 @@ struct GdnStepParams {
     float norm_epsilon;
 };
 
-kernel void stream_gdn_step_f32(device const float *convolved [[buffer(0)]],
+template <typename H>
+kernel void stream_gdn_step_t(device const float *convolved [[buffer(0)]],
                                 device const float *alpha [[buffer(1)]],
                                 device const float *beta_raw [[buffer(2)]],
                                 device const float *dt_bias [[buffer(3)]],
                                 device const float *decay_scale [[buffer(4)]],
-                                device half *state [[buffer(5)]],
+                                device H *state [[buffer(5)]],
                                 device const float *norm_weight [[buffer(6)]],
                                 device const float *gate [[buffer(7)]],
                                 device float *output [[buffer(8)]],
@@ -1673,7 +1771,8 @@ kernel void stream_gdn_step_f32(device const float *convolved [[buffer(0)]],
                                 uint simd_group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float q_normed[GDN_WIDTH];
     threadgroup float k_normed[GDN_WIDTH];
-    threadgroup float sums[GDN_WIDTH / 32][DELTA_SPLIT][32];
+    threadgroup float reads[GDN_WIDTH / 32][DELTA_LANES][32];
+    threadgroup float writes[GDN_WIDTH / 32][DELTA_LANES][32];
     threadgroup float outs[GDN_WIDTH];
     threadgroup float partial[32];
     const uint width = GDN_WIDTH;
@@ -1698,57 +1797,42 @@ kernel void stream_gdn_step_f32(device const float *convolved [[buffer(0)]],
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // the delta rule: block `simd_group / 4`'s part `simd_group % 4`, a lane a column
+    // the delta rule: block `simd_group / 8`'s part `simd_group % 8`, a lane a column
     {
-        const uint block = simd_group / DELTA_SPLIT;
-        const uint part = simd_group % DELTA_SPLIT;
+        const uint block = simd_group / DELTA_LANES;
+        const uint part = simd_group % DELTA_LANES;
         const uint column = block * 32 + lane;
-        constexpr uint rows_per_part = 32;
-        const uint first_row = part * rows_per_part;
-        device half *s = state + ulong(head) * width * width;
-        threadgroup const float *q = q_normed;
-        threadgroup const float *k = k_normed;
-        float slots[DELTA_MAX_ROWS];
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            slots[r] = float(s[ulong(first_row + r) * width + column]);
-        }
-        const ulong gate_index = head;
-        float decay_gate = delta_softplus(alpha[gate_index] + dt_bias[head]) * decay_scale[head];
-        float beta = 1.0f / (1.0f + exp(-beta_raw[gate_index]));
-        float decay = exp(decay_gate);
-        float read = 0.0f;
+        device H *s = state + ulong(head) * width * width;
+        float4 st[4];
+        float4 kc[4];
+        float4 qc[4];
         #pragma unroll
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            uint i = first_row + r;
-            {
-                slots[r] *= decay;
-                read += slots[r] * k[i];
-            }
+        for (uint i = 0; i < 4; ++i) {
+            const uint row = 4 * (part + 8 * i);
+            st[i] = float4(float(s[ulong(row) * width + column]), float(s[ulong(row + 1) * width + column]),
+                           float(s[ulong(row + 2) * width + column]), float(s[ulong(row + 3) * width + column]));
+            kc[i] = *(threadgroup const float4 *)&k_normed[row];
+            qc[i] = *(threadgroup const float4 *)&q_normed[row];
         }
-        sums[block][part][lane] = read;
+        const float decay = delta_decay(alpha[head], dt_bias[head], decay_scale[head]);
+        const float beta = delta_beta(beta_raw[head]);
+        reads[block][part][lane] = delta_lane_read(st, kc, decay);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        read = (sums[block][0][lane] + sums[block][1][lane]) + (sums[block][2][lane] + sums[block][3][lane]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float v = convolved[2 * key_span + ulong(head) * width + column];
-        float correction = beta * (v - read);
-        float out = 0.0f;
-        #pragma unroll
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            uint i = first_row + r;
-            {
-                slots[r] += k[i] * correction;
-                out += slots[r] * (q[i] * params.query_scale);
-            }
-        }
-        sums[block][part][lane] = out;
+        const float p = delta_parts_met(&reads[block][0][lane], 32);
+        const float v = convolved[2 * key_span + ulong(head) * width + column];
+        writes[block][part][lane] = delta_lane_write(st, kc, qc, (v - p) * beta);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (part == 0) {
-            out = (sums[block][0][lane] + sums[block][1][lane]) + (sums[block][2][lane] + sums[block][3][lane]);
-            outs[column] = out;
+            outs[column] = delta_parts_met(&writes[block][0][lane], 32) * params.query_scale;
         }
-        // the one token's state, rounded once to the half it is kept in (the parts kernel's round and store)
-        for (uint r = 0; r < DELTA_MAX_ROWS; ++r) {
-            s[ulong(first_row + r) * width + column] = half(slots[r]);
+        // the one token's state, rounded once to the state's own type (the parts kernel's round and store)
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            const uint row = 4 * (part + 8 * i);
+            s[ulong(row) * width + column] = H(st[i].x);
+            s[ulong(row + 1) * width + column] = H(st[i].y);
+            s[ulong(row + 2) * width + column] = H(st[i].z);
+            s[ulong(row + 3) * width + column] = H(st[i].w);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1785,6 +1869,18 @@ kernel void stream_gdn_step_f32(device const float *convolved [[buffer(0)]],
         }
     }
 }
+
+#define STREAM_GDN_STEP_INSTANCE(NAME, H)                                                      \
+    template [[host_name(NAME)]] kernel void stream_gdn_step_t<H>(                             \
+        device const float *convolved [[buffer(0)]], device const float *alpha [[buffer(1)]],        \
+        device const float *beta_raw [[buffer(2)]], device const float *dt_bias [[buffer(3)]],       \
+        device const float *decay_scale [[buffer(4)]], device H *state [[buffer(5)]],                \
+        device const float *norm_weight [[buffer(6)]], device const float *gate [[buffer(7)]],       \
+        device float *output [[buffer(8)]], constant GdnStepParams &params [[buffer(9)]],            \
+        uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],        \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+STREAM_GDN_STEP_INSTANCE("stream_gdn_step_h16", half)
+STREAM_GDN_STEP_INSTANCE("stream_gdn_step_f32", float)
 
 // ---------------------------------------------------------------------------------------------
 // **A lone decode row's dense products in fewer launches** (`lone-decode-row`, role 23): the planes of a 32-row group
@@ -2636,10 +2732,12 @@ struct CombineParams {
     uint top_k;
 };
 
-// **The combine** (a thread an output; `tenta_schedule::routed::combine_row` bit for bit): `y = +0`, then for each rank
-// in ascending order (so experts ascending) `y = y + w_rank * o[slot_of(row, rank)][c]`, then `y + gate * shared[c]`.
-template <typename S>
-kernel void stream_combine_t(device const float *outputs [[buffer(0)]],
+// **The combine** (a thread an output; `tenta_schedule::routed::combine_row` bit for bit over the outputs it reads):
+// `y = +0`, then for each rank in ascending order (so experts ascending) `y = y + w_rank * o[slot_of(row, rank)][c]`,
+// then `y + gate * shared[c]`. `S` the shared expert's rows and the block output, `E` the experts' outputs (each widened
+// exactly), every sum `f32`.
+template <typename S, typename E>
+kernel void stream_combine_t(device const E *outputs [[buffer(0)]],
                                device const uint *slot_of [[buffer(1)]],
                                device const float *weights [[buffer(2)]],
                                device const S *shared [[buffer(3)]],
@@ -2656,22 +2754,23 @@ kernel void stream_combine_t(device const float *outputs [[buffer(0)]],
     float sum = 0.0f;
     for (uint rank = 0; rank < params.top_k; ++rank) {
         uint slot = row * params.top_k + rank;
-        float term = weights[slot] * outputs[ulong(slot_of[slot]) * params.hidden + c];
+        float term = weights[slot] * float(outputs[ulong(slot_of[slot]) * params.hidden + c]);
         sum += term;
     }
     float shared_term = gates[row] * float(shared[index]);
     combined[index] = S(sum + shared_term);
 }
 
-#define STREAM_COMBINE_INSTANCE(NAME, S)                                                             \
-    template [[host_name(NAME)]] kernel void stream_combine_t<S>(                                    \
-        device const float *outputs [[buffer(0)]], device const uint *slot_of [[buffer(1)]],         \
+#define STREAM_COMBINE_INSTANCE(NAME, S, E)                                                          \
+    template [[host_name(NAME)]] kernel void stream_combine_t<S, E>(                                 \
+        device const E *outputs [[buffer(0)]], device const uint *slot_of [[buffer(1)]],             \
         device const float *weights [[buffer(2)]], device const S *shared [[buffer(3)]],             \
         device const float *gates [[buffer(4)]], device S *combined [[buffer(5)]],                   \
         constant CombineParams &params [[buffer(6)]], uint index [[thread_position_in_grid]]);
-STREAM_COMBINE_INSTANCE("stream_combine_f32", float)
-// the bf16 road: the shared expert's rows and the block's output bf16, the experts' rows and every sum `f32`
-STREAM_COMBINE_INSTANCE("stream_combine_bf16", bfloat)
+STREAM_COMBINE_INSTANCE("stream_combine_f32", float, float)
+// the bf16 road: the shared expert's rows, the experts' rows (the down tiles' bf16 words, series item (d)) and the
+// block's output bf16, every sum `f32`
+STREAM_COMBINE_INSTANCE("stream_combine_bf16", bfloat, bfloat)
 
 // ---------------------------------------------------------------------------------------------
 // A pass's rows, as the indexer, the masked attention and the n-gram layer read them (slice 4): five words a row,

@@ -397,31 +397,39 @@ const OMLX_BOUNDS: [(f64, f32); 8] = [
 /// oMLX's does (the ADR-0050 amendment of 2026-12-13).
 const FLIP_MARGIN: f32 = 0.25;
 
-/// **Qwen4-35B-A3B on the Metal Stream program answers the oracle's greedy tokens, a decode row's bits alone and in a
-/// batch of seats, and a coherent continuation** (the served default road). Its rule is AMD's for the model
-/// (`tenta-backend-amd`'s `plugin::qwen4_card_tests::qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight`:
-/// rows of numbers, a row's bits its own alone and in a batch, every pick the oracle's argmax). The lone order's rows and
-/// the batch order's hold this device class's golden digests, each road its own file
-/// (`evidence/TF-P02-140/qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`, `qwen4-35b-a3b-digests-apple-<class>.txt`).
+/// **The served default road of Qwen4-35B-A3B on the Apple GPU** (the host's `backend::apple_bf16_prompt`): the bf16
+/// activation road and its `f32` recurrent state (the ADR-0050 amendment of 2026-12-13). The bit tests of this file run
+/// it; the exact road (`--prompt-precision exact`) is the oracle test's other half.
+const SERVED_ROAD_BF16: bool = true;
+
+/// **The widest prompt word the host offers Qwen4-35B-A3B's seats on the Apple GPU** (`tenta`'s
+/// `backend::APPLE_WIDE_PASS_WORDS`, the ADR-0050 amendment of 2026-12-13): the packed tests pack under it.
+const SERVED_WORD: u64 = 4_096;
+
+/// **Qwen4-35B-A3B on the Metal Stream program's served default road answers the oracle within oMLX's envelope, a
+/// decode row's bits alone and in a batch of seats, and a coherent continuation** (the bf16 activation road, the ADR-0050
+/// amendment of 2026-12-13, the owner's envelope bar): over the steps the most KL, most worst |d| and mean worst |d|
+/// against the oracle no larger than oMLX's own on the same weights (`OMLX_BOUNDS`), a pick off the oracle's argmax only
+/// within `FLIP_MARGIN` of its top. The lone order's rows and the batch order's hold this device class's golden digests,
+/// each road its own file (`evidence/TF-P02-140/qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`,
+/// `qwen4-35b-a3b-digests-apple-<class>.txt`).
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
 fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
+    oracle_road(SERVED_ROAD_BF16);
+}
+
+/// **The exact prompt road** (`--prompt-precision exact`: `f32` activations, the half recurrent state): rows of numbers,
+/// a row's bits its own alone and in a batch, and every pick the oracle's argmax or within `FLIP_MARGIN` of its top (the
+/// coordinator's rule of 2026-12-13: a near-tie of three tokens moved by attention's new order). No golden is kept.
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_exact_prompt_answers_the_oracles_tokens() {
     oracle_road(false);
 }
 
-/// **The bf16 activation road against oMLX's own bar** (`--prompt-precision bf16`, the ADR-0050 amendment of 2026-12-13):
-/// the same seats on the road, its rows of numbers and its bits alone and in a batch, and at every step against the
-/// oracle a KL and a worst |d| no larger than oMLX's own on the same weights and the same context (`OMLX_BOUNDS`), a pick
-/// off the oracle's argmax only within `FLIP_MARGIN` of its top. The road becomes the default once this holds; on
-/// 2026-12-13 it fails at steps 5 (worst |d| 2.310 against 1.991) and 6 (a flip 0.258 logit under the top).
-#[test]
-#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
-fn qwen4_35b_a3b_bf16_road_holds_omlxs_bar() {
-    oracle_road(true);
-}
-
-/// [`qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program`] on the default road or, under `bf16`, on the bf16
-/// activation road (its `f32` recurrent state and oMLX's bar; no golden is kept for it until it is the default).
+/// The oracle test on the exact prompt road or, under `bf16`, on the served bf16
+/// activation road (its `f32` recurrent state, oMLX's envelope and the goldens of the served default).
 #[allow(clippy::too_many_lines)]
 fn oracle_road(bf16: bool) {
     let opened = open!();
@@ -701,10 +709,10 @@ fn oracle_road(bf16: bool) {
     .expect("the oracle")
     .remove(0);
     // **The rule**: every row is a row of numbers and a row's bits are its own alone and in a batch (both held above);
-    // against the oracle, on the default road every greedy pick is the oracle's argmax, no tie allowed (the KL printed,
-    // never a bar), and on the bf16 road (the ADR-0050 amendment of 2026-12-13) each step's KL and worst |d| are no larger
-    // than oMLX's own on the same weights and the same context (`OMLX_BOUNDS`), and a greedy pick may differ from the
-    // oracle's argmax only where the oracle puts it within `FLIP_MARGIN` logits of its own top.
+    // against the oracle, on both roads a greedy pick may differ from the oracle's argmax only where the oracle puts it
+    // within `FLIP_MARGIN` logits of its own top (the KL and worst |d| printed), and on the bf16 road (the ADR-0050
+    // amendment of 2026-12-13, the owner's envelope bar) the most KL, the most worst |d| and the mean worst |d| over the
+    // steps are no larger than oMLX's own over its steps on the same weights (`OMLX_BOUNDS`).
     let log_softmax = |row: &[f32]| -> Vec<f64> {
         let peak = row
             .iter()
@@ -717,6 +725,7 @@ fn oracle_road(bf16: bool) {
             .map(|value| f64::from(*value) - peak - sum.ln())
             .collect()
     };
+    let (mut most_kl, mut most_worst, mut worst_sum) = (0.0_f64, 0.0_f32, 0.0_f32);
     for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {
         let want = &oracle[prompt.len() - 1 + step];
         let peak = want
@@ -733,25 +742,37 @@ fn oracle_road(bf16: bool) {
             .zip(&own)
             .map(|(o, c)| o.exp() * (o - c))
             .sum();
-        eprintln!(
-            "step {step}: engine {picked} oracle {oracle_pick}, worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
-        );
-        if !bf16 {
-            assert_eq!(
-                *picked, oracle_pick as u32,
-                "step {step}: the engine's pick is the oracle's"
-            );
-            continue;
-        }
-        let (omlx_kl, omlx_worst) = OMLX_BOUNDS[step];
-        assert!(
-            kl <= omlx_kl && worst <= omlx_worst,
-            "step {step}: KL {kl:.5} and worst |d| {worst:.4} pass oMLX's own {omlx_kl:.5} and {omlx_worst:.4}"
-        );
         let flip = want[oracle_pick] - want[*picked as usize];
+        eprintln!(
+            "step {step}: engine {picked} oracle {oracle_pick} (under its top by {flip:.4}), worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
+        );
         assert!(
             flip < FLIP_MARGIN,
             "step {step}: the engine's pick {picked} stands {flip:.4} logits under the oracle's {oracle_pick}"
+        );
+        most_kl = most_kl.max(kl);
+        most_worst = most_worst.max(worst);
+        worst_sum += worst;
+    }
+    let mean_worst = worst_sum / engine_rows.len() as f32;
+    eprintln!(
+        "envelope: most KL {most_kl:.5}, most worst |d| {most_worst:.4}, mean worst |d| {mean_worst:.4}"
+    );
+    if bf16 {
+        let omlx_kl = OMLX_BOUNDS
+            .iter()
+            .fold(0.0_f64, |most, (kl, _)| most.max(*kl));
+        let omlx_worst = OMLX_BOUNDS
+            .iter()
+            .fold(0.0_f32, |most, (_, worst)| most.max(*worst));
+        let omlx_mean =
+            OMLX_BOUNDS.iter().map(|(_, worst)| worst).sum::<f32>() / OMLX_BOUNDS.len() as f32;
+        eprintln!(
+            "oMLX's envelope: most KL {omlx_kl:.5}, most worst |d| {omlx_worst:.4}, mean worst |d| {omlx_mean:.4}"
+        );
+        assert!(
+            most_kl <= omlx_kl && most_worst <= omlx_worst && mean_worst <= omlx_mean,
+            "the road's envelope passes oMLX's"
         );
     }
     // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
@@ -760,7 +781,7 @@ fn oracle_road(bf16: bool) {
     // `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the rows of the batch's order (d's decode row alone under
     // `--decode-precision exact`, and a and b in one pass) against `qwen4-35b-a3b-digests-apple-<class>.txt` (a's row
     // there reads the history its lone steps wrote, so it moves with the lone order; d's never does)
-    if bf16 {
+    if !bf16 {
         return;
     }
     let class = crate::capability::opened_device_class().expect("a device with matrix units");
@@ -1457,7 +1478,7 @@ fn ablate(
                 "stream_route_order_one_row",
             ],
         ),
-        ("order", &["stream_route_order"]),
+        ("order", &["stream_route_order_count", "stream_route_order"]),
         (
             "QSA indexer",
             &[
@@ -1695,7 +1716,7 @@ fn qwen4_35b_a3b_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
             budget: None,
             account_cap: 0,
             owner: 0,
-            recurrent_state_f32: false,
+            recurrent_state_f32: SERVED_ROAD_BF16,
         },
         None,
     )
@@ -1956,7 +1977,7 @@ fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
                 budget: None,
                 account_cap: 0,
                 owner: 0,
-                recurrent_state_f32: false,
+                recurrent_state_f32: SERVED_ROAD_BF16,
             },
             None,
         )
@@ -2258,7 +2279,7 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
                 budget: None,
                 account_cap: 0,
                 owner: 0,
-                recurrent_state_f32: false,
+                recurrent_state_f32: SERVED_ROAD_BF16,
             },
             None,
         )
@@ -2378,7 +2399,7 @@ fn wide_engine(
             budget: None,
             account_cap: 0,
             owner: 0,
-            recurrent_state_f32: false,
+            recurrent_state_f32: SERVED_ROAD_BF16,
         },
         None,
     )
@@ -2396,7 +2417,9 @@ fn wide_engine(
 /// **The pass scratch the working set prices for `wide`** (`stream_program::stream_held` at the widest pass over
 /// `window` positions, each buffer in whole pages), the figure `plan_working_set_bytes` adds to the plan's parts.
 fn priced_scratch(landed: &Landed, wide: Option<u64>, window: usize) -> u64 {
-    let program = crate::stream_program::stream_program_plan(&landed.metadata).expect("the plan");
+    let program = crate::stream_program::stream_program_plan(&landed.metadata)
+        .and_then(|program| program.with_recurrent_state(SERVED_ROAD_BF16))
+        .expect("the plan");
     let shape = crate::placement::shape_repr(&landed.metadata.shape);
     let chunk = crate::placement::METAL_PROMPT_PASS;
     let held = crate::stream_program::stream_held(
@@ -2687,7 +2710,14 @@ fn qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own() {
         let mut side =
             tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
                 .expect("the side rows");
-        let mut engine = wide_engine(device, &landed, &arena, plans.len(), WINDOW, Some(2_048));
+        let mut engine = wide_engine(
+            device,
+            &landed,
+            &arena,
+            plans.len(),
+            WINDOW,
+            Some(SERVED_WORD),
+        );
         let mut seats = Vec::new();
         for _ in &plans {
             let seat = engine
@@ -2960,20 +2990,21 @@ fn qwen4_35b_a3b_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
             &arena,
             plans.len() + 1,
             WINDOW,
-            Some(2_048),
+            Some(SERVED_WORD),
         );
         // the records the cut walks, one a run of the wide word's four chunks of 512, are the working set's price
         let (held_bytes, priced) = (
             engine.pass_scratch_bytes() as u64,
-            priced_scratch(&landed, Some(2_048), WINDOW),
+            priced_scratch(&landed, Some(SERVED_WORD), WINDOW),
         );
         assert_eq!(
             held_bytes, priced,
             "{way:?}: the scratch held is the scratch priced"
         );
         if way == Way::Alone {
-            let program =
-                crate::stream_program::stream_program_plan(&landed.metadata).expect("the plan");
+            let program = crate::stream_program::stream_program_plan(&landed.metadata)
+                .and_then(|program| program.with_recurrent_state(SERVED_ROAD_BF16))
+                .expect("the plan");
             let record = program.seat.recurrent.iter().sum::<u64>()
                 + program.seat.history
                 + program.seat.rings;
@@ -2981,7 +3012,7 @@ fn qwen4_35b_a3b_packed_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
                 "the pass scratch holds {held_bytes} bytes, priced {priced}; a walked record {record} bytes, {} of them",
                 crate::stream_program::cut_walked_records(
                     crate::placement::METAL_PROMPT_PASS,
-                    2_048
+                    SERVED_WORD
                 )
             );
         }
@@ -3395,7 +3426,7 @@ fn verify_engine(
             budget: None,
             account_cap: 0,
             owner: 0,
-            recurrent_state_f32: false,
+            recurrent_state_f32: SERVED_ROAD_BF16,
         },
         None,
     )
@@ -4288,7 +4319,7 @@ fn prefilled_engine(
             budget: None,
             account_cap: 0,
             owner: 0,
-            recurrent_state_f32: false,
+            recurrent_state_f32: SERVED_ROAD_BF16,
         },
         None,
     )

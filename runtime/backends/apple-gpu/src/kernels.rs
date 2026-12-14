@@ -98,22 +98,22 @@ const _: () = assert!(CONV_TOKEN_BLOCK + 1 >= crate::shape::MAX_CONV_KERNEL as u
 pub const SELECTED_ATTENTION_WIDTH: u32 = 256;
 /// The most query heads a key head serves in the prompt's selected-blocks attention: one fragment's sixteen rows.
 pub const SELECTED_GROUP_MOST: u32 = 16;
-/// **The first position whose prompt row walks its own list of selected blocks** (`attention_prompt_selected`); a row
-/// before it walks the cache as it lies under its mask, sixteen rows sharing each chunk's reads. Chosen by a row's
-/// position alone, so a row's bits stay its own. The two walks' device time for 2,048 rows by band
-/// (`stream_engine_tests::qwen4_35b_a3b_selected_walk_cost_by_band`, `--diagnostics apple-profile`, M5 Max,
-/// 2026-12-11, diagnostic): from 2,048, 45 ms the shared walk against 68 its own list; from 4,096, 75 against 70; from
-/// 6,144, 104 against 74; from 16,384, 254 against 84. The shared walk grows about 14.5 ms each 1,024 positions of
-/// depth, a row's own list about 1.5, so they cross a little past 4,096 (a later cut-over is at most 2 ms a prompt
-/// faster); the shared walk loses every band past 6,144.
-pub const SELECTED_LIST_FROM: u32 = 4_096;
+/// **The first position whose prompt row walks its own list of selected blocks** (`attention_prompt_selected`): a row
+/// before it sees no more complete blocks than the budget, so the shared rule gives it every block it attends
+/// (`tenta_schedule::qsa::selects`) and it runs as plain causal attention, its mask unread (oMLX's cut, the budget and a
+/// block less one: 2,051). Chosen by a row's position alone, so a row's bits stay its own.
+pub const SELECTED_LIST_FROM: u32 = tenta_schedule::qsa::DENSE_LAST_POSITION as u32 + 1;
+const _: () = assert!(!tenta_schedule::qsa::selects(
+    SELECTED_LIST_FROM as usize - 1
+));
+const _: () = assert!(tenta_schedule::qsa::selects(SELECTED_LIST_FROM as usize));
 
-/// **The rows of a prompt run from `history` that walk the cache as it lies** (`KernelSet::attention_prompt_selected`):
-/// those before [`SELECTED_LIST_FROM`], at most `tokens`. A run is dispatched as these rows, then the rest.
+/// **The rows of a prompt run from `history` that run as causal attention** (`KernelSet::attention_prompt_selected`):
+/// those before [`SELECTED_LIST_FROM`], at most `tokens`. A run is launched as these rows, then the rest.
 #[must_use]
-pub(crate) const fn selected_shallow_rows(history: u32, tokens: u32) -> u32 {
-    let shallow = SELECTED_LIST_FROM.saturating_sub(history);
-    if shallow < tokens { shallow } else { tokens }
+pub(crate) const fn causal_prompt_rows(history: u32, tokens: u32) -> u32 {
+    let causal = SELECTED_LIST_FROM.saturating_sub(history);
+    if causal < tokens { causal } else { tokens }
 }
 
 /// The most query heads a key/value head serves in the DFlash drafter's attention (`dflash_attention_f16`).
@@ -269,21 +269,18 @@ const PREFILL_ROWS: usize = 8;
 const L2_NORM_ROWS_PER_THREADGROUP: usize = 4;
 /// The SIMD groups (one a head and block of tokens) of a `gdn_prework_f32` threadgroup.
 const PREWORK_HEADS_PER_THREADGROUP: usize = 4;
-/// `DELTA_SPLIT` in the source: threads per value column of the recurrence.
+/// `DELTA_SPLIT` in the source: threads per value column of `gated_delta_f32` (heads other than 128 wide).
 const DELTA_SPLIT: usize = 4;
-/// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16` (the same bytes at any cut). Two since
-/// the kernel stages its rows in blocks of tokens (a block's key and query rows are read once a threadgroup, so a wider
-/// threadgroup reads them fewer times): Qwen4-35B-A3B's 512-row pass on the M5 Max (diagnostic,
-/// `delta_rule_column_cut_speed`) 708 us at two against 896 at four; an 8,192-token prompt's 120 calls 257 against
-/// 301 ms (the unstaged kernel at four, 325 ms). With the state held in half registers (2026-12-12) 642 us at two, 1,030
-/// to 1,069 at four, 785 at one. With the block copied in four-float pieces (2026-12-13) 538 us at two, 588 at four,
-/// 698 at one; uneven cuts of 3, 5, 6 and 10 at Qwen4-35B-A3B's 32 value heads all slower than two.
-const DELTA_COLUMN_BLOCKS: usize = 2;
-/// The most rows a pass of the width-128 half-state delta rule runs on `gated_delta_w128_h16_parts` (its parts on SIMD
-/// groups, two barriers a row; the same bytes as the shuffled kernel): a decode row and a verify. Measured on the M5 Max
-/// (Qwen4-35B-A3B's 16 key and 32 value heads, diagnostic): one row 9.3 against 23.2 us a layer, 64 rows 77.8 against
-/// 75.6 us, 512 rows 580 against 540 us, so a longer pass keeps the shuffled kernel.
+/// The most rows a pass of the width-128 delta rule runs on its parts kernel (`gated_delta_w128_h16_parts`,
+/// `gated_delta_w128_f32_parts`: a column's eight parts on SIMD groups, two barriers a row; the pipelined kernel's bytes): a
+/// decode row and a verify. Measured on the M5 Max (Qwen4-35B-A3B's 16 key and 32 value heads, diagnostic,
+/// `delta_rule_column_cut_speed`, 2026-12-13): one row 5.5 us (half) and 6.5 us (`f32`), 16 rows 24 us on either, so a
+/// longer pass takes the pipelined kernel.
 pub(crate) const DELTA_PARTS_MOST_TOKENS: u32 = 16;
+/// `DELTA_LANES` and `DELTA_LANE_COLUMNS` in the source: the width-128 delta rule's lanes a value column and the
+/// columns of its pipelined threadgroup (eight threadgroups a head).
+const DELTA_LANES: usize = 8;
+const DELTA_LANE_COLUMNS: usize = 16;
 /// The virtual K groups of the matrix-unit product of a matrix: the SIMD groups of its decode tile
 /// (4 for a large matrix, more for a small one, one for an affine matrix of [`AFFINE_ONE_ACCUMULATOR`]), which the
 /// prompt product reproduces group by group. A property of the format and the matrix's shape alone, never of a row
@@ -300,10 +297,9 @@ pub(crate) fn product_split(shape: GemvShape) -> usize {
         _ => shape.weight_bytes(),
     };
     if let BlockFormat::Affine(setting) = format
-        && weight_bytes > NAXD_SMALL_BYTES
         && AFFINE_ONE_ACCUMULATOR
             .iter()
-            .any(|(bits, class)| *bits == setting.bits() && class.holds(shape))
+            .any(|(bits, class)| *bits == setting.bits() && class.holds(shape, weight_bytes))
     {
         return 1;
     }
@@ -325,29 +321,43 @@ pub(crate) fn product_split(shape: GemvShape) -> usize {
     }
 }
 
-/// The shapes of an affine matrix [`product_split`] reads.
+/// The shapes of an affine matrix [`product_split`] reads, each at the `f32`-header bytes it is measured at.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AffineShapeClass {
-    /// A matrix whose columns (K) are at least this many times its rows (N): a model's down projection, which few row
-    /// tiles cover and whose K is long.
+    /// A matrix past [`NAXD_SMALL_BYTES`] whose columns (K) are at least this many times its rows (N): a model's down
+    /// projection, which few row tiles cover and whose K is long.
     ReducingBy(u32),
+    /// A matrix of at most [`NAXD_SMALL_BYTES`] whose rows (N) are at least `times` its columns (K) and whose K is at
+    /// least `columns`: a projection that widens a short hidden row (Qwen4-35B-A3B's Gated DeltaNet `qkv` and `z` and
+    /// its attention's query, 8192 and 4096 by 2048).
+    Widening { times: u32, columns: u32 },
 }
 
 impl AffineShapeClass {
-    fn holds(self, shape: GemvShape) -> bool {
+    fn holds(self, shape: GemvShape, weight_bytes: usize) -> bool {
         match self {
-            Self::ReducingBy(times) => shape.columns() >= times * shape.rows(),
+            Self::ReducingBy(times) => {
+                weight_bytes > NAXD_SMALL_BYTES && shape.columns() >= times * shape.rows()
+            }
+            Self::Widening { times, columns } => {
+                weight_bytes <= NAXD_SMALL_BYTES
+                    && shape.columns() >= columns
+                    && shape.rows() >= times * shape.columns()
+            }
         }
     }
 }
 
 /// **The affine matrices summed with one accumulator over K** (split 1: the prompt product `nax_affine_gemm_one_*`, the
-/// decode tile `nax_decode_affine_one_*`, MLX's own order), each a width and a shape class, applied above
-/// [`NAXD_SMALL_BYTES`] (the matrices measured; a smaller one keeps its split of eight). A row holds where the
-/// one-accumulator decode tile is at most 2 % slower than the split tile at 2 to 16 tokens and the prompt product no
-/// slower at 512 rows. Measured on the M5 Max, 2026-12-09, every Gemma 4 31B matrix the engine runs past
-/// [`NAXD_SMALL_BYTES`], group 64, the production pipelines sustained and alternated in one process (diagnostic;
-/// decode at 2, 4, 8, 16 tokens in us, split four then one; the prompt product at 512 rows in us):
+/// decode tile `nax_decode_affine_one_*`, MLX's own order), each a width and a shape class; every other matrix keeps
+/// its split (eight at most [`NAXD_SMALL_BYTES`], four above). The prompt product is faster under one accumulator for
+/// every matrix measured (it folds no K groups' sums); the decode tile, one chain a 32-row tile, is slower than the
+/// split tile except where K is long over few rows, so a row holds where the prompt product gains more than the decode
+/// tile loses.
+///
+/// Past [`NAXD_SMALL_BYTES`], measured on the M5 Max, 2026-12-09, every Gemma 4 31B matrix the engine runs, group 64,
+/// the production pipelines sustained and alternated in one process (diagnostic; decode at 2, 4, 8, 16 tokens in us,
+/// split four then one; the prompt product at 512 rows in us):
 /// - 8 bits, down 5376 x 21504: 292.3, 294.4, 301.0, 308.0 against 268.1, 266.7, 270.8, 278.3; 2762.6 against 2529.1.
 /// - 8 bits, full attention's output 5376 x 16384: 219.1, 223.1, 224.9, 231.8 against 200.1, 199.7, 203.1, 206.5;
 ///   2096.7 against 1907.9.
@@ -357,11 +367,30 @@ impl AffineShapeClass {
 /// (61.6 against 94.4), full attention's query 16384 x 5376 (186.4 against 209.6), the gate and the up 21504 x 5376
 /// (242.9 against 277.2), the head 262144 x 5376 (2665.8 against 2754.5); 4 bits, full attention's output 5376 x 16384
 /// (129.4 against 140.5), and the gate and the up, whose prompt product the probe had at 51.8 against 50.6 TFLOPS and
-/// whose decode tile at 7 to 9 % slower. Every one of them is faster in the prompt product under one accumulator; the
-/// decode tile, one chain a 32-row tile, needs a long K over few rows to keep up with the split tile.
-pub(crate) const AFFINE_ONE_ACCUMULATOR: [(u32, AffineShapeClass); 2] = [
+/// whose decode tile at 7 to 9 % slower.
+///
+/// At most [`NAXD_SMALL_BYTES`], measured on the M5 Max, 2026-12-13, Qwen4-35B-A3B's 8-bit matrices, their pairs in
+/// the release's bf16 header (`diagnostic_qwen4_affine_products`; the prompt product at 2,048 rows on the `f32` road,
+/// then the bf16 road's, and the decode tile at 2 and 16 tokens, split eight against one, in us, best of nine,
+/// alternated): `qkv` and the query 8192 x 2048 1232.0 against 1138.8, 1271.1 against 1151.0, 29.4 and 33.5 against
+/// 37.3 and 38.7; `z` 4096 x 2048 625.8 against 578.0, 644.5 against 585.4, 16.0 and 17.0 against 22.2 and 22.6. An
+/// 8,192-token prompt's 160 query products and 120 `z` products save about 21 ms on the `f32` road and 26 ms on the
+/// bf16 road; a decode step of 2 to 16 rows pays about 0.42 ms. Left at eight: the output 2048 x 4096 (644.7 against
+/// 598.6 at 2,048 rows, but 14.9 against 33.7 us at 2 tokens: the tile's chain of K / 16 operations bounds it, and its
+/// 160 products would save about 7 ms of an 8,192-token prompt for 0.76 ms a decode step), the key and value 512 x 2048,
+/// the index 640 x 2048, the gates 32 x 2048 and the shared expert's (each 6.0 to 8.1 against 8.9 to 20.7 us in the
+/// tile), the stream's `[down | inject]` 260 x 8192 (17.5 against 60.6) and `up` 8192 x 256 (its read folds the block
+/// input into the split product, `KernelSet::mix_read_product_serves`).
+pub(crate) const AFFINE_ONE_ACCUMULATOR: [(u32, AffineShapeClass); 3] = [
     (8, AffineShapeClass::ReducingBy(3)),
     (4, AffineShapeClass::ReducingBy(4)),
+    (
+        8,
+        AffineShapeClass::Widening {
+            times: 2,
+            columns: 2_048,
+        },
+    ),
 ];
 
 /// **An affine kernel's pipelines, each built for the header width it reads** (function constant 0 of
@@ -743,10 +772,14 @@ fn mpp_source(device: &MetalDevice, defines: &str) -> Result<(String, [bool; 3])
     let narrow_tile = narrow_tile_of(device, hand_layout)?;
     Ok((
         format!(
-            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}",
+            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}",
             u32::from(hand_layout),
             u32::from(wide_steps),
-            u32::from(narrow_tile)
+            u32::from(narrow_tile),
+            crate::stream_shape::ExpertTile::MATRIX.height,
+            crate::stream_shape::ExpertTile::MATRIX.fragments,
+            crate::stream_shape::ExpertTile::MATRIX.column_groups,
+            crate::stream_shape::ExpertTile::MATRIX.across,
         ),
         [hand_layout, wide_steps, narrow_tile],
     ))
@@ -765,7 +798,7 @@ pub(crate) fn expert_gate_up_prompt_on<'a>(
     (input, input_bytes): (impl KernelInput<'a>, usize),
     (order, offsets): (impl KernelInput<'a>, impl KernelInput<'a>),
     activated: impl KernelOutput<'a>,
-    operands: ExpertOperands,
+    (operands, tile): (ExpertOperands, crate::stream_shape::ExpertTile),
 ) -> Result<MetalDispatch<'a>, MetalError> {
     let block = gate.prompt_words(
         shape.width(),
@@ -807,12 +840,64 @@ pub(crate) fn expert_gate_up_prompt_on<'a>(
             activated.bind(),
             MetalBinding::Inline(block),
         ],
-        [
+        tile.grid(
+            shape,
             shape.width() / (crate::stream_shape::PROMPT_EXPERT_TILE / 2),
-            shape.prompt_expert_tiles(),
-            1,
+        ),
+        [tile.threads, 1, 1],
+    ))
+}
+
+/// [`KernelSet::expert_down_prompt`]'s launch on `pipeline` in `tile`.
+pub(crate) fn expert_down_prompt_on<'a>(
+    pipeline: &'a MetalPipeline,
+    shape: crate::stream_shape::RoutedShape,
+    down: crate::stream_shape::ExpertStack,
+    (planes, activated, offsets): (
+        impl KernelInput<'a>,
+        impl KernelInput<'a>,
+        impl KernelInput<'a>,
+    ),
+    outputs: impl KernelOutput<'a>,
+    (operands, tile, bf16_out): (ExpertOperands, crate::stream_shape::ExpertTile, bool),
+) -> Result<MetalDispatch<'a>, MetalError> {
+    let block = down.prompt_words(
+        shape.hidden(),
+        shape.width(),
+        down,
+        shape.top_k(),
+        shape.experts(),
+    )?;
+    at_least(
+        "planes",
+        planes.byte_len(),
+        down.stack_bytes(shape.experts()),
+    )?;
+    at_least(
+        "activated",
+        activated.byte_len(),
+        shape.slots() * shape.width() * operands.activated_bytes(),
+    )?;
+    at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+    at_least(
+        "outputs",
+        outputs.byte_len(),
+        shape.output_bytes() / if bf16_out { 2 } else { 1 },
+    )?;
+    Ok(MetalDispatch::checked(
+        pipeline,
+        vec![
+            planes.bind(),
+            activated.bind(),
+            offsets.bind(),
+            outputs.bind(),
+            MetalBinding::Inline(block),
         ],
-        [crate::stream_shape::PROMPT_EXPERT_THREADS, 1, 1],
+        tile.grid(
+            shape,
+            shape.hidden() / crate::stream_shape::PROMPT_EXPERT_TILE,
+        ),
+        [tile.threads, 1, 1],
     ))
 }
 
@@ -852,9 +937,9 @@ struct Bf16Pipelines {
 struct MppKernels {
     chunk: Vec<ChunkPipelines>,
     chunk_combine: MetalPipeline,
-    /// The prompt's attention over each row's selected blocks (QSA), heads of [`SELECTED_ATTENTION_WIDTH`] over a half
-    /// cache ([`KernelSet::attention_prompt_selected`]): the shallow rows' walk and the deep rows' lists.
-    attention_prompt_shallow: MetalPipeline,
+    /// The prompt's attention of a QSA layer, heads of [`SELECTED_ATTENTION_WIDTH`] over a half cache
+    /// ([`KernelSet::attention_prompt_selected`]): the causal rows' tiles and the selected rows' lists.
+    attention_prompt_causal: MetalPipeline,
     attention_prompt_selected: MetalPipeline,
     gemma4_attention: Vec<Gemma4AttentionPipelines>,
     gemma4_attention_combine: MetalPipeline,
@@ -908,6 +993,10 @@ struct MppKernels {
     /// The most token rows the step order's vector product serves where a diagnostic set names them (to price it
     /// against the tile); `None` is the format's table (`VECTOR_STEP_ROWS_*`).
     vector_rows_most: Option<u32>,
+    /// The K groups every affine matrix sums in where a diagnostic names them (zero: [`product_split`]'s table), to
+    /// price one order against another on one device.
+    #[cfg(test)]
+    affine_split: std::sync::atomic::AtomicUsize,
     nax_decode_q8step: MetalPipeline,
     nax_decode_q8step_s16: MetalPipeline,
     nax_decode_q40: MetalPipeline,
@@ -950,6 +1039,10 @@ struct MppKernels {
     /// pipeline a width and group in `crate::stream_shape::affine_expert_index`'s order.
     nax_expert_gate_up_prompt: ByHeader,
     nax_expert_down_prompt: ByHeader,
+    /// The bf16 activation road's router logits (`nax_route_logits_bf16`, [`KernelSet::route_logits_prompt_bf16`]).
+    nax_route_logits_bf16: MetalPipeline,
+    /// The bf16 activation road's down product, its outputs bf16 (`nax_expert_down_affine_prompt_bf16_out_*`).
+    nax_expert_down_prompt_bf16_out: ByHeader,
     simd_expert_gate_up_prompt: ByHeader,
     simd_expert_down_prompt: ByHeader,
     nax_decode_bf16: MetalPipeline,
@@ -1033,6 +1126,7 @@ pub struct KernelSet {
     gated_delta_w128_f32: MetalPipeline,
     gated_delta_w128_h16: MetalPipeline,
     gated_delta_w128_h16_parts: MetalPipeline,
+    gated_delta_w128_f32_parts: MetalPipeline,
     state_f16: bool,
     encoder_attention_paged_f16: MetalPipeline,
     encoder_rotary_f32: MetalPipeline,
@@ -1358,8 +1452,8 @@ impl KernelSet {
                 Ok(MppKernels {
                     chunk,
                     chunk_combine: pipeline("attention_chunk_combine_f32")?,
-                    attention_prompt_shallow: pipeline(&format!(
-                        "attention_prompt_shallow_paged_f16_{SELECTED_ATTENTION_WIDTH}"
+                    attention_prompt_causal: pipeline(&format!(
+                        "attention_prompt_causal_paged_f16_{SELECTED_ATTENTION_WIDTH}"
                     ))?,
                     attention_prompt_selected: pipeline(&format!(
                         "attention_prompt_selected_paged_f16_{SELECTED_ATTENTION_WIDTH}"
@@ -1478,6 +1572,8 @@ impl KernelSet {
                     ],
                     ordered: false,
                     vector_rows_most: None,
+                    #[cfg(test)]
+                    affine_split: std::sync::atomic::AtomicUsize::new(0),
                     nax_decode_q8step: pipeline("nax_decode_q8step")?,
                     nax_decode_q8step_s16: pipeline("nax_decode_q8step_s16")?,
                     nax_decode_q40: pipeline("nax_decode_q40")?,
@@ -1537,6 +1633,11 @@ impl KernelSet {
                     nax_expert_down_prompt: by_header(
                         &tenta_execution_artifact::AFFINE_BITS,
                         "nax_expert_down_affine_prompt_bf16",
+                    )?,
+                    nax_route_logits_bf16: pipeline("nax_route_logits_bf16")?,
+                    nax_expert_down_prompt_bf16_out: by_header(
+                        &tenta_execution_artifact::AFFINE_BITS,
+                        "nax_expert_down_affine_prompt_bf16_out",
                     )?,
                     simd_expert_gate_up_prompt: by_header(
                         &tenta_execution_artifact::AFFINE_BITS,
@@ -1649,6 +1750,7 @@ impl KernelSet {
             gated_delta_w128_f32: pipeline("gated_delta_w128_f32")?,
             gated_delta_w128_h16: pipeline("gated_delta_w128_h16")?,
             gated_delta_w128_h16_parts: pipeline("gated_delta_w128_h16_parts")?,
+            gated_delta_w128_f32_parts: pipeline("gated_delta_w128_f32_parts")?,
             state_f16: true,
             encoder_attention_paged_f16: pipeline("encoder_attention_paged_f16")?,
             encoder_rotary_f32: pipeline("encoder_rotary_f32")?,
@@ -3202,7 +3304,7 @@ impl KernelSet {
                 reason: "no tokens".to_owned(),
             });
         }
-        let split = product_split(shape);
+        let split = self.product_split_of(shape);
         let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
             kernel: "gemv_nax_decode",
             reason: "the matrix-unit kernels did not compile".to_owned(),
@@ -3395,6 +3497,16 @@ impl KernelSet {
         self
     }
 
+    /// Every affine matrix of this set summed in `split` K groups (a diagnostic that prices one order against another;
+    /// `None` gives the table back).
+    #[cfg(test)]
+    pub(crate) fn force_affine_split(&self, split: Option<usize>) {
+        if let Some(mpp) = self.mpp.as_ref() {
+            mpp.affine_split
+                .store(split.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// This set running every decode tile at 16 tokens (a diagnostic that prices and checks the 8-token tile against
     /// it; both give a row the same bits).
     #[cfg(test)]
@@ -3416,6 +3528,15 @@ impl KernelSet {
 
     /// The K groups of a matrix's order on this device: the step order's groups, else [`product_split`].
     pub(crate) fn product_split_of(&self, shape: GemvShape) -> usize {
+        #[cfg(test)]
+        if let Some(mpp) = self.mpp.as_ref()
+            && matches!(shape.format(), BlockFormat::Affine(_))
+        {
+            let forced = mpp.affine_split.load(std::sync::atomic::Ordering::Relaxed);
+            if forced != 0 {
+                return forced;
+            }
+        }
         if self.step_order(shape.format()) {
             STEP_ORDER_GROUPS
         } else {
@@ -4714,9 +4835,15 @@ impl KernelSet {
                 ),
             });
         }
-        let pipelines = match operands {
-            ExpertOperands::Bf16 => &mpp.nax_expert_gate_up_prompt,
-            ExpertOperands::Exact => &mpp.simd_expert_gate_up_prompt,
+        let (pipelines, tile) = match operands {
+            ExpertOperands::Bf16 => (
+                &mpp.nax_expert_gate_up_prompt,
+                crate::stream_shape::ExpertTile::MATRIX,
+            ),
+            ExpertOperands::Exact => (
+                &mpp.simd_expert_gate_up_prompt,
+                crate::stream_shape::ExpertTile::EXACT,
+            ),
         };
         let pipeline = expert_prompt_pipeline(pipelines, gate, kernel)?;
         // the bf16 road reads the block input's bf16 copy, the exact road the `f32` rows
@@ -4728,7 +4855,7 @@ impl KernelSet {
             (input, operands.activated_bytes()),
             (order, offsets),
             activated,
-            operands,
+            (operands, tile),
         )
     }
 
@@ -4749,12 +4876,130 @@ impl KernelSet {
         )
     }
 
-    /// **A prompt chunk's grouped MLX affine down product** ([`Self::expert_gate_up_prompt`]'s order): each sorted
-    /// position's `hidden` `f32` outputs from its activated row and its expert's plane.
+    /// **A prompt chunk's router logits on the bf16 activation road** (`nax_route_logits_bf16`, series item (d)): each
+    /// row's `experts + 1` `f32` logits (the experts', then the shared expert's gate logit) from its bf16 block input,
+    /// the experts' on the matrix units against the router rounded to bf16 (a release's bf16 router, promoted to `f32`
+    /// and back exactly), one accumulator over K in increasing order a logit; the shared gate's in `f32` over the row
+    /// widened. A row's logits are its own in any pass.
     ///
     /// # Errors
     ///
-    /// As [`Self::expert_gate_up_prompt`]'s.
+    /// [`MetalError::InvalidShape`] for experts or a hidden size that is not whole 64-wide tiles, or a device whose
+    /// matrix units did not compile; [`MetalError::BufferTooSmall`] for a short buffer.
+    pub(crate) fn route_logits_prompt_bf16<'a>(
+        &'a self,
+        shape: crate::stream_shape::RoutedShape,
+        input: impl KernelInput<'a>,
+        router: impl KernelInput<'a>,
+        shared_gate: impl KernelInput<'a>,
+        logits: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let kernel = "nax_route_logits_bf16";
+        let mpp = self.mpp_or_refuse(kernel)?;
+        if !crate::stream_shape::router_tiles_serve(shape.experts(), shape.hidden()) {
+            return Err(MetalError::InvalidShape {
+                kernel,
+                reason: format!(
+                    "{} experts over {} columns: the tiles are 64 experts by 64 columns",
+                    shape.experts(),
+                    shape.hidden()
+                ),
+            });
+        }
+        at_least("input", input.byte_len(), shape.hidden_bytes() / 2)?;
+        at_least("router", router.byte_len(), shape.router_bytes())?;
+        at_least("shared_gate", shared_gate.byte_len(), shape.hidden() * 4)?;
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        let rows = u32::try_from(shape.rows()).map_err(|_| MetalError::InvalidShape {
+            kernel,
+            reason: "rows past 32 bits".to_owned(),
+        })?;
+        let mut params = shape.route_words();
+        params.extend_from_slice(&rows.to_le_bytes());
+        Ok(MetalDispatch::checked(
+            &mpp.nax_route_logits_bf16,
+            vec![
+                input.bind(),
+                router.bind(),
+                shared_gate.bind(),
+                logits.bind(),
+                MetalBinding::Inline(params),
+            ],
+            [
+                shape.experts() / crate::stream_shape::ROUTER_NAX_TILE + 1,
+                shape.rows().div_ceil(crate::stream_shape::ROUTER_NAX_TILE),
+                1,
+            ],
+            [
+                fixed_threads(&mpp.nax_route_logits_bf16, 4 * SIMD_WIDTH)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// (a test's definition) **every matrix-unit expert tile height and layout at 4-bit group 64**
+    /// (`NAXE_TILE_TUNING` of `kernels_mpp.metal`, never in an engine's library): `(height, across)` and its gate and
+    /// up, down and bf16-output down pipelines, built for `setting`'s header.
+    #[cfg(test)]
+    pub(crate) fn expert_tile_tuning(
+        device: &MetalDevice,
+        setting: tenta_execution_artifact::AffineResident,
+    ) -> Result<Vec<(crate::stream_shape::ExpertTile, [MetalPipeline; 3])>, MetalError> {
+        let (source, _) = mpp_source(device, "#define NAXE_TILE_TUNING 1\n")?;
+        let library = device.compile(&source)?;
+        let header = [affine_header(setting)];
+        let mut tiles = Vec::new();
+        for across in [0_usize, 32] {
+            for (height, fragments, column_groups) in [
+                (64_usize, 1_usize, 1_usize),
+                (96, 1, 1),
+                (128, 1, 1),
+                (64, 2, 2),
+                (96, 2, 2),
+                (128, 2, 2),
+            ] {
+                let tile = crate::stream_shape::ExpertTile::matrix(
+                    height,
+                    fragments,
+                    column_groups,
+                    across,
+                );
+                // the engine's own tile is its own pipelines
+                let names = if tile == crate::stream_shape::ExpertTile::MATRIX {
+                    [
+                        "nax_expert_gate_up_affine_prompt_bf16_b4_g64".to_owned(),
+                        "nax_expert_down_affine_prompt_bf16_b4_g64".to_owned(),
+                        "nax_expert_down_affine_prompt_bf16_out_b4_g64".to_owned(),
+                    ]
+                } else {
+                    ["gate_up", "down", "down_out"].map(|kind| {
+                        format!(
+                            "naxe_tune_{kind}_m{height}_r{fragments}_n{column_groups}_x{across}"
+                        )
+                    })
+                };
+                tiles.push((
+                    tile,
+                    [
+                        device.pipeline_with(&library, &names[0], &header)?,
+                        device.pipeline_with(&library, &names[1], &header)?,
+                        device.pipeline_with(&library, &names[2], &header)?,
+                    ],
+                ));
+            }
+        }
+        Ok(tiles)
+    }
+
+    /// **A prompt chunk's grouped MLX affine down product** ([`Self::expert_gate_up_prompt`]'s order): each sorted
+    /// position's `hidden` outputs from its activated row and its expert's plane, `f32` words, or on the bf16 activation
+    /// road (`bf16_out`, bf16 operands only) bf16 ones as oMLX's `gather_qmm` writes them (each sum rounded once; series
+    /// item (d), 2026-12-13), half the bytes the combine reads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::expert_gate_up_prompt`]'s, and [`MetalError::InvalidShape`] for bf16 outputs on the exact road.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn expert_down_prompt<'a>(
         &'a self,
@@ -4764,70 +5009,59 @@ impl KernelSet {
         activated: impl KernelInput<'a>,
         offsets: impl KernelInput<'a>,
         outputs: impl KernelOutput<'a>,
-        operands: ExpertOperands,
+        (operands, bf16_out): (ExpertOperands, bool),
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let kernel = "nax_expert_down_affine_prompt";
         let mpp = self.mpp_or_refuse(kernel)?;
-        let pipelines = match operands {
-            ExpertOperands::Bf16 => &mpp.nax_expert_down_prompt,
-            ExpertOperands::Exact => &mpp.simd_expert_down_prompt,
+        let (pipelines, tile) = match (operands, bf16_out) {
+            (ExpertOperands::Bf16, false) => (
+                &mpp.nax_expert_down_prompt,
+                crate::stream_shape::ExpertTile::MATRIX,
+            ),
+            (ExpertOperands::Bf16, true) => (
+                &mpp.nax_expert_down_prompt_bf16_out,
+                crate::stream_shape::ExpertTile::MATRIX,
+            ),
+            (ExpertOperands::Exact, false) => (
+                &mpp.simd_expert_down_prompt,
+                crate::stream_shape::ExpertTile::EXACT,
+            ),
+            (ExpertOperands::Exact, true) => {
+                return Err(MetalError::InvalidShape {
+                    kernel,
+                    reason: "bf16 outputs on the exact road".to_owned(),
+                });
+            }
         };
         let pipeline = expert_prompt_pipeline(pipelines, down, kernel)?;
-        let block = down.prompt_words(
-            shape.hidden(),
-            shape.width(),
-            down,
-            shape.top_k(),
-            shape.experts(),
-        )?;
-        at_least(
-            "planes",
-            planes.byte_len(),
-            down.stack_bytes(shape.experts()),
-        )?;
-        at_least(
-            "activated",
-            activated.byte_len(),
-            shape.slots() * shape.width() * operands.activated_bytes(),
-        )?;
-        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
-        at_least("outputs", outputs.byte_len(), shape.output_bytes())?;
-        Ok(MetalDispatch::checked(
+        expert_down_prompt_on(
             pipeline,
-            vec![
-                planes.bind(),
-                activated.bind(),
-                offsets.bind(),
-                outputs.bind(),
-                MetalBinding::Inline(block),
-            ],
-            [
-                shape.hidden() / crate::stream_shape::PROMPT_EXPERT_TILE,
-                shape.prompt_expert_tiles(),
-                1,
-            ],
-            [crate::stream_shape::PROMPT_EXPERT_THREADS, 1, 1],
-        ))
+            shape,
+            down,
+            (planes, activated, offsets),
+            outputs,
+            (operands, tile, bf16_out),
+        )
     }
 
-    /// **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the
-    /// output gate): `shape`'s rows are one seat's prompt rows from position `history`, row `t`'s mask the `mask_stride`
-    /// words from word `t * mask_stride` of `mask` (`stream_qsa_select_u32`'s, a bit a block of four positions). A row at
-    /// or past [`SELECTED_LIST_FROM`] lists the blocks its mask sets and the matrix units walk exactly those, in
-    /// ascending order, the query heads of one key head of the one row a fragment; a row before it walks the cache as it
-    /// lies under its mask, sixteen rows of one head a fragment, over the same chunk function (`kernels_mpp.metal`). The
-    /// rows are all on one side of [`SELECTED_LIST_FROM`] (a run across it is cut at [`selected_shallow_rows`]), so a
-    /// row's walk is its position's and its bits a function of its position, its mask and the cache alone, whatever
-    /// rows share its pass. A half
-    /// cache of heads of [`SELECTED_ATTENTION_WIDTH`], at most [`SELECTED_GROUP_MOST`] query heads a key head; a mask of
-    /// at most the rule's blocks past [`SELECTED_LIST_FROM`] (the budget and the open block, with room for fifteen more:
-    /// a row whose mask sets more is written NaN, never walked short; `SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`).
+    /// **The prompt's attention of a QSA layer** (TF-P02-140; the oracle's `attend` before the output gate): `shape`'s
+    /// rows are one seat's prompt rows from position `history`, row `t`'s mask the `mask_stride` words from word
+    /// `t * mask_stride` of `mask` (`stream_qsa_select_u32`'s, a bit a block of four positions). Rows before
+    /// [`SELECTED_LIST_FROM`] run as causal attention (the rule gives them every block; their masks are not read), steel's
+    /// tiles of sixteen rows of one head, two SIMD groups splitting each head; a row at or past it lists the blocks its
+    /// mask sets and walks exactly those, 32 keys a step, its key head's query heads one fragment, two SIMD groups
+    /// splitting the head (oMLX's `qsa_nax`; `kernels_mpp.metal`). The rows are all on one side of
+    /// [`SELECTED_LIST_FROM`] (a run across it is cut at [`causal_prompt_rows`]), so a row's kernel is its position's and
+    /// its bits a function of its position, its mask and the cache alone, whatever rows share its launch. A half cache of
+    /// heads of [`SELECTED_ATTENTION_WIDTH`], at most [`SELECTED_GROUP_MOST`] query heads a key head; a mask of at most
+    /// the rule's blocks past [`SELECTED_LIST_FROM`] (the budget and the open block: a row whose mask sets more is
+    /// written NaN, never walked short; `SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`).
     ///
     /// # Errors
     ///
     /// [`MetalError::InvalidShape`] for rows across [`SELECTED_LIST_FROM`], another cache or head width or a wider head
-    /// group, a mask row short of the last row's blocks, or a table short of the positions;
-    /// [`MetalError::BufferTooSmall`] for a short buffer.
+    /// group, pool blocks of a count of positions not a power of two, a mask row short of the last row's blocks, or a
+    /// table short of the positions; [`MetalError::BufferTooSmall`] for a short buffer.
     pub(crate) fn attention_prompt_selected<'a>(
         &'a self,
         shape: AttentionShape,
@@ -4887,32 +5121,50 @@ impl KernelSet {
             mask.byte_len(),
             shape.tokens() as usize * mask_stride * 4,
         )?;
-        let shallow = selected_shallow_rows(shape.history(), shape.tokens());
-        let (pipeline, groups) = if shallow == shape.tokens() {
-            (
-                &mpp.attention_prompt_shallow,
+        if !paging.block_positions().is_power_of_two() {
+            return Err(refuse(format!(
+                "blocks of {} positions: the walks shift by a power of two",
+                paging.block_positions()
+            )));
+        }
+        let causal = causal_prompt_rows(shape.history(), shape.tokens());
+        let params = MetalBinding::Inline(words(&[
+            shape.query_heads(),
+            shape.kv_heads(),
+            shape.width(),
+            shape.history(),
+            shape.scale().to_bits(),
+            shape.tokens(),
+            paging.block_positions(),
+        ]));
+        if causal == shape.tokens() {
+            let pipeline = &mpp.attention_prompt_causal;
+            return Ok(MetalDispatch::checked(
+                pipeline,
+                vec![
+                    query.bind(),
+                    keys.bind(),
+                    values.bind(),
+                    output.bind(),
+                    table.bind(),
+                    params,
+                ],
                 [
                     shape.query_heads() as usize,
-                    (shape.tokens() as usize).div_ceil(64),
+                    (shape.tokens() as usize).div_ceil(16),
                     1,
                 ],
-            )
-        } else if shallow == 0 {
-            (
-                &mpp.attention_prompt_selected,
-                [
-                    shape.kv_heads() as usize,
-                    (shape.tokens() as usize).div_ceil(4),
-                    1,
-                ],
-            )
-        } else {
+                [fixed_threads(pipeline, 2 * SIMD_WIDTH)?, 1, 1],
+            ));
+        }
+        if causal != 0 {
             return Err(refuse(format!(
-                "rows from {} to {} cross {SELECTED_LIST_FROM}: cut them after {shallow}",
+                "rows from {} to {} cross {SELECTED_LIST_FROM}: cut them after {causal}",
                 shape.history(),
                 last
             )));
-        };
+        }
+        let pipeline = &mpp.attention_prompt_selected;
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -4921,20 +5173,12 @@ impl KernelSet {
                 values.bind(),
                 output.bind(),
                 table.bind(),
-                MetalBinding::Inline(words(&[
-                    shape.query_heads(),
-                    shape.kv_heads(),
-                    shape.width(),
-                    shape.history(),
-                    shape.scale().to_bits(),
-                    shape.tokens(),
-                    paging.block_positions(),
-                ])),
+                params,
                 mask.bind(),
                 MetalBinding::Inline(words(&[stride])),
             ],
-            groups,
-            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
+            [shape.kv_heads() as usize, shape.tokens() as usize, 1],
+            [fixed_threads(pipeline, 2 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 
@@ -6549,9 +6793,9 @@ impl KernelSet {
         ))
     }
 
-    /// The prompt pass's delta rule on the bf16 road (`gated_delta_w128_bf16`): [`Self::gated_delta_blocks`]'s
-    /// width-128 kernel over bf16 rows and gates, its output bf16 and its state `f32` (oMLX's, ADR-0050 amendment of
-    /// 2026-12-13). Refused for another width or a half state.
+    /// The prompt pass's delta rule on the bf16 road (`gated_delta_w128_bf16`): [`Self::gated_delta_lanes`]'s pipelined
+    /// kernel over bf16 rows and gates, its output bf16 and its state `f32` (oMLX's, ADR-0050 amendment of 2026-12-13).
+    /// Refused for another width or a half state.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gated_delta_bf16<'a>(
         &'a self,
@@ -6580,34 +6824,16 @@ impl KernelSet {
         at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
         at_least("state", state.byte_len(), shape.state_bytes())?;
         at_least("output", output.byte_len(), shape.output_bytes() / 2)?;
-        let pipeline = &self.bf16.gated_delta_w128;
-        let blocks = DELTA_COLUMN_BLOCKS;
-        let threads = fixed_threads(
-            pipeline,
-            (shape.width() as usize * DELTA_SPLIT / blocks).next_multiple_of(SIMD_WIDTH),
-        )?;
-        Ok(MetalDispatch::checked(
-            pipeline,
-            vec![
-                mixed.bind(),
-                alpha.bind(),
-                beta.bind(),
+        Ok(Self::delta_lanes_dispatch(
+            &self.bf16.gated_delta_w128,
+            shape,
+            [mixed.bind(), alpha.bind(), beta.bind()],
+            [
                 dt_bias.bind(),
                 decay_scale.bind(),
                 state.bind(),
                 output.bind(),
-                MetalBinding::Inline(words(&[
-                    shape.tokens(),
-                    shape.key_heads(),
-                    shape.value_heads(),
-                    shape.width(),
-                    shape.query_scale().to_bits(),
-                    blocks as u32,
-                    u32::from(shape.order() == ValueHeadOrder::Grouped),
-                ])),
             ],
-            [shape.value_heads() as usize, blocks, 1],
-            [threads, 1, 1],
         ))
     }
 
@@ -6750,9 +6976,10 @@ impl KernelSet {
         self.state_f16 && crate::placement::recurrent_state_is_half(width)
     }
 
-    /// The gated delta rule over the shape's tokens, updating `state` in place: a pass of at most
-    /// [`DELTA_PARTS_MOST_TOKENS`] rows of the width-128 half state on [`Self::gated_delta_parts`], every other on the
-    /// shuffled kernel cut over [`DELTA_COLUMN_BLOCKS`] threadgroups a head (the same bytes either way).
+    /// The gated delta rule over the shape's tokens, updating `state` in place: for heads of 128, a pass of at most
+    /// [`DELTA_PARTS_MOST_TOKENS`] rows on [`Self::gated_delta_parts`] and every other on [`Self::gated_delta_lanes`]
+    /// (the same bytes either way, half or `f32` state); any other width on `gated_delta_f32`, four threads a column of
+    /// a `f32` state.
     #[allow(clippy::too_many_arguments)]
     pub fn gated_delta_f32<'a>(
         &'a self,
@@ -6765,37 +6992,151 @@ impl KernelSet {
         state: impl KernelOutput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        if shape.width() == 128
-            && self.state_is_half(128)
-            && shape.tokens() <= DELTA_PARTS_MOST_TOKENS
-        {
-            return self.gated_delta_parts(
-                shape,
-                mixed,
-                alpha,
-                beta,
-                dt_bias,
-                decay_scale,
-                state,
-                output,
-            );
+        if shape.width() == 128 {
+            return if shape.tokens() <= DELTA_PARTS_MOST_TOKENS {
+                self.gated_delta_parts(
+                    shape,
+                    mixed,
+                    alpha,
+                    beta,
+                    dt_bias,
+                    decay_scale,
+                    state,
+                    output,
+                )
+            } else {
+                self.gated_delta_lanes(
+                    shape,
+                    mixed,
+                    alpha,
+                    beta,
+                    dt_bias,
+                    decay_scale,
+                    state,
+                    output,
+                )
+            };
         }
-        self.gated_delta_blocks(
+        at_least("mixed", mixed.byte_len(), shape.mixed_bytes())?;
+        at_least("alpha", alpha.byte_len(), shape.gate_bytes())?;
+        at_least("beta", beta.byte_len(), shape.gate_bytes())?;
+        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
+        at_least("state", state.byte_len(), shape.state_bytes())?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let pipeline = &self.gated_delta_f32;
+        let threads = fixed_threads(
+            pipeline,
+            (shape.width() as usize * DELTA_SPLIT).next_multiple_of(SIMD_WIDTH),
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                mixed.bind(),
+                alpha.bind(),
+                beta.bind(),
+                dt_bias.bind(),
+                decay_scale.bind(),
+                state.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    shape.key_heads(),
+                    shape.value_heads(),
+                    shape.width(),
+                    shape.query_scale().to_bits(),
+                    1,
+                    u32::from(shape.order() == ValueHeadOrder::Grouped),
+                ])),
+            ],
+            [shape.value_heads() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The width-128 delta rule, pipelined** (`gated_delta_w128_h16` or `gated_delta_w128_f32` by the state, oMLX's
+    /// `gated_delta_pipelined`): eight lanes a value column, a threadgroup a head's 16-column block, its tokens staged
+    /// sixteen at a time. Refused for another width.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gated_delta_lanes<'a>(
+        &'a self,
+        shape: DeltaShape,
+        mixed: impl KernelInput<'a>,
+        alpha: impl KernelInput<'a>,
+        beta: impl KernelInput<'a>,
+        dt_bias: impl KernelInput<'a>,
+        decay_scale: impl KernelInput<'a>,
+        state: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.width() != 128 {
+            return Err(MetalError::InvalidShape {
+                kernel: "gated_delta_w128_f32",
+                reason: format!(
+                    "width {} (the pipelined eight-lane kernel is the width-128 state's)",
+                    shape.width()
+                ),
+            });
+        }
+        let half = self.state_is_half(128);
+        at_least("mixed", mixed.byte_len(), shape.mixed_bytes())?;
+        at_least("alpha", alpha.byte_len(), shape.gate_bytes())?;
+        at_least("beta", beta.byte_len(), shape.gate_bytes())?;
+        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
+        at_least(
+            "state",
+            state.byte_len(),
+            shape.state_bytes() / if half { 2 } else { 1 },
+        )?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        Ok(Self::delta_lanes_dispatch(
+            if half {
+                &self.gated_delta_w128_h16
+            } else {
+                &self.gated_delta_w128_f32
+            },
             shape,
-            DELTA_COLUMN_BLOCKS,
-            mixed,
-            alpha,
-            beta,
-            dt_bias,
-            decay_scale,
-            state,
-            output,
+            [mixed.bind(), alpha.bind(), beta.bind()],
+            [
+                dt_bias.bind(),
+                decay_scale.bind(),
+                state.bind(),
+                output.bind(),
+            ],
+        ))
+    }
+
+    /// The pipelined kernel's dispatch: a threadgroup of `DELTA_LANE_COLUMNS` columns' eight lanes a head's block, the
+    /// grid's second dimension the head's blocks.
+    fn delta_lanes_dispatch<'a>(
+        pipeline: &'a MetalPipeline,
+        shape: DeltaShape,
+        rows: [MetalBinding<'a>; 3],
+        rest: [MetalBinding<'a>; 4],
+    ) -> MetalDispatch<'a> {
+        let blocks = 128 / DELTA_LANE_COLUMNS;
+        let mut bindings: Vec<MetalBinding<'a>> = rows.into_iter().chain(rest).collect();
+        bindings.push(MetalBinding::Inline(words(&[
+            shape.tokens(),
+            shape.key_heads(),
+            shape.value_heads(),
+            shape.width(),
+            shape.query_scale().to_bits(),
+            blocks as u32,
+            u32::from(shape.order() == ValueHeadOrder::Grouped),
+        ])));
+        MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [shape.value_heads() as usize, blocks, 1],
+            [DELTA_LANE_COLUMNS * DELTA_LANES, 1, 1],
         )
     }
 
-    /// **The width-128 half-state delta rule with its rows' parts on SIMD groups** (`gated_delta_w128_h16_parts`, a
-    /// threadgroup a head's 32-column block): the bytes of [`Self::gated_delta_blocks`] at any cut. Refused for another
-    /// width or a `f32` state.
+    /// **The width-128 delta rule with a column's parts on SIMD groups** (`gated_delta_w128_h16_parts` or
+    /// `gated_delta_w128_f32_parts` by the state, a threadgroup a head's 32-column block): the bytes of
+    /// [`Self::gated_delta_lanes`]. Refused for another width.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gated_delta_parts<'a>(
         &'a self,
@@ -6808,24 +7149,33 @@ impl KernelSet {
         state: impl KernelOutput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        if shape.width() != 128 || !self.state_is_half(128) {
+        if shape.width() != 128 {
             return Err(MetalError::InvalidShape {
-                kernel: "gated_delta_w128_h16_parts",
+                kernel: "gated_delta_w128_f32_parts",
                 reason: format!(
-                    "width {} or a state that is not half (the parts kernel is the width-128 half state's)",
+                    "width {} (the parts kernels are the width-128 state's)",
                     shape.width()
                 ),
             });
         }
+        let half = self.state_is_half(128);
         at_least("mixed", mixed.byte_len(), shape.mixed_bytes())?;
         at_least("alpha", alpha.byte_len(), shape.gate_bytes())?;
         at_least("beta", beta.byte_len(), shape.gate_bytes())?;
         at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
         at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
-        at_least("state", state.byte_len(), shape.state_bytes() / 2)?;
+        at_least(
+            "state",
+            state.byte_len(),
+            shape.state_bytes() / if half { 2 } else { 1 },
+        )?;
         at_least("output", output.byte_len(), shape.output_bytes())?;
-        let pipeline = &self.gated_delta_w128_h16_parts;
-        let threads = fixed_threads(pipeline, DELTA_SPLIT * SIMD_WIDTH)?;
+        let pipeline = if half {
+            &self.gated_delta_w128_h16_parts
+        } else {
+            &self.gated_delta_w128_f32_parts
+        };
+        let threads = fixed_threads(pipeline, DELTA_LANES * SIMD_WIDTH)?;
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -6842,76 +7192,12 @@ impl KernelSet {
                     shape.value_heads(),
                     shape.width(),
                     shape.query_scale().to_bits(),
-                    // the head's 32-column blocks, the grid's second dimension (the kernel cuts its columns by it)
+                    // the head's 32-column blocks, the grid's second dimension
                     (128 / SIMD_WIDTH) as u32,
                     u32::from(shape.order() == ValueHeadOrder::Grouped),
                 ])),
             ],
             [shape.value_heads() as usize, 128 / SIMD_WIDTH, 1],
-            [threads, 1, 1],
-        ))
-    }
-
-    /// [`Self::gated_delta_f32`] with the threadgroups a head's columns are cut over named (a divisor of 16 for the
-    /// width-128 kernels, half or `f32` state, one for every other): the columns' sums are independent, so the cut moves no bit.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gated_delta_blocks<'a>(
-        &'a self,
-        shape: DeltaShape,
-        blocks: usize,
-        mixed: impl KernelInput<'a>,
-        alpha: impl KernelInput<'a>,
-        beta: impl KernelInput<'a>,
-        dt_bias: impl KernelInput<'a>,
-        decay_scale: impl KernelInput<'a>,
-        state: impl KernelOutput<'a>,
-        output: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        at_least("mixed", mixed.byte_len(), shape.mixed_bytes())?;
-        at_least("alpha", alpha.byte_len(), shape.gate_bytes())?;
-        at_least("beta", beta.byte_len(), shape.gate_bytes())?;
-        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
-        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
-        let half_state = self.state_is_half(shape.width());
-        at_least(
-            "state",
-            state.byte_len(),
-            shape.state_bytes() / if half_state { 2 } else { 1 },
-        )?;
-        at_least("output", output.byte_len(), shape.output_bytes())?;
-        let pipeline = if shape.width() != 128 {
-            &self.gated_delta_f32
-        } else if half_state {
-            &self.gated_delta_w128_h16
-        } else {
-            &self.gated_delta_w128_f32
-        };
-        let blocks = if shape.width() == 128 { blocks } else { 1 };
-        let threads = fixed_threads(
-            pipeline,
-            (shape.width() as usize * DELTA_SPLIT / blocks).next_multiple_of(SIMD_WIDTH),
-        )?;
-        Ok(MetalDispatch::checked(
-            pipeline,
-            vec![
-                mixed.bind(),
-                alpha.bind(),
-                beta.bind(),
-                dt_bias.bind(),
-                decay_scale.bind(),
-                state.bind(),
-                output.bind(),
-                MetalBinding::Inline(words(&[
-                    shape.tokens(),
-                    shape.key_heads(),
-                    shape.value_heads(),
-                    shape.width(),
-                    shape.query_scale().to_bits(),
-                    blocks as u32,
-                    u32::from(shape.order() == ValueHeadOrder::Grouped),
-                ])),
-            ],
-            [shape.value_heads() as usize, blocks, 1],
             [threads, 1, 1],
         ))
     }
@@ -7374,15 +7660,15 @@ mod selected_list_tests {
         );
     }
 
-    /// **The most blocks a deep row's list holds** (`SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`): the shared rule's
-    /// budget and the open block, rounded up to a chunk's sixteen blocks. A mask that sets more writes its row NaN.
-    const SELECTED_LIST_BLOCKS: usize = 528;
+    /// **The most blocks a selected row's list holds** (`SELECTED_LIST_BLOCKS` of `kernels_mpp.metal`): the shared
+    /// rule's budget and the open block. A mask that sets more writes its row NaN.
+    const SELECTED_LIST_BLOCKS: usize = 513;
 
     /// **The shared rule never selects more blocks than a deep row's list holds**: `tenta_schedule::qsa::select_words`
     /// over the last positions of windows that are and are not multiples of 64, up to the served 135,168, under scores
     /// random, all equal, ascending, descending and not numbers, and a score row longer than the complete blocks, sets
     /// at most the budget and the open block, none past the row's own; the kernel's list (`SELECTED_LIST_BLOCKS` of
-    /// `kernels_mpp.metal`) is that, rounded up to a chunk's sixteen blocks.
+    /// `kernels_mpp.metal`) is that.
     #[test]
     fn the_rule_never_selects_more_than_the_list_holds() {
         assert!(
@@ -7391,10 +7677,7 @@ mod selected_list_tests {
             )),
             "the kernel's list is SELECTED_LIST_BLOCKS"
         );
-        assert_eq!(
-            SELECTED_LIST_BLOCKS,
-            (qsa::BUDGET_BLOCKS + 1).next_multiple_of(16)
-        );
+        assert_eq!(SELECTED_LIST_BLOCKS, qsa::BUDGET_BLOCKS + 1);
         let mut windows: Vec<usize> = (1..=2_112).step_by(37).collect();
         windows.extend((2_048..=135_168).step_by(4_096));
         windows.extend((2_048..=135_168).step_by(4_099));

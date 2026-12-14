@@ -479,6 +479,9 @@ constant uint OPERAND_A32 = 1;
 constant uint OPERAND_B16 = 2;
 constant uint OPERAND_B32 = 3;
 constant uint OPERAND_C = 4;
+// A value operand of 32 keys (`split_attend`'s P V op, not transposed): its first coordinate the column, its second the
+// key, the elements of keys 16 .. 31 after those of keys 0 .. 15.
+constant uint OPERAND_V32 = 5;
 
 // Where the hand layout puts element `e` of an operand: (first coordinate, second coordinate).
 inline uint2 hand_place(uint kind, uint e, uint fm, uint fn) {
@@ -494,6 +497,8 @@ inline uint2 hand_place(uint kind, uint e, uint fm, uint fn) {
             return uint2(fn + j, 16 * top + fm + 8 * ri);
         case OPERAND_B32:
             return uint2(16 * (top >> 1) + fn + j, 16 * (top & 1) + fm + 8 * ri);
+        case OPERAND_V32:
+            return uint2(16 * (top & 1) + fn + j, 16 * (top >> 1) + fm + 8 * ri);
         default:
             return uint2(16 * top + fn + j, fm + 8 * ri);
     }
@@ -965,15 +970,6 @@ struct DeviceQuery {
 };
 inline half query_at(thread const DeviceQuery &q, uint step, uint e) {
     return q.rows[e >> 2][step * 16 + q.fn + (e & 3)];
-}
-// **A lane's query fragments read from the `float` rows at each op** (the deep selected walk's): each the rounding to
-// half `chunk_query` makes of the same float, so the same halves and the same scores, with no register holding them.
-struct DeviceQueryFloat {
-    device const float *rows[2];
-    uint fn;
-};
-inline half query_at(thread const DeviceQueryFloat &q, uint step, uint e) {
-    return half(q.rows[e >> 2][step * 16 + q.fn + (e & 3)]);
 }
 
 template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
@@ -2243,312 +2239,409 @@ CHUNK_INSTANCES("fp8_128", 1, 128)
 CHUNK_INSTANCES("fp8_256", 1, 256)
 
 // ---------------------------------------------------------------------------------------------
-// **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the output
-// gate, which `sigmoid_gate_f32` multiplies after). The mask is `stream_qsa_select_u32`'s, `mask_stride` words a row,
-// bit `b % 32` of word `b / 32` block `b` (positions `4b .. 4b + 3`). A row takes one of two walks by its position alone
-// (the host's `SELECTED_LIST_FROM`; a dispatch each), both the one function below, so a row's bits are a function of its own position,
-// its own mask and the cache, whatever rows share its dispatch, pass or piece.
+// **The prompt's attention of a QSA layer** (TF-P02-140; the oracle's `attend` before the output gate, which
+// `sigmoid_gate_f32` multiplies after), in oMLX's organisation (2026-12-13). The mask is `stream_qsa_select_u32`'s,
+// `mask_stride` words a row, bit `b % 32` of word `b / 32` block `b` (positions `4b .. 4b + 3`). A row takes one of two
+// kernels by its position alone (the host's `SELECTED_LIST_FROM`, `tenta_schedule::qsa::DENSE_LAST_POSITION + 1`; a
+// launch each over a run's rows):
 //
-// - **A deep row walks exactly its own blocks.** It builds the ascending list of the blocks its mask sets (the budget's
-//   512 and the open block at most) in threadgroup memory and walks those positions as one gapless sequence: walked
-//   position `v` is block `list[v / 4]`'s position `v % 4`, the open block's positions past the row cut by the walked
-//   length; a mask past the list's room writes the row NaN. The walk is `attention_prompt_rows`' over that sequence on the matrix units, chunks of 64 walked positions in
-//   ascending order, a SIMD group's sixteen fragment rows the query heads of one key head of the one row (rows past the
-//   group's heads repeat them and are not written). No other row shares its walk.
-// - **A shallow row walks the cache as it lies** (where its span is short, sixteen rows sharing a chunk's reads cost
-//   less than each row's list in a half-filled fragment): sixteen rows of one head a SIMD group over chunks of 64
-//   positions in ascending order, a position of a block the row's mask leaves out scoring `CHUNK_NEG` before the chunk's
-//   maximum and sum; a chunk none of the sixteen selects is skipped. A chunk a row selects nothing of, or past its own
-//   position, merges as nothing (its maximum `CHUNK_NEG`, its sum zero, its values zero products: keep and take leave
-//   the running state as it was), so the chunks a row merges are its own.
-// - **Both walks read the query's halves at each op** (`DeviceQueryFloat`, 2026-12-13), each the rounding to half of the
-//   same float `chunk_query` held in 64 registers a lane: the same scores, and the registers given to occupancy. At
-//   Qwen4-35B-A3B's shape (diagnostic, `selected_prompt_attention_walk_speed`, the output bits unchanged) 512 deep rows
-//   from 30,208 took 1,559 -> 1,399 us, 1,024 shallow rows from 3,072 3,278 -> 2,592 us. Tried on the deep walk and
-//   rejected, each with the same bits: the two sub-blocks' score ops issued side by side (1,643 against 1,560 us: an op's
-//   wait does not bound the walk; its ops run at about 39 % of the units' measured 64 TFLOPS, so feeding them does), a
-//   row on two SIMD groups each scoring one sub-block and
-//   accumulating half the columns (1,578 against 1,405), and the cache's table indexed by a shift (level). A deep row's
-//   fragment holds a key head's 8 query heads in 16 rows, as oMLX's does: its other 8 rows could only take another row's
-//   heads over the same walked positions, which two rows' own lists do not give.
+// - **A row that selects nothing** (it sees no more complete blocks than the budget, so the rule gives it every block it
+//   attends) **is plain causal attention** (`attention_prompt_causal_paged`, as oMLX runs MLX's steel NAX attention
+//   there, `attention_nax_dsplit` of mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h, MIT): a
+//   threadgroup is sixteen consecutive rows of one query head, two SIMD groups splitting the head, the cache walked from
+//   position 0 to the tile's last row, its mask not read. Steel's tile of 64 rows (four such pairs a threadgroup
+//   reading the same keys) took 1,280 us for the 2,051 rows of `selected_prompt_attention_walk_speed`, two pairs 1,086,
+//   one pair 1,045 (M5 Max, diagnostic, the same bits): the pairs share the cache's lines without a threadgroup.
+// - **A row that selects** walks exactly its own blocks (`attention_prompt_selected_paged`, oMLX's `qsa_nax.py`,
+//   omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py, Apache-2.0): a threadgroup is one
+//   row and one key head, its (up to sixteen) grouped query heads the rows of one fragment, two SIMD groups splitting
+//   the head; it builds the ascending list of the blocks its mask sets (the budget's 512 and the open block at most) in
+//   threadgroup memory and walks it eight blocks (32 keys) a step, the open block's positions past the row masked. A
+//   mask past the list's room writes the row NaN.
+//
+// **One step of both** (`split_attend`): each SIMD group scores its 128 dimensions of the 32 keys (four 16 x 32 x 32 ops,
+// a lane's eight dimensions of an op `2 fn .. 2 fn + 7` in query and key alike, the query's halves held in registers:
+// read again at each step as oMLX does, the selected walk took 2,328 against 2,162 us), the two groups add each other's
+// partial scores through threadgroup memory (a + b and b + a: the same bits on both), scale and mask them, and run an
+// online softmax in `f32` (the row maximum over the step, the probabilities `exp2(s - max)` and their sum in one fixed
+// order, the output rescaled only where a maximum moved). P V is two 16 x 32 x 32 ops a 32 dimensions over the step's
+// 32 keys, one of the probabilities rounded to half and one of their remainders `half(p - half(p))` (oMLX's `half2`: the
+// two sum to `p` within 2^-24). The probabilities in half alone (relative to the running maximum, 1,030 against 1,172 us
+// for the causal walk) answered the causal rows of `the_selected_prompt_attention_answers_the_oracle_...` with a worst
+// `|d|` of 2.42e-5 against the replaced walk's 2.23e-5, and both kernels are bound to be no less accurate than it was
+// (`WALK_BEFORE`); the unit's `f32` operands (steel's) truncate to tf32 and answered 4.2e-5. The output is divided
+// by the sum once at the end. The cache is the paged half pool, read through the block table. A row's bits are a function of its own position, its own mask and the cache: steps past a row's own
+// position (its tile's later rows) are masked whole and leave it as it was, exactly; a key read past the pass's last
+// written position reads that position instead (masked, but a probability of zero must not meet an unwritten value).
 // ---------------------------------------------------------------------------------------------
 constant uint SELECTED_BLOCK_POSITIONS = 4;
-constant uint SELECTED_CHUNK_BLOCKS = CHUNK_POSITIONS / SELECTED_BLOCK_POSITIONS;
-// A deep row's list: the budget's 512 blocks and the open one, rounded up to a chunk's sixteen blocks.
-constant uint SELECTED_LIST_BLOCKS = 528;
+// A selected row's list: the budget's 512 blocks and the open one.
+constant uint SELECTED_LIST_BLOCKS = 513;
+// The dimensions a SIMD group owns of a head of 256, and its 32-wide score ops.
+constant uint SPLIT_DIMS = 128;
+constant uint SPLIT_OPS = SPLIT_DIMS / 32;
+// The keys of a step: eight blocks of four.
+constant uint SPLIT_STEP_KEYS = 32;
 
-// The cache rows of a deep row's walked sequence: walked position `v` is the position `v % 4` of block `list[v / 4]`.
-struct SelectedCache {
-    device const uint *table;
-    uint block_positions;
+// **A fragment's query rows in registers**: element `8 h + 4 ri + j` of op `w` is dimension `32 w + 4 h + j` past the
+// lane's first (`dh * 128 + 2 fn`) of fragment row `fm + 8 ri`, the `float` rounded to half.
+struct SplitQuery {
+    half held[SPLIT_OPS][16];
+};
+inline SplitQuery split_query(device const float *const (&rows)[2]) {
+    SplitQuery query;
+    #pragma unroll
+    for (uint w = 0; w < SPLIT_OPS; ++w) {
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            const float4 low = *(device const float4 *)(rows[ri] + 32 * w);
+            const float4 high = *(device const float4 *)(rows[ri] + 32 * w + 4);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                query.held[w][4 * ri + j] = half(low[j]);
+                query.held[w][8 + 4 * ri + j] = half(high[j]);
+            }
+        }
+    }
+    return query;
+}
+
+// The element of the paged cache where position `position`'s row begins: blocks of `1 << shift` positions (the host
+// admits a power of two).
+inline ulong split_cache_row(device const uint *table, uint shift, uint row_elements, uint position) {
+    const uint row = (table[position >> shift] << shift) | (position & ((1u << shift) - 1u));
+    return ulong(row) * row_elements;
+}
+
+// **A selected row's steps**: its list of `count` blocks, eight a step. Key row `r` of a lane (key
+// `16 (r / 2) + fm + 8 (r % 2)` of the step) is slot `4 (r / 2) + fm / 4 + 2 (r % 2)` of the step's eight, position
+// `fm % 4` of its block; score column `16 f + fn + j` is slot `4 f + fn / 4`, position `j`.
+struct SelectedSteps {
     threadgroup const uint *list;
-    ulong row(uint walked) const {
-        const uint position = list[walked / SELECTED_BLOCK_POSITIONS] * SELECTED_BLOCK_POSITIONS
-                              + walked % SELECTED_BLOCK_POSITIONS;
-        return ulong(table[position / block_positions]) * block_positions + position % block_positions;
+    uint count;
+    uint position;
+    device const uint *table;
+    uint shift;
+    uint row_elements;
+    uint column;
+    uint fm;
+    uint fn;
+    void rows(uint step, thread ulong (&at)[4]) const {
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint slot = min(step * 8 + 4 * (r >> 1) + (fm >> 2) + 2 * (r & 1), count - 1);
+            const uint p = min(uint(list[slot]) * SELECTED_BLOCK_POSITIONS + (fm & 3), position);
+            at[r] = split_cache_row(table, shift, row_elements, p) + column;
+        }
+    }
+    void seen(uint step, thread bool (&ok)[16]) const {
+        #pragma unroll
+        for (uint f = 0; f < 2; ++f) {
+            const uint slot = step * 8 + 4 * f + (fn >> 2);
+            const uint first = uint(list[min(slot, count - 1)]) * SELECTED_BLOCK_POSITIONS;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const bool visible = slot < count && first + j <= position;
+                ok[8 * f + j] = visible;
+                ok[8 * f + 4 + j] = visible;
+            }
+        }
     }
 };
 
-// **The walk of a fragment's rows**: chunks of 64 of `rows`' positions from 0 to `limit` in ascending order, each
-// fragment row's scores masked past its `visible` and, under `Masked`, outside the blocks of its `row_mask`, merged into
-// its running maximum, sum and accumulation.
-template <uint D, bool Masked, typename Rows, typename Query = half[D / 16][8]>
-inline void selected_walk(thread const Query &q_frag, thread const Rows &rows, uint kv_head, uint limit,
-                          uint total_positions, thread const uint (&visible)[2],
-                          thread device const uint *const (&row_mask)[2], float scale2, uint fm, uint fn,
-                          Exchange exchange, thread float (&accumulated)[D / 32][16], thread float (&row_max)[2],
-                          thread float (&row_sum)[2]) {
-    const uint unbounded[2] = {0u, 0u};
-    for (uint chunk_first = 0; chunk_first < limit; chunk_first += CHUNK_POSITIONS) {
-        uint selected[2] = {0u, 0u};
-        if (Masked) {
-            const uint block = chunk_first / SELECTED_BLOCK_POSITIONS;
+// **A causal tile's steps**: the cache's positions from 0, 32 a step; key row `r` of a lane is position
+// `32 step + 16 (r / 2) + fm + 8 (r % 2)` (read at `last` past the pass's last written one), score column `16 f + fn + j`
+// position `32 step + 16 f + fn + j`, seen by fragment row `ri` up to its own position.
+struct CausalSteps {
+    uint position[2];
+    uint last;
+    device const uint *table;
+    uint shift;
+    uint row_elements;
+    uint column;
+    uint fm;
+    uint fn;
+    void rows(uint step, thread ulong (&at)[4]) const {
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint p = min(step * SPLIT_STEP_KEYS + 16 * (r >> 1) + fm + 8 * (r & 1), last);
+            at[r] = split_cache_row(table, shift, row_elements, p) + column;
+        }
+    }
+    void seen(uint step, thread bool (&ok)[16]) const {
+        #pragma unroll
+        for (uint f = 0; f < 2; ++f) {
             #pragma unroll
             for (uint ri = 0; ri < 2; ++ri) {
-                selected[ri] =
-                    (row_mask[ri][block / 32] >> (block % 32)) & ((1u << SELECTED_CHUNK_BLOCKS) - 1u);
-            }
-            if (!simd_any((selected[0] | selected[1]) != 0u)) {
-                continue;
-            }
-        }
-        float s[2][16];
-        #pragma unroll
-        for (uint sb = 0; sb < 2; ++sb) {
-            chunk_score_block<D, Rows, false, false, NoStage, false, Query>(
-                q_frag, rows, kv_head, chunk_first + 32 * sb, total_positions, unbounded, visible, scale2, fm, fn,
-                exchange, s[sb]);
-        }
-        if (Masked) {
-            // this lane's positions 32 sb + 16 nn + fn + j of the chunk lie in its block 8 sb + 4 nn + fn / 4
-            #pragma unroll
-            for (uint sb = 0; sb < 2; ++sb) {
                 #pragma unroll
-                for (uint nn = 0; nn < 2; ++nn) {
+                for (uint j = 0; j < 4; ++j) {
+                    ok[8 * f + 4 * ri + j] = step * SPLIT_STEP_KEYS + 16 * f + fn + j <= position[ri];
+                }
+            }
+        }
+    }
+};
+
+// One op's 32 dimensions of a fragment row's output over its sum, at `destination` (the lane's eight of them; element
+// `8 h + 4 ri + j` of `o` is dimension `4 h + j` of row `ri`).
+inline void split_store(thread const float (&o)[16], thread const float (&inverse)[2], thread const bool (&write)[2],
+                        device float *const (&destination)[2], uint w) {
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        if (write[ri]) {
+            *(device float4 *)(destination[ri] + 32 * w) =
+                float4(o[4 * ri], o[4 * ri + 1], o[4 * ri + 2], o[4 * ri + 3]) * inverse[ri];
+            *(device float4 *)(destination[ri] + 32 * w + 4) =
+                float4(o[8 + 4 * ri], o[8 + 4 * ri + 1], o[8 + 4 * ri + 2], o[8 + 4 * ri + 3]) * inverse[ri];
+        }
+    }
+}
+
+// **The walk of one SIMD group's half of a head** over `steps` steps of 32 keys (see the section's head): `keys` and
+// `values` the paged cache's halves, `Steps` where a step's key rows are and which scores a row sees, `mine` and `peer`
+// the two halves' score scratch (256 floats each). Writes the rows `write` names at `destination`.
+//
+// The output stays in the lane's registers and enters and leaves each P V op's destination around it (steel's
+// `NAXTile`s): a destination tensor held across the walk and rescaled only where a maximum moved (oMLX's) gave a row
+// twice its value in some launches and not in others (the 2,051 causal rows of `selected_prompt_attention_walk_speed`,
+// 2026-12-13), and rescaled at every step it was slower than this.
+template <typename Steps>
+inline void split_attend(thread const SplitQuery &query, device const half *keys, device const half *values, uint steps,
+                         thread const Steps &walk, float scale2, threadgroup float *mine,
+                         threadgroup const float *peer, Exchange exchange, uint lane, uint fm, uint fn,
+                         thread const bool (&write)[2], device float *const (&destination)[2]) {
+    constexpr auto score_descriptor = matmul2d_descriptor(
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<score_descriptor, execution_simdgroup> score_op;
+    constexpr auto value_descriptor = matmul2d_descriptor(
+        16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<value_descriptor, execution_simdgroup> value_op;
+    float o[SPLIT_OPS][16];
+    #pragma unroll
+    for (uint w = 0; w < SPLIT_OPS; ++w) {
+        #pragma unroll
+        for (uint i = 0; i < 16; ++i) {
+            o[w][i] = 0.0f;
+        }
+    }
+    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
+    float row_sum[2] = {0.0f, 0.0f};
+    // a step's key rows found a step ahead (oMLX's `fetch`): the list and the table read before the keys wait on them
+    ulong ahead[4];
+    walk.rows(0, ahead);
+    for (uint step = 0; step < steps; ++step) {
+        ulong at[4];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            at[r] = ahead[r];
+        }
+        if (step + 1 < steps) {
+            walk.rows(step + 1, ahead);
+        }
+        // S = Q K^T over this half: one 16 x 32 x 32 op each 32 dimensions
+        float s[16];
+        {
+            auto qa = score_op.get_left_input_cooperative_tensor<half, half, float>();
+            auto kb = score_op.get_right_input_cooperative_tensor<half, half, float>();
+            auto sc = score_op.get_destination_cooperative_tensor<decltype(qa), decltype(kb), float>();
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                sc[i] = 0.0f;
+            }
+            #pragma unroll
+            for (uint w = 0; w < SPLIT_OPS; ++w) {
+                half q_hand[16];
+                #pragma unroll
+                for (uint e = 0; e < 16; ++e) {
+                    q_hand[e] = query.held[w][e];
+                }
+                half k_hand[32];
+                #pragma unroll
+                for (uint r = 0; r < 4; ++r) {
+                    const vec<half, 8> k = *(device const vec<half, 8> *)(keys + at[r] + 32 * w);
                     #pragma unroll
-                    for (uint ri = 0; ri < 2; ++ri) {
-                        const bool taken = ((selected[ri] >> (8 * sb + 4 * nn + fn / 4)) & 1u) != 0u;
+                    for (uint j = 0; j < 4; ++j) {
+                        k_hand[8 * (r >> 1) + 4 * (r & 1) + j] = k[j];
+                        k_hand[16 + 8 * (r >> 1) + 4 * (r & 1) + j] = k[4 + j];
+                    }
+                }
+                operand_in<OPERAND_A32>(qa, q_hand, exchange, fm, fn);
+                operand_in<OPERAND_B32>(kb, k_hand, exchange, fm, fn);
+                score_op.run(qa, kb, sc);
+            }
+            result_out(sc, s, exchange, fm, fn);
+        }
+        // the other half's partial scores, eight a lane at a time (oMLX's)
+        #pragma unroll
+        for (uint g = 0; g < 2; ++g) {
+            *(threadgroup float4 *)(mine + lane * 8) = float4(s[8 * g], s[8 * g + 1], s[8 * g + 2], s[8 * g + 3]);
+            *(threadgroup float4 *)(mine + lane * 8 + 4) =
+                float4(s[8 * g + 4], s[8 * g + 5], s[8 * g + 6], s[8 * g + 7]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float4 low = *(threadgroup const float4 *)(peer + lane * 8);
+            const float4 high = *(threadgroup const float4 *)(peer + lane * 8 + 4);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                s[8 * g + j] += low[j];
+                s[8 * g + 4 + j] += high[j];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        bool ok[16];
+        walk.seen(step, ok);
+        #pragma unroll
+        for (uint e = 0; e < 16; ++e) {
+            s[e] = ok[e] ? s[e] * scale2 : CHUNK_NEG;
+        }
+        // the online softmax of fragment rows fm (ri 0) and fm + 8 (ri 1): element 8 f + 4 ri + j
+        float factor[2];
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            float m = CHUNK_NEG;
+            #pragma unroll
+            for (uint f = 0; f < 2; ++f) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    m = max(m, s[8 * f + 4 * ri + j]);
+                }
+            }
+            m = max(m, simd_shuffle_xor(m, ushort(1)));
+            m = max(m, simd_shuffle_xor(m, ushort(8)));
+            const float next = max(row_max[ri], m);
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint f = 0; f < 2; ++f) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const float p = exp2(s[8 * f + 4 * ri + j] - next);
+                    s[8 * f + 4 * ri + j] = p;
+                    sum += p;
+                }
+            }
+            sum += simd_shuffle_xor(sum, ushort(1));
+            sum += simd_shuffle_xor(sum, ushort(8));
+            factor[ri] = exp2(row_max[ri] - next);
+            row_max[ri] = next;
+            row_sum[ri] = fma(row_sum[ri], factor[ri], sum);
+        }
+        // the output rescaled where a row's maximum moved (a factor of one is no change)
+        if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
+            #pragma unroll
+            for (uint w = 0; w < SPLIT_OPS; ++w) {
+                #pragma unroll
+                for (uint e = 0; e < 16; ++e) {
+                    o[w][e] *= factor[(e >> 2) & 1];
+                }
+            }
+        }
+        // O += P V: the step's 32 keys' probabilities in half, then their remainders, one op each a 32 dimensions
+        // over the same value rows
+        {
+            auto pa = value_op.get_left_input_cooperative_tensor<half, half, float>();
+            auto pl = value_op.get_left_input_cooperative_tensor<half, half, float>();
+            half p_hand[16];
+            half p_low[16];
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                p_hand[i] = half(s[i]);
+                p_low[i] = half(s[i] - float(p_hand[i]));
+            }
+            operand_in<OPERAND_A32>(pa, p_hand, exchange, fm, fn);
+            operand_in<OPERAND_A32>(pl, p_low, exchange, fm, fn);
+            #pragma unroll
+            for (uint w = 0; w < SPLIT_OPS; ++w) {
+                auto vb = value_op.get_right_input_cooperative_tensor<half, half, float>();
+                auto oc = value_op.get_destination_cooperative_tensor<decltype(pa), decltype(vb), float>();
+                vec<half, 8> v[4];
+                #pragma unroll
+                for (uint r = 0; r < 4; ++r) {
+                    v[r] = *(device const vec<half, 8> *)(values + at[r] + 32 * w);
+                }
+                half v_hand[32];
+                #pragma unroll
+                for (uint kh = 0; kh < 2; ++kh) {
+                    #pragma unroll
+                    for (uint nn = 0; nn < 2; ++nn) {
                         #pragma unroll
                         for (uint j = 0; j < 4; ++j) {
-                            const uint e = nn * 8 + ri * 4 + j;
-                            s[sb][e] = taken ? s[sb][e] : CHUNK_NEG;
+                            v_hand[8 * (2 * kh + nn) + j] = v[2 * kh][4 * nn + j];
+                            v_hand[8 * (2 * kh + nn) + 4 + j] = v[2 * kh + 1][4 * nn + j];
                         }
                     }
                 }
-            }
-        }
-        half p[2][16];
-        float m[2];
-        float l[2];
-        chunk_probabilities(s, p, m, l);
-        float keep[2];
-        float take[2];
-        #pragma unroll
-        for (uint ri = 0; ri < 2; ++ri) {
-            merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
-        }
-        typename Rows::ValueRef value_refs[2][2][2];
-        chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
-        #pragma unroll
-        for (uint c = 0; c < D / 32; ++c) {
-            float o[16];
-            chunk_values_at<D>(p, value_refs, fm, fn, c, exchange, o);
-            #pragma unroll
-            for (uint nn = 0; nn < 2; ++nn) {
-                #pragma unroll
-                for (uint ri = 0; ri < 2; ++ri) {
-                    #pragma unroll
-                    for (uint j = 0; j < 4; ++j) {
-                        const uint e = nn * 8 + ri * 4 + j;
-                        accumulated[c][e] = fma(o[e], take[ri], accumulated[c][e] * keep[ri]);
-                    }
-                }
+                operand_in<OPERAND_V32>(vb, v_hand, exchange, fm, fn);
+                result_in(oc, o[w], exchange, fm, fn);
+                value_op.run(pa, vb, oc);
+                value_op.run(pl, vb, oc);
+                result_out(oc, o[w], exchange, fm, fn);
             }
         }
     }
-}
-
-// A fragment row's output: `accumulated` over its sum, at `destination`.
-template <uint D>
-inline void selected_write(thread const float (&accumulated)[D / 32][16], float row_sum, uint ri, uint fn,
-                           device float *destination) {
-    const float inverse = row_sum > 0.0f ? 1.0f / row_sum : 0.0f;
+    float inverse[2];
     #pragma unroll
-    for (uint c = 0; c < D / 32; ++c) {
-        #pragma unroll
-        for (uint nn = 0; nn < 2; ++nn) {
-            float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0], accumulated[c][nn * 8 + ri * 4 + 1],
-                              accumulated[c][nn * 8 + ri * 4 + 2], accumulated[c][nn * 8 + ri * 4 + 3]);
-            *(device float4 *)(destination + c * 32 + nn * 16 + fn) = v * inverse;
-        }
+    for (uint ri = 0; ri < 2; ++ri) {
+        inverse[ri] = row_sum[ri] > 0.0f ? 1.0f / row_sum[ri] : 0.0f;
+    }
+    #pragma unroll
+    for (uint w = 0; w < SPLIT_OPS; ++w) {
+        split_store(o[w], inverse, write, destination, w);
     }
 }
 
-// **Sixteen shallow rows** (`first_token ..` of the dispatch's, one query head): the cache walked as it lies, each row
-// to its own position under its own mask.
+// **The causal rows' launch**: `query_heads` times `ceil(tokens / 16)` threadgroups of two SIMD groups, sixteen rows of
+// one query head each, SIMD group `g` the head's half `g`.
 template <uint D>
-inline void attention_prompt_shallow_rows(device const float *query, device const uchar *keys,
-                                          device const uchar *values, device float *output, device const uint *table,
-                                          constant PagedAttentionParams &params, device const uint *mask,
-                                          uint mask_stride, uint head, uint first_token,
-                                          Exchange exchange, uint lane) {
+kernel void attention_prompt_causal_paged(device const float *query [[buffer(0)]],
+                                          device const uchar *keys [[buffer(1)]],
+                                          device const uchar *values [[buffer(2)]],
+                                          device float *output [[buffer(3)]],
+                                          device const uint *table [[buffer(4)]],
+                                          constant PagedAttentionParams &params [[buffer(5)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    static_assert(D == 2 * SPLIT_DIMS, "two SIMD groups split a head of 256");
+    EXCHANGE_DECLARE(2)
+    threadgroup float scores[2][8 * 32];
+    const uint dh = simd_group;
     const uint qid = lane >> 2;
     const uint fm = (qid & 4) | ((lane >> 1) & 3);
     const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint head = group.x;
     const uint query_heads = params.query_heads;
     const uint kv_head = head / (query_heads / params.kv_heads);
-    auto rows = PagedRows<0>::make(keys, values, table, params.block_positions, params.kv_heads, D);
-    uint row_token[2];
-    uint visible[2];
-    device const float *row_pointer[2];
-    device const uint *row_mask[2];
+    const uint tile_first = group.y * 16;
+    const uint tile_last = min(tile_first + 16, params.tokens) - 1;
+    const uint column = kv_head * D + dh * SPLIT_DIMS + 2 * fn;
+    CausalSteps walk;
+    walk.last = params.history + params.tokens - 1;
+    walk.table = table;
+    walk.shift = ctz(params.block_positions);
+    walk.row_elements = params.kv_heads * D;
+    walk.column = column;
+    walk.fm = fm;
+    walk.fn = fn;
+    device const float *query_rows[2];
+    bool write[2];
+    device float *destination[2];
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
-        row_token[ri] = first_token + fm + 8 * ri;
-        const uint clamped = min(row_token[ri], params.tokens - 1);
-        visible[ri] = params.history + row_token[ri] + 1;
-        row_pointer[ri] = query + (ulong(clamped) * query_heads + head) * D;
-        row_mask[ri] = mask + ulong(clamped) * mask_stride;
+        const uint token = tile_first + fm + 8 * ri;
+        const uint clamped = min(token, params.tokens - 1);
+        walk.position[ri] = params.history + clamped;
+        write[ri] = token < params.tokens;
+        query_rows[ri] = query + (ulong(clamped) * query_heads + head) * D + dh * SPLIT_DIMS + 2 * fn;
+        destination[ri] = output + (ulong(clamped) * query_heads + head) * D + dh * SPLIT_DIMS + 2 * fn;
     }
-    const DeviceQueryFloat q_frag{{row_pointer[0], row_pointer[1]}, fn};
-    float accumulated[D / 32][16];
-    #pragma unroll
-    for (uint c = 0; c < D / 32; ++c) {
-        #pragma unroll
-        for (uint e = 0; e < 16; ++e) {
-            accumulated[c][e] = 0.0f;
-        }
-    }
-    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
-    float row_sum[2] = {0.0f, 0.0f};
-    const uint limit = params.history + min(first_token + 16, params.tokens);
-    selected_walk<D, true, decltype(rows), DeviceQueryFloat>(q_frag, rows, kv_head, limit,
-                                                              params.history + params.tokens, visible, row_mask,
-                                                              params.scale * 1.44269504089f, fm, fn, exchange,
-                                                              accumulated, row_max, row_sum);
-    #pragma unroll
-    for (uint ri = 0; ri < 2; ++ri) {
-        if (row_token[ri] < params.tokens) {
-            selected_write<D>(accumulated, row_sum[ri], ri, fn,
-                              output + (ulong(row_token[ri]) * query_heads + head) * D);
-        }
-    }
+    const SplitQuery held = split_query(query_rows);
+    const uint steps = (params.history + tile_last) / SPLIT_STEP_KEYS + 1;
+    split_attend(held, (device const half *)keys, (device const half *)values, steps, walk,
+                        params.scale * 1.44269504089f, scores[dh], scores[1 - dh],
+                 EXCHANGE_FOR(simd_group), lane, fm, fn, write, destination);
 }
 
-// **One deep row's heads of one key head**: the row's list of selected blocks into `list`, then its walk.
-template <uint D>
-inline void attention_prompt_selected_row(device const float *query, device const uchar *keys,
-                                          device const uchar *values, device float *output, device const uint *table,
-                                          constant PagedAttentionParams &params, device const uint *mask,
-                                          uint mask_stride, uint kv_head, uint token, threadgroup uint *list,
-                                          Exchange exchange, uint lane) {
-    const uint qid = lane >> 2;
-    const uint fm = (qid & 4) | ((lane >> 1) & 3);
-    const uint fn = ((qid & 2) | (lane & 1)) * 4;
-    const uint query_heads = params.query_heads;
-    const uint group = query_heads / params.kv_heads;
-    const uint position = params.history + token;
-    // The list: each lane a word of 32 blocks, its set bits in ascending order after the lanes and words before it.
-    const uint attended = position / SELECTED_BLOCK_POSITIONS + 1;
-    const uint words = (attended + 31) / 32;
-    device const uint *row_mask = mask + ulong(token) * mask_stride;
-    uint count = 0;
-    for (uint first_word = 0; first_word < words; first_word += 32) {
-        const uint w = first_word + lane;
-        uint word = w < words ? row_mask[w] : 0u;
-        if (w + 1 == words && attended % 32 != 0) {
-            word &= (1u << (attended % 32)) - 1u;
-        }
-        const uint set = popcount(word);
-        uint at = count + simd_prefix_exclusive_sum(set);
-        while (word != 0u) {
-            if (at < SELECTED_LIST_BLOCKS) {
-                list[at] = w * 32 + ctz(word);
-            }
-            ++at;
-            word &= word - 1u;
-        }
-        count += simd_sum(set);
-    }
-    if (count > SELECTED_LIST_BLOCKS) {
-        // A list the shared rule never makes (its budget and the open block are 513): the row's heads are written NaN,
-        // so the host's no-number rule names the row, never a walk cut short.
-        for (uint h = 0; h < group; ++h) {
-            device float *poisoned = output + (ulong(token) * query_heads + kv_head * group + h) * D;
-            for (uint e = lane; e < D; e += 32) {
-                poisoned[e] = NAN;
-            }
-        }
-        return;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    // The walked length: every listed block whole but the last, cut at the row's own position.
-    uint walked = 0;
-    if (count > 0) {
-        const uint last = list[count - 1];
-        walked = SELECTED_BLOCK_POSITIONS * (count - 1)
-                 + min(SELECTED_BLOCK_POSITIONS, position + 1 - SELECTED_BLOCK_POSITIONS * last);
-    }
-    const ElementRows<half, SelectedCache> rows{(device const half *)keys, (device const half *)values,
-                                                SelectedCache{table, params.block_positions, list},
-                                                ulong(params.kv_heads) * D, D};
-    uint head[2];
-    device const float *row_pointer[2];
-    #pragma unroll
-    for (uint ri = 0; ri < 2; ++ri) {
-        head[ri] = kv_head * group + (fm + 8 * ri) % group;
-        row_pointer[ri] = query + (ulong(token) * query_heads + head[ri]) * D;
-    }
-    // the query's halves read at each op, not held: 1,560 -> 1,405 us at 512 deep rows from 30,208 (diagnostic,
-    // `selected_prompt_attention_deep_walk_speed`, the same output bits)
-    const DeviceQueryFloat q_frag{{row_pointer[0], row_pointer[1]}, fn};
-    float accumulated[D / 32][16];
-    #pragma unroll
-    for (uint c = 0; c < D / 32; ++c) {
-        #pragma unroll
-        for (uint e = 0; e < 16; ++e) {
-            accumulated[c][e] = 0.0f;
-        }
-    }
-    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
-    float row_sum[2] = {0.0f, 0.0f};
-    const uint visible[2] = {walked, walked};
-    device const uint *const no_mask[2] = {nullptr, nullptr};
-    selected_walk<D, false, decltype(rows), DeviceQueryFloat>(q_frag, rows, kv_head, walked, max(walked, 1u),
-                                                               visible, no_mask, params.scale * 1.44269504089f, fm,
-                                                               fn, exchange, accumulated, row_max, row_sum);
-    #pragma unroll
-    for (uint ri = 0; ri < 2; ++ri) {
-        if (fm + 8 * ri < group) {
-            selected_write<D>(accumulated, row_sum[ri], ri, fn, output + (ulong(token) * query_heads + head[ri]) * D);
-        }
-    }
-}
-
-// **The shallow rows' dispatch** (`query_heads` times `ceil(tokens / 64)` threadgroups, sixteen rows of one head a SIMD
-// group) and **the deep rows'** (`kv_heads` times `ceil(tokens / 4)` threadgroups, one row a SIMD group, its list in the
-// threadgroup's memory): each over its own run of the prompt's rows, `mask_stride` the mask's words a row.
-template <uint D>
-kernel void attention_prompt_shallow_paged(device const float *query [[buffer(0)]],
-                                           device const uchar *keys [[buffer(1)]],
-                                           device const uchar *values [[buffer(2)]],
-                                           device float *output [[buffer(3)]],
-                                           device const uint *table [[buffer(4)]],
-                                           constant PagedAttentionParams &params [[buffer(5)]],
-                                           device const uint *mask [[buffer(6)]],
-                                           constant uint &mask_stride [[buffer(7)]],
-                                           uint2 group [[threadgroup_position_in_grid]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
-    const uint first_token = (group.y * NAX_SIMD_GROUPS + simd_group) * 16;
-    if (first_token >= params.tokens) {
-        return;
-    }
-    attention_prompt_shallow_rows<D>(query, keys, values, output, table, params, mask, mask_stride, group.x,
-                                     first_token, EXCHANGE_FOR(simd_group), lane);
-}
-
+// **The selected rows' launch**: `kv_heads` times `tokens` threadgroups of two SIMD groups, one row and one key head
+// each, `mask_stride` the mask's words a row.
 template <uint D>
 kernel void attention_prompt_selected_paged(device const float *query [[buffer(0)]],
                                             device const uchar *keys [[buffer(1)]],
@@ -2561,26 +2654,93 @@ kernel void attention_prompt_selected_paged(device const float *query [[buffer(0
                                             uint2 group [[threadgroup_position_in_grid]],
                                             uint lane [[thread_index_in_simdgroup]],
                                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
-    threadgroup uint lists[NAX_SIMD_GROUPS][SELECTED_LIST_BLOCKS];
-    const uint token = group.y * NAX_SIMD_GROUPS + simd_group;
-    if (token >= params.tokens) {
+    static_assert(D == 2 * SPLIT_DIMS, "two SIMD groups split a head of 256");
+    EXCHANGE_DECLARE(2)
+    threadgroup uint list[SELECTED_LIST_BLOCKS];
+    threadgroup uint listed;
+    threadgroup float scores[2][16 * 32];
+    const uint kv_head = group.x;
+    const uint token = group.y;
+    const uint dh = simd_group;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint query_heads = params.query_heads;
+    const uint heads = query_heads / params.kv_heads;
+    const uint position = params.history + token;
+    // the list (the first SIMD group's): each lane a word of 32 blocks, its set bits in ascending order after the lanes
+    // and words before it
+    if (dh == 0) {
+        const uint attended = position / SELECTED_BLOCK_POSITIONS + 1;
+        const uint words = (attended + 31) / 32;
+        device const uint *row_mask = mask + ulong(token) * mask_stride;
+        uint count = 0;
+        for (uint first_word = 0; first_word < words; first_word += 32) {
+            const uint w = first_word + lane;
+            uint word = w < words ? row_mask[w] : 0u;
+            if (w + 1 == words && attended % 32 != 0) {
+                word &= (1u << (attended % 32)) - 1u;
+            }
+            const uint set = popcount(word);
+            uint at = count + simd_prefix_exclusive_sum(set);
+            while (word != 0u) {
+                if (at < SELECTED_LIST_BLOCKS) {
+                    list[at] = w * 32 + ctz(word);
+                }
+                ++at;
+                word &= word - 1u;
+            }
+            count += simd_sum(set);
+        }
+        if (lane == 0) {
+            listed = count;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint count = listed;
+    if (count > SELECTED_LIST_BLOCKS) {
+        // a list the shared rule never makes (its budget and the open block are 513): the row's heads are written NaN,
+        // so the host's no-number rule names the row, never a walk cut short
+        for (uint h = 0; h < heads; ++h) {
+            device float *poisoned =
+                output + (ulong(token) * query_heads + kv_head * heads + h) * D + dh * SPLIT_DIMS + lane * 4;
+            *(device float4 *)poisoned = float4(NAN);
+        }
         return;
     }
-    attention_prompt_selected_row<D>(query, keys, values, output, table, params, mask, mask_stride, group.x, token,
-                                     lists[simd_group], EXCHANGE_FOR(simd_group), lane);
+    const uint column = kv_head * D + dh * SPLIT_DIMS + 2 * fn;
+    const SelectedSteps walk{list, max(count, 1u), position, table, ctz(params.block_positions), params.kv_heads * D,
+                             column, fm, fn};
+    device const float *query_rows[2];
+    bool write[2];
+    device float *destination[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        const uint head = kv_head * heads + (fm + 8 * ri) % heads;
+        write[ri] = fm + 8 * ri < heads;
+        query_rows[ri] = query + (ulong(token) * query_heads + head) * D + dh * SPLIT_DIMS + 2 * fn;
+        destination[ri] = output + (ulong(token) * query_heads + head) * D + dh * SPLIT_DIMS + 2 * fn;
+    }
+    const uint steps = (count + 7) / 8;
+    const SplitQuery held = split_query(query_rows);
+    split_attend(held, (device const half *)keys, (device const half *)values, steps, walk,
+                       params.scale * 1.44269504089f, scores[dh], scores[1 - dh], EXCHANGE_FOR(simd_group), lane, fm, fn,
+                 write, destination);
 }
 
-#define PROMPT_SELECTED_INSTANCE(name)                                                                     \
-    template [[host_name(#name "_f16_256")]] kernel void name<256>(                                       \
-        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],                  \
-        device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],                     \
-        device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]],      \
-        device const uint *mask [[buffer(6)]], constant uint &mask_stride [[buffer(7)]],                  \
-        uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],            \
-        uint simd_group [[simdgroup_index_in_threadgroup]]);
-PROMPT_SELECTED_INSTANCE(attention_prompt_shallow_paged)
-PROMPT_SELECTED_INSTANCE(attention_prompt_selected_paged)
+template [[host_name("attention_prompt_causal_paged_f16_256")]] kernel void attention_prompt_causal_paged<256>(
+    device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+    device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],
+    device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]);
+template [[host_name("attention_prompt_selected_paged_f16_256")]] kernel void attention_prompt_selected_paged<256>(
+    device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+    device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],
+    device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]],
+    device const uint *mask [[buffer(6)]], constant uint &mask_stride [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]);
 
 // ---------------------------------------------------------------------------------------------
 // **Gemma 4's attention** (ADR-0016 amendment of 2026-12-02, slice 7): the dense engine's chunk walk over a pool laid
@@ -4433,6 +4593,10 @@ struct NaxaLoader {
     const int header_bytes;
     const int step_bytes;
     static constant constexpr int shift = GROUP == 32 ? 5 : GROUP == 64 ? 6 : 7;
+    // the step's header, read whole at its first stage (`fetch_at` at `within` 0) and kept for its second: a pair is a
+    // word of a half header and two of an `f32` one
+    static constant constexpr int PAIRS = 128 / GROUP;
+    uint head[PAIRS == 1 ? 1 : 2 * PAIRS];
     uint run[BITS];
     float scale[2];
     float bias[2];
@@ -4442,13 +4606,61 @@ struct NaxaLoader {
           header_bytes(int(affine_header_bytes(GROUP, header_))), step_bytes(header_bytes + 16 * int(BITS)) {}
 
     void fetch(int k, int group_shift) thread {
-        device const uchar *step = weights + block_offset(row, k / 128, steps, step_bytes, group_shift);
-        const int within = k % 128;
-        _Pragma("clang loop unroll(full)")
-        for (int h = 0; h < 2; ++h) {
-            const float2 pair = affine_pair(step, uint((within + 32 * h + 8 * odd) >> shift), header);
-            scale[h] = pair.x;
-            bias[h] = pair.y;
+        fetch_at(weights + block_offset(row, k / 128, steps, step_bytes, group_shift), k % 128);
+    }
+
+    // The stage at `within` of the step at `step` (the row's step, wherever the caller found it). A step's stages are
+    // fetched in order, its first (`within` 0) before its second, so the header read at the first serves the second:
+    // one load of it a step, where a pair a stage half was two dependent loads a stage (6 % of Qwen4-35B-A3B's 8-bit
+    // prompt products, M5 Max, diagnostic).
+    void fetch_at(device const uchar *step, const int within) thread {
+        const uint kind = affine_header_of(header);
+        if (PAIRS == 1) {
+            // a group of 128 is the whole step: its pair, read at the first stage, is both halves' at the second too
+            if (within == 0) {
+                const float2 pair = affine_pair(step, 0u, header);
+                scale[0] = scale[1] = pair.x;
+                bias[0] = bias[1] = pair.y;
+            }
+        } else {
+            if (within == 0) {
+                if (kind == AFFINE_HEADER_F32) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int w = 0; w < 2 * PAIRS; w += 2) {
+                        const uint2 pair = ((device const uint2 *)step)[w / 2];
+                        head[w] = pair.x;
+                        head[w + 1] = pair.y;
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int w = 0; w < PAIRS; ++w) {
+                        head[w] = ((device const uint *)step)[w];
+                    }
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+                const int g = (within + 32 * h + 8 * odd) >> shift;
+                uint first = head[0];
+                uint second = kind == AFFINE_HEADER_F32 ? head[1] : 0u;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 1; i < PAIRS; ++i) {
+                    if (i == g) {
+                        first = kind == AFFINE_HEADER_F32 ? head[2 * i] : head[i];
+                        second = kind == AFFINE_HEADER_F32 ? head[2 * i + 1] : 0u;
+                    }
+                }
+                float2 pair;
+                if (kind == AFFINE_HEADER_F32) {
+                    pair = float2(as_type<float>(first), as_type<float>(second));
+                } else if (kind == AFFINE_HEADER_BF16) {
+                    pair = float2(as_type<float>(first << 16), as_type<float>(first & 0xffff0000u));
+                } else {
+                    pair = float2(as_type<half2>(first));
+                }
+                scale[h] = pair.x;
+                bias[h] = pair.y;
+            }
         }
         device const uint *at = (device const uint *)(step + header_bytes + (8 * odd + within / 16) * BITS);
         _Pragma("clang loop unroll(full)")
@@ -4459,6 +4671,30 @@ struct NaxaLoader {
 
     // Chunk j's eight weights at `16 j` of `destination` (the row's place, `8 odd` in).
     void store(threadgroup half *destination) const thread {
+        if (BITS == 8) {
+            // two codes of a word a half2 at once: a byte b under the exponent of 1024 is the half 1024 + b, exactly, so
+            // less 1024 it is `half(b)`, and each weight is `affine_weight`'s `fma(half(b), scale, bias)`
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const half2 s = half2(half(scale[j / 2]));
+                const half2 b = half2(half(bias[j / 2]));
+                half2 w[4];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; ++i) {
+                    const uint word = run[2 * j + i];
+                    // bytes 0 and 2, then 1 and 3
+                    const half2 even = as_type<half2>((word & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    const half2 odd = as_type<half2>(((word >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    const half2 we = fma(even, s, b);
+                    const half2 wo = fma(odd, s, b);
+                    w[2 * i] = half2(we.x, wo.x);
+                    w[2 * i + 1] = half2(we.y, wo.y);
+                }
+                *(threadgroup uint4 *)(destination + 16 * j) =
+                    uint4(as_type<uint>(w[0]), as_type<uint>(w[1]), as_type<uint>(w[2]), as_type<uint>(w[3]));
+            }
+            return;
+        }
         _Pragma("clang loop unroll(full)")
         for (int j = 0; j < 4; ++j) {
             const int from = j * BITS;
@@ -4652,7 +4888,13 @@ inline bool naxa_walk(device const uchar *weights,
             acc[j][e] = 0.0f;
         }
     }
-    loader.fetch(0, int(params.group_shift));
+    // every step of the loader's row lies a fixed stride past the one before (`block_offset`'s groups of rows)
+    device const uchar *row_steps =
+        weights + block_offset(loader.row, 0, steps, loader.step_bytes, params.group_shift);
+    const ulong step_stride =
+        block_offset(loader.row, 1, steps, loader.step_bytes, params.group_shift) -
+        block_offset(loader.row, 0, steps, loader.step_bytes, params.group_shift);
+    loader.fetch_at(row_steps, 0);
     naxa_stage(loader, own);
 #if MATRIX_HAND_LAYOUT
     if (busy) {
@@ -4683,9 +4925,16 @@ inline bool naxa_walk(device const uchar *weights,
             }
         }
         const bool more = stage + 1 < stages;
-        const int k_next = nb * 128 + nh * 64;
+        const int k_next = ONE ? k + 64 : nb * 128 + nh * 64;
         if (more) {
-            loader.fetch(k_next, int(params.group_shift));
+            // the next stage lies a fixed stride on, but a split walk over bfloat operands measured faster taking its
+            // address from `block_offset` (M5 Max, diagnostic, 2,048 rows: the shared expert's g128 gate 92.7 against
+            // 98.5 us and down 85.9 against 93.6; the same over half operands 2 to 3 % slower, so they keep the stride)
+            if (ONE || is_same<T, half>::value) {
+                loader.fetch_at(row_steps + ulong(k_next / 128) * step_stride, k_next % 128);
+            } else {
+                loader.fetch(k_next, int(params.group_shift));
+            }
         }
         if (busy) {
             threadgroup const T *tile_now = staged + (stage & 1) * NAXA_TILE;
@@ -5241,12 +5490,12 @@ struct ExpertPromptParams {
     uint header;
 };
 
+// The exact road's tile (`naxf_product`): runs of up to 64 sorted positions.
 constant uint NAXE_BM = 64;
 
-
-
-// **Tile `tile`'s run** (MLX's `schedule_row_tile`): its expert, its first sorted position and its positions; false past
-// the pass's last run. Every lane of a SIMD group answers the same.
+// **Tile `tile`'s run** (MLX's `schedule_row_tile`): its expert, its first sorted position and its positions, runs of up
+// to `BM` positions; false past the pass's last run. Every lane of a SIMD group answers the same.
+template <uint BM = NAXE_BM>
 inline bool naxe_run(device const uint *offsets, uint experts, uint tile, uint lane, thread uint &expert,
                      thread uint &first, thread uint &count) {
     uint before = 0;
@@ -5258,13 +5507,13 @@ inline bool naxe_run(device const uint *offsets, uint experts, uint tile, uint l
             start = offsets[g];
             end = offsets[g + 1];
         }
-        const uint runs = (end - start + NAXE_BM - 1) / NAXE_BM;
+        const uint runs = (end - start + BM - 1) / BM;
         const uint through = before + simd_prefix_inclusive_sum(runs);
         const uint owner = simd_sum(through <= tile ? 1u : 0u);
         if (owner < 32) {
             expert = e + owner;
-            first = simd_shuffle(start, owner) + (tile - simd_shuffle(through - runs, owner)) * NAXE_BM;
-            count = min(NAXE_BM, simd_shuffle(end, owner) - first);
+            first = simd_shuffle(start, owner) + (tile - simd_shuffle(through - runs, owner)) * BM;
+            count = min(BM, simd_shuffle(end, owner) - first);
             return true;
         }
         before = simd_shuffle(through, 31);
@@ -5302,94 +5551,117 @@ inline float naxe_swiglu(float g, float u) {
     return (g * (1.0f / (1.0f + exp(-g)))) * u;
 }
 
-template <typename T, typename I, uint BITS, uint GROUP, bool GATE_UP>
+// **The matrix-unit tile's geometry** (series item (d), 2026-12-13): MLX's `gather_qmm` tile of oMLX's
+// `m5_gather_qmm_nax.py` (Apache-2.0; its `Geo`, `pair_row`, `tile_of` and `gather_db`, over MLX's `BaseNAXFrag`, MIT, the
+// notice quoted at `nax_affine_gemm_t`): `BM` sorted positions by 64 staged weight rows a threadgroup, `BM / (16 RF)` row
+// SIMD groups by `WN` column SIMD groups (`2 BM WN / RF` threads), SIMD group `g` holding positions `16 RF (g / WN)` to
+// `+ 16 RF - 1` by the staged rows `(64 / WN) (g % WN)` to `+ 64 / WN - 1`: `RF` 16-row fragments of positions, each the
+// destination of one 16 x 32 x 16 operation a 32 staged rows. The engine's tile (`ExpertTile::MATRIX` on the host) is 64
+// positions by four SIMD groups of one fragment over all 64 staged rows, laid tile-on-x (`naxe_place`); MLX's 2 x 2 SIMD
+// groups of 32 by 32 and oMLX's heights of 96 and 128 measured slower on the M5 Max and stay test-only
+// (`NAXE_TILE_TUNING`). The weights are staged 64 k at a time in two buffers by the first 128
+// threads (`NaxaLoader`, a staged row's even or odd chunks a thread, as every 64-row tile stages them), the next stage's
+// codes read before this stage's operations, one barrier a stage; the activations are read where they lie, as
+// `gather_db` reads them; a fragment of no position runs no operation. A gate and up tile stages its 16-row blocks
+// alternating the gate's and the up's rows of the same 16 activated columns (`pair_row`), so the two halves of one
+// operation hold the gate and the up of 16 columns in the same lanes. Each output is the one accumulator of every
+// 16 x 32 x 16 operation in increasing k over its own position's row and its own weight row, the operations every 64-row
+// tile ran: neither the height nor the layout moves a bit (`the_prompt_expert_tiles_answer_one_word_at_every_height`).
+template <typename T, typename I, uint BITS, uint GROUP, bool GATE_UP, uint BM, uint RF, uint WN, typename O>
 inline void naxe_product(threadgroup T *staged, device const uchar *first_planes, device const uchar *second_planes,
                          thread const NaxeRows<GATE_UP, T, I> &rows, uint expert, uint first, uint count,
-                         device T *activated, device float *outputs, constant ExpertPromptParams &params,
-                         uint2 tile, uint thread_index, uint simd_gid, uint lane) {
+                         device T *activated, device O *outputs, constant ExpertPromptParams &params,
+                         uint column_tile, uint thread_index, uint simd_gid, uint lane) {
+    static_assert(BM % 32 == 0 && BM >= 64 && BM <= 128 && (RF == 1 || RF == 2) && (WN == 1 || WN == 2) &&
+                      BM % (16 * RF) == 0 && BM * WN / RF >= 64,
+                  "a tile of 64 to 128 positions, one or two fragments by one or two column groups, 128 loaders");
+    // the 32-row operations a SIMD group runs on each fragment
+    constexpr int NP = 2 / int(WN);
     const int columns = int(params.columns);
     const int out_rows = int(params.rows);
     const int steps = columns / 128;
-    const int first_row = int(tile.x) * (GATE_UP ? 32 : 64);
+    const int first_row = int(column_tile) * (GATE_UP ? 32 : 64);
     const int tile_tokens = int(count);
-    const int sm = 16 * int(simd_gid);
-    const bool busy = sm < tile_tokens;
-    const int r = int(thread_index / 2);
+    const int sm = 16 * int(RF) * (int(simd_gid) / int(WN));
+    const int wn = int(simd_gid) % int(WN);
+    // the fragments of positions: the first where the SIMD group holds any, the second where it holds more than 16
+    const bool live0 = sm < tile_tokens;
+    const bool live1 = RF > 1 && sm + 16 < tile_tokens;
+    const bool loads = thread_index < 128;
+    const int r = int(thread_index / 2) % 64;
     device const uchar *plane = first_planes + ulong(expert) * params.plane_bytes;
     int plane_row = first_row + r;
     if (GATE_UP) {
-        plane = r < 32 ? plane : second_planes + ulong(expert) * params.second_plane_bytes;
-        plane_row = first_row + r % 32;
+        // `pair_row`: blocks 0 and 2 the gate's columns 0-15 and 16-31, blocks 1 and 3 the up's
+        if (((r >> 4) & 1) != 0) {
+            plane = second_planes + ulong(expert) * params.second_plane_bytes;
+        }
+        plane_row = first_row + ((r >> 5) << 4) + (r & 15);
     }
     NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, int(thread_index % 2), steps, params.header);
     threadgroup T *own = staged + r * NAXA_LD + 8 * (thread_index % 2);
 #if MATRIX_HAND_LAYOUT
     const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
     const int fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
-    const ulong x0 = rows.row(uint(min(sm + fm, tile_tokens - 1))) + ulong(fn);
-    const ulong x1 = rows.row(uint(min(sm + fm + 8, tile_tokens - 1))) + ulong(fn);
-    vec<T, 4> a_now[4][2];
-    vec<T, 4> a_next[4][2];
+    // fragment i's rows fm and fm + 8 of the lane
+    ulong x[RF][2];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < int(RF); ++i) {
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < 2; ++h) {
+            x[i][h] = rows.row(uint(min(sm + 16 * i + fm + 8 * h, tile_tokens - 1))) + ulong(fn);
+        }
+    }
 #else
     const NaxaMap map = naxa_map();
-    ulong a_rows[8];
+    ulong a_rows[RF][8];
     _Pragma("clang loop unroll(full)")
-    for (int e = 0; e < 8; ++e) {
-        a_rows[e] = rows.row(uint(min(sm + int(map.a_row[e]), tile_tokens - 1)));
-    }
-#endif
-    float acc[4][8];
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 4; ++j) {
+    for (int i = 0; i < int(RF); ++i) {
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 8; ++e) {
-            acc[j][e] = 0.0f;
+            a_rows[i][e] = rows.row(uint(min(sm + 16 * i + int(map.a_row[e]), tile_tokens - 1)));
+        }
+    }
+#endif
+    // acc[i][p][f]: fragment i, operation p, half f
+    float acc[RF][NP][2][8];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < int(RF); ++i) {
+        _Pragma("clang loop unroll(full)")
+        for (int p = 0; p < NP; ++p) {
+            _Pragma("clang loop unroll(full)")
+            for (int f = 0; f < 2; ++f) {
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < 8; ++e) {
+                    acc[i][p][f][e] = 0.0f;
+                }
+            }
         }
     }
     const int shift = int(params.shift);
-    loader.fetch(0, shift);
-    naxe_store<T>(loader, own);
-#if MATRIX_HAND_LAYOUT
-    if (busy) {
-        _Pragma("clang loop unroll(full)")
-        for (int s = 0; s < 4; ++s) {
-            a_now[s][0] = rows.four(x0 + 16 * s);
-            a_now[s][1] = rows.four(x1 + 16 * s);
-        }
+    if (loads) {
+        loader.fetch(0, shift);
+        naxe_store<T>(loader, own);
     }
-#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int stages = 2 * steps;
     for (int stage = 0; stage < stages; ++stage) {
         const bool more = stage + 1 < stages;
         const int k = 64 * stage;
-        const int k_next = more ? k + 64 : k;
-        if (more) {
-            loader.fetch(k_next, shift);
+        if (more && loads) {
+            loader.fetch(k + 64, shift);
         }
-        if (busy) {
-            threadgroup const T *tile_now = staged + (stage & 1) * NAXA_TILE;
-#if MATRIX_HAND_LAYOUT
+        if (live0) {
+            threadgroup const T *tile_now = staged + (stage & 1) * NAXA_TILE + (64 / int(WN)) * wn * NAXA_LD;
             _Pragma("clang loop unroll(full)")
             for (int s = 0; s < 4; ++s) {
-                a_next[s][0] = rows.four(x0 + ulong(k_next + 16 * s));
-                a_next[s][1] = rows.four(x1 + ulong(k_next + 16 * s));
-            }
-            threadgroup const T *ws = tile_now + fm * NAXA_LD + fn;
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < 4; ++s) {
-                T a[8];
                 _Pragma("clang loop unroll(full)")
-                for (int c = 0; c < 4; ++c) {
-                    a[c] = a_now[s][0][c];
-                    a[4 + c] = a_now[s][1][c];
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < 4; j += 2) {
-                    threadgroup const T *p0 = ws + (j * 16) * NAXA_LD + 16 * s;
-                    threadgroup const T *p1 = p0 + 16 * NAXA_LD;
+                for (int p = 0; p < NP; ++p) {
                     T b0[8];
                     T b1[8];
+#if MATRIX_HAND_LAYOUT
+                    threadgroup const T *p0 = tile_now + (32 * p + fm) * NAXA_LD + fn + 16 * s;
+                    threadgroup const T *p1 = p0 + 16 * NAXA_LD;
                     _Pragma("clang loop unroll(full)")
                     for (int q = 0; q < 2; ++q) {
                         const vec<T, 4> u0 = *(threadgroup const vec<T, 4> *)(p0 + q * 8 * NAXA_LD);
@@ -5400,41 +5672,450 @@ inline void naxe_product(threadgroup T *staged, device const uchar *first_planes
                             b1[4 * q + c] = u1[c];
                         }
                     }
-                    naxe_mma<T>(acc[j], acc[j + 1], a, b0, b1);
-                }
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < 4; ++s) {
-                a_now[s][0] = a_next[s][0];
-                a_now[s][1] = a_next[s][1];
-            }
 #else
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < 4; ++s) {
-                T a[8];
-                _Pragma("clang loop unroll(full)")
-                for (int e = 0; e < 8; ++e) {
-                    a[e] = map.a_valid[e] ? rows.one(a_rows[e] + ulong(k + 16 * s + map.a_k[e])) : T(0);
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < 4; j += 2) {
-                    T b0[8];
-                    T b1[8];
+                    threadgroup const T *pair = tile_now + 32 * p * NAXA_LD + 16 * s;
                     _Pragma("clang loop unroll(full)")
                     for (int e = 0; e < 8; ++e) {
-                        b0[e] = map.b_valid[e] ? tile_now[(j * 16 + map.b_row[e]) * NAXA_LD + 16 * s + map.b_k[e]]
-                                               : T(0);
-                        b1[e] = map.b_valid[8 + e]
-                            ? tile_now[(j * 16 + map.b_row[8 + e]) * NAXA_LD + 16 * s + map.b_k[8 + e]]
-                            : T(0);
+                        b0[e] = map.b_valid[e] ? pair[map.b_row[e] * NAXA_LD + map.b_k[e]] : T(0);
+                        b1[e] = map.b_valid[8 + e] ? pair[map.b_row[8 + e] * NAXA_LD + map.b_k[8 + e]] : T(0);
                     }
-                    naxe_mma<T>(acc[j], acc[j + 1], a, b0, b1);
+#endif
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < int(RF); ++i) {
+                        if (i == 0 || live1) {
+                            T a[8];
+#if MATRIX_HAND_LAYOUT
+                            // the fragment's activations read where they lie, as `gather_db` reads them
+                            const vec<T, 4> u0 = rows.four(x[i][0] + ulong(k + 16 * s));
+                            const vec<T, 4> u1 = rows.four(x[i][1] + ulong(k + 16 * s));
+                            _Pragma("clang loop unroll(full)")
+                            for (int c = 0; c < 4; ++c) {
+                                a[c] = u0[c];
+                                a[4 + c] = u1[c];
+                            }
+#else
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 8; ++e) {
+                                a[e] = map.a_valid[e] ? rows.one(a_rows[i][e] + ulong(k + 16 * s + map.a_k[e])) : T(0);
+                            }
+#endif
+                            naxe_mma<T>(acc[i][p][0], acc[i][p][1], a, b0, b1);
+                        }
+                    }
                 }
             }
+        }
+        if (more && loads) {
+            naxe_store<T>(loader, own + ((stage + 1) & 1) * NAXA_TILE);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // operation p of SIMD group wn: activated columns `16 (NP wn + p)` on (gate and up), output rows `32 (NP wn + p)` on
+#if MATRIX_HAND_LAYOUT
+    if (!live0) {
+        return;
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < int(RF); ++i) {
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < 2; ++q) {
+            const int token = sm + 16 * i + fm + 8 * q;
+            if (token < tile_tokens) {
+                const ulong at = ulong(int(first) + token) * ulong(out_rows);
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < NP; ++p) {
+                    const int pair = NP * wn + p;
+                    if (GATE_UP) {
+                        *(device vec<T, 4> *)(activated + at + ulong(first_row + 16 * pair + fn)) = vec<T, 4>(
+                            float4(naxe_swiglu(acc[i][p][0][4 * q + 0], acc[i][p][1][4 * q + 0]),
+                                   naxe_swiglu(acc[i][p][0][4 * q + 1], acc[i][p][1][4 * q + 1]),
+                                   naxe_swiglu(acc[i][p][0][4 * q + 2], acc[i][p][1][4 * q + 2]),
+                                   naxe_swiglu(acc[i][p][0][4 * q + 3], acc[i][p][1][4 * q + 3])));
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (int f = 0; f < 2; ++f) {
+                            *(device vec<O, 4> *)(outputs + at + ulong(first_row + 32 * pair + 16 * f + fn)) =
+                                vec<O, 4>(float4(acc[i][p][f][4 * q + 0], acc[i][p][f][4 * q + 1],
+                                                 acc[i][p][f][4 * q + 2], acc[i][p][f][4 * q + 3]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    if (GATE_UP) {
+        // off the hand layout a lane need not hold a gate's up: each operation's fragment goes through threadgroup
+        // memory (the stages are done), 16 positions by its 32 staged rows, the gate's at 0-15 and the up's at 16-31
+        threadgroup float *pairs = (threadgroup float *)staged + 512 * simd_gid;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < int(RF); ++i) {
+            const bool live = i == 0 ? live0 : live1;
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < NP; ++p) {
+                if (live) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 16; ++e) {
+                        if (map.c_valid[e]) {
+                            pairs[int(map.c_row[e]) * 32 + int(map.c_col[e])] =
+                                e < 8 ? acc[i][p][0][e] : acc[i][p][1][e - 8];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (live) {
+                    for (int m = 0; m < 8; ++m) {
+                        const int at = int(lane) + 32 * m;
+                        const int token = sm + 16 * i + at / 16;
+                        if (token < tile_tokens) {
+                            activated[ulong(int(first) + token) * ulong(out_rows) +
+                                      ulong(first_row + 16 * (NP * wn + p) + at % 16)] =
+                                T(naxe_swiglu(pairs[(at / 16) * 32 + at % 16], pairs[(at / 16) * 32 + 16 + at % 16]));
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else if (live0) {
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < int(RF); ++i) {
+            if (i == 0 || live1) {
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < NP; ++p) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 16; ++e) {
+                        const int token = sm + 16 * i + int(map.c_row[e]);
+                        if (map.c_valid[e] && token < tile_tokens) {
+                            outputs[ulong(int(first) + token) * ulong(out_rows) +
+                                    ulong(first_row + 32 * (NP * wn + p) + map.c_col[e])] =
+                                O(e < 8 ? acc[i][p][0][e] : acc[i][p][1][e - 8]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 #endif
+}
+
+// **The tile and column a threadgroup takes** (oMLX's `tile_of`): under `GX` 0 the grid is (columns, tiles), MLX's own;
+// else tile `t` lies at x `t % GX` and (t / GX, column) at y, so the threadgroups of one row tile share an x and a tile's
+// columns run `GX` threadgroups apart.
+template <uint GX>
+inline void naxe_place(uint2 group, uint column_tiles, thread uint &tile, thread uint &column) {
+    if (GX > 0) {
+        tile = (group.y / column_tiles) * GX + group.x;
+        column = group.y % column_tiles;
+    } else {
+        tile = group.y;
+        column = group.x;
+    }
+}
+
+template <typename T, typename I, uint BITS, uint GROUP, uint BM, uint RF, uint WN, uint GX>
+kernel void nax_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [[buffer(0)]],
+                                               device const uchar *up_planes [[buffer(1)]],
+                                               device const I *input [[buffer(2)]],
+                                               device const uint *order [[buffer(3)]],
+                                               device const uint *offsets [[buffer(4)]],
+                                               device T *activated [[buffer(5)]],
+                                               constant ExpertPromptParams &params [[buffer(6)]],
+                                               uint2 group [[threadgroup_position_in_grid]],
+                                               uint thread_index [[thread_index_in_threadgroup]],
+                                               uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup T staged[2 * NAXA_TILE];
+    uint tile = 0;
+    uint column = 0;
+    naxe_place<GX>(group, params.rows / 32, tile, column);
+    uint expert = 0;
+    uint first = 0;
+    uint count = 0;
+    if (!naxe_run<BM>(offsets, params.experts, tile, lane, expert, first, count)) {
+        return;
+    }
+    const NaxeRows<true, T, I> rows{input, nullptr, order, first, params.top_k, params.columns};
+    naxe_product<T, I, BITS, GROUP, true, BM, RF, WN, float>(staged, gate_planes, up_planes, rows, expert, first, count,
+                                                     activated, nullptr, params, column, thread_index, simd_gid, lane);
+}
+
+template <typename T, uint BITS, uint GROUP, uint BM, uint RF, uint WN, uint GX, typename O>
+kernel void nax_expert_down_affine_prompt_t(device const uchar *planes [[buffer(0)]],
+                                            device const T *activated [[buffer(1)]],
+                                            device const uint *offsets [[buffer(2)]],
+                                            device O *outputs [[buffer(3)]],
+                                            constant ExpertPromptParams &params [[buffer(4)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint thread_index [[thread_index_in_threadgroup]],
+                                            uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup T staged[2 * NAXA_TILE];
+    uint tile = 0;
+    uint column = 0;
+    naxe_place<GX>(group, params.rows / 64, tile, column);
+    uint expert = 0;
+    uint first = 0;
+    uint count = 0;
+    if (!naxe_run<BM>(offsets, params.experts, tile, lane, expert, first, count)) {
+        return;
+    }
+    const NaxeRows<false, T, T> rows{nullptr, activated, nullptr, first, params.top_k, params.columns};
+    naxe_product<T, T, BITS, GROUP, false, BM, RF, WN, O>(staged, planes, planes, rows, expert, first, count, nullptr, outputs,
+                                                  params, column, thread_index, simd_gid, lane);
+}
+
+// `name`'s gate and up tile and its down tiles writing `f32` (the default road's) and bf16 (the bf16 road's)
+#define NAXE_INSTANCE(gate_up_name, down_name, down_bf16_name, BITS_, GROUP_, BM_, RF_, WN_, GX_)                                       \
+    template [[host_name(gate_up_name)]] kernel void nax_expert_gate_up_affine_prompt_t<bfloat, bfloat, BITS_, GROUP_, BM_, RF_, WN_, GX_>( \
+        device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],                  \
+        device const bfloat *input [[buffer(2)]], device const uint *order [[buffer(3)]],                            \
+        device const uint *offsets [[buffer(4)]], device bfloat *activated [[buffer(5)]],                            \
+        constant ExpertPromptParams &params [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],             \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);                                                                     \
+    template [[host_name(down_name)]] kernel void nax_expert_down_affine_prompt_t<bfloat, BITS_, GROUP_, BM_, RF_, WN_, GX_, float>(   \
+        device const uchar *planes [[buffer(0)]], device const bfloat *activated [[buffer(1)]],                      \
+        device const uint *offsets [[buffer(2)]], device float *outputs [[buffer(3)]],                               \
+        constant ExpertPromptParams &params [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],             \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);                                                                     \
+    template [[host_name(down_bf16_name)]] kernel void nax_expert_down_affine_prompt_t<bfloat, BITS_, GROUP_, BM_, RF_, WN_, GX_, bfloat>( \
+        device const uchar *planes [[buffer(0)]], device const bfloat *activated [[buffer(1)]],                      \
+        device const uint *offsets [[buffer(2)]], device bfloat *outputs [[buffer(3)]],                              \
+        constant ExpertPromptParams &params [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],             \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);
+#define NAXE_GROUP(bits, group)                                                                                         \
+    NAXE_INSTANCE("nax_expert_gate_up_affine_prompt_bf16_b" #bits "_g" #group,                                         \
+                  "nax_expert_down_affine_prompt_bf16_b" #bits "_g" #group,                                            \
+                  "nax_expert_down_affine_prompt_bf16_out_b" #bits "_g" #group, bits, group, NAXE_TILE_BM, NAXE_TILE_RF, NAXE_TILE_WN, NAXE_TILE_GX)
+#define NAXE_WIDTH(bits)                                                                                                \
+    NAXE_GROUP(bits, 32)                                                                                                \
+    NAXE_GROUP(bits, 64)                                                                                                \
+    NAXE_GROUP(bits, 128)
+// TUNING_PLACEHOLDER
+NAXE_WIDTH(2)
+NAXE_WIDTH(3)
+NAXE_WIDTH(4)
+NAXE_WIDTH(5)
+NAXE_WIDTH(6)
+NAXE_WIDTH(8)
+#ifdef NAXE_TILE_TUNING
+// (a test's definition, never compiled into an engine's library) **every tile height and layout at 4-bit group 64**:
+// the tiles whose words the engine's must answer, and whose times chose it (the engine's own tile is its own pipelines)
+#define NAXE_TUNE(bm, rf, wn, gx)                                                                                       \
+    NAXE_INSTANCE("naxe_tune_gate_up_m" #bm "_r" #rf "_n" #wn "_x" #gx, "naxe_tune_down_m" #bm "_r" #rf "_n" #wn "_x" #gx, \
+                  "naxe_tune_down_out_m" #bm "_r" #rf "_n" #wn "_x" #gx, 4, 64, bm, rf, wn, gx)
+#if !(NAXE_TILE_BM == 64 && NAXE_TILE_RF == 1 && NAXE_TILE_WN == 1 && NAXE_TILE_GX == 0)
+NAXE_TUNE(64, 1, 1, 0)
+#endif
+#if !(NAXE_TILE_BM == 96 && NAXE_TILE_RF == 1 && NAXE_TILE_WN == 1 && NAXE_TILE_GX == 0)
+NAXE_TUNE(96, 1, 1, 0)
+#endif
+#if !(NAXE_TILE_BM == 128 && NAXE_TILE_RF == 1 && NAXE_TILE_WN == 1 && NAXE_TILE_GX == 0)
+NAXE_TUNE(128, 1, 1, 0)
+#endif
+#if !(NAXE_TILE_BM == 64 && NAXE_TILE_RF == 2 && NAXE_TILE_WN == 2 && NAXE_TILE_GX == 0)
+NAXE_TUNE(64, 2, 2, 0)
+#endif
+#if !(NAXE_TILE_BM == 96 && NAXE_TILE_RF == 2 && NAXE_TILE_WN == 2 && NAXE_TILE_GX == 0)
+NAXE_TUNE(96, 2, 2, 0)
+#endif
+#if !(NAXE_TILE_BM == 128 && NAXE_TILE_RF == 2 && NAXE_TILE_WN == 2 && NAXE_TILE_GX == 0)
+NAXE_TUNE(128, 2, 2, 0)
+#endif
+#if !(NAXE_TILE_BM == 64 && NAXE_TILE_RF == 1 && NAXE_TILE_WN == 1 && NAXE_TILE_GX == 32)
+NAXE_TUNE(64, 1, 1, 32)
+#endif
+#if !(NAXE_TILE_BM == 96 && NAXE_TILE_RF == 1 && NAXE_TILE_WN == 1 && NAXE_TILE_GX == 32)
+NAXE_TUNE(96, 1, 1, 32)
+#endif
+#if !(NAXE_TILE_BM == 128 && NAXE_TILE_RF == 1 && NAXE_TILE_WN == 1 && NAXE_TILE_GX == 32)
+NAXE_TUNE(128, 1, 1, 32)
+#endif
+#if !(NAXE_TILE_BM == 64 && NAXE_TILE_RF == 2 && NAXE_TILE_WN == 2 && NAXE_TILE_GX == 32)
+NAXE_TUNE(64, 2, 2, 32)
+#endif
+#if !(NAXE_TILE_BM == 96 && NAXE_TILE_RF == 2 && NAXE_TILE_WN == 2 && NAXE_TILE_GX == 32)
+NAXE_TUNE(96, 2, 2, 32)
+#endif
+#if !(NAXE_TILE_BM == 128 && NAXE_TILE_RF == 2 && NAXE_TILE_WN == 2 && NAXE_TILE_GX == 32)
+NAXE_TUNE(128, 2, 2, 32)
+#endif
+#endif
+#ifdef NAXE_F32_INPUT_DEFINITION
+// (a test's definition, never compiled into an engine's library) **the gate and up tiles over the `f32` block input**,
+// each value rounded to bf16 as a lane reads it: the road before the block input's bf16 copy (`stream_mix_read_bf16`),
+// which the copy's tiles answer word for word
+template [[host_name("nax_expert_gate_up_affine_prompt_f32_input_b4_g64")]] kernel void
+nax_expert_gate_up_affine_prompt_t<bfloat, float, 4, 64, NAXE_TILE_BM, NAXE_TILE_RF, NAXE_TILE_WN, NAXE_TILE_GX>(
+    device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],
+    device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],
+    device const uint *offsets [[buffer(4)]], device bfloat *activated [[buffer(5)]],
+    constant ExpertPromptParams &params [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]);
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// **A prompt chunk's router logits on the bf16 road on the matrix units** (series item (d), 2026-12-13; the ADR-0050
+// amendment of 2026-12-13's road): the block input's bf16 rows against the release's bf16 router (its `f32` promotion,
+// rounded back exactly), as oMLX's router reads them (`self.gate(x)` over bf16, MLX's steel product), the sums `f32`
+// and the logits written `f32`. A threadgroup of four SIMD groups answers 64 rows by 64 experts' logits, SIMD group g
+// rows 16 g to 16 g + 15 as two 16 x 32 x 16 operations a 16 k; the router's 64 rows are staged 64 k at a time in two
+// buffers (each thread a row's 32 values, read as `f32` and rounded to bf16 as it stages them), the next stage read
+// before this stage's operations, one barrier a stage, as `naxa_walk` stages a product's weights (MLX's
+// `qmm_t_nax_staged`, the notice quoted at `nax_affine_gemm_t`). Each logit is one accumulator from +0.0 over every
+// operation in increasing k over its own row and its own expert's row: a row's logits are its own in any pass. The
+// threadgroups past the experts' (x = experts / 64) answer the shared expert's gate logit in `f32` over the bf16 row
+// widened, a SIMD group a row: lane l sums x[j] w[j] over j = l, l + 32, ... ascending from +0, then `simd_sum` (the
+// gate's 8-bit plane keeps its `f32` dequantised values, which bf16 would round).
+struct RouterParams {
+    uint hidden;
+    uint experts;
+    uint top_k;
+    uint rows;
+};
+
+constant uint NAXR_BM = 64;
+constant uint NAXR_BN = 64;
+
+kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
+                                  device const float *router [[buffer(1)]],
+                                  device const float *shared_gate [[buffer(2)]],
+                                  device float *logits [[buffer(3)]],
+                                  constant RouterParams &params [[buffer(4)]],
+                                  uint2 tile [[threadgroup_position_in_grid]],
+                                  uint thread_index [[thread_index_in_threadgroup]],
+                                  uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat staged[2 * NAXA_TILE];
+    const int hidden = int(params.hidden);
+    const int rows = int(params.rows);
+    const int logit_count = int(params.experts) + 1;
+    const int first_token = int(tile.y * NAXR_BM);
+    if (tile.x * NAXR_BN >= params.experts) {
+        // the shared expert's gate logit, a SIMD group a row
+        #pragma clang fp contract(off)
+        for (int t = int(simd_gid); t < int(NAXR_BM); t += 4) {
+            const int row = first_token + t;
+            if (row >= rows) {
+                break;
+            }
+            device const bfloat *x = input + ulong(row) * ulong(hidden);
+            float partial = 0.0f;
+            for (int j = int(lane); j < hidden; j += 32) {
+                partial += float(x[j]) * shared_gate[j];
+            }
+            const float total = simd_sum(partial);
+            if (lane == 0) {
+                logits[ulong(row) * ulong(logit_count) + params.experts] = total;
+            }
+        }
+        return;
+    }
+    const int first_expert = int(tile.x * NAXR_BN);
+    const int sm = 16 * int(simd_gid);
+    const int tile_tokens = min(int(NAXR_BM), rows - first_token);
+    const bool busy = sm < tile_tokens;
+    // thread t stages router row t / 2's 32 values from 32 (t % 2) of each stage
+    device const float *w_row = router + ulong(first_expert + int(thread_index / 2)) * ulong(hidden) + 32 * (thread_index % 2);
+    threadgroup bfloat *own = staged + (thread_index / 2) * NAXA_LD + 32 * (thread_index % 2);
+    float4 held[8];
+    _Pragma("clang loop unroll(full)")
+    for (int v = 0; v < 8; ++v) {
+        held[v] = *(device const float4 *)(w_row + 4 * v);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int v = 0; v < 8; ++v) {
+        *(threadgroup vec<bfloat, 4> *)(own + 4 * v) = vec<bfloat, 4>(held[v]);
+    }
+#if MATRIX_HAND_LAYOUT
+    const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
+    const int fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    device const bfloat *x0 = input + ulong(first_token + min(sm + fm, tile_tokens - 1)) * ulong(hidden) + fn;
+    device const bfloat *x1 = input + ulong(first_token + min(sm + fm + 8, tile_tokens - 1)) * ulong(hidden) + fn;
+#else
+    const NaxaMap map = naxa_map();
+#endif
+    float acc[4][8];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; ++j) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 8; ++e) {
+            acc[j][e] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int stages = hidden / 64;
+    for (int stage = 0; stage < stages; ++stage) {
+        const bool more = stage + 1 < stages;
+        const int k = 64 * stage;
+        if (more) {
+            _Pragma("clang loop unroll(full)")
+            for (int v = 0; v < 8; ++v) {
+                held[v] = *(device const float4 *)(w_row + k + 64 + 4 * v);
+            }
+        }
+        if (busy) {
+            threadgroup const bfloat *tile_now = staged + (stage & 1) * NAXA_TILE;
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                bfloat a[8];
+#if MATRIX_HAND_LAYOUT
+                const vec<bfloat, 4> u0 = *(device const vec<bfloat, 4> *)(x0 + k + 16 * s);
+                const vec<bfloat, 4> u1 = *(device const vec<bfloat, 4> *)(x1 + k + 16 * s);
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    a[c] = u0[c];
+                    a[4 + c] = u1[c];
+                }
+#else
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < 8; ++e) {
+                    const int token = first_token + min(sm + int(map.a_row[e]), tile_tokens - 1);
+                    a[e] = map.a_valid[e] ? input[ulong(token) * ulong(hidden) + ulong(k + 16 * s + map.a_k[e])]
+                                          : bfloat(0.0f);
+                }
+#endif
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j += 2) {
+                    bfloat b0[8];
+                    bfloat b1[8];
+#if MATRIX_HAND_LAYOUT
+                    threadgroup const bfloat *p0 = tile_now + (16 * j + fm) * NAXA_LD + fn + 16 * s;
+                    threadgroup const bfloat *p1 = p0 + 16 * NAXA_LD;
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < 2; ++q) {
+                        const vec<bfloat, 4> v0 = *(threadgroup const vec<bfloat, 4> *)(p0 + q * 8 * NAXA_LD);
+                        const vec<bfloat, 4> v1 = *(threadgroup const vec<bfloat, 4> *)(p1 + q * 8 * NAXA_LD);
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < 4; ++c) {
+                            b0[4 * q + c] = v0[c];
+                            b1[4 * q + c] = v1[c];
+                        }
+                    }
+#else
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 8; ++e) {
+                        b0[e] = map.b_valid[e] ? tile_now[(16 * j + map.b_row[e]) * NAXA_LD + 16 * s + map.b_k[e]]
+                                               : bfloat(0.0f);
+                        b1[e] = map.b_valid[8 + e]
+                            ? tile_now[(16 * j + map.b_row[8 + e]) * NAXA_LD + 16 * s + map.b_k[8 + e]]
+                            : bfloat(0.0f);
+                    }
+#endif
+                    naxe_mma<bfloat>(acc[j], acc[j + 1], a, b0, b1);
+                }
+            }
         }
         if (more) {
-            naxe_store<T>(loader, own + ((stage + 1) & 1) * NAXA_TILE);
+            threadgroup bfloat *next = own + ((stage + 1) & 1) * NAXA_TILE;
+            _Pragma("clang loop unroll(full)")
+            for (int v = 0; v < 8; ++v) {
+                *(threadgroup vec<bfloat, 4> *)(next + 4 * v) = vec<bfloat, 4>(held[v]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -5443,132 +6124,34 @@ inline void naxe_product(threadgroup T *staged, device const uchar *first_planes
     }
 #if MATRIX_HAND_LAYOUT
     _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < (GATE_UP ? 2 : 4); ++j) {
+    for (int j = 0; j < 4; ++j) {
         _Pragma("clang loop unroll(full)")
         for (int q = 0; q < 2; ++q) {
             const int token = sm + fm + 8 * q;
-            const int column = first_row + 16 * j + fn;
             if (token < tile_tokens) {
-                const ulong at = ulong(int(first) + token) * ulong(out_rows) + ulong(column);
-                if (GATE_UP) {
-                    *(device vec<T, 4> *)(activated + at) =
-                        vec<T, 4>(float4(naxe_swiglu(acc[j][4 * q + 0], acc[j + 2][4 * q + 0]),
-                                         naxe_swiglu(acc[j][4 * q + 1], acc[j + 2][4 * q + 1]),
-                                         naxe_swiglu(acc[j][4 * q + 2], acc[j + 2][4 * q + 2]),
-                                         naxe_swiglu(acc[j][4 * q + 3], acc[j + 2][4 * q + 3])));
-                } else {
-                    *(device float4 *)(outputs + at) = float4(acc[j][4 * q + 0], acc[j][4 * q + 1],
-                                                              acc[j][4 * q + 2], acc[j][4 * q + 3]);
+                device float *destination =
+                    logits + ulong(first_token + token) * ulong(logit_count) + ulong(first_expert + 16 * j + fn);
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    destination[c] = acc[j][4 * q + c];
                 }
             }
         }
     }
 #else
     _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < (GATE_UP ? 1 : 4); j += 2) {
+    for (int j = 0; j < 4; j += 2) {
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 16; ++e) {
-            const int token = sm + map.c_row[e];
-            const int column = first_row + 16 * j + map.c_col[e];
+            const int token = sm + int(map.c_row[e]);
             if (map.c_valid[e] && token < tile_tokens) {
-                const ulong at = ulong(int(first) + token) * ulong(out_rows) + ulong(column);
-                const float value = e < 8 ? acc[j][e] : acc[j + 1][e - 8];
-                if (GATE_UP) {
-                    activated[at] = T(naxe_swiglu(value, e < 8 ? acc[j + 2][e] : acc[j + 3][e - 8]));
-                } else {
-                    outputs[at] = value;
-                }
+                logits[ulong(first_token + token) * ulong(logit_count) + ulong(first_expert + 16 * j + map.c_col[e])] =
+                    e < 8 ? acc[j][e] : acc[j + 1][e - 8];
             }
         }
     }
 #endif
 }
-
-template <typename T, typename I, uint BITS, uint GROUP>
-kernel void nax_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [[buffer(0)]],
-                                               device const uchar *up_planes [[buffer(1)]],
-                                               device const I *input [[buffer(2)]],
-                                               device const uint *order [[buffer(3)]],
-                                               device const uint *offsets [[buffer(4)]],
-                                               device T *activated [[buffer(5)]],
-                                               constant ExpertPromptParams &params [[buffer(6)]],
-                                               uint2 tile [[threadgroup_position_in_grid]],
-                                               uint thread_index [[thread_index_in_threadgroup]],
-                                               uint simd_gid [[simdgroup_index_in_threadgroup]],
-                                               uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup T staged[2 * NAXA_TILE];
-    uint expert = 0;
-    uint first = 0;
-    uint count = 0;
-    if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
-        return;
-    }
-    const NaxeRows<true, T, I> rows{input, nullptr, order, first, params.top_k, params.columns};
-    naxe_product<T, I, BITS, GROUP, true>(staged, gate_planes, up_planes, rows, expert, first, count, activated, nullptr,
-                                    params, tile, thread_index, simd_gid, lane);
-}
-
-template <typename T, uint BITS, uint GROUP>
-kernel void nax_expert_down_affine_prompt_t(device const uchar *planes [[buffer(0)]],
-                                            device const T *activated [[buffer(1)]],
-                                            device const uint *offsets [[buffer(2)]],
-                                            device float *outputs [[buffer(3)]],
-                                            constant ExpertPromptParams &params [[buffer(4)]],
-                                            uint2 tile [[threadgroup_position_in_grid]],
-                                            uint thread_index [[thread_index_in_threadgroup]],
-                                            uint simd_gid [[simdgroup_index_in_threadgroup]],
-                                            uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup T staged[2 * NAXA_TILE];
-    uint expert = 0;
-    uint first = 0;
-    uint count = 0;
-    if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
-        return;
-    }
-    const NaxeRows<false, T, T> rows{nullptr, activated, nullptr, first, params.top_k, params.columns};
-    naxe_product<T, T, BITS, GROUP, false>(staged, planes, planes, rows, expert, first, count, nullptr, outputs, params,
-                                     tile, thread_index, simd_gid, lane);
-}
-
-#define NAXE_INSTANCE(type, suffix, bits, group)                                                                                    \
-    template [[host_name("nax_expert_gate_up_affine_prompt_" #suffix "_b" #bits "_g" #group)]] kernel void                        \
-    nax_expert_gate_up_affine_prompt_t<type, type, bits, group>(                                                              \
-        device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],                  \
-        device const type *input [[buffer(2)]], device const uint *order [[buffer(3)]],                              \
-        device const uint *offsets [[buffer(4)]], device type *activated [[buffer(5)]],                              \
-        constant ExpertPromptParams &params [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],              \
-        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
-        uint lane [[thread_index_in_simdgroup]]);                                                                     \
-    template [[host_name("nax_expert_down_affine_prompt_" #suffix "_b" #bits "_g" #group)]] kernel void                           \
-    nax_expert_down_affine_prompt_t<type, bits, group>(                                                                       \
-        device const uchar *planes [[buffer(0)]], device const type *activated [[buffer(1)]],                        \
-        device const uint *offsets [[buffer(2)]], device float *outputs [[buffer(3)]],                               \
-        constant ExpertPromptParams &params [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],              \
-        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
-        uint lane [[thread_index_in_simdgroup]]);
-#define NAXE_WIDTH(bits)                                                                                                \
-    NAXE_INSTANCE(bfloat, bf16, bits, 32)                                                                               \
-    NAXE_INSTANCE(bfloat, bf16, bits, 64)                                                                               \
-    NAXE_INSTANCE(bfloat, bf16, bits, 128)
-NAXE_WIDTH(2)
-NAXE_WIDTH(3)
-NAXE_WIDTH(4)
-NAXE_WIDTH(5)
-NAXE_WIDTH(6)
-NAXE_WIDTH(8)
-#ifdef NAXE_F32_INPUT_DEFINITION
-// (a test's definition, never compiled into an engine's library) **the gate and up tiles over the `f32` block input**,
-// each value rounded to bf16 as a lane reads it: the road before the block input's bf16 copy (`stream_mix_read_bf16`),
-// which the copy's tiles answer word for word
-template [[host_name("nax_expert_gate_up_affine_prompt_f32_input_b4_g64")]] kernel void
-nax_expert_gate_up_affine_prompt_t<bfloat, float, 4, 64>(
-    device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],
-    device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],
-    device const uint *offsets [[buffer(4)]], device bfloat *activated [[buffer(5)]],
-    constant ExpertPromptParams &params [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]);
-#endif
 
 // **The exact road of the expert prompt tiles** (`--prompt-precision exact`): the same tiles in the same schedule
 // (`naxe_run`), every operand `f32`: the slot's `f32` row, the weight `fma(code, scale, bias)` in `f32`, products on the

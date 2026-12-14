@@ -927,6 +927,22 @@ fn the_bf16_activation_road_is_the_stream_programs_word() {
     .expect_err("another schedule");
     assert!(other.contains("Metal Stream program"), "{other}");
     resolve_plan_of(&bf16([1, 0, 0, 0]), Some(&shape), stream).expect_err("a parameter");
+    // the host table's preferred default: taken on the Stream program, deciding nothing elsewhere
+    let preferred = [Role::request(
+        role::PROMPT_ACTIVATION,
+        Role::PREFERRED,
+        PLAN_BF16,
+        [0; 4],
+    )];
+    let listed = resolve_plan_of(&preferred, Some(&shape), stream).expect("the default");
+    assert!(listed.prompt_bf16 && listed.stream_state_f32());
+    let elsewhere = resolve_plan_of(
+        &preferred,
+        Some(&shape),
+        Some(tenta_execution_artifact::STREAM_SCHEDULE_CLASS + 1),
+    )
+    .expect("a preferred entry is never refused");
+    assert!(!elsewhere.prompt_bf16 && !elsewhere.stream_state_f32());
 }
 
 /// **The widest word a seat is offered** (`prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08): zero names

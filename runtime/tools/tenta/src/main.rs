@@ -21624,6 +21624,12 @@ fn precision_of(
     {
         resolved.prompt = (precision::Prompt::W8a8, precision::Chooser::Model);
     }
+    // a layout whose bf16 activation road is its default on this backend takes it under the same rule
+    if precision::a_listed_default_may_replace(resolved.prompt)
+        && backend::apple_bf16_prompt(arguments.backend, &classes)
+    {
+        resolved.prompt = (precision::Prompt::Bf16, precision::Chooser::Model);
+    }
     let withdrawn =
         may_stream && resolved.prompt == (precision::Prompt::Fp8, precision::Chooser::Model);
     // **the line and the record of one resolution** (`auto_prompt` what the line says of a model-chosen prompt): built

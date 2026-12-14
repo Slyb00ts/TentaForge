@@ -648,23 +648,24 @@ pub(crate) fn resolve_plan_of(
             && entry.requirement == Role::REQUIRED
             && entry.parameters == [0; 4]
     });
-    // **The bf16 activation road** (ADR-0050 amendment of 2026-12-13): the operator's required `BF16` entry, the Metal
-    // Stream program's alone
+    // **The bf16 activation road** (ADR-0050 amendment of 2026-12-13): a `BF16` entry, the Metal Stream program's alone:
+    // the operator's required one, or the host table's preferred default for a listed layout (a preferred one off the
+    // Stream program decides nothing)
     let prompt_bf16 = match named(role::PROMPT_ACTIVATION) {
         Some(entry) if entry.encoding == BF16 => {
             if entry.parameters != [0; 4] {
                 return refuse(entry, "does not compute (the bf16 road takes no parameter)");
             }
-            if schedule_class
-                .is_some_and(|class| class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS)
-            {
+            let off_stream = schedule_class
+                .is_some_and(|class| class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS);
+            if off_stream && entry.requirement == Role::REQUIRED {
                 return refuse(
                     entry,
                     "does not compute for this model (the bf16 activation road is the Metal Stream program's, \
                      schedule class 5)",
                 );
             }
-            true
+            !off_stream
         }
         _ => false,
     };

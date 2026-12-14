@@ -841,32 +841,78 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
     }
 }
 
-/// **The prompt's attention over each row's selected blocks on the matrix units** (`attention_prompt_selected`, then
-/// `sigmoid_gate_f32`): one seat's last 96 prompt rows over a 4,160-position cache, from position 4,064, so the first 32
-/// rows walk the cache as it lies (before `SELECTED_LIST_FROM`) and the rest each walk their own list. Masks of three
-/// kinds in turn: every block (a deep row: its newest 512 complete blocks, the budget), about seven blocks in sixteen,
-/// about one in sixteen; each with the open block. Each row against the oracle's `attend` and against the bitmap form
-/// (`stream_masked_attention_f16`) within a bound (half queries and half weights against `f32`); each row alone, and the
-/// rows cut in passes off every grid (at 13, at the list walk's first row, and at 13, 47 and 50), their bits in the one
-/// pass. Under a mask of every block (past the list's room), a deep row is NaN and a shallow row a number.
+/// **The prompt's attention of a QSA layer on the matrix units** (`attention_prompt_selected`, then `sigmoid_gate_f32`):
+/// one seat's last 96 prompt rows over a 2,112-position cache, from position 2,016, so the first 35 rows run as causal
+/// attention (before `SELECTED_LIST_FROM`, their masks every block they attend, as the rule gives them) and the rest each
+/// walk their own list; and a 200-row prompt from position 0, every row causal (four tiles, the last part filled). The
+/// selected rows' masks are of three kinds in turn: the budget (the newest 512 complete blocks), about seven blocks in
+/// sixteen, about one in sixteen; each with the open block. Each row against the oracle's `attend` (`f32`) within
+/// 1e-3 (half queries and half weights against `f32`), its causal and its selected rows no farther from it than the walk
+/// these kernels replaced (`WALK_BEFORE`: the rows' worst and mean `|d|`), and against the bitmap form (`stream_masked_attention_f16`) within
+/// 1e-3; each row alone, and the rows cut in launches off every grid (at 13, at the selected rows' first, and at 13,
+/// 47 and 50), their bits in the one launch. Under a mask of every block, a selected row past the list's room is NaN, and
+/// a causal row (its mask unread) keeps its bits. A third case, 4 rows from position 262,143 under the budget's masks,
+/// crosses block 65,536: the kernel's list holds a block's number in 32 bits (the review of 2026-12-14: a 16-bit list
+/// wrapped the open block to the sequence's start past 262,144 positions); its rows are bound by the oracle and the
+/// bitmap (the walk before never ran there).
 #[test]
 #[ignore = "runs on the Metal device"]
-#[allow(clippy::too_many_lines)]
 fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own_bits() {
     let opened = match open() {
         Some(opened) => opened,
         None => return,
     };
-    let device = &opened.device;
     let stream_kernels = compile(&opened);
+    let unbound = [(f32::INFINITY, f64::INFINITY); 2];
+    for (length, prompt, seed, bounds, budget_only) in [
+        (
+            2_112_usize,
+            96_usize,
+            0x5eed_0403_u64,
+            WALK_BEFORE[0],
+            false,
+        ),
+        (200, 200, 0x5eed_0404, WALK_BEFORE[1], false),
+        (262_147, 4, 0x5eed_0405, unbound, true),
+    ] {
+        selected_prompt_attention_case(
+            &opened,
+            &stream_kernels,
+            (length, prompt, seed),
+            bounds,
+            budget_only,
+        );
+    }
+}
+
+/// **The distances to the oracle the walk these kernels replaced answered on the same inputs** (`1aa6c0b80`'s
+/// `attention_prompt_shallow_paged`, which ran every row before 4,096 under its mask in chunks of 64 positions, each
+/// chunk's probabilities in half; M5 Max, 2026-12-13): of each case of
+/// `the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own_bits`, for its causal rows and its
+/// selected rows, the largest of the rows' worst `|d|` and the mean of the rows' mean `|d|`. The kernels are bound by
+/// them, never less accurate than the walk they replaced: the half probabilities of a step of 32 keys alone gave the
+/// causal rows of the first case a worst of 2.42e-5 (more than 2.23e-5), so both kernels feed the probabilities as their
+/// half and its remainder (1.45e-5 and 5.64e-5 there, 2.23e-4 for the second case's rows).
+const WALK_BEFORE: [[(f32, f64); 2]; 2] = [
+    [(2.229e-5, 2.897e-6), (8.592e-5, 5.442e-6)],
+    [(4.589e-4, 1.475e-5), (0.0, 0.0)],
+];
+
+#[allow(clippy::too_many_lines)]
+fn selected_prompt_attention_case(
+    opened: &Opened,
+    stream_kernels: &StreamKernels,
+    (length, prompt, seed): (usize, usize, u64),
+    bounds: [(f32, f64); 2],
+    budget_only: bool,
+) {
+    let device = &opened.device;
     let config = fixture();
     let (heads, kv_heads, width) = (config.query_heads, config.kv_heads, config.head_dim);
     let kv_width = kv_heads * width;
     let row_values = heads * width;
-    let length = 4_160_usize;
-    let prompt = 96_usize;
     let history = length - prompt;
-    let mut numbers = Numbers(0x5eed_0403);
+    let mut numbers = Numbers(seed);
     let pool_blocks = length.div_ceil(POOL);
     let table: Vec<u32> = (0..pool_blocks)
         .map(|i| (i * 7 % pool_blocks) as u32)
@@ -899,12 +945,13 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
     let mut masks = vec![0_u32; prompt * mask_stride];
     for row in 0..prompt {
         let attended = qsa::attended_blocks(history + row);
-        let deep = history + row >= crate::kernels::SELECTED_LIST_FROM as usize;
+        let selected = history + row >= crate::kernels::SELECTED_LIST_FROM as usize;
         let complete = qsa::visible_blocks(history + row);
         for block in 0..attended {
-            let set = block + 1 == attended
-                || match row % 3 {
-                    0 => !deep || block + qsa::BUDGET_BLOCKS >= complete,
+            let set = !selected
+                || block + 1 == attended
+                || match if budget_only { 0 } else { row % 3 } {
+                    0 => block + qsa::BUDGET_BLOCKS >= complete,
                     1 => numbers.next() % 16 < 7,
                     _ => numbers.next().is_multiple_of(16),
                 };
@@ -929,7 +976,7 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
             .expect("ran");
         floats(output, count * row_values)
     };
-    // a span's rows in the dispatches the engine gives them: the shallow ones, then the deep ones
+    // a span's rows in the launches the engine gives them: the causal ones, then the selected ones
     let selected_under = |masks: &[u32], span: std::ops::Range<usize>| -> Vec<f32> {
         let count = span.len();
         let query = upload(
@@ -937,10 +984,9 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
             &bytes(&queries[span.start * row_values..span.end * row_values]),
         );
         let mut output = zeroed(device, count * row_values * 4);
-        let shallow =
-            crate::kernels::selected_shallow_rows((history + span.start) as u32, count as u32)
-                as usize;
-        for (from, rows) in [(0, shallow), (shallow, count - shallow)] {
+        let causal = crate::kernels::causal_prompt_rows((history + span.start) as u32, count as u32)
+            as usize;
+        for (from, rows) in [(0, causal), (causal, count - causal)] {
             if rows == 0 {
                 continue;
             }
@@ -992,7 +1038,7 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         let mut output = zeroed(device, prompt * row_values * 4);
         masked_attention(
             device,
-            &stream_kernels,
+            stream_kernels,
             (shape, &passed, &rows_buffer),
             (&query, [&keys, &values], &table_buffer, &mask),
             &mut output,
@@ -1000,10 +1046,18 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         gated(&mut output, 0..prompt)
     };
     let batch = selected(0..prompt);
-    let shallow_rows = crate::kernels::SELECTED_LIST_FROM as usize - history;
-    for cuts in [vec![13], vec![shallow_rows], vec![13, 47, 50]] {
+    // the same launch again: a destination tensor rescaled in a branch once gave a row twice its value in some launches
+    for again in 0..4 {
+        assert_eq!(
+            bits(&selected(0..prompt)),
+            bits(&batch),
+            "the launch from {history} again ({again})"
+        );
+    }
+    let causal_rows = crate::kernels::causal_prompt_rows(history as u32, prompt as u32) as usize;
+    for cuts in [vec![13], vec![causal_rows], vec![13, 47, 50]] {
         let mut edges = vec![0];
-        edges.extend(&cuts);
+        edges.extend(cuts.iter().filter(|&&cut| cut > 0 && cut < prompt));
         edges.push(prompt);
         let pieces: Vec<f32> = edges
             .windows(2)
@@ -1012,10 +1066,12 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         assert_eq!(
             bits(&pieces),
             bits(&batch),
-            "the rows cut in passes at {cuts:?}"
+            "the rows cut in launches at {cuts:?}"
         );
     }
     let (mut worst_oracle, mut worst_bitmap) = (0.0_f32, 0.0_f32);
+    // of the causal rows and the selected rows: the largest of the rows' worst |d|, the sum of their mean |d|, the rows
+    let mut kinds = [(0.0_f32, 0.0_f64, 0_usize); 2];
     for row in 0..prompt {
         let position = history + row;
         let mask = &masks[row * mask_stride..(row + 1) * mask_stride];
@@ -1032,10 +1088,17 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         );
         let got = &batch[row * row_values..(row + 1) * row_values];
         let against_bitmap = &bitmap[row * row_values..(row + 1) * row_values];
+        let (mut row_worst, mut row_sum) = (0.0_f32, 0.0_f64);
         for ((g, w), b) in got.iter().zip(&want).zip(against_bitmap) {
-            worst_oracle = worst_oracle.max((g - w).abs());
+            row_worst = row_worst.max((g - w).abs());
+            row_sum += f64::from((g - w).abs());
             worst_bitmap = worst_bitmap.max((g - b).abs());
         }
+        worst_oracle = worst_oracle.max(row_worst);
+        let kind = &mut kinds[usize::from(position >= crate::kernels::SELECTED_LIST_FROM as usize)];
+        kind.0 = kind.0.max(row_worst);
+        kind.1 += row_sum / row_values as f64;
+        kind.2 += 1;
         near(&format!("the row at {position}"), got, &want, 1e-3);
         near(
             &format!("the row at {position} against the bitmap"),
@@ -1047,15 +1110,38 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         assert_eq!(bits(&alone), bits(got), "the row at {position} alone");
     }
     eprintln!(
-        "the selected prompt attention: the worst distance {worst_oracle:e} to the oracle, {worst_bitmap:e} to the bitmap"
+        "the QSA prompt attention from {history}: the worst distance {worst_oracle:e} to the oracle, {worst_bitmap:e} to the bitmap"
     );
-    // a mask past the list's room (every block, about 1,030 of them): a deep row is NaN, never a short walk
+    for ((name, (worst, sum, rows)), (worst_before, mean_before)) in
+        ["causal", "selected"].iter().zip(kinds).zip(bounds)
+    {
+        if rows == 0 {
+            continue;
+        }
+        let mean = sum / rows as f64;
+        eprintln!(
+            "  {rows} {name} rows: worst |d| {worst:e} (the walk before {worst_before:e}), mean |d| {mean:e} ({mean_before:e})"
+        );
+        assert!(
+            worst <= worst_before && mean <= mean_before,
+            "the {name} rows from {history}: worst |d| {worst:e} and mean |d| {mean:e} past the walk before's \
+             {worst_before:e} and {mean_before:e}"
+        );
+    }
+    // a mask of every block: a selected row past the list's room is NaN, never a short walk; a causal row's mask is
+    // not read
     let every = vec![u32::MAX; prompt * mask_stride];
     let poisoned = selected_under(&every, 0..prompt);
     for row in 0..prompt {
         let got = &poisoned[row * row_values..(row + 1) * row_values];
         let position = history + row;
-        if position >= crate::kernels::SELECTED_LIST_FROM as usize {
+        if position < crate::kernels::SELECTED_LIST_FROM as usize {
+            assert_eq!(
+                bits(got),
+                bits(&batch[row * row_values..(row + 1) * row_values]),
+                "the causal row at {position} under every block"
+            );
+        } else if qsa::attended_blocks(position) > qsa::BUDGET_BLOCKS + 1 {
             assert!(
                 got.iter().all(|value| value.is_nan()),
                 "the row at {position} under every block is not NaN"
@@ -1063,7 +1149,7 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         } else {
             assert!(
                 got.iter().all(|value| value.is_finite()),
-                "the shallow row at {position} under every block"
+                "the row at {position} under its every block"
             );
         }
     }
@@ -1397,12 +1483,13 @@ fn the_masked_attention_rate_after_32k() {
     );
 }
 
-/// **The selected prompt attention at Qwen4-35B-A3B's shape, timed** (`attention_prompt_selected`): sixteen query heads
-/// over two key heads of 256; 512 deep rows from position 30,208 (the 32K prompt's last pass's depth, each walking its
-/// own list) and 1,024 shallow rows from 3,072 (walking the cache as it lies). Each row's mask is one shared draw of the
-/// budget's 512 complete blocks (every complete block for the shallow rows, fewer than the budget) and the block it
-/// stands in while that is incomplete, so neighbouring rows read the same cache rows as a served prompt's mostly do. Prints the best of twenty
-/// dispatches and a digest of the output, the bits a schedule change must keep. A diagnostic, not a check.
+/// **The QSA prompt attention at Qwen4-35B-A3B's shape, timed** (`attention_prompt_selected`): sixteen query heads over
+/// two key heads of 256; the 2,051 causal rows from position 0 (every row before `SELECTED_LIST_FROM`, its mask every
+/// block it attends), 1,024 selected rows from 7,168 (an 8K prompt's depth) and 512 from 30,208 (a 32K prompt's last
+/// pass), each walking its own list. A selected row's mask is one shared draw of the budget's 512 complete blocks and
+/// the block it stands in while that is incomplete, so neighbouring rows read the same cache rows as a served prompt's
+/// mostly do. Prints the best of sixty launches and a digest of the output, the bits a schedule change must keep. A
+/// diagnostic, not a check.
 #[test]
 #[ignore = "a timing, not a check: run alone with --nocapture"]
 fn selected_prompt_attention_walk_speed() {
@@ -1414,7 +1501,7 @@ fn selected_prompt_attention_walk_speed() {
     let (heads, kv_heads, width) = (16_usize, 2_usize, 256_usize);
     let kv_width = kv_heads * width;
     let row_values = heads * width;
-    for (history, prompt) in [(30_208_usize, 512_usize), (3_072, 1_024)] {
+    for (history, prompt) in [(0_usize, 2_051_usize), (7_168, 1_024), (30_208, 512)] {
         let length = history + prompt;
         let mut numbers = Numbers(0x5eed_0d1e);
         let pool_blocks = length.div_ceil(POOL);
@@ -1449,6 +1536,13 @@ fn selected_prompt_attention_walk_speed() {
         for row in 0..prompt {
             // the block the row stands in, only while it is incomplete (a complete one would be a 513th of the budget)
             let position = history + row;
+            if !qsa::selects(position) {
+                // a row that sees no more complete blocks than the budget takes every block it attends
+                for block in 0..qsa::attended_blocks(position) {
+                    masks[row * mask_stride + block / 32] |= 1 << (block % 32);
+                }
+                continue;
+            }
             let open_block = (qsa::attended_blocks(position) > qsa::visible_blocks(position))
                 .then(|| qsa::attended_blocks(position) - 1);
             for &block in chosen.iter().chain(open_block.iter()) {
@@ -1468,7 +1562,7 @@ fn selected_prompt_attention_walk_speed() {
         .expect("a shape");
         let mut output = zeroed(device, prompt * row_values * 4);
         let mut best = f64::MAX;
-        for _ in 0..20 {
+        for _ in 0..60 {
             let report = device
                 .run(&[opened
                     .kernels

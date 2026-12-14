@@ -51,7 +51,6 @@ struct StreamBf16 {
     norm: MetalPipeline,
     write_norm: MetalPipeline,
     mix_scalars: MetalPipeline,
-    route_logits_prompt: MetalPipeline,
     combine: MetalPipeline,
     norm_gate: MetalPipeline,
     qsa_prep: MetalPipeline,
@@ -78,6 +77,8 @@ pub(crate) struct StreamKernels {
     route_logits_prompt: MetalPipeline,
     route: MetalPipeline,
     order: MetalPipeline,
+    /// Each block's expert counts for a slot order of several blocks.
+    order_count: MetalPipeline,
     /// A pass of one row's route and slot order in one launch.
     route_order_one_row: MetalPipeline,
     combine: MetalPipeline,
@@ -113,7 +114,9 @@ pub(crate) struct StreamKernels {
     /// MLX affine width and group, `None` where the pipeline cannot run its [`LONE_ROWS_THREADS`]), then the L2 norms,
     /// the delta rule, the output norm and gate (`None` where the pipeline cannot run its [`GDN_STEP_THREADS`]).
     lone_rows_conv: ByHeader,
-    gdn_step: Option<MetalPipeline>,
+    /// The step over a half state (`stream_gdn_step_h16`) and over a `f32` one (`stream_gdn_step_f32`).
+    gdn_step_h16: Option<MetalPipeline>,
+    gdn_step_f32: Option<MetalPipeline>,
     /// A lone decode row's gated residual read in two launches split by branch (the ADR-0050 amendment of 2026-12-12),
     /// one an MLX affine width and group in [`affine_expert_index`]'s order: the write, the norm and the `[down | inject]`
     /// product's branch sums, then the mix, the `up` product and the mixed read; `None` where the pipeline cannot run its
@@ -151,8 +154,8 @@ const READ_BRANCH_MOST_HIDDEN: usize = 4_096;
 
 /// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
 const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
-/// `GDN_STEP_THREADS` in `stream.metal`: a value head's four 32-column blocks of four parts.
-const GDN_STEP_THREADS: usize = 512;
+/// `GDN_STEP_THREADS` in `stream.metal`: a value head's four 32-column blocks of eight parts.
+const GDN_STEP_THREADS: usize = 1_024;
 /// **The taps a lone decode row's convolution takes** ([`StreamKernels::lone_rows_conv`]): the rule of
 /// [`crate::shape::ConvShape`], the five launches' `causal_conv_silu_f32`, so the one launch refuses what they refuse
 /// (one tap, no history; past `CONV_MAX_KERNEL`, the kernel's window, [`crate::shape::MAX_CONV_KERNEL`]).
@@ -423,9 +426,12 @@ impl StreamKernels {
             "lone_rows_conv_affine",
             Some(LONE_ROWS_THREADS),
         )?;
-        let gdn_step = pipeline("stream_gdn_step_f32")?;
-        let gdn_step =
-            (gdn_step.max_threads_per_threadgroup() >= GDN_STEP_THREADS).then_some(gdn_step);
+        let gdn_step = |name: &str| -> Result<Option<MetalPipeline>, MetalError> {
+            let step = pipeline(name)?;
+            Ok((step.max_threads_per_threadgroup() >= GDN_STEP_THREADS).then_some(step))
+        };
+        let gdn_step_h16 = gdn_step("stream_gdn_step_h16")?;
+        let gdn_step_f32 = gdn_step("stream_gdn_step_f32")?;
         let read_down = affine_family(
             device,
             &library,
@@ -473,7 +479,6 @@ impl StreamKernels {
                 norm: pipeline("stream_norm_bf16")?,
                 write_norm: pipeline("stream_write_norm_bf16")?,
                 mix_scalars: pipeline("stream_mix_scalars_bf16")?,
-                route_logits_prompt: pipeline("stream_route_logits_prompt_bf16")?,
                 combine: pipeline("stream_combine_bf16")?,
                 norm_gate: pipeline("stream_norm_gate_bf16")?,
                 qsa_prep: pipeline("stream_qsa_prep_bf16")?,
@@ -495,6 +500,7 @@ impl StreamKernels {
             route_logits_prompt: pipeline("stream_route_logits_prompt_f32")?,
             route: pipeline("stream_route_f32")?,
             order: pipeline("stream_route_order")?,
+            order_count: pipeline("stream_route_order_count")?,
             route_order_one_row: pipeline("stream_route_order_one_row")?,
             combine: pipeline("stream_combine_f32")?,
             gate_up,
@@ -516,7 +522,8 @@ impl StreamKernels {
             lone_rows,
             lone_gated,
             lone_rows_conv,
-            gdn_step,
+            gdn_step_h16,
+            gdn_step_f32,
             read_down,
             read_up,
             route_gate_up_one_row,
@@ -640,14 +647,33 @@ impl StreamKernels {
 
     /// **Whether a lone decode row's recurrent mixer runs in two launches** ([`Self::lone_rows_conv`],
     /// [`Self::gdn_step`]) over these planes on this device: the four planes share a setting the pipeline runs, the
-    /// convolution's taps within [`CONV_TAPS`], the step's pipeline runs.
-    pub(crate) fn recurrent_two_launches_serve(&self, planes: &[LonePlane; 4], taps: u32) -> bool {
-        self.gdn_step.is_some()
+    /// convolution's taps within [`CONV_TAPS`], the step's pipeline for the state `kernels` keep runs.
+    pub(crate) fn recurrent_two_launches_serve(
+        &self,
+        kernels: &crate::kernels::KernelSet,
+        planes: &[LonePlane; 4],
+        taps: u32,
+    ) -> bool {
+        self.gdn_step_serves(kernels)
             && CONV_TAPS.contains(&taps)
             && planes
                 .iter()
                 .all(|plane| plane.setting == planes[0].setting)
             && planes[0].index(&self.lone_rows_conv).is_ok()
+    }
+
+    /// **Whether [`Self::gdn_step`] runs a step of the state `kernels` keep** on this device.
+    pub(crate) fn gdn_step_serves(&self, kernels: &crate::kernels::KernelSet) -> bool {
+        self.gdn_step_of(kernels).is_some()
+    }
+
+    /// The lone step's pipeline for the state `kernels` keep.
+    fn gdn_step_of(&self, kernels: &crate::kernels::KernelSet) -> Option<&MetalPipeline> {
+        if kernels.state_is_half(128) {
+            self.gdn_step_h16.as_ref()
+        } else {
+            self.gdn_step_f32.as_ref()
+        }
     }
 
     /// **A lone decode row's four products with the convolution of the first** (`stream_lone_rows_conv_affine`): what
@@ -705,13 +731,15 @@ impl StreamKernels {
         ))
     }
 
-    /// **A lone decode row's Gated DeltaNet step in one launch** (`stream_gdn_step_f32`, a threadgroup a value head):
-    /// what `l2_norm_f32` over the query and key heads, `gated_delta_w128_h16_parts` over one token and
-    /// [`Self::norm_gate`] write, word for word (a device test holds them so), from the convolved row: the state
-    /// updated in place, `output` the gated norm. The width-128 half state alone.
+    /// **A lone decode row's Gated DeltaNet step in one launch** (`stream_gdn_step_h16` or `stream_gdn_step_f32` by the
+    /// state `kernels` keep, a threadgroup a value head): what `l2_norm_f32` over the query and key heads,
+    /// [`crate::kernels::KernelSet::gated_delta_parts`] over one token and [`Self::norm_gate`] write, word for word (a
+    /// device test holds them so), from the convolved row: the state updated in place, `output` the gated norm. Heads of
+    /// 128 alone.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gdn_step<'a>(
         &'a self,
+        kernels: &crate::kernels::KernelSet,
         delta: crate::shape::DeltaShape,
         (l2_epsilon, norm_epsilon): (f32, f32),
         (convolved, alpha, beta, dt_bias, decay_scale): (
@@ -726,16 +754,16 @@ impl StreamKernels {
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let refused = |reason: String| MetalError::InvalidShape {
-            kernel: "stream_gdn_step_f32",
+            kernel: "stream_gdn_step",
             reason,
         };
         let pipeline = self
-            .gdn_step
-            .as_ref()
+            .gdn_step_of(kernels)
             .ok_or_else(|| refused("the pipeline does not run its threads here".to_owned()))?;
+        let half = kernels.state_is_half(128);
         if delta.width() != 128 || delta.tokens() != 1 {
             return Err(refused(format!(
-                "width {} over {} tokens: the step is one token of the width-128 half state",
+                "width {} over {} tokens: the step is one token of a width-128 state",
                 delta.width(),
                 delta.tokens()
             )));
@@ -745,7 +773,11 @@ impl StreamKernels {
         at_least("beta", beta.byte_len(), delta.gate_bytes())?;
         at_least("dt_bias", dt_bias.byte_len(), delta.head_bytes())?;
         at_least("decay_scale", decay_scale.byte_len(), delta.head_bytes())?;
-        at_least("state", state.byte_len(), delta.state_bytes() / 2)?;
+        at_least(
+            "state",
+            state.byte_len(),
+            delta.state_bytes() / if half { 2 } else { 1 },
+        )?;
         at_least("norm_weight", norm_weight.byte_len(), 128 * 4)?;
         at_least("gate", gate.byte_len(), delta.output_bytes())?;
         at_least("output", output.byte_len(), delta.output_bytes())?;
@@ -1106,53 +1138,8 @@ impl StreamKernels {
         ))
     }
 
-    /// A prompt chunk's [`Self::route_logits`] over the bf16 block input (`stream_route_logits_prompt_bf16`), the
-    /// logits `f32`.
-    pub(crate) fn route_logits_prompt_bf16<'a>(
-        &'a self,
-        shape: RoutedShape,
-        input: impl KernelInput<'a>,
-        router: impl KernelInput<'a>,
-        shared_gate: impl KernelInput<'a>,
-        logits: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let k = "stream_route_logits_prompt_bf16";
-        at_least("input", input.byte_len(), shape.hidden_bytes() / 2)?;
-        at_least("router", router.byte_len(), shape.router_bytes())?;
-        at_least("shared_gate", shared_gate.byte_len(), shape.hidden() * 4)?;
-        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
-        if !shape.hidden().is_multiple_of(ROUTE_TILE) {
-            return Err(MetalError::InvalidShape {
-                kernel: k,
-                reason: format!(
-                    "a hidden size of {} is not whole {ROUTE_TILE}-column stages",
-                    shape.hidden()
-                ),
-            });
-        }
-        let pipeline = &self.bf16.route_logits_prompt;
-        Ok(MetalDispatch::checked(
-            pipeline,
-            vec![
-                input.bind(),
-                router.bind(),
-                shared_gate.bind(),
-                logits.bind(),
-                MetalBinding::Inline(shape.route_words()),
-                MetalBinding::Inline(crate::stream_shape::words(&[u32::try_from(shape.rows())
-                    .map_err(|_| {
-                    MetalError::InvalidShape {
-                        kernel: k,
-                        reason: "rows past 32 bits".to_owned(),
-                    }
-                })?])),
-            ],
-            shape.route_logit_tiles(),
-            [fixed_threads(pipeline, ROUTE_TILE_THREADS)?, 1, 1],
-        ))
-    }
-
-    /// [`Self::combine`] on the bf16 road (`stream_combine_bf16`): the shared expert's rows and the block output bf16.
+    /// [`Self::combine`] on the bf16 road (`stream_combine_bf16`): the experts' outputs (the down tiles' bf16 words), the
+    /// shared expert's rows and the block output bf16.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn combine_bf16<'a>(
         &'a self,
@@ -1164,7 +1151,7 @@ impl StreamKernels {
         gates: impl KernelInput<'a>,
         combined: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        at_least("outputs", outputs.byte_len(), shape.output_bytes())?;
+        at_least("outputs", outputs.byte_len(), shape.output_bytes() / 2)?;
         at_least("slot_of", slot_of.byte_len(), shape.slot_bytes())?;
         at_least("weights", weights.byte_len(), shape.slot_bytes())?;
         at_least("shared", shared.byte_len(), shape.hidden_bytes() / 2)?;
@@ -1744,12 +1731,44 @@ impl StreamKernels {
         ))
     }
 
-    /// **The pass's slot order and work list** from its ids.
+    /// **Each block's expert counts** (`stream_route_order_count`, a threadgroup a block of
+    /// [`crate::stream_shape::ORDER_BLOCK`] slots), what [`Self::order`] reads for a pass of more than one block; a pass
+    /// of one block is refused (its order counts its own slots).
+    pub(crate) fn order_count<'a>(
+        &'a self,
+        shape: RoutedShape,
+        ids: impl KernelInput<'a>,
+        counts: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.order_blocks() < 2 {
+            return Err(MetalError::InvalidShape {
+                kernel: "stream_route_order_count",
+                reason: format!("a pass of {} slots is one block", shape.slots()),
+            });
+        }
+        at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("counts", counts.byte_len(), shape.order_count_bytes())?;
+        let threads = fixed_threads(&self.order_count, ROUTE_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.order_count,
+            vec![
+                ids.bind(),
+                counts.bind(),
+                MetalBinding::Inline(shape.order_words()),
+            ],
+            [shape.order_blocks(), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The pass's slot order and work list** from its ids (`stream_route_order`, a threadgroup a block of
+    /// [`crate::stream_shape::ORDER_BLOCK`] slots): a pass of more than one block reads [`Self::order_count`]'s
+    /// `counts`, encoded after it; a pass of one block counts its own and reads none.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn order<'a>(
         &'a self,
         shape: RoutedShape,
-        ids: impl KernelInput<'a>,
+        (ids, counts): (impl KernelInput<'a>, impl KernelInput<'a>),
         order: impl KernelOutput<'a>,
         slot_of: impl KernelOutput<'a>,
         offsets: impl KernelOutput<'a>,
@@ -1757,6 +1776,7 @@ impl StreamKernels {
         items: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("ids", ids.byte_len(), shape.slot_bytes())?;
+        at_least("counts", counts.byte_len(), shape.order_count_bytes())?;
         at_least("order", order.byte_len(), shape.slot_bytes())?;
         at_least("slot_of", slot_of.byte_len(), shape.slot_bytes())?;
         at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
@@ -1767,6 +1787,7 @@ impl StreamKernels {
             &self.order,
             vec![
                 ids.bind(),
+                counts.bind(),
                 order.bind(),
                 slot_of.bind(),
                 offsets.bind(),
@@ -1774,7 +1795,7 @@ impl StreamKernels {
                 items.bind(),
                 MetalBinding::Inline(shape.order_words()),
             ],
-            [1, 1, 1],
+            [shape.order_blocks(), 1, 1],
             [threads, 1, 1],
         ))
     }

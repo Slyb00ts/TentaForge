@@ -5004,7 +5004,17 @@ fn delta_inputs(
     tokens: usize,
     order: crate::shape::ValueHeadOrder,
 ) -> (DeltaShape, [Vec<f32>; 5], Vec<u8>) {
-    let (key_heads, value_heads, width) = (16usize, 48usize, 128usize);
+    delta_inputs_of(numbers, tokens, order, 48)
+}
+
+/// [`delta_inputs`] over `value_heads` value heads (a multiple of 16).
+fn delta_inputs_of(
+    numbers: &mut Numbers,
+    tokens: usize,
+    order: crate::shape::ValueHeadOrder,
+    value_heads: usize,
+) -> (DeltaShape, [Vec<f32>; 5], Vec<u8>) {
+    let (key_heads, width) = (16usize, 128usize);
     let shape = DeltaShape::new(
         tokens as u32,
         key_heads as u32,
@@ -5038,139 +5048,378 @@ fn delta_inputs(
     (shape, [mixed, alpha, beta, dt_bias, decay], state)
 }
 
-/// **Cutting a head's columns over several threadgroups moves no bit.** A column of the delta rule's state is summed from
-/// that column and the head's shared scalars alone, so `gated_delta_blocks` with 1, 2, 4, 8 or 16 threadgroups a head
-/// writes the same output rows and the same state bytes, over one token (decode), a verify-sized run and a prompt chunk;
-/// and so does `gated_delta_parts` (the rows' parts on SIMD groups, met in threadgroup memory), the kernel a pass of at
-/// most `DELTA_PARTS_MOST_TOKENS` rows runs; in both value-head orders (llama.cpp's tiling and Qwen4's grouping). A
-/// longer run's rows bound four bytes into their buffer (`gated_delta_f32` admits any four-byte view) give the same bytes.
+/// A half state's bytes widened exactly to `f32` ones (the same values, the `f32` state's buffer).
+fn half_state_widened(state: &[u8]) -> Vec<u8> {
+    state
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|word| fp16_to_f32(u16::from_le_bytes(*word)).to_le_bytes())
+        .collect()
+}
+
+/// **Cutting a pass or a head's columns moves no bit.** A column of the width-128 delta rule's state is summed from that
+/// column and the head's shared scalars alone, in one order per token, so the pipelined kernel (`gated_delta_lanes`, a
+/// head's columns over eight threadgroups), the parts kernel (`gated_delta_parts`, a column's parts on SIMD groups, the
+/// kernel of a pass of at most `DELTA_PARTS_MOST_TOKENS` rows), the same rows as single steps, and the rows cut in two
+/// passes inside and at the edges of a staged block all write the same output rows and state bytes, over one token
+/// (decode), verify-sized runs, a block and a half and a prompt chunk, in both value-head orders (llama.cpp's tiling and
+/// Qwen4's grouping), the state in half and in `f32`. A longer run's rows bound four bytes into their buffer
+/// (`gated_delta_f32` admits any four-byte view) give the same bytes.
 ///
-/// **Mutation.** Meet the parts' sums as `((p0 + p1) + p2) + p3`, or round the state to half only at the call's end:
-/// the parts kernel's bytes differ.
+/// **Mutation.** Meet the parts' partials as `((p0 + p1) + p2) + p3`, meet a full block's four tokens in another tree
+/// than the lanes' (`delta_met_four`), or round the half state only at the call's end: the parts kernel's or the single
+/// steps' bytes differ.
 #[test]
 #[ignore = "opens the Metal device"]
+#[allow(clippy::too_many_lines)]
 fn the_delta_rule_column_cut_moves_no_bit() {
     let Opened {
-        device, kernels, ..
-    } = &open!();
-    if !kernels.state_is_half(128) {
-        eprintln!("the half-state delta kernel is not in use on this device: skipped");
-        return;
-    }
+        device,
+        mut kernels,
+        ..
+    } = open!();
+    let device = &device;
     let mut numbers = Numbers(0x0d17_a000);
-    for (order, tokens) in [
-        crate::shape::ValueHeadOrder::Tiled,
-        crate::shape::ValueHeadOrder::Grouped,
-    ]
-    .into_iter()
-    .flat_map(|order| [1usize, 2, 5, 16, 17, 64, 300].map(|tokens| (order, tokens)))
-    {
-        let (shape, inputs, state) = delta_inputs(&mut numbers, tokens, order);
-        let buffers = inputs
-            .each_ref()
-            .map(|values| filled(device, &f32_bytes(values)));
-        let mut reference: Option<(Vec<u8>, Vec<u8>)> = None;
-        // every cut, then (blocks 0) the parts kernel
-        for blocks in [1usize, 2, 4, 8, 16, 0] {
-            let mut state_buffer = filled(device, &state);
-            let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
-            let dispatch = if blocks == 0 {
-                kernels.gated_delta_parts(
-                    shape,
-                    &buffers[0],
-                    &buffers[1],
-                    &buffers[2],
-                    &buffers[3],
-                    &buffers[4],
-                    &mut state_buffer,
-                    &mut output,
-                )
+    for half in [true, false] {
+        kernels.set_recurrent_state_half(half);
+        let kernels = &kernels;
+        for (order, tokens) in [
+            crate::shape::ValueHeadOrder::Tiled,
+            crate::shape::ValueHeadOrder::Grouped,
+        ]
+        .into_iter()
+        .flat_map(|order| [1usize, 2, 5, 16, 17, 25, 64, 300].map(|tokens| (order, tokens)))
+        {
+            let (shape, inputs, state) = delta_inputs(&mut numbers, tokens, order);
+            let state = if half {
+                state
             } else {
-                kernels.gated_delta_blocks(
-                    shape,
-                    blocks,
-                    &buffers[0],
-                    &buffers[1],
-                    &buffers[2],
-                    &buffers[3],
-                    &buffers[4],
-                    &mut state_buffer,
-                    &mut output,
-                )
+                half_state_widened(&state)
             };
-            device
-                .run(&[dispatch.expect("a dispatch")])
-                .expect("it runs");
-            let got = (output.as_bytes().to_vec(), state_buffer.as_bytes().to_vec());
-            match &reference {
+            let buffers = inputs
+                .each_ref()
+                .map(|values| filled(device, &f32_bytes(values)));
+            let value_heads = shape.value_heads() as usize;
+            let channels = shape.channels() as usize;
+            let mut reference: Option<(Vec<u8>, Vec<u8>)> = None;
+            let mut check = |got: (Vec<u8>, Vec<u8>), what: &str| match &reference {
                 None => {
                     // a fingerprint of the bytes, to compare builds (FNV-1a over output then state)
                     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
                     for byte in got.0.iter().chain(&got.1) {
                         hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
                     }
-                    eprintln!("DELTA-BYTES {order:?} tokens={tokens} fnv={hash:016x}");
+                    eprintln!("DELTA-BYTES half={half} {order:?} tokens={tokens} fnv={hash:016x}");
                     reference = Some(got);
                 }
                 Some(first) => assert!(
                     *first == got,
-                    "{order:?}: {blocks} threadgroups a head (0: the parts kernel) differ from one over {tokens} tokens"
+                    "half={half} {order:?}: {what} differs over {tokens} tokens"
                 ),
+            };
+            {
+                // the rows from `first` in passes of `cuts` tokens on the pipelined kernel or the parts kernel
+                let passes = |cuts: &[usize], parts: bool| -> (Vec<u8>, Vec<u8>) {
+                    let mut state_buffer = filled(device, &state);
+                    let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
+                    let mut first = 0;
+                    for &cut in cuts {
+                        let pass = DeltaShape::new(
+                            cut as u32,
+                            shape.key_heads(),
+                            shape.value_heads(),
+                            128,
+                            shape.query_scale(),
+                        )
+                        .and_then(|pass| pass.with_order(order))
+                        .expect("a pass");
+                        let view = |buffer, row: usize| {
+                            crate::device::MetalView::new(buffer, first * row * 4, cut * row * 4)
+                                .expect("a view")
+                        };
+                        let out = crate::device::MetalViewMut::new(
+                            &mut output,
+                            first * value_heads * 128 * 4,
+                            cut * value_heads * 128 * 4,
+                        )
+                        .expect("a view");
+                        let operands = (
+                            view(&buffers[0], channels),
+                            view(&buffers[1], value_heads),
+                            view(&buffers[2], value_heads),
+                        );
+                        let dispatch = if parts {
+                            kernels.gated_delta_parts(
+                                pass,
+                                operands.0,
+                                operands.1,
+                                operands.2,
+                                &buffers[3],
+                                &buffers[4],
+                                &mut state_buffer,
+                                out,
+                            )
+                        } else {
+                            kernels.gated_delta_lanes(
+                                pass,
+                                operands.0,
+                                operands.1,
+                                operands.2,
+                                &buffers[3],
+                                &buffers[4],
+                                &mut state_buffer,
+                                out,
+                            )
+                        };
+                        device
+                            .run(&[dispatch.expect("a dispatch")])
+                            .expect("it runs");
+                        first += cut;
+                    }
+                    (output.as_bytes().to_vec(), state_buffer.as_bytes().to_vec())
+                };
+                check(passes(&[tokens], false), "the pipelined kernel");
+                check(passes(&[tokens], true), "the parts kernel");
+                check(passes(&vec![1; tokens], true), "single steps");
+                for cut in [1usize, 4, 15, 16, 17] {
+                    if cut < tokens {
+                        check(
+                            passes(&[cut, tokens - cut], false),
+                            &format!("passes cut at {cut}"),
+                        );
+                    }
+                }
             }
-        }
-        // the rows bound four bytes into their buffer (a view the shuffled kernel admits): its four-float copies read
-        // them unaligned, the same bits
-        if tokens > crate::kernels::DELTA_PARTS_MOST_TOKENS as usize {
-            let rows = f32_bytes(&inputs[0]);
-            let shifted = filled(device, &[&[0_u8; 4][..], &rows].concat());
-            let mut state_buffer = filled(device, &state);
-            let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
-            let dispatch = kernels.gated_delta_f32(
-                shape,
-                crate::device::MetalView::new(&shifted, 4, rows.len()).expect("a view"),
-                &buffers[1],
-                &buffers[2],
-                &buffers[3],
-                &buffers[4],
-                &mut state_buffer,
-                &mut output,
-            );
-            device
-                .run(&[dispatch.expect("a dispatch")])
-                .expect("it runs");
-            let got = (output.as_bytes().to_vec(), state_buffer.as_bytes().to_vec());
-            assert!(
-                reference.as_ref() == Some(&got),
-                "{order:?}: the rows four bytes into their buffer differ over {tokens} tokens"
-            );
+            // the rows bound four bytes into their buffer (a view the pipelined kernels admit): their four-float copies
+            // read them unaligned, the same bits
+            if tokens > crate::kernels::DELTA_PARTS_MOST_TOKENS as usize {
+                let rows = f32_bytes(&inputs[0]);
+                let shifted = filled(device, &[&[0_u8; 4][..], &rows].concat());
+                let mut state_buffer = filled(device, &state);
+                let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
+                let dispatch = kernels.gated_delta_f32(
+                    shape,
+                    crate::device::MetalView::new(&shifted, 4, rows.len()).expect("a view"),
+                    &buffers[1],
+                    &buffers[2],
+                    &buffers[3],
+                    &buffers[4],
+                    &mut state_buffer,
+                    &mut output,
+                );
+                device
+                    .run(&[dispatch.expect("a dispatch")])
+                    .expect("it runs");
+                check(
+                    (output.as_bytes().to_vec(), state_buffer.as_bytes().to_vec()),
+                    "the rows four bytes into their buffer",
+                );
+            }
         }
     }
 }
 
+/// **The eight-lane order is no less accurate than the four-lane one it replaced** at Qwen4-35B-A3B's shape (16 key and
+/// 32 value heads of 128, grouped) over 256 tokens: the pipelined kernel's output rows and final state against the
+/// recurrence in `f64` from the same `f32` operands (the half state rounded to half after every token there too), the
+/// worst and the RMS error printed (`DELTA-ACCURACY`) and held at or under the four-lane kernel's on these inputs
+/// (`FOUR_LANE`, measured on the M5 Max 2026-12-13 before it was deleted).
+#[test]
+#[ignore = "opens the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn the_eight_lane_delta_rule_is_no_less_accurate() {
+    let Opened {
+        device,
+        mut kernels,
+        ..
+    } = open!();
+    let device = &device;
+    let tokens = 256_usize;
+    let mut numbers = Numbers(0x0d17_acc0);
+    let (shape, inputs, state) = delta_inputs_of(
+        &mut numbers,
+        tokens,
+        crate::shape::ValueHeadOrder::Grouped,
+        32,
+    );
+    let [mixed, alpha, beta_raw, dt_bias, decay_scale] = &inputs;
+    let (key_heads, value_heads, width) = (16_usize, 32_usize, 128_usize);
+    let channels = shape.channels() as usize;
+    let key_span = key_heads * width;
+    let scale = f64::from(shape.query_scale());
+    let half_values: Vec<f32> = state
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|word| fp16_to_f32(u16::from_le_bytes(*word)))
+        .collect();
+    // the recurrence in f64, `round` applied to the state after every token
+    let exact = |round: &dyn Fn(f64) -> f64| -> (Vec<f64>, Vec<f64>) {
+        let mut s: Vec<f64> = half_values.iter().map(|v| f64::from(*v)).collect();
+        let mut out = vec![0.0_f64; tokens * value_heads * width];
+        for t in 0..tokens {
+            let row = &mixed[t * channels..(t + 1) * channels];
+            for h in 0..value_heads {
+                let kh = h / (value_heads / key_heads);
+                let q = &row[kh * width..(kh + 1) * width];
+                let k = &row[key_span + kh * width..key_span + (kh + 1) * width];
+                let v = &row[2 * key_span + h * width..2 * key_span + (h + 1) * width];
+                let a = f64::from(alpha[t * value_heads + h]) + f64::from(dt_bias[h]);
+                let softplus = if a > 20.0 { a } else { (1.0 + a.exp()).ln() };
+                let decay = (softplus * f64::from(decay_scale[h])).exp();
+                let beta = 1.0 / (1.0 + (-f64::from(beta_raw[t * value_heads + h])).exp());
+                let head = &mut s[h * width * width..(h + 1) * width * width];
+                for j in 0..width {
+                    let mut read = 0.0;
+                    for i in 0..width {
+                        head[i * width + j] *= decay;
+                        read += head[i * width + j] * f64::from(k[i]);
+                    }
+                    let delta = beta * (f64::from(v[j]) - read);
+                    let mut o = 0.0;
+                    for i in 0..width {
+                        head[i * width + j] += f64::from(k[i]) * delta;
+                        o += head[i * width + j] * f64::from(q[i]) * scale;
+                        head[i * width + j] = round(head[i * width + j]);
+                    }
+                    out[(t * value_heads + h) * width + j] = o;
+                }
+            }
+        }
+        (out, s)
+    };
+    let errors = |got: &[f32], want: &[f64]| -> (f64, f64) {
+        let mut worst = 0.0_f64;
+        let mut squares = 0.0_f64;
+        for (g, w) in got.iter().zip(want) {
+            let d = (f64::from(*g) - w).abs();
+            worst = worst.max(d);
+            squares += d * d;
+        }
+        (worst, (squares / want.len() as f64).sqrt())
+    };
+    let buffers = inputs
+        .each_ref()
+        .map(|values| filled(device, &f32_bytes(values)));
+    // (state, output worst, output RMS, state worst, state RMS) of the four-lane kernel, each rounded up in its last digit
+    const FOUR_LANE: [(&str, f64, f64, f64, f64); 2] = [
+        ("f32", 1.597e-8, 5.364e-10, 6.494e-8, 3.433e-9),
+        ("half", 4.467e-6, 2.904e-8, 1.222e-4, 4.820e-7),
+    ];
+    for half in [false, true] {
+        kernels.set_recurrent_state_half(half);
+        let (want_out, want_state) = if half {
+            exact(&|x| f64::from(fp16_to_f32(tenta_quant::f32_to_fp16(x as f32))))
+        } else {
+            exact(&|x| x)
+        };
+        let mut state_buffer = filled(
+            device,
+            &if half {
+                state.clone()
+            } else {
+                half_state_widened(&state)
+            },
+        );
+        let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * value_heads * width]));
+        let dispatch = kernels.gated_delta_lanes(
+            shape,
+            &buffers[0],
+            &buffers[1],
+            &buffers[2],
+            &buffers[3],
+            &buffers[4],
+            &mut state_buffer,
+            &mut output,
+        );
+        device
+            .run(&[dispatch.expect("a dispatch")])
+            .expect("it runs");
+        let got_state: Vec<f32> = if half {
+            state_buffer
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|word| fp16_to_f32(u16::from_le_bytes(*word)))
+                .collect()
+        } else {
+            read_f32s(&state_buffer)
+        };
+        let out = errors(&read_f32s(&output), &want_out);
+        let st = errors(&got_state, &want_state);
+        let name = if half { "half" } else { "f32" };
+        eprintln!(
+            "DELTA-ACCURACY state={name}: output worst {:.3e} rms {:.3e}, state worst {:.3e} rms {:.3e}",
+            out.0, out.1, st.0, st.1
+        );
+        let (_, out_worst, out_rms, state_worst, state_rms) = FOUR_LANE[usize::from(half)];
+        assert!(
+            out.0 <= out_worst && out.1 <= out_rms && st.0 <= state_worst && st.1 <= state_rms,
+            "{name} state: the eight-lane order's error is past the four-lane kernel's"
+        );
+    }
+}
+
+/// **Diagnostic: the delta rule's device time at Qwen4-35B-A3B's shape** (16 key and 32 value heads of 128, grouped;
+/// ignored, prints `DELTA`): one row, 16 rows and a 2,048-row prompt pass, the state in half and in `f32`, over `f32`
+/// rows (the dispatcher's kernel for the pass) and, on the `f32` state, bf16 rows (the bf16 road's prompt kernel). Each
+/// figure the best of 300 runs.
 #[test]
 #[ignore = "a timing, not a check: run alone with --nocapture"]
 fn delta_rule_column_cut_speed() {
     let Opened {
-        device, kernels, ..
-    } = &open!();
+        device,
+        mut kernels,
+        ..
+    } = open!();
     let mut numbers = Numbers(0x0d17_a001);
-    for tokens in [1usize, 16, 512, 512] {
-        let (shape, inputs, state) =
-            delta_inputs(&mut numbers, tokens, crate::shape::ValueHeadOrder::Tiled);
-        let buffers = inputs
-            .each_ref()
-            .map(|values| filled(device, &f32_bytes(values)));
-        // every cut, then (blocks 0) the parts kernel for a pass it serves
-        for blocks in [1usize, 2, 4, 8, 16, 0] {
-            if blocks == 0 && tokens > crate::kernels::DELTA_PARTS_MOST_TOKENS as usize {
-                continue;
-            }
-            let mut state_buffer = filled(device, &state);
-            let mut output = filled(device, &f32_bytes(&vec![0.0; tokens * 48 * 128]));
+    for (half, road) in [
+        (true, "f32 rows"),
+        (false, "f32 rows"),
+        (false, "bf16 rows"),
+    ] {
+        kernels.set_recurrent_state_half(half);
+        for tokens in [1usize, 16, 2_048] {
+            let (shape, inputs, state) = delta_inputs_of(
+                &mut numbers,
+                tokens,
+                crate::shape::ValueHeadOrder::Grouped,
+                32,
+            );
+            let state = if half {
+                state
+            } else {
+                half_state_widened(&state)
+            };
+            let buffers = inputs
+                .each_ref()
+                .map(|values| filled(&device, &f32_bytes(values)));
+            let bf16 = |values: &[f32]| -> Vec<u8> {
+                values
+                    .iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect()
+            };
+            let bf16_buffers =
+                [&inputs[0], &inputs[1], &inputs[2]].map(|v| filled(&device, &bf16(v)));
+            let mut state_buffer = filled(&device, &state);
+            let mut output = filled(&device, &f32_bytes(&vec![0.0; tokens * 32 * 128]));
             let mut best = f64::MAX;
             for _ in 0..300 {
-                let dispatch = if blocks == 0 {
-                    kernels.gated_delta_parts(
+                let dispatch = match road {
+                    "bf16 rows" => kernels.gated_delta_bf16(
+                        shape,
+                        &bf16_buffers[0],
+                        &bf16_buffers[1],
+                        &bf16_buffers[2],
+                        &buffers[3],
+                        &buffers[4],
+                        &mut state_buffer,
+                        &mut output,
+                    ),
+                    _ => kernels.gated_delta_f32(
                         shape,
                         &buffers[0],
                         &buffers[1],
@@ -5179,19 +5428,7 @@ fn delta_rule_column_cut_speed() {
                         &buffers[4],
                         &mut state_buffer,
                         &mut output,
-                    )
-                } else {
-                    kernels.gated_delta_blocks(
-                        shape,
-                        blocks,
-                        &buffers[0],
-                        &buffers[1],
-                        &buffers[2],
-                        &buffers[3],
-                        &buffers[4],
-                        &mut state_buffer,
-                        &mut output,
-                    )
+                    ),
                 };
                 let report = device
                     .run(&[dispatch.expect("a dispatch")])
@@ -5199,7 +5436,8 @@ fn delta_rule_column_cut_speed() {
                 best = best.min(report.gpu_seconds);
             }
             eprintln!(
-                "DELTA tokens={tokens} blocks={blocks}: {:.1} us",
+                "DELTA state={} {road} tokens={tokens}: {:.1} us",
+                if half { "half" } else { "f32" },
                 best * 1e6
             );
         }
@@ -5852,47 +6090,213 @@ fn q40_exact_rows(
         .collect()
 }
 
-/// **Diagnostic: Qwen4-35B-A3B's 8-bit affine products at a prompt pass of 512 rows** (ignored; prints `Q4PRODUCT`):
-/// each matrix the Stream program runs per layer (the stream's `[down | inject]` and `up`, the Gated DeltaNet's and the
-/// attention's projections, the shared expert's), the best of nine runs after a warm-up. FLOPs: `2 M N K`.
+/// **Diagnostic: Qwen4-35B-A3B's 8-bit affine products, each order the engine has** (ignored; prints `Q4PRODUCT`): each
+/// matrix the Stream program runs per layer (the stream's `[down | inject]` and `up`, the Gated DeltaNet's and the
+/// attention's projections, the shared expert's), its pairs in the release's bf16 header, summed in eight K groups and
+/// with one accumulator: the prompt product at 2,048 and 512 rows (`f32` road, half operand and `f32` sums written) and
+/// the bf16 road's at 2,048 rows, and the decode tile at 2, 4, 8 and 16 rows. Each figure the best of nine runs, the two
+/// orders alternated run by run after a warm-up. FLOPs: `2 M N K`.
 #[test]
 #[ignore = "a timing diagnostic"]
-fn diagnostic_qwen4_affine_products_at_512_rows() {
+fn diagnostic_qwen4_affine_products() {
     let Opened {
         device, kernels, ..
     } = &open!();
     let mut numbers = Numbers(0x5eed_4a4b);
-    let tokens = 512_u32;
+    let most = 2_048_u32;
     for (label, rows, columns, group) in [
         ("warm", 8_192_u32, 2_048_u32, 64_usize),
-        ("warm", 8_192, 2_048, 64),
-        ("down|inject", 260, 8_192, 64),
-        ("up", 8_192, 256, 64),
         ("qkv", 8_192, 2_048, 64),
         ("z", 4_096, 2_048, 64),
-        ("alpha", 32, 2_048, 64),
         ("delta out", 2_048, 4_096, 64),
         ("k", 512, 2_048, 64),
         ("index", 640, 2_048, 64),
+        ("alpha", 32, 2_048, 64),
+        ("down|inject", 260, 8_192, 64),
+        ("up", 8_192, 256, 64),
         ("shared gate", 512, 2_048, 128),
         ("shared down", 2_048, 512, 128),
     ] {
-        let setting = tenta_execution_artifact::AffineResident::new(8, group).expect("a setting");
+        let header = if group <= 64 {
+            tenta_execution_artifact::AffineScaleEncoding::Bf16
+        } else {
+            tenta_execution_artifact::AffineScaleEncoding::F32
+        };
+        let setting = tenta_execution_artifact::AffineResident::new(8, group)
+            .expect("a setting")
+            .with_header(header);
         let format = BlockFormat::Affine(setting);
         let gemv = GemvShape::new(format, rows, columns)
             .and_then(|shape| shape.with_group_shift(5))
             .expect("a shape");
         let mut matrix = vec![0_u8; gemv.weight_bytes()];
         numbers.bytes(&mut matrix);
-        let step = setting.step_bytes();
-        for at in (0..matrix.len()).step_by(step) {
+        let width = header.width();
+        for at in (0..matrix.len()).step_by(setting.step_bytes()) {
             for pair in 0..128 / group {
-                let scale = numbers.signed_unit() * 0.05;
-                let bias = numbers.signed_unit() * 0.5;
-                matrix[at + 8 * pair..at + 8 * pair + 4].copy_from_slice(&scale.to_le_bytes());
-                matrix[at + 8 * pair + 4..at + 8 * pair + 8].copy_from_slice(&bias.to_le_bytes());
+                let (scale, bias) = (numbers.signed_unit() * 0.05, numbers.signed_unit() * 0.5);
+                let at = at + 2 * width * pair;
+                if width == 2 {
+                    matrix[at..at + 2]
+                        .copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
+                    matrix[at + 2..at + 4]
+                        .copy_from_slice(&((bias.to_bits() >> 16) as u16).to_le_bytes());
+                } else {
+                    matrix[at..at + 4].copy_from_slice(&scale.to_le_bytes());
+                    matrix[at + 4..at + 8].copy_from_slice(&bias.to_le_bytes());
+                }
             }
         }
+        let weights = filled(device, &matrix);
+        let input: Vec<f32> = (0..most * columns).map(|_| numbers.signed_unit()).collect();
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (most * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(most * columns, &source, &mut half)
+                .expect("c")])
+            .expect("c");
+        let bf16: Vec<u8> = input
+            .iter()
+            .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let bf16 = filled(device, &bf16);
+        let mut output = filled(device, &f32_bytes(&vec![0.0; (most * rows) as usize]));
+        let table = kernels.product_split_of(gemv);
+        let mut timed = |what: &str, tokens: u32, run: &dyn Fn(&mut MetalBuffer) -> f64| {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..9 {
+                for (at, split) in [8, 1].into_iter().enumerate() {
+                    kernels.force_affine_split(Some(split));
+                    best[at] = best[at].min(run(&mut output));
+                }
+            }
+            kernels.force_affine_split(None);
+            let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
+            eprintln!(
+                "Q4PRODUCT {label} {what} {tokens}x{rows}x{columns} g{group} (the table's split {table}): split 8 {:.1} us ({:.1} TFLOPS), one {:.1} us ({:.1} TFLOPS)",
+                best[0] * 1e6,
+                flops / best[0] / 1e12,
+                best[1] * 1e6,
+                flops / best[1] / 1e12,
+            );
+        };
+        for tokens in [most, 512] {
+            let shape = GemmShape::new(format, tokens, rows, columns)
+                .and_then(|shape| shape.with_group_shift(5))
+                .expect("s");
+            timed("prompt", tokens, &|output| {
+                device
+                    .run(&[kernels
+                        .gemm_mpp_f16(shape, &weights, &half, output)
+                        .expect("d")])
+                    .expect("r")
+                    .gpu_seconds
+            });
+        }
+        let shape = GemmShape::new(format, most, rows, columns)
+            .and_then(|shape| shape.with_group_shift(5))
+            .expect("s");
+        timed("bf16", most, &|output| {
+            device
+                .run(&[kernels
+                    .gemm_affine_bf16(shape, &weights, &bf16, output)
+                    .expect("d")])
+                .expect("r")
+                .gpu_seconds
+        });
+        for tokens in [2_u32, 4, 8, 16] {
+            timed("decode", tokens, &|output| {
+                device
+                    .run(&[kernels
+                        .gemv_nax_decode(gemv, tokens, &weights, &half, output)
+                        .expect("d")])
+                    .expect("r")
+                    .gpu_seconds
+            });
+        }
+    }
+}
+
+/// The worst and mean |d| against the `f64` sum of the stored weights (`code · scale + bias`, the pairs as their bf16
+/// words hold them) and the `f32` activations of [`widening_products_hold_their_accuracy_and_each_rows_bits`]'s matrices
+/// over its sampled rows, as the split of eight wrote them before the one accumulator replaced it (measured once,
+/// 2026-12-13, M5 Max, each figure rounded up in its last printed digit): `(label, f32 road worst, mean, bf16 road
+/// worst, mean)`. The one accumulator measured then: `qkv` 6.306409e-2 and 1.000781e-2, 1.158066 and 1.272938e-1; `z`
+/// 7.133516e-2 and 9.997550e-3, 1.206340 and 1.309367e-1.
+const WIDENING_SPLIT_EIGHT_ERRORS: [(&str, f64, f64, f64, f64); 2] = [
+    ("qkv", 6.307364e-2, 1.000783e-2, 1.158067, 1.272942e-1),
+    ("z", 7.135806e-2, 9.997510e-3, 1.206341, 1.309400e-1),
+];
+
+/// How far a mean |d| may stand past [`WIDENING_SPLIT_EIGHT_ERRORS`]'s, as a part of it: the summation order's own
+/// noise under the operands' rounding (`z`'s `f32` road measured 9.997550e-3 under one accumulator against 9.997509e-3
+/// under the split of eight, four parts in a million; every other mean and every worst is the split's or under it).
+const WIDENING_MEAN_SLACK: f64 = 1e-5;
+
+/// **Qwen4-35B-A3B's widening 8-bit products, summed with one accumulator, are no less accurate than the split of
+/// eight they replace, and each row's bits are its own** (`AFFINE_ONE_ACCUMULATOR`'s `Widening` row: `qkv` and the
+/// query 8192 x 2048, `z` 4096 x 2048, their pairs in the release's bf16 header). Over a 2,048-row prompt product on
+/// the `f32` road (half operands, `f32` sums written) and on the bf16 road (`nax_affine_gemm_one_bf16_*`):
+/// - the worst and the mean |d| against the `f64` sum of the stored weights and the `f32` activations, over every 32nd
+///   row, are no larger than [`WIDENING_SPLIT_EIGHT_ERRORS`] (the split of eight's, measured once; a mean within
+///   [`WIDENING_MEAN_SLACK`] of it);
+/// - every row of the 2,048-row launch has the bits it has in launches of 256 and 512 rows (the first of each, and the
+///   last 512 rows on their own), and a row alone (rows 0, 63, 64, 1,000 and 2,047, the prompt product of one row and,
+///   on the `f32` road, the decode tile) has its bits in the 2,048-row launch.
+#[test]
+#[ignore = "opens the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn widening_products_hold_their_accuracy_and_each_rows_bits() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_9a7e);
+    let tokens = 2_048_u32;
+    for (label, rows, columns) in [("qkv", 8_192_u32, 2_048_u32), ("z", 4_096, 2_048)] {
+        let header = tenta_execution_artifact::AffineScaleEncoding::Bf16;
+        let setting = tenta_execution_artifact::AffineResident::new(8, 64)
+            .expect("a setting")
+            .with_header(header);
+        let format = BlockFormat::Affine(setting);
+        let gemv = GemvShape::new(format, rows, columns)
+            .and_then(|shape| shape.with_group_shift(5))
+            .expect("a shape");
+        assert_eq!(
+            kernels.product_split_of(gemv),
+            1,
+            "{label}: one accumulator"
+        );
+        let mut matrix = vec![0_u8; gemv.weight_bytes()];
+        numbers.bytes(&mut matrix);
+        let step_bytes = setting.step_bytes();
+        let header_bytes = setting.header_bytes();
+        let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
+        for at in (0..matrix.len()).step_by(step_bytes) {
+            for pair in 0..2 {
+                let scale = bf16(numbers.signed_unit() * 0.02);
+                let bias = bf16(numbers.signed_unit() * 0.5);
+                matrix[at + 4 * pair..at + 4 * pair + 2].copy_from_slice(&scale.to_le_bytes());
+                matrix[at + 4 * pair + 2..at + 4 * pair + 4].copy_from_slice(&bias.to_le_bytes());
+            }
+        }
+        // the stored weights row by row, as `f64` (`code · scale + bias`, the chunks' even-before-odd order undone)
+        let steps = columns as usize / 128;
+        let widen =
+            |word: [u8; 2]| f64::from(f32::from_bits(u32::from(u16::from_le_bytes(word)) << 16));
+        let stored: Vec<f64> = (0..rows as usize)
+            .flat_map(|row| (0..columns as usize).map(move |column| (row, column)))
+            .map(|(row, column)| {
+                let at = (((row >> 5) * steps + column / 128) * 32 + (row & 31)) * step_bytes;
+                let within = column % 128;
+                let pair = at + 4 * (within / 64);
+                let chunk = within / 8;
+                let code =
+                    matrix[at + header_bytes + ((chunk % 2) * 8 + chunk / 2) * 8 + within % 8];
+                f64::from(code) * widen([matrix[pair], matrix[pair + 1]])
+                    + widen([matrix[pair + 2], matrix[pair + 3]])
+            })
+            .collect();
         let weights = filled(device, &matrix);
         let input: Vec<f32> = (0..tokens * columns)
             .map(|_| numbers.signed_unit())
@@ -5902,28 +6306,135 @@ fn diagnostic_qwen4_affine_products_at_512_rows() {
         device
             .run(&[kernels
                 .convert_f16(tokens * columns, &source, &mut half)
-                .expect("c")])
-            .expect("c");
-        let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
-        let shape = GemmShape::new(format, tokens, rows, columns)
-            .and_then(|shape| shape.with_group_shift(5))
-            .expect("s");
-        let mut best = f64::MAX;
-        for _ in 0..9 {
-            let report = device
-                .run(&[kernels
-                    .gemm_mpp_f16(shape, &weights, &half, &mut output)
-                    .expect("d")])
-                .expect("r");
-            best = best.min(report.gpu_seconds);
+                .expect("a conversion")])
+            .expect("it runs");
+        let half_bytes = half.as_bytes().to_vec();
+        let bf16_bytes: Vec<u8> = input.iter().flat_map(|x| bf16(*x).to_le_bytes()).collect();
+        let sampled: Vec<usize> = (0..tokens as usize).step_by(32).collect();
+        let reference: Vec<f64> = sampled
+            .iter()
+            .flat_map(|token| {
+                let x = &input[token * columns as usize..(token + 1) * columns as usize];
+                let stored = &stored;
+                (0..rows as usize).map(move |row| {
+                    let w = &stored[row * columns as usize..(row + 1) * columns as usize];
+                    x.iter().zip(w).map(|(x, w)| f64::from(*x) * w).sum::<f64>()
+                })
+            })
+            .collect();
+        for road in ["f32", "bf16"] {
+            let operand = if road == "f32" {
+                &half_bytes
+            } else {
+                &bf16_bytes
+            };
+            // the product of `count` rows from `first` as `f32` words (the bf16 road's widened)
+            let run = |first: u32, count: u32| -> Vec<u32> {
+                let at = (first * columns) as usize * 2;
+                let operand = filled(device, &operand[at..at + (count * columns) as usize * 2]);
+                let mut output = filled(device, &vec![0xff_u8; (count * rows) as usize * 4]);
+                let shape = GemmShape::new(format, count, rows, columns)
+                    .and_then(|shape| shape.with_group_shift(5))
+                    .expect("a shape");
+                let dispatch = if road == "f32" {
+                    kernels.gemm_mpp_f16(shape, &weights, &operand, &mut output)
+                } else {
+                    kernels.gemm_affine_bf16(shape, &weights, &operand, &mut output)
+                };
+                device
+                    .run(&[dispatch.expect("a dispatch")])
+                    .expect("it runs");
+                let bytes = output.as_bytes();
+                if road == "f32" {
+                    bytes[..(count * rows) as usize * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from_le_bytes(*word))
+                        .collect()
+                } else {
+                    bytes[..(count * rows) as usize * 2]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from(u16::from_le_bytes(*word)) << 16)
+                        .collect()
+                }
+            };
+            let measure = |whole: &[u32]| -> (f64, f64) {
+                let (mut worst, mut total) = (0.0_f64, 0.0_f64);
+                for (at, token) in sampled.iter().enumerate() {
+                    for row in 0..rows as usize {
+                        let got = f64::from(f32::from_bits(whole[token * rows as usize + row]));
+                        let d = (got - reference[at * rows as usize + row]).abs();
+                        worst = worst.max(d);
+                        total += d;
+                    }
+                }
+                (worst, total / (sampled.len() * rows as usize) as f64)
+            };
+            kernels.force_affine_split(Some(8));
+            let (split_worst, split_mean) = measure(&run(0, tokens));
+            kernels.force_affine_split(None);
+            let whole = run(0, tokens);
+            let (worst, mean) = measure(&whole);
+            let (_, f32_worst, f32_mean, bf16_worst, bf16_mean) = WIDENING_SPLIT_EIGHT_ERRORS
+                .iter()
+                .find(|entry| entry.0 == label)
+                .copied()
+                .expect("a measured entry");
+            let (bound_worst, bound_mean) = if road == "f32" {
+                (f32_worst, f32_mean)
+            } else {
+                (bf16_worst, bf16_mean)
+            };
+            eprintln!(
+                "WIDENING {label} {road}: one accumulator worst {worst:.6e} mean {mean:.6e}; split of eight here worst {split_worst:.6e} mean {split_mean:.6e}, kept {bound_worst:.6e} {bound_mean:.6e}"
+            );
+            assert!(
+                worst <= bound_worst && mean <= bound_mean * (1.0 + WIDENING_MEAN_SLACK),
+                "{label} {road}: worst {worst:e} mean {mean:e} against the split of eight's {bound_worst:e} {bound_mean:e}"
+            );
+            let rows_of = |first: usize, count: usize| {
+                &whole[first * rows as usize..(first + count) * rows as usize]
+            };
+            for (first, count) in [(0_u32, 256_u32), (0, 512), (1_536, 512)] {
+                assert!(
+                    run(first, count) == rows_of(first as usize, count as usize),
+                    "{label} {road}: a launch of {count} rows from {first} against the 2,048-row launch"
+                );
+            }
+            for row in [0_u32, 63, 64, 1_000, 2_047] {
+                assert!(
+                    run(row, 1) == rows_of(row as usize, 1),
+                    "{label} {road}: row {row} alone against the 2,048-row launch"
+                );
+                if road == "f32" {
+                    let at = (row * columns) as usize * 2;
+                    let operand = filled(device, &half_bytes[at..at + columns as usize * 2]);
+                    let mut alone = filled(device, &vec![0xff_u8; rows as usize * 4]);
+                    device
+                        .run(&[kernels
+                            .gemv_nax_decode(gemv, 1, &weights, &operand, &mut alone)
+                            .expect("a dispatch")])
+                        .expect("it runs");
+                    let alone: Vec<u32> = alone
+                        .as_bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from_le_bytes(*word))
+                        .collect();
+                    assert!(
+                        alone[..rows as usize] == *rows_of(row as usize, 1),
+                        "{label}: row {row}'s decode tile against the 2,048-row launch"
+                    );
+                }
+            }
+            eprintln!(
+                "WIDENING {label} {road}: every row's bits its own at 1, 256, 512 and 2,048 rows"
+            );
         }
-        let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
-        eprintln!(
-            "Q4PRODUCT {label} {tokens}x{rows}x{columns} g{group}: {:.1} us, {:.1} TFLOPS, split {}",
-            best * 1e6,
-            flops / best / 1e12,
-            kernels.product_split_of(gemv)
-        );
     }
 }
 

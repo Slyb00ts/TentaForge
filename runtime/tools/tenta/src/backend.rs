@@ -3125,16 +3125,19 @@ pub(crate) fn apple_wide_pass_word(
     None
 }
 
-/// **The layouts [`apple_wide_pass_word`] offers a word, and the word**: 2,048 rows, the narrowest of the Stream
-/// program's words (`tenta_backend_apple_gpu::capability::STREAM_WIDE_PASS_WORDS`): its scratch is 1.46 GB at a 13K
-/// window against 5.35 GB at 8,192, and a lone 12,500-token prompt measured no faster wider (diagnostic, the device
-/// test's timing: 4.79 s in passes of 512, 4.54 s at 2,048, 4.66 s at 4,096, 4.81 s at 8,192).
+/// **The layouts [`apple_wide_pass_word`] offers a word, and the word**: 4,096 rows for Qwen4-35B-A3B since the
+/// series of 2026-12-13 (ADR-0050 amendment of 2026-12-13): eight clients' own 1K prompts pack into two passes where
+/// they took four, aggregate decode 322 against 283 t/s and the last first token 1.54 against 1.78 s, a lone prompt
+/// level from 2K to 64K (HTTP, rested, alternated; `evidence/TF-P02-140/apple-qwen4-omlx-series-20261214.md`). The
+/// first of the eight answers later (1.29 against 0.70 s): it waits for the pass the others ride. Its rows' bits are
+/// those of passes of 512 (`stream_engine_tests::qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`, the packed
+/// tests under `SERVED_WORD`).
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 const APPLE_WIDE_PASS_WORDS: &[([u8; 32], usize)] = &[
     // Qwen4-35B-A3B, the MLX release `oQ4e-mtp` on the Stream program
     (
         layout("7718c3496ae14456a78ccf59b42641c28a38b437cb29f31ecb9ad7782564af55"),
-        2_048,
+        4_096,
     ),
 ];
 
@@ -3245,6 +3248,35 @@ fn apple_w8a8_prompt_in(
     let _ = (backend, classes, table);
     false
 }
+
+/// **The layouts whose default prompt on the Apple GPU is the bf16 activation road** (ADR-0050 amendment of 2026-12-13,
+/// the owner's envelope bar): a load of a layout this table lists asks a PREFERRED `BF16` prompt-activation entry where
+/// nothing was written, so the Stream program keeps its prompt pass's activations in bf16 and its recurrent state in
+/// `f32`, as oMLX does; a written `--prompt-precision` (`exact` keeps `f32` activations and the half state) or
+/// `--precision` wins. A row is listed once its served-cut oracle test holds oMLX's envelope
+/// (`stream_engine_tests::qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program`: the most KL, most worst |d| and mean worst |d| over
+/// the steps no larger than oMLX's, a pick off the oracle only within a quarter logit of its top), its texts at 8K and
+/// 32K and the needle hold, and a served gain is measured.
+pub(crate) fn apple_bf16_prompt(backend: Backend, classes: &[tenta_serving::ModelClass]) -> bool {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu)
+        && !classes.is_empty()
+        && classes
+            .iter()
+            .all(|class| APPLE_BF16_PROMPT.contains(&class.layout))
+    {
+        return true;
+    }
+    let _ = (backend, classes);
+    false
+}
+
+/// **The layouts [`apple_bf16_prompt`] lists**, a row each, keyed on the whole layout as [`APPLE_512_PASS_TESTED`] is.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_BF16_PROMPT: &[[u8; 32]] = &[
+    // Qwen4-35B-A3B, the MLX release `oQ4e-mtp` on the Stream program
+    layout("7718c3496ae14456a78ccf59b42641c28a38b437cb29f31ecb9ad7782564af55"),
+];
 
 /// **The layouts [`apple_w8a8_prompt`] lists**, a row each, keyed on the whole layout as [`APPLE_512_PASS_TESTED`] is.
 const APPLE_W8A8_PROMPT: &[[u8; 32]] = &[];
