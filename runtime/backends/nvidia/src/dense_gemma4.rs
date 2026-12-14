@@ -206,6 +206,10 @@ struct Gemma4Kernels {
     /// plain norm, the scaled sandwich and the attention combine write `BF16` rows (`ActivationBlocks::Bf16`) directly
     /// into `codes` and `attention`, and `bf16_product` reads them without launching `round_rows_bf16`.
     bf16_attention: bool,
+    /// True on the BF16 activation road (ADR-0050 amendment of 2026-12-13): updates `u`, Q/K/V, normed rows and
+    /// combine output are stored as BF16 while the residual stream `x` stays `f32` and every sum inside a kernel stays
+    /// `f32`. One-card NVFP4 + BF16 attention + BF16 word table only.
+    bf16_activations: bool,
     quantize: Function,
     /// The block-scaled W4A4 products of an MXFP4 program, one for each [`BlockScaledKernel`].
     mxfp4: Option<Mxfp4Kernels>,
@@ -277,16 +281,24 @@ impl Mxfp4Kernels {
 /// **The NVFP4 products** the mixed engine's NVFP4 matrices run (`engine::block_scaled_kernel` without the MXFP4-only
 /// kernels, and the 128-token pipelined tile where `engine::nvfp4_pipelined_for` names it), each the same bits for a row
 /// (`tests/nvfp4_gemm_identity.rs`), and the quantiser of their activations under a release's global scale.
-struct Nvfp4Kernels {
+struct Nvfp4OutputKernels {
     decode: [Function; 3],
     tiled: Function,
     deep: Function,
     wide: Function,
     pipelined: Function,
+}
+
+struct Nvfp4Kernels {
+    f32_out: Nvfp4OutputKernels,
+    /// BF16-output variants used for the `down` product on the `bf16_activations` road (`b.update` in BF16).
+    bf16_out: Option<Nvfp4OutputKernels>,
     /// The feed-forward's `gate` and `up` on the pipelined tile with the GeGLU quantised for `down` in its epilogue
     /// (`mxfp4_gemm::nvfp4_w4a4_gemm_pipelined_geglu`): the bytes of the two products, the GeGLU and the quantiser.
     geglu: Function,
     quantize: Function,
+    /// NVFP4 quantiser reading BF16 normed rows from `b.codes` on the `bf16_activations` road.
+    quantize_bf16: Option<Function>,
 }
 
 /// **The `BF16` products** of a program's `BF16` layer matrices, the Stream engine's road (`stream::step`'s `bf16`): up
@@ -319,6 +331,9 @@ struct CopyKernels {
 
 struct Bf16Kernels {
     sliced: Function,
+    /// Single-slice BF16-output decode product (`slices == 1` on the `bf16_activations` road; multi-slice uses
+    /// `sliced` into `f32` `b.records` followed by `sum` = `sum_slices_bf16`).
+    sliced_one: Option<Function>,
     sum: Function,
     /// Loaded only when `bf16_attention` is false (when `bf16_product` still receives `f32` rows).
     round: Option<Function>,
@@ -699,6 +714,7 @@ impl Gemma4Part {
         (x, scratch, quantised): (&DeviceBuffer, &DeviceBuffer, Option<f32>),
         out: &DeviceBuffer,
         m: u32,
+        (bf16_in, bf16_out): (bool, bool),
         stream: &Stream,
     ) -> R<()> {
         let MatrixWeights::Nvfp4 { input_scale, .. } = &matrix.weights else {
@@ -710,8 +726,9 @@ impl Gemma4Part {
             .as_ref()
             .ok_or("an NVFP4 matrix of a program without its products")?;
         let k = matrix.k;
+        let in_elem = if bf16_in { 2 } else { 4 };
         let (codes_len, scales_len) = (m as usize * k as usize / 2, m as usize * k as usize / 16);
-        if codes_len + scales_len > scratch.len() || m as usize * k as usize * 4 > x.len() {
+        if codes_len + scales_len > scratch.len() || m as usize * k as usize * in_elem > x.len() {
             return Err("an NVFP4 product's activations pass their buffers".into());
         }
         if quantised.map(f32::to_bits) != Some(input_scale.to_bits()) {
@@ -719,12 +736,20 @@ impl Gemma4Part {
                 view(scratch, 0, codes_len)?,
                 view(scratch, codes_len, scales_len)?,
             );
+            let quantize = if bf16_in {
+                kernels
+                    .quantize_bf16
+                    .as_ref()
+                    .ok_or("the BF16 NVFP4 quantiser not loaded")?
+            } else {
+                &kernels.quantize
+            };
             launch(
-                &kernels.quantize,
+                quantize,
                 mxfp4_quantize::launch_config(k, m)
                     .map_err(|refusal| EngineError(format!("the NVFP4 quantiser: {refusal:?}")))?,
                 &[
-                    Arg::View(&view(x, 0, m as usize * k as usize * 4)?),
+                    Arg::View(&view(x, 0, m as usize * k as usize * in_elem)?),
                     Arg::View(&codes),
                     Arg::View(&scales),
                     Arg::U32(k),
@@ -737,7 +762,7 @@ impl Gemma4Part {
         let tail = nvfp4_tail_rows(k, m);
         for (from, count) in [(0, m - tail), (m - tail, tail)] {
             if count > 0 {
-                self.nvfp4_product_rows(matrix, scratch, out, (m, from, count), stream)?;
+                self.nvfp4_product_rows(matrix, scratch, out, (m, from, count), bf16_out, stream)?;
             }
         }
         Ok(())
@@ -754,6 +779,7 @@ impl Gemma4Part {
         scratch: &DeviceBuffer,
         out: &DeviceBuffer,
         (m, from, count): (u32, u32, u32),
+        bf16_out: bool,
         stream: &Stream,
     ) -> R<()> {
         let MatrixWeights::Nvfp4 {
@@ -770,6 +796,14 @@ impl Gemma4Part {
             .nvfp4
             .as_ref()
             .ok_or("an NVFP4 matrix of a program without its products")?;
+        let outputs = if bf16_out {
+            kernels
+                .bf16_out
+                .as_ref()
+                .ok_or("the BF16-output NVFP4 products not loaded")?
+        } else {
+            &kernels.f32_out
+        };
         let (k, n) = (matrix.k, matrix.n);
         let (code_row, scale_row) = (k as usize / 2, k as usize / 16);
         let codes = view(scratch, from as usize * code_row, count as usize * code_row)?;
@@ -778,23 +812,24 @@ impl Gemma4Part {
             m as usize * code_row + from as usize * scale_row,
             count as usize * scale_row,
         )?;
-        let rows_out = rows_view(out, n * 4, from, count)?;
+        let out_row_bytes = n * if bf16_out { 2 } else { 4 };
+        let rows_out = rows_view(out, out_row_bytes, from, count)?;
         let m = count;
         let shown = |refusal| EngineError(format!("an NVFP4 product: {refusal}"));
         let (function, config) = if crate::engine::nvfp4_pipelined_for(k, m) {
             let (tokens, stages, _) = crate::engine::NVFP4_PIPELINED;
             (
-                &kernels.pipelined,
+                &outputs.pipelined,
                 mxfp4_gemm::launch_config_nvfp4_pipelined(k, n, m, tokens, stages)
                     .map_err(|refusal| shown(format!("{refusal:?}")))?,
             )
         } else {
             let kernel = block_scaled_kernel(k, m, false);
             let function = match kernel {
-                BlockScaledKernel::Wide => &kernels.wide,
-                BlockScaledKernel::Deep => &kernels.deep,
-                BlockScaledKernel::Tiled => &kernels.tiled,
-                BlockScaledKernel::Decode(deep) => &kernels.decode[deep],
+                BlockScaledKernel::Wide => &outputs.wide,
+                BlockScaledKernel::Deep => &outputs.deep,
+                BlockScaledKernel::Tiled => &outputs.tiled,
+                BlockScaledKernel::Decode(deep) => &outputs.decode[deep],
                 BlockScaledKernel::Pipelined(_) | BlockScaledKernel::K256 => {
                     return Err("an MXFP4-only product for an NVFP4 matrix".into());
                 }
@@ -872,9 +907,11 @@ impl Gemma4Part {
                 m as usize * ffn as usize / 2,
                 m as usize * ffn as usize / 16,
             );
+            let bf16_act = self.kernels.bf16_activations;
+            let x_elem = if bf16_act { 2 } else { 4 };
             if x_codes + x_scales > b.records.len()
                 || a_codes + a_scales > b.codes.len()
-                || m as usize * k as usize * 4 > b.codes.len()
+                || m as usize * k as usize * x_elem > b.codes.len()
             {
                 return Err("an NVFP4 feed-forward's activations pass their buffers".into());
             }
@@ -882,12 +919,20 @@ impl Gemma4Part {
                 view(&b.records, 0, x_codes)?,
                 view(&b.records, x_codes, x_scales)?,
             );
+            let quantize = if bf16_act {
+                kernels
+                    .quantize_bf16
+                    .as_ref()
+                    .ok_or("the BF16 NVFP4 quantiser not loaded")?
+            } else {
+                &kernels.quantize
+            };
             launch(
-                &kernels.quantize,
+                quantize,
                 mxfp4_quantize::launch_config(k, m)
                     .map_err(|refusal| EngineError(format!("the NVFP4 quantiser: {refusal:?}")))?,
                 &[
-                    Arg::View(&view(&b.codes, 0, m as usize * k as usize * 4)?),
+                    Arg::View(&view(&b.codes, 0, m as usize * k as usize * x_elem)?),
                     Arg::View(&xd),
                     Arg::View(&xs),
                     Arg::U32(k),
@@ -933,8 +978,8 @@ impl Gemma4Part {
             )?;
             if tail > 0 {
                 let part = (m, head, tail);
-                self.nvfp4_product_rows(gate, &b.records, &b.gate, part, stream)?;
-                self.nvfp4_product_rows(up, &b.records, &b.up, part, stream)?;
+                self.nvfp4_product_rows(gate, &b.records, &b.gate, part, false, stream)?;
+                self.nvfp4_product_rows(up, &b.records, &b.up, part, false, stream)?;
                 let gated = rows_view(&b.gate, ffn * 4, head, tail)?;
                 launch(
                     &self.kernels.geglu,
@@ -981,15 +1026,25 @@ impl Gemma4Part {
                 (&b.gate, &b.codes, Some(*down_input)),
                 &b.update,
                 m,
+                (false, self.kernels.bf16_activations),
                 stream,
             );
         }
-        self.nvfp4_product(gate, (&b.codes, &b.records, None), &b.gate, m, stream)?;
+        let bf16_act = self.kernels.bf16_activations;
+        self.nvfp4_product(
+            gate,
+            (&b.codes, &b.records, None),
+            &b.gate,
+            m,
+            (bf16_act, false),
+            stream,
+        )?;
         self.nvfp4_product(
             up,
             (&b.codes, &b.records, Some(*input_scale)),
             &b.up,
             m,
+            (bf16_act, false),
             stream,
         )?;
         let ffn = layer.feed_forward;
@@ -1009,7 +1064,14 @@ impl Gemma4Part {
             ],
             stream,
         )?;
-        self.nvfp4_product(down, (&b.gate, &b.codes, None), &b.update, m, stream)
+        self.nvfp4_product(
+            down,
+            (&b.gate, &b.codes, None),
+            &b.update,
+            m,
+            (false, bf16_act),
+            stream,
+        )
     }
 
     /// The feed-forward of a layer whose `gate`, `up` and `down` are MXFP4, over a pass the fused product takes
@@ -1163,6 +1225,17 @@ impl Gemma4Part {
     /// bit. The pass's head is one window of the whole vocabulary; Gemma 4's drafter reads the head once for every
     /// proposal row of a draft, a window at a time, and picks each window before the next.
     pub(super) fn head_rows(
+        &self,
+        (x, norm, eps): (Arg<'_>, Arg<'_>, f32),
+        (logits, window): (&DeviceBuffer, u32),
+        m: u32,
+        stream: &Stream,
+        each: impl FnMut(u32, u32) -> R<()>,
+    ) -> R<()> {
+        self.head_rows_in((x, norm, eps), (logits, window), m, stream, each)
+    }
+
+    fn head_rows_in(
         &self,
         (x, norm, eps): (Arg<'_>, Arg<'_>, f32),
         (logits, window): (&DeviceBuffer, u32),
@@ -1328,8 +1401,13 @@ impl Gemma4Part {
         } else {
             k * 4
         };
+        let out_row_bytes = if self.kernels.bf16_activations {
+            n * 2
+        } else {
+            n * 4
+        };
         let rows = rows_view(x, row_bytes, span.from, m)?;
-        let into = rows_view(out, n * 4, span.from, m)?;
+        let into = rows_view(out, out_row_bytes, span.from, m)?;
         if m > crate::stream::SLICED_DECODE_ROWS {
             let block = bf16_gemm::TiledBlock::of_rows(n);
             let at = bf16_gemm::TiledBlock::ALL
@@ -1385,8 +1463,16 @@ impl Gemma4Part {
         }
         let c = bf16_gemm::launch_config_sliced(k, n, m, slices).map_err(refused)?;
         if slices == 1 {
+            let sliced = if self.kernels.bf16_activations {
+                kernels
+                    .sliced_one
+                    .as_ref()
+                    .ok_or("the BF16-output sliced product not loaded")?
+            } else {
+                &kernels.sliced
+            };
             return launch(
-                &kernels.sliced,
+                sliced,
                 c,
                 &[
                     Arg::Ptr(weights),
@@ -2627,6 +2713,15 @@ impl DenseEngine {
     /// 256-column steps, per-layer inputs of 256 or none), a source missing or of
     /// another encoding or size, limits that hold no step, or a driver refusal.
     #[allow(clippy::too_many_lines)]
+    /// Whether this Gemma 4 engine runs the BF16 intermediate activation road (ADR-0050 amendment of 2026-12-13).
+    #[must_use]
+    pub(crate) fn bf16_activations(&self) -> bool {
+        match &self.program {
+            DenseProgram::Gemma4(gemma) => gemma.kernels.bf16_activations,
+            _ => false,
+        }
+    }
+
     pub fn from_gemma4(
         card: &Arc<Card>,
         metadata: &ResidentMetadata,
@@ -2634,6 +2729,28 @@ impl DenseEngine {
         limits: EngineLimits,
         (one_budget, scratch_floor): (bool, Option<usize>),
         copy: u64,
+    ) -> R<Self> {
+        Self::from_gemma4_with_activations(
+            card,
+            metadata,
+            source,
+            limits,
+            (one_budget, scratch_floor),
+            copy,
+            false,
+        )
+    }
+
+    /// As [`Self::from_gemma4`], with explicit control over the BF16 activation road (`bf16_activations`).
+    #[allow(clippy::too_many_lines)]
+    pub fn from_gemma4_with_activations(
+        card: &Arc<Card>,
+        metadata: &ResidentMetadata,
+        source: &dyn Gemma4Source,
+        limits: EngineLimits,
+        (one_budget, scratch_floor): (bool, Option<usize>),
+        copy: u64,
+        bf16_activations: bool,
     ) -> R<Self> {
         let image = Image {
             metadata,
@@ -2648,6 +2765,7 @@ impl DenseEngine {
             (one_budget, scratch_floor),
             None,
             copy,
+            bf16_activations,
         )?
         .filled_with(&mut |name, pull| match pull {
             Pull::F32s => image.vector_bytes(name).map(Pulled::Bytes),
@@ -2714,6 +2832,7 @@ impl DenseEngine {
     /// # Errors
     /// As [`Self::from_gemma4`], but a source's weights; a rank under one budget, or one whose attended rows a pair would
     /// gather (a Gemma 4 rank projects its own columns of every layer's output).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut_gemma4(
         card: &Arc<Card>,
         metadata: &ResidentMetadata,
@@ -2722,6 +2841,7 @@ impl DenseEngine {
         (one_budget, scratch_floor): (bool, Option<usize>),
         place: Option<super::DenseRankPlace>,
         copy: u64,
+        bf16_activations: bool,
     ) -> R<EngineCut<Self>> {
         if place.as_ref().is_some_and(|place| {
             one_budget || scratch_floor.is_some() || place.whole_attention.is_some()
@@ -3083,7 +3203,12 @@ impl DenseEngine {
         );
         let kernels = Gemma4Kernels::load(
             card,
-            (&layers, &word_table, head_copy.is_some()),
+            (
+                &layers,
+                &word_table,
+                head_copy.is_some(),
+                bf16_activations && place.is_none(),
+            ),
             (sliding_width, full_width),
             hidden,
             per_layer_weights.as_ref(),
@@ -3461,7 +3586,7 @@ impl DenseEngine {
             };
             rows = kept;
         }
-        gemma.head_rows(
+        gemma.head_rows_in(
             (
                 Arg::Ptr(rows.x),
                 Arg::Ptr(&gemma.output_norm),
@@ -3836,7 +3961,12 @@ impl DenseEngine {
          -> R<bool> {
             run(&[
                 Arg::View(&rows_view(rows.x, hidden * 4, span.from, span.m)?),
-                Arg::View(&rows_view(&b.update, hidden * 4, span.from, span.m)?),
+                Arg::View(&rows_view(
+                    &b.update,
+                    hidden * if k.bf16_activations { 2 } else { 4 },
+                    span.from,
+                    span.m,
+                )?),
                 Arg::Ptr(gain),
                 Arg::Ptr(next),
                 Arg::View(&rows_view(&b.codes, hidden, span.from, span.m)?),
@@ -4424,9 +4554,15 @@ impl Gemma4Kernels {
     /// The kernels of `layers` on `card`: every `Q4_0` product build their contractions take at up to eight tokens,
     /// the attention of the sliding layers' heads (`widths.0`, windowed) and the full layers' (`widths.1`), and the
     /// sandwiches in the register form of rows `hidden` wide where it holds them.
+    #[allow(clippy::too_many_lines)]
     fn load(
         card: &Arc<Card>,
-        (layers, word_table, head_copy): (&[Gemma4Layer], &WordTable, bool),
+        (layers, word_table, head_copy, ask_bf16_activations): (
+            &[Gemma4Layer],
+            &WordTable,
+            bool,
+            bool,
+        ),
         (sliding_width, full_width): (u32, u32),
         hidden: u32,
         per_layer_weights: Option<&PerLayerWeights>,
@@ -4529,7 +4665,16 @@ impl Gemma4Kernels {
                                 .is_none_or(|value| matches!(value.weights, MatrixWeights::Bf16(_)))
                     })
             });
+        let bf16_activations = ask_bf16_activations
+            && bf16_attention
+            && nvfp4_program
+            && matches!(word_table, WordTable::Bf16(_));
         let attention_blocks = if bf16_attention {
+            ActivationBlocks::Bf16
+        } else {
+            blocks
+        };
+        let ffn_blocks = if bf16_activations {
             ActivationBlocks::Bf16
         } else {
             blocks
@@ -4571,7 +4716,11 @@ impl Gemma4Kernels {
         let mut head_prep = BTreeMap::new();
         for head in [sliding_width, full_width] {
             for owning in [false, true] {
-                let kernel = e(gemma4_kernels::gemma4_head_prep_f32(t, head, owning))?;
+                let kernel = e(if bf16_activations {
+                    gemma4_kernels::gemma4_head_prep_bf16(t, head, owning)
+                } else {
+                    gemma4_kernels::gemma4_head_prep_f32(t, head, owning)
+                })?;
                 head_prep.insert((head, owning), load_kernel(card, kernel, &mut keep)?);
             }
         }
@@ -4731,22 +4880,56 @@ impl Gemma4Kernels {
         };
         let nvfp4 = if nvfp4_program {
             let (tokens, stages, row_tiles) = crate::engine::NVFP4_PIPELINED;
+            let bf16_out = if bf16_activations {
+                Some(Nvfp4OutputKernels {
+                    decode: [
+                        load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major_bf16(
+                            t,
+                            DECODE_UNROLLS[0],
+                        ))?,
+                        load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major_bf16(
+                            t,
+                            DECODE_UNROLLS[1],
+                        ))?,
+                        load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major_bf16(
+                            t,
+                            DECODE_UNROLLS[2],
+                        ))?,
+                    ],
+                    tiled: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_bf16(t))?,
+                    deep: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_deep_bf16(t))?,
+                    wide: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_wide_bf16(t))?,
+                    pipelined: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined_bf16(
+                        t, tokens, stages, row_tiles,
+                    ))?,
+                })
+            } else {
+                None
+            };
             Some(Nvfp4Kernels {
-                decode: [
-                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[0]))?,
-                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[1]))?,
-                    load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[2]))?,
-                ],
-                tiled: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled(t))?,
-                deep: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_deep(t))?,
-                wide: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_wide(t))?,
-                pipelined: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined(
-                    t, tokens, stages, row_tiles,
-                ))?,
+                f32_out: Nvfp4OutputKernels {
+                    decode: [
+                        load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[0]))?,
+                        load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[1]))?,
+                        load(mxfp4_gemm::nvfp4_w4a4_gemm_tile_major(t, DECODE_UNROLLS[2]))?,
+                    ],
+                    tiled: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled(t))?,
+                    deep: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_deep(t))?,
+                    wide: load(mxfp4_gemm::nvfp4_w4a4_gemm_tiled_wide(t))?,
+                    pipelined: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined(
+                        t, tokens, stages, row_tiles,
+                    ))?,
+                },
+                bf16_out,
                 geglu: load(mxfp4_gemm::nvfp4_w4a4_gemm_pipelined_geglu(
                     t, tokens, stages,
                 ))?,
                 quantize: load(mxfp4_quantize::nvfp4_quantize_global_f32(t))?,
+                quantize_bf16: if bf16_activations {
+                    Some(load(mxfp4_quantize::nvfp4_quantize_global_bf16(t))?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -4758,7 +4941,16 @@ impl Gemma4Kernels {
                 } else {
                     bf16_gemm::bf16_gemm_sliced(t)
                 })?,
-                sum: load(k_slices::sum_slices(t))?,
+                sliced_one: if bf16_activations {
+                    Some(load(bf16_gemm::bf16_gemm_sliced_bf16_out(t))?)
+                } else {
+                    None
+                },
+                sum: load(if bf16_activations {
+                    k_slices::sum_slices_bf16(t)
+                } else {
+                    k_slices::sum_slices(t)
+                })?,
                 round: if bf16_attention {
                     None
                 } else {
@@ -4766,7 +4958,13 @@ impl Gemma4Kernels {
                 },
                 tiled: bf16_gemm::TiledBlock::ALL
                     .iter()
-                    .map(|block| load(bf16_gemm::bf16_gemm_tiled(t, *block)))
+                    .map(|block| {
+                        load(if bf16_activations {
+                            bf16_gemm::bf16_gemm_tiled_bf16(t, *block)
+                        } else {
+                            bf16_gemm::bf16_gemm_tiled(t, *block)
+                        })
+                    })
                     .collect::<R<_>>()?,
             })
         } else {
@@ -4789,6 +4987,7 @@ impl Gemma4Kernels {
         Ok(Self {
             blocks,
             bf16_attention,
+            bf16_activations,
             mxfp4,
             nvfp4,
             bf16,
@@ -4815,22 +5014,44 @@ impl Gemma4Kernels {
             target: t,
             entry_norm: load(gemma4_kernels::gemma4_norm_f32(t, true, attention_blocks))?,
             norm: load(gemma4_kernels::gemma4_norm_f32(t, false, attention_blocks))?,
-            sandwich: load(gemma4_kernels::gemma4_sandwich_f32(
-                t,
-                SandwichThen::Norm,
-                false,
-                gemma4_kernels::register_columns(hidden),
-                blocks,
-                None,
-            ))?,
-            sandwich_scaled: load(gemma4_kernels::gemma4_sandwich_f32(
-                t,
-                SandwichThen::Norm,
-                true,
-                gemma4_kernels::register_columns(hidden),
-                attention_blocks,
-                None,
-            ))?,
+            sandwich: load(if bf16_activations {
+                gemma4_kernels::gemma4_sandwich_bf16_u(
+                    t,
+                    SandwichThen::Norm,
+                    false,
+                    gemma4_kernels::register_columns(hidden),
+                    ffn_blocks,
+                    None,
+                )
+            } else {
+                gemma4_kernels::gemma4_sandwich_f32(
+                    t,
+                    SandwichThen::Norm,
+                    false,
+                    gemma4_kernels::register_columns(hidden),
+                    blocks,
+                    None,
+                )
+            })?,
+            sandwich_scaled: load(if bf16_activations {
+                gemma4_kernels::gemma4_sandwich_bf16_u(
+                    t,
+                    SandwichThen::Norm,
+                    true,
+                    gemma4_kernels::register_columns(hidden),
+                    attention_blocks,
+                    None,
+                )
+            } else {
+                gemma4_kernels::gemma4_sandwich_f32(
+                    t,
+                    SandwichThen::Norm,
+                    true,
+                    gemma4_kernels::register_columns(hidden),
+                    attention_blocks,
+                    None,
+                )
+            })?,
             sandwich_plain: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Plain,

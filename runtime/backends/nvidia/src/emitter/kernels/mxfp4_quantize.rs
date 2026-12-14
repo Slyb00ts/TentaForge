@@ -303,7 +303,7 @@ pub(crate) fn emit_e2m1_code(k: &mut KernelBuilder, v: Reg, block: &BlockScale) 
 /// # Errors
 /// Only a builder error.
 pub fn nvfp4_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    nvfp4_quantize(target, false, false)
+    nvfp4_quantize(target, false, false, false)
 }
 
 /// Builds `nvfp4_quantize_global_f32(x, x_data, x_scale, k, m, global)`: [`nvfp4_quantize_f32`] of `x / global`, each value
@@ -314,7 +314,16 @@ pub fn nvfp4_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn nvfp4_quantize_global_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    nvfp4_quantize(target, false, true)
+    nvfp4_quantize(target, false, true, false)
+}
+
+/// Builds `nvfp4_quantize_global_bf16`: [`nvfp4_quantize_global_f32`] reading BF16 rows (`x`, 2 bytes an element,
+/// widened exactly to `f32` before dividing by `global`). Launch: [`launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn nvfp4_quantize_global_bf16(target: Target) -> Result<PtxKernel, EmitError> {
+    nvfp4_quantize(target, false, true, true)
 }
 
 /// Builds `nvfp4_silu_quantize_f32`: [`nvfp4_quantize_f32`] of `silu(gate) * up`, as [`mxfp4_silu_quantize_f32`].
@@ -322,16 +331,22 @@ pub fn nvfp4_quantize_global_f32(target: Target) -> Result<PtxKernel, EmitError>
 /// # Errors
 /// Only a builder error.
 pub fn nvfp4_silu_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    nvfp4_quantize(target, true, false)
+    nvfp4_quantize(target, true, false, false)
 }
 
-fn nvfp4_quantize(target: Target, silu: bool, global: bool) -> Result<PtxKernel, EmitError> {
+fn nvfp4_quantize(
+    target: Target,
+    silu: bool,
+    global: bool,
+    bf16_in: bool,
+) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(
         target,
-        match (silu, global) {
-            (true, _) => "nvfp4_silu_quantize_f32",
-            (false, true) => "nvfp4_quantize_global_f32",
-            (false, false) => "nvfp4_quantize_f32",
+        match (silu, global, bf16_in) {
+            (true, _, _) => "nvfp4_silu_quantize_f32",
+            (false, true, true) => "nvfp4_quantize_global_bf16",
+            (false, true, false) => "nvfp4_quantize_global_f32",
+            (false, false, _) => "nvfp4_quantize_f32",
         },
     )?;
     k.exact_block([128, 1, 1])?;
@@ -388,9 +403,19 @@ fn nvfp4_quantize(target: Target, silu: bool, global: bool) -> Result<PtxKernel,
     k.line(format!("shl.b32 {blk}, {blk}, 5;"));
     k.line(format!("add.u32 {idx}, {idx}, {blk};"));
     let addr = rd(&mut k);
-    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
     let mut v = f(&mut k);
-    k.line(format!("ld.global.f32 {v}, [{addr}];"));
+    if bf16_in {
+        let half = k.reg(RegClass::B16);
+        let bits = r(&mut k);
+        k.line(format!("mad.wide.u32 {addr}, {idx}, 2, {x};"));
+        k.line(format!("ld.global.u16 {half}, [{addr}];"));
+        k.line(format!("cvt.u32.u16 {bits}, {half};"));
+        k.line(format!("shl.b32 {bits}, {bits}, 16;"));
+        k.line(format!("mov.b32 {v}, {bits};"));
+    } else {
+        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
+        k.line(format!("ld.global.f32 {v}, [{addr}];"));
+    }
     if let Some(up) = up {
         let (gate_value, up_value) = (v, f(&mut k));
         k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {up};"));

@@ -174,6 +174,29 @@ impl StreamProgramPlan {
         Ok(self)
     }
 
+    /// **Whether the plan's metadata runs the bf16 activation road** (`crate::hybrid::stream::bf16_road_serves`, the one
+    /// rule the road and the seats' `f32` recurrent state are decided by, `LoadPrecision::decide_stream_road`); `false`
+    /// where no Metal engine is built.
+    #[must_use]
+    pub(crate) fn bf16_road_serves(&self) -> bool {
+        #[cfg(all(
+            feature = "apple-gpu",
+            any(target_os = "macos", target_os = "ios"),
+            target_arch = "aarch64"
+        ))]
+        {
+            crate::hybrid::stream::bf16_road_serves(&self.plan)
+        }
+        #[cfg(not(all(
+            feature = "apple-gpu",
+            any(target_os = "macos", target_os = "ios"),
+            target_arch = "aarch64"
+        )))]
+        {
+            false
+        }
+    }
+
     /// **The bytes the load reserves** (one device buffer): the plan's arena, then its vector arena, `f32` values from
     /// [`Self::vectors_at`].
     ///

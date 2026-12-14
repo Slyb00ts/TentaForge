@@ -1425,6 +1425,10 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ServedMixedPlan {
     pub(crate) exact_compute: bool,
+    /// True when the effective plan answers `bf16` on `prompt-activation` while every decode/exchange compute part
+    /// stays exact or `q8-copy` (ADR-0050 amendment of 2026-12-13: NVIDIA dense Gemma 4 BF16 intermediate activations,
+    /// proven bit-invariant for mixed riders in `gemma4_step::the_bf16_activations_road_is_bit_invariant`).
+    pub(crate) prompt_bf16: bool,
     pub(crate) kv_cache: &'static str,
     /// The widest prompt word the backend took (`prompt-pass` `parameters[2]` of its effective plan), zero for none.
     pub(crate) offered_word: usize,
@@ -1435,18 +1439,20 @@ pub(crate) fn served_mixed_plan(plan: Option<&[Role]>) -> ServedMixedPlan {
     plan.map_or(
         ServedMixedPlan {
             exact_compute: true,
+            prompt_bf16: false,
             kv_cache: "f16",
             offered_word: 0,
         },
         |plan| {
             let effective = effective_of(plan);
+            let decode_in_scope = matches!(effective.decode.0, "exact" | "q8-copy")
+                && effective.decode_activation != "q8";
             ServedMixedPlan {
                 // the layers' `Q8_0` copy (`q8-copy`) is lossy and a function of each row alone, in every row count
                 // (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`): a decode row beside a prompt is its
                 // bits alone, which is all the mixed-round proof reads
-                exact_compute: effective.prompt.0 == "exact"
-                    && matches!(effective.decode.0, "exact" | "q8-copy")
-                    && effective.decode_activation != "q8",
+                exact_compute: effective.prompt.0 == "exact" && decode_in_scope,
+                prompt_bf16: effective.prompt.0 == "bf16" && decode_in_scope,
                 kv_cache: effective.kv_cache,
                 offered_word: plan
                     .iter()
@@ -1881,7 +1887,7 @@ pub(crate) fn resolve(
     }
     // the written `Q8_0` copy is no FP8 part: a backend whose FP8 is the cache alone (NVIDIA) is the one that computes it
     if cache_alone
-        && (resolved.prompt.0 != Prompt::Exact
+        && (!matches!(resolved.prompt.0, Prompt::Exact | Prompt::Bf16)
             || !matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy))
     {
         return Err("this backend computes the FP8 (E4M3) key/value cache alone: \
@@ -2334,6 +2340,19 @@ pub(crate) fn planned_prompt_word() -> Option<usize> {
         .find(|entry| entry.role == role::PROMPT_PASS)
         .and_then(|entry| usize::try_from(entry.parameters[2]).ok())
         .filter(|word| *word > 0)
+}
+
+/// **Whether the selected model's plan asks the bf16 activation road** (a `BF16` `prompt-activation` entry, ADR-0050
+/// amendment of 2026-12-13): the Apple GPU's Stream program then keeps its recurrent state in `f32`, and its seat records
+/// are priced at that width (`backend::stated_seat_records`).
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn planned_prompt_bf16() -> bool {
+    load_plan().is_some_and(|plan| {
+        plan.iter().any(|entry| {
+            entry.role == role::PROMPT_ACTIVATION
+                && entry.encoding == tenta_serving::plugin::PLAN_BF16
+        })
+    })
 }
 
 /// Model `index`'s plan: as a setter replanned it, else its start-up plan.
@@ -4910,7 +4929,9 @@ mod tests {
             [0; 4],
         )];
         assert_eq!(effective_of(&bf16).prompt.0, "bf16");
-        assert!(!served_mixed_plan(Some(&bf16)).exact_compute);
+        let mixed = served_mixed_plan(Some(&bf16));
+        assert!(!mixed.exact_compute);
+        assert!(mixed.prompt_bf16);
         let exact = [Role::request(
             role::PROMPT_ACTIVATION,
             Role::REQUIRED,
@@ -5266,14 +5287,16 @@ mod tests {
             Role::REASON_HONOURED,
         )];
         assert_eq!(effective_of(&effective).prompt.0, "bf16");
-        let refused = resolve(
+        // NVIDIA also admits --prompt-precision bf16 (Gemma 4 NVFP4's BF16 intermediate road; other models refuse it
+        // in the backend), while --prompt-precision w8a8 and fp8 stay refused on cache_alone.
+        let nv = resolve(
             &options(&[("--prompt-precision", "bf16")]).unwrap(),
             &[Q4],
             true,
             true,
         )
-        .expect_err("refused");
-        assert!(refused.contains("--prompt-precision"), "{refused}");
+        .expect("nvidia admits bf16 prompt");
+        assert_eq!(nv.prompt, (Prompt::Bf16, Chooser::Option));
         let plain = resolve(&Options::default(), &[Q4], true, false).expect("auto");
         let plan = plan_of(&plain, pass_of(&plain, None), false, false);
         assert!(

@@ -166,6 +166,8 @@ pub(crate) struct MetalStream {
     figures: StreamFigures,
     form: StreamForm,
     pub(super) places: StreamPlaces,
+    /// **Whether the plan's metadata runs the bf16 activation road** ([`bf16_road_serves`], read once at the cut).
+    pub(super) bf16_serves: bool,
     side: StreamSideRows,
     index_planes: Vec<Option<Plane>>,
     scratch: crate::pass_scratch::PassScratch,
@@ -237,6 +239,126 @@ fn index_plane(query: Plane, key: Plane, columns: usize) -> AppleResult<Plane> {
     })
 }
 
+/// **A read's `up` product shape on the bf16 road**: an MLX affine plane with no tensor scale, as a product of `tokens`
+/// rows.
+fn bf16_up_shape_of(
+    plane: Plane,
+    rows: usize,
+    tokens: u32,
+) -> AppleResult<crate::shape::GemmShape> {
+    let format = format_of(plane.kind)?;
+    let columns = narrow(plane.columns, "plane columns")?;
+    if plane.kind == tenta_schedule::plane::Kind::Mxfp4
+        || plane.tensor_scale.to_bits() != 1.0_f32.to_bits()
+    {
+        return Err(malformed(
+            "a bf16 read's `up` plane is no affine plane".to_owned(),
+        ));
+    }
+    Ok(
+        crate::shape::GemmShape::new(format, tokens, narrow(rows, "plane rows")?, columns)?
+            .with_group_shift(plane.group_shift)?,
+    )
+}
+
+/// **Whether a routed-stream plan's metadata runs the bf16 activation road** (ADR-0050 amendment of 2026-12-13), on any
+/// device with matrix units: an MLX affine embedding table, Gated DeltaNet heads of 128, a router of whole 64-wide tiles of
+/// experts and columns, every dense product of a pass an affine matrix-unit product (no tensor scale) whose every read
+/// folds its block input into its `up` product, every routed layer's experts MLX affine stacks its prompt tiles read (the
+/// gate paired with the up), and an indexer whose key plane follows its query plane. **The one rule** the load decides
+/// the road and the seats' `f32` recurrent state by (`LoadPrecision::decide_stream_road`, before anything is priced or
+/// cut) and the engine's passes read (`HybridEngine::bf16_road`): a model it refuses keeps the half state, and its
+/// preferred road is answered not computed, a required one refused by name. A pure function of the plan.
+pub(crate) fn bf16_road_serves(plan: &MixedPlan) -> bool {
+    bf16_road_serves_of(plan).unwrap_or(false)
+}
+
+fn bf16_road_serves_of(plan: &MixedPlan) -> AppleResult<bool> {
+    let Some(parts) = plan.stream.as_deref() else {
+        return Ok(false);
+    };
+    let f = parts.figures;
+    if !matches!(format_of(plan.embedding_kind), Ok(BlockFormat::Affine(_))) || f.state != 128 {
+        return Ok(false);
+    }
+    let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+    let (hidden, branches, rank) = (size(f.hidden)?, size(f.branches)?, size(f.rank)?);
+    // the router's logits on the matrix units (`nax_route_logits_bf16`): whole tiles of experts and columns
+    if !crate::stream_shape::router_tiles_serve(size(f.experts)?, hidden) {
+        return Ok(false);
+    }
+    let rows = crate::kernels::MPP_MIN_TOKENS as usize;
+    let epsilon = plan.shape.epsilon;
+    let read_shape = StreamReadShape::new(rows, hidden, branches, rank, branches, epsilon)?;
+    let final_shape = StreamReadShape::new(rows, hidden, branches, rank, 0, epsilon)?;
+    let serves = |plane: Plane| {
+        plane.tensor_scale.to_bits() == 1.0_f32.to_bits()
+            && plane.kind != tenta_schedule::plane::Kind::Mxfp4
+            && format_of(plane.kind).is_ok_and(|format| {
+                matches!(format, BlockFormat::Affine(_))
+                    && u32::try_from(plane.columns)
+                        .is_ok_and(|columns| crate::kernels::mpp_format_serves(format, columns))
+            })
+    };
+    let mut reads = Vec::new();
+    for layer in &parts.layers {
+        reads.push((layer.attn, read_shape));
+        reads.push((layer.ffn, read_shape));
+    }
+    reads.push((parts.final_mix, final_shape));
+    for (read, shape) in reads {
+        let folds = bf16_up_shape_of(read.up, hidden * branches, rows as u32)
+            .is_ok_and(|up| crate::kernels::bf16_mix_read_serves(up, shape));
+        if !serves(read.down_inject) || !folds {
+            return Ok(false);
+        }
+    }
+    let mut planes = vec![parts.ngram.key, parts.ngram.value];
+    for (layer, stream_layer) in plan.layers.iter().zip(&parts.layers) {
+        // the routed block's prompt tiles read the bf16 block input (`prompt_tiles`): MLX affine stacks, the gate paired
+        // with the up
+        let stack = |plane: Plane| {
+            format_of(plane.kind)
+                .ok()
+                .and_then(|format| ExpertStack::of(&plane, format).ok())
+        };
+        let affine_experts = layer.routed.is_some()
+            && match (
+                stack(layer.ffn_gate),
+                stack(layer.ffn_up),
+                stack(layer.ffn_down),
+            ) {
+                (Some(gate), Some(up), Some(down)) => {
+                    gate.is_affine() && gate.pairs_with(up) && down.is_affine()
+                }
+                _ => false,
+            };
+        if !affine_experts {
+            return Ok(false);
+        }
+        planes.extend(
+            [
+                layer.qkv,
+                layer.gate,
+                layer.alpha,
+                layer.beta,
+                layer.ssm_out,
+                layer.query,
+                layer.key,
+                layer.value,
+                layer.output,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        planes.extend(stream_layer.shared);
+        if let Some(index) = stream_layer.index {
+            planes.push(index_plane(index.query, index.key, hidden)?);
+        }
+    }
+    Ok(planes.into_iter().all(serves))
+}
+
 impl MetalStream {
     pub(super) fn new(
         device: &MetalDevice,
@@ -301,6 +423,7 @@ impl MetalStream {
             figures,
             form,
             places,
+            bf16_serves: bf16_road_serves(plan),
             side,
             index_planes,
             scratch: crate::pass_scratch::PassScratch::new(ROLES),
@@ -4209,114 +4332,35 @@ impl HybridEngine {
         )
     }
 
-    /// **Whether this engine's prompt passes run the bf16 activation road** (ADR-0050 amendment of 2026-12-13): plan role
-    /// 2 answering bf16 (`--prompt-precision exact` keeps the `f32` road), no int8 product, MTP head, DSpine drafter or
-    /// feature dump beside the passes, an MLX affine embedding table, a half pool and an `f32` recurrent state of heads of
-    /// 128, every dense product of a pass an affine matrix-unit product (no tensor scale) whose every read folds its
-    /// block input into its `up` product, and every routed layer's experts MLX affine stacks its prompt tiles read (gate
-    /// paired with up). It is the engine's answer, never a pass's: every prompt row takes the road whatever the pass's
-    /// width, its tail's length or a prefix hit before it (the products of a pass under the matrix units' floor run the
-    /// same kernels, `KernelSet::gemm_affine_bf16`).
+    /// **Whether this engine's prompt passes run the bf16 activation road** (ADR-0050 amendment of 2026-12-13): the
+    /// metadata runs it ([`bf16_road_serves`], the one rule the load chose the engine's `f32` recurrent state by), the
+    /// state is that `f32` state of heads of 128 (plan role 2 answering bf16; `--prompt-precision exact` keeps the half
+    /// state and the `f32` road), the expert operands are bf16, the pool is half, and no int8 product, MTP head, DSpine
+    /// drafter or feature dump stands beside the passes. It is the engine's answer, never a pass's: every prompt row takes
+    /// the road whatever the pass's width, its tail's length or a prefix hit before it (the products of a pass under the
+    /// matrix units' floor run the same kernels, `KernelSet::gemm_affine_bf16`).
     pub(super) fn bf16_road(&self) -> AppleResult<bool> {
         let Some(program) = self.program.as_deref() else {
             return Ok(false);
         };
-        let f = program.figures;
-        if !matches!(self.expert_operands, crate::kernels::ExpertOperands::Bf16)
-            || self.i8.is_some()
-            || self.mtp.is_some()
-            || self.dspine.is_some()
-            || self.dump.is_some()
-            || !matches!(
-                format_of(self.plan.embedding_kind),
-                Ok(BlockFormat::Affine(_))
-            )
-            || !matches!(
+        let state_f32 = program.figures.state == 128 && !self.kernels.state_is_half(128);
+        // one decision with the load's: the cut keeps the state `f32` only where the metadata runs the road
+        // (`LoadPrecision::decide_stream_road`, `HybridEngine::new`'s check)
+        debug_assert!(
+            !state_f32 || program.bf16_serves,
+            "an f32 recurrent state cut for a model whose metadata does not run the bf16 road"
+        );
+        Ok(state_f32
+            && program.bf16_serves
+            && matches!(self.expert_operands, crate::kernels::ExpertOperands::Bf16)
+            && self.i8.is_none()
+            && self.mtp.is_none()
+            && self.dspine.is_none()
+            && self.dump.is_none()
+            && matches!(
                 self.pool.paging().format(),
                 crate::shape::KvCacheFormat::Half
-            )
-            || f.state != 128
-            || self.kernels.state_is_half(128)
-        {
-            return Ok(false);
-        }
-        let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
-        let (hidden, branches, rank) = (size(f.hidden)?, size(f.branches)?, size(f.rank)?);
-        // the router's logits on the matrix units (`nax_route_logits_bf16`): whole tiles of experts and columns
-        if !crate::stream_shape::router_tiles_serve(size(f.experts)?, hidden) {
-            return Ok(false);
-        }
-        let rows = crate::kernels::MPP_MIN_TOKENS as usize;
-        let read_shape =
-            StreamReadShape::new(rows, hidden, branches, rank, branches, self.epsilon)?;
-        let final_shape = StreamReadShape::new(rows, hidden, branches, rank, 0, self.epsilon)?;
-        let serves = |plane: Plane| {
-            plane.tensor_scale.to_bits() == 1.0_f32.to_bits()
-                && plane.kind != tenta_schedule::plane::Kind::Mxfp4
-                && format_of(plane.kind).is_ok_and(|format| {
-                    matches!(format, BlockFormat::Affine(_))
-                        && u32::try_from(plane.columns)
-                            .is_ok_and(|columns| self.kernels.mpp_bf16_serves(format, 1, columns))
-                })
-        };
-        let parts = &program.parts;
-        let mut reads = Vec::new();
-        for layer in &parts.layers {
-            reads.push((layer.attn, read_shape));
-            reads.push((layer.ffn, read_shape));
-        }
-        reads.push((parts.final_mix, final_shape));
-        for (read, shape) in reads {
-            if !serves(read.down_inject)
-                || self
-                    .bf16_up_shape(read.up, hidden * branches, rows as u32, shape)
-                    .is_err()
-            {
-                return Ok(false);
-            }
-        }
-        let mut planes = vec![parts.ngram.key, parts.ngram.value];
-        for (layer, stream_layer) in self.plan.layers.iter().zip(&parts.layers) {
-            // the routed block's prompt tiles read the bf16 block input (`prompt_tiles`): MLX affine stacks, the gate
-            // paired with the up
-            let stack = |plane: Plane| {
-                format_of(plane.kind)
-                    .ok()
-                    .and_then(|format| ExpertStack::of(&plane, format).ok())
-            };
-            let affine_experts = layer.routed.is_some()
-                && match (
-                    stack(layer.ffn_gate),
-                    stack(layer.ffn_up),
-                    stack(layer.ffn_down),
-                ) {
-                    (Some(gate), Some(up), Some(down)) => {
-                        gate.is_affine() && gate.pairs_with(up) && down.is_affine()
-                    }
-                    _ => false,
-                };
-            if !affine_experts {
-                return Ok(false);
-            }
-            planes.extend(
-                [
-                    layer.qkv,
-                    layer.gate,
-                    layer.alpha,
-                    layer.beta,
-                    layer.ssm_out,
-                    layer.query,
-                    layer.key,
-                    layer.value,
-                    layer.output,
-                ]
-                .into_iter()
-                .flatten(),
-            );
-            planes.extend(stream_layer.shared);
-        }
-        planes.extend(program.index_planes.iter().flatten());
-        Ok(planes.into_iter().all(serves))
+            ))
     }
 
     /// **The bf16 road's `up` product shape for a read** ([`crate::kernels::KernelSet::gemm_affine_mix_read_bf16`]): an
@@ -4329,18 +4373,7 @@ impl HybridEngine {
         tokens: u32,
         read: StreamReadShape,
     ) -> AppleResult<crate::shape::GemmShape> {
-        let format = format_of(plane.kind)?;
-        let columns = narrow(plane.columns, "plane columns")?;
-        if plane.kind == tenta_schedule::plane::Kind::Mxfp4
-            || plane.tensor_scale.to_bits() != 1.0_f32.to_bits()
-        {
-            return Err(malformed(
-                "a bf16 read's `up` plane is no affine plane".to_owned(),
-            ));
-        }
-        let shape =
-            crate::shape::GemmShape::new(format, tokens, narrow(rows, "plane rows")?, columns)?
-                .with_group_shift(plane.group_shift)?;
+        let shape = bf16_up_shape_of(plane, rows, tokens)?;
         if !self.kernels.mix_read_product_serves_bf16(shape, read) {
             return Err(malformed(
                 "a bf16 read whose `up` product does not fold".to_owned(),

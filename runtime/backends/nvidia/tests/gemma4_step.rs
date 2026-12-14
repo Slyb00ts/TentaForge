@@ -283,14 +283,36 @@ impl Image {
         scratch_floor: Option<usize>,
         copy: u64,
     ) -> DenseEngine {
+        self.engine_full(card, limits, scratch_floor, copy, false)
+    }
+
+    fn engine_bf16(
+        &self,
+        card: &Arc<Card>,
+        limits: EngineLimits,
+        scratch_floor: Option<usize>,
+        copy: u64,
+    ) -> DenseEngine {
+        self.engine_full(card, limits, scratch_floor, copy, true)
+    }
+
+    fn engine_full(
+        &self,
+        card: &Arc<Card>,
+        limits: EngineLimits,
+        scratch_floor: Option<usize>,
+        copy: u64,
+        bf16_activations: bool,
+    ) -> DenseEngine {
         let (seats, max_blocks) = (limits.seats, limits.max_blocks);
-        let mut engine = DenseEngine::from_gemma4(
+        let mut engine = DenseEngine::from_gemma4_with_activations(
             card,
             &self.metadata,
             &(&self.weights[..], &self.constants[..]),
             limits,
             (false, scratch_floor),
             copy,
+            bf16_activations,
         )
         .expect("the engine");
         // every prompt row of a pass is read and compared
@@ -3207,5 +3229,617 @@ fn a_mixed_passs_runs_answer_their_own_passes_bits() {
                 width + 2
             );
         }
+    }
+}
+
+/// **The BF16 activation road on Gemma 4 31B NVFP4 is bit-invariant across solo/batch/chunked/mixed/packed/verify/cut**
+/// (ignored: card 0 and the NVFP4 31B release).
+#[test]
+#[ignore = "a card and the NVFP4 31B release"]
+fn the_bf16_activations_road_is_bit_invariant() {
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    let image = Image::of(MODEL_31B_NVFP4);
+    let limits = EngineLimits {
+        seats: SEATS,
+        pool_blocks: SEATS * image.lanes() * 96,
+        max_blocks: 96,
+        max_rows: 1088,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let mut engine = image.engine_bf16(&card, limits, None, 0);
+    // 1. Solo vs batch (3 seats of 24, 40, 544)
+    let p0 = prompt(1, 24);
+    let p1 = prompt(2, 40);
+    let p2 = prompt(3, 544);
+    let (solo, _) = run(&mut engine, &p0, 4, None);
+    let solo_bits: Vec<Vec<u32>> = solo.iter().map(|r| bits(r)).collect();
+    engine.step_prompt(&rows_of(0, &p0, 0), p0.len()).unwrap();
+    let p0_last_alone = bits(&engine.logits(p0.len() - 1).unwrap());
+    assert_eq!(p0_last_alone, solo_bits[0]);
+    use tenta_backend_nvidia::engine::MixedRun;
+    // Batch seat 0 beside seats 1 & 2
+    let runs = [
+        MixedRun {
+            slot: 0,
+            first: 0,
+            tokens: &p0,
+            decode: false,
+        },
+        MixedRun {
+            slot: 1,
+            first: 0,
+            tokens: &p1,
+            decode: false,
+        },
+        MixedRun {
+            slot: 2,
+            first: 0,
+            tokens: &p2,
+            decode: false,
+        },
+    ];
+    engine
+        .step_runs(
+            &runs,
+            &[
+                (p0.len() - 1) as u32,
+                (p0.len() + p1.len() - 1) as u32,
+                (p0.len() + p1.len() + p2.len() - 1) as u32,
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        bits(&engine.head_logits(0).unwrap()),
+        solo_bits[0],
+        "packed prompt seat 0"
+    );
+    // 2. Whole 544 vs chunks of 16 + prefill skip on vs off
+    engine.step_prompt(&rows_of(0, &p2, 0), p2.len()).unwrap();
+    let whole_544 = bits(&engine.logits(p2.len() - 1).unwrap());
+    for (ci, chunk) in p2.chunks(16).enumerate() {
+        let mode = if (ci + 1) * 16 < p2.len() {
+            RowsRead::None
+        } else {
+            RowsRead::Last
+        };
+        engine
+            .step_reading(&rows_of(1, chunk, ci * 16), chunk.len(), mode)
+            .unwrap();
+    }
+    let chunked_544 = bits(&engine.logits(15).unwrap());
+    assert_eq!(
+        chunked_544, whole_544,
+        "whole 544 vs chunked 16 with prefill skip"
+    );
+    // 3. Fused GeGLU boundary: 1024+7 as one pass vs [1024, 7]
+    let p_wide = prompt(77, 1031);
+    engine
+        .step_reading(&rows_of(0, &p_wide, 0), p_wide.len(), RowsRead::Last)
+        .unwrap();
+    let wide_one = bits(&engine.logits(p_wide.len() - 1).unwrap());
+    engine
+        .step_reading(&rows_of(1, &p_wide[..1024], 0), 1024, RowsRead::None)
+        .unwrap();
+    engine
+        .step_reading(&rows_of(1, &p_wide[1024..], 1024), 7, RowsRead::Last)
+        .unwrap();
+    let wide_two = bits(&engine.logits(6).unwrap());
+    assert_eq!(wide_one, wide_two, "1031 whole vs [1024, 7]");
+    // 4. Decode step alone vs mixed rider beside 512 prompt
+    let next_tok = argmax(&engine.logits(6).unwrap()) as u32;
+    engine
+        .step_prompt(&rows_of(1, &[next_tok], 1031), 1)
+        .unwrap();
+    let dec_alone = bits(&engine.logits(0).unwrap());
+    let p512 = prompt(88, 512);
+    let mruns = [
+        MixedRun {
+            slot: 1,
+            first: 1031,
+            tokens: &[next_tok],
+            decode: true,
+        },
+        MixedRun {
+            slot: 2,
+            first: 0,
+            tokens: &p512,
+            decode: false,
+        },
+    ];
+    engine.step_runs(&mruns, &[0, 512]).unwrap();
+    assert_eq!(
+        bits(&engine.head_logits(0).unwrap()),
+        dec_alone,
+        "rider decode vs lone decode"
+    );
+    println!(
+        "BF16 ACTIVATIONS ROAD: packed, chunked, skip, 1024+7 boundary, mixed rider all bit-identical"
+    );
+}
+
+/// **The BF16 intermediate activation road's verify pass answers sequential decode bits** (ADR-0050 amendment of
+/// 2026-12-13; ignored: a card and the NVFP4 31B release). Runs `step_verify_runs` across three seats (`2,040`,
+/// `1,020`, `100` prompt tokens + 16 verify rows each = 48 rows) with `bf16_activations` enabled on both the exact
+/// BF16 head and the default `Q8_0` head copy (`WEIGHT_COPY_HEAD`), checking every verified row (three runs together
+/// and each run alone) bit-for-bit against batched 1-row steps and sequential 1-row decode.
+#[test]
+#[ignore = "a card and the NVFP4 31B release"]
+fn the_bf16_activations_road_verify_answers_sequential_decode_bits() {
+    use tenta_device::plugin::repr::precision_role::WEIGHT_COPY_HEAD;
+    const RUN: usize = 16;
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    let image = Image::of(MODEL_31B_NVFP4);
+    let max_blocks = 140;
+    let limits = EngineLimits {
+        seats: SEATS,
+        pool_blocks: SEATS * image.lanes() * max_blocks,
+        max_blocks,
+        max_rows: LONG_PROMPT,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let seats: [(u32, usize); 3] = [(0, 2_040), (1, 1_020), (2, 100)];
+    for (label, copy) in [("exact head", 0_u64), ("Q8 head", WEIGHT_COPY_HEAD)] {
+        let mut engine = image.engine_bf16(&card, limits, None, copy);
+        let mut runs: Vec<Vec<StepRow>> = Vec::new();
+        for (slot, length) in seats {
+            let tokens = prompt(60 + slot, length + RUN);
+            let mut first = 0;
+            while first < length {
+                let width = (length - first).min(LONG_PROMPT);
+                hold_rings(&mut engine, slot as usize, first, width, max_blocks);
+                engine
+                    .step_reading(
+                        &rows_of(slot, &tokens[first..first + width], first),
+                        width,
+                        RowsRead::None,
+                    )
+                    .expect("a pass of the prompt");
+                first += width;
+            }
+            runs.push(rows_of(slot, &tokens[length..], length));
+        }
+        let every: Vec<StepRow> = runs.iter().flatten().copied().collect();
+        let read = |engine: &DenseEngine, count: usize| -> Vec<Vec<u32>> {
+            (0..count)
+                .map(|row| bits(&engine.logits(row).expect("a row's logits")))
+                .collect()
+        };
+        let hold_runs = |engine: &mut DenseEngine| {
+            for (slot, length) in seats {
+                hold_rings(engine, slot as usize, length, RUN, max_blocks);
+            }
+        };
+        hold_runs(&mut engine);
+        engine.step(&every, 1).expect("the rows one a seat");
+        let want = read(&engine, every.len());
+        engine
+            .step_verify_runs(&every, RUN)
+            .expect("the runs in one pass");
+        let together = read(&engine, every.len());
+        for (row, (got, want)) in together.iter().zip(&want).enumerate() {
+            assert_eq!(
+                got, want,
+                "31b-nvfp4-bf16 ({label}): row {row} of the three runs in one pass"
+            );
+        }
+        for (seat, run) in runs.iter().enumerate() {
+            hold_runs(&mut engine);
+            engine.step_verify_runs(run, RUN).expect("a run alone");
+            let alone = read(&engine, RUN);
+            for (at, row) in run.iter().enumerate() {
+                assert_eq!(
+                    alone[at],
+                    want[seat * RUN + at],
+                    "31b-nvfp4-bf16 ({label}): seat {seat}'s row at {} in its run alone",
+                    row.position
+                );
+            }
+            for (at, row) in run.iter().enumerate() {
+                hold_rings(&mut engine, seat, row.position as usize, 1, max_blocks);
+                engine.step(&[*row], 1).expect("a row alone");
+                assert_eq!(
+                    bits(&engine.logits(0).expect("the row's logits")),
+                    want[seat * RUN + at],
+                    "31b-nvfp4-bf16 ({label}): seat {seat}'s row at {} alone",
+                    row.position
+                );
+            }
+        }
+        println!(
+            "31b-nvfp4-bf16 ({label}): {} verify rows match sequential 1-row decode bit-for-bit",
+            every.len()
+        );
+    }
+}
+
+/// **The BF16 intermediate activation road's golden digests on `sm_121a`** (ADR-0050 amendment of 2026-12-13;
+/// ignored: a card and the NVFP4 31B release). Holds the 25 rows (`prompt(51, 32)` + 24 greedy decode steps) of
+/// Variant B (`f32` residual `x`, BF16 `u`/Q/K/V/normed rows/combine output) to
+/// `evidence/TF-P02-104/gemma4-31b-nvfp4-bf16-digests-sm121a.txt` (`TENTA_WRITE_DIGESTS=1` writes it).
+#[test]
+#[ignore = "a card and the NVFP4 31B release"]
+fn the_bf16_activations_road_matches_its_golden() {
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../evidence/TF-P02-104/gemma4-31b-nvfp4-bf16-digests-{}.txt",
+        target(&card).key()
+    ));
+    let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
+    let image = Image::of(MODEL_31B_NVFP4);
+    let limits = EngineLimits {
+        seats: SEATS,
+        pool_blocks: SEATS * image.lanes() * MAX_BLOCKS,
+        max_blocks: MAX_BLOCKS,
+        max_rows: LONG_PROMPT,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let mut engine = image.engine_bf16(&card, limits, None, 0);
+    let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
+    drop(engine);
+    let mut lines = Vec::new();
+    for (step, row) in rows.iter().enumerate() {
+        assert!(
+            row.iter().all(|v| v.is_finite()),
+            "31b-nvfp4-bf16: row {step} is not finite"
+        );
+        let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
+        lines.push(if step == 0 {
+            format!(
+                "gemma4-31b-nvfp4-bf16 prompt 32 pick {token} {:016x}",
+                digest(row)
+            )
+        } else {
+            format!(
+                "gemma4-31b-nvfp4-bf16 decode {} pick {token} {:016x}",
+                step - 1,
+                digest(row)
+            )
+        });
+    }
+    let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
+    assert_eq!(
+        distinct.len(),
+        rows.len(),
+        "31b-nvfp4-bf16: duplicate digests"
+    );
+    let text = lines.join("\n") + "\n";
+    if writing {
+        std::fs::write(&file, text).expect("the bf16 golden file");
+        println!("31b-nvfp4-bf16: wrote {}", file.display());
+    } else {
+        let golden = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+        assert_eq!(text, golden, "the digests differ from {}", file.display());
+        println!(
+            "31b-nvfp4-bf16: {} rows match {}",
+            rows.len(),
+            file.display()
+        );
+    }
+}
+
+/// **The BF16 intermediate activation road holds vLLM's envelope bar on the served cut** (ADR-0050 amendment of
+/// 2026-12-13; ignored: a card, the NVFP4 31B release, and the stored vLLM fixture under `tenta_test_models`).
+///
+/// Over the 13 steps of the served-cut 2,201-token prompt (chunks of 1,024 + 12 teacher-forced decode steps, logits
+/// soft-capped at Gemma 4's `30.0`):
+/// - max KL, max worst `|d|` and mean worst `|d|` are each no larger than vLLM v0.32.0's own bf16 on the same weights
+///   and prompt;
+/// - any greedy pick differing from the exact `f32` reference occurs only where the reference's top-2 margin (and flip
+///   delta) is under `0.25` logit.
+#[test]
+#[ignore = "a card and the NVFP4 31B release"]
+fn the_bf16_activations_road_holds_vllms_envelope_bar() {
+    use tenta_device::plugin::repr::precision_role::WEIGHT_COPY_HEAD;
+    const SOFT_CAP: f64 = 30.0;
+    const FLIP_MARGIN: f64 = 0.25;
+    // Frozen vLLM v0.32.0 (bf16 + FP8 KV) envelope figures against exact f32 on the 2,201-token served cut (13 steps):
+    const VLLM_MAX_KL: f64 = 0.317_56;
+    const VLLM_MAX_WORST: f64 = 8.480_8;
+    const VLLM_MEAN_WORST: f64 = 4.821_6;
+
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    let ids_path = std::path::Path::new(tenta_test_models::path(
+        "bar-fixtures/gemma4-31b-nvfp4-prompt-2201.json",
+    ));
+    assert!(
+        ids_path.exists(),
+        "bar prompt fixture missing at {}",
+        ids_path.display()
+    );
+    let ids_text = std::fs::read_to_string(ids_path).expect("read prompt fixture");
+    let prompt_ids: Vec<u32> = ids_text
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .filter(|x| !x.trim().is_empty())
+        .map(|x| x.trim().parse::<u32>().expect("token id"))
+        .collect();
+    let decodes = 12usize;
+    let n_steps = decodes + 1;
+    let chunk_size = 1024usize;
+    let image = Image::of(MODEL_31B_NVFP4);
+    let max_blocks = (prompt_ids.len() + decodes + 32).div_ceil(16);
+    let limits = EngineLimits {
+        seats: 1,
+        pool_blocks: image.lanes() * max_blocks,
+        max_blocks,
+        max_rows: chunk_size,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let run_served =
+        |engine: &mut DenseEngine, forced: Option<&[u32]>| -> (Vec<Vec<f32>>, Vec<u32>) {
+            let mut out = Vec::with_capacity(n_steps);
+            let mut picks = Vec::with_capacity(n_steps);
+            let mut pos = 0usize;
+            let mut last_len = 0usize;
+            while pos < prompt_ids.len() {
+                let end = (pos + chunk_size).min(prompt_ids.len());
+                let read = if end < prompt_ids.len() {
+                    RowsRead::None
+                } else {
+                    RowsRead::Last
+                };
+                hold_rings(engine, 0, pos, end - pos, max_blocks);
+                engine
+                    .step_reading(&rows_of(0, &prompt_ids[pos..end], pos), end - pos, read)
+                    .expect("prompt chunk");
+                last_len = end - pos;
+                pos = end;
+            }
+            let first = engine.logits(last_len - 1).expect("prompt logits");
+            let p0 = argmax(&first) as u32;
+            out.push(first);
+            picks.push(p0);
+            for step in 0..decodes {
+                let tok = forced.map_or(picks[step], |f| f[step]);
+                hold_rings(engine, 0, prompt_ids.len() + step, 1, max_blocks);
+                engine
+                    .step_reading(
+                        &rows_of(0, &[tok], prompt_ids.len() + step),
+                        1,
+                        RowsRead::Last,
+                    )
+                    .expect("decode step");
+                let row = engine.logits(0).expect("decode logits");
+                let pk = argmax(&row) as u32;
+                out.push(row);
+                picks.push(pk);
+            }
+            (out, picks)
+        };
+    let assert_raw_finite = |label: &str, rows: &[Vec<f32>]| {
+        for (step, row) in rows.iter().enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                assert!(
+                    v.is_finite(),
+                    "{label} step {step} vocab {i}: non-finite raw logit {v}"
+                );
+            }
+        }
+    };
+    let cap = |row: &[f32]| -> Vec<f64> {
+        row.iter()
+            .map(|&v| {
+                assert!(v.is_finite(), "non-finite raw logit before softcap: {v}");
+                let capped = SOFT_CAP * (f64::from(v) / SOFT_CAP).tanh();
+                assert!(capped.is_finite(), "non-finite soft-capped logit: {capped}");
+                capped
+            })
+            .collect()
+    };
+    // Greedy argmax tie-break: lowest token index on equal values, refusing any non-finite element.
+    let greedy_pick_f64 = |label: &str, step: usize, row: &[f64]| -> usize {
+        assert!(!row.is_empty(), "{label} step {step}: empty logit row");
+        let mut best = 0_usize;
+        let mut best_v = row[0];
+        assert!(
+            best_v.is_finite(),
+            "{label} step {step} vocab 0: non-finite logit {best_v}"
+        );
+        for (i, &v) in row.iter().enumerate().skip(1) {
+            assert!(
+                v.is_finite(),
+                "{label} step {step} vocab {i}: non-finite logit {v}"
+            );
+            if v > best_v {
+                best = i;
+                best_v = v;
+            }
+        }
+        best
+    };
+    let log_softmax = |label: &str, step: usize, row: &[f64]| -> Vec<f64> {
+        let peak_idx = greedy_pick_f64(label, step, row);
+        let peak = row[peak_idx];
+        let sum: f64 = row.iter().map(|&v| (v - peak).exp()).sum();
+        assert!(
+            sum.is_finite() && sum > 0.0,
+            "{label} step {step}: invalid softmax sum {sum}"
+        );
+        let lse = peak + sum.ln();
+        row.iter().map(|&v| v - lse).collect()
+    };
+    let envelope = |label: &str,
+                    ref_rows: &[Vec<f64>],
+                    got_rows: &[Vec<f64>]|
+     -> (f64, f64, f64, usize) {
+        assert_eq!(
+            ref_rows.len(),
+            got_rows.len(),
+            "{label}: step count mismatch"
+        );
+        let mut max_kl = 0.0_f64;
+        let mut max_worst = 0.0_f64;
+        let mut sum_worst = 0.0_f64;
+        let mut bad_flips = 0usize;
+        println!(
+            "=== {label} (prompt_len={}, chunk={chunk_size}) ===",
+            prompt_ids.len()
+        );
+        for (s, (want, got)) in ref_rows.iter().zip(got_rows).enumerate() {
+            assert_eq!(want.len(), got.len(), "{label} step {s}: vocab mismatch");
+            let wp = greedy_pick_f64("exact ref", s, want);
+            let gp = greedy_pick_f64(label, s, got);
+            let mut worst = 0.0_f64;
+            for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                let d = (g - w).abs();
+                assert!(
+                    d.is_finite(),
+                    "{label} step {s} vocab {i}: non-finite |d| {d}"
+                );
+                if d > worst {
+                    worst = d;
+                }
+            }
+            let (own, theirs) = (
+                log_softmax(label, s, got),
+                log_softmax("exact ref", s, want),
+            );
+            let kl: f64 = theirs
+                .iter()
+                .zip(&own)
+                .map(|(o, c)| o.exp() * (o - c))
+                .sum();
+            let flip = want[wp] - want[gp];
+            let mut second = f64::NEG_INFINITY;
+            for (i, &v) in want.iter().enumerate() {
+                if i != wp && v > second {
+                    second = v;
+                }
+            }
+            let gap = want[wp] - second;
+            assert!(
+                worst.is_finite()
+                    && kl.is_finite()
+                    && second.is_finite()
+                    && gap.is_finite()
+                    && flip.is_finite(),
+                "{label} step {s}: non-finite metric (worst={worst}, kl={kl}, gap={gap}, flip={flip})"
+            );
+            if gp != wp && (gap >= FLIP_MARGIN || flip >= FLIP_MARGIN) {
+                bad_flips += 1;
+            }
+            if kl > max_kl {
+                max_kl = kl;
+            }
+            if worst > max_worst {
+                max_worst = worst;
+            }
+            sum_worst += worst;
+            println!(
+                "step {s:2}: pick {gp:6} ref {wp:6} kl={kl:.4e} worst={worst:.4} flip={flip:.4} top2_gap={gap:.4}"
+            );
+        }
+        let mean_worst = sum_worst / ref_rows.len() as f64;
+        assert!(
+            max_kl.is_finite() && max_worst.is_finite() && mean_worst.is_finite(),
+            "{label}: non-finite envelope summary"
+        );
+        println!(
+            "  envelope {label}: max_kl={max_kl:.5} max_worst={max_worst:.4} mean_worst={mean_worst:.4} bad_flips={bad_flips}"
+        );
+        (max_kl, max_worst, mean_worst, bad_flips)
+    };
+
+    let (exact_raw, exact_picks) = {
+        let mut eng = image.engine_copied(&card, limits, None, 0);
+        run_served(&mut eng, None)
+    };
+    let (bf16_exact_raw, _) = {
+        let mut eng = image.engine_bf16(&card, limits, None, 0);
+        run_served(&mut eng, Some(&exact_picks))
+    };
+    let (bf16_q8_raw, _) = {
+        let mut eng = image.engine_bf16(&card, limits, None, WEIGHT_COPY_HEAD);
+        run_served(&mut eng, Some(&exact_picks))
+    };
+    assert_raw_finite("exact ref", &exact_raw);
+    assert_raw_finite("bf16_activations (exact head)", &bf16_exact_raw);
+    assert_raw_finite("bf16_activations (Q8 head)", &bf16_q8_raw);
+    let exact_capped: Vec<Vec<f64>> = exact_raw.iter().map(|r| cap(r)).collect();
+    let bf16_exact_capped: Vec<Vec<f64>> = bf16_exact_raw.iter().map(|r| cap(r)).collect();
+    let bf16_q8_capped: Vec<Vec<f64>> = bf16_q8_raw.iter().map(|r| cap(r)).collect();
+
+    // If the stored vLLM logits fixture is present under test-models, verify its envelope directly; otherwise hold
+    // against the frozen vLLM constants from the same measurement.
+    let vllm_path = std::path::Path::new(tenta_test_models::path(
+        "bar-fixtures/gemma4-31b-nvfp4-vllm-bf16-logits-2201.bin",
+    ));
+    let (vllm_max_kl, vllm_max_worst, vllm_mean_worst) = if vllm_path.exists() {
+        let bytes = std::fs::read(vllm_path).expect("read vllm logits");
+        let vocab = exact_capped[0].len();
+        assert_eq!(bytes.len(), n_steps * vocab * 4, "vllm logits length");
+        let vllm_rows: Vec<Vec<f64>> = bytes
+            .chunks_exact(vocab * 4)
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&w| f64::from(f32::from_le_bytes(w)))
+                    .collect()
+            })
+            .collect();
+        let (kl, mw, meanw, _) = envelope("vLLM v0.32.0 bf16 (stored)", &exact_capped, &vllm_rows);
+        assert!((kl - VLLM_MAX_KL).abs() < 1e-4, "stored vllm max_kl drift");
+        assert!(
+            (mw - VLLM_MAX_WORST).abs() < 1e-3,
+            "stored vllm max_worst drift"
+        );
+        assert!(
+            (meanw - VLLM_MEAN_WORST).abs() < 1e-3,
+            "stored vllm mean_worst drift"
+        );
+        (kl, mw, meanw)
+    } else {
+        (VLLM_MAX_KL, VLLM_MAX_WORST, VLLM_MEAN_WORST)
+    };
+
+    for (label, rows) in [
+        ("bf16_activations (exact head)", &bf16_exact_capped),
+        ("bf16_activations (Q8 head)", &bf16_q8_capped),
+    ] {
+        let (max_kl, max_worst, mean_worst, bad_flips) = envelope(label, &exact_capped, rows);
+        assert!(
+            max_kl <= vllm_max_kl,
+            "{label}: max_kl {max_kl:.5} > vLLM {vllm_max_kl:.5}"
+        );
+        assert!(
+            max_worst <= vllm_max_worst,
+            "{label}: max_worst {max_worst:.4} > vLLM {vllm_max_worst:.4}"
+        );
+        assert!(
+            mean_worst <= vllm_mean_worst,
+            "{label}: mean_worst {mean_worst:.4} > vLLM {vllm_mean_worst:.4}"
+        );
+        assert_eq!(
+            bad_flips, 0,
+            "{label}: {bad_flips} pick flips at top-2 margin >= {FLIP_MARGIN}"
+        );
     }
 }

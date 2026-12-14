@@ -77,7 +77,25 @@ const SUM_THREADS: u32 = 256;
 /// # Errors
 /// Only a builder error.
 pub fn sum_slices(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "sum_slices")?;
+    build_sum_slices(target, false)
+}
+
+/// Builds `sum_slices_bf16(parts, out, count, slices)`: [`sum_slices`] storing the finished `f32` sum rounded to BF16
+/// (`cvt.rn.bf16.f32`, 2 bytes an output) in `out`. Launch [`sum_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn sum_slices_bf16(target: Target) -> Result<PtxKernel, EmitError> {
+    build_sum_slices(target, true)
+}
+
+fn build_sum_slices(target: Target, bf16_out: bool) -> Result<PtxKernel, EmitError> {
+    let name = if bf16_out {
+        "sum_slices_bf16"
+    } else {
+        "sum_slices"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([SUM_THREADS, 1, 1])?;
     for name in ["parts", "out"] {
         k.param(name, ArgKind::Ptr)?;
@@ -113,8 +131,15 @@ pub fn sum_slices(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("sub.u32 {left}, {left}, 1;"));
     k.line("bra.uni PLANE;");
     k.label("DONE")?;
-    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-    k.line(format!("st.global.f32 [{addr}], {acc};"));
+    if bf16_out {
+        let half = k.reg(RegClass::B16);
+        k.line(format!("mad.wide.u32 {addr}, {idx}, 2, {out};"));
+        k.line(format!("cvt.rn.bf16.f32 {half}, {acc};"));
+        k.line(format!("st.global.b16 [{addr}], {half};"));
+    } else {
+        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+        k.line(format!("st.global.f32 [{addr}], {acc};"));
+    }
     k.line("ret;");
     k.finish()
 }

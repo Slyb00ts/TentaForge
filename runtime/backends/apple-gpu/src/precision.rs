@@ -145,10 +145,11 @@ pub(crate) struct LoadPrecision {
     /// `prompt-activation` entry): the Stream program's prompt expert products then take `f32` operands, where its default
     /// is bf16 (`kernels::ExpertOperands`, ADR-0050 amendment of 2026-12-10). Handed to the engine.
     pub(crate) prompt_exact: bool,
-    /// **Whether the operator asked the bf16 activation road** (`--prompt-precision bf16`: a required `BF16`
-    /// `prompt-activation` entry, ADR-0050 amendment of 2026-12-13): the Stream program's prompt passes keep every
-    /// activation in bf16 and its recurrent state in `f32`, as oMLX does. Off by default until the road holds oMLX's own
-    /// bar against the oracle; refused for any other schedule.
+    /// **Whether the bf16 activation road runs** (a `BF16` `prompt-activation` entry, ADR-0050 amendment of 2026-12-13:
+    /// the operator's required `--prompt-precision bf16`, or the host table's preferred default for a listed layout): the
+    /// Stream program's prompt passes keep every activation in bf16 and its recurrent state in `f32`, as oMLX does. Off
+    /// any other schedule, beside the FP8 cache, and once the load's metadata is read for a model the road does not run
+    /// ([`Self::decide_stream_road`]): there a preferred entry is answered not computed and a required one refused.
     pub(crate) prompt_bf16: bool,
     /// The answers to the plan's entries, in the plan's order; empty for a load with no plan.
     pub(crate) answers: Vec<Role>,
@@ -162,6 +163,51 @@ impl LoadPrecision {
     #[must_use]
     pub(crate) const fn stream_state_f32(&self) -> bool {
         self.prompt_bf16
+    }
+
+    /// **Whether the bf16 road runs for a model whose metadata `serves` it** (`crate::hybrid::stream::bf16_road_serves`):
+    /// the road as the plan asked it, where the metadata runs it. The one decision of the road and of the seats' `f32`
+    /// recurrent state, read before anything is priced ([`crate::executor`]'s working set) or cut.
+    ///
+    /// # Errors
+    ///
+    /// A required entry the metadata does not run, naming it.
+    pub(crate) fn stream_road_runs(&self, serves: bool) -> Result<bool, String> {
+        if !self.prompt_bf16 || serves {
+            return Ok(self.prompt_bf16);
+        }
+        let required = self.answers.iter().any(|answer| {
+            answer.role == role::PROMPT_ACTIVATION && answer.requirement == Role::REQUIRED
+        });
+        if required {
+            return Err(format!(
+                "the plan requires {} in encoding {BF16}, which this backend does not compute for this model (the bf16 \
+                 activation road reads an MLX affine embedding, Gated DeltaNet heads of 128, a router of whole 64-wide \
+                 tiles, affine products whose reads fold and affine expert stacks)",
+                role::name(role::PROMPT_ACTIVATION).unwrap_or("prompt-activation")
+            ));
+        }
+        Ok(false)
+    }
+
+    /// **The road decided once the load's metadata is read** ([`Self::stream_road_runs`]): a preferred entry the metadata
+    /// does not run turns the road and its `f32` state off and is answered `NATIVE`, not computed, as a preferred entry
+    /// off the Stream program is at plan time.
+    ///
+    /// # Errors
+    ///
+    /// A required entry the metadata does not run, naming it.
+    pub(crate) fn decide_stream_road(&mut self, serves: bool) -> Result<(), String> {
+        if self.stream_road_runs(serves)? == self.prompt_bf16 {
+            return Ok(());
+        }
+        self.prompt_bf16 = false;
+        for answer in &mut self.answers {
+            if answer.role == role::PROMPT_ACTIVATION && answer.encoding == BF16 {
+                *answer = Role::answer(answer, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+            }
+        }
+        Ok(())
     }
 
     /// The accounting the plan prices a working set under: one budget where it names
@@ -665,7 +711,14 @@ pub(crate) fn resolve_plan_of(
                      schedule class 5)",
                 );
             }
-            !off_stream
+            // the road reads a half pool: beside the FP8 cache a required entry is refused, a preferred one declined
+            if !off_stream && cache != CacheKind::Half && entry.requirement == Role::REQUIRED {
+                return refuse(
+                    entry,
+                    "does not compute beside the FP8 cache (the bf16 activation road reads a half pool)",
+                );
+            }
+            !off_stream && cache == CacheKind::Half
         }
         _ => false,
     };
@@ -692,7 +745,7 @@ pub(crate) fn resolve_plan_of(
                 cache,
                 (pass, offered),
                 not_in_model,
-                prompt_int8,
+                (prompt_int8, prompt_bf16),
             ),
         };
         if entry.requirement == Role::REQUIRED && !answer.honoured() {
@@ -724,9 +777,18 @@ fn planned_answer(
     cache: CacheKind,
     (pass, offered): (Option<u64>, Option<u64>),
     not_in_model: bool,
-    prompt_int8: bool,
+    (prompt_int8, prompt_bf16): (bool, bool),
 ) -> Role {
     match entry.role {
+        // the bf16 activation road where it runs; a preferred entry it declined (off the Stream program, beside the FP8
+        // cache) runs no part of it ([`resolve_plan_of`] refused a required one)
+        role::PROMPT_ACTIVATION if entry.encoding == BF16 => {
+            if prompt_bf16 {
+                Role::answer(entry, BF16, [0; 4], Role::REASON_HONOURED)
+            } else {
+                Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+            }
+        }
         // an operator's required entry, or a Gemma 4 decoder's preferred one, turns the W8A8 product on
         // ([`resolve_plan`])
         role::PROMPT_ACTIVATION if entry.encoding == INT8 => {

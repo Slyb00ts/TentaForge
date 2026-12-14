@@ -444,6 +444,29 @@ fn the_activations_a_plan_can_choose_follow_the_manifests_tensors() {
         activations_of(&with_encodings(&q8, 0), profile("amd-qwen38-mxfp4")),
         ActivationChoice::Fixed
     );
+    // Gemma 4 NVFP4 with BF16_RESIDENT word table and attention chooses Gemma4Nvfp4; Q4_0 Gemma 4 stays Fixed
+    let gemma4 = profile(crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE);
+    let mut g4_nvfp4 = with_encodings(&[crate::plugin::model_load::NVFP4_RESIDENT], 0);
+    g4_nvfp4.tensors.push(ManifestTensorDescriptor {
+        name: "token_embd.weight".to_owned(),
+        encoding: tenta_core_types::encoding_code::BF16_RESIDENT,
+        span: 0,
+        ..artifact.manifest.tensors[0].clone()
+    });
+    g4_nvfp4.tensors.push(ManifestTensorDescriptor {
+        name: "blk.0.attn_q.weight".to_owned(),
+        encoding: tenta_core_types::encoding_code::BF16_RESIDENT,
+        span: 0,
+        ..artifact.manifest.tensors[0].clone()
+    });
+    assert_eq!(
+        activations_of(&g4_nvfp4, gemma4),
+        ActivationChoice::Gemma4Nvfp4
+    );
+    assert_eq!(
+        activations_of(&with_encodings(&q8, 0), gemma4),
+        ActivationChoice::Fixed
+    );
 }
 
 /// **Gemma 4's text decoder is computed** (ADR-0016 amendment of 2026-12-02, slice 6): `computed_profile`, which both the

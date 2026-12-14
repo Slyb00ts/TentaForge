@@ -1171,7 +1171,16 @@ impl HybridEngine {
         };
         let mut kernels = KernelSet::compile(device)?;
         // the Stream program's bf16 road keeps the recurrent state in `f32`, as oMLX does (ADR-0050 amendment of
-        // 2026-12-13): the records of `P` are twice as large, the exact road's stays half
+        // 2026-12-13): the records of `P` are twice as large, the exact road's stays half. The load chose it by the one rule
+        // the passes read (`stream::bf16_road_serves`, `LoadPrecision::decide_stream_road`), so an `f32` state for a model
+        // whose metadata cannot run the road is refused here, before anything is cut
+        if seats.recurrent_state_f32 && !(stream_plan.is_some() && stream::bf16_road_serves(&plan))
+        {
+            return Err(malformed(
+                "an f32 recurrent state for a model whose metadata does not run the Stream program's bf16 road"
+                    .to_owned(),
+            ));
+        }
         kernels.set_recurrent_state_half(!seats.recurrent_state_f32);
         let state_element_bytes = if kernels.state_is_half(narrow(widths.state, "state width")?) {
             2

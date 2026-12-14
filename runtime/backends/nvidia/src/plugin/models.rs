@@ -158,6 +158,10 @@ struct LoadRecord {
     activations: crate::plugin::precision::ActivationChoice,
     /// The format an encoder computes its products in (the plan's, else the native choice); `None` for every other model.
     activation: Option<crate::encoder::Activation>,
+    /// Whether one-card Gemma 4 NVFP4 runs the BF16 intermediate activation road (default true on `Gemma4Nvfp4`).
+    bf16_activations: bool,
+    /// Whether the plan explicitly required `BF16` prompt activations (refused on a tensor group).
+    bf16_activations_required: bool,
     /// Whether the load places its weights in the engine's buffers as they arrive (its arena its constants alone): every
     /// one-card engine but Gemma 4's program; a tensor group declared on the load reads them whole from an arena.
     streams: bool,
@@ -221,6 +225,8 @@ struct ModelRecord {
     tower: bool,
     /// The format an encoder computes its products in; `None` for every other model.
     activation: Option<crate::encoder::Activation>,
+    /// Whether this sealed Gemma 4 NVFP4 engine runs the BF16 intermediate activation road (echoed in `prompt-activation`).
+    bf16_activations: bool,
     /// The width the engine's split attention accumulates in and the blocks its split rule fills; `None` for an engine
     /// without split attention.
     accumulate: Option<(
@@ -1142,6 +1148,7 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
             record.one_budget,
             scratch_floor,
             record.weight_copy,
+            record.bf16_activations,
         ),
         record.activation,
         attention,
@@ -1451,7 +1458,9 @@ impl Models {
                 } else {
                     crate::encoder::Activation::Half
                 }),
-                ActivationChoice::Fixed | ActivationChoice::Priced => None,
+                ActivationChoice::Fixed
+                | ActivationChoice::Gemma4Nvfp4
+                | ActivationChoice::Priced => None,
             };
             (activations, activation)
         };
@@ -1492,6 +1501,9 @@ impl Models {
                 offered_word: None,
                 attention_accumulate: None,
                 exchange_wire: None,
+                bf16_activations: activations
+                    == crate::plugin::precision::ActivationChoice::Gemma4Nvfp4,
+                bf16_activations_required: false,
                 activations,
                 activation,
                 streams,
@@ -1695,6 +1707,8 @@ impl Models {
         let planned_cap = record.account_cap;
         let planned_accumulate = record.attention_accumulate;
         let planned_activation = record.activation;
+        let planned_bf16_activations = record.bf16_activations;
+        let planned_bf16_activations_required = record.bf16_activations_required;
         let weights = session.arena_bytes();
         let card = record.card.clone();
         let workspace_raw = record.workspace;
@@ -1803,7 +1817,12 @@ impl Models {
                 limits,
                 state_format,
                 kv_e4m3,
-                (planned_one_budget, scratch_floor, weight_copy),
+                (
+                    planned_one_budget,
+                    scratch_floor,
+                    weight_copy,
+                    planned_bf16_activations,
+                ),
                 planned_exchange.map(|(wire, _)| wire),
                 planned_activation,
                 if wanted == crate::plugin::precision::PromptAttention::F32 {
@@ -1938,15 +1957,24 @@ impl Models {
         };
         // **what the load copied, never what the plan asked** (plan role 26): the effective plan echoes it, and a plan that
         // requires the layers' copy (the operator's `q8-copy`) of a release that keeps no `BF16` layer matrix is refused
-        let copied = match &engine {
-            crate::plugin::span::NvidiaResidentEngine::Dense(dense) => dense.weight_copied(),
-            _ => 0,
+        let (copied, bf16_activations) = match &engine {
+            crate::plugin::span::NvidiaResidentEngine::Dense(dense) => {
+                (dense.weight_copied(), dense.bf16_activations())
+            }
+            _ => (0, false),
         };
         let layers = tenta_device::plugin::repr::precision_role::WEIGHT_COPY_LAYER_MATRICES;
         if weight_copy & layers != 0 && copied & layers == 0 {
             return Err(NvidiaRefusal::NotComputed(
                 "the plan requires the layers' load-time Q8_0 copy (plan role 26), and this model's program holds no \
                  BF16 layer matrix to copy"
+                    .to_owned(),
+            ));
+        }
+        if planned_bf16_activations_required && !bf16_activations {
+            return Err(NvidiaRefusal::NotComputed(
+                "the plan requires BF16 intermediate activations (prompt-activation), and this sealed program does not \
+                 compute them"
                     .to_owned(),
             ));
         }
@@ -2004,6 +2032,7 @@ impl Models {
                 exchange_wire,
                 tower,
                 activation,
+                bf16_activations,
                 accumulate: accumulate.map(|width| {
                     (
                         width,
@@ -2053,6 +2082,12 @@ impl Models {
         crate::plugin::span::admit_weights(session.has_k_quant_weights(), dense)?;
         let dense_model = dense.then(|| session.dense_shard_model()).transpose()?;
         let tensor = crate::plugin::span::admit_ranks(device, ranks)?;
+        if record.bf16_activations_required {
+            return Err(NvidiaRefusal::NotComputed(
+                "BF16 intermediate activations run on one card; a tensor group keeps f32 activations"
+                    .to_owned(),
+            ));
+        }
         // a tensor group's ranks read their shards whole: the load takes a whole arena in host memory
         if record.streams {
             let session = record
@@ -2062,6 +2097,7 @@ impl Models {
             session.replace_arena(DeviceArena::Host(host_arena(session.arena_bytes())?))?;
             record.streams = false;
         }
+        record.bf16_activations = false;
         record.tensor = Some(tensor);
         record.dense_model = dense_model;
         Ok(())
@@ -2167,7 +2203,6 @@ impl Models {
                 "a tensor group keeps the recurrent state exact (its ranks compute the state in f32)".to_owned(),
             ));
         }
-        record.state_store = state;
         let one_budget = crate::plugin::precision::one_budget(plan);
         if one_budget && record.tensor.is_some() {
             return Ok(Err(
@@ -2175,8 +2210,6 @@ impl Models {
                     .to_owned(),
             ));
         }
-        record.one_budget = one_budget;
-        record.kv_host_store = crate::plugin::precision::kv_host_store(plan);
         // **a key/value disk tier lies below the one byte budget's host store** (ABI 66 role 21): asked of a plan
         // without the one budget it is refused, with no effect
         let kv_disk_store = crate::plugin::precision::kv_disk_store_of(plan);
@@ -2187,6 +2220,24 @@ impl Models {
                     .to_owned(),
             ));
         }
+        let bf16_choice = match record.activations {
+            crate::plugin::precision::ActivationChoice::Gemma4Nvfp4 => {
+                let (enabled, required) =
+                    crate::plugin::precision::gemma4_bf16_activations(plan, &answers);
+                if required && record.tensor.is_some() {
+                    return Ok(Err(
+                        "BF16 intermediate activations run on one card; a tensor group keeps f32 activations"
+                            .to_owned(),
+                    ));
+                }
+                Some((enabled && record.tensor.is_none(), required))
+            }
+            _ => None,
+        };
+        // Every conflict is validated above before any field on `record` is mutated.
+        record.state_store = state;
+        record.one_budget = one_budget;
+        record.kv_host_store = crate::plugin::precision::kv_host_store(plan);
         record.kv_disk_store = kv_disk_store;
         record.move_pool = crate::plugin::precision::move_pool(plan);
         record.account_cap = crate::plugin::precision::account_cap(plan);
@@ -2197,11 +2248,20 @@ impl Models {
         // only an entry the answers honoured is a request the engine will run
         record.prompt_attention = crate::plugin::precision::prompt_attention(plan, &answers);
         record.exchange_wire = crate::plugin::precision::exchange_wish(plan, &answers);
-        if let crate::plugin::precision::ActivationChoice::Encoder { integer } = record.activations
-        {
-            record.activation = Some(crate::plugin::precision::encoder_activation(
-                plan, &answers, integer,
-            ));
+        match record.activations {
+            crate::plugin::precision::ActivationChoice::Encoder { integer } => {
+                record.activation = Some(crate::plugin::precision::encoder_activation(
+                    plan, &answers, integer,
+                ));
+            }
+            crate::plugin::precision::ActivationChoice::Gemma4Nvfp4 => {
+                if let Some((enabled, required)) = bf16_choice {
+                    record.bf16_activations = enabled;
+                    record.bf16_activations_required = required;
+                }
+            }
+            crate::plugin::precision::ActivationChoice::Fixed
+            | crate::plugin::precision::ActivationChoice::Priced => {}
         }
         record.weight_copy = crate::plugin::precision::weight_copy(plan, &answers);
         record.kv_e4m3 = crate::plugin::precision::kv_e4m3(plan)
@@ -2244,6 +2304,15 @@ impl Models {
             plan.retain(|entry| {
                 entry.role != tenta_device::plugin::repr::precision_role::KV_DISK_STORE
             });
+        }
+        // Gemma 4 NVFP4's BF16 intermediate activation road (ADR-0050 amendment of 2026-12-13) is echoed in
+        // `prompt-activation` so the host reports `prompt=bf16` (and `prompt=exact` under `--prompt-precision exact`)
+        if record.bf16_activations
+            && let Some(entry) = plan.iter_mut().find(|entry| {
+                entry.role == tenta_device::plugin::repr::precision_role::PROMPT_ACTIVATION
+            })
+        {
+            entry.encoding = crate::plugin::precision::PLAN_BF16;
         }
         // the load-time `Q8_0` copy the load honoured (role 26) is echoed with its scope, so the host reads what the
         // sealed model computes (the operator's `q8-copy` names the layers' copy a lossy decode)

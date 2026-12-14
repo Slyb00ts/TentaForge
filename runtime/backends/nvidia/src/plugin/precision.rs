@@ -48,22 +48,31 @@ pub(crate) use tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
 /// **Which activation formats a load can choose between**, known when the plan is set (the manifest's tensor encodings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActivationChoice {
-    /// A model that computes its own activations (every decoder): only the native entry is honoured.
+    /// A model that computes its own activations (every decoder but Gemma 4 NVFP4): only the native entry is honoured.
     Fixed,
+    /// One-card Gemma 4 NVFP4 with BF16 attention and a BF16 word table (ADR-0050 amendment of 2026-12-13): runs the
+    /// BF16 intermediate activation road by default (residual `x` in `f32`, updates/Q/K/V/normed rows/combine output in
+    /// BF16), honours `PLAN_BF16` on `prompt-activation`, and keeps exact `f32` on a required `NATIVE` entry
+    /// (`--prompt-precision exact` / `--precision exact`).
+    Gemma4Nvfp4,
     /// A whole-input encoder; `integer` is whether every matrix of the model is a plain Q8_0 one, which the integer
     /// product reads.
     Encoder { integer: bool },
-    /// A shape priced before any manifest exists: both formats are honoured, none is chosen.
+    /// A shape priced before any manifest exists: all backend activation formats are honoured, none is chosen.
     Priced,
 }
 
 impl ActivationChoice {
-    /// Whether this load can compute activations in `encoding` (a non-native encoding of an activation role).
-    const fn computes(self, encoding: u32) -> bool {
-        match (self, encoding) {
-            (Self::Fixed, _) => false,
-            (Self::Encoder { integer }, PLAN_Q8_BLOCKS) => integer,
-            (Self::Priced, PLAN_Q8_BLOCKS) | (Self::Encoder { .. } | Self::Priced, FP16) => true,
+    /// Whether this load can compute `role_id` in `encoding` (a non-native encoding of an activation role).
+    const fn computes(self, role_id: u32, encoding: u32) -> bool {
+        match (self, role_id, encoding) {
+            (Self::Fixed, _, _) => false,
+            (Self::Gemma4Nvfp4, role::PROMPT_ACTIVATION, PLAN_BF16) => true,
+            (Self::Gemma4Nvfp4, _, _) => false,
+            (Self::Encoder { integer }, _, PLAN_Q8_BLOCKS) => integer,
+            (Self::Priced, role::PROMPT_ACTIVATION, PLAN_BF16)
+            | (Self::Priced, _, PLAN_Q8_BLOCKS)
+            | (Self::Encoder { .. } | Self::Priced, _, FP16) => true,
             _ => false,
         }
     }
@@ -91,6 +100,7 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         Row::native(role::PROMPT_ACTIVATION)
             .with(PLAN_Q8_BLOCKS)
             .with(FP16)
+            .with(PLAN_BF16)
             .with(PLAN_F32),
         Row::native(role::DECODE_ACTIVATION)
             .with(PLAN_Q8_BLOCKS)
@@ -517,7 +527,11 @@ pub(crate) fn resolve(
             role::ATTENTION_QK | role::ATTENTION_PV => {
                 matches!(entry.encoding, Role::NATIVE | FP16)
                     || (entry.encoding == PLAN_F32
-                        && (!flash_attention || activations != ActivationChoice::Fixed))
+                        && (!flash_attention
+                            || matches!(
+                                activations,
+                                ActivationChoice::Encoder { .. } | ActivationChoice::Priced
+                            )))
             }
             role::TENSOR_PARALLEL_EXCHANGE => {
                 matches!(entry.encoding, Role::NATIVE | PLAN_F32 | PLAN_BF16 | FP16)
@@ -537,7 +551,7 @@ pub(crate) fn resolve(
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION => {
                 // a decoder stores no graph arena: the storage word's binary16 (ADR-0050 amendment of 2026-12-02) is not computed
                 let computed = (entry.encoding == Role::NATIVE
-                    || activations.computes(entry.encoding))
+                    || activations.computes(entry.role, entry.encoding))
                     && entry.parameters[1] == 0;
                 if computed && entry.encoding != Role::NATIVE {
                     if activation_encoding != Role::NATIVE && activation_encoding != entry.encoding
@@ -632,6 +646,25 @@ pub(crate) fn resolve(
             ));
         }
         *answer = Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_COUPLED);
+    }
+    // Gemma 4's BF16 intermediate activation road reads the BF16 attention matrices; the layers' Q8_0 weight copy
+    // (`WEIGHT_COPY_LAYER_MATRICES`) replaces them with Q8Copy, so requiring both conflicts (head-only copy stays allowed).
+    let copy_layers = weight_copy(plan, &answers) & role::WEIGHT_COPY_LAYER_MATRICES != 0;
+    if copy_layers {
+        for (entry, answer) in plan.iter().zip(&mut answers) {
+            if entry.role == role::PROMPT_ACTIVATION
+                && entry.encoding == PLAN_BF16
+                && answer.honoured()
+            {
+                if entry.requirement == Role::REQUIRED {
+                    return Err(
+                        "the plan requires both BF16 prompt activations (prompt-activation) and the layers' Q8_0                          weight copy (weight-copy, WEIGHT_COPY_LAYER_MATRICES), which replaces the BF16 attention                          matrices; keep the head-only copy or exact prompt activations"
+                            .to_owned(),
+                    );
+                }
+                *answer = Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_COUPLED);
+            }
+        }
     }
     Ok((state, answers))
 }
@@ -766,6 +799,30 @@ pub(crate) fn verify_lanes(plan: &[Role]) -> Option<u64> {
 
 /// **The activation format of an encoder load**: the non-native encoding an honoured activation entry names, else the native
 /// choice, the integer path where the model has one (`integer`) and half precision where it has not.
+/// **Whether a one-card Gemma 4 NVFP4 load runs the BF16 intermediate activation road** (ADR-0050 amendment of
+/// 2026-12-13), and whether the plan required `BF16` explicitly:
+/// - default (no `prompt-activation` entry or a preferred `NATIVE` entry): `(true, false)`;
+/// - `--prompt-precision exact` / `--precision exact` (required `NATIVE` entry): `(false, false)`;
+/// - `--prompt-precision bf16` (honoured `BF16` entry): `(true, entry.requirement == Role::REQUIRED)`.
+#[must_use]
+pub(crate) fn gemma4_bf16_activations(plan: &[Role], answers: &[Role]) -> (bool, bool) {
+    // the layers' Q8_0 copy replaces the BF16 attention matrices, so the BF16 intermediate road cannot run beside it
+    if weight_copy(plan, answers) & role::WEIGHT_COPY_LAYER_MATRICES != 0 {
+        return (false, false);
+    }
+    for (entry, answer) in plan.iter().zip(answers) {
+        if entry.role == role::PROMPT_ACTIVATION {
+            if entry.encoding == Role::NATIVE && entry.requirement == Role::REQUIRED {
+                return (false, false);
+            }
+            if entry.encoding == PLAN_BF16 && answer.honoured() {
+                return (true, entry.requirement == Role::REQUIRED);
+            }
+        }
+    }
+    (true, false)
+}
+
 #[must_use]
 pub(crate) fn encoder_activation(plan: &[Role], answers: &[Role], integer: bool) -> Activation {
     plan.iter()
@@ -1646,7 +1703,7 @@ mod tests {
         {
             row.admit().expect("a row the host admits");
             assert!(row.computes(PLAN_Q8_BLOCKS) && row.computes(FP16) && row.computes(PLAN_F32));
-            assert!(!row.computes(PLAN_BF16));
+            assert_eq!(row.computes(PLAN_BF16), row.role == role::PROMPT_ACTIVATION);
         }
     }
 
@@ -2016,5 +2073,101 @@ mod tests {
         assert_eq!(row(Some(AttentionAccumulate::F16)), Some(FP16));
         assert_eq!(row(Some(AttentionAccumulate::F32)), Some(PLAN_F32));
         assert_eq!(row(None), Some(Role::NATIVE));
+    }
+
+    /// **Gemma 4 NVFP4 runs BF16 intermediate activations by default, opts out to `f32` on required `NATIVE`, and
+    /// refuses `BF16` on other models** (ADR-0050 amendment of 2026-12-13).
+    #[test]
+    fn gemma4_nvfp4_defaults_to_bf16_activations_and_exact_opts_out() {
+        let g4 = ActivationChoice::Gemma4Nvfp4;
+        // Default / preferred native: enabled, not required
+        let pref = [ask(role::PROMPT_ACTIVATION, Role::PREFERRED, Role::NATIVE)];
+        let (_, answers) = resolve(&pref, true, g4).expect("preferred native");
+        assert_eq!(gemma4_bf16_activations(&pref, &answers), (true, false));
+        // --prompt-precision exact / --precision exact (required native): disabled
+        let exact = [ask(role::PROMPT_ACTIVATION, Role::REQUIRED, Role::NATIVE)];
+        let (_, answers) = resolve(&exact, true, g4).expect("required native");
+        assert_eq!(gemma4_bf16_activations(&exact, &answers), (false, false));
+        // --prompt-precision bf16 (required BF16): enabled and required
+        let bf16 = [ask(role::PROMPT_ACTIVATION, Role::REQUIRED, PLAN_BF16)];
+        let (_, answers) = resolve(&bf16, true, g4).expect("required bf16");
+        assert!(answers[0].honoured());
+        assert_eq!(gemma4_bf16_activations(&bf16, &answers), (true, true));
+        // Another decoder refuses required BF16; Gemma 4 refuses BF16 on decode-activation and f32 flash attention
+        assert!(resolve(&bf16, true, ActivationChoice::Fixed).is_err());
+        assert!(
+            resolve(
+                &[ask(role::DECODE_ACTIVATION, Role::REQUIRED, PLAN_BF16)],
+                true,
+                g4
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                &[
+                    ask(role::ATTENTION_QK, Role::REQUIRED, PLAN_F32),
+                    ask(role::ATTENTION_PV, Role::REQUIRED, PLAN_F32),
+                ],
+                true,
+                g4
+            )
+            .is_err()
+        );
+        // H1: required BF16 prompt-activation + WEIGHT_COPY_LAYER_MATRICES is refused by name; head-only copy stays allowed
+        let copy_head = Role::request(
+            role::WEIGHT_COPY,
+            Role::REQUIRED,
+            PLAN_Q8_BLOCKS,
+            [u64::from(PLAN_BF16), role::WEIGHT_COPY_HEAD, 0, 0],
+        );
+        let copy_layers = Role::request(
+            role::WEIGHT_COPY,
+            Role::REQUIRED,
+            PLAN_Q8_BLOCKS,
+            [
+                u64::from(PLAN_BF16),
+                role::WEIGHT_COPY_HEAD | role::WEIGHT_COPY_LAYER_MATRICES,
+                0,
+                0,
+            ],
+        );
+        let with_head = [
+            ask(role::PROMPT_ACTIVATION, Role::REQUIRED, PLAN_BF16),
+            copy_head,
+        ];
+        let (_, answers) = resolve(&with_head, true, g4).expect("bf16 + head-only copy allowed");
+        assert!(answers.iter().all(Role::honoured));
+        assert_eq!(gemma4_bf16_activations(&with_head, &answers), (true, true));
+        let with_layers = [
+            ask(role::PROMPT_ACTIVATION, Role::REQUIRED, PLAN_BF16),
+            copy_layers,
+        ];
+        let refused = resolve(&with_layers, true, g4).expect_err("bf16 + layer copy refused");
+        assert!(
+            refused.contains("WEIGHT_COPY_LAYER_MATRICES") && refused.contains("prompt-activation"),
+            "{refused}"
+        );
+        // Preferred BF16 + layer copy degrades cleanly (not refused, bf16 disabled, coupled answer)
+        let pref_layers = [
+            ask(role::PROMPT_ACTIVATION, Role::PREFERRED, PLAN_BF16),
+            copy_layers,
+        ];
+        let (_, answers) = resolve(&pref_layers, true, g4).expect("preferred bf16 + layer copy");
+        assert_eq!(answers[0].reason, Role::REASON_COUPLED);
+        assert_eq!(
+            gemma4_bf16_activations(&pref_layers, &answers),
+            (false, false)
+        );
+        // Default (preferred native) + layer copy disables BF16 activations cleanly
+        let def_layers = [
+            ask(role::PROMPT_ACTIVATION, Role::PREFERRED, Role::NATIVE),
+            copy_layers,
+        ];
+        let (_, answers) = resolve(&def_layers, true, g4).expect("default + layer copy");
+        assert_eq!(
+            gemma4_bf16_activations(&def_layers, &answers),
+            (false, false)
+        );
     }
 }

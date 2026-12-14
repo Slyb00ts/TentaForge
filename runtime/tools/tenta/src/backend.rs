@@ -2034,7 +2034,9 @@ pub(crate) const APPLE_VERIFY_MAX_ROWS: u64 = 32;
 ///   step 7 trait's `seat_records`: the engine's `RecordLayout` at the card's granule; one card's whole heads, a tensor
 ///   group's rank holding less);
 /// - the Apple GPU: the hybrid engine's state set, checkpoint and replay rows
-///   (`tenta_backend_apple_gpu::capability::one_budget_seat_record_buffers`), each buffer in whole granules;
+///   (`tenta_backend_apple_gpu::capability::one_budget_seat_record_buffers`), each buffer in whole granules, a Stream
+///   program's with its rings and n-gram history and its state at the width the plan asks (`f32` on the bf16 road,
+///   [`crate::precision::planned_prompt_bf16`]);
 /// - NVIDIA: its state page through its pricing (`tenta_backend_nvidia::plugin::seat_record_bytes`, the step 7 trait's
 ///   `seat_records`: every delta layer's window of all `taps` and its state at `f32`, the engine's own page; its verify
 ///   lane only once the lanes are records of `P`, `engine::VERIFY_LANES_ARE_RECORDS`). Against the estimate below it had
@@ -2053,7 +2055,13 @@ pub(crate) fn stated_seat_records(
             tenta_backend_amd::plugin::capability::AmdPricing.seat_record_bytes(shape, verifies)
         }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => ApplePricing { page: granule }.seat_record_bytes(shape, verifies),
+        // a Stream program's state is `f32` where the plan asks its bf16 road (ADR-0050 amendment of 2026-12-13): a load
+        // whose metadata declines the road keeps the half state, so this figure is then the larger, never the smaller
+        Backend::AppleGpu => ApplePricing {
+            page: granule,
+            stream_state_f32: crate::precision::planned_prompt_bf16(),
+        }
+        .seat_record_bytes(shape, verifies),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => tenta_backend_nvidia::plugin::seat_record_bytes(shape, verifies),
         _ => None,
@@ -2360,9 +2368,14 @@ fn mixed_rounds(
                 .to_owned(),
         );
     }
-    // the compute parts are exact, and the cache is f16 unless the backend's proof names cache encodings itself
-    let exact_plan =
-        plan.exact_compute && (backend_names_cache_encodings(backend) || plan.kv_cache == "f16");
+    // the compute parts are exact — or NVIDIA's one-card dense Gemma 4 BF16 intermediate activation road (ADR-0050
+    // amendment of 2026-12-13, proven bit-invariant for mixed riders in `gemma4_step::the_bf16_activations_road_is_bit_invariant`)
+    // — and the cache is f16 unless the backend's proof names cache encodings itself
+    let dense = dense_mixes(facts.shape);
+    let dense_bf16_proven =
+        backend.is_nvidia() && seats_rewind && dense && cards == 1 && plan.prompt_bf16;
+    let exact_plan = (plan.exact_compute || dense_bf16_proven)
+        && (backend_names_cache_encodings(backend) || plan.kv_cache == "f16");
     let (mixed, line) = decide_mixed_rounds(
         mixed_rounds_declared(
             backend,
@@ -2374,7 +2387,7 @@ fn mixed_rounds(
                 drafter: drafter_attached,
                 tower,
                 pass_rows: engine_pass_rows,
-                dense_mixes: dense_mixes(facts.shape),
+                dense_mixes: dense,
             },
         ),
         exact_plan,
@@ -6293,7 +6306,7 @@ pub(crate) mod drafter_sizing_tests {
     fn the_apple_gpus_stated_seat_records_are_its_engines() {
         let shape = qwen38_27b();
         let stated = stated_seat_records(Backend::AppleGpu, &shape, true, 16_384).expect("a row");
-        let buffers = apple_seat_record_buffers(&shape, true).expect("buffers");
+        let buffers = apple_seat_record_buffers(&shape, true, false).expect("buffers");
         assert_eq!(
             stated,
             buffers
@@ -8200,6 +8213,7 @@ mod pass_rules_tests {
     /// The exact plan with an f16 cache, the one every mixed-round proof ran under.
     const EXACT: crate::precision::ServedMixedPlan = crate::precision::ServedMixedPlan {
         exact_compute: true,
+        prompt_bf16: false,
         kv_cache: "f16",
         offered_word: 0,
     };
@@ -8683,6 +8697,7 @@ mod pass_rules_tests {
             PassFacts {
                 plan: crate::precision::ServedMixedPlan {
                     exact_compute: false,
+                    prompt_bf16: false,
                     kv_cache: "f16",
                     offered_word: 0,
                 },
@@ -9111,6 +9126,112 @@ mod pass_rules_tests {
             Some(apple_dspine::dflash_block_verify_rows())
         );
         assert_eq!(gemma.pass_cost, None);
+    }
+
+    /// **NVIDIA's one-card dense Gemma 4 BF16 intermediate activation road mixes on the GB10** (ADR-0050 amendment of
+    /// 2026-12-13, proven bit-invariant for mixed riders in `gemma4_step::the_bf16_activations_road_is_bit_invariant`);
+    /// a hybrid model, a card outside `NVIDIA_DENSE_MIXED_PROVEN`, a multi-card group, or another backend never mixes on
+    /// `prompt_bf16`.
+    ///
+    /// **Mutation caught:** `prompt_bf16` turning `mixed_rounds` off on GB10 Gemma 4 31B, or turning it on for a hybrid
+    /// model or another backend.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn nvidia_dense_bf16_activations_road_mixes_on_gb10_only() {
+        let mut windowed_mask = 0_u64;
+        for layer in 0..60_u32 {
+            if (layer + 1) % 6 != 0 {
+                windowed_mask |= 1_u64 << layer;
+            }
+        }
+        let shape = tenta_serving::plugin::ModelShapeRepr {
+            struct_size: std::mem::size_of::<tenta_serving::plugin::ModelShapeRepr>(),
+            layers: 60,
+            hidden: 5376,
+            feed_forward: 21_504,
+            query_heads: 32,
+            kv_heads: 16,
+            head_dim: 512,
+            kv_elements: 16 * 512,
+            rotary_dim: 512,
+            rope_base_bits: 1_000_000.0_f32.to_bits(),
+            epsilon_bits: 1.0e-6_f32.to_bits(),
+            context: 262_144,
+            vocabulary: 262_144,
+            recurrence_present: 0,
+            recurrence_reserved: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            kv_layout: {
+                let mut layout = tenta_serving::plugin::KvLayoutRepr::NONE;
+                layout.layout_present = 1;
+                layout.owning_layers = 60;
+                layout.windowed_layers = [windowed_mask, 0, 0, 0];
+                layout.windowed.kv_elements = 16 * 256;
+                layout.windowed.head_dim = 256;
+                layout.windowed.rotated_pairs = 128;
+                layout.windowed.window = 1024;
+                layout.full.kv_elements = 4 * 512;
+                layout.full.head_dim = 512;
+                layout.full.rotated_pairs = 256;
+                layout.full.window = 0;
+                layout
+            },
+            moe: tenta_serving::plugin::MoeShapeRepr::NONE,
+            stream: tenta_serving::plugin::StreamShapeRepr::NONE,
+        };
+        let figures = |capability: (u32, u32), pass_rows: usize| DeviceFigures {
+            pass_rows,
+            prefill_call_rows: 1024,
+            pass_rule: "pass_rule=one-chunk-a-call-dense".to_owned(),
+            compute_capability: Some(capability),
+        };
+        let bf16 = crate::precision::ServedMixedPlan {
+            exact_compute: false,
+            prompt_bf16: true,
+            kv_cache: "f16",
+            offered_word: 0,
+        };
+        let (mixed, line) = compose_pass_rules(
+            Backend::Nvidia,
+            PassFacts {
+                seats_rewind: true,
+                plan: bf16,
+                ..hybrid(&shape, DrafterTable::None)
+            },
+            figures((12, 1), 1088),
+        );
+        assert_eq!(
+            mixed.mixed,
+            Some(tenta_serving::concurrent::MixedRounds { pass_rows: 1088 }),
+            "{line}"
+        );
+        assert!(line.starts_with("mixed_rounds=on "), "{line}");
+        // hybrid model with prompt_bf16 stays off
+        let qwen = qwen38_27b();
+        let (hyb, hyb_line) = compose_pass_rules(
+            Backend::Nvidia,
+            PassFacts {
+                plan: bf16,
+                ..hybrid(&qwen, DrafterTable::None)
+            },
+            figures((8, 6), 1024),
+        );
+        assert_eq!(hyb.mixed, None, "{hyb_line}");
+        // sm_86 dense Gemma 4 with prompt_bf16 stays off (not in NVIDIA_DENSE_MIXED_PROVEN)
+        let (other_card, other_line) = compose_pass_rules(
+            Backend::Nvidia,
+            PassFacts {
+                seats_rewind: true,
+                plan: bf16,
+                ..hybrid(&shape, DrafterTable::None)
+            },
+            figures((8, 6), 1088),
+        );
+        assert_eq!(other_card.mixed, None, "{other_line}");
     }
 }
 

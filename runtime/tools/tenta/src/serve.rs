@@ -2727,6 +2727,7 @@ impl ResidentServing {
         let mixed_plan = session.precision_plan().map_or(
             crate::precision::ServedMixedPlan {
                 exact_compute: false,
+                prompt_bf16: false,
                 kv_cache: "unread",
                 offered_word: 0,
             },

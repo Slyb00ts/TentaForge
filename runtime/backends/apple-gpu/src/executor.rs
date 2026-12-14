@@ -1168,8 +1168,15 @@ impl AppleBackend {
                 tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
                     .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
                     .and_then(|metadata| crate::stream_program::stream_program_plan(&metadata))
-                    // the records a cut pass walks are a seat's, its state `f32` on the bf16 road
-                    .and_then(|program| program.with_recurrent_state(precision.stream_state_f32()))
+                    // the records a cut pass walks are a seat's, its state `f32` on the bf16 road, which runs where the
+                    // metadata runs it (the load's own decision, `LoadPrecision::decide_stream_road`); a required road it
+                    // does not run is the plan's refusal, by name
+                    .and_then(|program| {
+                        let state_f32 = precision
+                            .stream_road_runs(program.bf16_road_serves())
+                            .map_err(AppleRefusal::PrecisionRefused)?;
+                        program.with_recurrent_state(state_f32)
+                    })
                     .and_then(|program| {
                         // the pass scratch at the widest pass the load runs: the offered word where one is (a fixed
                         // part of the working set, the coordinator's ruling of 2026-12-10), else the chunk

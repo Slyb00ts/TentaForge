@@ -44,7 +44,7 @@ pub const GROUPED_GROUPS: usize = 4;
 /// # Errors
 /// Only a builder error.
 pub fn bf16_gemm(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, "bf16_gemm", TILES, 1, false, 1, 2)
+    build(target, "bf16_gemm", TILES, 1, false, false, 1, 2)
 }
 
 /// Builds `bf16_gemm_g4` for `target`: [`bf16_gemm`] over activations already rounded to BF16 (`x` BF16 rows
@@ -64,6 +64,7 @@ pub fn bf16_gemm_grouped(target: Target) -> Result<PtxKernel, EmitError> {
         GROUPED_TILES,
         GROUPED_GROUPS,
         true,
+        false,
         1,
         2,
     )
@@ -87,6 +88,7 @@ pub fn bf16_gemm_split(target: Target) -> Result<PtxKernel, EmitError> {
         GROUPED_TILES,
         GROUPED_GROUPS,
         true,
+        false,
         SPLITS,
         2,
     )
@@ -108,6 +110,7 @@ pub fn bf16_gemm_sliced(target: Target) -> Result<PtxKernel, EmitError> {
         1,
         1,
         false,
+        false,
         0,
         SLICED_CHUNKS_IN_FLIGHT,
     )
@@ -126,6 +129,27 @@ pub fn bf16_gemm_sliced_bf16(target: Target) -> Result<PtxKernel, EmitError> {
         "bf16_gemm_sliced_bf16",
         1,
         1,
+        true,
+        false,
+        0,
+        SLICED_CHUNKS_IN_FLIGHT,
+    )
+}
+
+/// Builds `bf16_gemm_sliced_bf16_out` for `target`: [`bf16_gemm_sliced_bf16`] storing its finished `f32` outputs
+/// rounded to BF16 (`cvt.rn.bf16.f32`, 2 bytes an output) in `out` (for single-slice launches; multi-slice launches
+/// keep `f32` partial planes in `bf16_gemm_sliced_bf16` and finish with `sum_slices_bf16`). Launch
+/// [`launch_config_sliced`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn bf16_gemm_sliced_bf16_out(target: Target) -> Result<PtxKernel, EmitError> {
+    build(
+        target,
+        "bf16_gemm_sliced_bf16_out",
+        1,
+        1,
+        true,
         true,
         0,
         SLICED_CHUNKS_IN_FLIGHT,
@@ -259,12 +283,14 @@ pub fn round_rows_launch_config(pairs: u32) -> Option<LaunchConfig> {
 /// The product of `tiles` weight tiles by `groups` token groups a warp, over `f32` activations rounded in the warp or
 /// (`bf16_x`) over activations rounded already.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn build(
     target: Target,
     name: &str,
     tiles: usize,
     groups: usize,
     bf16_x: bool,
+    bf16_out: bool,
     splits: u32,
     depth: usize,
 ) -> Result<PtxKernel, EmitError> {
@@ -469,7 +495,10 @@ fn build(
             k.line(format!("add.u64 {xp}, {xp}, {off_x};"));
         }
         k.line(format!("mul.wide.u32 {plane}, {m}, {n};"));
-        k.line(format!("mul.lo.u64 {plane}, {plane}, 4;"));
+        k.line(format!(
+            "mul.lo.u64 {plane}, {plane}, {};",
+            if bf16_out { 2 } else { 4 }
+        ));
         k.line(format!("cvt.u64.u32 {off}, {z};"));
         k.line(format!("mad.lo.u64 {out_base}, {off}, {plane}, {out};"));
     }
@@ -601,10 +630,17 @@ fn build(
                 k.line(format!("setp.lt.u32 {row_ok}, {row}, {n};"));
                 k.line(format!("and.pred {store0}, {row_ok}, {ok0};"));
                 k.line(format!("and.pred {store1}, {row_ok}, {ok1};"));
+                let out_half = bf16_out.then(|| k.reg(RegClass::B16));
                 for (value, token, store) in [(v0, tok0, store0), (v1, tok1, store1)] {
                     k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-                    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out_base};"));
-                    k.line(format!("@{store} st.global.f32 [{addr}], {value};"));
+                    if let Some(half) = out_half {
+                        k.line(format!("mad.wide.u32 {addr}, {idx}, 2, {out_base};"));
+                        k.line(format!("cvt.rn.bf16.f32 {half}, {value};"));
+                        k.line(format!("@{store} st.global.b16 [{addr}], {half};"));
+                    } else {
+                        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out_base};"));
+                        k.line(format!("@{store} st.global.f32 [{addr}], {value};"));
+                    }
                 }
             }
         }
@@ -770,8 +806,26 @@ pub(crate) fn launch_config_tiled(
 /// # Errors
 /// Only a builder error.
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
-#[allow(clippy::too_many_lines)]
 pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKernel, EmitError> {
+    build_tiled(target, block, false)
+}
+
+/// Builds `bf16_gemm_tiled_r{rows}_t{tokens}_bf16`: [`bf16_gemm_tiled`] storing its finished `f32` outputs rounded to
+/// BF16 (`cvt.rn.bf16.f32`, 2 bytes an output) in `out`. Launch [`launch_config_tiled`].
+///
+/// # Errors
+/// Only a builder error.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+pub(crate) fn bf16_gemm_tiled_bf16(
+    target: Target,
+    block: TiledBlock,
+) -> Result<PtxKernel, EmitError> {
+    build_tiled(target, block, true)
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+#[allow(clippy::too_many_lines)]
+fn build_tiled(target: Target, block: TiledBlock, bf16_out: bool) -> Result<PtxKernel, EmitError> {
     let (wt, wg, wr, wc) = block.warps();
     let threads = 32 * wr * wc;
     let (tn, tm) = (block.rows(), block.tokens());
@@ -780,7 +834,8 @@ pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKe
     let swizzled = block.swizzled();
     let stage = (tn + tm) * pitch;
     let x_area = tn * pitch;
-    let mut k = KernelBuilder::new(target, &format!("bf16_gemm_tiled_r{tn}_t{tm}"))?;
+    let suffix = if bf16_out { "_bf16" } else { "" };
+    let mut k = KernelBuilder::new(target, &format!("bf16_gemm_tiled_r{tn}_t{tm}{suffix}"))?;
     k.exact_block([threads, 1, 1])?;
     k.shared(0, block.shared_bytes());
     for name in ["w", "x", "out"] {
@@ -1038,10 +1093,17 @@ pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKe
                 k.line(format!("setp.lt.u32 {row_ok}, {row}, {n};"));
                 k.line(format!("and.pred {store0}, {row_ok}, {ok0};"));
                 k.line(format!("and.pred {store1}, {row_ok}, {ok1};"));
+                let out_half = bf16_out.then(|| k.reg(RegClass::B16));
                 for (value, token, store) in [(v0, tk0, store0), (v1, tk1, store1)] {
                     k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-                    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-                    k.line(format!("@{store} st.global.f32 [{addr}], {value};"));
+                    if let Some(half) = out_half {
+                        k.line(format!("mad.wide.u32 {addr}, {idx}, 2, {out};"));
+                        k.line(format!("cvt.rn.bf16.f32 {half}, {value};"));
+                        k.line(format!("@{store} st.global.b16 [{addr}], {half};"));
+                    } else {
+                        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+                        k.line(format!("@{store} st.global.f32 [{addr}], {value};"));
+                    }
                 }
             }
         }
@@ -1158,6 +1220,14 @@ mod tests {
             assert_eq!(sliced_bf16.descriptor.name, "bf16_gemm_sliced_bf16");
             assert!(!sliced_bf16.image.text().contains("cvt.rn.bf16x2.f32"));
             assert!(sliced_bf16.image.text().contains("m16n8k16"));
+            let sliced_bf16_out = bf16_gemm_sliced_bf16_out(target).unwrap();
+            assert_eq!(sliced_bf16_out.descriptor.name, "bf16_gemm_sliced_bf16_out");
+            assert!(sliced_bf16_out.image.text().contains("cvt.rn.bf16.f32"));
+            assert!(sliced_bf16_out.image.text().contains("st.global.b16"));
+            let tiled_bf16 = bf16_gemm_tiled_bf16(target, TiledBlock::Rows128Tokens128).unwrap();
+            assert_eq!(tiled_bf16.descriptor.name, "bf16_gemm_tiled_r128_t128_bf16");
+            assert!(tiled_bf16.image.text().contains("cvt.rn.bf16.f32"));
+            assert!(tiled_bf16.image.text().contains("st.global.b16"));
         }
         assert_eq!(
             launch_config_grouped(5120, 248_320, 32).unwrap().grid,
@@ -1516,6 +1586,155 @@ mod card {
         }
     }
 
+    /// **Review Medium (2026-12-13)**: the scalar `cvt.rn.bf16.f32` conversion used by `ActivationBlocks::Bf16`
+    /// and the BF16-output products equals `round_rows_bf16` (`cvt.rn.bf16x2.f32`) byte-for-byte across signed zeros,
+    /// f32 and bf16 subnormals, rounding ties-to-even (down and up), overflow to infinity, ±infinity, and quiet and
+    /// signaling NaNs with distinct payloads and signs.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_scalar_bf16_conversion_equals_round_rows_bf16_on_every_edge_value() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let round_vec = load_kernel(&card, round_rows_bf16(t).unwrap(), &mut keep).unwrap();
+        let mut sk = KernelBuilder::new(t, "scalar_round_bf16_test").unwrap();
+        sk.exact_block([256, 1, 1]).unwrap();
+        for name in ["x", "out"] {
+            sk.param(name, ArgKind::Ptr).unwrap();
+        }
+        sk.param("n", ArgKind::U32).unwrap();
+        let (x, out, n) = (
+            sk.ld_param("x").unwrap(),
+            sk.ld_param("out").unwrap(),
+            sk.ld_param("n").unwrap(),
+        );
+        let idx = sk.reg(RegClass::B32);
+        let past = sk.reg(RegClass::Pred);
+        let addr = sk.reg(RegClass::B64);
+        let val = sk.reg(RegClass::F32);
+        let half = sk.reg(RegClass::B16);
+        sk.line(format!("mov.u32 {idx}, %tid.x;"));
+        sk.line(format!("setp.ge.u32 {past}, {idx}, {n};"));
+        sk.line(format!("@{past} ret;"));
+        sk.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
+        sk.line(format!("ld.global.f32 {val}, [{addr}];"));
+        sk.line(format!("cvt.rn.bf16.f32 {half}, {val};"));
+        sk.line(format!("mad.wide.u32 {addr}, {idx}, 2, {out};"));
+        sk.line(format!("st.global.b16 [{addr}], {half};"));
+        sk.line("ret;");
+        let round_scalar = load_kernel(&card, sk.finish().unwrap(), &mut keep).unwrap();
+
+        let bits: Vec<u32> = vec![
+            // signed zeros
+            0x0000_0000,
+            0x8000_0000,
+            // f32 subnormals (smallest, mid, tie, largest, negative)
+            0x0000_0001,
+            0x0000_8000,
+            0x0000_ffff,
+            0x0001_0000,
+            0x0001_8000,
+            0x007f_7fff,
+            0x007f_8000,
+            0x007f_ffff,
+            0x8000_0001,
+            0x8000_8000,
+            0x807f_8000,
+            0x807f_ffff,
+            // normal boundary and bf16 ties-to-even (even down, odd up, just below/above tie)
+            0x0080_0000,
+            0x8080_0000,
+            0x3f80_0000,
+            0x3f80_7fff,
+            0x3f80_8000,
+            0x3f80_8001,
+            0x3f81_7fff,
+            0x3f81_8000,
+            0x3f81_8001,
+            0xbf80_8000,
+            0xbf81_8000,
+            0xbf80_8001,
+            // largest finite and overflow to infinity
+            0x7f7f_7fff,
+            0x7f7f_8000,
+            0x7f7f_ffff,
+            0xff7f_7fff,
+            0xff7f_8000,
+            0xff7f_ffff,
+            // +/- infinity
+            0x7f80_0000,
+            0xff80_0000,
+            // quiet and signaling NaNs with distinct payloads and signs
+            0x7fc0_0000,
+            0x7fc0_0001,
+            0x7fc1_2345,
+            0x7fff_ffff,
+            0x7f80_0001,
+            0x7fbf_ffff,
+            0xffc0_0000,
+            0xffc0_abcd,
+            0xff80_0001,
+            0xffff_ffff,
+        ];
+        assert!(bits.len().is_multiple_of(2) && bits.len() <= 256);
+        let input_bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let xb = upload(&card, &input_bytes);
+        let out_bytes = bits.len() * 2;
+        let (vec_out, scalar_out) = (
+            card.alloc(out_bytes).unwrap(),
+            card.alloc(out_bytes).unwrap(),
+        );
+        vec_out.fill(0x5a).unwrap();
+        scalar_out.fill(0xa5).unwrap();
+        let pairs = (bits.len() / 2) as u32;
+        let vc = round_rows_launch_config(pairs).unwrap();
+        round_vec
+            .launch(
+                vc.grid,
+                vc.block,
+                0,
+                &[Arg::Ptr(&xb), Arg::Ptr(&vec_out), Arg::U32(pairs)],
+                None,
+            )
+            .unwrap();
+        round_scalar
+            .launch(
+                [1, 1, 1],
+                [256, 1, 1],
+                0,
+                &[
+                    Arg::Ptr(&xb),
+                    Arg::Ptr(&scalar_out),
+                    Arg::U32(bits.len() as u32),
+                ],
+                None,
+            )
+            .unwrap();
+        card.synchronize().unwrap();
+        let want = read(&vec_out, out_bytes);
+        let got = read(&scalar_out, out_bytes);
+        for (i, (&w, &g)) in want
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(got.as_chunks::<2>().0.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                g,
+                w,
+                "edge value[{i}] f32=0x{:08x}: scalar 0x{:04x} != round_rows_bf16 0x{:04x}",
+                bits[i],
+                u16::from_le_bytes(g),
+                u16::from_le_bytes(w),
+            );
+        }
+        eprintln!(
+            "SCALAR BF16 CONVERSION: {} edge values byte-identical to round_rows_bf16",
+            bits.len()
+        );
+    }
+
     /// **Diagnostic**: the sliced decode product at Gemma 4 31B's attention shapes and eight rows, each depth of its
     /// ring ([`SLICED_CHUNKS_IN_FLIGHT`] the one built), read cold from 40 copies of each matrix, as GB/s of the weights; then the plain
     /// product at the head's shape (its four tiles a warp spill at depth 4, so it keeps two) and the sliced one there;
@@ -1534,7 +1753,17 @@ mod card {
                     d,
                     load_kernel(
                         &card,
-                        build(t, &format!("bf16_gemm_sliced_d{d}"), 1, 1, false, 0, d).unwrap(),
+                        build(
+                            t,
+                            &format!("bf16_gemm_sliced_d{d}"),
+                            1,
+                            1,
+                            false,
+                            false,
+                            0,
+                            d,
+                        )
+                        .unwrap(),
                         &mut keep,
                     )
                     .unwrap(),
@@ -1623,7 +1852,7 @@ mod card {
         for d in [2_usize, 3, 4] {
             let f = load_kernel(
                 &card,
-                build(t, &format!("bf16_gemm_d{d}"), TILES, 1, false, 1, d).unwrap(),
+                build(t, &format!("bf16_gemm_d{d}"), TILES, 1, false, false, 1, d).unwrap(),
                 &mut keep,
             )
             .unwrap();

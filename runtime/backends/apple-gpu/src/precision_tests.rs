@@ -943,6 +943,77 @@ fn the_bf16_activation_road_is_the_stream_programs_word() {
     )
     .expect("a preferred entry is never refused");
     assert!(!elsewhere.prompt_bf16 && !elsewhere.stream_state_f32());
+    // **a declined entry says so** (the review's M2): at plan time and in the effective plan, `NATIVE`, not computed; the
+    // road taken answers `BF16`, honoured
+    let prompt_entry = |plan: &[Role]| {
+        *plan
+            .iter()
+            .find(|entry| entry.role == role::PROMPT_ACTIVATION)
+            .expect("the prompt entry")
+    };
+    let declined = |entry: Role| (entry.encoding, entry.reason);
+    let not_computed = (Role::NATIVE, Role::REASON_NOT_COMPUTED);
+    assert_eq!(declined(prompt_entry(&elsewhere.answers)), not_computed);
+    assert_eq!(
+        declined(prompt_entry(&elsewhere.effective(
+            512,
+            crate::precision::PromptProduct::Native,
+            0
+        ))),
+        not_computed
+    );
+    assert_eq!(
+        declined(prompt_entry(&listed.answers)),
+        (PLAN_BF16, Role::REASON_HONOURED)
+    );
+    assert_eq!(
+        declined(prompt_entry(&listed.effective(
+            512,
+            crate::precision::PromptProduct::Bf16,
+            0
+        ))),
+        (PLAN_BF16, Role::REASON_HONOURED)
+    );
+    // beside the FP8 cache (the road reads a half pool): a preferred entry declined, a required one refused
+    let beside_fp8 = |requirement: u32| {
+        let fp8 = tenta_core_types::encoding_code::PLAN_FP8_E4M3;
+        resolve_plan_of(
+            &[
+                Role::request(role::PROMPT_ACTIVATION, requirement, PLAN_BF16, [0; 4]),
+                Role::request(role::KV_CACHE_KEY, Role::PREFERRED, fp8, [0; 4]),
+                Role::request(role::KV_CACHE_VALUE, Role::PREFERRED, fp8, [0; 4]),
+            ],
+            Some(&shape),
+            stream,
+        )
+    };
+    let fp8_preferred = beside_fp8(Role::PREFERRED).expect("a preference");
+    assert_eq!(fp8_preferred.cache, crate::placement::CacheKind::Fp8);
+    assert!(!fp8_preferred.stream_state_f32());
+    assert_eq!(declined(prompt_entry(&fp8_preferred.answers)), not_computed);
+    let refused = beside_fp8(Role::REQUIRED).expect_err("required beside the FP8 cache");
+    assert!(refused.contains("half pool"), "{refused}");
+    // **the metadata's decision at the load** (the review's M3): a model the road does not run keeps the half state, its
+    // preferred entry answered not computed (the expert operands' bf16 still named where they run) and a required one
+    // refused by name; a model it runs keeps the road
+    let mut decided = listed.clone();
+    assert_eq!(decided.stream_road_runs(true), Ok(true));
+    decided.decide_stream_road(false).expect("a preference");
+    assert!(!decided.prompt_bf16 && !decided.stream_state_f32());
+    assert_eq!(declined(prompt_entry(&decided.answers)), not_computed);
+    let effective = prompt_entry(&decided.effective(512, crate::precision::PromptProduct::Bf16, 0));
+    assert_eq!(
+        (effective.encoding, effective.reason),
+        (PLAN_BF16, Role::REASON_NOT_COMPUTED)
+    );
+    let refused = asked
+        .stream_road_runs(false)
+        .expect_err("a required road the metadata does not run");
+    assert!(refused.contains("bf16"), "{refused}");
+    let mut kept = asked.clone();
+    kept.decide_stream_road(true)
+        .expect("a model the road runs");
+    assert!(kept.stream_state_f32());
 }
 
 /// **The widest word a seat is offered** (`prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08): zero names

@@ -133,6 +133,23 @@ pub(super) fn emit_thread(k: &mut KernelBuilder) -> (Reg, Reg, Reg) {
     (tid, lane, wid)
 }
 
+/// Emits a BF16 load at `[addr]` (or `[addr+offset]`) widened exactly into `f32` register `dst`.
+fn emit_load_bf16_as_f32(k: &mut KernelBuilder, dst: Reg, addr: Reg, offset: Option<u32>) {
+    let half = k.reg(RegClass::B16);
+    let bits = k.reg(RegClass::B32);
+    match offset {
+        Some(off) if off > 0 => {
+            k.line(format!("ld.global.u16 {half}, [{addr}+{off}];"));
+        }
+        _ => {
+            k.line(format!("ld.global.u16 {half}, [{addr}];"));
+        }
+    }
+    k.line(format!("cvt.u32.u16 {bits}, {half};"));
+    k.line(format!("shl.b32 {bits}, {bits}, 16;"));
+    k.line(format!("mov.b32 {dst}, {bits};"));
+}
+
 /// A row's base address (`row` of `x`, `w` values) and this thread's sum of squares of its elements `tid + 256 j`
 /// from `+0`, each first multiplied by `scale` and written back where there is one.
 pub(super) fn emit_row_squares(
@@ -361,7 +378,6 @@ pub enum SandwichThen {
 ///
 /// # Errors
 /// A `columns` of zero or past [`REGISTER_COLUMNS_MOST`], or a builder error.
-#[allow(clippy::too_many_lines)]
 pub fn gemma4_sandwich_f32(
     target: Target,
     then: SandwichThen,
@@ -370,13 +386,42 @@ pub fn gemma4_sandwich_f32(
     blocks: ActivationBlocks,
     exchange: Option<&KernelPrelude>,
 ) -> Result<PtxKernel, EmitError> {
+    build_gemma4_sandwich(target, then, scaled, columns, blocks, exchange, false)
+}
+
+/// Builds `gemma4_sandwich_*_bf16u`: [`gemma4_sandwich_f32`] keeping the residual stream `x` in `f32` while reading
+/// the update `u` as BF16 (`u16`, 2 bytes an element, widened exactly to `f32`).
+///
+/// # Errors
+/// Only a builder error or an unsupported `columns`.
+pub fn gemma4_sandwich_bf16_u(
+    target: Target,
+    then: SandwichThen,
+    scaled: bool,
+    columns: Option<u32>,
+    blocks: ActivationBlocks,
+    exchange: Option<&KernelPrelude>,
+) -> Result<PtxKernel, EmitError> {
+    build_gemma4_sandwich(target, then, scaled, columns, blocks, exchange, true)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn build_gemma4_sandwich(
+    target: Target,
+    then: SandwichThen,
+    scaled: bool,
+    columns: Option<u32>,
+    blocks: ActivationBlocks,
+    exchange: Option<&KernelPrelude>,
+    u_bf16: bool,
+) -> Result<PtxKernel, EmitError> {
     if columns.is_some_and(|c| c == 0 || c > REGISTER_COLUMNS_MOST) {
         return Err(EmitError::BadOperand(
             "a sandwich's register form of 1 to 32 elements a thread",
         ));
     }
     let name = format!(
-        "{}gemma4_sandwich_{}{}{}{}_f32",
+        "{}gemma4_sandwich_{}{}{}{}_{}",
         if exchange.is_some() {
             "all_reduce_"
         } else {
@@ -395,7 +440,8 @@ pub fn gemma4_sandwich_f32(
             ActivationBlocks::F32 => "_out",
             ActivationBlocks::Bf16 => "_bf16",
         },
-        columns.map_or(String::new(), |c| format!("_c{c}"))
+        columns.map_or(String::new(), |c| format!("_c{c}")),
+        if u_bf16 { "bf16u" } else { "f32" }
     );
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([ROW_THREADS, 1, 1])?;
@@ -421,7 +467,7 @@ pub fn gemma4_sandwich_f32(
     if let Some(columns) = columns {
         emit_sandwich_registers(
             &mut k,
-            (then, scaled, columns, blocks),
+            (then, scaled, columns, blocks, u_bf16),
             [x, u, post_gain, next_gain, codes, records],
             (w, eps, scale),
             (tid, lane, wid),
@@ -429,23 +475,29 @@ pub fn gemma4_sandwich_f32(
         k.line("ret;");
         return k.finish();
     }
+    let (u_bytes, u_shift) = if u_bf16 { (2, 1) } else { (4, 2) };
     let r = regs(&mut k, RegClass::B32, 2);
     let (row, i) = (r[0], r[1]);
-    let d = regs(&mut k, RegClass::B64, 4);
-    let (offset, at, x_at, u_at) = (d[0], d[1], d[2], d[3]);
+    let d = regs(&mut k, RegClass::B64, 5);
+    let (x_off, u_off, at, x_at, u_at) = (d[0], d[1], d[2], d[3], d[4]);
     let f = regs(&mut k, RegClass::F32, 5);
     let (partial, v, g, xv, square) = (f[0], f[1], f[2], f[3], f[4]);
     let more = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
-    k.line(format!("mul.wide.u32 {offset}, {row}, {w};"));
-    k.line(format!("shl.b64 {offset}, {offset}, 2;"));
+    k.line(format!("mul.wide.u32 {x_off}, {row}, {w};"));
+    k.line(format!("shl.b64 {u_off}, {x_off}, {u_shift};"));
+    k.line(format!("shl.b64 {x_off}, {x_off}, 2;"));
     k.line(format!("mov.b32 {partial}, 0f00000000;"));
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("SUM_UPDATE")?;
-    k.line(format!("mul.wide.u32 {u_at}, {i}, 4;"));
-    k.line(format!("add.u64 {u_at}, {u_at}, {offset};"));
+    k.line(format!("mul.wide.u32 {u_at}, {i}, {u_bytes};"));
+    k.line(format!("add.u64 {u_at}, {u_at}, {u_off};"));
     k.line(format!("add.u64 {u_at}, {u_at}, {u};"));
-    k.line(format!("ld.global.f32 {v}, [{u_at}];"));
+    if u_bf16 {
+        emit_load_bf16_as_f32(&mut k, v, u_at, None);
+    } else {
+        k.line(format!("ld.global.f32 {v}, [{u_at}];"));
+    }
     k.line(format!("mul.rn.f32 {v}, {v}, {v};"));
     k.line(format!("add.rn.f32 {partial}, {partial}, {v};"));
     k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
@@ -457,12 +509,18 @@ pub fn gemma4_sandwich_f32(
     k.line(format!("mov.b32 {state_partial}, 0f00000000;"));
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("UPDATE")?;
-    k.line(format!("mul.wide.u32 {u_at}, {i}, 4;"));
-    k.line(format!("add.u64 {x_at}, {u_at}, {offset};"));
-    k.line(format!("add.u64 {at}, {x_at}, {u};"));
-    k.line(format!("ld.global.f32 {v}, [{at}];"));
-    k.line(format!("add.u64 {at}, {u_at}, {post_gain};"));
+    k.line(format!("mul.wide.u32 {u_at}, {i}, {u_bytes};"));
+    k.line(format!("add.u64 {at}, {u_at}, {u_off};"));
+    k.line(format!("add.u64 {at}, {at}, {u};"));
+    if u_bf16 {
+        emit_load_bf16_as_f32(&mut k, v, at, None);
+    } else {
+        k.line(format!("ld.global.f32 {v}, [{at}];"));
+    }
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {post_gain};"));
     k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
+    k.line(format!("mul.wide.u32 {x_at}, {i}, 4;"));
+    k.line(format!("add.u64 {x_at}, {x_at}, {x_off};"));
     k.line(format!("add.u64 {x_at}, {x_at}, {x};"));
     k.line(format!("ld.global.f32 {xv}, [{x_at}];"));
     k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
@@ -490,11 +548,11 @@ pub fn gemma4_sandwich_f32(
         let inverse = emit_inverse(&mut k, state_partial, lane, wid, w, eps, 32);
         k.line(format!("mov.u32 {i}, {tid};"));
         k.label("QUANTISE")?;
-        k.line(format!("mul.wide.u32 {u_at}, {i}, 4;"));
-        k.line(format!("add.u64 {x_at}, {u_at}, {offset};"));
+        k.line(format!("mul.wide.u32 {x_at}, {i}, 4;"));
+        k.line(format!("add.u64 {x_at}, {x_at}, {x_off};"));
         k.line(format!("add.u64 {x_at}, {x_at}, {x};"));
         k.line(format!("ld.global.f32 {xv}, [{x_at}];"));
-        k.line(format!("add.u64 {at}, {u_at}, {next_gain};"));
+        k.line(format!("mad.wide.u32 {at}, {i}, 4, {next_gain};"));
         k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
         k.line(format!("mul.rn.f32 {xv}, {xv}, {inverse};"));
         k.line(format!("mul.rn.f32 {xv}, {xv}, {g};"));
@@ -526,14 +584,16 @@ pub const fn register_columns(w: u32) -> Option<u32> {
 /// at turn `j`, with every load issued before the first sum.
 fn emit_sandwich_registers(
     k: &mut KernelBuilder,
-    (then, scaled, columns, blocks): (SandwichThen, bool, u32, ActivationBlocks),
+    (then, scaled, columns, blocks, u_bf16): (SandwichThen, bool, u32, ActivationBlocks, bool),
     [x, u, post_gain, next_gain, codes, records]: [Reg; 6],
     (w, eps, scale): (Reg, Reg, Reg),
     (tid, lane, wid): (Reg, Reg, Reg),
 ) -> Result<(), EmitError> {
     let n = columns as usize;
+    let (u_bytes, u_shift) = if u_bf16 { (2, 1) } else { (4, 2) };
     let (row, i) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
-    let (offset, x_at, u_at, gain_at, next_at) = (
+    let (x_off, u_off, x_at, u_at, gain_at, next_at) = (
+        k.reg(RegClass::B64),
         k.reg(RegClass::B64),
         k.reg(RegClass::B64),
         k.reg(RegClass::B64),
@@ -541,12 +601,19 @@ fn emit_sandwich_registers(
         k.reg(RegClass::B64),
     );
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
-    k.line(format!("mul.wide.u32 {offset}, {row}, {w};"));
-    k.line(format!("shl.b64 {offset}, {offset}, 2;"));
+    k.line(format!("mul.wide.u32 {x_off}, {row}, {w};"));
+    k.line(format!("shl.b64 {u_off}, {x_off}, {u_shift};"));
+    k.line(format!("shl.b64 {x_off}, {x_off}, 2;"));
     // this thread's first element of each row: `x` and `u` at the row, the gains at element `tid`
     k.line(format!("mul.wide.u32 {gain_at}, {tid}, 4;"));
-    k.line(format!("add.u64 {u_at}, {gain_at}, {offset};"));
-    k.line(format!("add.u64 {x_at}, {u_at}, {x};"));
+    if u_bf16 {
+        k.line(format!("mul.wide.u32 {u_at}, {tid}, 2;"));
+        k.line(format!("add.u64 {u_at}, {u_at}, {u_off};"));
+    } else {
+        k.line(format!("add.u64 {u_at}, {gain_at}, {u_off};"));
+    }
+    k.line(format!("add.u64 {x_at}, {gain_at}, {x_off};"));
+    k.line(format!("add.u64 {x_at}, {x_at}, {x};"));
     k.line(format!("add.u64 {u_at}, {u_at}, {u};"));
     k.line(format!("add.u64 {next_at}, {gain_at}, {next_gain};"));
     k.line(format!("add.u64 {gain_at}, {gain_at}, {post_gain};"));
@@ -560,17 +627,22 @@ fn emit_sandwich_registers(
     } else {
         Vec::new()
     };
-    let stride = 4 * ROW_THREADS;
-    for (j, value) in (0_u32..).zip(&uv) {
-        let at = stride * j;
-        k.line(format!("ld.global.f32 {value}, [{u_at}+{at}];"));
+    let u_stride = u_bytes * ROW_THREADS;
+    let gain_stride = 4 * ROW_THREADS;
+    for (j, &value) in (0_u32..).zip(&uv) {
+        let at = u_stride * j;
+        if u_bf16 {
+            emit_load_bf16_as_f32(k, value, u_at, Some(at));
+        } else {
+            k.line(format!("ld.global.f32 {value}, [{u_at}+{at}];"));
+        }
     }
-    for (j, (state, gain)) in (0_u32..).zip(xv.iter().zip(&gv)) {
-        let at = stride * j;
-        k.line(format!("ld.global.f32 {state}, [{x_at}+{at}];"));
-        k.line(format!("ld.global.nc.f32 {gain}, [{gain_at}+{at}];"));
+    for (j, (&state, gain)) in (0_u32..).zip(xv.iter().zip(&gv)) {
+        let gat = gain_stride * j;
+        k.line(format!("ld.global.f32 {state}, [{x_at}+{gat}];"));
+        k.line(format!("ld.global.nc.f32 {gain}, [{gain_at}+{gat}];"));
         if let Some(next) = nv.get(j as usize) {
-            k.line(format!("ld.global.nc.f32 {next}, [{next_at}+{at}];"));
+            k.line(format!("ld.global.nc.f32 {next}, [{next_at}+{gat}];"));
         }
     }
     let f = regs(k, RegClass::F32, 3);
@@ -584,14 +656,14 @@ fn emit_sandwich_registers(
     let state_partial = k.reg(RegClass::F32);
     k.line(format!("mov.b32 {state_partial}, 0f00000000;"));
     for (j, ((&xj, value), gain)) in (0_u32..).zip(xv.iter().zip(&uv).zip(&gv)) {
-        let at = stride * j;
+        let gat = gain_stride * j;
         k.line(format!("mul.rn.f32 {v}, {value}, {inverse};"));
         k.line(format!("mul.rn.f32 {v}, {v}, {gain};"));
         k.line(format!("add.rn.f32 {xj}, {xj}, {v};"));
         if scaled {
             k.line(format!("mul.rn.f32 {xj}, {xj}, {scale};"));
         }
-        k.line(format!("st.global.f32 [{x_at}+{at}], {xj};"));
+        k.line(format!("st.global.f32 [{x_at}+{gat}], {xj};"));
         match then {
             SandwichThen::Norm => {
                 k.line(format!("mul.rn.f32 {square}, {xj}, {xj};"));
@@ -719,12 +791,36 @@ pub fn gemma4_head_prep_f32(
     head: u32,
     owning: bool,
 ) -> Result<PtxKernel, EmitError> {
+    build_gemma4_head_prep(target, head, owning, false)
+}
+
+/// Builds `gemma4_head_prep_h{256,512}[_shared]_bf16`: [`gemma4_head_prep_f32`] reading BF16 query, key and value rows
+/// (2 bytes an element, widened to `f32` before the norm and rotary, gains and angles still `f32`, outputs `f16`).
+///
+/// # Errors
+/// As [`gemma4_head_prep_f32`].
+pub fn gemma4_head_prep_bf16(
+    target: Target,
+    head: u32,
+    owning: bool,
+) -> Result<PtxKernel, EmitError> {
+    build_gemma4_head_prep(target, head, owning, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_gemma4_head_prep(
+    target: Target,
+    head: u32,
+    owning: bool,
+    bf16_in: bool,
+) -> Result<PtxKernel, EmitError> {
     if head != 256 && head != 512 {
         return Err(EmitError::BadOperand("a Gemma 4 head of 256 or 512 values"));
     }
     let name = format!(
-        "gemma4_head_prep_h{head}{}_f32",
-        if owning { "" } else { "_shared" }
+        "gemma4_head_prep_h{head}{}_{}",
+        if owning { "" } else { "_shared" },
+        if bf16_in { "bf16" } else { "f32" }
     );
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([ROW_THREADS, 1, 1])?;
@@ -852,11 +948,16 @@ pub fn gemma4_head_prep_f32(
     k.line(format!("mov.u64 {gain}, {k_gain};"));
     k.line(format!("@{is_query} mov.u64 {gain}, {q_gain};"));
     k.line(format!("mov.b32 {partial}, 0f00000000;"));
-    for (j, value) in values.iter().enumerate() {
+    for (j, &value) in values.iter().enumerate() {
         k.line(format!("add.u32 {element}, {tid}, {};", 256 * j));
         k.line(format!("add.u32 {count}, {index}, {element};"));
-        k.line(format!("mad.wide.u32 {at}, {count}, 4, {src};"));
-        k.line(format!("ld.global.f32 {value}, [{at}];"));
+        if bf16_in {
+            k.line(format!("mad.wide.u32 {at}, {count}, 2, {src};"));
+            emit_load_bf16_as_f32(&mut k, value, at, None);
+        } else {
+            k.line(format!("mad.wide.u32 {at}, {count}, 4, {src};"));
+            k.line(format!("ld.global.f32 {value}, [{at}];"));
+        }
         k.line(format!("mul.rn.f32 {square}, {value}, {value};"));
         k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
     }
@@ -1249,6 +1350,35 @@ mod tests {
             "gemma4_sandwich_norm_scaled_bf16_c21_f32"
         );
         assert!(bf16_sandwich.image.text().contains("cvt.rn.bf16.f32"));
+        for k in [
+            gemma4_sandwich_bf16_u(
+                Target::Sm121a,
+                SandwichThen::Norm,
+                true,
+                Some(21),
+                ActivationBlocks::Bf16,
+                None,
+            )
+            .expect("sandwich bf16u reg"),
+            gemma4_sandwich_bf16_u(
+                Target::Sm121a,
+                SandwichThen::Norm,
+                false,
+                None,
+                ActivationBlocks::Bf16,
+                None,
+            )
+            .expect("sandwich bf16u loop"),
+            gemma4_head_prep_bf16(Target::Sm121a, 256, true).expect("head prep 256 bf16"),
+            gemma4_head_prep_bf16(Target::Sm121a, 512, false).expect("head prep 512 bf16"),
+        ] {
+            assert!(!k.image.text().contains("fma"), "{}", k.descriptor.name);
+            assert!(
+                k.image.text().contains("ld.global.u16"),
+                "{}",
+                k.descriptor.name
+            );
+        }
         for kernel in kernels {
             let kernel = kernel.expect("kernel");
             assert!(

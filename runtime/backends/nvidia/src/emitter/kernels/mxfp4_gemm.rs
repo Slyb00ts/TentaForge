@@ -364,8 +364,28 @@ pub fn mxfp4_w4a4_gemm_deep(target: Target, unroll: u32) -> Result<PtxKernel, Em
 ///
 /// # Errors
 /// As [`mxfp4_w4a4_gemm_deep`].
+fn emit_output_store(
+    k: &mut KernelBuilder,
+    bf16_out: bool,
+    idx: Reg,
+    addr: Reg,
+    out: Reg,
+    value: Reg,
+    ok: Reg,
+) {
+    if bf16_out {
+        let half = k.reg(RegClass::B16);
+        k.line(format!("mad.wide.u32 {addr}, {idx}, 2, {out};"));
+        k.line(format!("cvt.rn.bf16.f32 {half}, {value};"));
+        k.line(format!("@{ok} st.global.b16 [{addr}], {half};"));
+    } else {
+        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+        k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+    }
+}
+
 pub fn mxfp4_w4a4_gemm_tile_major(target: Target, unroll: u32) -> Result<PtxKernel, EmitError> {
-    tile_major_decode(target, unroll, false)
+    tile_major_decode(target, unroll, false, false)
 }
 
 /// Builds `nvfp4_w4a4_gemm_tm<unroll>`: the tile-major decode product over **NVFP4** operands (sixteen-element blocks
@@ -376,7 +396,19 @@ pub fn mxfp4_w4a4_gemm_tile_major(target: Target, unroll: u32) -> Result<PtxKern
 /// # Errors
 /// As [`mxfp4_w4a4_gemm_tile_major`].
 pub fn nvfp4_w4a4_gemm_tile_major(target: Target, unroll: u32) -> Result<PtxKernel, EmitError> {
-    tile_major_decode(target, unroll, true)
+    tile_major_decode(target, unroll, true, false)
+}
+
+/// [`nvfp4_w4a4_gemm_tile_major`] storing its finished `f32` outputs rounded to BF16 (`cvt.rn.bf16.f32`, 2 bytes an
+/// output) in `out`.
+///
+/// # Errors
+/// As [`nvfp4_w4a4_gemm_tile_major`].
+pub fn nvfp4_w4a4_gemm_tile_major_bf16(
+    target: Target,
+    unroll: u32,
+) -> Result<PtxKernel, EmitError> {
+    tile_major_decode(target, unroll, true, true)
 }
 
 /// The decode tile: a group of `unroll` k-steps' loads, then their products in order. Past one step a group, two register
@@ -384,7 +416,12 @@ pub fn nvfp4_w4a4_gemm_tile_major(target: Target, unroll: u32) -> Result<PtxKern
 /// every unroll). The products are memory-bound: at Gemma 4 31B's feed-forward shapes and eight rows, read cold from
 /// 19.5 GB of copies on the GB10, the ring of twelve steps reads 217 to 221 GB/s where a group of four without the ring
 /// read 205 to 209 (`tests/nvfp4_gemm_identity.rs`, `the_time_of_the_nvfp4_decode_tile`).
-fn tile_major_decode(target: Target, unroll: u32, nv: bool) -> Result<PtxKernel, EmitError> {
+fn tile_major_decode(
+    target: Target,
+    unroll: u32,
+    nv: bool,
+    bf16_out: bool,
+) -> Result<PtxKernel, EmitError> {
     let ring = unroll > 1;
     if !(1..=16).contains(&unroll) {
         return Err(EmitError::BadOperand("unroll must be 2..=16"));
@@ -394,7 +431,8 @@ fn tile_major_decode(target: Target, unroll: u32, nv: bool) -> Result<PtxKernel,
     } else {
         "mxfp4_w4a4_gemm_tm"
     };
-    let mut k = KernelBuilder::new(target, &format!("{name}{unroll}"))?;
+    let suffix = if bf16_out { "_bf16" } else { "" };
+    let mut k = KernelBuilder::new(target, &format!("{name}{unroll}{suffix}"))?;
     k.exact_block([32, 1, 1])?;
     for name in ["w_data", "w_scale", "x_data", "x_scale", "out"] {
         k.param(name, ArgKind::Ptr)?;
@@ -643,8 +681,7 @@ fn tile_major_decode(target: Target, unroll: u32, nv: bool) -> Result<PtxKernel,
         (c[3], tok1, row1, ok1),
     ] {
         k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-        k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+        emit_output_store(&mut k, bf16_out, idx, addr, out, value, ok);
     }
     k.line("ret;");
     k.finish()
@@ -1032,7 +1069,7 @@ pub(super) const TILED_A_BYTES: u32 = TILED_ROWS / 16 * 2 * 512;
 /// # Errors
 /// [`EmitError::UnsupportedOnTarget`] for a target without block-scaled FP4.
 pub fn mxfp4_w4a4_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, false, TILED_TOKENS, TILED_STAGES, 2)
+    tiled_prompt(target, false, TILED_TOKENS, TILED_STAGES, 2, false)
 }
 
 /// Builds [`mxfp4_w4a4_gemm_tiled`] over a block tile of 128 weight rows by `tokens` (64 or 128) tokens with `stages`
@@ -1046,7 +1083,7 @@ pub fn mxfp4_w4a4_gemm_tiled_variant(
     tokens: u32,
     stages: u32,
 ) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, false, tokens, stages, 2)
+    tiled_prompt(target, false, tokens, stages, 2, false)
 }
 
 /// Stages of the deep pipeline [`mxfp4_w4a4_gemm_tiled_deep`] takes (4 x 14 KB of dynamic shared memory).
@@ -1058,7 +1095,7 @@ pub const TILED_DEEP_STAGES: u32 = 4;
 /// # Errors
 /// [`EmitError::UnsupportedOnTarget`] for a target without block-scaled FP4.
 pub fn mxfp4_w4a4_gemm_tiled_deep(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, false, TILED_TOKENS, TILED_DEEP_STAGES, 2)
+    tiled_prompt(target, false, TILED_TOKENS, TILED_DEEP_STAGES, 2, false)
 }
 
 /// [`mxfp4_w4a4_gemm_tiled_deep`] over NVFP4 operands.
@@ -1066,7 +1103,15 @@ pub fn mxfp4_w4a4_gemm_tiled_deep(target: Target) -> Result<PtxKernel, EmitError
 /// # Errors
 /// As [`mxfp4_w4a4_gemm_tiled_deep`].
 pub fn nvfp4_w4a4_gemm_tiled_deep(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, true, TILED_TOKENS, TILED_DEEP_STAGES, 2)
+    tiled_prompt(target, true, TILED_TOKENS, TILED_DEEP_STAGES, 2, false)
+}
+
+/// [`nvfp4_w4a4_gemm_tiled_deep`] storing BF16 outputs.
+///
+/// # Errors
+/// As [`nvfp4_w4a4_gemm_tiled_deep`].
+pub fn nvfp4_w4a4_gemm_tiled_deep_bf16(target: Target) -> Result<PtxKernel, EmitError> {
+    tiled_prompt(target, true, TILED_TOKENS, TILED_DEEP_STAGES, 2, true)
 }
 
 /// The launch of the deep kernels: [`launch_config_tiled`] with its dynamic shared memory.
@@ -1093,7 +1138,14 @@ pub const TILED_WIDE_STAGES: u32 = 3;
 /// # Errors
 /// [`EmitError::UnsupportedOnTarget`] for a target without block-scaled FP4.
 pub fn mxfp4_w4a4_gemm_tiled_wide(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, false, TILED_WIDE_TOKENS, TILED_WIDE_STAGES, 2)
+    tiled_prompt(
+        target,
+        false,
+        TILED_WIDE_TOKENS,
+        TILED_WIDE_STAGES,
+        2,
+        false,
+    )
 }
 
 /// [`mxfp4_w4a4_gemm_tiled_wide`] over NVFP4 operands.
@@ -1101,7 +1153,15 @@ pub fn mxfp4_w4a4_gemm_tiled_wide(target: Target) -> Result<PtxKernel, EmitError
 /// # Errors
 /// As [`mxfp4_w4a4_gemm_tiled_wide`].
 pub fn nvfp4_w4a4_gemm_tiled_wide(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, true, TILED_WIDE_TOKENS, TILED_WIDE_STAGES, 2)
+    tiled_prompt(target, true, TILED_WIDE_TOKENS, TILED_WIDE_STAGES, 2, false)
+}
+
+/// [`nvfp4_w4a4_gemm_tiled_wide`] storing BF16 outputs.
+///
+/// # Errors
+/// As [`nvfp4_w4a4_gemm_tiled_wide`].
+pub fn nvfp4_w4a4_gemm_tiled_wide_bf16(target: Target) -> Result<PtxKernel, EmitError> {
+    tiled_prompt(target, true, TILED_WIDE_TOKENS, TILED_WIDE_STAGES, 2, true)
 }
 
 /// The launch of the wide kernels.
@@ -1124,7 +1184,7 @@ pub fn launch_config_tiled_wide(
 /// # Errors
 /// [`EmitError::UnsupportedOnTarget`] for a target without block-scaled FP4.
 pub fn mxfp4_w4a4_gemm_tiled_k256(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, false, TILED_TOKENS, TILED_STAGES, 4)
+    tiled_prompt(target, false, TILED_TOKENS, TILED_STAGES, 4, false)
 }
 
 /// Shared memory of [`mxfp4_w4a4_gemm_tiled_k256`]: three stages of 16 KB of weights, 64 tokens x 144 bytes of
@@ -1185,7 +1245,15 @@ pub fn launch_config_tiled_variant(
 /// # Errors
 /// As [`mxfp4_w4a4_gemm_tiled`].
 pub fn nvfp4_w4a4_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
-    tiled_prompt(target, true, TILED_TOKENS, TILED_STAGES, 2)
+    tiled_prompt(target, true, TILED_TOKENS, TILED_STAGES, 2, false)
+}
+
+/// [`nvfp4_w4a4_gemm_tiled`] storing BF16 outputs.
+///
+/// # Errors
+/// As [`nvfp4_w4a4_gemm_tiled`].
+pub fn nvfp4_w4a4_gemm_tiled_bf16(target: Target) -> Result<PtxKernel, EmitError> {
+    tiled_prompt(target, true, TILED_TOKENS, TILED_STAGES, 2, true)
 }
 
 /// The shape of a tiled prompt product's stage, as its copies see it.
@@ -1453,6 +1521,7 @@ fn tiled_prompt(
     tokens: u32,
     stages: u32,
     ksteps: u32,
+    bf16_out: bool,
 ) -> Result<PtxKernel, EmitError> {
     assert!(
         ksteps == 2 || (ksteps == 4 && !nv),
@@ -1486,7 +1555,12 @@ fn tiled_prompt(
         (false, true) => "mxfp4_w4a4_gemm_tiled_variant",
         (true, true) => "nvfp4_w4a4_gemm_tiled_variant",
     };
-    let mut k = KernelBuilder::new(target, name)?;
+    let full_name = if bf16_out {
+        format!("{name}_bf16")
+    } else {
+        name.to_owned()
+    };
+    let mut k = KernelBuilder::new(target, &full_name)?;
     k.exact_block([256, 1, 1])?;
     if stages * stage_bytes > 48 * 1024 {
         k.shared(0, stages * stage_bytes);
@@ -1817,8 +1891,7 @@ fn tiled_prompt(
         ] {
             k.line(format!("and.pred {ok}, {okr}, {okt};"));
             k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-            k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-            k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+            emit_output_store(&mut k, bf16_out, idx, addr, out, value, ok);
         }
     }
     k.line("ret;");
@@ -1855,7 +1928,9 @@ pub fn mxfp4_w4a4_gemm_pipelined(
     ksteps: u32,
     row_tiles: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, ksteps, row_tiles, None, false)
+    pipelined(
+        target, tokens, stages, ksteps, row_tiles, None, false, false,
+    )
 }
 
 /// Builds `mxfp4_w4a4_gemm_pipelined_silu`: the feed-forward's `gate` and `up` products and the quantiser of the down
@@ -1879,7 +1954,16 @@ pub fn mxfp4_w4a4_gemm_pipelined_silu(
     stages: u32,
     ksteps: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, ksteps, 4, Some(Gate::Silu), false)
+    pipelined(
+        target,
+        tokens,
+        stages,
+        ksteps,
+        4,
+        Some(Gate::Silu),
+        false,
+        false,
+    )
 }
 
 /// Builds `mxfp4_w4a4_gemm_pipelined_geglu`: [`mxfp4_w4a4_gemm_pipelined_silu`] with Gemma 4's gated activation, the
@@ -1898,7 +1982,16 @@ pub fn mxfp4_w4a4_gemm_pipelined_geglu(
     stages: u32,
     ksteps: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, ksteps, 4, Some(Gate::Gelu), false)
+    pipelined(
+        target,
+        tokens,
+        stages,
+        ksteps,
+        4,
+        Some(Gate::Gelu),
+        false,
+        false,
+    )
 }
 
 /// Shared memory a block of [`nvfp4_w4a4_gemm_pipelined`] takes: [`pipelined_shared_bytes`] at two steps a stage with
@@ -1926,7 +2019,20 @@ pub fn nvfp4_w4a4_gemm_pipelined(
     stages: u32,
     row_tiles: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, 2, row_tiles, None, true)
+    pipelined(target, tokens, stages, 2, row_tiles, None, true, false)
+}
+
+/// [`nvfp4_w4a4_gemm_pipelined`] storing BF16 outputs.
+///
+/// # Errors
+/// As [`nvfp4_w4a4_gemm_pipelined`].
+pub fn nvfp4_w4a4_gemm_pipelined_bf16(
+    target: Target,
+    tokens: u32,
+    stages: u32,
+    row_tiles: u32,
+) -> Result<PtxKernel, EmitError> {
+    pipelined(target, tokens, stages, 2, row_tiles, None, true, true)
 }
 
 /// Builds `nvfp4_w4a4_gemm_pipelined_silu`: the feed-forward's `gate` and `up` NVFP4 products and the quantiser of
@@ -1947,7 +2053,7 @@ pub fn nvfp4_w4a4_gemm_pipelined_silu(
     tokens: u32,
     stages: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, 2, 4, Some(Gate::Silu), true)
+    pipelined(target, tokens, stages, 2, 4, Some(Gate::Silu), true, false)
 }
 
 /// Builds `nvfp4_w4a4_gemm_pipelined_geglu`: [`nvfp4_w4a4_gemm_pipelined_silu`] for Gemma 4's feed-forward (a ModelOpt
@@ -1966,7 +2072,7 @@ pub fn nvfp4_w4a4_gemm_pipelined_geglu(
     tokens: u32,
     stages: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, 2, 4, Some(Gate::Gelu), true)
+    pipelined(target, tokens, stages, 2, 4, Some(Gate::Gelu), true, false)
 }
 
 /// The gated activation a fused feed-forward product forms of its `gate` and `up` products.
@@ -1979,7 +2085,7 @@ enum Gate {
     Gelu,
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn pipelined(
     target: Target,
     tokens: u32,
@@ -1988,6 +2094,7 @@ fn pipelined(
     row_tiles: u32,
     fused: Option<Gate>,
     nv: bool,
+    bf16_out: bool,
 ) -> Result<PtxKernel, EmitError> {
     // a fused feed-forward product: the gate and up weights, the down product's activations out
     let silu = fused.is_some();
@@ -2032,6 +2139,8 @@ fn pipelined(
             "nvfp4_w4a4_gemm_pipelined_geglu"
         } else if nv && silu {
             "nvfp4_w4a4_gemm_pipelined_silu"
+        } else if nv && bf16_out {
+            "nvfp4_w4a4_gemm_pipelined_bf16"
         } else if nv {
             "nvfp4_w4a4_gemm_pipelined"
         } else if fused == Some(Gate::Gelu) {
@@ -2517,8 +2626,7 @@ fn pipelined(
             ] {
                 k.line(format!("and.pred {ok}, {okr}, {okt};"));
                 k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-                k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+                emit_output_store(&mut k, bf16_out, idx, addr, out, value, ok);
             }
         }
     }

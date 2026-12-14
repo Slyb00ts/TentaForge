@@ -1124,6 +1124,14 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             _ => return Ok(None),
         };
         let outcome = planned.and_then(|planned| {
+            // **the bf16 road and the seats' `f32` recurrent state, decided once the metadata is read** (ADR-0050
+            // amendment of 2026-12-13): before anything is cut or priced, by the one rule the engine's passes read; a
+            // required road the metadata does not run is refused by name
+            if let Some(precision) = self.precision.as_mut() {
+                precision
+                    .decide_stream_road(planned.0.bf16_road_serves())
+                    .map_err(AppleRefusal::PrecisionRefused)?;
+            }
             let bytes = planned.0.weights_bytes()?;
             self.arena = ArenaState::Planned(planned);
             Ok(bytes)

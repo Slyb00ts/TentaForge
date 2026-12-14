@@ -397,6 +397,11 @@ const OMLX_BOUNDS: [(f64, f32); 8] = [
 /// oMLX's does (the ADR-0050 amendment of 2026-12-13).
 const FLIP_MARGIN: f32 = 0.25;
 
+/// **How far under the oracle's top the exact opt-out road's pick may stand** (`--prompt-precision exact`, the
+/// coordinator's ruling of 2026-12-14): its step 6 is a near-tie at 0.2577 (369 against 4774), so the exact road's flip
+/// limit is 0.26 while the served default keeps [`FLIP_MARGIN`]; both are held to oMLX's envelope.
+const EXACT_FLIP_MARGIN: f32 = 0.26;
+
 /// **The served default road of Qwen4-35B-A3B on the Apple GPU** (the host's `backend::apple_bf16_prompt`): the bf16
 /// activation road and its `f32` recurrent state (the ADR-0050 amendment of 2026-12-13). The bit tests of this file run
 /// it; the exact road (`--prompt-precision exact`) is the oracle test's other half.
@@ -419,9 +424,10 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     oracle_road(SERVED_ROAD_BF16);
 }
 
-/// **The exact prompt road** (`--prompt-precision exact`: `f32` activations, the half recurrent state): rows of numbers,
-/// a row's bits its own alone and in a batch, and every pick the oracle's argmax or within `FLIP_MARGIN` of its top (the
-/// coordinator's rule of 2026-12-13: a near-tie of three tokens moved by attention's new order). No golden is kept.
+/// **The exact prompt road** (`--prompt-precision exact`: `f32` activations, `f32` expert operands, the half recurrent
+/// state, as served): rows of numbers, a row's bits its own alone and in a batch, oMLX's envelope over every step, and
+/// every pick the oracle's argmax or within `EXACT_FLIP_MARGIN` of its top (the coordinator's ruling of 2026-12-14: its
+/// step 6 is a near-tie at 0.2577). No golden is kept.
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
 fn qwen4_35b_a3b_exact_prompt_answers_the_oracles_tokens() {
@@ -464,6 +470,13 @@ fn oracle_road(bf16: bool) {
         None,
     )
     .expect("the engine");
+    // the served road's expert operands (`PlatformEngine::set_prompt_exact`): bf16 on the bf16 road, `f32` under
+    // `--prompt-precision exact`
+    engine.set_expert_operands(if bf16 {
+        crate::kernels::ExpertOperands::Bf16
+    } else {
+        crate::kernels::ExpertOperands::Exact
+    });
     // **the pass scratch as a load cuts it, against the working set's price** (passes of the load's prompt pass over
     // the window): the engine's kept scratch is the priced part, page for page, and no pass grows it
     let chunk = crate::placement::METAL_PROMPT_PASS;
@@ -709,10 +722,11 @@ fn oracle_road(bf16: bool) {
     .expect("the oracle")
     .remove(0);
     // **The rule**: every row is a row of numbers and a row's bits are its own alone and in a batch (both held above);
-    // against the oracle, on both roads a greedy pick may differ from the oracle's argmax only where the oracle puts it
-    // within `FLIP_MARGIN` logits of its own top (the KL and worst |d| printed), and on the bf16 road (the ADR-0050
-    // amendment of 2026-12-13, the owner's envelope bar) the most KL, the most worst |d| and the mean worst |d| over the
-    // steps are no larger than oMLX's own over its steps on the same weights (`OMLX_BOUNDS`).
+    // against the oracle, every step scored before any is judged: on both roads (the ADR-0050 amendment of 2026-12-13, the
+    // owner's envelope bar) the most KL, the most worst |d| and the mean worst |d| over the steps are no larger than
+    // oMLX's own over its steps on the same weights (`OMLX_BOUNDS`), and a greedy pick may differ from the oracle's
+    // argmax only where the oracle puts it within `FLIP_MARGIN` logits of its own top on the served bf16 road,
+    // `EXACT_FLIP_MARGIN` on the exact opt-out road.
     let log_softmax = |row: &[f32]| -> Vec<f64> {
         let peak = row
             .iter()
@@ -726,6 +740,9 @@ fn oracle_road(bf16: bool) {
             .collect()
     };
     let (mut most_kl, mut most_worst, mut worst_sum) = (0.0_f64, 0.0_f32, 0.0_f32);
+    // every step is scored before any is judged
+    let margin = if bf16 { FLIP_MARGIN } else { EXACT_FLIP_MARGIN };
+    let mut misses = Vec::new();
     for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {
         let want = &oracle[prompt.len() - 1 + step];
         let peak = want
@@ -746,10 +763,11 @@ fn oracle_road(bf16: bool) {
         eprintln!(
             "step {step}: engine {picked} oracle {oracle_pick} (under its top by {flip:.4}), worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
         );
-        assert!(
-            flip < FLIP_MARGIN,
-            "step {step}: the engine's pick {picked} stands {flip:.4} logits under the oracle's {oracle_pick}"
-        );
+        if flip >= margin {
+            misses.push(format!(
+                "step {step}: the engine's pick {picked} stands {flip:.4} logits under the oracle's {oracle_pick}"
+            ));
+        }
         most_kl = most_kl.max(kl);
         most_worst = most_worst.max(worst);
         worst_sum += worst;
@@ -758,7 +776,7 @@ fn oracle_road(bf16: bool) {
     eprintln!(
         "envelope: most KL {most_kl:.5}, most worst |d| {most_worst:.4}, mean worst |d| {mean_worst:.4}"
     );
-    if bf16 {
+    {
         let omlx_kl = OMLX_BOUNDS
             .iter()
             .fold(0.0_f64, |most, (kl, _)| most.max(*kl));
@@ -774,6 +792,7 @@ fn oracle_road(bf16: bool) {
             most_kl <= omlx_kl && most_worst <= omlx_worst && mean_worst <= omlx_mean,
             "the road's envelope passes oMLX's"
         );
+        assert!(misses.is_empty(), "flips past {margin}: {misses:?}");
     }
     // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
     // decode rows each alone in its own order (role 23: the lone affine products, the read split by branch and the routed

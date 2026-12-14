@@ -17,10 +17,10 @@ use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::bf16_gemm::f32_to_bf16_bits;
 use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::{
     ActivationBlocks, PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference,
-    gemma4_geglu_f32, gemma4_head_prep_f32, gemma4_norm_f32, gemma4_per_layer_inputs_f32,
-    gemma4_sandwich_f32, head_prep_launch_config, head_reference, per_layer_constants,
-    per_layer_launch_config, per_layer_reference, register_columns, row_launch_config,
-    sandwich_reference,
+    gemma4_geglu_f32, gemma4_head_prep_bf16, gemma4_head_prep_f32, gemma4_norm_f32,
+    gemma4_per_layer_inputs_f32, gemma4_sandwich_bf16_u, gemma4_sandwich_f32,
+    head_prep_launch_config, head_reference, per_layer_constants, per_layer_launch_config,
+    per_layer_reference, register_columns, row_launch_config, sandwich_reference,
 };
 use tenta_backend_nvidia::emitter::kernels::mxfp4_quantize;
 use tenta_backend_nvidia::emitter::kernels::rms_norm::rms_norm_reference;
@@ -357,6 +357,220 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
         }
         println!("{w} by {m}: the norms and the sandwiches answer their references");
     }
+}
+
+/// **The BF16-update sandwiches (`f32` residual `x`, BF16 update `u`) and BF16 head prep answer their host references
+/// bit for bit** (ignored: a card): verifies `gemma4_sandwich_bf16_u` (loop and register forms across all three
+/// junctions) and `gemma4_head_prep_bf16` (256 and 512, owning and shared).
+#[test]
+#[ignore = "a card"]
+fn the_bf16_sandwiches_and_head_prep_answer_their_references_bit_for_bit() {
+    let bench = bench();
+    let mut draw = Draw(0xbf16_cafe);
+    let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect()
+    };
+    let round_bf16 = |v: f32| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16);
+    for (w, m) in [(1536_usize, 1_usize), (1536, 7), (5376, 3)] {
+        let x: Vec<f32> = draw.values(w * m);
+        let u: Vec<f32> = draw.values(w * m).into_iter().map(round_bf16).collect();
+        let (gain, next_gain) = (draw.gains(w), draw.gains(w));
+        let config = row_launch_config(w as u32, m as u32).expect("rows");
+        for ((then, scaled), columns) in [
+            (SandwichThen::Norm, false),
+            (SandwichThen::Norm, true),
+            (SandwichThen::Plain, false),
+        ]
+        .into_iter()
+        .flat_map(|j| {
+            [None, register_columns(w as u32)]
+                .into_iter()
+                .map(move |c| (j, c))
+        }) {
+            let (_m, func) = bench.load(
+                gemma4_sandwich_bf16_u(
+                    bench.target,
+                    then,
+                    scaled,
+                    columns,
+                    ActivationBlocks::Bf16,
+                    None,
+                )
+                .expect("sandwich bf16u"),
+            );
+            let (xb, ub) = (bench.floats(&x), bench.upload(&to_bf16_bytes(&u)));
+            let (pb, nb) = (bench.floats(&gain), bench.floats(&next_gain));
+            let (codes, records) = (bench.zeros(w * m * 4), bench.zeros(w * m / 32 * 8));
+            let scale = 0.712_5_f32;
+            bench.run(
+                &func,
+                config,
+                &[
+                    Arg::Ptr(&xb),
+                    Arg::Ptr(&ub),
+                    Arg::Ptr(&pb),
+                    Arg::Ptr(&nb),
+                    Arg::Ptr(&codes),
+                    Arg::Ptr(&records),
+                    Arg::U32(w as u32),
+                    bits(EPS),
+                    bits(scale),
+                ],
+            );
+            let state: Vec<f32> = x
+                .chunks_exact(w)
+                .zip(u.chunks_exact(w))
+                .flat_map(|(x, u)| sandwich_reference(x, u, &gain, scaled.then_some(scale), EPS))
+                .collect();
+            let fed: Vec<f32> = match then {
+                SandwichThen::Norm => state
+                    .chunks_exact(w)
+                    .flat_map(|row| rms_norm_reference(row, &next_gain, EPS))
+                    .collect(),
+                SandwichThen::Plain => state.clone(),
+            };
+            let what = format!("bf16u sandwich {then:?} scaled {scaled} cols {columns:?} {w}x{m}");
+            let got_x = read_floats(&xb, w * m);
+            assert_eq!(
+                got_x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{what}: x"
+            );
+            assert_form(
+                &bench,
+                ActivationBlocks::Bf16,
+                &what,
+                (&codes, &records),
+                &fed,
+                m,
+                w,
+            );
+        }
+    }
+    // Head prep BF16: compare against gemma4_head_prep_f32 on identical BF16-rounded Q/K/V inputs
+    for head in [256_u32, 512_u32] {
+        for owning in [false, true] {
+            let (m, qh, kvh) = (3_usize, 4_usize, 2_usize);
+            let qv: Vec<f32> = draw
+                .values(m * qh * head as usize)
+                .into_iter()
+                .map(round_bf16)
+                .collect();
+            let kv: Vec<f32> = draw
+                .values(m * kvh * head as usize)
+                .into_iter()
+                .map(round_bf16)
+                .collect();
+            let vv: Vec<f32> = draw
+                .values(m * kvh * head as usize)
+                .into_iter()
+                .map(round_bf16)
+                .collect();
+            let qg = draw.gains(head as usize);
+            let kg = draw.gains(head as usize);
+            let ang = draw.values(m * head as usize);
+            let (_m1, f32_k) =
+                bench.load(gemma4_head_prep_f32(bench.target, head, owning).unwrap());
+            let (_m2, bf16_k) =
+                bench.load(gemma4_head_prep_bf16(bench.target, head, owning).unwrap());
+            let (q32, k32, v32) = (bench.floats(&qv), bench.floats(&kv), bench.floats(&vv));
+            let (q16, k16, v16) = (
+                bench.upload(&to_bf16_bytes(&qv)),
+                bench.upload(&to_bf16_bytes(&kv)),
+                bench.upload(&to_bf16_bytes(&vv)),
+            );
+            let (qgb, kgb, angb) = (bench.floats(&qg), bench.floats(&kg), bench.floats(&ang));
+            let pitch = kvh as u32 * head;
+            let pool_bytes = 2 * 16 * pitch as usize * 2;
+            let (qo_a, kp_a, vp_a) = (
+                bench.zeros(m * qh * head as usize * 2),
+                bench.zeros(pool_bytes),
+                bench.zeros(pool_bytes),
+            );
+            let (qo_b, kp_b, vp_b) = (
+                bench.zeros(m * qh * head as usize * 2),
+                bench.zeros(pool_bytes),
+                bench.zeros(pool_bytes),
+            );
+            let table = bench.upload(
+                &[0_u32, 1, 0, 1, 0, 1]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let pos = bench.upload(
+                &[0_u32, 5, 17]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let orig = bench.upload(
+                &[0_u32, 0, 0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let cfg =
+                head_prep_launch_config(m as u32, qh as u32, kvh as u32, owning, head).unwrap();
+            let run_hp = |func: &Function,
+                          q: &DeviceBuffer,
+                          k: &DeviceBuffer,
+                          v: &DeviceBuffer,
+                          qo: &DeviceBuffer,
+                          kp: &DeviceBuffer,
+                          vp: &DeviceBuffer| {
+                bench.run(
+                    func,
+                    cfg,
+                    &[
+                        Arg::Ptr(q),
+                        Arg::Ptr(k),
+                        Arg::Ptr(v),
+                        Arg::Ptr(&qgb),
+                        Arg::Ptr(&kgb),
+                        Arg::Ptr(&angb),
+                        Arg::Ptr(qo),
+                        Arg::Ptr(kp),
+                        Arg::Ptr(vp),
+                        Arg::Ptr(&table),
+                        Arg::Ptr(&pos),
+                        Arg::Ptr(&orig),
+                        Arg::U32(qh as u32),
+                        Arg::U32(kvh as u32),
+                        Arg::U32(pitch),
+                        Arg::U32(head),
+                        Arg::U32(pitch),
+                        Arg::U32(2),
+                        bits(EPS),
+                    ],
+                );
+            };
+            run_hp(&f32_k, &q32, &k32, &v32, &qo_a, &kp_a, &vp_a);
+            run_hp(&bf16_k, &q16, &k16, &v16, &qo_b, &kp_b, &vp_b);
+            assert_eq!(
+                read_bytes(&qo_b, m * qh * head as usize * 2),
+                read_bytes(&qo_a, m * qh * head as usize * 2),
+                "head_prep bf16 q h={head} owning={owning}"
+            );
+            if owning {
+                assert_eq!(
+                    read_bytes(&kp_b, pool_bytes),
+                    read_bytes(&kp_a, pool_bytes),
+                    "head_prep bf16 k h={head}"
+                );
+                assert_eq!(
+                    read_bytes(&vp_b, pool_bytes),
+                    read_bytes(&vp_a, pool_bytes),
+                    "head_prep bf16 v h={head}"
+                );
+            }
+        }
+    }
+    println!(
+        "BF16 norms, sandwiches (loop & reg) and head_prep (256/512): bit-identical to references"
+    );
 }
 
 /// **The tanh GeGLU answers its reference** (ignored: a card): the feed-forward's gate and up, and the per-layer gate

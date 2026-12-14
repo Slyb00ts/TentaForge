@@ -834,7 +834,13 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
     sealed: &NvidiaSealedModel<A>,
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
-    (kv_e4m3, one_budget, scratch_floor, weight_copy): (bool, bool, Option<usize>, u64),
+    (kv_e4m3, one_budget, scratch_floor, weight_copy, bf16_activations): (
+        bool,
+        bool,
+        Option<usize>,
+        u64,
+        bool,
+    ),
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<(
@@ -864,6 +870,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             (one_budget, scratch_floor),
             None,
             weight_copy,
+            bf16_activations,
         )
         .map(|cut| {
             (
@@ -1065,7 +1072,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
     kv_e4m3: bool,
-    (one_budget, scratch_floor, weight_copy): (bool, Option<usize>, u64),
+    (one_budget, scratch_floor, weight_copy, bf16_activations): (bool, Option<usize>, u64, bool),
     exchange_wire: Option<crate::tp::ExchangeWire>,
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
@@ -1077,7 +1084,13 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             sealed,
             limits,
             state_format,
-            (kv_e4m3, one_budget, scratch_floor, weight_copy),
+            (
+                kv_e4m3,
+                one_budget,
+                scratch_floor,
+                weight_copy,
+                bf16_activations,
+            ),
             activation,
             attention,
         )?;

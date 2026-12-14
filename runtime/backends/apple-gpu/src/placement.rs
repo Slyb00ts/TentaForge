@@ -1486,13 +1486,14 @@ pub(crate) const fn pass_rows(chunk: u64) -> u64 {
 pub(crate) fn hybrid_verify_buffers(
     widths: &HybridWidths,
     recurrent_layers: u64,
+    state_f32: bool,
 ) -> Option<Vec<u64>> {
     let rows = |elements: usize| {
         u64::try_from(VERIFY_MAX_ROWS.checked_mul(elements)?)
             .ok()?
             .checked_mul(4)
     };
-    let mut buffers = hybrid_seat_state_buffers(widths, recurrent_layers, false)?;
+    let mut buffers = hybrid_seat_state_buffers(widths, recurrent_layers, state_f32)?;
     for _ in 0..recurrent_layers {
         buffers.extend([
             rows(widths.channels())?,
@@ -1505,18 +1506,69 @@ pub(crate) fn hybrid_verify_buffers(
 
 /// **The records one seat takes from the one byte budget `P` on the hybrid engine, as the engine cuts them** (the host's floor
 /// of one budget reads them, the coordinator's ruling of 2026-11-21: a backend's own figure in place of the host's f32
-/// estimate, which priced the 27B's 226 MB at 379 MB): the seat's state (in half where the kernels keep it so) and window,
-/// then where the model `verifies` its checkpoint and replay rows ([`hybrid_verify_buffers`]), each buffer in bytes before the
+/// estimate, which priced the 27B's 226 MB at 379 MB): the seat's state (in half where the kernels keep it so, in `f32`
+/// under `state_f32`, the Stream program's bf16 road, ADR-0050 amendment of 2026-12-13) and window, and on a routed-stream
+/// shape the Stream program's own recurrent places (each sparse-attention layer's ring and the n-gram history,
+/// [`stream_seat_places`]); then where the model `verifies` its checkpoint (a copy of that whole set) and replay rows
+/// ([`hybrid_verify_buffers`], and the Stream program's index and n-gram rows), each buffer in bytes before the
 /// allocator's rounding. `None` for a shape without a recurrence.
 #[must_use]
-pub fn one_budget_seat_record_buffers(shape: &ModelShapeRepr, verifies: bool) -> Option<Vec<u64>> {
+pub fn one_budget_seat_record_buffers(
+    shape: &ModelShapeRepr,
+    verifies: bool,
+    state_f32: bool,
+) -> Option<Vec<u64>> {
     let (widths, attention_layers) = hybrid_widths_of(shape)?;
     let recurrent_layers = shape.layers.checked_sub(attention_layers)?;
-    let mut buffers = hybrid_seat_state_buffers(&widths, recurrent_layers, false)?;
+    let (places, replay) = stream_seat_places(shape, attention_layers)?;
+    let mut buffers = hybrid_seat_state_buffers(&widths, recurrent_layers, state_f32)?;
+    buffers.extend(places.iter().copied());
     if verifies {
-        buffers.extend(hybrid_verify_buffers(&widths, recurrent_layers)?);
+        buffers.extend(hybrid_verify_buffers(&widths, recurrent_layers, state_f32)?);
+        buffers.extend(places);
+        buffers.extend(replay);
     }
     Some(buffers)
+}
+
+/// **A routed-stream seat's own recurrent places and replay rows** (the Metal Stream program, `crate::hybrid::stream`), each
+/// buffer in bytes: the places, each sparse-attention layer's ring of its open indexer block's raw keys (`index_block`
+/// keys of `index_head_dim` `f32` values) and the n-gram convolution's history (`(table_conv_kernel - 1) ·
+/// table_conv_dilation` stream rows of `branches · hidden` `f32` values), which the engine cuts in a seat's state record
+/// and copies into its checkpoint; and the replay rows of a verify call of [`VERIFY_MAX_ROWS`] rows, each attention layer's
+/// projected index row (`(index_heads + 1) · index_head_dim` values) and the n-gram layer's normed stream row. Both empty
+/// for a shape without a stream.
+fn stream_seat_places(
+    shape: &ModelShapeRepr,
+    attention_layers: u64,
+) -> Option<(Vec<u64>, Vec<u64>)> {
+    let stream = &shape.stream;
+    if stream.stream_present == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let layers = usize::try_from(attention_layers).ok()?;
+    let rows = u64::try_from(VERIFY_MAX_ROWS).ok()?;
+    let stream_row = stream.branches.checked_mul(shape.hidden)?.checked_mul(4)?;
+    let ring = stream
+        .index_block
+        .checked_mul(stream.index_head_dim)?
+        .checked_mul(4)?;
+    let history = stream
+        .table_conv_kernel
+        .checked_sub(1)?
+        .checked_mul(stream.table_conv_dilation)?
+        .checked_mul(stream_row)?;
+    let projected = stream
+        .index_heads
+        .checked_add(1)?
+        .checked_mul(stream.index_head_dim)?
+        .checked_mul(4)?
+        .checked_mul(rows)?;
+    let mut places = vec![ring; layers];
+    places.push(history);
+    let mut replay = vec![projected; layers];
+    replay.push(stream_row.checked_mul(rows)?);
+    Some((places, replay))
 }
 
 /// **Every buffer the hybrid engine allocates for `seats` seats of `positions` positions and passes
@@ -1717,7 +1769,7 @@ pub fn post_norm_working_set(
     };
     let mut priced = tenta_pool_runtime::price(
         &parts,
-        tenta_pool_runtime::Pricing::charge(&ApplePricing { page }),
+        tenta_pool_runtime::Pricing::charge(&ApplePricing::at_page(page)),
     )?;
     priced.bytes = buffers
         .iter()
@@ -1906,7 +1958,7 @@ fn working_set_and_parts_of(
     };
     let mut priced = tenta_pool_runtime::price(
         &parts,
-        tenta_pool_runtime::Pricing::charge(&ApplePricing { page }),
+        tenta_pool_runtime::Pricing::charge(&ApplePricing::at_page(page)),
     )?;
     // **`bytes` is what the buffers hold, unrounded** (the shared model's is each part page-aligned, which with no
     // granule past the page is `budgeted` itself, and the host would then charge `bytes` and a granule an allocation
@@ -1943,7 +1995,8 @@ fn working_set_and_parts_of(
         // **Every seat that verifies keeps a checkpoint of its own** (`hybrid_verify_buffers`), the
         // first included, priced as a slope a seat as AMD prices its verify shadows: the bytes are
         // held from a seat's first verify until it is retired.
-        let verify = hybrid_verify_buffers(widths, recurrent_layers).ok_or_else(past_sixty_four)?;
+        let verify =
+            hybrid_verify_buffers(widths, recurrent_layers, false).ok_or_else(past_sixty_four)?;
         let slope = |total: u64, a_seat: u64, a_verify: u64| {
             a_seat
                 .checked_mul(seats.saturating_sub(1))
@@ -1972,9 +2025,21 @@ fn working_set_and_parts_of(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplePricing {
     pub page: u64,
+    /// **Whether a Stream program's recurrent state is `f32`** (the bf16 activation road the load's plan asks,
+    /// `LoadPrecision::stream_state_f32`): its seats' records priced at that width. No other engine reads it.
+    pub stream_state_f32: bool,
 }
 
 impl ApplePricing {
+    /// **The pricing at `page`** of every engine's half recurrent state.
+    #[must_use]
+    pub const fn at_page(page: u64) -> Self {
+        Self {
+            page,
+            stream_state_f32: false,
+        }
+    }
+
     /// **A seat's records of `P` as the host charges them** (`tenta_pool_runtime::Pricing::seat_records`): the state set,
     /// and with `verifies` its checkpoint and replay rows; `None` for a model without a recurrence.
     #[must_use]
@@ -2044,7 +2109,9 @@ impl tenta_pool_runtime::Pricing for ApplePricing {
     fn seat_records(&self, shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::SeatRecords> {
         let page = self.page.max(1);
         let charged = |verifies: bool| {
-            one_budget_seat_record_buffers(shape, verifies).map(|buffers| {
+            // the state's width the load resolved: `f32` on a Stream program's bf16 road, else as the kernels keep it
+            let state_f32 = self.stream_state_f32 && shape.stream.stream_present != 0;
+            one_budget_seat_record_buffers(shape, verifies, state_f32).map(|buffers| {
                 buffers.iter().fold(0_u64, |sum, bytes| {
                     sum.saturating_add(bytes.div_ceil(page).saturating_mul(page))
                 })
@@ -2100,7 +2167,7 @@ mod seat_record_tests {
     fn the_shared_pricing_answers_the_working_set_and_the_seat_records() {
         use tenta_pool_runtime::Pricing as _;
         let shape = qwen38_27b();
-        let pricing = ApplePricing { page: 16_384 };
+        let pricing = ApplePricing::at_page(16_384);
         let query = AppleQuery {
             mode: PoolMode::OneBudget,
             seats: 128,
@@ -2125,7 +2192,7 @@ mod seat_record_tests {
         );
         assert!(priced.bytes < priced.budgeted, "{priced:?}");
         let summed = |verifies: bool| {
-            one_budget_seat_record_buffers(&shape, verifies)
+            one_budget_seat_record_buffers(&shape, verifies, false)
                 .expect("buffers")
                 .iter()
                 .map(|bytes| bytes.div_ceil(16_384) * 16_384)
@@ -2148,7 +2215,7 @@ mod seat_record_tests {
     fn a_seats_records_are_the_engines_buffers() {
         let shape = qwen38_27b();
         let sum = |verifies| -> u64 {
-            one_budget_seat_record_buffers(&shape, verifies)
+            one_budget_seat_record_buffers(&shape, verifies, false)
                 .expect("a hybrid shape")
                 .iter()
                 .sum()
@@ -2159,7 +2226,7 @@ mod seat_record_tests {
             recurrence_present: 0,
             ..shape
         };
-        assert_eq!(one_budget_seat_record_buffers(&dense, true), None);
+        assert_eq!(one_budget_seat_record_buffers(&dense, true, false), None);
     }
 }
 

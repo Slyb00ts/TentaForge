@@ -265,6 +265,117 @@ fn qwen4_35b_a3b_s_seat_page_and_position_are_its_shapes() {
     admit_figures(&f).expect("the kernels hold it");
 }
 
+/// **The smallest pool's seat records are Qwen4-35B-A3B's own at the state width the load resolved** (the host's floor of
+/// one budget, `ApplePricing::seat_records`): a state record is the engine's every recurrent place in whole pages (each
+/// Gated DeltaNet layer's state and window, the n-gram history, each ring), and the checkpoint a copy of that set beside
+/// the replay rows; on the bf16 road (`f32` state) each record is 30 MiB larger, a layer's half state of 1 MiB doubled.
+///
+/// **Mutation caught.** The pricing kept at the half state under the bf16 road (the f32 figure is the half one), or the
+/// Stream program's history and rings left out (the record is not the engine's page).
+#[test]
+fn the_smallest_pools_seat_records_are_the_stream_programs_at_its_state_width() {
+    use tenta_pool_runtime::Pricing as _;
+    let shape = qwen4_35b_a3b_shape();
+    let f = StreamFigures::of(&shape).expect("the figures");
+    let repr = crate::placement::shape_repr(&shape);
+    let page = 16_384_u64;
+    let paged = |buffers: &[u64]| -> u64 { buffers.iter().map(|b| b.div_ceil(page) * page).sum() };
+    let records = |state_f32: bool| {
+        crate::placement::ApplePricing {
+            page,
+            stream_state_f32: state_f32,
+        }
+        .seat_records(&repr)
+        .expect("a recurrent shape")
+    };
+    for state_f32 in [false, true] {
+        let seat = stream_seat_bytes(&f, state_f32).expect("the page");
+        let attention = f.attention_layers();
+        let mut places = seat.recurrent.clone();
+        places.push(seat.history);
+        places.extend(std::iter::repeat_n(
+            seat.rings / attention as u64,
+            attention,
+        ));
+        let priced = records(state_f32);
+        assert_eq!(
+            priced.of(false),
+            paged(&places),
+            "the engine's page, f32 {state_f32}"
+        );
+        assert!(
+            priced.verify > priced.of(false),
+            "a checkpoint and its replay rows"
+        );
+    }
+    let (half, wide) = (records(false), records(true));
+    let grown = 30 * 32 * 128 * 128 * 2;
+    assert_eq!(grown, 30 << 20);
+    assert_eq!(wide.of(false) - half.of(false), grown, "a state record");
+    assert_eq!(wide.verify - half.verify, grown, "a checkpoint");
+    // no other engine reads the width
+    let hybrid = tenta_device::plugin::repr::ModelShapeRepr {
+        stream: tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        ..repr
+    };
+    let of = |state_f32: bool| {
+        crate::placement::ApplePricing {
+            page,
+            stream_state_f32: state_f32,
+        }
+        .seat_records(&hybrid)
+        .expect("a recurrent shape")
+    };
+    assert_eq!(of(true), of(false));
+}
+
+/// **The bf16 road and its `f32` state are decided by the metadata at the load** (`LoadPrecision::decide_stream_road`,
+/// `crate::hybrid::stream::bf16_road_serves`): a llama.cpp image (`Q8_0` products, a `Q4_K` embedding) does not run the
+/// road, so a preferred `BF16` entry is answered `NATIVE`, not computed, and the state stays half, and a required one
+/// is refused by name and poisons the load, before anything is reserved.
+///
+/// **Mutation caught.** The load keeping the state `f32` for a model the road declines, or a required entry run as the
+/// exact road.
+#[test]
+fn a_model_the_bf16_road_does_not_run_keeps_the_half_state() {
+    use tenta_core_types::encoding_code::PLAN_BF16;
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let image = small_image(StreamForm::LlamaCpp);
+    let program = stream_program_plan(&image.metadata).expect("the plan");
+    assert!(!program.bf16_road_serves());
+    let shape = image_snapshot(&image).shape;
+    let asked = |requirement: u32| {
+        crate::precision::resolve_plan_of(
+            &[Role::request(
+                role::PROMPT_ACTIVATION,
+                requirement,
+                PLAN_BF16,
+                [0; 4],
+            )],
+            Some(&shape),
+            Some(STREAM_SCHEDULE_CLASS),
+        )
+        .expect("asked on the Stream program")
+    };
+    let mut load: ModelLoad<Vec<u8>> = begun_under(&image, Some(asked(Role::PREFERRED)));
+    assert!(
+        load.precision().stream_state_f32(),
+        "asked, before the metadata"
+    );
+    load.program_due().expect("the plan").expect("due");
+    let precision = load.precision();
+    assert!(!precision.prompt_bf16 && !precision.stream_state_f32());
+    let answer = precision.answers[0];
+    assert_eq!(
+        (answer.encoding, answer.reason),
+        (Role::NATIVE, Role::REASON_NOT_COMPUTED)
+    );
+    let mut load: ModelLoad<Vec<u8>> = begun_under(&image, Some(asked(Role::REQUIRED)));
+    let refusal = load.program_due().expect_err("required").to_string();
+    assert!(refusal.contains("bf16 activation road"), "{refusal}");
+    assert!(load.poisoned());
+}
+
 /// **What the program does not read is refused by name**: an MLX affine record in a llama.cpp file (the shared list
 /// keeps none in that form), another schedule class, an attention head past the Metal attention, an indexer block that
 /// does not divide the pool's.
@@ -825,6 +936,14 @@ fn image_snapshot(image: &Image) -> ModelSnapshotRepr {
 /// **A load of `image` over buffers of type `A`**, begun over its class-5 manifest (every source's leaves its bytes'),
 /// its metadata and constants written: nothing is held yet.
 fn begun<A: tenta_pool_runtime::weights::ArenaBuffer>(image: &Image) -> ModelLoad<A> {
+    begun_under(image, None)
+}
+
+/// [`begun`] under a compute-precision plan, set before the first write as the executor sets it.
+fn begun_under<A: tenta_pool_runtime::weights::ArenaBuffer>(
+    image: &Image,
+    precision: Option<crate::precision::LoadPrecision>,
+) -> ModelLoad<A> {
     let leaves = image
         .bytes
         .iter()
@@ -868,6 +987,9 @@ fn begun<A: tenta_pool_runtime::weights::ArenaBuffer>(image: &Image) -> ModelLoa
         None,
     );
     assert!(load.is_program());
+    if let Some(precision) = precision {
+        load.set_precision(precision).expect("the plan");
+    }
     let flat =
         |bytes: &[u8]| ContentHashRepr::of(&chunk_hash(bytes).expect("a hash")).expect("a repr");
     load.write_chunk(

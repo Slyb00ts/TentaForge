@@ -843,6 +843,32 @@ pub(crate) fn activations_of(
     manifest: &ExecutionManifest,
     profile: &ResidentProfile,
 ) -> crate::plugin::precision::ActivationChoice {
+    if profile.name == NVIDIA_GEMMA4_PROFILE {
+        let bf16 = BF16_RESIDENT;
+        let has_nvfp4 = manifest
+            .tensors
+            .iter()
+            .any(|t| t.span == WEIGHTS_SPAN_ORDINAL && t.encoding == NVFP4_RESIDENT);
+        let bf16_word_table = manifest
+            .tensors
+            .iter()
+            .any(|t| t.name == "token_embd.weight" && t.encoding == bf16);
+        let bf16_attention = manifest
+            .tensors
+            .iter()
+            .filter(|t| {
+                t.span == WEIGHTS_SPAN_ORDINAL
+                    && (t.name.ends_with(".attn_q.weight")
+                        || t.name.ends_with(".attn_k.weight")
+                        || t.name.ends_with(".attn_v.weight")
+                        || t.name.ends_with(".attn_output.weight"))
+            })
+            .all(|t| t.encoding == bf16);
+        if has_nvfp4 && bf16_word_table && bf16_attention {
+            return crate::plugin::precision::ActivationChoice::Gemma4Nvfp4;
+        }
+        return crate::plugin::precision::ActivationChoice::Fixed;
+    }
     if !ENCODER_PROFILE_NAMES.contains(&profile.name) {
         return crate::plugin::precision::ActivationChoice::Fixed;
     }

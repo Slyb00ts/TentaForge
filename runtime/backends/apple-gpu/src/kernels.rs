@@ -256,6 +256,58 @@ pub const CHAIN_SOURCE_GIVEN: u32 = u32::MAX;
 
 pub(crate) const PICK_THREADS: usize = 1024;
 
+/// **Whether the matrix-unit prompt product reads `format` at `columns`**, the device's units aside
+/// ([`KernelSet::mpp_gemm_serves`] on a set that compiled them): a K-quant, a Q8 or affine step, a BF16/FP4 resident or a
+/// file's `Q4_0` or `F16` plane, its width whole K chunks (256 columns; an affine step's 128).
+#[must_use]
+pub(crate) const fn mpp_format_serves(format: BlockFormat, columns: u32) -> bool {
+    match format {
+        BlockFormat::Q4K
+        | BlockFormat::Q5K
+        | BlockFormat::Q6K
+        | BlockFormat::Q8Step
+        | BlockFormat::Bf16
+        | BlockFormat::Mxfp4
+        | BlockFormat::Nvfp4
+        | BlockFormat::Q40
+        | BlockFormat::F16 => columns.is_multiple_of(256),
+        // A 128-wide step is the K chunk.
+        BlockFormat::Affine(_) => columns.is_multiple_of(128),
+        _ => false,
+    }
+}
+
+/// **The fold's own conditions on a read** at a product split of `split` (the product's rows the read's
+/// `branches · hidden`, four branches of whole 16-column tiles, an affine matrix whose split is not one accumulator).
+#[must_use]
+pub(crate) fn mix_read_folds_at(
+    shape: GemmShape,
+    read: crate::stream_shape::StreamReadShape,
+    split: usize,
+) -> bool {
+    let matrix = shape.matrix();
+    matches!(matrix.format(), BlockFormat::Affine(_))
+        && split != 1
+        && read.branches() == 4
+        && read.hidden().is_multiple_of(16)
+        && matrix.rows() as usize == read.branches() * read.hidden()
+        && shape.tokens() as usize == read.rows()
+}
+
+/// **Whether the bf16 road's folded `up` product serves `shape` and `read` on any device with matrix units**
+/// ([`KernelSet::mix_read_product_serves_bf16`] at the matrix's own split, [`product_split`]): the metadata's half of
+/// the rule, which the load decides the road and its `f32` recurrent state by
+/// (`crate::hybrid::stream::bf16_road_serves`).
+#[must_use]
+pub(crate) fn bf16_mix_read_serves(
+    shape: GemmShape,
+    read: crate::stream_shape::StreamReadShape,
+) -> bool {
+    shape.tokens() >= 1
+        && mpp_format_serves(shape.matrix().format(), shape.matrix().columns())
+        && mix_read_folds_at(shape, read, product_split(shape.matrix()))
+}
+
 /// `SAMPLE_THREADS` in the source: the one threadgroup width of a sampled row. The definition's draw order has
 /// `SAMPLED_DRAW_LANES` (256) lanes; a lane's weight is the sum of its four threads'.
 pub(crate) const SAMPLE_THREADS: usize = 1024;
@@ -5662,22 +5714,7 @@ impl KernelSet {
     /// K chunks.
     #[must_use]
     pub fn mpp_gemm_serves(&self, format: BlockFormat, tokens: u32, columns: u32) -> bool {
-        self.mpp.is_some()
-            && match format {
-                BlockFormat::Q4K
-                | BlockFormat::Q5K
-                | BlockFormat::Q6K
-                | BlockFormat::Q8Step
-                | BlockFormat::Bf16
-                | BlockFormat::Mxfp4
-                | BlockFormat::Nvfp4
-                | BlockFormat::Q40
-                | BlockFormat::F16 => columns.is_multiple_of(256),
-                // A 128-wide step is the K chunk.
-                BlockFormat::Affine(_) => columns.is_multiple_of(128),
-                _ => false,
-            }
-            && tokens >= MPP_MIN_TOKENS
+        self.mpp.is_some() && mpp_format_serves(format, columns) && tokens >= MPP_MIN_TOKENS
     }
 
     /// Whether a whole-input encoder product of any size above one row runs on the matrix units
@@ -6473,15 +6510,9 @@ impl KernelSet {
         tokens >= 1 && self.mpp_gemm_serves(format, tokens.max(MPP_MIN_TOKENS), columns)
     }
 
-    /// The fold's own conditions on the read (the product's rows the read's `branches · hidden`, four branches).
+    /// The fold's own conditions on the read ([`mix_read_folds_at`] at this set's split of the matrix).
     fn mix_read_folds(&self, shape: GemmShape, read: crate::stream_shape::StreamReadShape) -> bool {
-        let matrix = shape.matrix();
-        matches!(matrix.format(), BlockFormat::Affine(_))
-            && self.product_split_of(matrix) != 1
-            && read.branches() == 4
-            && read.hidden().is_multiple_of(16)
-            && matrix.rows() as usize == read.branches() * read.hidden()
-            && shape.tokens() as usize == read.rows()
+        mix_read_folds_at(shape, read, self.product_split_of(shape.matrix()))
     }
 
     /// Copies `source` into `cache` at the shape's rows.
