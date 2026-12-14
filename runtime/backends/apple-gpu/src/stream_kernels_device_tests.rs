@@ -5280,10 +5280,12 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
         None => return,
     };
     let stream = compile(&opened);
-    if !stream.seats_bind() {
-        eprintln!("\n!!!!!! SKIPPED, NOT PASSED: this device binds no table of places\n");
-        return;
-    }
+    // the batched path must run here: every device the backend opens has Metal 3's device addresses (the M-class
+    // floor), so a probe that answers none is a fault, never a skip (a failed probe allocation already failed the compile)
+    assert!(
+        stream.seats_bind(),
+        "the seats forms' probe answered no device address on a device with Metal 3"
+    );
     let mut numbers = Numbers(0x5eed_5ea7);
     let (pool, kv, entries) = (16_usize, 512_usize, 16_usize);
     let theta = 1.0e7_f32;
@@ -5624,5 +5626,148 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
                 );
             }
         }
+    }
+}
+
+/// **A lone decode row's attention prep in one launch is its launches' words** (`stream_attn_prep_one_row_f32`): the
+/// query heads' norm (their input every two head widths) and rotation, the key heads' norm and rotation, and the keys'
+/// and values' append to the half cache, against `rms_norm_f32`, `rotary_f32` (split pairs) and `kv_append_paged_f16`
+/// one after another, bit for bit: the query, the normed keys and both caches, at Qwen4-35B-A3B's heads (16 query and 2
+/// key heads of 256, 64 turned values) and at other widths, a position inside a block and one at a block's first slot.
+///
+/// **Mutation.** Turn the pairs before the norm's weight, or append the keys before their turn: a word moves and this
+/// fails.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn a_lone_rows_attention_prep_in_one_launch_is_its_launches_words() {
+    use crate::device::MetalView;
+    use crate::shape::{KvPaging, KvPlane, PagedAppendShape, RotaryPairing, RotaryShape};
+    let Some(opened) = open() else {
+        return;
+    };
+    let stream = compile(&opened);
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x0a77_e9e9);
+    let epsilon = 1e-6_f32;
+    for (heads, kv_heads, width, turned, position) in [
+        (16_u32, 2_u32, 256_u32, 64_u32, 1_033_u32),
+        (16, 2, 256, 64, 1_024),
+        (4, 1, 128, 128, 77),
+        (8, 4, 512, 32, 5),
+    ] {
+        let (h, kv, d) = (heads as usize, kv_heads as usize, width as usize);
+        let pairs = turned / 2;
+        let (pool, blocks) = (16_u32, 128_u32);
+        let paging = KvPaging::new(kv_heads * width, pool, blocks).expect("a paging");
+        assert!(
+            stream.attn_prep_serves((heads, kv_heads, width, pairs), paging),
+            "{heads}/{kv_heads}/{width}: the prep in one launch serves"
+        );
+        let entries = (position / pool + 1) as usize;
+        let table: Vec<u32> = (0..entries)
+            .map(|e| ((e * 37 + 11) % blocks as usize) as u32)
+            .collect();
+        let table = upload(device, &crate::stream_shape::words(&table));
+        let projection = upload(device, &bytes(&numbers.values(2 * h * d, 3.0)));
+        let key = upload(device, &bytes(&numbers.values(kv * d, 3.0)));
+        let value = upload(device, &bytes(&numbers.values(kv * d, 3.0)));
+        let weight = |numbers: &mut Numbers| {
+            let w: Vec<f32> = numbers.values(d, 0.3).iter().map(|w| 1.0 + w).collect();
+            upload(device, &bytes(&w))
+        };
+        let (query_weight, key_weight) = (weight(&mut numbers), weight(&mut numbers));
+        let angles: Vec<f32> = (0..pairs as usize)
+            .flat_map(|p| {
+                let a = 0.37 * p as f32 + position as f32 * 0.011;
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        let rotary = upload(device, &bytes(&angles));
+        // the launches one after another
+        let query_norm = RmsNormShape::new(heads, width, epsilon)
+            .expect("a norm")
+            .with_input_stride(2 * width)
+            .expect("a stride");
+        let key_norm = RmsNormShape::new(kv_heads, width, epsilon).expect("a norm");
+        let turn = |heads| {
+            RotaryShape::new(1, heads, width, turned, RotaryPairing::Split).expect("a turn")
+        };
+        let (mut query_apart, mut key_apart) =
+            (zeroed(device, h * d * 4), zeroed(device, kv * d * 4));
+        let (mut keys_apart, mut values_apart) = (
+            zeroed(device, paging.key_cache_bytes()),
+            zeroed(device, paging.value_cache_bytes()),
+        );
+        device
+            .run(&[kernels
+                .rms_norm_f32(query_norm, &projection, &query_weight, &mut query_apart)
+                .expect("the query's norm")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .rms_norm_f32(key_norm, &key, &key_weight, &mut key_apart)
+                .expect("the key's norm")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .rotary_f32(turn(heads), &mut query_apart, &rotary)
+                .expect("the query's turn")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .rotary_f32(turn(kv_heads), &mut key_apart, &rotary)
+                .expect("the key's turn")])
+            .expect("ran");
+        let append = PagedAppendShape::new(paging, position, 1).expect("an append");
+        device
+            .run(&[kernels
+                .kv_append_paged(append, KvPlane::Key, &key_apart, &table, &mut keys_apart)
+                .expect("the keys' append")])
+            .expect("ran");
+        device
+            .run(&[kernels
+                .kv_append_paged(append, KvPlane::Value, &value, &table, &mut values_apart)
+                .expect("the values' append")])
+            .expect("ran");
+        // the one launch
+        let (mut query_one, mut key_one) = (zeroed(device, h * d * 4), zeroed(device, kv * d * 4));
+        let (mut keys_one, mut values_one) = (
+            zeroed(device, paging.key_cache_bytes()),
+            zeroed(device, paging.value_cache_bytes()),
+        );
+        device
+            .run(&[stream
+                .attn_prep_one_row(
+                    (heads, kv_heads, width, pairs, epsilon),
+                    paging,
+                    position,
+                    (&projection, &key, &value),
+                    (&query_weight, &key_weight, &rotary),
+                    (&mut query_one, &mut key_one),
+                    MetalView::new(&table, 0, entries * 4).expect("the table"),
+                    (&mut keys_one, &mut values_one),
+                )
+                .expect("the prep in one launch")])
+            .expect("ran");
+        let what =
+            format!("{heads}/{kv_heads} heads of {width}, {turned} turned, position {position}");
+        assert_eq!(
+            words(&query_one, h * d),
+            words(&query_apart, h * d),
+            "{what}: the query"
+        );
+        assert_eq!(
+            words(&key_one, kv * d),
+            words(&key_apart, kv * d),
+            "{what}: the normed keys"
+        );
+        assert!(
+            keys_one.as_bytes() == keys_apart.as_bytes(),
+            "{what}: the key cache"
+        );
+        assert!(
+            values_one.as_bytes() == values_apart.as_bytes(),
+            "{what}: the value cache"
+        );
     }
 }

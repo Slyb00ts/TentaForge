@@ -2157,6 +2157,9 @@ struct ReadUpParams {
 constant uint READ_BRANCH_ROWS = 8;
 constant uint READ_BRANCH_COLUMNS = 8;
 constant uint READ_BRANCH_MOST_HIDDEN = 4096;
+// The chunks of eight a pass of `stream_read_up_by_branch_affine` takes: its terms' array is that wide, so the array
+// stays a few KiB whatever the rank (one sized for the most rank held a core to one threadgroup).
+constant uint READ_UP_PASS_CHUNKS = 32;
 
 // The eight codes of the chunk at `at` (its BITS bytes, code j at bits `j · BITS` of their little-endian word).
 template <uint BITS>
@@ -2238,7 +2241,6 @@ kernel void stream_read_down_by_branch_affine_t(device const float *stream [[buf
     #pragma clang fp contract(off)
     threadgroup float sums[STREAM_NORM_THREADS / 32];
     threadgroup float normed[READ_BRANCH_MOST_HIDDEN];
-    threadgroup float chunk_sums[READ_BRANCH_MOST_HIDDEN / 8];
     const uint hidden = min(params.hidden, READ_BRANCH_MOST_HIDDEN);
     const uint b = tile.y;
     const bool write = params.write != 0;
@@ -2269,21 +2271,18 @@ kernel void stream_read_down_by_branch_affine_t(device const float *stream [[buf
         normed[i] = (normed[i] * inverse) * gain[ulong(b) * hidden + i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // each chunk's `xs` made by the lane that takes the chunk (from +0 over its eight values)
     const uint chunks = hidden / 8;
-    for (uint c = tid; c < chunks; c += STREAM_NORM_THREADS) {
-        float xs = 0.0f;
-        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
-            xs += normed[8 * c + j];
-        }
-        chunk_sums[c] = xs;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tile.x * READ_BRANCH_ROWS + simd_group;
     if (row < params.rows) {
         float sum = 0.0f;
         for (uint c = lane; c < chunks; c += 32) {
+            float xs = 0.0f;
+            _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+                xs += normed[8 * c + j];
+            }
             sum += branch_chunk_term<BITS, GROUP>(plane, row, b * hidden + 8 * c, params.steps, params.header,
-                                                  normed + 8 * c, chunk_sums[c]);
+                                                  normed + 8 * c, xs);
         }
         sum += simd_shuffle_xor(sum, ushort(16));
         sum += simd_shuffle_xor(sum, ushort(8));
@@ -2313,11 +2312,10 @@ kernel void stream_read_up_by_branch_affine_t(device float *stream [[buffer(0)]]
                                               uint tile [[threadgroup_position_in_grid]],
                                               uint tid [[thread_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
-    constexpr uint MOST_CHUNKS = READ_MOST_RANK / 8;
     constexpr uint MOST_OUTPUTS = READ_MOST_BRANCHES * READ_BRANCH_COLUMNS;
     threadgroup float low[READ_MOST_RANK];
-    threadgroup float low_sums[MOST_CHUNKS];
-    threadgroup float terms[MOST_OUTPUTS][MOST_CHUNKS + 1];
+    threadgroup float low_sums[READ_MOST_RANK / 8];
+    threadgroup float terms[MOST_OUTPUTS][READ_UP_PASS_CHUNKS + 1];
     threadgroup float up[MOST_OUTPUTS];
     const uint hidden = params.hidden;
     const uint branches = min(params.branches, READ_MOST_BRANCHES);
@@ -2340,27 +2338,36 @@ kernel void stream_read_up_by_branch_affine_t(device float *stream [[buffer(0)]]
     const uint chunks = rank / 8;
     for (uint c = tid; c < chunks; c += STREAM_NORM_THREADS) {
         float xs = 0.0f;
-        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
-            xs += low[8 * c + j];
+        _Pragma("unroll") for (uint i = 0; i < 8; ++i) {
+            xs += low[8 * c + i];
         }
         low_sums[c] = xs;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // output j: branch `j / 8`, column `8 · tile + j % 8`
+    // output j: branch `j / 8`, column `8 · tile + j % 8`. The chunks are taken `READ_UP_PASS_CHUNKS` at a time (the
+    // terms' array a pass's, small enough that several threadgroups share a core): thread j < outputs keeps its sum
+    // across the passes, so each output is still its chunks' terms added one after another from +0 in increasing order.
     const uint outputs = branches * READ_BRANCH_COLUMNS;
-    for (uint unit = tid; unit < outputs * chunks; unit += STREAM_NORM_THREADS) {
-        const uint j = unit / chunks;
-        const uint c = unit % chunks;
-        const uint row = (j / READ_BRANCH_COLUMNS) * hidden + tile * READ_BRANCH_COLUMNS + j % READ_BRANCH_COLUMNS;
-        terms[j][c] = branch_chunk_term<BITS, GROUP>(plane, row, 8 * c, params.steps, params.header, low + 8 * c,
-                                                     low_sums[c]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < outputs) {
-        float acc = 0.0f;
-        for (uint c = 0; c < chunks; ++c) {
-            acc += terms[tid][c];
+    float acc = 0.0f;
+    for (uint base = 0; base < chunks; base += READ_UP_PASS_CHUNKS) {
+        const uint here = min(READ_UP_PASS_CHUNKS, chunks - base);
+        for (uint unit = tid; unit < outputs * here; unit += STREAM_NORM_THREADS) {
+            const uint j = unit / here;
+            const uint c = base + unit % here;
+            const uint row =
+                (j / READ_BRANCH_COLUMNS) * hidden + tile * READ_BRANCH_COLUMNS + j % READ_BRANCH_COLUMNS;
+            terms[j][c - base] = branch_chunk_term<BITS, GROUP>(plane, row, 8 * c, params.steps, params.header,
+                                                                low + 8 * c, low_sums[c]);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < outputs) {
+            for (uint c = 0; c < here; ++c) {
+                acc += terms[tid][c];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < outputs) {
         up[tid] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3832,4 +3839,104 @@ kernel void stream_ngram_keep_f32(device const float *normed [[buffer(0)]],
     }
     history[ulong(r.record) * params.history_stride + ulong(r.position % params.history_rows) * params.width + c] =
         normed[index];
+}
+
+// ---------------------------------------------------------------------------------------------
+// **A lone decode row's attention prep in one launch** (`lone-decode-row`, role 23): the query heads' norm and rotation,
+// the key heads' norm and rotation, and the keys' and values' append to the half cache, the words of `rms_norm_f32`
+// (the query's input every `2 · head_dim` values), `rotary_f32` (split pairs) and `kv_append_paged_f16` over one row.
+// Threadgroup h < heads a query head, then a key head each (its value head's append beside it); RMS_NORM_THREADS
+// threads, as `rms_norm_f32` runs, so a head's sum of squares meets in the same tree. The expressions are those
+// kernels' own (the library's contraction rule takes them alike).
+// ---------------------------------------------------------------------------------------------
+constant uint ATTN_PREP_THREADS = 256;
+constant uint ATTN_PREP_MOST_WIDTH = 512;
+
+struct AttnPrepParams {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint pairs;
+    float epsilon;
+    uint position;
+    uint block_positions;
+};
+
+kernel void stream_attn_prep_one_row_f32(device const float *projection [[buffer(0)]],
+                                         device const float *key [[buffer(1)]],
+                                         device const float *value [[buffer(2)]],
+                                         device const float *query_weight [[buffer(3)]],
+                                         device const float *key_weight [[buffer(4)]],
+                                         device const float *table [[buffer(5)]],
+                                         device float *query [[buffer(6)]],
+                                         device float *key_normed [[buffer(7)]],
+                                         device const uint *block_table [[buffer(8)]],
+                                         device half *key_cache [[buffer(9)]],
+                                         device half *value_cache [[buffer(10)]],
+                                         constant AttnPrepParams &params [[buffer(11)]],
+                                         uint head [[threadgroup_position_in_grid]],
+                                         uint thread_index [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint simd_group [[simdgroup_index_in_threadgroup]],
+                                         uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float normed[ATTN_PREP_MOST_WIDTH];
+    const uint threads = ATTN_PREP_THREADS;
+    const uint columns = min(params.head_dim, ATTN_PREP_MOST_WIDTH);
+    const bool is_query = head < params.heads;
+    const uint k = is_query ? 0 : head - params.heads;
+    device const float *x = is_query ? projection + ulong(head) * 2 * params.head_dim : key + ulong(k) * params.head_dim;
+    device const float *weight = is_query ? query_weight : key_weight;
+    // `rms_norm_t`'s sum and its two meets
+    float sum = 0.0f;
+    for (uint column = thread_index; column < columns; column += threads) {
+        float value = float(x[column]);
+        sum += value * value;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        partial[simd_group] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        float total = lane < simd_groups ? partial[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            partial[0] = total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inverse = 1.0f / sqrt(partial[0] / float(columns) + params.epsilon);
+    for (uint column = thread_index; column < columns; column += threads) {
+        normed[column] = float(float(x[column]) * inverse * weight[column]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // `rotary_f32`'s turn of each split pair, then the head's values out (a key's also to the cache, rounded to half)
+    for (uint pair = thread_index; pair < params.pairs; pair += threads) {
+        float cosine = table[pair * 2];
+        float sine = table[pair * 2 + 1];
+        float low = normed[pair];
+        float high = normed[pair + params.pairs];
+        normed[pair] = low * cosine - high * sine;
+        normed[pair + params.pairs] = low * sine + high * cosine;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_query) {
+        device float *y = query + ulong(head) * params.head_dim;
+        for (uint column = thread_index; column < columns; column += threads) {
+            y[column] = normed[column];
+        }
+        return;
+    }
+    PagedCache paged = {block_table, params.block_positions};
+    const ulong row_elements = ulong(params.kv_heads) * params.head_dim;
+    const ulong at = paged.row(params.position) * row_elements + ulong(k) * params.head_dim;
+    device float *y = key_normed + ulong(k) * params.head_dim;
+    device const float *v = value + ulong(k) * params.head_dim;
+    for (uint column = thread_index; column < columns; column += threads) {
+        const float out = normed[column];
+        y[column] = out;
+        key_cache[at + column] = half(float(out));
+        value_cache[at + column] = half(float(v[column]));
+    }
 }

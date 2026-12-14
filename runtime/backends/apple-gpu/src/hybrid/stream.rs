@@ -3190,7 +3190,56 @@ impl HybridEngine {
                                 })?;
                             }};
                         }
-                        if tail {
+                        // **a lone decode row's prep in one launch** (`stream_attn_prep_one_row_f32`): the norms, the
+                        // turns and the keys' and values' append, those launches' words
+                        let prep_fused = lone
+                            && !bf16
+                            && !tail
+                            && seat_rows.is_none()
+                            && infos.len() == 1
+                            && infos[0].count == 1
+                            && sk.attn_prep_serves(
+                                (
+                                    narrow(heads, "heads")?,
+                                    narrow(kv_heads, "key heads")?,
+                                    narrow(head_dim, "head width")?,
+                                    query_rotary.pairs(),
+                                ),
+                                paging,
+                            );
+                        if prep_fused {
+                            let (heads, kv_heads, width) = (
+                                narrow(heads, "heads")?,
+                                narrow(kv_heads, "key heads")?,
+                                narrow(head_dim, "head width")?,
+                            );
+                            let pairs = query_rotary.pairs();
+                            let position = narrow(infos[0].first, "position")?;
+                            let table = tables[0];
+                            batch.encode(move |set| {
+                                let (
+                                    [input, key_in, value_in, table_values],
+                                    [query, key_normed, key_cache, value_cache],
+                                ) = set.slots(
+                                    [projection, key, value, rotary],
+                                    [query, key_normed, keys, values],
+                                )?;
+                                sk.attn_prep_one_row(
+                                    (heads, kv_heads, width, pairs, epsilon),
+                                    paging,
+                                    position,
+                                    (input, key_in, value_in),
+                                    (
+                                        vector_view(vectors, q_norm, head_dim)?,
+                                        vector_view(vectors, k_norm, head_dim)?,
+                                        table_values,
+                                    ),
+                                    (query, key_normed),
+                                    table,
+                                    (key_cache, value_cache),
+                                )
+                            })?;
+                        } else if tail {
                             key_launches!(encode);
                             key_launches!(encode, rotary);
                         } else {
@@ -3210,7 +3259,9 @@ impl HybridEngine {
                             })?;
                             key_launches!(encode_unordered, rotary);
                         }
-                        if let Some((seat_rows, _)) = &seat_rows {
+                        if prep_fused {
+                            // (the keys and values went in with the prep)
+                        } else if let Some((seat_rows, _)) = &seat_rows {
                             // (the seats form) every run's keys and values in one launch
                             let rows_seats = seat_rows.clone();
                             let rows_slot = slot(RUN_ROWS);

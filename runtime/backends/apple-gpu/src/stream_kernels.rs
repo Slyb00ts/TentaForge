@@ -135,6 +135,7 @@ pub(crate) struct StreamKernels {
     /// shared down products with the combine; the last two one a pair of [`LONE_ROUTED_PAIRS`] in its order, built for
     /// the routed planes' header (`None` where the first cannot run its [`LONE_ROUTED_THREADS`]).
     lone_route_logits: MetalPipeline,
+    attn_prep: MetalPipeline,
     lone_route_gate_up: ByHeader,
     lone_down_combine: ByHeader,
     /// **A decode step's seats in one launch** (the seats forms, [`crate::device::MetalBinding::Places`]): each the
@@ -167,6 +168,11 @@ const READ_MOST_RANK: usize = 1_024;
 const READ_BRANCH_ROWS: usize = 8;
 const READ_BRANCH_COLUMNS: usize = 8;
 const READ_BRANCH_MOST_HIDDEN: usize = 4_096;
+
+/// `ATTN_PREP_THREADS` and `ATTN_PREP_MOST_WIDTH` in `stream.metal`: `rms_norm_f32`'s threads
+/// ([`crate::kernels::RMS_NORM_THREADS`]) and the widest head a threadgroup holds.
+const ATTN_PREP_THREADS: usize = crate::kernels::RMS_NORM_THREADS;
+const ATTN_PREP_MOST_WIDTH: usize = 512;
 
 /// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
 const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
@@ -551,6 +557,9 @@ impl StreamKernels {
         };
         let lone_route_gate_up = lone_routed("route_gate_up")?.written_for(LONE_ROUTED_THREADS);
         let lone_down_combine = lone_routed("down_combine")?;
+        // **The seats forms' probe**: a buffer that cannot be allocated is an error of the compile; only a device
+        // with no device addresses (no Metal 3) runs every seat's launches of its own
+        let mut probe = device.allocate(4)?;
         Ok(Self {
             bf16: StreamBf16 {
                 norm: pipeline("stream_norm_bf16")?,
@@ -607,12 +616,11 @@ impl StreamKernels {
             route_gate_up_one_row,
             down_combine_one_row,
             lone_route_logits: pipeline("stream_lone_route_logits_f32")?,
+            attn_prep: pipeline("stream_attn_prep_one_row_f32")?,
             lone_route_gate_up,
             lone_down_combine,
             seats: StreamSeats {
-                addresses: device
-                    .allocate(4)
-                    .is_ok_and(|mut probe| MetalBinding::places(vec![&mut probe]).is_some()),
+                addresses: MetalBinding::places(vec![&mut probe]).is_some(),
                 qsa_prep: pipeline("stream_qsa_prep_seats_f32")?,
                 qsa_ring: pipeline("stream_qsa_ring_seats_f32")?,
                 kv_append: pipeline("stream_kv_append_rows_f16")?,
@@ -772,6 +780,115 @@ impl StreamKernels {
             ],
             groups,
             threads,
+        ))
+    }
+
+    /// **Whether [`Self::attn_prep_one_row`] takes these heads**: a half cache whose rows are the key heads', heads of at
+    /// most `ATTN_PREP_MOST_WIDTH` values, at most half of them turned, and `rms_norm_f32`'s threads in a threadgroup.
+    pub(crate) fn attn_prep_serves(
+        &self,
+        (heads, kv_heads, head_dim, pairs): (u32, u32, u32, u32),
+        paging: crate::shape::KvPaging,
+    ) -> bool {
+        let (h, kv, d, p) = (
+            heads as usize,
+            kv_heads as usize,
+            head_dim as usize,
+            pairs as usize,
+        );
+        matches!(paging.format(), crate::shape::KvCacheFormat::Half)
+            && paging.row_elements() as usize == kv * d
+            && h > 0
+            && kv > 0
+            && d > 0
+            && d <= ATTN_PREP_MOST_WIDTH
+            && 2 * p <= d
+            && self.attn_prep.max_threads_per_threadgroup() >= ATTN_PREP_THREADS
+    }
+
+    /// **A lone decode row's attention prep in one launch** (`stream_attn_prep_one_row_f32`): the query heads' norm and
+    /// rotation into `query`, the key heads' into `key_normed`, and the row's keys and values appended to the half cache
+    /// at `position` of `table`, the words [`crate::kernels::KernelSet::rms_norm_f32`] (the query read every
+    /// `2 · head_dim` values), [`crate::kernels::KernelSet::rotary_f32`] (split pairs, `table`'s first row) and
+    /// [`crate::kernels::KernelSet::kv_append_paged`] write for one row. `head_dim` is a whole eight of at most 512
+    /// values, the cache half; anything else is refused by name.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attn_prep_one_row<'a>(
+        &'a self,
+        (heads, kv_heads, head_dim, pairs, epsilon): (u32, u32, u32, u32, f32),
+        paging: crate::shape::KvPaging,
+        position: u32,
+        (projection, key, value): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        (query_weight, key_weight, rotary): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        (query, key_normed): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+        table: impl KernelInput<'a>,
+        (key_cache, value_cache): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_attn_prep_one_row_f32";
+        let (h, kv, d, p) = (
+            heads as usize,
+            kv_heads as usize,
+            head_dim as usize,
+            pairs as usize,
+        );
+        if !self.attn_prep_serves((heads, kv_heads, head_dim, pairs), paging) {
+            return Err(MetalError::InvalidShape {
+                kernel: k,
+                reason: format!(
+                    "{h} query and {kv} key heads of {d} values, {p} turned pairs: a half cache of the key heads' \
+                     rows, heads of at most {ATTN_PREP_MOST_WIDTH} values"
+                ),
+            });
+        }
+        paging.admit_table_from(table.host_bytes(), position, position + 1)?;
+        at_least("projection", projection.byte_len(), 2 * h * d * 4)?;
+        at_least("key", key.byte_len(), kv * d * 4)?;
+        at_least("value", value.byte_len(), kv * d * 4)?;
+        at_least("query_weight", query_weight.byte_len(), d * 4)?;
+        at_least("key_weight", key_weight.byte_len(), d * 4)?;
+        at_least("rotary", rotary.byte_len(), 2 * p * 4)?;
+        at_least("query", query.byte_len(), h * d * 4)?;
+        at_least("key_normed", key_normed.byte_len(), kv * d * 4)?;
+        at_least("key_cache", key_cache.byte_len(), paging.key_cache_bytes())?;
+        at_least(
+            "value_cache",
+            value_cache.byte_len(),
+            paging.value_cache_bytes(),
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.attn_prep,
+            vec![
+                projection.bind(),
+                key.bind(),
+                value.bind(),
+                query_weight.bind(),
+                key_weight.bind(),
+                rotary.bind(),
+                query.bind(),
+                key_normed.bind(),
+                table.bind(),
+                key_cache.bind(),
+                value_cache.bind(),
+                MetalBinding::Inline(words(&[
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    pairs,
+                    epsilon.to_bits(),
+                    position,
+                    paging.block_positions(),
+                ])),
+            ],
+            [h + kv, 1, 1],
+            [ATTN_PREP_THREADS, 1, 1],
         ))
     }
 
