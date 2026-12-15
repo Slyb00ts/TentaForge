@@ -535,6 +535,7 @@ const QUIET_ROUNDS: usize = 16;
 
 /// One run the context follows: the seat, the position its rows start at, how many rows, and the
 /// first row of the pass's captured rows.
+#[derive(Clone)]
 pub(crate) struct DflashRun {
     pub(crate) seat: usize,
     pub(crate) first: usize,
@@ -1306,8 +1307,36 @@ pub(crate) trait DflashDrive: DrafterHost {
         at: usize,
         may_wait: bool,
     ) {
-        let seats: Vec<usize> = runs.iter().map(|run| run.seat).collect();
-        self.dflash_make_rings_for(device, &seats);
+        // **a chained round's follow takes nothing** (the review of dd18917d1, its High): no ring grows, none is taken
+        // or reclaimed from another seat, so no record is made room for and no target cache is cut while commands that
+        // read them are in flight. Only a seat that holds its ring and whose context stands where its run begins is
+        // planned; any other seat of the round is not followed, its context unknown from here
+        let kept: Vec<DflashRun>;
+        let runs = if may_wait {
+            let seats: Vec<usize> = runs.iter().map(|run| run.seat).collect();
+            self.dflash_make_rings_for(device, &seats);
+            runs
+        } else {
+            let Some(state) = self.dflash_slot_mut().as_mut() else {
+                return;
+            };
+            kept = runs
+                .iter()
+                .filter(|run| {
+                    let planned = state.ring_index(run.seat).is_some()
+                        && state.held_at(run.seat) == Some(run.first);
+                    if !planned && let Some(held) = state.held.get_mut(run.seat) {
+                        *held = None;
+                    }
+                    planned
+                })
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                return;
+            }
+            &kept
+        };
         let conflict = self.dflash_slot().as_ref().is_some_and(|state| {
             runs.iter().any(|run| {
                 state
@@ -1366,9 +1395,10 @@ pub(crate) trait DflashDrive: DrafterHost {
     }
 
     /// **Whether a chained round of steps `(seat, position)` plans its DFlash follows with no wait** (2026-12-15): its taps
-    /// go to the stash ([`Self::dflash_stash_at`]: no more than [`DRAFTER_STASH_PASS_ROWS`] rows, the stash there or cut
-    /// now), each seat's run continues its planned follows within its ring, and the stash keeps a short pass's rows free
-    /// after it, so no follow is run before the next pass that may wait for it. Any other drafter, or none, answers yes.
+    /// go to the stash ([`Self::dflash_stash_at`]: no more than [`DRAFTER_STASH_PASS_ROWS`] rows, the stash there
+    /// already), each seat that feeds holds its ring and stands at its step, continuing its planned follows within its ring,
+    /// and the stash keeps a short pass's rows free after it: no ring, stash or record is made and no follow runs before
+    /// the next pass that may wait for it. Any other drafter, or none, answers yes.
     fn dflash_chain_follows_unwaited(&self, steps: &[(usize, usize)]) -> bool {
         let Some(state) = self.dflash_slot().as_ref() else {
             return true;
@@ -1376,21 +1406,26 @@ pub(crate) trait DflashDrive: DrafterHost {
         let rows = steps.len();
         !state.stash_off
             && rows <= DRAFTER_STASH_PASS_ROWS
-            && (state.stash.is_some() || state.pending.rows == 0)
+            && state.stash.is_some()
             && state.pending.rows + rows + DRAFTER_STASH_PASS_ROWS <= DFLASH_STASH_ROWS
             && steps.iter().all(|&(seat, position)| {
-                state
-                    .pending
-                    .end
-                    .get(seat)
-                    .copied()
-                    .flatten()
-                    .is_none_or(|end| {
-                        end == position
-                            && state.base.get(seat).is_none_or(|base| {
-                                (position + 1).saturating_sub(*base) <= state.ring
-                            })
-                    })
+                // a seat that feeds holds its ring and stands at its step (the review of dd18917d1, its High: planning
+                // takes no ring); a seat that does not feed is not followed
+                !state.feeds(seat, position)
+                    || (state.ring_index(seat).is_some()
+                        && state.held_at(seat) == Some(position)
+                        && state
+                            .pending
+                            .end
+                            .get(seat)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|end| {
+                                end == position
+                                    && state.base.get(seat).is_none_or(|base| {
+                                        (position + 1).saturating_sub(*base) <= state.ring
+                                    })
+                            }))
             })
     }
 
@@ -2701,6 +2736,27 @@ impl HybridEngine {
     pub(crate) fn dflash_ring_of(&self, seat: usize) -> (Option<usize>, usize, Option<usize>) {
         self.dflash.as_ref().map_or((None, 0, None), |state| {
             (state.ring_of(seat), state.rings(), state.held_at(seat))
+        })
+    }
+
+    /// **Tests: what a chained round's follow may never make** (the review of dd18917d1): the rings cut, their
+    /// allocated bytes, and the stash's allocated bytes (zero none).
+    #[cfg(test)]
+    pub(crate) fn dflash_footprint(&self) -> (usize, u64, usize) {
+        self.dflash.as_ref().map_or((0, 0, 0), |state| {
+            (
+                state.rings_cut(),
+                state.ring_allocated_bytes(),
+                state.stash.as_ref().map_or(0, MetalBuffer::allocated_bytes),
+            )
+        })
+    }
+
+    /// Tests: the positions a DFlash ring holds, and the logical position `seat`'s ring row zero holds.
+    #[cfg(test)]
+    pub(crate) fn dflash_ring_window(&self, seat: usize) -> (usize, usize) {
+        self.dflash.as_ref().map_or((0, 0), |state| {
+            (state.ring, state.base.get(seat).copied().unwrap_or(0))
         })
     }
 

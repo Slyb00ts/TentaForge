@@ -3475,6 +3475,17 @@ fn verify_engine(
     seats: usize,
     wide: Option<u64>,
 ) -> HybridEngine {
+    verify_engine_of(device, landed, arena, (seats, DRAFT_WINDOW, None), wide)
+}
+
+/// [`verify_engine`] of `seats` seats of `window` positions, under the pool's one `budget` where it names one.
+fn verify_engine_of(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    (seats, window, budget): (usize, usize, Option<u64>),
+    wide: Option<u64>,
+) -> HybridEngine {
     let mut engine = HybridEngine::new(
         device,
         &landed.metadata,
@@ -3482,10 +3493,10 @@ fn verify_engine(
         0,
         SeatPlan {
             seats,
-            window: DRAFT_WINDOW,
-            pool_blocks: seats * DRAFT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            window,
+            pool_blocks: seats * window / crate::placement::METAL_BLOCK_POSITIONS as usize,
             cache: CacheKind::Half,
-            budget: None,
+            budget,
             account_cap: 0,
             owner: 0,
             recurrent_state_f32: SERVED_ROAD_BF16,
@@ -4692,14 +4703,28 @@ fn diagnostic_qwen4_35b_a3b_dflash_teacher_forced() {
     }
 }
 
-/// **A seat fed to the DFlash drafter takes chained rounds, and its drafter follows them as it follows plain steps**
-/// (2026-12-15, `HybridEngine::follow_drafter_chained`): one seat of 800 code tokens, the drafter attached before its
-/// prompt, steps [`CHAINED_ROUNDS`] greedy steps plain on one engine and as chained rounds on another (the rounds behind
-/// reading their tokens on the device and waiting for their side rows, staged behind them once the round before is
-/// collected); the picks are equal, and the draft of fifteen asked after the last step is the same on both, so the
-/// context the chained rounds' stash follows built is the plain steps' bit for bit. Mutations: no follow after a
-/// chained enqueue (the draft runs from a context that stands where the prompt left it), or the chain refused while
-/// the seat feeds (the first enqueue fails), fail it.
+/// **Chained rounds feed the DFlash drafter as plain steps do, and plan with no wait and no allocation** (2026-12-15,
+/// `HybridEngine::follow_drafter_chained`, its review's High and Medium). Three seats, the drafter attached before their
+/// prompts:
+/// - seat a (its prompt ending 40 positions short of the drafter's ring, so its context slides) asks a draft before
+///   every step;
+/// - seat b (600 positions) never asks, so the shared idle rule lets it go and gives its ring back at its 32nd idle pass;
+/// - seat c's prompt (300 positions) is written at round [`JOIN`], once b is let go: it takes the ring b gave back, so no
+///   spare ring is left (the pool is under one budget: it cuts one ring at the attach and the others as seats need
+///   them), and asks before every step. Every round from there is mixed: a and c fed, b let go and ringless.
+///
+/// [`FEED_ROUNDS`] rounds run as plain steps on one engine and as chained rounds on another (the rounds behind reading
+/// their picks on the device and waiting for their side rows, staged behind them once the round before is collected).
+/// A round the chain refuses (the stash short of a round's rows and a short pass's, or a fed seat not standing where
+/// planning takes nothing) ends the chain and runs as a plain step, and the chain starts again after it.
+///
+/// Held: every pick of every seat is the plain road's; at least one chained round is refused for the stash and seat a's
+/// ring slides; across every chained enqueue the rings cut, their bytes, the stash's bytes and the target's cache bytes
+/// are unchanged (planning makes nothing, though b holds no ring and none is spare); at the end seats a's and c's
+/// drafter contexts are byte for byte the plain road's, a's next draft the same, and b holds no ring on either road.
+///
+/// Mutations: no follow after a chained enqueue (a's context), or rings made for the round's seats during chained
+/// planning (`dflash_make_rings_for` with no wait: a ring cut for b, the footprint) fail it.
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_chained_rounds_feed_the_drafter -- --ignored --nocapture`
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release and its DFlash drafter"]
@@ -4707,6 +4732,8 @@ fn diagnostic_qwen4_35b_a3b_dflash_teacher_forced() {
 fn qwen4_35b_a3b_chained_rounds_feed_the_drafter() {
     use crate::hybrid::DflashDrive as _;
     const DRAFTED: usize = 15;
+    const FEED_ROUNDS: usize = 240;
+    const JOIN: usize = 40;
     let opened = open!();
     let device = &opened.device;
     let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
@@ -4728,15 +4755,22 @@ fn qwen4_35b_a3b_chained_rounds_feed_the_drafter() {
     let image = tenta_serving::dflash::load_pinned(entry, &drafter, 8).expect("the drafter");
     let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
     let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
-    let prompt = &code[..800];
     let landed = land(device, &directory);
     let arena = ArenaView {
         resident: &landed.arena,
         tail: None,
         stream: None,
     };
-    let start = |device: &MetalDevice| {
-        let mut engine = verify_engine(device, &landed, &arena, 1, Some(4_096));
+    let attach = |device: &MetalDevice| {
+        // seats wider than the drafter's ring, so a context slides; under one budget, so the drafter cuts one ring at
+        // its attach and the others as seats need them
+        let mut engine = verify_engine_of(
+            device,
+            &landed,
+            &arena,
+            (3, 2 * DRAFT_WINDOW, Some(12 << 30)),
+            Some(4_096),
+        );
         engine
             .attach_dflash_image(
                 device,
@@ -4744,106 +4778,268 @@ fn qwen4_35b_a3b_chained_rounds_feed_the_drafter() {
                 &image.shape,
             )
             .expect("the drafter attached");
-        let mut side =
-            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
-                .expect("the side rows");
+        engine
+    };
+    let ring = attach(device).dflash_ring_window(0).0;
+    assert_eq!(
+        attach(device).dflash_footprint().0,
+        1,
+        "one ring cut at the attach"
+    );
+    assert!(
+        ring > 64 && ring + FEED_ROUNDS < 2 * DRAFT_WINDOW,
+        "a ring of {ring} positions"
+    );
+    let prompts: [&[u32]; 3] = [
+        &code[..ring - 40],
+        &code[10_000..10_600],
+        &code[20_000..20_300],
+    ];
+    // seat s's position at `round` (c's from its join), and the seats a round steps
+    let joined = |s: usize| if s == 2 { JOIN } else { 0 };
+    let position = |s: usize, round: usize| prompts[s].len() - 1 + round - joined(s);
+    let active = |round: usize| -> Vec<usize> { (0..3).filter(|&s| round >= joined(s)).collect() };
+    let asking = [true, false, true];
+    let admit = |engine: &mut HybridEngine,
+                 side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                 seats: &mut Vec<usize>,
+                 s: usize| {
         let seat = engine
             .acquire(device)
             .expect("acquired")
             .expect("a free seat");
         engine
-            .reserve(device, seat, prompt.len() + CHAINED_ROUNDS + 64)
+            .reserve(device, seat, prompts[s].len() + FEED_ROUNDS + 64)
             .expect("the promise");
         write_prompt(
             device,
             &arena,
-            &mut engine,
-            &mut side,
+            engine,
+            side,
             seat,
-            &prompt[..prompt.len() - 1],
+            &prompts[s][..prompts[s].len() - 1],
         );
-        (engine, side, seat)
+        seats.push(seat);
     };
-    let held0 = prompt.len() - 1;
-    let token0 = prompt[prompt.len() - 1];
-    // the plain road
-    let (mut engine, mut side, seat) = start(device);
-    let mut plain = Vec::new();
-    let mut token = token0;
-    for round in 0..CHAINED_ROUNDS {
-        let histories = staged(&mut side, &mut engine, &[key(seat, token, held0 + round)]);
+    let start = |device: &MetalDevice| {
+        let mut engine = attach(device);
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        let mut seats = Vec::new();
+        for s in 0..2 {
+            admit(&mut engine, &mut side, &mut seats, s);
+        }
+        (engine, side, seats)
+    };
+    let ask = |engine: &mut HybridEngine, seats: &[usize], round: usize| {
+        for s in active(round) {
+            if asking[s] {
+                engine.drafter_note_asked(seats[s]);
+            }
+        }
+    };
+    let plain_round = |engine: &mut HybridEngine,
+                       side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                       seats: &[usize],
+                       round: usize,
+                       tokens: &[u32]|
+     -> Vec<[u32; 4]> {
+        ask(engine, seats, round);
+        let here = active(round);
+        let keys: Vec<_> = here
+            .iter()
+            .map(|&s| key(seats[s], tokens[s], position(s, round)))
+            .collect();
+        let step: Vec<_> = here
+            .iter()
+            .map(|&s| (seats[s], position(s, round), tokens[s]))
+            .collect();
+        let histories = staged(side, engine, &keys);
         let answer = engine
-            .step_batch(
-                device,
-                &arena,
-                &[(seat, held0 + round, token)],
-                &[Pick::Greedy],
-            )
+            .step_batch(device, &arena, &step, &vec![Pick::Greedy; here.len()])
             .expect("a plain step");
         side.commit(histories);
-        plain.push(record_words(&answer.picks[0]));
-        token = answer.picks[0].token;
+        answer.picks.iter().map(record_words).collect()
+    };
+    let take = |tokens: &mut Vec<u32>, round: usize, records: &[[u32; 4]]| {
+        for (&s, record) in active(round).iter().zip(records) {
+            tokens[s] = record[0];
+        }
+    };
+    let tokens0: Vec<u32> = prompts
+        .iter()
+        .map(|prompt| prompt[prompt.len() - 1])
+        .collect();
+    // the plain road
+    let (mut engine, mut side, mut seats) = start(device);
+    let mut plain: Vec<Vec<[u32; 4]>> = Vec::new();
+    let mut tokens = tokens0.clone();
+    for round in 0..FEED_ROUNDS {
+        if round == JOIN {
+            assert_eq!(
+                engine.dflash_ring_of(seats[1]).0,
+                None,
+                "b gave its ring back"
+            );
+            admit(&mut engine, &mut side, &mut seats, 2);
+        }
+        let records = plain_round(&mut engine, &mut side, &seats, round, &tokens);
+        take(&mut tokens, round, &records);
+        plain.push(records);
     }
+    let plain_contexts: Vec<Vec<u8>> = [0, 2]
+        .iter()
+        .map(|&s| {
+            engine
+                .dflash_context_bytes(device, seats[s])
+                .expect("a fed seat's context on the plain road")
+        })
+        .collect();
     let plain_draft = engine
-        .dflash_draft_one(device, &arena, seat, token, DRAFTED)
+        .dflash_draft_one(device, &arena, seats[0], tokens[0], DRAFTED)
         .expect("a draft after plain steps");
+    assert_eq!(engine.dflash_ring_of(seats[1]).0, None, "b holds no ring");
     drop(engine);
     // the chained road
-    let (mut engine, mut side, seat) = start(device);
-    let mut chained = Vec::new();
-    let histories = staged(&mut side, &mut engine, &[key(seat, token0, held0)]);
-    let mut live = engine
-        .enqueue_chained(device, &arena, &[(seat, held0, token0, None)], 0)
-        .expect("a fed seat's first chained round");
-    side.commit(histories);
-    for round in 1..=CHAINED_ROUNDS {
-        let next = (round < CHAINED_ROUNDS).then(|| {
+    let (mut engine, mut side, mut seats) = start(device);
+    let footprint = |engine: &HybridEngine| (engine.dflash_footprint(), engine.cache_bytes());
+    let mut chained: Vec<Vec<[u32; 4]>> = Vec::new();
+    let (mut enqueued, mut refused, mut slid, mut mixed) = (0_usize, 0_usize, false, 0_usize);
+    let mut tokens = tokens0.clone();
+    let mut live: Option<crate::engine::ChainPass> = None;
+    let mut round = 0_usize;
+    while round < FEED_ROUNDS {
+        if round == JOIN {
+            // a prompt is written outside a chain
+            if let Some(previous) = live.take() {
+                let (records, _) = engine.complete_chained(previous).expect("a round");
+                take(&mut tokens, round - 1, &records);
+                chained.push(records);
+            }
+            engine.chains_completed();
+            admit(&mut engine, &mut side, &mut seats, 2);
+        }
+        let here = active(round);
+        ask(&mut engine, &seats, round);
+        let before = footprint(&engine);
+        let attempt = if live.is_none() {
+            let keys: Vec<_> = here
+                .iter()
+                .map(|&s| key(seats[s], tokens[s], position(s, round)))
+                .collect();
+            let given: Vec<_> = here
+                .iter()
+                .map(|&s| (seats[s], position(s, round), tokens[s], None))
+                .collect();
+            // its rows staged before it; a round the chain refuses leaves them uncommitted, its plain step stages them
+            // again
+            let histories = staged(&mut side, &mut engine, &keys);
             engine
-                .enqueue_chained(
-                    device,
-                    &arena,
-                    &[(seat, held0 + round, 0, Some(0))],
-                    round % 2,
-                )
-                .expect("a fed seat's round behind")
-        });
-        let (records, _) = engine.complete_chained(live).expect("a round");
-        chained.push(records[0]);
-        let Some(next) = next else {
-            break;
+                .enqueue_chained(device, &arena, &given, round % 2)
+                .map(|pass| (pass, Some(histories)))
+        } else {
+            let behind: Vec<_> = here
+                .iter()
+                .enumerate()
+                .map(|(row, &s)| (seats[s], position(s, round), 0_u32, Some(row)))
+                .collect();
+            engine
+                .enqueue_chained(device, &arena, &behind, round % 2)
+                .map(|pass| (pass, None))
         };
-        let keys = [Some(key(seat, records[0][0], held0 + round))];
-        let staged_rows = side
-            .stage(&[key(seat, records[0][0], held0 + round)])
-            .expect("the side rows");
-        engine
-            .stage_side_rows_behind(next.lane(), &keys, &staged_rows.rows)
-            .expect("the rows behind");
-        next.release_behind();
-        side.commit(staged_rows.histories);
-        live = next;
+        match attempt {
+            Ok((next, given)) => {
+                assert_eq!(
+                    footprint(&engine),
+                    before,
+                    "round {round}: a chained enqueue makes no ring, stash or cache"
+                );
+                enqueued += 1;
+                if round >= JOIN {
+                    mixed += 1;
+                }
+                if let Some(histories) = given {
+                    side.commit(histories);
+                }
+                if let Some(previous) = live.take() {
+                    let (records, _) = engine.complete_chained(previous).expect("a round");
+                    take(&mut tokens, round - 1, &records);
+                    chained.push(records);
+                    let keys: Vec<_> = here
+                        .iter()
+                        .map(|&s| Some(key(seats[s], tokens[s], position(s, round))))
+                        .collect();
+                    let plain_keys: Vec<_> = keys.iter().flatten().copied().collect();
+                    let staged_rows = side.stage(&plain_keys).expect("the side rows");
+                    engine
+                        .stage_side_rows_behind(next.lane(), &keys, &staged_rows.rows)
+                        .expect("the rows behind");
+                    next.release_behind();
+                    side.commit(staged_rows.histories);
+                }
+                live = Some(next);
+            }
+            Err(crate::refusal::AppleRefusal::ChainWaits(why)) => {
+                assert_eq!(
+                    footprint(&engine),
+                    before,
+                    "round {round}: a refusal makes nothing"
+                );
+                if why.contains("drafter follows") {
+                    refused += 1;
+                }
+                // the chain ends here: its last round collected, then this round a plain step
+                if let Some(previous) = live.take() {
+                    let (records, _) = engine.complete_chained(previous).expect("a round");
+                    take(&mut tokens, round - 1, &records);
+                    chained.push(records);
+                }
+                engine.chains_completed();
+                let records = plain_round(&mut engine, &mut side, &seats, round, &tokens);
+                take(&mut tokens, round, &records);
+                chained.push(records);
+            }
+            Err(refusal) => panic!("round {round}: {refusal:?}"),
+        }
+        slid |= engine.dflash_ring_window(seats[0]).1 > 0;
+        round += 1;
+    }
+    if let Some(previous) = live.take() {
+        let (records, _) = engine.complete_chained(previous).expect("the last round");
+        take(&mut tokens, FEED_ROUNDS - 1, &records);
+        chained.push(records);
     }
     engine.chains_completed();
+    assert_eq!(chained.len(), FEED_ROUNDS);
+    for (round, (chained, plain)) in chained.iter().zip(&plain).enumerate() {
+        assert_eq!(
+            chained, plain,
+            "round {round}: the chained road's picks are the plain road's"
+        );
+    }
+    assert!(enqueued > FEED_ROUNDS / 2, "{enqueued} chained rounds");
+    assert!(mixed > 0, "chained rounds beside a ringless seat");
+    assert!(refused > 0, "the stash ran short of a round at least once");
+    assert!(slid, "seat a's ring slid");
+    assert_eq!(engine.dflash_ring_of(seats[1]).0, None, "b holds no ring");
+    for (&s, plain) in [0_usize, 2].iter().zip(&plain_contexts) {
+        let context = engine
+            .dflash_context_bytes(device, seats[s])
+            .expect("a fed seat's context on the chained road");
+        assert!(
+            context == *plain,
+            "seat {s}'s drafter context is the plain road's byte for byte"
+        );
+    }
     let chained_draft = engine
-        .dflash_draft_one(
-            device,
-            &arena,
-            seat,
-            chained[CHAINED_ROUNDS - 1][0],
-            DRAFTED,
-        )
+        .dflash_draft_one(device, &arena, seats[0], tokens[0], DRAFTED)
         .expect("a draft after chained rounds");
-    assert_eq!(
-        chained, plain,
-        "the chained rounds answer the plain steps' picks"
-    );
     assert!(!plain_draft.is_empty(), "the plain road drafts");
-    assert_eq!(
-        chained_draft, plain_draft,
-        "the drafter followed the chained rounds as it followed the plain steps"
-    );
+    assert_eq!(chained_draft, plain_draft, "the same draft");
     eprintln!(
-        "{CHAINED_ROUNDS} rounds equal; draft {:?}",
+        "{FEED_ROUNDS} rounds equal, {enqueued} chained ({mixed} beside ringless b), {refused} refused for the stash, \
+         ring of {ring}; draft {:?}",
         tokenizer.decode(&plain_draft)
     );
 }
