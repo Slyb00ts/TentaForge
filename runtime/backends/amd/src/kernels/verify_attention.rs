@@ -542,6 +542,21 @@ impl VerifyAttentionBench {
         self.wide_singles_cut(firsts, run, layer, true)
     }
 
+    /// **One decode row's attention over `layers` layers, timed** (a diagnostic): the row at `first` (its seat's
+    /// position) cut as the engine cuts it ([`wide_slicing`]), one dispatch a layer over that layer's cache, all in one
+    /// submission.
+    pub fn wide_single_layers_timed(
+        &mut self,
+        first: usize,
+        layers: usize,
+    ) -> io::Result<Duration> {
+        let streams = self.streams(&[first], 1)?;
+        let plan: Vec<Dispatch> = (0..layers)
+            .map(|layer| self.wide_dispatch(layer, 0, streams[0], true))
+            .collect();
+        self.submit(&plan)
+    }
+
     fn wide_singles_cut(
         &mut self,
         firsts: &[usize],
@@ -744,6 +759,33 @@ mod tests {
             equal,
             "a sliced hybrid verify row differs from its single step"
         );
+    }
+
+    /// **The 27B's one-row decode attention at 8K and 32K** (a diagnostic, never a gate): a row at 8,191 and one at
+    /// 32,767 positions, cut as the engine cuts them (2 and 8 slices a head), one dispatch a layer over sixteen layers'
+    /// caches in one submission, best of five; prints a dispatch's microseconds.
+    #[test]
+    #[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+    fn wide_decode_row_timed_at_8k_and_32k() {
+        const LAYERS: usize = 16;
+        let mut bench = VerifyAttentionBench::open(1, 33_024, 1, LAYERS).expect("the card opens");
+        bench.fill(17).expect("the bench fills");
+        for first in [8_191_usize, 32_767] {
+            let (slices, per) = wide_slicing(first);
+            bench.wide_single_layers_timed(first, LAYERS).expect("warm");
+            let mut best = u128::MAX;
+            for _ in 0..5 {
+                let elapsed = bench
+                    .wide_single_layers_timed(first, LAYERS)
+                    .expect("the rows run");
+                best = best.min(elapsed.as_nanos());
+            }
+            println!(
+                "wide_decode_row positions={} slices={slices} per={per} us_each={:.2}",
+                first + 1,
+                best as f64 / 1e3 / LAYERS as f64
+            );
+        }
     }
 
     /// **A hybrid verify pass's attention priced by its runs' length**: eight seats of eight rows

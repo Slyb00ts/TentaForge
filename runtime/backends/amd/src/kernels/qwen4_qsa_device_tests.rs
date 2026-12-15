@@ -597,3 +597,101 @@ fn qwen4_the_selection_answers_the_host_bit_for_bit() {
         assert_eq!(got, want, "row {row} at {position} ({set} set)");
     }
 }
+
+/// **One decode row's index path timed** (a diagnostic, never a gate): the prep's two dispatches (queries and closing
+/// block, then the ring) at 2,047 and 8,191 positions, and past the dense length the scores over the row's 2,048 blocks
+/// and the selection of its 512, at 8,191. Ten of each (the model's full-attention layers) in one submission, best of
+/// five; prints a dispatch's microseconds.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+fn qwen4_decode_index_path_timed() {
+    const LAYERS: usize = 10;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let timed = |runner: &mut DispatchRunner, plan: &[Dispatch], each: usize| {
+        runner.submit(plan).expect("warm");
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let took = runner.submit(plan).expect("the dispatches run");
+            best = best.min(took.as_secs_f64() / each as f64);
+        }
+        best * 1e6
+    };
+    let key = WHOLE;
+    for positions in [2_048_usize, 8_192] {
+        let first = positions - 1;
+        let iq: Vec<f32> = (0..QUERY).map(|i| value(21, i)).collect();
+        let ik: Vec<f32> = (0..WIDTH).map(|i| value(22, i)).collect();
+        let ring: Vec<f32> = (0..4 * WIDTH).map(|i| value(23, i)).collect();
+        let (q_gain, k_gain) = (gains(24), gains(25));
+        let table = table(0);
+        let buffers = (
+            upload(&runner, &floats(&iq)),
+            upload(&runner, &floats(&ik)),
+            upload(&runner, &vec![0; QUERY * 4]),
+            upload(&runner, &floats(&q_gain)),
+            upload(&runner, &floats(&k_gain)),
+            upload(&runner, &vec![0; POOL_BLOCKS * key.bytes]),
+            upload(&runner, &words(&table)),
+            upload(&runner, &floats(&ring)),
+            upload(&runner, &turn_bytes()),
+        );
+        let p = Prep {
+            iq: &buffers.0,
+            ik: &buffers.1,
+            iqr: &buffers.2,
+            q_gain: &buffers.3,
+            k_gain: &buffers.4,
+            index: &buffers.5,
+            table: &buffers.6,
+            ring: &buffers.7,
+            turns: &buffers.8,
+            key,
+        };
+        let plan: Vec<Dispatch> = (0..LAYERS)
+            .flat_map(|_| {
+                [
+                    prep(&p, first, 1, 1, 1, None),
+                    prep(&p, first, 1, 2, 1, None),
+                ]
+            })
+            .collect();
+        let us = timed(&mut runner, &plan, LAYERS);
+        println!("qwen4_decode_index prep_pair positions={positions} us_each={us:.2}");
+        if first <= 2_050 {
+            continue;
+        }
+        let blocks = positions / 4;
+        let stride = blocks.next_multiple_of(32);
+        let (queries, table, index) = score_inputs(1, blocks, 61, key);
+        let iqr = upload(&runner, &floats(&queries));
+        let index_buffer = upload(&runner, &index);
+        let table_buffer = upload(&runner, &words(&table));
+        let scores = upload(&runner, &vec![0; stride * 4]);
+        let one = score_dispatch(
+            [&iqr, &index_buffer, &table_buffer, &scores],
+            first,
+            1,
+            stride,
+            key,
+        );
+        let plan: Vec<Dispatch> = (0..LAYERS).map(|_| one.clone()).collect();
+        let us = timed(&mut runner, &plan, LAYERS);
+        println!("qwen4_decode_index scores positions={positions} us_each={us:.2}");
+        let words_per_row = qsa::mask_words(stride);
+        let masks = upload(&runner, &vec![0; words_per_row * 4]);
+        let select = Dispatch {
+            program: Program::QsaIndexSelect,
+            barrier: true,
+            workgroups: 1,
+            arguments: vec![
+                (0x00, scores.va()),
+                (0x08, masks.va()),
+                (0x10, first as u64 | 1 << 32),
+                (0x18, stride as u64 | (words_per_row as u64) << 32),
+            ],
+        };
+        let plan: Vec<Dispatch> = (0..LAYERS).map(|_| select.clone()).collect();
+        let us = timed(&mut runner, &plan, LAYERS);
+        println!("qwen4_decode_index select positions={positions} us_each={us:.2}");
+    }
+}

@@ -21,7 +21,9 @@
 use super::chunk::RowVa;
 use super::gemm::{half_bits, half_value};
 use super::program::{Dispatch, Program};
-use super::qwen::{DispatchRunner, attention_arguments, attention_flash_wide_arguments};
+use super::qwen::{
+    DispatchRunner, attention_arguments, attention_flash_wide_arguments, attention_sliced_arguments,
+};
 use crate::memory::MemoryBuffer;
 
 const HEADS: usize = 16;
@@ -1417,4 +1419,78 @@ fn the_qwen4_share_append_writes_the_whole_appends_rows_head_for_head() {
         );
     }
     assert!(written >= 71 * KV_ROW - 4);
+}
+
+/// **Qwen4's one-row decode attention timed at the engine's cut** (a diagnostic, never a gate): a row at 2,047 and one
+/// at 8,191 positions, `AttentionWideIndexed` cut a slice a 1,024 positions (2 and 8 slices a head) as the engine cuts
+/// it; past the dense length (2,050) under the indexer's mask, here one block in four and the row's own (512 of 2,048
+/// blocks, the 2,048-position budget). Ten dispatches (the model's full-attention layers) in one submission, best of
+/// five; prints a dispatch's microseconds.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+fn the_qwen4_decode_reader_timed_at_the_engines_cut() {
+    const LAYERS: usize = 10;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for positions in [2_048_usize, 8_192] {
+        let cache = cache(&runner, positions);
+        let position = positions - 1;
+        let queries: Vec<f32> = (0..ROW).map(|element| query(position, element)).collect();
+        let input = upload(&runner, &floats(&queries));
+        let output = upload(&runner, &vec![0; ROW * 4]);
+        let slices = (positions / 1_024).clamp(1, 32);
+        let per = positions.div_ceil(slices).next_multiple_of(8);
+        let slice_rows = upload(&runner, &vec![0; slices * HEADS * HEAD * 4]);
+        let slice_pairs = upload(&runner, &vec![0; slices * HEADS * 2 * 4]);
+        let counters = upload(&runner, &[0; HEADS * 4]);
+        let masked = position > 2_050;
+        let words = (positions / 4).div_ceil(32);
+        let mut mask = vec![0x1111_1111_u32; words];
+        mask[position / 4 / 32] |= 1 << (position / 4 % 32);
+        let mask_buffer = upload(&runner, &words_bytes(&mask));
+        let mut arguments = attention_sliced_arguments(
+            output.va(),
+            input.va(),
+            cache.keys.va(),
+            cache.values.va(),
+            positions,
+            HEADS,
+            GROUP,
+            KV_ROW,
+            1.0 / (HEAD as f32).sqrt(),
+            0,
+            false,
+            slice_rows.va(),
+            slice_pairs.va(),
+            counters.va(),
+            slices,
+            per,
+            RowVa::flat(cache.table.va()),
+        );
+        if masked {
+            arguments.push((0x80, mask_buffer.va()));
+            arguments.push((0x88, words as u64));
+        }
+        let one = Dispatch {
+            program: Program::AttentionWideIndexed,
+            barrier: true,
+            workgroups: (HEADS * slices) as u32,
+            arguments,
+        };
+        let plan: Vec<Dispatch> = (0..LAYERS).map(|_| one.clone()).collect();
+        runner.submit(&plan).expect("warm");
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let took = runner.submit(&plan).expect("the rows run");
+            best = best.min(took.as_secs_f64() / LAYERS as f64);
+        }
+        let got = output.read_f32(0, ROW).expect("read");
+        assert!(
+            got.iter().all(|value| value.is_finite()),
+            "a row of no number"
+        );
+        println!(
+            "qwen4_decode_attention positions={positions} slices={slices} masked={masked} us_each={:.2}",
+            best * 1e6
+        );
+    }
 }

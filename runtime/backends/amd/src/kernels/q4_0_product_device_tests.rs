@@ -76,6 +76,13 @@ fn plane_bytes(kind: Kind, rows: usize, columns: usize, seed: u64) -> Vec<u8> {
             .flat_map(|index| half_bits(pseudo_random(seed, index) * 0.03).to_le_bytes())
             .collect();
     }
+    if kind == Kind::Bf16 {
+        return (0..rows * columns)
+            .flat_map(|index| {
+                (((pseudo_random(seed, index) * 0.03).to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+    }
     let blocks = rows * columns / 32;
     let mut bytes = vec![0_u8; blocks * 18];
     for (index, block) in bytes.chunks_mut(18).enumerate() {
@@ -568,7 +575,7 @@ fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
 fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
     const PLANES: usize = 4;
     const PASSES: usize = 16;
-    let shapes: [(&str, usize, usize, u32); 25] = [
+    let shapes: [(&str, usize, usize, u32); 27] = [
         ("12b gate", 15_360, 3_840, 0),
         ("12b down", 3_840, 15_360, 0),
         ("12b query key value", 8_192, 3_840, 0),
@@ -598,6 +605,9 @@ fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
         ("12b full output s5", 3_840, 8_192, 5),
         ("31b full query key s5", 18_432, 5_376, 5),
         ("31b full output s5", 5_376, 16_384, 5),
+        // Gemma 4 E2B's feed-forward gate (and up beside it), its fifteen narrow and twenty wide layers
+        ("e2b gate s5", 6_144, 1_536, 5),
+        ("e2b wide gate s5", 12_288, 1_536, 5),
     ];
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     for (shape, (name, rows, columns, shift)) in shapes.into_iter().enumerate() {
@@ -868,4 +878,88 @@ fn every_q4_0_product_mirrors_its_real_rows() {
         }
     }
     assert_eq!(total, 0, "every byte of every output and every mirror");
+}
+
+/// **Qwen4-35B-A3B's two index projections of one decode row** (a diagnostic, never a gate): the indexer's query
+/// (4 heads of 128 over the hidden 2,048) and key (128 over 2,048) planes in the release's bf16, each one row through
+/// the product table, sixteen passes over four planes in one submission, best of five; the engine runs the two beside
+/// each other, so the pair is priced so too.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+fn the_qwen4_index_projections_priced_one_row() {
+    const PLANES: usize = 4;
+    const PASSES: usize = 16;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let columns = 2_048;
+    let input: Vec<f32> = (0..16 * columns)
+        .map(|index| pseudo_random(0x79, index))
+        .collect();
+    let source = upload(&runner, &floats(&input));
+    let tile = runner
+        .allocate_device((16 * columns * 2) as u64)
+        .expect("a buffer");
+    runner
+        .submit(&[Dispatch {
+            program: Program::PrefillHalf,
+            barrier: true,
+            workgroups: sliced_workgroups(columns, 16),
+            arguments: half_arguments(tile.va(), source.va(), columns),
+        }])
+        .expect("the activation tile is written");
+    let mut pair = Vec::new();
+    // the planes and outputs the pair's dispatches name, alive until it has run
+    let mut held = Vec::new();
+    for (shape, (name, rows)) in [("index query", 512_usize), ("index key", 128)]
+        .into_iter()
+        .enumerate()
+    {
+        let planes: Vec<MemoryBuffer> = (0..PLANES)
+            .map(|plane| {
+                upload(
+                    &runner,
+                    &plane_bytes(
+                        Kind::Bf16,
+                        rows,
+                        columns,
+                        (0x51 + shape * PLANES + plane) as u64,
+                    ),
+                )
+            })
+            .collect();
+        let output = runner
+            .allocate_device((16 * rows * 4) as u64)
+            .expect("a buffer");
+        let plane = Plane::row_major(0, rows, columns, Kind::Bf16, kernel_block_bytes(Kind::Bf16));
+        let passes: Vec<Dispatch> = (0..PASSES)
+            .map(|pass| dispatch(plane, &planes[pass % PLANES], &tile, &output, 1))
+            .collect();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let took = runner.submit(&passes).expect("the passes run");
+            best = best.min(took.as_secs_f64() / PASSES as f64);
+        }
+        println!(
+            "qwen4_index_projection shape=\"{name}\" rows={rows} columns={columns} program={:?} us={:.2}",
+            passes[0].program,
+            best * 1e6
+        );
+        pair.push(passes);
+        held.push((planes, output));
+    }
+    let beside: Vec<Dispatch> = (0..PASSES)
+        .flat_map(|pass| {
+            let mut query = pair[0][pass].clone();
+            let mut key = pair[1][pass].clone();
+            query.barrier = true;
+            key.barrier = false;
+            [query, key]
+        })
+        .collect();
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let took = runner.submit(&beside).expect("the passes run");
+        best = best.min(took.as_secs_f64() / PASSES as f64);
+    }
+    println!("qwen4_index_projection_pair us={:.2}", best * 1e6);
+    drop(held);
 }
