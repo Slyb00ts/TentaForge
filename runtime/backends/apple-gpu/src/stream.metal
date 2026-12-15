@@ -1901,12 +1901,19 @@ STREAM_GDN_STEP_INSTANCE("stream_gdn_step_f32", float)
 
 // ---------------------------------------------------------------------------------------------
 // **A lone decode row's dense products in fewer launches** (`lone-decode-row`, role 23): the planes of a 32-row group
-// layout (`shift` 5) that read one input row, each output row `vec_decode_affine_lone_row`'s order over that row (its
-// bits `test_support::lone_row_affine_oracle`'s: a lane a row, LONE_SPLIT partial sums taking the steps
+// layout (`shift` 5) that read one input row. `stream_lone_rows_affine` and `stream_lone_rows_conv_affine` (the
+// attention's and the recurrent mixer's in-projections, and each out-projection of the Stream program as one plane) run
+// each output row in MLX's `qmv` order (`lone_qmv_lanes`, the ADR-0050 amendment of 2026-12-14; their bits
+// `test_support::lone_qmv_oracle`'s): a SIMD group answers LONE_QMV_ROWS rows, its lanes splitting each row's chunks of
+// eight columns and meeting by the xor tree. `stream_lone_gated_affine` (the shared expert where the routed block's
+// `qmv` launches do not take it) keeps `vec_decode_affine_lone_row`'s order (its bits
+// `test_support::lone_row_affine_oracle`'s: a lane a row, LONE_SPLIT partial sums taking the steps
 // `b = g, g + LONE_SPLIT, ...` in increasing order through `expert_affine_fold`, met in group order from the first).
-// Only the launches differ: which threadgroup carries a row, never a row's sums.
 // ---------------------------------------------------------------------------------------------
 constant uint LONE_SPLIT = 8;
+// The rows a SIMD group of `stream_lone_rows_affine` answers: a threadgroup's 32-row group over 32 / LONE_QMV_ROWS SIMD
+// groups.
+constant uint LONE_QMV_ROWS = 4;
 constant uint LONE_MOST_PLANES = 4;
 
 struct LoneRowsParams {
@@ -1919,6 +1926,28 @@ struct LoneRowsParams {
     // the planes' step header (`AFFINE_HEADER_*`)
     uint header;
 };
+
+// (defined with the routed block's launches below)
+template <uint BITS, uint GROUP, bool NAMED, uint ROWS, uint PLANES>
+inline void lone_qmv_lanes(device const uchar *a, device const uchar *b, uint first, uint steps, uint header,
+                           device const float *x, uint lane, thread float *sums);
+
+// A SIMD group's LONE_QMV_ROWS rows from `first` of `plane` in the `qmv` order, each lane holding every row's value.
+template <uint BITS, uint GROUP>
+inline void lone_qmv_group(device const uchar *plane, device const float *input, uint first, uint steps, uint header,
+                           uint lane, thread float *sums) {
+    lone_qmv_lanes<BITS, GROUP, false, LONE_QMV_ROWS, 1>(plane, plane, first, steps, header, input, lane, sums);
+}
+
+// Row `r`'s value of a SIMD group's LONE_QMV_ROWS sums (`r` below LONE_QMV_ROWS), picked without indexing the array by a
+// lane's own figure.
+inline float lone_qmv_mine(thread const float *sums, uint r) {
+    float mine = sums[0];
+    _Pragma("unroll") for (uint k = 1; k < LONE_QMV_ROWS; ++k) {
+        mine = r == k ? sums[k] : mine;
+    }
+    return mine;
+}
 
 // One lane's partial sum `g` of its row over a plane: the steps `b = g, g + LONE_SPLIT, ...` in increasing order.
 template <uint BITS, uint GROUP>
@@ -1938,8 +1967,8 @@ inline float lone_partial(device const uchar *plane, device const float *input, 
     return acc;
 }
 
-// **Up to four planes over one input row in one launch** (threadgroup a 32-row group of one plane, LONE_SPLIT SIMD
-// groups): the planes' groups one after another in the grid, `first` naming each plane's first.
+// **Up to four planes over one input row in one launch** (threadgroup a 32-row group of one plane, 32 / LONE_QMV_ROWS
+// SIMD groups of LONE_QMV_ROWS rows): the planes' groups one after another in the grid, `first` naming each plane's first.
 template <uint BITS, uint GROUP>
 kernel void stream_lone_rows_affine_t(device const uchar *plane0 [[buffer(0)]],
                                       device const uchar *plane1 [[buffer(1)]],
@@ -1955,22 +1984,20 @@ kernel void stream_lone_rows_affine_t(device const uchar *plane0 [[buffer(0)]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
-    threadgroup float partial[LONE_SPLIT][32];
     uint p = 0;
     while (p + 1 < params.planes && tile.x >= params.first[p + 1]) {
         ++p;
     }
     device const uchar *plane = p == 0 ? plane0 : p == 1 ? plane1 : p == 2 ? plane2 : plane3;
     device float *output = p == 0 ? output0 : p == 1 ? output1 : p == 2 ? output2 : output3;
-    const uint row = (tile.x - params.first[p]) * 32 + lane;
-    partial[simd_group][lane] = lone_partial<BITS, GROUP>(plane, input, row, simd_group, params.steps, params.header);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group == 0 && row < params.rows[p]) {
-        float total = partial[0][lane];
-        for (uint g = 1; g < LONE_SPLIT; ++g) {
-            total += partial[g][lane];
-        }
-        output[row] = total;
+    // the plane's whole 32-row groups are held, so a row past its last is read and never written
+    const uint first = (tile.x - params.first[p]) * 32 + simd_group * LONE_QMV_ROWS;
+    float sums[LONE_QMV_ROWS];
+    lone_qmv_group<BITS, GROUP>(plane, input, first, params.steps, params.header, lane, sums);
+    // lane r writes row r (every lane holds each row's value)
+    const uint row = first + lane;
+    if (lane < LONE_QMV_ROWS && row < params.rows[p]) {
+        output[row] = lone_qmv_mine(sums, lane);
     }
 }
 
@@ -2046,21 +2073,19 @@ kernel void stream_lone_rows_conv_affine_t(device const uchar *plane0 [[buffer(0
                                            uint lane [[thread_index_in_simdgroup]],
                                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
-    threadgroup float partial[LONE_SPLIT][32];
     uint p = 0;
     while (p + 1 < params.planes && tile.x >= params.first[p + 1]) {
         ++p;
     }
     device const uchar *plane = p == 0 ? plane0 : p == 1 ? plane1 : p == 2 ? plane2 : plane3;
     device float *output = p == 0 ? output0 : p == 1 ? output1 : p == 2 ? output2 : output3;
-    const uint row = (tile.x - params.first[p]) * 32 + lane;
-    partial[simd_group][lane] = lone_partial<BITS, GROUP>(plane, input, row, simd_group, params.steps, params.header);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group == 0 && row < params.rows[p]) {
-        float total = partial[0][lane];
-        for (uint g = 1; g < LONE_SPLIT; ++g) {
-            total += partial[g][lane];
-        }
+    const uint first = (tile.x - params.first[p]) * 32 + simd_group * LONE_QMV_ROWS;
+    float sums[LONE_QMV_ROWS];
+    lone_qmv_group<BITS, GROUP>(plane, input, first, params.steps, params.header, lane, sums);
+    // lane r writes row r (every lane holds each row's value), the rows' convolutions side by side
+    const uint row = first + lane;
+    if (lane < LONE_QMV_ROWS && row < params.rows[p]) {
+        const float total = lone_qmv_mine(sums, lane);
         // `taps` within 2 ..= CONV_MAX_KERNEL, the window: the host refuses any other (`StreamKernels::lone_rows_conv`,
         // `ConvShape`'s rule), so no tap is cut here
         output[row] = p == 0 ? lone_conv_silu(total, row, params.rows[0], taps, conv_weight, history) : total;

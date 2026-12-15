@@ -3086,17 +3086,15 @@ impl HybridEngine {
                                 })?;
                             }
                         }
-                        this.stream_product(
+                        this.stream_out_product(
                             &mut batch,
+                            sk,
                             lone,
                             arena,
                             out_plane,
                             hidden,
                             rows,
-                            attended,
-                            slot(Y),
-                            slot(HALF),
-                            true,
+                            (attended, slot(Y), slot(HALF)),
                         )?;
                     }
                     (Seat::Attention { keys, values }, None, Some(query_plane)) => {
@@ -3736,17 +3734,15 @@ impl HybridEngine {
                                 kernels.sigmoid_gate_f32(attention_gate, gates, values)
                             })?;
                         }
-                        this.stream_product(
+                        this.stream_out_product(
                             &mut batch,
+                            sk,
                             lone,
                             arena,
                             output_plane,
                             hidden,
                             rows,
-                            gated_input,
-                            slot(Y),
-                            slot(HALF),
-                            true,
+                            (gated_input, slot(Y), slot(HALF)),
                         )?;
                     }
                     _ => {
@@ -4897,6 +4893,42 @@ impl HybridEngine {
         self.half_given.set(false);
         self.qdq_pending.set(false);
         Ok(true)
+    }
+
+    /// **An out-projection of the Stream pass** (the recurrent mixer's and the attention's): on the lone road
+    /// ([`Self::lone_plane`]) where the device runs the plane's setting, one plane of `stream_lone_rows_affine` in MLX's
+    /// `qmv` order (the ADR-0050 amendment of 2026-12-14, its bits `test_support::lone_qmv_oracle`'s); every other pass,
+    /// and a setting the device does not run that way, is [`Self::stream_product`]'s.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_out_product<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        sk: &'s StreamKernels,
+        lone: bool,
+        arena: &ArenaView<'s>,
+        plane: Plane,
+        rows: usize,
+        tokens: u32,
+        (input, output, half): (usize, usize, usize),
+    ) -> AppleResult<()> {
+        if !self.bf16_words.get()
+            && let Some(lone_plane) = self.lone_plane(lone, tokens, plane, rows)
+            && sk.lone_rows_serve(lone_plane.setting).0
+        {
+            let weights = self.weights(arena, plane)?;
+            batch.encode(move |set| {
+                let ([source], [target]) = set.slots([input], [output])?;
+                sk.lone_row(lone_plane, weights, source, target)
+            })?;
+            // as the lone road leaves them (`stream_product`): no half copy stands, no quantization is pending
+            self.half_ready.set(false);
+            self.half_given.set(false);
+            self.qdq_pending.set(false);
+            return Ok(());
+        }
+        self.stream_product(
+            batch, lone, arena, plane, rows, tokens, input, output, half, true,
+        )
     }
 
     /// **The shared expert's gate and up with its activation in one launch** (a lone decode row,

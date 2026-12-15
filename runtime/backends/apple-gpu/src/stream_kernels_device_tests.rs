@@ -1657,13 +1657,18 @@ fn lone_alone(
     floats(&output, plane.rows as usize)
 }
 
-/// **A lone decode row's products in fewer launches are its lone products bit for bit**: four planes over one input in
-/// one launch (Qwen4-35B-A3B's recurrent mixer's shapes and a row count no whole number of groups) and the shared
-/// expert's gate and up with `gated_silu_f32`'s activation, each against `gemv_lone_row` alone, under activations from
-/// 1e-3 to 30 of both signs, the steps' pairs `f32` and `BF16`.
+/// **A lone decode row's products in fewer launches are their definitions bit for bit**: four planes over one input in
+/// one launch (Qwen4-35B-A3B's recurrent mixer's shapes and a row count no whole number of groups) and one plane alone
+/// (its out-projection's shape), each row MLX's `qmv` order (`test_support::lone_qmv_oracle`, the ADR-0050 amendment of
+/// 2026-12-14) and within the order's bound of the exact product, nothing written past a plane's rows; and the shared
+/// expert's gate and up with `gated_silu_f32`'s activation against `gemv_lone_row` alone; under activations from 1e-3
+/// to 30 of both signs, the steps' pairs `f32` and `BF16`.
+///
+/// **Mutation.** Let a SIMD group's lanes meet in another order, or a lane take its chunks in another order: a word
+/// moves and this fails.
 #[test]
 #[ignore = "runs on the Metal device"]
-fn a_lone_rows_products_in_fewer_launches_are_its_lone_products_bit_for_bit() {
+fn a_lone_rows_products_in_fewer_launches_are_their_definitions_bit_for_bit() {
     let opened = match open() {
         Some(opened) => opened,
         None => return,
@@ -1722,12 +1727,60 @@ fn a_lone_rows_products_in_fewer_launches_are_its_lone_products_bit_for_bit() {
                         .expect("ran");
                 }
                 for (at, p) in planes.iter().enumerate() {
+                    let got = floats(&outputs[at], p.rows as usize);
                     assert_eq!(
-                        bits(&floats(&outputs[at], p.rows as usize)),
-                        bits(&lone_alone(&opened, *p, &weights[at], &input)),
+                        bits(&got),
+                        bits(&crate::test_support::lone_qmv_oracle(
+                            &matrices[at],
+                            p.rows as usize,
+                            columns as usize,
+                            p.setting,
+                            &values
+                        )),
                         "plane {at} of {p:?} at size {size}"
                     );
+                    within_the_orders_bound("four planes", &got, &matrices[at], p.setting, &values);
                 }
+            }
+            // one plane (an out-projection of the Stream program): Qwen4-35B-A3B's, and a row count no whole number of
+            // groups
+            for (width, group, rows, columns) in [(8, 64, 2_048, 4_096), (4, 32, 101, 1_024)] {
+                let p = plane(setting(width, group), rows, columns);
+                let matrix = lone_plane(&mut numbers, p);
+                let weights = upload(device, &matrix);
+                let values = numbers.values(columns as usize, size);
+                let input = upload(device, &bytes(&values));
+                let mut output = upload(device, &vec![0xee_u8; rows as usize * 4 + 64]);
+                device
+                    .run(&[stream
+                        .lone_row(p, &weights, &input, &mut output)
+                        .expect("one plane")])
+                    .expect("ran");
+                let all = floats(&output, rows as usize + 16);
+                assert_eq!(
+                    bits(&all[..rows as usize]),
+                    bits(&crate::test_support::lone_qmv_oracle(
+                        &matrix,
+                        rows as usize,
+                        columns as usize,
+                        p.setting,
+                        &values
+                    )),
+                    "one plane {p:?} at size {size}"
+                );
+                assert!(
+                    all[rows as usize..]
+                        .iter()
+                        .all(|v| v.to_bits() == 0xeeee_eeee),
+                    "one plane {p:?} wrote past its rows"
+                );
+                within_the_orders_bound(
+                    "one plane",
+                    &all[..rows as usize],
+                    &matrix,
+                    p.setting,
+                    &values,
+                );
             }
             // the shared expert's gate and up with its activation
             for (width, group, rows, columns) in [(8, 128, 512, 2_048), (4, 64, 101, 1_024)] {
@@ -1818,7 +1871,8 @@ fn within_the_orders_bound(
 /// it, the mix's scalars on the device, the `up` product as `test_support::branch_read_up_oracle` defines it and the
 /// mixed read on the device: the stream, the block input and the next write's scalars bit for bit, at Qwen4-35B-A3B's
 /// read (four branches of 2,048, a rank of 256: a layer's read with and without the write before it and the final
-/// mixer's) and at three branches of 512 over a rank of 128, under streams from 1e-2 to 30, the steps' pairs `f32` and
+/// mixer's), at three branches of 512 over a rank of 128, and at ranks whose `up` read runs its chunks in several passes
+/// (two branches of 512 over 384: a partial second pass; two of 1,024 over 1,024, the most it holds), under streams from 1e-2 to 30, the steps' pairs `f32` and
 /// `BF16`. Each `[down | inject]` and `up` output lies within 2^-16 of the sum of its terms' sizes of the exact product
 /// (the order's bound), and a place short of the branch sums reads in five launches. A plane of group 128 with `BF16`
 /// pairs (a header no pipeline reads: the plan keeps a half header only at groups of at most 64) and a shape past what
@@ -1844,7 +1898,13 @@ fn a_lone_rows_read_split_by_branch_is_its_definition_bit_for_bit() {
         columns: columns as u32,
     };
     let near = within_the_orders_bound;
-    for (hidden, branches, rank) in [(2_048_usize, 4_usize, 256_usize), (512, 3, 128)] {
+    // ranks of one pass of the `up` read's chunks (128, 256), a partial second pass (384) and the most it holds (1,024)
+    for (hidden, branches, rank) in [
+        (2_048_usize, 4_usize, 256_usize),
+        (512, 3, 128),
+        (512, 2, 384),
+        (1_024, 2, 1_024),
+    ] {
         let width = hidden * branches;
         for (header, (down_bits, down_group), (up_bits, up_group)) in [
             (AffineScaleEncoding::Bf16, (8, 64), (8, 64)),

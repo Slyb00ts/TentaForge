@@ -795,8 +795,9 @@ fn oracle_road(bf16: bool) {
         assert!(misses.is_empty(), "flips past {margin}: {misses:?}");
     }
     // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
-    // decode rows each alone in its own order (role 23: the lone affine products, the read split by branch and the routed
-    // block in MLX's `qmv` order, the ADR-0050 amendments of 2026-12-07 and 2026-12-12), against
+    // decode rows each alone in its own order (role 23: the read split by branch, and the routed block and the dense in-
+    // and out-projections in MLX's `qmv` order, the ADR-0050 amendments of 2026-12-12 and 2026-12-14; the head and the
+    // n-gram products in the 2026-12-07 order), against
     // `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the rows of the batch's order (d's decode row alone under
     // `--decode-precision exact`, and a and b in one pass) against `qwen4-35b-a3b-digests-apple-<class>.txt` (a's row
     // there reads the history its lone steps wrote, so it moves with the lone order; d's never does)

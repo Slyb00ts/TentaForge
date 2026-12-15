@@ -174,8 +174,11 @@ const READ_BRANCH_MOST_HIDDEN: usize = 4_096;
 const ATTN_PREP_THREADS: usize = crate::kernels::RMS_NORM_THREADS;
 const ATTN_PREP_MOST_WIDTH: usize = 512;
 
-/// The threads of a threadgroup of `stream_lone_rows_affine`: [`LONE_SPLIT`] SIMD groups.
-const LONE_ROWS_THREADS: usize = LONE_SPLIT * SIMD_WIDTH;
+/// `LONE_QMV_ROWS` in `stream.metal`: the rows a SIMD group of `stream_lone_rows_affine` (and of its convolved form)
+/// answers in the `qmv` order.
+const LONE_QMV_ROWS: usize = 4;
+/// The threads of a threadgroup of `stream_lone_rows_affine`: a 32-row group over SIMD groups of [`LONE_QMV_ROWS`] rows.
+const LONE_ROWS_THREADS: usize = 32 / LONE_QMV_ROWS * SIMD_WIDTH;
 /// `GDN_STEP_THREADS` in `stream.metal`: a value head's four 32-column blocks of eight parts.
 const GDN_STEP_THREADS: usize = 1_024;
 /// **The taps a lone decode row's convolution takes** ([`StreamKernels::lone_rows_conv`]): the rule of
@@ -848,7 +851,13 @@ impl StreamKernels {
                 ),
             });
         }
-        paging.admit_table_from(table.host_bytes(), position, position + 1)?;
+        let end = position
+            .checked_add(1)
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel: k,
+                reason: format!("position {position} has no next"),
+            })?;
+        paging.admit_table_from(table.host_bytes(), position, end)?;
         at_least("projection", projection.byte_len(), 2 * h * d * 4)?;
         at_least("key", key.byte_len(), kv * d * 4)?;
         at_least("value", value.byte_len(), kv * d * 4)?;
@@ -1089,8 +1098,8 @@ impl StreamKernels {
     }
 
     /// **Four planes over one lone decode row in one launch** (`lone-decode-row`): `outputs[p] = input · planes[p]ᵀ`,
-    /// each row in `vec_decode_affine_lone_row`'s order (its bits [`crate::test_support::lone_row_affine_oracle`]'s); the
-    /// planes share their setting and their input.
+    /// each row in MLX's `qmv` order (the ADR-0050 amendment of 2026-12-14, its bits
+    /// [`crate::test_support::lone_qmv_oracle`]'s); the planes share their setting and their input.
     pub(crate) fn lone_rows<'a, W: KernelInput<'a>, O: KernelOutput<'a>>(
         &'a self,
         planes: [LonePlane; 4],
@@ -1115,6 +1124,43 @@ impl StreamKernels {
         Ok(MetalDispatch::checked(
             pipeline,
             bindings,
+            [groups as usize, 1, 1],
+            [LONE_ROWS_THREADS, 1, 1],
+        ))
+    }
+
+    /// **One plane over one lone decode row** (`stream_lone_rows_affine` of one plane; the Stream program's
+    /// out-projections): `output = input · planeᵀ`, each row in MLX's `qmv` order (its bits
+    /// [`crate::test_support::lone_qmv_oracle`]'s).
+    pub(crate) fn lone_row<'a>(
+        &'a self,
+        plane: LonePlane,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (words, groups) = LonePlane::words(&[plane])?;
+        let pipeline = plane.index(&self.lone_rows)?;
+        at_least("input", input.byte_len(), plane.columns as usize * 4)?;
+        at_least("weights", weights.byte_len(), plane.weight_bytes())?;
+        at_least("output", output.byte_len(), plane.rows as usize * 4)?;
+        // under one plane the kernel reads only plane 0 and writes only output 0: the other slots hold one element of
+        // their pointee each (a byte of a plane, a word of an output), as the checked dispatch sizes them
+        let unread = |bytes: usize| MetalBinding::Inline(vec![0; bytes]);
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                unread(1),
+                unread(1),
+                unread(1),
+                input.bind(),
+                output.bind(),
+                unread(4),
+                unread(4),
+                unread(4),
+                MetalBinding::Inline(words),
+            ],
             [groups as usize, 1, 1],
             [LONE_ROWS_THREADS, 1, 1],
         ))
