@@ -15,6 +15,8 @@
         s_load_dword s58, s[0:1], 0x48
         // nonzero: every tile walked, none skipped (the card test's comparison)
         s_load_dword s62, s[0:1], 0x4c
+        // the chunk's real rows (the count word's high half; zero: every row is real)
+        s_load_dword s63, s[0:1], 0x3c
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_and_b32 v2, 15, v1
@@ -50,7 +52,12 @@
         v_min_u32 v249, s17, v248
         // v4 this lane's row of the mask (its token's, held to the last), v5 the walked tile's word of it:
         // every block selected under a null mask
-        v_mul_lo_u32 v4, s58, v249
+        s_cmp_eq_u32 s63, 0
+        s_cselect_b32 s63, s16, s63
+        s_min_u32 s63, s63, s16
+        s_sub_u32 s63, s63, 1
+        v_min_u32 v5, s63, v249
+        v_mul_lo_u32 v4, s58, v5
         v_lshlrev_b32 v4, 2, v4
         v_mov_b32 v5, -1
         // query operand: loaded as single precision, converted once

@@ -2460,6 +2460,9 @@ struct QsaPromptRows {
     /// The chunk's first position and its rows.
     first: usize,
     count: usize,
+    /// **Its real rows**, the first `real` of `count`: the indexer selects for them alone, so a padding row past them
+    /// has no mask of its own this pass.
+    real: usize,
     block_row: crate::kernels::chunk::RowVa,
     /// The chunk's first row's mask and the words a row.
     masks: u64,
@@ -2497,22 +2500,7 @@ fn qsa_prompt_attention(rows: QsaPromptRows) -> Vec<Dispatch> {
         if count == 0 {
             continue;
         }
-        let at = from as u64;
-        let mut arguments = attention_flash_wide_arguments(
-            rows.output + at * rows.row_bytes,
-            rows.query + at * rows.row_bytes,
-            rows.keys,
-            rows.values,
-            rows.first + from,
-            0,
-            count,
-            rows.block_row,
-        );
-        arguments.push((
-            FLASH_MASK_ARGUMENT,
-            rows.masks + at * (rows.words * 4) as u64,
-        ));
-        arguments.push((FLASH_MASK_ARGUMENT + 8, rows.words as u64));
+        let arguments = qsa_prompt_arguments(rows, from, count);
         let workgroups = if program == head_rows {
             count.div_ceil(program.query_tile()) * rows.heads_kv
         } else {
@@ -2527,6 +2515,45 @@ fn qsa_prompt_attention(rows: QsaPromptRows) -> Vec<Dispatch> {
     }
     plan
 }
+
+/// **The arguments of one masked prompt dispatch over `count` of a chunk's rows from `from`**: the rows' output, query,
+/// first position and masks moved by `from`, and the dispatch's real rows in the count word's high half (`0x3c`), where
+/// a padding row reads the last real row's mask (the indexer writes none for it). A dispatch of padding rows alone (a
+/// chunk whose real rows all fall before its cut) reads the chunk's last real row's mask from its first row on.
+fn qsa_prompt_arguments(rows: QsaPromptRows, from: usize, count: usize) -> Vec<(usize, u64)> {
+    let at = from as u64;
+    let mut arguments = attention_flash_wide_arguments(
+        rows.output + at * rows.row_bytes,
+        rows.query + at * rows.row_bytes,
+        rows.keys,
+        rows.values,
+        rows.first + from,
+        0,
+        count,
+        rows.block_row,
+    );
+    let real = rows.real.min(rows.count).saturating_sub(from).min(count);
+    let (mask_row, real) = if real == 0 {
+        (rows.real.min(rows.count).saturating_sub(1), 1)
+    } else {
+        (from, real)
+    };
+    for (slot, value) in &mut arguments {
+        if *slot == FLASH_COUNT_ARGUMENT {
+            *value = count as u64 | (real as u64) << 32;
+        }
+    }
+    arguments.push((
+        FLASH_MASK_ARGUMENT,
+        rows.masks + (mask_row * rows.words * 4) as u64,
+    ));
+    arguments.push((FLASH_MASK_ARGUMENT + 8, rows.words as u64));
+    arguments
+}
+
+/// Where the prompt readers take a chunk's rows (`attention_flash_wide_arguments`' count word); its high half is a
+/// masked reader's real rows.
+const FLASH_COUNT_ARGUMENT: usize = 0x38;
 
 /// What [`packed_attention`] reads: the stages' programs and the buffers they read and write.
 #[derive(Clone, Copy, Debug)]
@@ -2632,6 +2659,7 @@ fn packed_attention(
                     values: packed.values,
                     first: run.first,
                     count: run.width,
+                    real: run.real,
                     block_row: mapped.attend,
                     masks: masks + start * (words * 4) as u64,
                     words,
@@ -22336,6 +22364,7 @@ impl ScheduleEngine {
                                     values: value_layer,
                                     first: base,
                                     count: span,
+                                    real,
                                     block_row,
                                     masks,
                                     words,
@@ -36982,7 +37011,7 @@ mod seat_record_tests {
 #[cfg(test)]
 mod qsa_prompt_attention_tests {
     use super::{
-        FLASH_MASK_ARGUMENT, Program, QSA_HEAD_ROWS_FROM, QsaPromptRows,
+        Dispatch, FLASH_MASK_ARGUMENT, Program, QSA_HEAD_ROWS_FROM, QsaPromptRows,
         attention_flash_wide_arguments, qsa_prompt_attention,
     };
     use crate::kernels::chunk::RowVa;
@@ -36996,6 +37025,7 @@ mod qsa_prompt_attention_tests {
             values: 0x40_0000_0000,
             first,
             count,
+            real: count,
             block_row: RowVa::flat(0x50_0000_0000),
             masks: 0x60_0000_0000,
             words: 33,
@@ -37018,12 +37048,75 @@ mod qsa_prompt_attention_tests {
             count,
             rows.block_row,
         );
+        // every row of a chunk of real rows alone is real: its count in the count word's high half too
+        arguments
+            .iter_mut()
+            .filter(|(slot, _)| *slot == 56)
+            .for_each(|(_, value)| *value |= (count as u64) << 32);
         arguments.push((
             FLASH_MASK_ARGUMENT,
             rows.masks + at * (rows.words * 4) as u64,
         ));
         arguments.push((FLASH_MASK_ARGUMENT + 8, rows.words as u64));
         arguments
+    }
+
+    /// **A padding row reads its run's last real row's mask** (2026-12-15): the indexer selects for a run's real rows
+    /// alone, so each dispatch names its real rows in the count word's high half, and a dispatch of padding rows alone
+    /// (a run whose real rows end before the head-rows cut) reads the run's last real row's mask from its first row on,
+    /// as one real row. A packed run of 212 real rows in 224 left its twelve padding rows reading mask rows no pass
+    /// wrote: the head-rows wave of two padding tokens walked no tile and answered NaN, which the next layer's real rows
+    /// read from the cache.
+    ///
+    /// **Mutation caught:** the high half left zero (every row read as real), a deep dispatch of padding rows alone
+    /// pointed at its own first mask row, or its real rows counted from the chunk's first row instead of its own.
+    #[test]
+    fn a_chunks_padding_rows_read_its_last_real_rows_mask() {
+        let word = |dispatch: &Dispatch, slot: usize| {
+            dispatch
+                .arguments
+                .iter()
+                .find(|(at, _)| *at == slot)
+                .map(|(_, value)| *value)
+        };
+        // wholly past the cut: 212 real rows of 224
+        let chunk = QsaPromptRows {
+            real: 212,
+            ..rows(QSA_HEAD_ROWS_FROM, 224)
+        };
+        let plan = qsa_prompt_attention(chunk);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(word(&plan[0], 56), Some(224 | 212 << 32));
+        assert_eq!(word(&plan[0], FLASH_MASK_ARGUMENT), Some(chunk.masks));
+
+        // straddling the cut with real rows on both sides: each dispatch its own real rows
+        let chunk = QsaPromptRows {
+            real: 250,
+            ..rows(QSA_HEAD_ROWS_FROM - 96, 256)
+        };
+        let plan = qsa_prompt_attention(chunk);
+        assert_eq!(word(&plan[0], 56), Some(96 | 96 << 32));
+        assert_eq!(word(&plan[1], 56), Some(160 | 154 << 32));
+        assert_eq!(
+            word(&plan[1], FLASH_MASK_ARGUMENT),
+            Some(chunk.masks + 96 * 33 * 4)
+        );
+
+        // every real row before the cut: the deep dispatch's padding rows read the last real row's mask
+        let chunk = QsaPromptRows {
+            real: 90,
+            ..rows(QSA_HEAD_ROWS_FROM - 96, 256)
+        };
+        let plan = qsa_prompt_attention(chunk);
+        assert_eq!(word(&plan[0], 56), Some(96 | 90 << 32));
+        assert_eq!(word(&plan[1], 56), Some(160 | 1 << 32));
+        assert_eq!(
+            word(&plan[1], FLASH_MASK_ARGUMENT),
+            Some(chunk.masks + 89 * 33 * 4)
+        );
+        // its query, output and first position stay its own rows'
+        assert_eq!(word(&plan[1], 48), Some(QSA_HEAD_ROWS_FROM as u64));
+        assert_eq!(word(&plan[1], 0), Some(chunk.output + 96 * 16 * 256 * 2));
     }
 
     /// **A chunk straddling [`QSA_HEAD_ROWS_FROM`] is two dispatches over its own rows**: the rows before the cut are
@@ -37063,7 +37156,7 @@ mod qsa_prompt_attention_tests {
         assert_eq!(argument(16), Some(chunk.keys));
         assert_eq!(argument(24), Some(chunk.values));
         assert_eq!(argument(48), Some(QSA_HEAD_ROWS_FROM as u64));
-        assert_eq!(argument(56), Some(160));
+        assert_eq!(argument(56), Some(160 | 160 << 32));
         assert_eq!(
             argument(FLASH_MASK_ARGUMENT),
             Some(chunk.masks + 96 * 33 * 4)

@@ -2618,3 +2618,144 @@ fn qwen4_shared_drafter_keeps_up_with_chained_steps_planned_ahead() {
     drop(loaded);
     executor::reset();
 }
+
+/// **Seats' tails past one shared prefix past the head-rows cut, packed in one call, answer their own calls** (the
+/// shared-64K cell's refusal of 2026-12-15: a packed call of seven tails at 65,024 answered an entry a row of no
+/// number). Seats 1 to 3 each run the 4,096-token prefix (sixteen chunks, so every tail row is past
+/// `QSA_HEAD_ROWS_FROM`) and their own tail of 212, 214 and 216 tokens cold, one chunk a
+/// call; then seat 0 runs the prefix, publishes it with its snapshot and writes its own tail past it, as serving's
+/// prefix leader does, and seats 1 to 3 attach the prefix and run their tails as one call named out of slot order.
+/// Every tail's row is finite and its cold run's, bit for bit.
+///
+/// The fault it holds: a run of 212 real rows is 224 wide, and the indexer selects for its real rows alone, so its
+/// padding rows read mask rows no pass wrote (a later entry's sit past any row an earlier 256-row chunk wrote). The
+/// head-rows reader's pair of padding tokens walked no tile and answered NaN, the next layer appended those NaN values
+/// past the run's real positions, and its real rows' last key tile weighed them zero. A padding row now reads its run's
+/// last real row's mask (`kernels::qwen4_attention_device_tests`).
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_tails_packed_past_a_shared_prefix_answer_their_own_calls() {
+    let faults = tails_packed(16, &[1, 3, 2]);
+    assert!(
+        faults.is_empty(),
+        "packed tails past a shared prefix: {faults:?}"
+    );
+}
+
+/// The body of [`qwen4_tails_packed_past_a_shared_prefix_answer_their_own_calls`]: a prefix of `chunks` whole chunks,
+/// the followers attaching it, their tails one call in `order`; answers each faulty entry's (entry, slot, values not
+/// finite, values differing).
+fn tails_packed(chunks: usize, order: &[usize]) -> Vec<(usize, usize, usize, usize)> {
+    // seat 0 the leader's tail, seats 1 to 3 the followers' (212, 214 and 216: runs padded past their real rows)
+    let lengths = [215_usize, 212, 216, 214];
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None, 8_192) else {
+        return Vec::new();
+    };
+    let chunk = crate::kernels::working::CHUNK_TOKENS;
+    let prefix: Vec<u32> = (0..)
+        .flat_map(|at| loaded.prompts[at % SEATS].clone())
+        .take(chunks * chunk)
+        .collect();
+    let tails: Vec<Vec<u32>> = lengths
+        .iter()
+        .enumerate()
+        .map(|(slot, length)| {
+            (0..)
+                .flat_map(|at| loaded.prompts[(slot + 3 + at) % SEATS].clone())
+                .take(*length)
+                .collect()
+        })
+        .collect();
+    let start = prefix.len() as u64;
+    let end_of = |slot: usize| start + tails[slot].len() as u64;
+    let seat_prefix = |loaded: &mut Loaded, slot: usize, end: u64| {
+        loaded.side.release(slot as u32);
+        loaded.host.fresh_seat(&loaded.text, slot as u32, 8_192);
+        for (at, piece) in prefix.chunks(chunk).enumerate() {
+            loaded.chunk_call(&[(slot, (at * chunk) as u64, piece.to_vec(), end)]);
+        }
+    };
+    let followers = [1_usize, 2, 3];
+    let mut cold = vec![Vec::new(); tails.len()];
+    for slot in followers {
+        seat_prefix(&mut loaded, slot, end_of(slot));
+        cold[slot] = loaded
+            .chunk_call(&[(slot, start, tails[slot].clone(), end_of(slot))])
+            .into_iter()
+            .next()
+            .expect("a row");
+    }
+    // the leader: its prefix published with its snapshot, then its own tail written past it
+    let workspace = loaded.host.seat(&loaded.text, 0);
+    loaded
+        .host
+        .adapter
+        .set_snapshot_budget(&workspace, 4 << 30)
+        .expect("the snapshot budget");
+    seat_prefix(&mut loaded, 0, end_of(0));
+    let published = loaded
+        .host
+        .adapter
+        .publish_prefix(&super::host_tier_card_tests::share(
+            &loaded.host,
+            &loaded.text,
+            0,
+            1,
+            start,
+        ))
+        .expect("publish_prefix");
+    assert_eq!(published, 1, "the prefix publishes");
+    assert!(loaded.side.publish(0, start, 1), "the side rows publish");
+    let leader = loaded
+        .chunk_call(&[(0, start, tails[0].clone(), end_of(0))])
+        .into_iter()
+        .next()
+        .expect("the leader's row");
+    assert!(
+        leader.iter().all(|value| value.is_finite()),
+        "the leader's row"
+    );
+    // the followers attach the prefix, as serving's prefix cache attaches it, and run their tails as one call
+    for slot in followers {
+        loaded.side.release(slot as u32);
+        loaded.host.fresh_seat(&loaded.text, slot as u32, 8_192);
+        let attached = loaded
+            .host
+            .adapter
+            .attach_prefix(&super::host_tier_card_tests::share(
+                &loaded.host,
+                &loaded.text,
+                slot as u32,
+                1,
+                start,
+            ))
+            .expect("attach_prefix");
+        assert_eq!(attached, start, "seat {slot} attaches the prefix");
+        assert!(
+            loaded.side.attach(slot as u32, 1, start),
+            "the side rows attach"
+        );
+    }
+    let call: Vec<(usize, u64, Vec<u32>, u64)> = order
+        .iter()
+        .map(|slot| (*slot, start, tails[*slot].clone(), end_of(*slot)))
+        .collect();
+    let packed = loaded.chunk_call(&call);
+    let mut faults = Vec::new();
+    for (entry, slot) in order.iter().enumerate() {
+        let not_finite = packed[entry]
+            .iter()
+            .filter(|value| !value.is_finite())
+            .count();
+        let differ = differing(&packed[entry], &cold[*slot]);
+        println!("qwen4 tail entry={entry} slot={slot} not_finite={not_finite} differing={differ}");
+        if not_finite + differ > 0 {
+            faults.push((entry, *slot, not_finite, differ));
+        }
+    }
+    drop(loaded);
+    executor::reset();
+    faults
+}

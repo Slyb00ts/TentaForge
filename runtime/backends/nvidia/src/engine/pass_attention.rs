@@ -12,7 +12,8 @@
 use super::{EngineError, FlashDecode, R, f, kv_stream, rows_of, write_target};
 use crate::driver::{Arg, DeviceBuffer, Function, Stream};
 use crate::emitter::kernels::{
-    attention, gemma4_kernels::ActivationBlocks, kv_e4m3, paged_flash_decode, paged_flash_split,
+    attention, gemma4_kernels::ActivationBlocks, kv_e4m3, paged_flash, paged_flash_decode,
+    paged_flash_split,
 };
 use crate::kernel::Target;
 use std::cell::Cell;
@@ -181,6 +182,20 @@ fn byte_rows(
 /// NVIDIA's form), a row reading position `p` at entry `(p >> 4) - origins[row]`. `store` is the host store the layer's
 /// blocks past the card are read from in place (its keys' and values' bases at the layer's pool, and its first id;
 /// [`NO_TIER`] for none): a table entry at or past the first id names a store slot, read at the same offset arithmetic.
+/// The refusal of a pool of E4M3 codes whose offset or pitch is no whole 16 bytes: the prompt reader copies a key's
+/// codes 16 at a time (`cp.async` of 16 bytes, which a 16-byte address alone admits).
+pub(crate) const CODE_POOL_OFF_16_BYTES: &str = "e4m3-pool-off-16-bytes";
+
+/// The refusal of an attention scale whose folded form is no normal `f32`: under `f32` scores the prompt reader takes a
+/// key's 16 out of the scale (`scale * log2 e / 16`), which moves no bit only while that product is a normal number.
+pub(crate) const CODE_POOL_SCALE_BELOW_THE_FOLD: &str = "e4m3-pool-scale-below-the-fold";
+
+/// The scores' scale as the prompt reader of a pool of codes folds it under `f32` scores: `scale * log2 e`, then over
+/// 16, each step rounded in `f32` as the kernel rounds it (`paged_flash_split`'s `scale2`).
+fn folded_code_scale(scale: f32) -> f32 {
+    scale * f32::from_bits(0x3FB8_AA3B) * f32::from_bits(0x3D80_0000)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowedPlace {
     pub(crate) offset: u32,
@@ -190,6 +205,38 @@ pub(crate) struct WindowedPlace {
     pub(crate) window: u32,
     pub(crate) origins: u64,
     pub(crate) store: (u64, u64, u32),
+}
+
+impl WindowedPlace {
+    /// **What a pool of codes admits before any launch** (a place of one-byte elements; a half pool admits anything
+    /// here): its offset and pitch in whole 16 bytes ([`CODE_POOL_OFF_16_BYTES`]), and under `f32` scores a scale whose
+    /// folded form is a normal `f32` ([`CODE_POOL_SCALE_BELOW_THE_FOLD`]; half scores keep the 16 on the keys).
+    pub(crate) fn admit_codes(
+        &self,
+        scale: f32,
+        accumulate: paged_flash::AttentionAccumulate,
+    ) -> R<()> {
+        if self.element_bytes != 1 {
+            return Ok(());
+        }
+        if !self.offset.is_multiple_of(16) || !self.pitch.is_multiple_of(16) {
+            return Err(format!(
+                "{CODE_POOL_OFF_16_BYTES}: a pool of codes at byte {} of a pitch of {} bytes",
+                self.offset, self.pitch
+            )
+            .into());
+        }
+        if accumulate != paged_flash::AttentionAccumulate::F16
+            && !folded_code_scale(scale).is_normal()
+        {
+            return Err(format!(
+                "{CODE_POOL_SCALE_BELOW_THE_FOLD}: a scale of {scale:e} over a pool of codes folds to {:e}",
+                folded_code_scale(scale)
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 impl PassAttention<'_> {
@@ -807,6 +854,9 @@ impl PassAttention<'_> {
             _ => None,
         };
         let width = (q_heads * head_dim) as usize;
+        if let Some(place) = self.place {
+            place.admit_codes(self.scale, fd.plan.accumulate)?;
+        }
         let bases = self.bases(k_pool, v_pool, ring.is_some())?;
         let pools = || match &bases {
             Some([keys, values]) => (Arg::View(keys), Arg::View(values)),
@@ -1504,5 +1554,64 @@ impl KeyAppend<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod admit_codes_tests {
+    use super::{CODE_POOL_OFF_16_BYTES, CODE_POOL_SCALE_BELOW_THE_FOLD, NO_TIER, WindowedPlace};
+    use crate::emitter::kernels::paged_flash::AttentionAccumulate;
+
+    fn place(element_bytes: u32, offset: u32, pitch: u32) -> WindowedPlace {
+        WindowedPlace {
+            offset,
+            element_bytes,
+            pitch,
+            window: 1024,
+            origins: 0,
+            store: NO_TIER,
+        }
+    }
+
+    fn refusal(result: super::R<()>) -> String {
+        result.expect_err("refused").0
+    }
+
+    #[test]
+    fn a_pool_of_codes_off_16_bytes_is_refused_by_name() {
+        let f32s = AttentionAccumulate::F32;
+        // a pitch of 264 bytes (33 pieces of eight) puts every odd row's 16-byte copies off 16 bytes
+        assert!(
+            refusal(place(1, 0, 264).admit_codes(1.0, f32s)).starts_with(CODE_POOL_OFF_16_BYTES)
+        );
+        assert!(
+            refusal(place(1, 8, 6144).admit_codes(1.0, f32s)).starts_with(CODE_POOL_OFF_16_BYTES)
+        );
+        assert!(place(1, 4096, 6144).admit_codes(1.0, f32s).is_ok());
+        // a half pool's pieces of eight elements are 16 bytes already
+        assert!(place(2, 8, 264).admit_codes(1.0, f32s).is_ok());
+    }
+
+    #[test]
+    fn a_scale_whose_fold_is_subnormal_is_refused_by_name() {
+        let codes = place(1, 0, 6144);
+        let tiny = f32::from_bits(0x0080_0000); // 2^-126: its sixteenth times log2 e is subnormal
+        assert!(
+            refusal(codes.admit_codes(tiny, AttentionAccumulate::F32))
+                .starts_with(CODE_POOL_SCALE_BELOW_THE_FOLD)
+        );
+        assert!(
+            refusal(codes.admit_codes(0.0, AttentionAccumulate::F32))
+                .starts_with(CODE_POOL_SCALE_BELOW_THE_FOLD)
+        );
+        // Gemma 4's unscaled scores and a head of 512's 1/sqrt(512) fold to normal numbers
+        assert!(codes.admit_codes(1.0, AttentionAccumulate::F32).is_ok());
+        assert!(
+            codes
+                .admit_codes(512f32.sqrt().recip(), AttentionAccumulate::F32)
+                .is_ok()
+        );
+        // half scores keep the 16 on the keys: no fold, nothing to refuse
+        assert!(codes.admit_codes(tiny, AttentionAccumulate::F16).is_ok());
     }
 }

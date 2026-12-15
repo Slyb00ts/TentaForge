@@ -2993,6 +2993,13 @@ impl DenseEngine {
                 limits.pool_blocks
             )));
         }
+        // a pool of codes is read 16 bytes a copy: its pitch and every layer's place (below) in whole 16 bytes
+        if codes && !pitch.is_multiple_of(16) {
+            return Err(EngineError(format!(
+                "{}: Gemma 4's pool of codes takes a pitch of {pitch} bytes",
+                crate::engine::pass_attention::CODE_POOL_OFF_16_BYTES
+            )));
+        }
         if (per_layer != 0 && per_layer != gemma4_kernels::PER_LAYER_WIDTH)
             || !hidden.is_multiple_of(256)
             || block.sliding_window == 0
@@ -3046,6 +3053,16 @@ impl DenseEngine {
                 return Err(EngineError(format!(
                     "layer {index}: its place at element {} of a pitch of {pitch} is no whole \
                      {KV_ALIGN_ELEMENTS}-element piece in {tiles} tiles",
+                    place.offset
+                )));
+            }
+            if codes
+                && (!place.offset.is_multiple_of(16 * size(tiles))
+                    || !(pitch / tiles).is_multiple_of(16))
+            {
+                return Err(EngineError(format!(
+                    "{}: layer {index}'s codes at byte {} of a pitch of {pitch} bytes in {tiles} tiles",
+                    crate::engine::pass_attention::CODE_POOL_OFF_16_BYTES,
                     place.offset
                 )));
             }

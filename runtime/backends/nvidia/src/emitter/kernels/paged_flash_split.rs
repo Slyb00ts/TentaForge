@@ -1818,6 +1818,17 @@ fn paged_flash_split_built(
     k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
     let scale2 = fr(&mut k);
     k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
+    // a pool of codes under `f32` scores: a key is its code over 16, and the 16 is taken out of the scale instead of out
+    // of every widened key. A power of two moves no bit: every product of the scores and every partial sum is the same
+    // number over 16 (no `f32` sum of them comes near a subnormal or past the largest), and the scaled score is the same
+    // real number, so it rounds alike. Half accumulators keep the division on the keys (a code's products may pass
+    // half's range). The fold holds only while `scale2 / 16` is a normal `f32`: the host refuses any other scale over a
+    // pool of codes before a launch (`pass_attention::CODE_POOL_SCALE_BELOW_THE_FOLD`), and the 16-byte code copies
+    // below take a pool whose offset and pitch are whole 16 bytes (`CODE_POOL_OFF_16_BYTES`).
+    let keys_folded = codes && accumulate != AttentionAccumulate::F16;
+    if keys_folded {
+        k.line(format!("mul.rn.f32 {scale2}, {scale2}, 0f3D800000;"));
+    }
     let s: Vec<[Reg; 4]> = (0..key_tile / 8)
         .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
         .collect();
@@ -2285,7 +2296,158 @@ fn paged_flash_split_built(
     } else {
         None
     };
+    // **A pool of codes copies 16 codes a copy** (under `f32` scores, the keys' 16 in the scale; hoisted blocks under a
+    // window, no selection): thread `tid` copies chunk `tid % (d / 16)` of the keys `tid / (d / 16) + step j` (`step`
+    // the threads over a row's chunks, eight at heads of 256 and 512) in one 16-byte copy each, into a staging laid out
+    // as the pool's rows (a key's `d` codes, unswizzled), and widens them into the two 16-byte pieces `2 c` and `2 c + 1`
+    // of the key's half row, swizzled by the key as [`copy_f16`] places them (`piece ^ key % 8`; a thread's keys share
+    // `key % 8`). The same halves in the same places as eight codes a copy, in half the copies and their address
+    // arithmetic, and a block's base read once for its chunks.
+    let chunks_a_key = d / 16;
+    let code_keys_a_step = threads / chunks_a_key;
+    let code_chunks = if code_piece.is_some()
+        && keys_folded
+        && hoisted
+        && !selected
+        && swizzled
+        && block_pitch.is_some()
+        && threads.is_multiple_of(chunks_a_key)
+        && code_keys_a_step.is_multiple_of(8)
+        && FLASH_BLOCK_POSITIONS.is_multiple_of(code_keys_a_step)
+        && key_tile.is_multiple_of(code_keys_a_step)
+    {
+        let (ckey0, chunk, slot, half0, half1, csrc) = (
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            rd(&mut k),
+        );
+        k.line(format!(
+            "shr.u32 {ckey0}, {tid}, {};",
+            chunks_a_key.trailing_zeros()
+        ));
+        k.line(format!("and.b32 {chunk}, {tid}, {};", chunks_a_key - 1));
+        // the source: the key head's place in a row, then the chunk (the key's row added by each copy)
+        k.line(format!("mul.lo.u32 {tmp}, {kvh}, {d};"));
+        k.line(format!("mad.lo.u32 {tmp}, {chunk}, 16, {tmp};"));
+        k.line(format!("cvt.u64.u32 {csrc}, {tmp};"));
+        // the staging slot, a shared address: the key's row of codes, then the chunk
+        k.line(format!("mul.lo.u32 {tmp}, {ckey0}, {d};"));
+        k.line(format!("mad.lo.u32 {tmp}, {chunk}, 16, {tmp};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {staging_at};"));
+        k.line(format!("add.u32 {slot}, {tmp}, {sbase};"));
+        // the two half pieces' offsets in a stage: the key's row, then `2 c ^ key % 8` and `(2 c + 1) ^ key % 8`
+        k.line(format!("mul.lo.u32 {tmp}, {ckey0}, {pitch};"));
+        k.line(format!("shl.b32 {chunk}, {chunk}, 1;"));
+        k.line(format!("and.b32 {tmp2}, {ckey0}, 7;"));
+        k.line(format!("xor.b32 {tmp2}, {chunk}, {tmp2};"));
+        k.line(format!("mad.lo.u32 {half0}, {tmp2}, 16, {tmp};"));
+        k.line(format!("xor.b32 {tmp2}, {tmp2}, 1;"));
+        k.line(format!("mad.lo.u32 {half1}, {tmp2}, 16, {tmp};"));
+        let words = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+        let halves = [
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+        ];
+        let pair = [k.reg(RegClass::B16), k.reg(RegClass::B16)];
+        Some((ckey0, slot, half0, half1, csrc, words, halves, pair))
+    } else {
+        None
+    };
+    // a tile's code copies: the keys `step j` on of a thread's chunk, each in the block that holds it
+    let copy_codes = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg]| {
+        let (Some((ckey0, slot, _, _, csrc, ..)), Some((_, row_pitch, block_bytes))) =
+            (code_chunks, block_pitch)
+        else {
+            return;
+        };
+        k.line(format!("add.u32 {pos}, {tile}, {ckey0};"));
+        let past = if values { tile_bytes / 2 } else { 0 };
+        let a_block = FLASH_BLOCK_POSITIONS / code_keys_a_step;
+        for (bi, block) in blocks.iter().enumerate() {
+            // the block's first row, placed in 64 bits as the half copies place it (a tier slot's over the tier's base, at
+            // the tier's pitch), then the thread's key's row
+            k.line(format!("mov.b32 {tmp}, {block};"));
+            let base = tier_base(k, tmp, values);
+            k.line(format!("mul.wide.u32 {src_k}, {tmp}, {block_bytes};"));
+            k.line(format!("add.u64 {src_k}, {src_k}, {csrc};"));
+            k.line(format!("mul.lo.u32 {tmp}, {ckey0}, {row_pitch};"));
+            k.line(format!("cvt.u64.u32 {src_v}, {tmp};"));
+            k.line(format!("add.u64 {src_k}, {src_k}, {src_v};"));
+            k.line(format!("add.u64 {src_k}, {src_k}, {base};"));
+            for i in 0..a_block {
+                let keys = FLASH_BLOCK_POSITIONS * bi as u32 + code_keys_a_step * i;
+                k.line(format!("add.u32 {tmp2}, {pos}, {keys};"));
+                k.line(format!("setp.lt.u32 {inside}, {tmp2}, {kmax};"));
+                if let Some((_, _, lowest)) = lows {
+                    // under a window a position below the block's least visible one is zero-filled, as in `copy_f16`
+                    k.line(format!(
+                        "setp.ge.and.u32 {inside}, {tmp2}, {lowest}, {inside};"
+                    ));
+                }
+                k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+                if i > 0 {
+                    k.line(format!(
+                        "mad.wide.u32 {src_v}, {row_pitch}, {}, {src_k};",
+                        code_keys_a_step * i
+                    ));
+                }
+                k.line(format!(
+                    "cp.async.cg.shared.global [{slot}+{}], [{}], 16, {size};",
+                    keys * d + past,
+                    if i > 0 { src_v } else { src_k }
+                ));
+            }
+        }
+        k.line("cp.async.commit_group;");
+    };
+    // a thread's chunks of 16 codes into their two half pieces each (the keys' 16 is in the scale)
+    let widen_codes = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+        let Some((_, slot, half0, half1, _, words, halves, [lo, hi])) = code_chunks else {
+            return;
+        };
+        let past = if values { tile_bytes } else { 0 };
+        for j in 0..key_tile / code_keys_a_step {
+            let keys = code_keys_a_step * j;
+            k.line(format!(
+                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{slot}+{}];",
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+                keys * d + past / 2
+            ));
+            for (i, word) in words.into_iter().enumerate() {
+                k.line(format!("mov.b32 {{{lo}, {hi}}}, {word};"));
+                k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {lo};", halves[2 * i]));
+                k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {hi};", halves[2 * i + 1]));
+            }
+            for (half, four) in [half0, half1].into_iter().zip(halves.chunks(4)) {
+                k.line(format!("add.u32 {tmp2}, {stage}, {half};"));
+                k.line(format!(
+                    "st.shared.v4.b32 [{tmp2}+{}], {{{}, {}, {}, {}}};",
+                    keys * pitch + past,
+                    four[0],
+                    four[1],
+                    four[2],
+                    four[3]
+                ));
+            }
+        }
+    };
     let ring_copy = |k: &mut KernelBuilder, tile: Reg, values: bool, block: Reg, stage: Reg| {
+        if code_chunks.is_some() {
+            copy_codes(k, tile, values, &[block]);
+            return;
+        }
         let Some((key0, even, odd, src)) = ring_thread else {
             return;
         };
@@ -2373,6 +2535,8 @@ fn paged_flash_split_built(
                 bits: Option<Reg>| {
         if pipelined {
             ring_copy(k, tile, values, blocks[0], stage);
+        } else if code_chunks.is_some() {
+            copy_codes(k, tile, values, blocks);
         } else {
             copy_f16(k, tile, values, blocks, stage, bits);
         }
@@ -2380,6 +2544,10 @@ fn paged_flash_split_built(
     // A pool of codes widens what its copies staged, each thread its own pieces (so no meeting stands between its wait and
     // its widening): the keys or values of the stage at `stage`, in the places the half copies fill.
     let widen_tile = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+        if code_chunks.is_some() {
+            widen_codes(k, values, stage);
+            return;
+        }
         let Some(widen) = code_piece else {
             return;
         };
@@ -2401,10 +2569,14 @@ fn paged_flash_split_built(
             k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
             k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
             k.line(format!("add.u32 {dst}, {dst}, {stage};"));
-            widen.widen_staged(k, (dst, tmp2), !values);
+            widen.widen_staged(k, (dst, tmp2), !values && !keys_folded);
         }
     };
     let widen_ring = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+        if code_chunks.is_some() {
+            widen_codes(k, values, stage);
+            return;
+        }
         let (Some(widen), Some((_, even, odd, _))) = (code_piece, ring_thread) else {
             return;
         };
@@ -2420,7 +2592,7 @@ fn paged_flash_split_built(
             k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
             k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
             k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
-            widen.widen_staged(k, (dst, tmp2), !values);
+            widen.widen_staged(k, (dst, tmp2), !values && !keys_folded);
         }
     };
     let cur_bits = selection.as_ref().map(|sel| sel.cur);

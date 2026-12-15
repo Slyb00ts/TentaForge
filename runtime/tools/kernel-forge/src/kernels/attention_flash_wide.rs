@@ -85,7 +85,9 @@ struct Geometry {
     /// the key's block of four. A null mask selects every block: the program's bits are then the dense walk's.
     /// **A tile no row of the wave's sixteen sees is skipped whole** (its loads, products and softmax update): each
     /// row's mask word is read a word of tiles ahead, and a skipped tile is the identity on every row's running sums
-    /// (see the skip's comment). A nonzero word at `0x4c` walks every tile (the card test's comparison).
+    /// (see the skip's comment). A nonzero word at `0x4c` walks every tile (the card test's comparison). The word at
+    /// `0x3c` (the count's high half) is the chunk's real rows, zero all of them: a row past them reads the last real
+    /// row's mask, since the indexer writes none for a run's padding rows.
     indexed: bool,
 }
 
@@ -1931,7 +1933,7 @@ pub fn write_qwen4_q16_kv2() -> String {
 /// **The prompt attention of Qwen4-35B-A3B's full-attention layers, a wave's rows a key head's query heads over two
 /// tokens** ([`QWEN4_Q16_KV2_HEAD_ROWS`]): a workgroup is one wave, workgroup `g` the token pair `g / 2` of the chunk
 /// and the key head `g mod 2`, so a chunk of `n` rows is `2 · ceil(n / 2)` workgroups. The arguments are
-/// [`write_qwen4_q16_kv2`]'s (`0x40`, `0x48` and `0x4c` included). Each row walks the grouped program's tiles that it
+/// [`write_qwen4_q16_kv2`]'s (`0x3c`, `0x40`, `0x48` and `0x4c` included). Each row walks the grouped program's tiles that it
 /// sees, in the same ascending order, with the same products in the same dimension order, the same softmax update and
 /// the same epilogue, and every tile it skips is one the grouped program walks as the identity on that row, so every
 /// row answers [`write_qwen4_q16_kv2`]'s bits (the AMD backend's permanent card test holds the two to it).
@@ -2637,6 +2639,8 @@ fn emit_body(
         out.line("s_load_dword s58, s[0:1], 0x48");
         out.comment("nonzero: every tile walked, none skipped (the card test's comparison)");
         out.line("s_load_dword s62, s[0:1], 0x4c");
+        out.comment("the chunk's real rows (the count word's high half; zero: every row is real)");
+        out.line("s_load_dword s63, s[0:1], 0x3c");
     }
     if grid && !seats {
         out.comment("the card's slice and the slices of its key-head group");
@@ -2887,7 +2891,18 @@ fn emit_body(
     if indexed {
         out.comment("v4 this lane's row of the mask (its token's, held to the last), v5 the walked tile's word of it:");
         out.comment("every block selected under a null mask");
-        out.line(&format!("v_mul_lo_u32 v4, s58, v{}", tmp + 1));
+        // **A padding row reads its run's last real row's mask** (2026-12-15): the indexer selects for a run's real
+        // rows alone, so a padding row's own mask row is whatever an earlier pass left there; read as its own, an
+        // unwritten row selected nothing, the head-rows wave of two padding tokens walked no tile, its rows answered
+        // 0 / 0, and the next layer appended those NaN values past the run's real positions, where its real rows'
+        // last key tile weighed them zero (NaN). Held to the last real row, a padding row sees what that row sees;
+        // no real row's mask, walk or bits move.
+        out.line("s_cmp_eq_u32 s63, 0");
+        out.line("s_cselect_b32 s63, s16, s63");
+        out.line("s_min_u32 s63, s63, s16");
+        out.line("s_sub_u32 s63, s63, 1");
+        out.line(&format!("v_min_u32 v5, s63, v{}", tmp + 1));
+        out.line("v_mul_lo_u32 v4, s58, v5");
         out.line("v_lshlrev_b32 v4, 2, v4");
         out.line("v_mov_b32 v5, -1");
     }

@@ -1495,3 +1495,80 @@ fn the_qwen4_decode_reader_priced_by_its_slices() {
         );
     }
 }
+
+/// **A chunk's padding rows read its last real row's mask** (2026-12-15): the indexer selects for a run's real rows
+/// alone, so a padded run's padding rows have no mask row of this pass; the count word's high half (`0x3c`) names the
+/// real rows and a row past them reads the last one's. A chunk of 224 rows from 4,200, 212 of them real under
+/// [`drifting_row`]'s masks and its twelve padding rows' mask rows never written (zero), answers on both programs a
+/// finite number in every element of every row, and its real rows answer the bits of the chunk of those 212 rows alone.
+/// Read as real (the high half zero), the head-rows wave of two padding tokens walks no tile and answers NaN, which the
+/// next layer's real rows then read from the cache: the fault a packed Qwen4 prompt pass of tails past a shared prefix
+/// answered.
+///
+/// **Mutation caught:** the mask row held to the count rather than to the real rows, or the high half ignored.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_prompt_attention_holds_a_padding_rows_mask_to_the_last_real_row() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let (first, count, real) = (4_200_usize, 224_usize, 212_usize);
+    let positions = first + count + BLOCK;
+    let cache = cache(&runner, positions);
+    let words = (positions / 4).div_ceil(32);
+    let queries: Vec<f32> = (0..count * ROW)
+        .map(|index| query(first + index / ROW, index % ROW))
+        .collect();
+    let input = upload(&runner, &floats(&queries));
+    let mut masks: Vec<u32> = (0..real)
+        .flat_map(|row| drifting_row(first + row, words))
+        .collect();
+    masks.resize(count * words, 0);
+    let masks = upload(&runner, &words_bytes(&masks));
+    let mut run = |program: Program, rows: usize, real_word: usize| {
+        let output = upload(&runner, &vec![0xff; rows * ROW * 4]);
+        let mut dispatch = prompt_dispatch(
+            program,
+            output.va(),
+            input.va(),
+            &cache,
+            first,
+            rows,
+            Some((masks.va(), words)),
+            false,
+        );
+        for (slot, value) in &mut dispatch.arguments {
+            if *slot == 0x38 {
+                *value |= (real_word as u64) << 32;
+            }
+        }
+        runner
+            .submit(&[dispatch])
+            .expect("the prompt attention runs");
+        output.read_f32(0, rows * ROW).expect("read")
+    };
+    for program in [
+        Program::AttentionFlashWideQ16Kv2,
+        Program::AttentionHeadRowsQ16Kv2,
+    ] {
+        let alone = run(program, real, 0);
+        let padded = run(program, count, real);
+        let not_finite = padded.iter().filter(|value| !value.is_finite()).count();
+        assert_eq!(
+            not_finite, 0,
+            "{program:?}: a padding row answered no number"
+        );
+        let differing = alone
+            .iter()
+            .zip(&padded[..real * ROW])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{program:?}: the real rows moved beside padding"
+        );
+    }
+    let unheld = run(Program::AttentionHeadRowsQ16Kv2, count, 0);
+    assert!(
+        unheld[real * ROW..].iter().any(|value| !value.is_finite()),
+        "the padding rows' unwritten masks no longer leave a pair no tile: the test no longer holds the hazard"
+    );
+}
