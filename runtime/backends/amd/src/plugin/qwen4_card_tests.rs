@@ -408,6 +408,120 @@ fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
     executor::reset();
 }
 
+/// Positions a prompt of [`qwen4_rows_past_several_slices_are_their_own_alone_and_in_batches_of_two_and_eight`] takes,
+/// a seat a slot: decode rows cut into 2 to 8 slices a head (`schedule::wide_row_slices`), past the dense length (2,050)
+/// under the indexer's masks.
+const SLICED_PROMPTS: [usize; SEATS] = [2_100, 600, 8_200, 1_100, 4_100, 700, 2_600, 520];
+
+/// The window [`qwen4_rows_past_several_slices_are_their_own_alone_and_in_batches_of_two_and_eight`] loads.
+const SLICED_WINDOW: u64 = 8_448;
+
+/// **A Qwen4 decode row cut into several slices is its own alone and inside steps of 2 and 8 seats** (TF-P02-140,
+/// 2026-12-15: the decode attention cut by the square root of a row's reach, `schedule::wide_row_slices`; CLAUDE.md "One
+/// path"). Eight seats hold prompts of 520 to 8,200 tokens (rows of 2 to 8 slices, five past the indexer's dense
+/// length). Alone, each prompt is prefilled one 256-token chunk a call and stepped [`STEPS`] greedy tokens in words of
+/// one row, every row kept; then the seats are cut back, prefilled again, and stepped with the same tokens in words of
+/// 2 and of 8 rows: every decode row is its lone run's, bit for bit. The reader's answer against the binary64 reference
+/// at those cuts is `the_qwen4_decode_reader_cut_by_its_reach_answers_the_reference`.
+///
+/// **Mutation caught:** a batched step's rows cut by its longest row's slices rather than each by its own reach:
+/// 5,959,520 decode values of the steps of 2 differ.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_rows_past_several_slices_are_their_own_alone_and_in_batches_of_two_and_eight() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load(None, SLICED_WINDOW) else {
+        return;
+    };
+    let chunk = crate::kernels::working::CHUNK_TOKENS;
+    // a long prompt: the questions' tokens one after another, from the slot's own question on
+    let prompts: Vec<Vec<u32>> = (0..SEATS)
+        .map(|slot| {
+            (0..)
+                .flat_map(|at| loaded.prompts[(slot + at) % SEATS].clone())
+                .take(SLICED_PROMPTS[slot])
+                .collect()
+        })
+        .collect();
+    let prefill = |loaded: &mut Loaded, slot: usize| -> Vec<f32> {
+        loaded.side.release(slot as u32);
+        loaded
+            .host
+            .fresh_seat(&loaded.text, slot as u32, SLICED_WINDOW);
+        let prompt = &prompts[slot];
+        let mut last = Vec::new();
+        for (at, tokens) in prompt.chunks(chunk).enumerate() {
+            last = loaded.chunk_call(&[(
+                slot,
+                (at * chunk) as u64,
+                tokens.to_vec(),
+                prompt.len() as u64,
+            )]);
+        }
+        last.into_iter().next().expect("the prompt's last row")
+    };
+    // ---- alone ------------------------------------------------------------------------------
+    let mut decode_rows: Vec<Vec<Vec<f32>>> = Vec::with_capacity(SEATS);
+    let mut tokens: Vec<Vec<u32>> = Vec::with_capacity(SEATS);
+    for (slot, length) in SLICED_PROMPTS.iter().enumerate() {
+        let mut token = argmax(&prefill(&mut loaded, slot));
+        let mut seat_tokens = Vec::with_capacity(STEPS);
+        let mut seat_rows = Vec::with_capacity(STEPS);
+        for step in 0..STEPS {
+            seat_tokens.push(token);
+            let row = loaded
+                .steps(&[(slot, token, (length + step) as u64)])
+                .into_iter()
+                .next()
+                .expect("a row");
+            assert!(
+                row.iter().all(|value| value.is_finite()),
+                "a row of numbers"
+            );
+            token = argmax(&row);
+            seat_rows.push(row);
+        }
+        tokens.push(seat_tokens);
+        decode_rows.push(seat_rows);
+    }
+    println!("qwen4 sliced greedy tokens alone={tokens:?}");
+    // ---- in batches ---------------------------------------------------------------------------
+    for count in [2_usize, 8] {
+        let mut decode_differing = 0;
+        for group in (0..SEATS).collect::<Vec<_>>().chunks(count) {
+            for slot in group {
+                prefill(&mut loaded, *slot);
+            }
+            for step in 0..STEPS {
+                let steps: Vec<(usize, u32, u64)> = group
+                    .iter()
+                    .map(|slot| {
+                        (
+                            *slot,
+                            tokens[*slot][step],
+                            (SLICED_PROMPTS[*slot] + step) as u64,
+                        )
+                    })
+                    .collect();
+                let rows = loaded.steps(&steps);
+                decode_differing += group
+                    .iter()
+                    .zip(&rows)
+                    .map(|(slot, row)| differing(row, &decode_rows[*slot][step]))
+                    .sum::<usize>();
+            }
+        }
+        println!("qwen4 sliced batch={count} decode_differing={decode_differing}");
+        assert_eq!(
+            decode_differing, 0,
+            "a decode row inside a step of {count} rows"
+        );
+    }
+    drop(loaded);
+    executor::reset();
+}
+
 /// Positions a long prompt of [`qwen4_whole_chunks_packed_in_one_pass_answer_their_own_passes`] takes, a seat a slot.
 const LONG_PROMPTS: [usize; SEATS] = [700, 300, 1_000, 520, 1_300, 260, 900, 600];
 

@@ -1076,11 +1076,14 @@ pub(crate) struct WideSplitRule {
 }
 
 /// **The rule of `target`.** gfx1201, measured on one decode row and on eight rows of eight seats in one dispatch
-/// (`evidence/TF-P02-140/amd-decode-attention-split-20261215.md`): the 27B's `AttentionWide` over four key heads at
-/// 2K, 8K, 32K and 128K is fastest at 4, 8, 16 and 32 slices (32.7, 87.4, 256.4 and 993 us a layer against 48.0, 119.3,
-/// 297.5 and 1,045 at the former walk of 4,096 positions a slice), its eight rows no slower anywhere and 9 % faster at
-/// 8K; Qwen4's `AttentionWideIndexed` over two key heads at 2K, 8K and 32K at 4 to 8, 8 and 16 (24.3, 27.8 and
-/// 72.8 us). Both are the slices this rule cuts, whatever the key heads, so the rule reads none.
+/// (`evidence/TF-P02-140/amd-decode-attention-split-20261215.md`): the rule's 4, 8, 16 and 32 slices at 2K, 8K, 32K and
+/// 128K are within 0.6 % of every one-row best of the 27B's `AttentionWide` over four key heads (32.7, 87.4, 256.4 and
+/// 993 us a layer against 48.0, 119.3, 297.5 and 1,045 at the former walk of 4,096 positions a slice; 8 slices at 2K
+/// 0.2 % faster, every 128K candidate 32) and of Qwen4's `AttentionWideIndexed` over two key heads (8 slices at 2K 0.6 %
+/// faster), the 27B's eight rows no slower anywhere and 9 % faster at 8K. At the indexer's production budget Qwen4's
+/// reader is within 1.2 % of its best but under a recent-weighted 8K selection (16 slices 17 % faster on that dispatch,
+/// at most 0.7 % of a step): no reach answers both selections, so the indexed reader keeps this rule, which reads no key
+/// heads.
 #[must_use]
 pub(crate) const fn wide_split_rule(target: Fp8Target) -> WideSplitRule {
     match target {

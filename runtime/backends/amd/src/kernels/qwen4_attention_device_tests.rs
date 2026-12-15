@@ -1421,77 +1421,180 @@ fn the_qwen4_share_append_writes_the_whole_appends_rows_head_for_head() {
     assert!(written >= 71 * KV_ROW - 4);
 }
 
-/// **Qwen4's one-row decode attention priced by its slices** (a diagnostic, never a gate): a row at 2,047, 8,191 and
-/// 32,767 positions, `AttentionWideIndexed` cut into 1 to 32 slices a head; past the dense length (2,050) under the
-/// indexer's mask, here one block in four and the row's own (the 2,048-position budget at 8K, more past it). Ten
-/// dispatches (the model's full-attention layers) in one submission, best of five; prints a dispatch's microseconds.
+/// **A decode row's mask at the indexer's budget** (`tenta_schedule::qsa::BUDGET_BLOCKS`, 512 complete blocks, and the
+/// block the row stands in): spread evenly over the row's complete blocks, or (`recent`) half of them its last 256
+/// complete blocks and half spread over the rest.
+fn budget_mask(position: usize, words: usize, recent: bool) -> Vec<u32> {
+    let budget = tenta_schedule::qsa::BUDGET_BLOCKS;
+    let complete = (position + 1) / 4;
+    let mut mask = vec![0_u32; words];
+    let mut select = |block: usize| mask[block / 32] |= 1 << (block % 32);
+    if complete <= budget {
+        (0..complete).for_each(&mut select);
+    } else if recent {
+        let tail = budget / 2;
+        (complete - tail..complete).for_each(&mut select);
+        let rest = complete - tail;
+        (0..budget - tail).for_each(|index| select(index * rest / (budget - tail)));
+    } else {
+        (0..budget).for_each(|index| select(index * complete / budget));
+    }
+    select(position / 4);
+    mask
+}
+
+/// `AttentionWideIndexed` over `cache` for the query at `positions - 1`, each head cut into `slices` slices as a decode
+/// step cuts it, under `mask` where given; `layers` dispatches in one submission, `timed` submissions of them after one
+/// warm one. The answer (`16 x 256`) and the best submission's microseconds a dispatch.
+fn decode_sliced(
+    runner: &mut DispatchRunner,
+    cache: &Cache,
+    positions: usize,
+    slices: usize,
+    mask: Option<&[u32]>,
+    (layers, timed): (usize, usize),
+) -> (Vec<f32>, f64) {
+    let position = positions - 1;
+    let queries: Vec<f32> = (0..ROW).map(|element| query(position, element)).collect();
+    let input = upload(runner, &floats(&queries));
+    let output = upload(runner, &vec![0; ROW * 4]);
+    let per = positions.div_ceil(slices).next_multiple_of(8);
+    let slice_rows = upload(runner, &vec![0; slices * HEADS * HEAD * 4]);
+    let slice_pairs = upload(runner, &vec![0; slices * HEADS * 2 * 4]);
+    let counters = upload(runner, &[0; HEADS * 4]);
+    let mask_buffer = upload(runner, &words_bytes(mask.unwrap_or(&[])));
+    let mut arguments = attention_sliced_arguments(
+        output.va(),
+        input.va(),
+        cache.keys.va(),
+        cache.values.va(),
+        positions,
+        HEADS,
+        GROUP,
+        KV_ROW,
+        1.0 / (HEAD as f32).sqrt(),
+        0,
+        false,
+        slice_rows.va(),
+        slice_pairs.va(),
+        counters.va(),
+        slices,
+        per,
+        RowVa::flat(cache.table.va()),
+    );
+    if let Some(mask) = mask {
+        arguments.push((0x80, mask_buffer.va()));
+        arguments.push((0x88, mask.len() as u64));
+    }
+    let one = Dispatch {
+        program: Program::AttentionWideIndexed,
+        barrier: true,
+        workgroups: (HEADS * slices) as u32,
+        arguments,
+    };
+    let plan: Vec<Dispatch> = (0..layers).map(|_| one.clone()).collect();
+    runner.submit(&plan).expect("the decode reader runs");
+    let mut best = f64::MAX;
+    for _ in 0..timed {
+        let took = runner.submit(&plan).expect("the decode reader runs");
+        best = best.min(took.as_secs_f64() / layers as f64);
+    }
+    (output.read_f32(0, ROW).expect("read"), best * 1e6)
+}
+
+/// **A decode row cut by its reach answers the reference past several slice boundaries** (TF-P02-140, 2026-12-15:
+/// [`super::schedule::wide_row_slices`], new bits from 512 positions on): a row at 600, 2,100 and 8,200 positions (2, 4
+/// and 8 slices a head, each slice's fold crossing the next's boundary) behind a reversed table, dense and, past the
+/// dense length (2,050), under the indexer's production budget ([`budget_mask`], spread and recent), cut as a step cuts
+/// it and cut into one slice: every head of both within `5e-3` of [`attend_on_host`]. A row's bits alone and inside a
+/// batch are held by `verify_attention::tests` and the model's
+/// `qwen4_rows_past_several_slices_are_their_own_alone_and_in_batches_of_two_and_eight`.
+///
+/// **Mutation caught:** a slice a tile of eight positions shorter than the cut, the last slice's tail unread: 0.0175 at
+/// 600 positions.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_decode_reader_cut_by_its_reach_answers_the_reference() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let cache = cache(&runner, 8_200);
+    for (positions, mask) in [(600_usize, None), (2_100, None), (8_200, None)]
+        .into_iter()
+        .chain(
+            [2_100, 8_200]
+                .into_iter()
+                .flat_map(|positions| [(positions, Some(false)), (positions, Some(true))]),
+        )
+    {
+        let position = positions - 1;
+        let words = (positions / 4).div_ceil(32);
+        let mask = mask.map(|recent| budget_mask(position, words, recent));
+        let slices = super::schedule::wide_row_slices(positions);
+        assert!(slices > 1, "a row of {positions} positions is cut");
+        let mut worst = 0.0_f64;
+        for cut in [slices, 1] {
+            let (got, _) =
+                decode_sliced(&mut runner, &cache, positions, cut, mask.as_deref(), (1, 0));
+            for head in 0..HEADS {
+                for (d, expected) in attend_on_host(position, head, mask.as_deref())
+                    .iter()
+                    .enumerate()
+                {
+                    let value = got[head * HEAD + d];
+                    assert!(
+                        value.is_finite(),
+                        "{positions} positions, {cut} slices, head {head}: {value}"
+                    );
+                    worst = worst.max((f64::from(value) - expected).abs());
+                }
+            }
+        }
+        println!(
+            "qwen4-attention decode positions={positions} slices={slices} masked={} max_error={worst:.9}",
+            mask.is_some()
+        );
+        assert!(
+            worst <= ATTENTION_TOLERANCE,
+            "{positions} positions: {worst} past {ATTENTION_TOLERANCE}"
+        );
+    }
+}
+
+/// **Qwen4's one-row decode attention priced by its slices** (a diagnostic, never a gate): a row at 2,048, 8,192,
+/// 32,768 and 131,072 positions, `AttentionWideIndexed` cut into 1 to 32 slices a head; past the dense length (2,050)
+/// under the indexer's production budget ([`budget_mask`]: 512 complete blocks and the row's open one), spread evenly
+/// over the reach or half of them on its last 256 blocks. Ten dispatches (the model's full-attention layers) in one
+/// submission, best of five; prints a dispatch's microseconds.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
 fn the_qwen4_decode_reader_priced_by_its_slices() {
-    const LAYERS: usize = 10;
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
-    for (positions, slices) in [2_048_usize, 8_192, 32_768]
-        .into_iter()
-        .flat_map(|positions| [1_usize, 2, 4, 8, 16, 32].map(|slices| (positions, slices)))
+    let cases = [(2_048_usize, false)].into_iter().chain(
+        [8_192, 32_768, 131_072]
+            .into_iter()
+            .flat_map(|positions| [(positions, false), (positions, true)]),
+    );
+    for ((positions, recent), slices) in
+        cases.flat_map(|case| [1_usize, 2, 4, 8, 16, 32].map(|slices| (case, slices)))
     {
         let cache = cache(&runner, positions);
         let position = positions - 1;
-        let queries: Vec<f32> = (0..ROW).map(|element| query(position, element)).collect();
-        let input = upload(&runner, &floats(&queries));
-        let output = upload(&runner, &vec![0; ROW * 4]);
-        let per = positions.div_ceil(slices).next_multiple_of(8);
-        let slice_rows = upload(&runner, &vec![0; slices * HEADS * HEAD * 4]);
-        let slice_pairs = upload(&runner, &vec![0; slices * HEADS * 2 * 4]);
-        let counters = upload(&runner, &[0; HEADS * 4]);
         let masked = position > 2_050;
         let words = (positions / 4).div_ceil(32);
-        let mut mask = vec![0x1111_1111_u32; words];
-        mask[position / 4 / 32] |= 1 << (position / 4 % 32);
-        let mask_buffer = upload(&runner, &words_bytes(&mask));
-        let mut arguments = attention_sliced_arguments(
-            output.va(),
-            input.va(),
-            cache.keys.va(),
-            cache.values.va(),
+        let mask = masked.then(|| budget_mask(position, words, recent));
+        let (got, us) = decode_sliced(
+            &mut runner,
+            &cache,
             positions,
-            HEADS,
-            GROUP,
-            KV_ROW,
-            1.0 / (HEAD as f32).sqrt(),
-            0,
-            false,
-            slice_rows.va(),
-            slice_pairs.va(),
-            counters.va(),
             slices,
-            per,
-            RowVa::flat(cache.table.va()),
+            mask.as_deref(),
+            (10, 5),
         );
-        if masked {
-            arguments.push((0x80, mask_buffer.va()));
-            arguments.push((0x88, words as u64));
-        }
-        let one = Dispatch {
-            program: Program::AttentionWideIndexed,
-            barrier: true,
-            workgroups: (HEADS * slices) as u32,
-            arguments,
-        };
-        let plan: Vec<Dispatch> = (0..LAYERS).map(|_| one.clone()).collect();
-        runner.submit(&plan).expect("warm");
-        let mut best = f64::MAX;
-        for _ in 0..5 {
-            let took = runner.submit(&plan).expect("the rows run");
-            best = best.min(took.as_secs_f64() / LAYERS as f64);
-        }
-        let got = output.read_f32(0, ROW).expect("read");
         assert!(
             got.iter().all(|value| value.is_finite()),
             "a row of no number"
         );
         println!(
-            "qwen4_decode_attention positions={positions} slices={slices} masked={masked} us_each={:.2}",
-            best * 1e6
+            "qwen4_decode_attention positions={positions} slices={slices} masked={masked} recent={recent} us_each={us:.2}"
         );
     }
 }
@@ -1499,76 +1602,132 @@ fn the_qwen4_decode_reader_priced_by_its_slices() {
 /// **A chunk's padding rows read its last real row's mask** (2026-12-15): the indexer selects for a run's real rows
 /// alone, so a padded run's padding rows have no mask row of this pass; the count word's high half (`0x3c`) names the
 /// real rows and a row past them reads the last one's. A chunk of 224 rows from 4,200, 212 of them real under
-/// [`drifting_row`]'s masks and its twelve padding rows' mask rows never written (zero), answers on both programs a
-/// finite number in every element of every row, and its real rows answer the bits of the chunk of those 212 rows alone.
-/// Read as real (the high half zero), the head-rows wave of two padding tokens walks no tile and answers NaN, which the
-/// next layer's real rows then read from the cache: the fault a packed Qwen4 prompt pass of tails past a shared prefix
-/// answered.
+/// [`drifting_row`]'s masks and its twelve padding rows' mask rows never written (zero), answers on both programs of
+/// both cache forms (the whole cache's `Q16Kv2` pair, and each key head's `Q8Kv1` pair over its own card's cache) a
+/// finite number in every element of every row; its real rows answer the bits of the chunk of those 212 rows alone; and
+/// every row, padding rows included, answers the bits of the same 224 rows read as real under masks whose twelve padding
+/// rows are written copies of the last real row's. Read as real (the high half zero), the head-rows wave of two padding
+/// tokens walks no tile and answers NaN, which the next layer's real rows then read from the cache: the fault a packed
+/// Qwen4 prompt pass of tails past a shared prefix answered.
 ///
-/// **Mutation caught:** the mask row held to the count rather than to the real rows, or the high half ignored.
+/// **Mutation caught:** the mask row held to the count rather than to the real rows, or the high half ignored, in any of
+/// the four readers: the grouped reader's padding rows stay finite without the clamp (its real rows drive the tile
+/// walk), but they then read a zero mask and differ from the replicated mask's rows.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_qwen4_prompt_attention_holds_a_padding_rows_mask_to_the_last_real_row() {
+    const SHARE_ROW: usize = GROUP * HEAD;
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let (first, count, real) = (4_200_usize, 224_usize, 212_usize);
     let positions = first + count + BLOCK;
-    let cache = cache(&runner, positions);
-    let words = (positions / 4).div_ceil(32);
-    let queries: Vec<f32> = (0..count * ROW)
-        .map(|index| query(first + index / ROW, index % ROW))
+    let blocks = positions.div_ceil(BLOCK) + 1;
+    let whole = cache_in(&runner, positions, blocks);
+    let shares: Vec<Cache> = (0..KV_HEADS)
+        .map(|key_head| share_cache_in(&runner, positions, blocks, key_head))
         .collect();
-    let input = upload(&runner, &floats(&queries));
-    let mut masks: Vec<u32> = (0..real)
+    let words = (positions / 4).div_ceil(32);
+    let real_masks: Vec<u32> = (0..real)
         .flat_map(|row| drifting_row(first + row, words))
         .collect();
-    masks.resize(count * words, 0);
-    let masks = upload(&runner, &words_bytes(&masks));
-    let mut run = |program: Program, rows: usize, real_word: usize| {
-        let output = upload(&runner, &vec![0xff; rows * ROW * 4]);
-        let mut dispatch = prompt_dispatch(
-            program,
-            output.va(),
-            input.va(),
-            &cache,
-            first,
-            rows,
-            Some((masks.va(), words)),
-            false,
-        );
-        for (slot, value) in &mut dispatch.arguments {
-            if *slot == 0x38 {
-                *value |= (real_word as u64) << 32;
+    let mut unwritten = real_masks.clone();
+    unwritten.resize(count * words, 0);
+    let mut replicated = real_masks.clone();
+    let last = real_masks[(real - 1) * words..].to_vec();
+    for _ in real..count {
+        replicated.extend_from_slice(&last);
+    }
+    let unwritten = upload(&runner, &words_bytes(&unwritten));
+    let replicated = upload(&runner, &words_bytes(&replicated));
+    // (program, cache, the key head a share reads or none, its row's width)
+    let mut readers: Vec<(Program, &Cache, Option<usize>, usize)> = vec![
+        (Program::AttentionFlashWideQ16Kv2, &whole, None, ROW),
+        (Program::AttentionHeadRowsQ16Kv2, &whole, None, ROW),
+    ];
+    for (key_head, share) in shares.iter().enumerate() {
+        readers.push((
+            Program::AttentionFlashWideQ8Kv1,
+            share,
+            Some(key_head),
+            SHARE_ROW,
+        ));
+        readers.push((
+            Program::AttentionHeadRowsQ8Kv1,
+            share,
+            Some(key_head),
+            SHARE_ROW,
+        ));
+    }
+    for (program, cache, key_head, row) in readers {
+        let queries: Vec<f32> = (0..count * row)
+            .map(|index| match key_head {
+                None => query(first + index / row, index % row),
+                Some(head) => share_query(head, first + index / row, index % row),
+            })
+            .collect();
+        let input = upload(&runner, &floats(&queries));
+        let mut run = |rows: usize, masks: &MemoryBuffer, real_word: usize| {
+            let output = upload(&runner, &vec![0xff; rows * row * 4]);
+            let mut dispatch = prompt_dispatch(
+                program,
+                output.va(),
+                input.va(),
+                cache,
+                first,
+                rows,
+                Some((masks.va(), words)),
+                false,
+            );
+            for (slot, value) in &mut dispatch.arguments {
+                if *slot == 0x38 {
+                    *value |= (real_word as u64) << 32;
+                }
             }
-        }
-        runner
-            .submit(&[dispatch])
-            .expect("the prompt attention runs");
-        output.read_f32(0, rows * ROW).expect("read")
-    };
-    for program in [
-        Program::AttentionFlashWideQ16Kv2,
-        Program::AttentionHeadRowsQ16Kv2,
-    ] {
-        let alone = run(program, real, 0);
-        let padded = run(program, count, real);
+            if key_head.is_some() {
+                // one key head: the head-rows program a token pair a workgroup, the grouped program one tile of its
+                // eight heads
+                dispatch.workgroups = if program == Program::AttentionHeadRowsQ8Kv1 {
+                    rows.div_ceil(program.query_tile())
+                } else {
+                    rows.div_ceil(16) * GROUP / program.heads_per_workgroup()
+                } as u32;
+            }
+            runner
+                .submit(&[dispatch])
+                .expect("the prompt attention runs");
+            output.read_f32(0, rows * row).expect("read")
+        };
+        let name = format!("{program:?} key head {key_head:?}");
+        let alone = run(real, &unwritten, 0);
+        let padded = run(count, &unwritten, real);
+        let copied = run(count, &replicated, count);
         let not_finite = padded.iter().filter(|value| !value.is_finite()).count();
-        assert_eq!(
-            not_finite, 0,
-            "{program:?}: a padding row answered no number"
-        );
-        let differing = alone
+        assert_eq!(not_finite, 0, "{name}: a padding row answered no number");
+        let moved = alone
             .iter()
-            .zip(&padded[..real * ROW])
+            .zip(&padded[..real * row])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(moved, 0, "{name}: the real rows moved beside padding");
+        let differing = copied
+            .iter()
+            .zip(&padded)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
         assert_eq!(
             differing, 0,
-            "{program:?}: the real rows moved beside padding"
+            "{name}: a padding row did not read the last real row's mask"
         );
+        let unheld = run(count, &unwritten, 0);
+        let unheld_differ = unheld[real * row..]
+            .iter()
+            .zip(&copied[real * row..])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert!(
+            unheld_differ > 0,
+            "{name}: the padding rows' unwritten masks answer the replicated mask's bits: the test no longer holds the \
+             hazard"
+        );
+        eprintln!("{name}: unheld padding values differing {unheld_differ}");
     }
-    let unheld = run(Program::AttentionHeadRowsQ16Kv2, count, 0);
-    assert!(
-        unheld[real * ROW..].iter().any(|value| !value.is_finite()),
-        "the padding rows' unwritten masks no longer leave a pair no tile: the test no longer holds the hazard"
-    );
 }
