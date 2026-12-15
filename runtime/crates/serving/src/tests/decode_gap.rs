@@ -904,6 +904,7 @@ fn packed_cut_beside(packed: bool, late: bool, line: usize) -> PackedCut {
             least: 32,
             seats: 4,
             burst_lead: 0,
+            led_whole: usize::MAX,
         }),
         ..BackendRules::UNBATCHED
     });

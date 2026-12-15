@@ -3900,9 +3900,24 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         self.carries_a_led_member(&self.packed_call(carrying, self.rules.prefill_call_rows, false))
     }
 
+    /// **The prompt tokens the seated members of the last led burst have left** ([`Self::led_burst`]).
+    fn led_burst_rest(&self) -> usize {
+        self.seated
+            .iter()
+            .filter(|seat| self.led_burst.contains(&seat.flight.request()))
+            .map(|seat| seat.flight.prefill_remaining())
+            .sum()
+    }
+
     /// **Whether `call` carries a seat of the last led burst** ([`Self::led_burst`]).
+    /// A burst whose seats have more prompt tokens left than the backend's row
+    /// ([`tenta_schedule::planner::led_burst_rides_whole`]) carries none: its calls keep the gap and are cut beside the lead.
     fn carries_a_led_member(&self, call: &[(RequestSlotId, crate::execute::PrefillChunk)]) -> bool {
         !self.led_burst.is_empty()
+            && tenta_schedule::planner::led_burst_rides_whole(
+                self.rules.packed_cut,
+                self.led_burst_rest(),
+            )
             && call.iter().any(|(slot, _)| {
                 self.seated.iter().any(|seat| {
                     seat.flight.slot() == *slot && self.led_burst.contains(&seat.flight.request())

@@ -460,12 +460,29 @@ pub fn pack_prompts(
 /// order's head (the fewest tokens left) is no longer than the row, it is written first, alone, and the rest are packed
 /// after it as before. The Apple GPU's row is its call's rows; AMD's reaches any head (a lone prompt's pass there is
 /// no slower a token than a packed call's).
+///
+/// **And how many prompt tokens a led burst's seats may have left for its calls to run whole beside the lead**
+/// (`led_whole`, the backend's row; [`led_burst_rides_whole`]): the burst's calls run whole and the lead decodes one
+/// row between them, so the lead waits a whole call a token for as long as the burst writes. The Apple GPU's row reaches
+/// any burst; AMD's holds a burst of eight 2K prompts whole (seven members, 14,336 tokens) and keeps the decode gap
+/// beside members with more left (four 64K members rode 255 whole calls of 1,024 rows, 180 to 217 ms each, and the lead
+/// decoded at 3.7 t/s for 69 s, `evidence/TF-P02-140/amd-decode-beside-a-led-burst-20261215.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedCut {
     pub runs: usize,
     pub least: usize,
     pub seats: usize,
     pub burst_lead: usize,
+    pub led_whole: usize,
+}
+
+/// **Whether a led burst's calls still run whole beside its lead** ([`PackedCut::led_whole`]): where the backend's row
+/// holds the prompt tokens the burst's seats have left (`rest`). Past the row the driver keeps its decode gap for the
+/// burst's calls as for any other, so they are cut at their layers' ends beside the lead; once the burst's rest comes
+/// within the row they run whole again.
+#[must_use]
+pub fn led_burst_rides_whole(cut: Option<PackedCut>, rest: usize) -> bool {
+    cut.is_some_and(|cut| rest <= cut.led_whole)
 }
 
 /// **Whether a packed call carries the head's prompt alone, ahead of a burst** ([`PackedCut::burst_lead`]; the Apple
@@ -3432,6 +3449,7 @@ mod tests {
             least: 32,
             seats: 8,
             burst_lead: 4_096,
+            led_whole: usize::MAX,
         });
         let off = on.map(|cut| super::PackedCut {
             burst_lead: 0,
@@ -3464,6 +3482,7 @@ mod tests {
             least: 32,
             seats: 4,
             burst_lead: 0,
+            led_whole: usize::MAX,
         };
         let rules = BackendRules {
             prefill_call_rows: 2_048,

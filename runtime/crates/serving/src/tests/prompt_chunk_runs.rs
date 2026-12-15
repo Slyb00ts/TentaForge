@@ -414,6 +414,7 @@ fn a_burst_seated(burst_lead: usize, call_rows: usize, head_alone: bool) -> Burs
             least: 32,
             seats: 4,
             burst_lead,
+            led_whole: usize::MAX,
         }),
         ..crate::concurrent::BackendRules::UNBATCHED
     });
@@ -584,6 +585,17 @@ fn a_bursts_head_is_led_by_the_rows_length_not_the_calls() {
 /// A packed driver with the burst lead on: calls of `call_rows`, chunk runs, and the scripted executor `steps` (four
 /// seats, packing, running chunks); `gap` keeps a 250 ms decode gap on virtual time with every budgeted pass cut in three.
 fn lead_world(steps: ScriptedSteps, call_rows: usize, gap: bool) -> ConcurrentWorld {
+    lead_world_holding(steps, call_rows, gap, usize::MAX)
+}
+
+/// [`lead_world`] whose row lets a led burst's calls run whole only while its seats have at most `led_whole` prompt
+/// tokens left ([`tenta_schedule::planner::PackedCut::led_whole`]).
+fn lead_world_holding(
+    steps: ScriptedSteps,
+    call_rows: usize,
+    gap: bool,
+    led_whole: usize,
+) -> ConcurrentWorld {
     let mut steps = steps.packing_prefill().running_chunks(None);
     if gap {
         steps = steps
@@ -605,6 +617,7 @@ fn lead_world(steps: ScriptedSteps, call_rows: usize, gap: bool) -> ConcurrentWo
             least: 32,
             seats: 4,
             burst_lead: call_rows,
+            led_whole,
         }),
         ..crate::concurrent::BackendRules::UNBATCHED
     });
@@ -769,6 +782,59 @@ fn a_led_bursts_gap_stays_off_only_for_its_own_seats_calls() {
     );
 }
 
+/// **A led burst's calls run whole beside its lead only while its seats' rest is within the row**
+/// ([`tenta_schedule::planner::led_burst_rides_whole`], AMD's own-64K cell of 2026-12-15: four 64K members rode 255 whole
+/// calls and the lead decoded at 3.7 t/s): a one-chunk head leads two 360-byte prompts on calls of 128 rows. Under a row
+/// that holds any rest (`usize::MAX`, the Apple GPU's) no member's call is offered a cut while the head decodes; under a
+/// row of zero every member's call keeps the gap, and some are offered a cut beside the decoding head. Every request
+/// answers under both.
+///
+/// **Mutation.** `led_burst_rides_whole` answering `true`, or `carries_a_led_member` not asking it: no member's call is
+/// cut under the zero row and this fails.
+#[test]
+fn a_led_bursts_calls_keep_the_gap_past_the_rows_rest() {
+    let members_cut = |led_whole: usize| -> usize {
+        let mut world = lead_world_holding(
+            ScriptedSteps::new(Vec::new()).holding(four_scripts()),
+            128,
+            true,
+            led_whole,
+        );
+        world.seat(&prompt_of(12)).expect("the head, seat 0");
+        for seat in 1..3 {
+            world
+                .seat(&prompt_of(60))
+                .unwrap_or_else(|_| panic!("request {seat}"));
+        }
+        for _ in 0..10_000 {
+            let turn = world.advance().expect("a turn");
+            if turn == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            world.serving.take_answers().len(),
+            3,
+            "every request answers"
+        );
+        let steps = world.steps.borrow();
+        steps
+            .cut_calls
+            .iter()
+            .filter(|call| call.iter().any(|chunk| chunk.0 != 0))
+            .count()
+    };
+    assert_eq!(
+        members_cut(usize::MAX),
+        0,
+        "a member's call was cut under a row that holds any rest"
+    );
+    assert!(
+        members_cut(0) > 0,
+        "no member's call kept the gap past the row"
+    );
+}
+
 /// **A head that wrote a chunk alone before the burst seated beside it still leads it** (the 64K burst of 2026-12-15,
 /// whose first request wrote a chunk before the seven others were read and was then packed with them, all eight
 /// answering at 76 s): its own chunks start nothing, so its rest is written alone, a run or a call of its chunk alone,
@@ -843,6 +909,7 @@ fn seats_seated_late(words: &[usize], seated_after: &[Option<(u32, u64)>]) -> La
             least: 32,
             seats: 4,
             burst_lead: usize::MAX,
+            led_whole: usize::MAX,
         }),
         ..crate::concurrent::BackendRules::UNBATCHED
     });

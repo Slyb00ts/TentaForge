@@ -2956,6 +2956,12 @@ pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
 /// (`evidence/TF-P02-140/raw/amd-scoreboard-20261215/qwen4-35b-a3b/`).
 pub(crate) const AMD_BURST_LEAD_TOKENS: usize = usize::MAX;
 
+/// **The prompt tokens a led burst's seats may have left for its calls to run whole beside the lead on AMD**
+/// ([`tenta_serving::concurrent::PackedCut::led_whole`]): seven 2K members (14,336 tokens, about 2.7 s of whole calls on one
+/// R9700) ride whole as the burst lead's cell measured them; a burst of longer prompts keeps the decode gap and its calls
+/// are cut beside the lead (`evidence/TF-P02-140/amd-decode-beside-a-led-burst-20261215.md`).
+pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
+
 /// **Whether `backend` cuts a packed prompt call's pass at its layers' ends for this model** (ABI 82, ADR-0013 amendment of
 /// 2026-12-11 on a packed call's cut; [`tenta_serving::concurrent::BackendRules::packed_cut`]): the Apple GPU's Stream
 /// program (a routed-stream model, Qwen4-35B-A3B), which walks a copy of every run's record through the segments of a
@@ -2995,6 +3001,7 @@ pub(crate) fn packed_cut(
                     seats: runs,
                     // the head the call's rows hold (the word)
                     burst_lead: offered,
+                    led_whole: usize::MAX,
                 },
             )
         }
@@ -3014,6 +3021,7 @@ pub(crate) fn packed_cut(
                 least: 2,
                 seats: AMD_PACKED_CUT_SEATS.min(runs),
                 burst_lead: AMD_BURST_LEAD_TOKENS,
+                led_whole: AMD_LED_WHOLE_TOKENS,
             })
         }
         _ => {
@@ -8570,6 +8578,7 @@ mod pass_rules_tests {
             least: 2,
             seats: AMD_PACKED_CUT_SEATS,
             burst_lead: AMD_BURST_LEAD_TOKENS,
+            led_whole: AMD_LED_WHOLE_TOKENS,
         });
         let packing = |call: usize| DeviceFigures {
             prefill_call_rows: call,
@@ -8606,6 +8615,7 @@ mod pass_rules_tests {
                     least: 2,
                     seats: 2,
                     burst_lead: AMD_BURST_LEAD_TOKENS,
+                    led_whole: AMD_LED_WHOLE_TOKENS,
                 })
             );
         }
@@ -8617,6 +8627,7 @@ mod pass_rules_tests {
                 least: 32,
                 seats: 4,
                 burst_lead: 2_048,
+                led_whole: usize::MAX,
             });
             for (shape, words, cut) in [
                 (&shape, (512, 2_048), None),
