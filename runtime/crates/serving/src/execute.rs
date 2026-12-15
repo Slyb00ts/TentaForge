@@ -497,6 +497,26 @@ impl CostFit {
     }
 }
 
+/// **A plain step one seat ran alone, as the executor measured it** ([`ModelStepExecutor::last_lone_round`]): the
+/// dispatch that opened it, its seconds, whether it rode the chained greedy step (a seat that drafts nothing, as a
+/// request the lone gate lets go steps) and whether it fed the drafter (`crate::lone_gate`'s fix of 2026-12-15 and its
+/// review).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LonePlainSample {
+    /// The dispatch that opened the step ([`ModelStepExecutor::dispatches`] after it).
+    pub dispatch: u64,
+    /// Its seconds, as recorded in the cost fits.
+    pub seconds: f64,
+    /// Whether it rode the chained greedy step.
+    pub chained: bool,
+    /// **Whether the step may have fed the drafter**: a drafter is attached and fewer than
+    /// `tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES` plain steps ran since the last ask (a host draft or a
+    /// verify round) or the request's opening, the rule every backend's drafter keeps a seat's context by
+    /// (`draft_contexts::feeds_drafter`). Where a backend lets the context go sooner the step is still read as fed: it
+    /// then sets no floor it could have set, and never sets one it should not.
+    pub fed: bool,
+}
+
 /// **One verify round as it served** (TF-P02-130): the tokens its commits kept over its seconds,
 /// named by the dispatch that opened it, so that the round gate reads each once and against what it
 /// expected of that round.
@@ -1872,7 +1892,7 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// **The last round one seat ran alone, as it served** (2026-12-09, `crate::lone_gate`): a warm verify round (its
     /// `seats` one), or a plain step as `(dispatch, seconds)`, whichever closed last; what a lone request's time gate
     /// judges its drafts by. Both `None` before one, and for an executor that measures nothing.
-    fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<(u64, f64)>) {
+    fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<LonePlainSample>) {
         (None, None)
     }
 
@@ -3696,7 +3716,19 @@ pub struct AdapterModelStepExecutor {
     /// gate holds its prediction to ([`ModelStepExecutor::last_verify_round`]).
     last_verify_round: Option<VerifyRoundSample>,
     /// The last round one seat ran alone ([`ModelStepExecutor::last_lone_round`]).
-    last_lone_round: (Option<VerifyRoundSample>, Option<(u64, f64)>),
+    last_lone_round: (Option<VerifyRoundSample>, Option<LonePlainSample>),
+    /// **Whether the dispatch being recorded is a chained greedy round** (ABI 44 group 41): set by the chained roads
+    /// just before they record their cost, taken by [`Self::record_cost`] into [`Self::round_chained`].
+    dispatch_chained: bool,
+    /// **Whether the round open now rode the chain** (the lone gate's fix of 2026-12-15): a plain step of a seat that
+    /// drafts nothing, as a request let go steps (`crate::lone_gate`).
+    round_chained: bool,
+    /// **Plain steps since the drafter was last asked** (a host draft, a verify round, or a request opened, whose prompt
+    /// starts a context): at `draft_contexts::DRAFTER_IDLE_PASSES` the backends' drafters stop feeding the seat
+    /// ([`LonePlainSample::fed`]). One count for the executor: a seat that asked keeps every other seat read as fed.
+    steps_since_ask: u32,
+    /// **Whether the round open now may have fed the drafter** ([`LonePlainSample::fed`]).
+    round_fed: bool,
     /// **How many times longer than [`ROUND_PROBE_PLAIN_ROUNDS`] the coordinated probe waits**:
     /// doubled (to [`ROUND_PROBE_BACKOFF_MOST`]) each time a verify round served fewer tokens a
     /// second than a plain round of the same seats, one again when one serves as many. A probe
@@ -4263,6 +4295,10 @@ impl AdapterModelStepExecutor {
             round_committed: std::cell::Cell::new(0),
             last_verify_round: None,
             last_lone_round: (None, None),
+            dispatch_chained: false,
+            round_chained: false,
+            steps_since_ask: 0,
+            round_fed: true,
             probe_backoff: 1,
             probe_now: 0,
             verify_rounds_since_plain: 0,
@@ -6062,6 +6098,7 @@ impl AdapterModelStepExecutor {
                 });
             }
         }
+        self.dispatch_chained = true;
         self.record_cost(false, steps.len(), steps.len(), started);
         for step in steps {
             self.forget_slot(step.slot);
@@ -6222,6 +6259,7 @@ impl AdapterModelStepExecutor {
                     .collect(),
             });
         }
+        self.dispatch_chained = true;
         self.record_cost(false, steps.len(), steps.len(), started);
         for step in steps {
             self.forget_slot(step.slot);
@@ -6389,6 +6427,7 @@ impl AdapterModelStepExecutor {
                 }
             }
             self.landed = Some((entries, ahead_picks));
+            self.dispatch_chained = true;
             self.record_cost(false, steps.len(), steps.len(), started);
             for step in steps {
                 self.forget_slot(step.slot);
@@ -6606,6 +6645,7 @@ impl AdapterModelStepExecutor {
                 entries,
             });
         }
+        self.dispatch_chained = true;
         self.record_cost(false, steps.len(), steps.len(), started);
         for step in steps {
             self.forget_slot(step.slot);
@@ -7817,6 +7857,8 @@ impl AdapterModelStepExecutor {
         let prompts = self.prompt_seconds.replace(0.0);
         let was_warm = self.round_warm;
         let was_dispatch = self.round_dispatch;
+        let was_chained = self.round_chained;
+        let was_fed = self.round_fed;
         let opened_by_verify = self.round.is_some_and(|(was_verify, ..)| was_verify);
         if let Some((was_verify, was_seats, was_rows, was_started, was_drafted)) = self.round.take()
         {
@@ -7967,7 +8009,15 @@ impl AdapterModelStepExecutor {
                         None,
                     ),
                     (true, false) => (None, None),
-                    (false, _) => (None, Some((was_dispatch, seconds))),
+                    (false, _) => (
+                        None,
+                        Some(LonePlainSample {
+                            dispatch: was_dispatch,
+                            seconds,
+                            chained: was_chained,
+                            fed: was_fed,
+                        }),
+                    ),
                 };
             }
             if was_verify && was_warm && was_seats > 1 && seconds > 0.0 {
@@ -8007,6 +8057,18 @@ impl AdapterModelStepExecutor {
         self.round_dispatch = self.dispatches;
         self.open_round_flush = self.flushed_seconds.replace(0.0);
         self.round = Some((verify, seats, rows, started, drafted));
+        self.round_chained = !verify && std::mem::take(&mut self.dispatch_chained);
+        self.dispatch_chained = false;
+        // (a verify round asks the drafter, its draft made on the host or a pass ahead on the device; a plain step may
+        // feed it while the backends' idle rule holds the seat's context)
+        if verify {
+            self.steps_since_ask = 0;
+            self.round_fed = true;
+        } else {
+            self.round_fed = self.drafter_attached
+                && self.steps_since_ask < tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES;
+            self.steps_since_ask = self.steps_since_ask.saturating_add(1);
+        }
         self.last_seats = seats;
         // **A probe that never verified is spent** (TF-P02-130): a round that was due to probe
         // and ran plain (no seat drafted: its drafter's context unknown after a swap, a mixed pass
@@ -9946,6 +10008,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // (the commits a verify round owed are still sent and timed with the next round; only the interval is forgotten)
         self.round = None;
         self.last_verify_key = None;
+        // (and a lone round of the requests before is read by none after: the review of b4578eb5f, its Medium b)
+        self.last_lone_round = (None, None);
     }
 
     fn reprobe(&mut self) {
@@ -10049,7 +10113,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.last_verify_round
     }
 
-    fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<(u64, f64)>) {
+    fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<LonePlainSample>) {
         if self.timing_free_policy {
             return (None, None);
         }
@@ -10085,6 +10149,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     ) -> ServingResult<Vec<u32>> {
         // a draft's own answer: no earlier draft's BUSY is read for this one
         self.draft_busy.set(false);
+        self.steps_since_ask = 0;
         self.cut_adopted(slot);
         self.flush_commits();
         if !self.drafter_attached {
@@ -10132,6 +10197,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         limit: usize,
     ) -> ServingResult<Vec<u32>> {
         self.draft_busy.set(false);
+        self.steps_since_ask = 0;
         let index = slot.get() as usize;
         if let Some(held) = self.drafted_records.get_mut(index) {
             *held = None;
@@ -12675,6 +12741,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
         if let Some(plain) = self.plain_seats.get_mut(index) {
             *plain = !drafts;
+        }
+        // (a drafting request's prompt starts its drafter context: its steps feed until the idle rule lets it go)
+        if drafts {
+            self.steps_since_ask = 0;
         }
     }
 
@@ -16378,6 +16448,44 @@ pub fn adaptive_draft_length(
     length
 }
 
+/// **The length a lone seat its acceptance holds probes at** (2026-12-15, the coordinator's option (a) after the R9700
+/// pair's 32K code answer): the length its own price ([`adaptive_draft_length`]) chooses at the least acceptance at which
+/// a draft pays (the break-even acceptance, found by bisection over the measured row and fixed prices), never one draft.
+/// A probe of one draft cannot show a draft paying where a verify round's fixed price passes a plain step (1.05 to 1.33
+/// plain steps against a chained one on the pair): its two tokens at best cost more than two plain steps, so a request
+/// whose first rounds accepted little stayed plain to its end (123 against 126 t/s off at 32K, 157 before). At the
+/// break-even length a probe whose drafts are accepted pays and lifts the acceptance it is judged on; one whose drafts
+/// are rejected (prose) is judged plain again and its probes end on the lone gate's bound. Where no acceptance makes a
+/// draft pay, or no row price is measured, one draft, as before.
+#[must_use]
+pub(crate) fn lone_probe_length(
+    limit: usize,
+    row_cost: Option<f64>,
+    fixed: f64,
+    (live, waiting): (usize, usize),
+) -> usize {
+    let Some(row_cost) = row_cost.filter(|cost| cost.is_finite()) else {
+        return limit.min(1);
+    };
+    let waiting = if live <= 1 { waiting as f64 } else { 0.0 };
+    let cost = row_cost.max(0.0) * live.max(1) as f64;
+    let fixed = fixed.max(0.0);
+    let at = |rate: f64| best_draft_length(limit, rate, cost, fixed, (1.0 + waiting, waiting));
+    if at(1.0) == 0 {
+        return limit.min(1);
+    }
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for _ in 0..40 {
+        let middle = (low + high) / 2.0;
+        if at(middle) > 0 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    at(high).max(1)
+}
+
 /// **How many tokens a request drafts in a round another request's draft already made a verify
 /// round** (TF-P02-124).
 ///
@@ -18292,6 +18400,8 @@ impl ExecutorBackend {
                         speculation.tally.live.get(),
                         speculation.tally.prompts_waiting.get(),
                     );
+                    // (a lone seat its acceptance holds probes at its break-even length, never at one draft)
+                    let mut lone_probe = false;
                     let probe_due = if limit == 0 {
                         // (nothing to draft here, for room or share: no probe is asked, and no wait starts)
                         false
@@ -18316,6 +18426,7 @@ impl ExecutorBackend {
                             .tally
                             .lone_acceptance_held
                             .set(own_plain && !due);
+                        lone_probe = own_plain && due;
                         due
                     } else if row_cost.is_some() {
                         probe.due(position, live)
@@ -18333,6 +18444,11 @@ impl ExecutorBackend {
                         // verify price is measured at all, the period is short.
                         probe_due,
                     );
+                    let own = if lone_probe {
+                        lone_probe_length(limit, row_cost, fixed_cost, seats)
+                    } else {
+                        own
+                    };
 
                     // Its own longer draft only within the rows the gate's calls still hold.
                     let length = match gate {
@@ -18439,9 +18555,10 @@ impl ExecutorBackend {
                 }
                 break 'draft Vec::new();
             }
-            // a lone seat drafts again here unless its own price still holds it with no probe due
+            // a lone seat drafts again here unless its own price still holds it with no probe due and no prompt waiting
             if alone {
                 let held = speculation.tally.lone_acceptance_held.get()
+                    && speculation.tally.prompts_waiting.get() == 0
                     && speculation
                         .tally
                         .lone
@@ -18468,8 +18585,13 @@ impl ExecutorBackend {
             {
                 break 'draft Vec::new();
             }
-            // (answered afresh by this position's price)
-            speculation.tally.lone_acceptance_held.set(false);
+            // (answered afresh by this position's price; a price already chosen for the position keeps its hold, as
+            // `draft_limit` answers it from the kept choice without asking again: cleared there, the driver's second gather
+            // of a position unchained a lone seat its acceptance held, and its steps rode the chain every other token, 9.5 ms
+            // a token against 8.8 on one R9700)
+            if !matches!(speculation.chosen.get(), Some((at, _, _)) if at == position) {
+                speculation.tally.lone_acceptance_held.set(false);
+            }
             let limit = Self::draft_limit(
                 speculation,
                 (self.prompt_tokens, position),
@@ -18492,8 +18614,15 @@ impl ExecutorBackend {
                 );
             }
             if limit == 0 {
-                // a lone seat its own price holds plain rides the chain until its probe ([`Self::lone_chain`])
-                if alone && speculation.tally.lone_acceptance_held.get() {
+                // **a lone seat its own price holds plain rides the chain until its probe** ([`Self::lone_chain`]), and only
+                // while no prompt waits: its price counts the prompts waiting, so that hold passes, and a chained step is a
+                // pass of its own where an unchained one rides the prompt's chunks; chained beside a burst's prompts, the
+                // seat on one R9700 held the seven others' first tokens 0.33 s later and, unchained when they joined undrafted
+                // and chained, split every round in two passes (8 clients 297 against 310 t/s)
+                if alone
+                    && speculation.tally.lone_acceptance_held.get()
+                    && speculation.tally.prompts_waiting.get() == 0
+                {
                     self.lone_chain(&speculation.tally);
                 }
                 // an ask this position made while the executor was busy is not answered by this one
@@ -18808,19 +18937,36 @@ impl ExecutorBackend {
                         warm: true,
                         committed: verify.committed,
                         seconds: verify.seconds,
+                        chained: false,
+                        fed: true,
+                        length,
                     }),
-                    (None, Some((dispatch, seconds))) => Some(crate::lone_gate::LoneRoundSample {
-                        dispatch,
+                    (None, Some(plain)) => Some(crate::lone_gate::LoneRoundSample {
+                        dispatch: plain.dispatch,
                         verify: false,
                         warm: false,
                         committed: 1,
-                        seconds,
+                        seconds: plain.seconds,
+                        // (the plain step a request let go takes: the chained one where seats cannot rewind, any plain
+                        // step where they rewind and nothing chains)
+                        chained: rewinds || plain.chained,
+                        fed: plain.fed,
+                        length,
                     }),
                     (None, None) => None,
                 });
+        let dispatches = self
+            .executor
+            .try_borrow()
+            .ok()
+            .map(|executor| executor.dispatches());
         let Ok(mut lone) = tally.lone.try_borrow_mut() else {
             return false;
         };
+        // (a run's first ask reads nothing dispatched before it: the review of b4578eb5f, its Medium b)
+        if let Some(dispatches) = dispatches {
+            lone.open_run(dispatches);
+        }
         if let Some(sample) = sample {
             lone.note(sample);
         }

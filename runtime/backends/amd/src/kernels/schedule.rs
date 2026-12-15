@@ -17924,6 +17924,11 @@ impl ScheduleEngine {
             Err(error) => return Some(Err(error)),
         };
         self.pool.note_stepped(&[seat]);
+        // (the kept step is a decode pass of its seat as any other: its idle passes count, so a seat the host holds plain
+        // stops feeding the drafter after `DRAFTER_IDLE_PASSES` steps; uncounted, a lone held seat fed it every step)
+        if self.shared_drafter.is_some() {
+            self.shared_drafter_note_pass(pass, 1);
+        }
         self.chained.push_back(ChainedPass {
             submitted,
             plan: built.plan,

@@ -39,13 +39,14 @@ fn upload(card: &Arc<Card>, data: &[u8]) -> DeviceBuffer {
 }
 
 /// The row counts where the engine's choice among the kernels or a launch's shape moves: the decode product's
-/// last (8) and the tile's first (9), a 64-token block's and a 128-token block's edges, the first pipelined pass
+/// last (8) and the tile's first (9), a 64-token block's and a 128-token block's edges (63 to 65, 127 to 129: the
+/// pipelined verify passes from 64 to 128 rows and the riders past each edge), the first pipelined pass
 /// (256), tails of 1, 64, 65 and 127 tokens past whole 128-token tiles, the prompt's 462-row pass, a long
 /// contraction's first pipelined pass (512), the tail of 64 rows from which a pass past 512 is pipelined (575, 576),
 /// and a whole pass (1,024).
-const ROW_COUNTS: [usize; 25] = [
-    1, 8, 9, 128, 129, 255, 256, 257, 320, 321, 383, 384, 462, 511, 512, 513, 519, 575, 576, 577,
-    1023, 1024, 1025, 1031, 1087,
+const ROW_COUNTS: [usize; 29] = [
+    1, 8, 9, 63, 64, 65, 127, 128, 129, 255, 256, 257, 320, 321, 383, 384, 462, 511, 512, 513, 519,
+    575, 576, 577, 1023, 1024, 1025, 1031, 1087,
 ];
 
 /// **Every NVFP4 product kernel answers a row the same bytes, at every row count and alone** (the owner's rule
@@ -499,6 +500,8 @@ fn the_time_of_the_nvfp4_verify_products() {
     let (_a, tiled) = load(&card, g::nvfp4_w4a4_gemm_tiled(t));
     let (_b, decode) = load(&card, g::nvfp4_w4a4_gemm_tile_major(t, 12));
     let (_w, wide) = load(&card, g::nvfp4_w4a4_gemm_tiled_wide(t));
+    let (_p2, pipelined2) = load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2));
+    let (_p1, pipelined1) = load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 1));
     let mut state = 0x1357_9bdf_2468_ace0_u64;
     let mut next = move || {
         state ^= state << 13;
@@ -544,6 +547,16 @@ fn the_time_of_the_nvfp4_verify_products() {
                     "wide",
                     &wide,
                     g::launch_config_tiled_wide(k as u32, n as u32, m, true),
+                ),
+                (
+                    "pipe:2",
+                    &pipelined2,
+                    g::launch_config_nvfp4_pipelined(k as u32, n as u32, m, 128, 3),
+                ),
+                (
+                    "pipe:1",
+                    &pipelined1,
+                    g::launch_config_nvfp4_pipelined(k as u32, n as u32, m, 128, 3),
                 ),
             ] {
                 let Ok(config) = config else { continue };
@@ -664,7 +677,7 @@ fn the_fused_feed_forward_equals_the_two_products_and_the_quantiser() {
             host
         };
         for m in [
-            1_usize, 8, 127, 128, 129, 256, 257, 321, 462, 512, 576, 1023, 1024,
+            1_usize, 8, 63, 64, 65, 96, 127, 128, 129, 256, 257, 321, 462, 512, 576, 1023, 1024,
         ] {
             for buffer in [&want_codes, &want_scales, &got_codes, &got_scales] {
                 buffer.fill(0xee).expect("fill");
@@ -854,7 +867,9 @@ fn the_fused_geglu_equals_the_two_products_the_geglu_and_the_quantiser() {
             host
         };
         for global in [0.037_1_f32, 1.0] {
-            for m in [1_usize, 127, 128, 256, 257, 321, 462, 512, 576, 1023, 1024] {
+            for m in [
+                1_usize, 63, 64, 65, 96, 127, 128, 129, 256, 257, 321, 462, 512, 576, 1023, 1024,
+            ] {
                 for buffer in [&want_codes, &want_scales, &got_codes, &got_scales] {
                     buffer.fill(0xee).expect("fill");
                 }
@@ -1173,5 +1188,203 @@ fn the_nvfp4_quantiser_and_product_answer_the_definition() {
         eprintln!(
             "K {k} N {n}: the quantiser's bytes are the definition's; {checked} products within the bound"
         );
+    }
+}
+
+/// **Diagnostic**: the NVFP4 feed-forward at verify widths over its two roads, at Gemma 4 31B's shape (5,376 into
+/// 21,504, GeGLU) and Qwen 3.8's (5,120 into 17,408, SiLU): the 64-token tile's gate and up products, the activation
+/// and its quantiser (`gemma4_geglu_f32` then `nvfp4_quantize_global_f32`, or `nvfp4_silu_quantize_f32`) and the down
+/// product, against the fused pipelined kernel and the pipelined down product. Microseconds a layer, every layer's
+/// weights read from memory.
+#[test]
+#[ignore = "opens card 0; a measurement"]
+fn the_time_of_the_feed_forward_roads_at_verify_widths() {
+    use tenta_backend_nvidia::emitter::kernels::gemma4_kernels as gk;
+    use tenta_backend_nvidia::emitter::kernels::mxfp4_quantize as q;
+    const COPIES: usize = 24;
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let (_a, tiled) = load(&card, g::nvfp4_w4a4_gemm_tiled(t));
+    let (_b, pipelined) = load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2));
+    let (_c, geglu) = load(&card, gk::gemma4_geglu_f32(t, gk::ActivationBlocks::F32));
+    let (_d, quantiser) = load(&card, q::nvfp4_quantize_global_f32(t));
+    let (_e, fused_geglu) = load(&card, g::nvfp4_w4a4_gemm_pipelined_geglu(t, 128, 3));
+    let (_f, silu_quantiser) = load(&card, q::nvfp4_silu_quantize_f32(t));
+    let (_h, fused_silu) = load(&card, g::nvfp4_w4a4_gemm_pipelined_silu(t, 128, 3));
+    let mut state = 0x0bad_5eed_1234_5678_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let s2 = 0.012_3_f32.to_bits();
+    let global = 0.037_1_f32.to_bits();
+    let product = |f: &Function,
+                   c: LaunchConfig,
+                   w: &(DeviceBuffer, DeviceBuffer),
+                   x: (&DeviceBuffer, &DeviceBuffer),
+                   o: &DeviceBuffer,
+                   (kk, nn, m): (u32, u32, u32)| {
+        f.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&w.0),
+                Arg::Ptr(&w.1),
+                Arg::Ptr(x.0),
+                Arg::Ptr(x.1),
+                Arg::Ptr(o),
+                Arg::U32(kk),
+                Arg::U32(nn),
+                Arg::U32(m),
+                Arg::U32(s2),
+            ],
+            None,
+        )
+        .expect("a product");
+    };
+    for (model, k, n, gemma) in [
+        ("gemma4", 5376_usize, 21_504_usize, true),
+        ("qwen3.8", 5120, 17_408, false),
+    ] {
+        let mut bytes =
+            |len: usize| -> Vec<u8> { (0..len).map(|_| (next() >> 33) as u8).collect() };
+        let scales_of = |b: Vec<u8>| -> Vec<u8> { b.into_iter().map(|x| 40 + x % 24).collect() };
+        // a layer's three matrices, copied so a run reads them from memory as the program does
+        let layers: Vec<[(DeviceBuffer, DeviceBuffer); 3]> = (0..COPIES)
+            .map(|_| {
+                [(n, k), (n, k), (k, n)].map(|(rows, cols)| {
+                    (
+                        upload(
+                            &card,
+                            &g::tile_major_repack(&bytes(rows * cols / 2), rows, cols),
+                        ),
+                        upload(&card, &scales_of(bytes(rows * cols / 16))),
+                    )
+                })
+            })
+            .collect();
+        let most = 128_usize;
+        let (xd, xs) = (
+            upload(&card, &bytes(most * k / 2)),
+            upload(&card, &scales_of(bytes(most * k / 16))),
+        );
+        let gate_out = card.alloc(most * n * 4).expect("gate");
+        let up_out = card.alloc(most * n * 4).expect("up");
+        let (ad, asc) = (
+            card.alloc(most * n / 2).expect("codes"),
+            card.alloc(most * n / 16).expect("scales"),
+        );
+        let out = card.alloc(most * k * 4).expect("out");
+        let (ku, nu) = (k as u32, n as u32);
+        for m in [16_u32, 32, 40, 41, 48, 56, 64, 65, 96, 128] {
+            let two = |l: &[(DeviceBuffer, DeviceBuffer); 3]| {
+                let c = g::launch_config_tiled(ku, nu, m).expect("tiled");
+                product(&tiled, c, &l[0], (&xd, &xs), &gate_out, (ku, nu, m));
+                product(&tiled, c, &l[1], (&xd, &xs), &up_out, (ku, nu, m));
+                let c = q::launch_config(nu, m).expect("quantise");
+                if gemma {
+                    let gc = gk::geglu_launch_config(nu, m, nu, nu).expect("geglu");
+                    geglu
+                        .launch(
+                            gc.grid,
+                            gc.block,
+                            0,
+                            &[
+                                Arg::Ptr(&gate_out),
+                                Arg::Ptr(&up_out),
+                                Arg::Ptr(&gate_out),
+                                Arg::Ptr(&gate_out),
+                                Arg::U32(nu),
+                                Arg::U32(nu),
+                                Arg::U32(nu),
+                                Arg::U32(m),
+                            ],
+                            None,
+                        )
+                        .expect("geglu");
+                    quantiser
+                        .launch(
+                            c.grid,
+                            c.block,
+                            0,
+                            &[
+                                Arg::Ptr(&gate_out),
+                                Arg::Ptr(&ad),
+                                Arg::Ptr(&asc),
+                                Arg::U32(nu),
+                                Arg::U32(m),
+                                Arg::U32(global),
+                            ],
+                            None,
+                        )
+                        .expect("quantise");
+                } else {
+                    silu_quantiser
+                        .launch(
+                            c.grid,
+                            c.block,
+                            0,
+                            &[
+                                Arg::Ptr(&gate_out),
+                                Arg::Ptr(&up_out),
+                                Arg::Ptr(&ad),
+                                Arg::Ptr(&asc),
+                                Arg::U32(nu),
+                                Arg::U32(m),
+                            ],
+                            None,
+                        )
+                        .expect("quantise");
+                }
+                let c = g::launch_config_tiled(nu, ku, m).expect("down");
+                product(&tiled, c, &l[2], (&ad, &asc), &out, (nu, ku, m));
+            };
+            let one = |l: &[(DeviceBuffer, DeviceBuffer); 3]| {
+                let c = g::launch_config_nvfp4_pipelined_silu(ku, nu, m, 128, 3).expect("fused");
+                let mut args = vec![
+                    Arg::Ptr(&l[0].0),
+                    Arg::Ptr(&l[0].1),
+                    Arg::Ptr(&l[1].0),
+                    Arg::Ptr(&l[1].1),
+                    Arg::Ptr(&xd),
+                    Arg::Ptr(&xs),
+                    Arg::Ptr(&ad),
+                    Arg::Ptr(&asc),
+                    Arg::U32(ku),
+                    Arg::U32(nu),
+                    Arg::U32(m),
+                    Arg::U32(s2),
+                    Arg::U32(s2),
+                ];
+                if gemma {
+                    args.push(Arg::U32(global));
+                }
+                let fused = if gemma { &fused_geglu } else { &fused_silu };
+                fused
+                    .launch(c.grid, c.block, c.dynamic_shared_bytes, &args, None)
+                    .expect("fused");
+                let c = g::launch_config_nvfp4_pipelined(nu, ku, m, 128, 3).expect("down");
+                product(&pipelined, c, &l[2], (&ad, &asc), &out, (nu, ku, m));
+            };
+            let roads: [(&str, &dyn Fn(&[(DeviceBuffer, DeviceBuffer); 3])); 2] =
+                [("two-kernel", &two), ("fused", &one)];
+            for (name, road) in roads {
+                for l in &layers[..2] {
+                    road(l);
+                }
+                card.synchronize().expect("the wait");
+                let runs = 5 * COPIES;
+                let started = std::time::Instant::now();
+                for i in 0..runs {
+                    road(&layers[i % COPIES]);
+                }
+                card.synchronize().expect("the wait");
+                let us = started.elapsed().as_secs_f64() * 1e6 / runs as f64;
+                eprintln!("diagnostic: {model} feed-forward M {m}: {name:10} {us:7.1} us a layer");
+            }
+        }
     }
 }

@@ -40,6 +40,16 @@ pub(crate) struct LoneRoundSample {
     pub(crate) committed: u64,
     /// Its seconds, as recorded in the cost fits.
     pub(crate) seconds: f64,
+    /// **Whether a plain step rode the road a request let go takes** (2026-12-15): the chained greedy step where seats
+    /// cannot rewind, any plain step where they rewind. A measure prices the request's plain step by such steps; an
+    /// unchained step (the step leaving the chain, 14.7 ms on the R9700 pair against 7.4) only where none came.
+    pub(crate) chained: bool,
+    /// **Whether the step may have fed the drafter** (the executor's record, `LonePlainSample::fed`; the review of
+    /// b4578eb5f, its High 1): a request let go stops feeding, so only a step that fed nothing sets the plain price kept
+    /// across requests ([`LoneGate`]'s floor).
+    pub(crate) fed: bool,
+    /// The request's length when the sample was read (one round after it ran).
+    pub(crate) length: u64,
 }
 
 /// Warm verify rounds measured before the first plain step is taken to judge them.
@@ -82,16 +92,43 @@ const _: () = assert!(
     ((1 + LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS + LONE_REPROBE_PLAIN + 1) as usize)
         < tenta_pool_runtime::draft_contexts::DRAFT_BLOCK
 );
+/// **Plain steps a measure may take past the ones it asked for, while a sample it waits for is not yet read**
+/// (2026-12-15): a round's sample is read only once the next round opens, so a measure that let the seat draft again at
+/// its last asked step read the step that left the chain (the drafter fed again, 14.7 ms on the R9700 pair) as its plain
+/// price: 8.6 and 8.7 ms measured became 11.7, kept as the floor, and a prose answer whose verify token cost 8.45 ms
+/// drafted to its end at 118 t/s against 136 without. A measure keeps the seat plain (and chained) until its samples are
+/// read, and where no chained step comes within these steps it reads the unchained steps it has, as before. A gate that
+/// has never read a chained step takes no extra step (a backend that never chains a seat with a drafter attached: the
+/// Apple GPU's hybrid engine, NVIDIA's Stream engine for 16 steps after an ask), so its measure is today's.
+pub(crate) const LONE_MEASURE_EXTRA: u32 = 3;
+/// **How much dearer than a chained step that fed nothing a chained step that fed the drafter may be for a judged
+/// request to probe again** (2026-12-15): a probe drafts from a context fed through its held steps, so where feeding
+/// costs a request judged plain is let go at once. The ratio is measured within one request at comparable lengths
+/// (within [`LONE_PLAIN_REACH`]'s eighth, a fed step's mean against the least unfed one) and kept as a ratio; until it is
+/// measured the request probes as before (the review of b4578eb5f, its Highs 2 and 3).
+pub(crate) const LONE_REPROBE_FED_MOST: f64 = 0.01;
 
 /// **The time gate of one request alone** (the module's doc). Reset whenever the live requests change, but for the last
-/// sample read and the last plain price measured at its length: a plain step costs no less at a longer length, so a
-/// verify that pays against it pays without a plain step taken to measure.
+/// sample read, the plain price that fed nothing at the length it was read at (a plain step costs no less at a longer
+/// length, so a verify that pays against it pays without a plain step taken to measure), whether a chained step was ever
+/// read, and the fed-over-unfed ratio.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoneGate {
     /// The last sample read (kept by a reset: a new run never reads the old run's last round).
     seen: Option<u64>,
-    /// The last plain price measured and the length it was measured at (kept by a reset).
+    /// **A new run's first ask is still to mark where it starts** ([`Self::open_run`]): set by a reset.
+    run_unopened: bool,
+    /// **The plain price kept across requests** and the length it was read at: only a chained step that fed nothing sets
+    /// or lowers it (the review of b4578eb5f, its High 1).
     floor: Option<(u64, f64)>,
+    /// **This request's own plain price at the length its last measure read it**, fed or not (dropped by a reset): a
+    /// floor within the request alone, so a request that drafts measures once and not at every eighth of its length
+    /// (code on the R9700 pair fell from 336 to 305 t/s without it); never kept for the next request, whose steps may
+    /// feed less.
+    run_floor: Option<(u64, f64)>,
+    /// **Whether a chained plain step was ever read** (kept by a reset): only then does a measure wait for one
+    /// ([`LONE_MEASURE_EXTRA`]).
+    chained_seen: bool,
     /// A plain step's seconds in the measure under way or last taken (decayed mean, its weight).
     plain: (f64, f64),
     /// The length the measure was asked at.
@@ -106,6 +143,19 @@ pub(crate) struct LoneGate {
     skipping: u32,
     /// Plain steps still to take for a measure.
     plain_wanted: u32,
+    /// Plain steps the measure under way took past the ones it asked for ([`LONE_MEASURE_EXTRA`]).
+    measure_extra: u32,
+    /// The least unchained plain step the measure under way read, and how many it read: its price only where no
+    /// chained step came ([`LONE_MEASURE_EXTRA`]); never the floor.
+    measure_unchained: (f64, u32),
+    /// **This run's chained steps that fed the drafter**: the length the first was read at, their decayed mean and
+    /// weight; dropped where the length moves past [`LONE_PLAIN_REACH`]'s eighth, and by a reset.
+    fed_run: Option<(u64, f64, f64)>,
+    /// **This run's least chained step that fed nothing** and the length it was read at, likewise.
+    unfed_run: Option<(u64, f64)>,
+    /// **A chained step that fed the drafter over one that fed nothing, measured at comparable lengths** (kept by a
+    /// reset): what a probe's held steps cost against the let-go road ([`Self::reprobe_pays`]).
+    fed_ratio: Option<f64>,
     /// The length the last decision was made at, and what it was (a round is asked of more than once).
     decided: Option<(u64, bool)>,
     /// The request was judged: a committed token of its verify rounds costs more than a plain step.
@@ -138,10 +188,84 @@ impl LoneGate {
     pub(crate) fn reset(&mut self) {
         *self = Self {
             seen: self.seen,
+            run_unopened: true,
             floor: self.floor,
+            chained_seen: self.chained_seen,
+            fed_ratio: self.fed_ratio,
             counts: self.counts,
             ..Self::default()
         };
+    }
+
+    /// **A run's first ask marks where it starts**: `dispatches` the executor's count then, so a round dispatched before
+    /// (the requests before it, its last round still unread) is never read by this run (the review of b4578eb5f, its
+    /// Medium b). Later asks mark nothing.
+    pub(crate) fn open_run(&mut self, dispatches: u64) {
+        if std::mem::take(&mut self.run_unopened) {
+            self.seen = Some(self.seen.map_or(dispatches, |seen| seen.max(dispatches)));
+        }
+    }
+
+    /// **A chained step at `length` that fed nothing**: the floor kept across requests, read where it was read, lowered
+    /// by a lower reading at the same length or longer (a step there costs no less), and taken over by a lower reading
+    /// at a shorter length (a price that holds for more lengths).
+    fn lower_floor(&mut self, length: u64, seconds: f64) {
+        self.floor = match self.floor {
+            None => Some((length, seconds)),
+            Some((at, floor)) if length >= at => Some((at, floor.min(seconds))),
+            Some((_, floor)) if seconds <= floor => Some((length, seconds)),
+            kept => kept,
+        };
+    }
+
+    /// **Whether `length` is within reach of a price read at `at`** ([`LONE_PLAIN_REACH`]'s eighth either way).
+    const fn comparable(at: u64, length: u64) -> bool {
+        let reach = at / LONE_PLAIN_REACH;
+        length + reach >= at && length <= at + reach
+    }
+
+    /// **A chained step of this run, fed or not**: the run's fed mean and least unfed step, each dropped where the length
+    /// has moved past its reach, and the ratio of the two kept once both stand at comparable lengths (the review of
+    /// b4578eb5f, its High 3: a long request's fed steps never price a short one's).
+    fn note_chained(&mut self, sample: LoneRoundSample) {
+        let length = sample.length;
+        if self
+            .fed_run
+            .is_some_and(|(at, ..)| !Self::comparable(at, length))
+        {
+            self.fed_run = None;
+        }
+        if self
+            .unfed_run
+            .is_some_and(|(at, _)| !Self::comparable(at, length))
+        {
+            self.unfed_run = None;
+        }
+        if sample.fed {
+            self.fed_run = Some(match self.fed_run {
+                None => (length, sample.seconds, 1.0),
+                Some((at, mean, weight)) => {
+                    let weight = weight * LONE_DECAY;
+                    (
+                        at,
+                        (mean * weight + sample.seconds) / (weight + 1.0),
+                        weight + 1.0,
+                    )
+                }
+            });
+        } else {
+            self.unfed_run = Some(match self.unfed_run {
+                None => (length, sample.seconds),
+                Some((at, least)) => (at, least.min(sample.seconds)),
+            });
+            self.lower_floor(length, sample.seconds);
+        }
+        if let (Some((fed_at, fed, _)), Some((unfed_at, unfed))) = (self.fed_run, self.unfed_run)
+            && Self::comparable(fed_at, unfed_at)
+            && unfed > 0.0
+        {
+            self.fed_ratio = Some(fed / unfed);
+        }
     }
 
     /// **Whether a lone seat probes its acceptance at `position`** (answered once a position): where its own price
@@ -198,7 +322,16 @@ impl LoneGate {
     /// (it then measures the plain step the request would take if let go, chained where the seat chains), or a request
     /// judged plain until its next probe.
     pub(crate) const fn plain_run(&self) -> bool {
-        self.plain_wanted > 0 || self.held_plain
+        self.plain_wanted > 0 || self.measure_waits() || self.held_plain
+    }
+
+    /// **Whether a measure takes one more plain step for a chained sample still unread** ([`LONE_MEASURE_EXTRA`]): only
+    /// on a gate that has read a chained step, and only while the measure has read none.
+    const fn measure_waits(&self) -> bool {
+        self.measuring > 0
+            && self.chained_seen
+            && self.plain_fresh == 0
+            && self.measure_extra < LONE_MEASURE_EXTRA
     }
 
     /// **Whether a seat its acceptance holds plain would probe at `position`**, asking nothing (a seat whose plain steps
@@ -249,10 +382,6 @@ impl LoneGate {
         if !(sample.seconds.is_finite() && sample.seconds > 0.0) {
             return;
         }
-        let fold = |(mean, weight): (f64, f64), value: f64| {
-            let weight = weight * LONE_DECAY;
-            ((mean * weight + value) / (weight + 1.0), weight + 1.0)
-        };
         if sample.verify {
             if sample.warm && sample.committed > 0 {
                 self.verify = (
@@ -261,16 +390,52 @@ impl LoneGate {
                 );
                 self.verify_rounds = self.verify_rounds.saturating_add(1);
             }
-        } else if self.skipping > 0 {
-            // (the measure's first steps, passed over: [`LONE_PLAIN_SKIP`])
-            self.skipping -= 1;
-        } else if self.measuring > 0 {
-            // (only the plain steps a measure asked for, at the length it was asked at)
-            self.measuring -= 1;
-            self.plain = fold(self.plain, sample.seconds);
-            self.plain_fresh = self.plain_fresh.saturating_add(1);
-            self.floor = Some((self.plain_at, self.plain.0));
+        } else if !sample.chained {
+            // **an unchained step prices only a measure that reads no chained one** (2026-12-15): the step leaving the
+            // chain fed the drafter again and read 14.7 ms where a chained step reads 7.4 (the R9700 pair)
+            if self.measuring > 0 {
+                let (least, count) = self.measure_unchained;
+                self.measure_unchained = if count == 0 {
+                    (sample.seconds, 1)
+                } else {
+                    (least.min(sample.seconds), count + 1)
+                };
+            }
+        } else {
+            self.chained_seen = true;
+            self.note_chained(sample);
+            if self.skipping > 0 {
+                // (the measure's first steps, passed over: [`LONE_PLAIN_SKIP`])
+                self.skipping -= 1;
+            } else if self.measuring > 0 {
+                // (only the plain steps a measure asked for: their least, the steady step's price, never a mean that a
+                // slow step of the measure lifts; the request's own price, fed or not, and the floor only where it fed
+                // nothing, `Self::note_chained`)
+                // (a step that fed the drafter is read at what the same step would cost unfed, where the ratio is
+                // measured: the review of b4578eb5f, its High 1, a verify token of 8.45 ms against a fed step of 8.6 and
+                // an unfed one of 7.4 drafts while it loses)
+                let seconds = match (sample.fed, self.fed_ratio) {
+                    (true, Some(ratio)) => sample.seconds / ratio.max(1.0),
+                    _ => sample.seconds,
+                };
+                self.measuring -= 1;
+                self.plain = if self.plain.1 > 0.0 {
+                    (self.plain.0.min(seconds), self.plain.1 + 1.0)
+                } else {
+                    (seconds, 1.0)
+                };
+                self.plain_fresh = self.plain_fresh.saturating_add(1);
+                self.run_floor = Some((self.plain_at, self.plain.0));
+            }
         }
+    }
+
+    /// **Whether a request judged plain may probe again** (2026-12-15): a probe's held steps feed its drafter, so it
+    /// probes only where a chained step that fed costs at most [`LONE_REPROBE_FED_MOST`] over one that fed nothing,
+    /// measured at comparable lengths. Where that ratio is not measured, as before: it probes.
+    pub(crate) fn reprobe_pays(&self) -> bool {
+        self.fed_ratio
+            .is_none_or(|ratio| ratio <= 1.0 + LONE_REPROBE_FED_MOST)
     }
 
     /// **Whether the round of a request `length` positions long steps plain** (asked once a round, by the request
@@ -308,6 +473,29 @@ impl LoneGate {
             self.counts.measure_steps = self.counts.measure_steps.saturating_add(1);
             return true;
         }
+        // **a measure stays plain until its samples are read** ([`LONE_MEASURE_EXTRA`]): a round's sample comes a round
+        // late, so the step that would leave the chain is never read as the plain price
+        if self.measure_waits() {
+            self.measure_extra += 1;
+            self.counts.measure_steps = self.counts.measure_steps.saturating_add(1);
+            return true;
+        }
+        // (no chained step came: the measure reads the unchained steps it took, as every plain step was read before; a
+        // chained step it read stands. On a gate that never read a chained step, a backend that never chains a seat
+        // with a drafter attached, that price is the floor too, as it always was; elsewhere only an unfed chained step
+        // sets the floor)
+        if self.measuring > 0 {
+            let (least, count) = self.measure_unchained;
+            if self.plain_fresh == 0 && count > 0 {
+                self.plain = (least, f64::from(count));
+                self.plain_fresh = 1;
+                if !self.chained_seen {
+                    self.floor = Some((self.plain_at, least));
+                }
+            }
+            self.measuring = 0;
+            self.skipping = 0;
+        }
         let verify = self.verify_price();
         if self.verify.1 <= 0.0 || self.verify_rounds < LONE_FIRST_VERIFY_ROUNDS {
             return false;
@@ -319,15 +507,21 @@ impl LoneGate {
             let judged = self.verify_rounds >= LONE_JUDGE_ROUNDS;
             if verify >= self.plain.0 && judged {
                 self.held_plain = true;
+                // where a probe's fed steps cost (a measured ratio), the request is let go at once: no probe
+                if !self.reprobe_pays() {
+                    self.reprobes = LONE_REPROBES;
+                }
                 self.counts.held_steps = self.counts.held_steps.saturating_add(1);
                 return true;
             }
             return false;
         }
-        // a verify that pays against a plain step measured at a shorter length pays here
-        if let Some((at, seconds)) = self.floor
-            && at <= length
-            && verify < seconds
+        // a verify that pays against a plain step measured at a shorter length pays here: the floor kept across
+        // requests, or this request's own
+        if [self.floor, self.run_floor]
+            .into_iter()
+            .flatten()
+            .any(|(at, seconds)| at <= length && verify < seconds)
         {
             return false;
         }
@@ -337,6 +531,8 @@ impl LoneGate {
         self.counts.measures = self.counts.measures.saturating_add(1);
         self.counts.measure_steps = self.counts.measure_steps.saturating_add(1);
         self.measuring = LONE_PLAIN_ROUNDS;
+        self.measure_extra = 0;
+        self.measure_unchained = (0.0, 0);
         self.plain_fresh = 0;
         self.plain = (0.0, 0.0);
         self.plain_at = length.max(1);
@@ -355,7 +551,15 @@ mod tests {
             warm: true,
             committed,
             seconds,
+            chained: true,
+            fed: false,
+            length: 0,
         }
+    }
+
+    /// A sample read at `length`.
+    fn at(length: u64, sample: LoneRoundSample) -> LoneRoundSample {
+        LoneRoundSample { length, ..sample }
     }
 
     /// Runs the gate over `rounds` rounds of a request `start` positions long whose plain step costs `plain` seconds and
@@ -375,10 +579,10 @@ mod tests {
             assert_eq!(gate.plain_now(length, false), stepped_plain);
             if stepped_plain {
                 plain_rounds += 1;
-                gate.note(sample(dispatch, false, 1, plain));
+                gate.note(at(length, sample(dispatch, false, 1, plain)));
                 length += 1;
             } else {
-                gate.note(sample(dispatch, true, tokens, verify));
+                gate.note(at(length, sample(dispatch, true, tokens, verify)));
                 length += tokens;
             }
         }
@@ -464,7 +668,7 @@ mod tests {
             for dispatch in 0..256 {
                 if gate.plain_now(length, rewinds) {
                     plain += 1;
-                    gate.note(sample(dispatch, false, 1, 0.022));
+                    gate.note(at(length, sample(dispatch, false, 1, 0.022)));
                     length += 1;
                 } else {
                     gate.note(sample(dispatch, true, 2, 0.030));
@@ -501,7 +705,7 @@ mod tests {
             if gate.plain_now(length, false) {
                 plain_rounds += 1;
                 row += 1;
-                gate.note(sample(dispatch, false, 1, plain));
+                gate.note(at(length, sample(dispatch, false, 1, plain)));
                 length += 1;
             } else {
                 let Some(&committed) = next.next() else {
@@ -509,7 +713,7 @@ mod tests {
                 };
                 most = most.max(row);
                 row = 0;
-                gate.note(sample(dispatch, true, committed, seconds));
+                gate.note(at(length, sample(dispatch, true, committed, seconds)));
                 length += committed;
             }
             dispatch += 1;
@@ -679,5 +883,273 @@ mod tests {
         assert!(!fresh.acceptance_probe(5, true));
         assert!(!fresh.acceptance_probe(4 + wait, true));
         assert!(fresh.acceptance_probe(5 + wait, true));
+    }
+
+    /// Prices of a lagged run: a chained plain step that fed nothing, one that fed the drafter, an unchained one, a
+    /// verify round's seconds and its tokens.
+    struct Prices {
+        unfed: f64,
+        fed: f64,
+        unchained: f64,
+        verify: f64,
+        tokens: u64,
+    }
+
+    /// Runs the gate as the executor drives it: each round's sample read one round late, a plain step chained only where
+    /// the gate asked for a plain run the round before (`chains` false: never), and fed while fewer than the drafters'
+    /// idle passes ran since the last verify round; answers the rounds that stepped plain.
+    fn run_lagged(
+        gate: &mut LoneGate,
+        start: u64,
+        prices: &Prices,
+        chains: bool,
+        rounds: u64,
+    ) -> u64 {
+        let mut plain_rounds = 0;
+        let mut length = start;
+        let mut pending: Option<LoneRoundSample> = None;
+        let mut rides = false;
+        let mut since_ask = u32::MAX;
+        let first = gate.seen.map_or(0, |seen| seen + 1);
+        gate.open_run(first);
+        for dispatch in first..first + rounds {
+            if let Some(sample) = pending.take() {
+                gate.note(sample);
+            }
+            let stepped_plain = gate.plain_now(length, false);
+            pending = Some(if stepped_plain {
+                plain_rounds += 1;
+                let fed = since_ask < tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES;
+                since_ask = since_ask.saturating_add(1);
+                let chained = chains && rides;
+                let seconds = match (chained, fed) {
+                    (false, _) => prices.unchained,
+                    (true, true) => prices.fed,
+                    (true, false) => prices.unfed,
+                };
+                let read = LoneRoundSample {
+                    chained,
+                    fed,
+                    ..at(length, sample(dispatch, false, 1, seconds))
+                };
+                length += 1;
+                read
+            } else {
+                since_ask = 0;
+                let read = at(length, sample(dispatch, true, prices.tokens, prices.verify));
+                length += prices.tokens;
+                read
+            });
+            rides = gate.plain_run();
+        }
+        plain_rounds
+    }
+
+    /// **The step that leaves the chain never prices the plain road, and only a step that fed nothing sets the floor**
+    /// (2026-12-15, the R9700 pair's prose answer, and the review of b4578eb5f, its High 1): a code request measured its
+    /// plain step at 8.6 ms, but its samples come a round late and the step after the measure, unchained (14.7 ms), was
+    /// read as the measure's. And a chained step still feeds a drafter that was asked within its idle passes (8.6 ms
+    /// against 7.4 unfed): such a step prices the request's own measure, read at the unfed price once the ratio is
+    /// measured, never the floor kept across requests.
+    ///
+    /// **Mutation caught:** an unchained step read into a measure, a measure that lets the seat draft before its samples
+    /// are read, a mean where the least is the price, a fed chained step setting the floor, a floor a later unfed step
+    /// does not lower, or a fed step read at its own price where the ratio is measured.
+    #[test]
+    fn a_fed_step_never_prices_the_plain_road() {
+        let code = Prices {
+            unfed: 0.0074,
+            fed: 0.0086,
+            unchained: 0.0147,
+            verify: 0.011,
+            tokens: 3,
+        };
+        // the code answer drafts: its measures read fed chained steps, which set no floor
+        let mut gate = LoneGate::default();
+        run_lagged(&mut gate, 300, &code, true, 64);
+        assert!(!gate.held_plain());
+        assert_eq!(gate.counts().measures, 1, "its own fed price is its floor");
+        let (_, price, floor, _) = gate.trace();
+        assert!((price - 0.0086).abs() < 1e-9, "price {price}");
+        assert_eq!(floor, None, "a fed step sets no floor");
+        assert!(gate.reprobe_pays(), "no ratio measured: probes as before");
+        // a request held plain long enough to stop feeding: the unfed steps set the floor and, beside the fed ones at
+        // comparable lengths, the ratio
+        gate.reset();
+        let prose = Prices {
+            verify: 0.020,
+            tokens: 1,
+            ..code
+        };
+        run_lagged(&mut gate, 330, &prose, true, 256);
+        assert!(gate.held_plain());
+        let (_, _, floor, _) = gate.trace();
+        let (_, floor) = floor.expect("an unfed floor");
+        assert!((floor - 0.0074).abs() < 1e-9, "floor {floor}");
+        let ratio = gate.fed_ratio.expect("a measured ratio");
+        assert!((ratio - 0.0086 / 0.0074).abs() < 1e-6, "ratio {ratio}");
+        assert!(!gate.reprobe_pays());
+        // inside a measure an unchained step counts for nothing; a fed one is read at its unfed price
+        let mut measure = LoneGate {
+            measuring: 2,
+            plain_at: 300,
+            fed_ratio: Some(2.0),
+            ..LoneGate::default()
+        };
+        measure.note(LoneRoundSample {
+            chained: false,
+            ..at(300, sample(1, false, 1, 0.0147))
+        });
+        assert_eq!(measure.measuring, 2);
+        measure.note(LoneRoundSample {
+            fed: true,
+            ..at(301, sample(2, false, 1, 0.0172))
+        });
+        measure.note(at(302, sample(3, false, 1, 0.0090)));
+        assert_eq!(measure.measuring, 0);
+        assert!((measure.plain.0 - 0.0086).abs() < 1e-9);
+        assert_eq!(measure.floor, Some((302, 0.0090)), "the unfed step alone");
+        // a later unfed step lowers the floor and never raises it
+        let mut low = LoneGate {
+            floor: Some((100, 0.009)),
+            ..LoneGate::default()
+        };
+        low.note(at(120, sample(1, false, 1, 0.008)));
+        low.note(at(130, sample(2, false, 1, 0.012)));
+        low.note(LoneRoundSample {
+            fed: true,
+            ..at(140, sample(3, false, 1, 0.005))
+        });
+        assert_eq!(low.floor, Some((100, 0.008)));
+    }
+
+    /// **A losing opening on a backend that never chains a seat with a drafter attached probes as before** (the review of
+    /// b4578eb5f, its High 2: the Apple GPU's hybrid engine, NVIDIA's Stream engine for 16 steps after an ask): the
+    /// measure takes no extra step, prices the request and the floor from its unchained steps as it always did, and
+    /// measures no ratio, so the request is judged and probed [`LONE_REPROBES`] times as before. Where nothing measures the ratio the gate
+    /// probes, whatever floor stands.
+    ///
+    /// **Mutation caught:** an extra step on a gate that never read a chained one, the unchained price taken as a ratio,
+    /// or probes suppressed without a measured ratio.
+    #[test]
+    fn a_losing_opening_without_chaining_probes_as_before() {
+        assert!(LoneGate::default().reprobe_pays());
+        let floored = LoneGate {
+            floor: Some((1, 0.008)),
+            ..LoneGate::default()
+        };
+        assert!(floored.reprobe_pays());
+        // an opening of one 12 ms step then 10 ms steps, never chained; a verify token of 11 ms loses
+        let mut gate = LoneGate::default();
+        let mut length = 2_000;
+        let mut plain = 0;
+        let mut first = true;
+        for dispatch in 0..512 {
+            if gate.plain_now(length, false) {
+                plain += 1;
+                let seconds = if std::mem::take(&mut first) {
+                    0.012
+                } else {
+                    0.010
+                };
+                gate.note(LoneRoundSample {
+                    chained: false,
+                    fed: true,
+                    ..at(length, sample(dispatch, false, 1, seconds))
+                });
+                length += 1;
+            } else {
+                gate.note(at(length, sample(dispatch, true, 2, 0.022)));
+                length += 2;
+            }
+        }
+        assert!(gate.held_plain());
+        assert!(!gate.chained_seen);
+        assert_eq!(gate.fed_ratio, None);
+        let counts = gate.counts();
+        assert_eq!(
+            counts.reprobes,
+            u64::from(LONE_REPROBES),
+            "probed as before"
+        );
+        assert_eq!(
+            counts.measure_steps,
+            counts.measures * u64::from(LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS),
+            "no extra step: {counts:?}"
+        );
+        assert!(plain > 0);
+        // the same through the lagged driver: one measure, priced from its unchained steps
+        let mut never = LoneGate::default();
+        let prices = Prices {
+            unfed: f64::NAN,
+            fed: f64::NAN,
+            unchained: 0.022,
+            verify: 0.030,
+            tokens: 2,
+        };
+        let plain = run_lagged(&mut never, 2_000, &prices, false, 256);
+        assert_eq!(never.counts().measures, 1);
+        assert!(
+            plain <= u64::from(1 + LONE_PLAIN_SKIP + LONE_PLAIN_ROUNDS),
+            "{plain}"
+        );
+        let (_, price, floor, _) = never.trace();
+        assert!((price - 0.022).abs() < 1e-9, "price {price}");
+        assert_eq!(
+            floor.map(|(_, floor)| floor),
+            Some(0.022),
+            "its floor, as always"
+        );
+        assert!(never.reprobe_pays());
+    }
+
+    /// **A long request's fed steps never price a short one's** (the review of b4578eb5f, its High 3): the ratio is read
+    /// only from fed and unfed steps at comparable lengths, so a 30 ms fed step at 100K and an 8 ms unfed one at 2K
+    /// measure nothing, and the short request probes. And a run's first ask marks where it starts, so a round dispatched
+    /// before it is never read (its Medium b).
+    ///
+    /// **Mutation caught:** fed timings kept across lengths, a ratio of incomparable lengths, or a reset that reads the
+    /// round before the run's first ask.
+    #[test]
+    fn a_long_requests_fed_steps_never_price_a_short_one() {
+        let mut gate = LoneGate::default();
+        gate.note(LoneRoundSample {
+            fed: true,
+            ..at(100_000, sample(1, false, 1, 0.030))
+        });
+        gate.reset();
+        gate.note(at(2_000, sample(2, false, 1, 0.008)));
+        assert_eq!(gate.fed_ratio, None);
+        assert!(gate.reprobe_pays());
+        // within one request the length moves past reach: the fed mean is dropped, not compared
+        let mut moving = LoneGate::default();
+        moving.note(LoneRoundSample {
+            fed: true,
+            ..at(1_000, sample(1, false, 1, 0.020))
+        });
+        moving.note(at(2_000, sample(2, false, 1, 0.008)));
+        assert_eq!(moving.fed_ratio, None);
+        moving.note(LoneRoundSample {
+            fed: true,
+            ..at(2_010, sample(3, false, 1, 0.0082))
+        });
+        let ratio = moving.fed_ratio.expect("comparable lengths");
+        assert!((ratio - 0.0082 / 0.008).abs() < 1e-9);
+        assert!(!moving.reprobe_pays(), "a fed step 2.5 % dearer: no probe");
+        // a run opened after rounds it never read: the old run's last round is passed over
+        let mut opened = LoneGate::default();
+        opened.note(at(10, sample(4, false, 1, 0.010)));
+        opened.reset();
+        opened.open_run(9);
+        opened.note(LoneRoundSample {
+            verify: true,
+            ..at(10, sample(8, true, 2, 0.010))
+        });
+        assert_eq!(
+            opened.verify_rounds, 0,
+            "dispatched before the run: never read"
+        );
+        opened.open_run(20);
+        assert_eq!(opened.seen, Some(9), "only a run's first ask marks it");
     }
 }

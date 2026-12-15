@@ -2694,7 +2694,7 @@ pub(crate) fn compose_pass_rules(
         // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
         chunk_run: facts.chunk_run
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
-        run_word: run_word(backend, facts.plan.offered_word),
+        run_word: run_word(backend, facts.plan.offered_word, facts.shape),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
         // (a packed call only where calls pack; on AMD a drafter attached is fed too: the shared DFlash 2 drafter captures a
@@ -2714,20 +2714,40 @@ pub(crate) fn compose_pass_rules(
 
 /// **The rows a lone prompt's chunk run fills before the hold may stop it**
 /// ([`tenta_serving::concurrent::BackendRules::run_word`]): the Apple GPU's offered wide word (the Stream program runs a
-/// joined run in passes of it, [`apple_wide_pass_word`]), zero on every other backend and where no word was offered. A
-/// run cut by the hold at 2,048 rows ran an 8K prompt of Qwen4-35B-A3B as four passes of 2,048 where the word is 4,096: in
-/// runs of the word it answers its first token 1.384 to 1.397 s against 1.400 to 1.414 s (HTTP, rested, alternated; series
-/// 1 of 2026-12-14, `evidence/TF-P02-140/apple-qwen4-prompt-series1-20261214.md`), each routed expert's tile fuller.
-pub(crate) const fn run_word(backend: Backend, offered: usize) -> usize {
+/// joined run in passes of it, [`apple_wide_pass_word`]); AMD's joined prompt pass for a routed-stream model
+/// ([`AMD_ROUTED_STREAM_RUN_WORD`]); zero on every other backend and model and where no word was offered. A run cut by
+/// the hold at 2,048 rows ran an 8K prompt of Qwen4-35B-A3B as four passes of 2,048 where the word is 4,096: in runs of
+/// the word it answers its first token 1.384 to 1.397 s against 1.400 to 1.414 s (HTTP, rested, alternated; series 1 of
+/// 2026-12-14, `evidence/TF-P02-140/apple-qwen4-prompt-series1-20261214.md`), each routed expert's tile fuller.
+pub(crate) const fn run_word(
+    backend: Backend,
+    offered: usize,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> usize {
     match backend {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => offered,
-        _ => {
+        Backend::AppleGpu => {
+            let _ = shape;
+            offered
+        }
+        Backend::Amd if shape.stream.stream_present == 1 => {
             let _ = offered;
+            AMD_ROUTED_STREAM_RUN_WORD
+        }
+        _ => {
+            let _ = (offered, shape);
             0
         }
     }
 }
+
+/// **AMD's run word for a routed-stream model** (Qwen4-35B-A3B, schedule class 5): the mixed engine runs a lone
+/// prompt's chunk run in joined passes of four 256-row words (`kernels::schedule::JOINED_PROMPT_PASS`, on one card and on
+/// every rank of an in-process tensor group), so a run of three words pays a pass of four and a run of five two passes.
+/// Cut by the 500 ms hold, a 32K prompt on the pair ran in runs of 8, 3, 4 and 5 words, its odd runs 160 ms for 768 rows
+/// where 1,024 rows take 162, and its first token moved by ~0.1 s with the number of odd runs the hold happened to cut
+/// (the drafter's 0.5 % slower chunks cut more of them).
+const AMD_ROUTED_STREAM_RUN_WORD: usize = 1_024;
 
 /// **Gemma 4 31B's DFlash drafter on a tensor group of two sm_86 cards**: a measured row
 /// ([`tenta_serving::concurrent::DraftBreakEven`]; RTX 3090 pair, HTTP, speculation on against off, T = 0,
@@ -8398,6 +8418,24 @@ mod pass_rules_tests {
                 );
             }
         }
+    }
+
+    /// **AMD's lone prompt runs come in whole joined passes for a routed-stream model** (2026-12-15): the mixed engine
+    /// joins four 256-row words into one 1,024-row pass, so a run the hold cut at three words paid a pass of four. AMD's
+    /// row states the joined pass for Qwen4-35B-A3B's shape, whatever word was offered; a hybrid shape and the CPU state
+    /// none, as before.
+    ///
+    /// **Mutation caught:** the row stated for AMD's hybrid shape, for every backend, or at a word other than the joined pass.
+    #[test]
+    fn amds_routed_stream_runs_fill_its_joined_pass() {
+        let hybrid = qwen38_27b();
+        let stream = qwen4_35b_a3b();
+        for offered in [0, 512, 4_096] {
+            assert_eq!(run_word(Backend::Amd, offered, &stream), 1_024, "{offered}");
+            assert_eq!(run_word(Backend::Amd, offered, &hybrid), 0, "{offered}");
+            assert_eq!(run_word(Backend::Cpu, offered, &stream), 0, "{offered}");
+        }
+        assert_eq!(AMD_ROUTED_STREAM_RUN_WORD, 4 * 256);
     }
 
     /// **A packed prompt call is cut by the stream programs alone, within the records their cut walks** (ABI 82,

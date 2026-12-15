@@ -1032,7 +1032,8 @@ const fn fp8_wide_for(k: u32, n: u32, m: u32) -> bool {
 /// | pass of `m` rows, tail `m mod 128` | `k` at most 8,192 (gate, up) | `k` past 8,192 (down) |
 /// |---|---|---|
 /// | 1 to 8 | the decode product | the decode product |
-/// | 9 to 128 | the 64-token tile | the 64-token tile |
+/// | 9 to 63 | the 64-token tile | the 64-token tile |
+/// | 64 to 128 (a verify pass) | **pipelined** | **pipelined** |
 /// | 129 to 255 | the deep tile (64 tokens, four stages) | the deep tile |
 /// | 256 to 511, whole 128-token tiles (256, 384) | the wide tile (128 tokens, three stages) | the deep tile |
 /// | 256 to 511, a tail of 1 to 64 | the deep tile | the deep tile |
@@ -1051,10 +1052,23 @@ const fn fp8_wide_for(k: u32, n: u32, m: u32) -> bool {
 /// rows). At 256 and 384 rows the pipelined tile is 3 to 4 % ahead of the wide one alone (310 against 318, 366
 /// against 382) and nothing in a served 384-token prompt (128.7 against 130.0 ms of products over three prompts),
 /// so those passes keep the wide tile; for the down product there the deep tile is as fast as any (302 and 341).
+///
+/// **A verify pass of 64 to 128 rows** (eight seats of eight to sixteen rows) takes one 128-token tile, so the weights
+/// are read once where the 64-token tile reads them twice past 64 rows, and the feed-forward's gate and up run as the
+/// fused kernel whose epilogue writes the down product's codes, with no `f32` row, activation kernel or quantiser
+/// between (`the_time_of_the_feed_forward_roads_at_verify_widths`, us a layer over every layer's weights from memory,
+/// the two-kernel road against the fused one): Gemma 4 31B's 5,376 into 21,504 at 64 rows 1,052 -> 980, at 96
+/// 1,133 -> 993, at 128 1,207 -> 1,000; Qwen 3.8's 5,120 into 17,408 at 64 774 -> 742, at 96 828 -> 741, at 128
+/// 865 -> 732. Below 64 the fused road is not ahead on both (Gemma 4 from 48, 1,017 -> 988; Qwen 3.8 788 against
+/// 748 at 48, 866 against 734 at 32), so a narrower pass keeps the 64-token tile.
 pub(crate) const fn nvfp4_pipelined_for(k: u32, m: u32) -> bool {
     let tail = m % 128;
-    k.is_multiple_of(128) && m >= 256 && (m >= 512 || tail > 64)
+    k.is_multiple_of(128)
+        && ((m >= NVFP4_PIPELINED_VERIFY_FROM && m <= 128) || (m >= 256 && (m >= 512 || tail > 64)))
 }
+
+/// The narrowest pass the pipelined NVFP4 product takes ([`nvfp4_pipelined_for`]'s verify passes, 64 to 128 rows).
+pub(crate) const NVFP4_PIPELINED_VERIFY_FROM: u32 = 64;
 
 /// The W4A4 product of the card's architecture: the block-scaled `mma` where there is one, else the BF16 `mma`
 /// over activations decoded once into `xb` (weights are then tile-major, see `mxfp4_gemm_s8`).
@@ -11499,6 +11513,13 @@ mod tests {
         // the 27B's gate and up (5120 -> 17408): 128-token tiles where the products take them, else 64
         // (rows, gate and up, down)
         for (m, short, long) in [
+            (8, false, false),
+            (63, false, false),
+            (64, true, true),
+            (65, true, true),
+            (127, true, true),
+            (128, true, true),
+            (129, false, false),
             (255, false, false),
             (256, false, false),
             (257, false, false),

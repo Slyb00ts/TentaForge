@@ -310,7 +310,11 @@ impl ScheduleEngine {
 
     /// **A pass of `real` rows ran on the card**: each of its seats' idle passes counted (`draft_contexts::after_pass`,
     /// a decode step one more for a seat that asked nothing since its last pass, an ask counting again from zero).
+    /// **A one-row sequence is a decode step** (`decode_logits_dispatch`'s pass, a kept chained step's, and a one-token
+    /// prompt tail, run as a decode step): read as a prompt it counted nothing, so a lone seat on one card never went idle
+    /// and fed the drafter every step to its end (Qwen4-35B-A3B's prose held at zero drafts, 9.7 ms a token against 8.8).
     pub(super) fn shared_drafter_note_pass(&mut self, pass: Pass<'_>, real: usize) {
+        let prompt = pass.is_prompt() && !(real == 1 && pass.is_sequence());
         for run in drafter_runs(pass, real) {
             // (a context that begins here has asked nothing yet)
             if run.first == 0
@@ -319,11 +323,7 @@ impl ScheduleEngine {
                 *once = false;
             }
             if let Some(state) = self.asked.get_mut(run.seat) {
-                *state = tenta_pool_runtime::draft_contexts::after_pass(
-                    *state,
-                    run.length,
-                    pass.is_prompt(),
-                );
+                *state = tenta_pool_runtime::draft_contexts::after_pass(*state, run.length, prompt);
             }
         }
     }

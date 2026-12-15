@@ -15,7 +15,9 @@ use super::{
 use crate::auth::AuthenticationGate;
 use crate::concurrent::{ConcurrentServing, Turn};
 use crate::entry::ServingEntry;
-use crate::execute::{adaptive_draft_length, adaptive_draft_length_beside_verify};
+use crate::execute::{
+    adaptive_draft_length, adaptive_draft_length_beside_verify, lone_probe_length,
+};
 use crate::fixture::MODEL;
 use crate::ports::PromptTurn;
 use crate::quota::{TenantGovernor, TenantQuota};
@@ -1024,4 +1026,128 @@ fn a_fallen_loads_probe_waits_for_a_round_that_drafts() {
         "no seat drafted again at the break-even: {told:?}"
     );
     assert_eq!(world.steps.borrow().reprobes, 1, "the probe was lost");
+}
+
+/// **A lone seat its acceptance holds probes at its break-even length** (2026-12-15, the coordinator's option (a)): a
+/// verify round whose fixed price passes a plain step (1.1 of one) cannot pay with one draft, so a probe of one draft
+/// never showed an answer whose opening accepted little paying later (the R9700 pair's 32K code answer: 123 against 126
+/// t/s off, 157 before). A probe at the length its price would choose at the break-even acceptance, accepted whole,
+/// lifts the request's acceptance past the break-even; a probe of one draft does not. Prose, whose drafts are all
+/// rejected, still stops after its probes: a lone request held plain in a world priced so proposes its probes at the
+/// break-even length and verifies no more than its opening and its two probes.
+///
+/// **Mutation caught:** a probe of one draft (`lone_probe_length` answering `limit.min(1)`): the probe passes carry two
+/// rows and this fails.
+#[test]
+fn a_held_lone_seat_probes_at_its_break_even_length() {
+    const FIXED: f64 = 1.1;
+    let probe = lone_probe_length(15, Some(ROW_COST), FIXED, (1, 0));
+    assert!(probe >= 2, "{probe}");
+    // at the break-even acceptance the price drafts, just below it does not
+    assert_eq!(lone_probe_length(15, None, FIXED, (1, 0)), 1);
+    assert_eq!(lone_probe_length(0, Some(ROW_COST), FIXED, (1, 0)), 0);
+    // no acceptance pays a draft at a fixed price of 100 plain steps: one draft, as before
+    assert_eq!(lone_probe_length(15, Some(ROW_COST), 100.0, (1, 0)), 1);
+    // an opening of two rounds whose drafts were rejected at their first token, as the executor tallies them
+    let decay = |(successes, failures): (f64, f64), accepted: f64, failed: f64| {
+        (successes * 0.9 + accepted, failures * 0.9 + failed)
+    };
+    let opening = decay(decay((0.0, 0.0), 0.0, 1.0), 0.0, 1.0);
+    let held = |acceptance| {
+        adaptive_draft_length(15, Some(acceptance), Some(ROW_COST), FIXED, (1, 0), false) == 0
+    };
+    assert!(held(opening));
+    // one probe at the break-even length, accepted whole: the request drafts again
+    assert!(
+        !held(decay(opening, probe as f64, 0.0)),
+        "the break-even probe did not lift it"
+    );
+    // a probe of one draft, accepted: still held plain
+    assert!(held(decay(opening, 1.0, 0.0)));
+    // prose on a world priced so: its probes propose the break-even length, and it verifies no more after them
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![script(0, 160), script(1, 160)])
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![0; 2])
+        .pricing_rows(ROW_COST)
+        .pricing_rounds(FIXED)
+        .cutting_rounds(1);
+    let mut world = speculating_world(steps, 2, 32, true);
+    let request =
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    world.seat(&request).expect("a request is seated");
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let passes: Vec<usize> = world
+        .steps
+        .borrow()
+        .verify_passes
+        .iter()
+        .flatten()
+        .map(|(_, _, tokens)| tokens.len())
+        .collect();
+    assert_eq!(
+        passes.len(),
+        3,
+        "the opening and two probes, then plain: {passes:?}"
+    );
+    assert!(
+        passes[1..].iter().all(|&rows| rows == probe + 1),
+        "probes not at the break-even length {probe}: {passes:?}"
+    );
+}
+
+/// **A lone seat its acceptance holds plain stays on the chain between its probes** (2026-12-15): one request whose
+/// every draft is rejected is held plain by its own price; the driver gathers each position's draft twice, and the
+/// second gather answered from the kept choice had cleared the hold, so the next position took the seat off the chain
+/// (`resume_drafting`) and the one after put it back: on one R9700 Qwen4-35B-A3B's prose rode the chain every other
+/// token, 9.5 ms a token against 8.8. The seat is told to draft again only at its bounded probes.
+///
+/// **Mutation caught.** Clearing the hold whatever the kept choice (`draft_of`'s reset unconditional): the seat is told
+/// to resume about once every two positions and this fails.
+#[test]
+fn a_lone_seat_held_by_its_acceptance_stays_chained_between_probes() {
+    let run = |speculating: bool| {
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![script(0, 160), script(1, 160)])
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![0; 2])
+            .pricing_rows(ROW_COST)
+            .pricing_rounds(0.2)
+            .cutting_rounds(1);
+        let mut world = speculating_world(steps, 2, 32, speculating);
+        let request =
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+        world.seat(&request).expect("a request is seated");
+        loop {
+            let turn = world.advance().expect("a round");
+            if turn == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let answers: Vec<Vec<u32>> = world
+            .serving
+            .take_answers()
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect();
+        let told = world.steps.borrow().drafting_told.clone();
+        (answers, told)
+    };
+    let (held, told) = run(true);
+    let (plain, _) = run(false);
+    assert_eq!(held, plain, "speculation changed the answer");
+    let resumed = told.iter().filter(|(_, resumed)| *resumed).count();
+    let chained = told.iter().filter(|(_, resumed)| !*resumed).count();
+    assert!(chained > 0, "the held seat never rode the chain: {told:?}");
+    assert!(
+        resumed <= 4,
+        "the held seat left the chain {resumed} times in 160 tokens: {told:?}"
+    );
 }
