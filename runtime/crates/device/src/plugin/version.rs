@@ -138,7 +138,7 @@ use std::fmt;
 /// Version 20 appends group 22 `SpeculativeVerify` (ADR-0038 amendment of 2026-10-13): `verify_rows`
 /// answers, batched over seats, the logits rows of up to
 /// [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_TOKENS`] proposed tokens per seat and
-/// [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS`] rows in all, bit for bit the rows ordinary
+/// [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`] rows in all, bit for bit the rows ordinary
 /// single steps would answer, and leaves each seat verify-pending; `commit_verified` keeps a
 /// prefix per seat and ends its verify; `attach_drafter`
 /// and `draft` let a backend propose tokens from a drafter model. The capability predicates
@@ -705,7 +705,18 @@ use std::fmt;
 /// metadata section by the codec's `metadata_named_by` on the callee's side. A backend whose engine re-lays the arena it
 /// was written (AMD's routed stream) prices each rank from the plan the metadata cuts. The bridge carries the metadata
 /// after the manifest. No layout, group, predicate, check count or opcode changes; ABI 82 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 83;
+///
+/// Version 84 (ADR-0013 amendment of 2026-12-15 on a verify call's rows) appends to group 22 the word `verify_call_rows`
+/// (id 384), mandatory with the group: the most rows one verify call of a model takes, zero the default 64
+/// (`SPECULATIVE_VERIFY_DEFAULT_ROWS`, ABI 20's bound, by name), any other answer from 64 to 128
+/// (`SPECULATIVE_VERIFY_MOST_ROWS`, the pass ceiling) and anything else a broken bound that fences. The host asks it once
+/// a model and holds `verify_rows`, `verify_greedy`, `verify_sampled`, `verify_speculative` and `commit_verified` to it
+/// on both sides before crossing; a verify row's bits stay its plain step's at every width. The worker bridge carries the
+/// word (opcode 138) and holds a worker-hosted model to the default, whose replies its frame bounds.
+/// `SpeculativeVerifyApi` grows 40 -> 48 and its wrapper 48 -> 56, so `PluginTables` grows 2448 -> 2456 and every group
+/// after 22 moves by 8; conformance check 66 `verify-call-rows-follow-declaration` (66 checks), 138 opcodes; ABI 83 is
+/// refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 84;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

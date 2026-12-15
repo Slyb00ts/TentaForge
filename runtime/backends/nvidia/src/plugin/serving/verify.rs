@@ -33,6 +33,23 @@ pub(crate) struct RunIn {
 }
 
 impl<E: StepEngine> ServedModel<E> {
+    /// **The rows one verify call takes on this model** (ABI 84): the engine's, no more than one pass carries, and never
+    /// below the ABI's default (an engine whose pass carries fewer refuses the rows past it, as it always did).
+    pub(crate) fn verify_call_rows(&self) -> usize {
+        self.engine
+            .verify_call_rows()
+            .min(self.max_rows)
+            .max(VERIFY_PASS_ROWS)
+    }
+
+    /// **The word's answer** (ABI 84, `verify_call_rows`): zero for the default, else the rows.
+    pub(crate) fn verify_call_rows_answer(&self) -> u64 {
+        match self.verify_call_rows() {
+            VERIFY_PASS_ROWS => 0,
+            rows => rows as u64,
+        }
+    }
+
     /// Refuses `BUSY` a word that names a verify-pending seat.
     pub(super) fn not_pending(&self, seat: usize) -> NvidiaResult<()> {
         self.not_verifying(seat)?;
@@ -118,9 +135,9 @@ impl<E: StepEngine> ServedModel<E> {
             return Err(NvidiaRefusal::VerifyNotPlanned);
         }
         let total: usize = runs.iter().map(|r| r.tokens.len()).sum();
-        if total > VERIFY_PASS_ROWS {
+        if total > self.verify_call_rows() {
             return Err(malformed(
-                "a verify call of more than VERIFY_PASS_ROWS (64) rows",
+                "a verify call of more rows than the model's verify_call_rows",
             ));
         }
         if total > self.max_rows {
@@ -438,6 +455,12 @@ impl<E: StepEngine> ServedModel<E> {
     pub(crate) fn commit_verified(&mut self, commits: &[(u32, u64)]) -> NvidiaResult<u64> {
         if commits.is_empty() {
             return Err(NvidiaRefusal::Empty);
+        }
+        // the runs one commit names are the model's verify-call rows (ABI 84), whoever calls
+        if commits.len() > self.verify_call_rows() {
+            return Err(malformed(
+                "a commit of more runs than the model's verify_call_rows",
+            ));
         }
         let mut plan: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(commits.len());
         for &(slot, kept) in commits {

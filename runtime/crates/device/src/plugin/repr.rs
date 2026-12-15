@@ -3215,10 +3215,29 @@ pub struct GraphOutputRepr {
 /// The most tokens one run of a `verify_rows` names (ABI 20, group 22): one seat's proposals.
 pub const SPECULATIVE_VERIFY_MAX_TOKENS: u64 = 32;
 
-/// The most rows one `verify_rows` answers across all its runs (ABI 20): a bound on a call, so a
-/// worker reply of that many vocabulary-wide rows is bounded by the shape alone. It is also the
-/// most runs or commits one call names, since every run answers at least one row.
-pub const SPECULATIVE_VERIFY_MAX_ROWS: u64 = 64;
+/// **The rows one verify call takes on a model whose `verify_call_rows` answers zero** (ABI 20's bound, the default
+/// since ABI 84): a bound on a call, so a worker reply of that many vocabulary-wide rows is bounded by the shape alone.
+/// It is also the most runs or commits one call names, since every run answers at least one row. A worker-hosted plugin
+/// never takes more, whatever its plugin answers: the bridge's frame holds no wider reply.
+pub const SPECULATIVE_VERIFY_DEFAULT_ROWS: u64 = 64;
+
+/// **The most rows any model's verify call may take** (ABI 84, ADR-0013 amendment of 2026-12-15): the serving pass
+/// ceiling. A `verify_call_rows` answer past it, or between zero and [`SPECULATIVE_VERIFY_DEFAULT_ROWS`], is refused.
+pub const SPECULATIVE_VERIFY_MOST_ROWS: u64 = 128;
+
+/// **The rows one verify call of a model takes, from its `verify_call_rows` answer** (ABI 84, group 22): zero is
+/// [`SPECULATIVE_VERIFY_DEFAULT_ROWS`], an answer from it to [`SPECULATIVE_VERIFY_MOST_ROWS`] is itself, and anything
+/// else is not an answer (`None`). The one reading of the word, on both sides of every hosting mode. The same bound holds
+/// the runs or commits one call of every verify word names (`verify_rows`, `verify_greedy`, `verify_sampled`,
+/// `verify_speculative`, `commit_verified`).
+#[must_use]
+pub const fn verify_call_rows_of(answer: u64) -> Option<u64> {
+    match answer {
+        0 => Some(SPECULATIVE_VERIFY_DEFAULT_ROWS),
+        SPECULATIVE_VERIFY_DEFAULT_ROWS..=SPECULATIVE_VERIFY_MOST_ROWS => Some(answer),
+        _ => None,
+    }
+}
 
 /// **One seat's proposed tokens in a batched `verify_rows` (ABI 20, group 22).**
 ///
@@ -3359,7 +3378,7 @@ impl CommitVerifiedRepr {
 
 /// The most chunks one `prefill_rows` names (ABI 30, group 31): one a seat, and the most rows it
 /// answers, so a worker reply of that many vocabulary-wide rows is bounded by the shape alone, as
-/// `verify_rows`'s is ([`SPECULATIVE_VERIFY_MAX_ROWS`]).
+/// `verify_rows`'s is ([`SPECULATIVE_VERIFY_DEFAULT_ROWS`]).
 pub const BATCHED_PREFILL_MAX_CHUNKS: u64 = 64;
 
 /// The most tokens one chunk of a `prefill_rows` carries (ABI 30): the widest prompt pass a model's
@@ -3803,9 +3822,9 @@ pub fn admit_prefill_greedy(
 }
 
 /// **What a plugin holds a `verify_greedy` call to (ABI 33, group 33)**: every rule `verify_rows`
-/// holds the runs to (one to [`SPECULATIVE_VERIFY_MAX_ROWS`] runs, each of one to
-/// [`SPECULATIVE_VERIFY_MAX_TOKENS`] tokens, no seat twice, at most [`SPECULATIVE_VERIFY_MAX_ROWS`]
-/// rows in all), one flag a run, each `0` or `1`, one row a token of a run flagged `0` (each
+/// holds the runs to (one to `most_rows` runs, each of one to
+/// [`SPECULATIVE_VERIFY_MAX_TOKENS`] tokens, no seat twice, at most `most_rows` rows in all: the model's
+/// [`verify_call_rows_of`]), one flag a run, each `0` or `1`, one row a token of a run flagged `0` (each
 /// `vocabulary` wide when given, and of one width) and one record a token of a run flagged `1`.
 /// Answers the number of rows the call owes, flagged or not. Every refusal is `MalformedBuffer`
 /// naming the word.
@@ -3815,13 +3834,11 @@ pub fn admit_verify_greedy(
     rows: &[usize],
     answers: usize,
     vocabulary: Option<usize>,
+    most_rows: u64,
 ) -> PluginResult<u64> {
     let function = GroupFunction::VerifyGreedy;
     let malformed = || PluginRefusal::MalformedBuffer { function };
-    if runs.is_empty()
-        || runs.len() as u64 > SPECULATIVE_VERIFY_MAX_ROWS
-        || picks.len() != runs.len()
-    {
+    if runs.is_empty() || runs.len() as u64 > most_rows || picks.len() != runs.len() {
         return Err(malformed());
     }
     let mut total = 0_u64;
@@ -3835,7 +3852,7 @@ pub fn admit_verify_greedy(
         }
         total += run.tokens.len as u64;
     }
-    if total > SPECULATIVE_VERIFY_MAX_ROWS {
+    if total > most_rows {
         return Err(malformed());
     }
     let flags = runs
@@ -3949,13 +3966,11 @@ pub fn admit_verify_sampled(
     greedy: usize,
     sampled: usize,
     vocabulary: Option<usize>,
+    most_rows: u64,
 ) -> PluginResult<u64> {
     let function = GroupFunction::VerifySampled;
     let malformed = || PluginRefusal::MalformedBuffer { function };
-    if runs.is_empty()
-        || runs.len() as u64 > SPECULATIVE_VERIFY_MAX_ROWS
-        || kinds.len() != runs.len()
-    {
+    if runs.is_empty() || runs.len() as u64 > most_rows || kinds.len() != runs.len() {
         return Err(malformed());
     }
     let mut total = 0_u64;
@@ -3969,7 +3984,7 @@ pub fn admit_verify_sampled(
         }
         total += run.tokens.len as u64;
     }
-    if total > SPECULATIVE_VERIFY_MAX_ROWS {
+    if total > most_rows {
         return Err(malformed());
     }
     admit_sampled_kinds(

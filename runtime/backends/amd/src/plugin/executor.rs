@@ -5061,6 +5061,14 @@ impl AmdBackend {
         Ok(drafted? as u64)
     }
 
+    /// **ABI 84's `verify_call_rows`**: the workspace and its model admitted as every group 22 word's (the context's
+    /// structure, its security and its workspace's ownership), then zero, the default rows one verify call takes: no
+    /// AMD engine verifies wider.
+    pub fn verify_call_rows(&mut self, seat: &SeatContextRepr) -> AmdPluginResult<u64> {
+        self.admit_seat(seat, GroupFunction::VerifyCallRows)?;
+        Ok(0)
+    }
+
     /// **ABI 20 group 22's `commit_verified`**: each named seat keeps the first `kept` positions of
     /// its verified run.
     pub fn commit_verified(

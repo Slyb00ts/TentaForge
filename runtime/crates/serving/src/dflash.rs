@@ -66,11 +66,14 @@ const VERIFY_SEATS: usize = tenta_execution_artifact::DSPINE_VERIFY_SEATS;
 /// `evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-draft-width-20261213.md`): five rows a run beside four live requests
 /// (four clients 41.0 -> 42.3 t/s, eight level) and sixteen beside two, every proposal the block holds
 /// (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fifteen-a-seat-20261213.md`: two clients 30.0/30.6 -> 31.2/31.2 t/s);
-/// three keeps the adaptive length, and five to eight too: a fixed five there let the clients finish apart and lost
-/// eight clients 65 -> 62 t/s, and sixteen at eight seats takes two verify calls a round (42 against 67 t/s).
+/// three keeps the adaptive length, and five to seven too: a fixed five there let the clients finish apart and lost
+/// eight clients 65 -> 62 t/s. Beside eight, eight rows a run (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-eight-a-seat-20261215.md`):
+/// since ABI 84 a round of 128 rows is one verify call, and the adaptive length had held three proposals a seat there
+/// (32 rows, a 207 ms round against 220 at 64 rows and 238 at 128); eight a seat served eight clients 79.1-79.3 against
+/// 77.1-77.9 t/s (per-client median 13.9-14.5 against 12.9-13.4), the texts the same, four and six clients level.
 pub const GEMMA4_DFLASH_BLOCK_VERIFY_ROWS: [(&str, [usize; VERIFY_SEATS]); 2] = [
     ("rdna4", [16, 0, 0, 0, 0, 0, 0, 0]),
-    ("sm121a", [16, 16, 0, 5, 0, 0, 0, 0]),
+    ("sm121a", [16, 16, 0, 5, 0, 0, 0, 8]),
 ];
 
 /// **The Gemma 4 DFlash verify row of the card whose target is `target`** ([`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`]): its own

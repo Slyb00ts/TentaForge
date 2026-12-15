@@ -3436,6 +3436,17 @@ impl ExecutionFront {
         })
     }
 
+    /// **The rows one verify call of the model `workspace` names takes (ABI 84, group 22)**: see
+    /// [`crate::plugin::hosting::TrustedModelTransport::verify_call_rows`].
+    pub fn verify_call_rows(
+        &self,
+        workspace: &crate::plugin::repr::SeatContextRepr,
+    ) -> PluginResult<u64> {
+        self.session.call(GroupFunction::VerifyCallRows, |adapter| {
+            adapter.verify_call_rows(workspace)
+        })
+    }
+
     /// **Pairs a vision tower model with a text model (ABI 38, `tower-attachment`)**, slot for
     /// slot of their workspaces: text seat `s` reads the image rows `encode_features` left in tower
     /// seat `s`. A tower context with a null model detaches.

@@ -387,7 +387,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2448, 8),
+    pinned("PluginTables", 2456, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -440,8 +440,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("TensorGraphApi", 24, 8),
     pinned("VerifyRunRepr", 40, 8),
     pinned("CommitVerifiedRepr", 24, 8),
-    pinned("OptionalApiTable<SpeculativeVerifyApi>", 48, 8),
-    pinned("SpeculativeVerifyApi", 40, 8),
+    pinned("OptionalApiTable<SpeculativeVerifyApi>", 56, 8),
+    pinned("SpeculativeVerifyApi", 48, 8),
     pinned("DeviceStageRepr", 32, 8),
     pinned("OptionalApiTable<DeviceSpanApi>", 40, 8),
     pinned("DeviceSpanApi", 32, 8),
@@ -853,7 +853,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2448);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2456);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -893,83 +893,84 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph), 1360);
         // ABI 20 appends group 22's wrapper at the old end, 1368; the structure grows by its 48
         // bytes to 1416 and every earlier offset is unchanged.
+        // ABI 84 grows group 22's wrapper by its new word's 8 bytes: every offset after it moves by 8.
         assert_eq!(std::mem::offset_of!(PluginTables, speculative_verify), 1392);
         // ABI 21 appends group 23's wrapper at the old end, 1416; the structure grows by its 32
         // bytes to 1448 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, device_span), 1440);
+        assert_eq!(std::mem::offset_of!(PluginTables, device_span), 1448);
         // ABI 22 appends group 24's wrapper at the old end, 1448; the structure grows by its 48
         // bytes to 1496 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, compute_precision), 1480);
+        assert_eq!(std::mem::offset_of!(PluginTables, compute_precision), 1488);
         // ABI 23 appends group 25's wrapper at the old end, 1496; the structure grows by its 40
         // bytes to 1536 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1528);
+        assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1536);
         // ABI 24 appends group 26's wrapper at the old end, 1536; the structure grows by its 24
         // bytes to 1560 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, tensor_composition), 1568);
+        assert_eq!(std::mem::offset_of!(PluginTables, tensor_composition), 1576);
         // ABI 25 appends group 27's wrapper at the old end, 1560; the structure grows by its 24
         // bytes to 1584 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, tensor_exchange), 1592);
+        assert_eq!(std::mem::offset_of!(PluginTables, tensor_exchange), 1600);
         // ABI 26 appends group 28's wrapper at the old end, 1584; the structure grows by its 48
         // bytes to 1632 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, cache_sharing), 1616);
+        assert_eq!(std::mem::offset_of!(PluginTables, cache_sharing), 1624);
         // ABI 27 appends group 29's wrapper at the old end, 1632; the structure grows by its 32
         // bytes to 1664 and every earlier offset is unchanged.
         assert_eq!(
             std::mem::offset_of!(PluginTables, recurrent_snapshots),
-            1672
+            1680
         );
         // ABI 28 appends group 30's wrapper at the old end, 1664; the structure grows by its 32
         // bytes to 1696 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, prefix_transfer), 1704);
+        assert_eq!(std::mem::offset_of!(PluginTables, prefix_transfer), 1712);
         // ABI 30 appends group 31's wrapper at the old end, 1696; the structure grows by its 24
         // bytes to 1720 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, batched_prefill), 1736);
+        assert_eq!(std::mem::offset_of!(PluginTables, batched_prefill), 1744);
         // ABI 31 appends group 32's wrapper at the old end, 1720; the structure grows by its 40
         // bytes to 1760 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, speech_window), 1760);
+        assert_eq!(std::mem::offset_of!(PluginTables, speech_window), 1768);
         // ABI 32 appends group 33's wrapper at the old end, 1760; the structure grows by its 32
         // bytes to 1792 and every earlier offset is unchanged. ABI 33 appends one word to that
         // table, so the structure grows by 8 bytes to 1800 and no offset moves.
-        assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows), 1800);
+        assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows), 1808);
         // ABI 35 appends group 34's wrapper at the old end, 1800; the structure grows by its 32
         // bytes to 1832 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, speech_synthesis), 1840);
+        assert_eq!(std::mem::offset_of!(PluginTables, speech_synthesis), 1848);
         // ABI 36 appends group 35's wrapper at the old end, 1832; the structure grows by its 48
         // bytes to 1880 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, async_step), 1872);
+        assert_eq!(std::mem::offset_of!(PluginTables, async_step), 1880);
         // ABI 38 appends group 36's wrapper at the old end, 1880; the structure grows by its 24
         // bytes to 1904 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, tower_attachment), 1920);
+        assert_eq!(std::mem::offset_of!(PluginTables, tower_attachment), 1928);
         // ABI 39 appends group 37's wrapper at the old end, 1904; the structure grows by its 24
         // bytes to 1928 and every earlier offset is unchanged.
         assert_eq!(
             std::mem::offset_of!(PluginTables, shared_graph_weights),
-            1944
+            1952
         );
         // ABI 41 appends group 38's wrapper at the old end, 1928; the structure grows by its 40
         // bytes to 1968 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, seat_lifecycle), 1968);
+        assert_eq!(std::mem::offset_of!(PluginTables, seat_lifecycle), 1976);
         // ABI 42 appends group 39's wrapper at the old end, 1968; the structure grows by its 24
         // bytes to 1992 and every earlier offset is unchanged.
         // ABI 53 appends `pin_seat` inside group 38's table (32 -> 40 bytes, its wrapper 40 -> 48), so every wrapper
         // after it moves by 8: `refusal_reason` 1992 -> 2000 through `seat_image` 2120 -> 2128, the structure 2160 -> 2168.
-        assert_eq!(std::mem::offset_of!(PluginTables, refusal_reason), 2024);
+        assert_eq!(std::mem::offset_of!(PluginTables, refusal_reason), 2032);
         // ABI 43 appends group 40's wrapper at the old end, 1992; the structure grows by its 24
         // bytes to 2016 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, speech_batch), 2048);
+        assert_eq!(std::mem::offset_of!(PluginTables, speech_batch), 2056);
         // ABI 44 appends group 41's wrapper at the old end, 2016; the structure grows by its 32
         // bytes to 2048 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, chained_greedy), 2072);
+        assert_eq!(std::mem::offset_of!(PluginTables, chained_greedy), 2080);
         // ABI 45 appends group 42's wrapper at the old end, 2048; the structure grows by its 32
         // bytes to 2080 and every earlier offset is unchanged.
         // ABI 70 appends `enqueue_step_picks` and `collect_step_picks` inside group 41's table (24 -> 40 bytes, its
         // wrapper 32 -> 48), so every wrapper after it moves by 16 and the structure grows 2352 -> 2368.
-        assert_eq!(std::mem::offset_of!(PluginTables, sampled_rows), 2120);
+        assert_eq!(std::mem::offset_of!(PluginTables, sampled_rows), 2128);
         // ABI 46 appends two words to group 42's table (24 -> 40 bytes, its wrapper 32 -> 48), the
         // last wrapper, so the structure grows 2080 -> 2096 and every offset is unchanged.
         // ABI 49 appends group 43's wrapper at the old end, 2120; the structure grows by its 40
         // bytes to 2160 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, seat_image), 2168);
+        assert_eq!(std::mem::offset_of!(PluginTables, seat_image), 2176);
         // ABI 54 appends group 44's wrapper at the old end, 2168; the structure grows by its 96 bytes to 2264 and every
         // earlier offset is unchanged.
         // ABI 59 appends `spill_prefix` inside group 28's table (40 -> 48 bytes, its wrapper 48 -> 56), so every wrapper
@@ -977,20 +978,20 @@ mod tests {
         // structure 2280 -> 2288.
         assert_eq!(
             std::mem::offset_of!(PluginTables, prefix_transfer_async),
-            2208
+            2216
         );
         // ABI 66 appends group 46's wrapper at the old end, 2288; the structure grows by its 24 bytes to 2312 and every
         // earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2304);
+        assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2312);
         // ABI 67 appends group 47's wrapper at the old end, 2312; the structure grows by its 40 bytes to 2352.
-        assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2328);
+        assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2336);
         // ABI 72 appends group 48's wrapper at the old end, 2368; the structure grows by its 24 bytes to 2392.
-        assert_eq!(std::mem::offset_of!(PluginTables, prompt_chunk_run), 2368);
+        assert_eq!(std::mem::offset_of!(PluginTables, prompt_chunk_run), 2376);
         // ABI 76 appends group 49's wrapper at the old end, 2392; the structure grows by its 24 bytes to 2416.
-        assert_eq!(std::mem::offset_of!(PluginTables, region_lending), 2392);
+        assert_eq!(std::mem::offset_of!(PluginTables, region_lending), 2400);
         // ABI 78 appends group 50's wrapper at the old end, 2416; the structure grows by its 24 bytes to 2440, and by
         // ABI 79's word in that wrapper to 2448.
-        assert_eq!(std::mem::offset_of!(PluginTables, step_side_rows), 2416);
+        assert_eq!(std::mem::offset_of!(PluginTables, step_side_rows), 2424);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1668,12 +1669,14 @@ mod tests {
         assert_eq!(offset_of!(CommitVerifiedRepr, slot), 8);
         assert_eq!(offset_of!(CommitVerifiedRepr, reserved), 12);
         assert_eq!(offset_of!(CommitVerifiedRepr, kept), 16);
-        assert_eq!(size_of::<SpeculativeVerifyApi>(), 40);
+        // ABI 84 appends `verify_call_rows`; the table and its wrapper grow by its 8 bytes
+        assert_eq!(size_of::<SpeculativeVerifyApi>(), 48);
         assert_eq!(offset_of!(SpeculativeVerifyApi, verify_rows), 8);
         assert_eq!(offset_of!(SpeculativeVerifyApi, commit_verified), 16);
         assert_eq!(offset_of!(SpeculativeVerifyApi, attach_drafter), 24);
         assert_eq!(offset_of!(SpeculativeVerifyApi, draft), 32);
-        assert_eq!(size_of::<OptionalApiTable<SpeculativeVerifyApi>>(), 48);
+        assert_eq!(offset_of!(SpeculativeVerifyApi, verify_call_rows), 40);
+        assert_eq!(size_of::<OptionalApiTable<SpeculativeVerifyApi>>(), 56);
         assert_eq!(offset_of!(OptionalApiTable<SpeculativeVerifyApi>, table), 8);
     }
 

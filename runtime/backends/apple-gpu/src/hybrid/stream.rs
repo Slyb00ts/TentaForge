@@ -130,7 +130,7 @@ pub(crate) enum PassAnswered {
 /// **The most runs a packed prompt pass carries** ([`HybridEngine::step_prompts`]): the device picks it can stage at
 /// any seat count (`placement::pick_rows_capacity`'s floor), each run answering at most one row.
 pub(crate) const PACKED_PROMPT_RUNS_MOST: usize =
-    tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize;
+    tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize;
 
 /// **The passes a prompt of `tokens` rows is cut in**: passes of `chunk` rows, or (`wide`, a word wider than `chunk`)
 /// passes of the wide word over all but a short tail, the tail of the `chunk` grid under the prompt product's floor

@@ -1495,7 +1495,21 @@ impl<E: GroupRank> NvidiaTensorGroup<E> {
     }
 }
 
+/// **The rows one verify call takes on Gemma 4's dense program on one card** (ABI 84): the serving pass ceiling.
+pub(crate) const DENSE_GEMMA4_VERIFY_CALL_ROWS: usize =
+    tenta_device::plugin::repr::SPECULATIVE_VERIFY_MOST_ROWS as usize;
+
 impl StepEngine for NvidiaResidentEngine {
+    /// **Gemma 4's dense program on one card verifies up to 128 rows in one call** (ABI 84, ADR-0013 amendment of
+    /// 2026-12-15): eight seats' sixteen rows run as one pass where they ran as two of 64, each row its plain step's bits
+    /// (`tests/gemma4_step.rs`). Every other engine, the dense tensor group's included, keeps the default.
+    fn verify_call_rows(&self) -> usize {
+        match self {
+            Self::Dense(engine) if engine.runs_gemma4() => DENSE_GEMMA4_VERIFY_CALL_ROWS,
+            _ => crate::engine::VERIFY_PASS_ROWS,
+        }
+    }
+
     /// [`crate::plugin::placement::prompt_cut_grid`] of the program this engine runs.
     fn prompt_cut_grid(&self) -> u64 {
         crate::plugin::placement::prompt_cut_grid(match self {

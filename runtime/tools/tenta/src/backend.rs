@@ -9144,7 +9144,7 @@ mod pass_rules_tests {
         }
         let gb10 = dflash_block_verify_rows(Backend::Nvidia, &kinds, Some((12, 1)))
             .expect("the GB10's row");
-        assert_eq!(gb10, [16, 16, 0, 5, 0, 0, 0, 0]);
+        assert_eq!(gb10, [16, 16, 0, 5, 0, 0, 0, 8]);
         assert_ne!(gb10, amd);
         assert!(
             serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)

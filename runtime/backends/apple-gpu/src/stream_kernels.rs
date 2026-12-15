@@ -174,6 +174,10 @@ const READ_BRANCH_MOST_HIDDEN: usize = 4_096;
 const ATTN_PREP_THREADS: usize = crate::kernels::RMS_NORM_THREADS;
 const ATTN_PREP_MOST_WIDTH: usize = 512;
 
+/// Tests: what the process's first [`StreamKernels::compile`] took on the device ([`StreamKernels::first_compile_held`]).
+#[cfg(test)]
+static FIRST_COMPILE_HELD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
 /// `LONE_QMV_ROWS` in `stream.metal`: the rows a SIMD group of `stream_lone_rows_affine` (and of its convolved form)
 /// answers in the `qmv` order.
 const LONE_QMV_ROWS: usize = 4;
@@ -475,6 +479,8 @@ impl StreamKernels {
     ///
     /// The compiler's refusal, a missing function, or a pipeline of another SIMD width.
     pub(crate) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        #[cfg(test)]
+        let before = device.device_allocated_bytes();
         let library = device.compile(&format!(
             "{}\n{STREAM_SOURCE}",
             crate::kernels::KERNEL_SOURCE
@@ -563,7 +569,7 @@ impl StreamKernels {
         // **The seats forms' probe**: a buffer that cannot be allocated is an error of the compile; only a device
         // with no device addresses (no Metal 3) runs every seat's launches of its own
         let mut probe = device.allocate(4)?;
-        Ok(Self {
+        let kernels = Self {
             bf16: StreamBf16 {
                 norm: pipeline("stream_norm_bf16")?,
                 write_norm: pipeline("stream_write_norm_bf16")?,
@@ -631,7 +637,19 @@ impl StreamKernels {
                 delta_h16: pipeline("gated_delta_w128_h16_parts_seats")?,
                 delta_f32: pipeline("gated_delta_w128_f32_parts_seats")?,
             },
-        })
+        };
+        drop(probe);
+        #[cfg(test)]
+        FIRST_COMPILE_HELD.get_or_init(|| device.device_allocated_bytes().saturating_sub(before));
+        Ok(kernels)
+    }
+
+    /// Tests: what the process's first [`Self::compile`] took on the device, `None` before it. That is the kernels'
+    /// code, which Metal keeps for the process: a later compile of the same source takes nothing, so an engine test that
+    /// reads the device's holding around its engine counts this figure where an earlier compile already took it.
+    #[cfg(test)]
+    pub(crate) fn first_compile_held() -> Option<usize> {
+        FIRST_COMPILE_HELD.get().copied()
     }
 
     /// **Whether the seats forms run here** (a table of places can be bound: Metal 3's device addresses).

@@ -32,6 +32,9 @@ const RELEASE: &str = "mlx/Qwen4-35B-A3B-oQ4e-mtp";
 /// The window each seat is cut for.
 const SEAT_WINDOW: usize = 1_024;
 
+/// The oracle test's seats: a (the prompt and the greedy steps), b, c, d and e (the rows alone and in batches).
+const SEATS: usize = 5;
+
 /// The decode steps after each prompt.
 const DECODES: usize = 8;
 
@@ -451,6 +454,13 @@ fn oracle_road(bf16: bool) {
     let prompt = tokenizer.encode(TEXT);
     let landed = land(device, &directory);
     let vocabulary = landed.metadata.shape.vocabulary;
+    // **the kernels' code, resident before the reading**: Metal keeps a compiled source's code for the process, so an
+    // engine compiled after an earlier one (an earlier test of this process) takes none. The code is compiled here
+    // first, held through the measurement, and counted as what the process's first compile took, alone or after
+    // another test
+    let _code = crate::stream_kernels::StreamKernels::compile(device).expect("the Stream kernels");
+    let code_held = crate::stream_kernels::StreamKernels::first_compile_held()
+        .expect("the process's first compile measured") as u64;
     let before_the_engine = device.device_allocated_bytes();
     let mut engine = HybridEngine::new(
         device,
@@ -458,9 +468,9 @@ fn oracle_road(bf16: bool) {
         &landed.constants,
         0,
         SeatPlan {
-            seats: 4,
+            seats: SEATS,
             window: SEAT_WINDOW,
-            pool_blocks: 4 * SEAT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            pool_blocks: SEATS * SEAT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
             cache: CacheKind::Half,
             budget: None,
             account_cap: 0,
@@ -496,7 +506,7 @@ fn oracle_road(bf16: bool) {
     let priced = crate::placement::stream_working_set(
         crate::placement::PoolMode::OneBudget,
         &shape,
-        4,
+        SEATS as u64,
         SEAT_WINDOW as u64,
         chunk,
         page,
@@ -510,8 +520,9 @@ fn oracle_road(bf16: bool) {
     );
     // what the engine holds outside its pool's caches and seats' states (records of `P` under one budget), against the
     // priced parts: the pass scratch, and the code (the vector arena, the block table, the pick buffers)
-    let held_without_the_pool =
-        (device.device_allocated_bytes() - before_the_engine) as u64 - engine.cache_bytes();
+    let held_without_the_pool = (device.device_allocated_bytes() - before_the_engine) as u64
+        - engine.cache_bytes()
+        + code_held;
     let parts = priced.pass_scratch_bytes + priced.code_bytes;
     eprintln!(
         "stream vram_parts (engine test, not served): pass_scratch={} code={} parts={parts} \
@@ -534,7 +545,7 @@ fn oracle_road(bf16: bool) {
         tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
             .expect("the side rows");
     let mut seats = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..SEATS {
         let seat = engine
             .acquire(device)
             .expect("acquired")
@@ -544,7 +555,7 @@ fn oracle_road(bf16: bool) {
             .expect("the promise");
         seats.push(seat);
     }
-    let (a, b, c, d) = (seats[0], seats[1], seats[2], seats[3]);
+    let (a, b, c, d, e) = (seats[0], seats[1], seats[2], seats[3], seats[4]);
     // the served default (plan role 23): a pass of one decode row runs its MLX affine products in its own order
     engine.set_lone_decode_row(true);
     // seat a: the prompt as the server runs it (chunks of the load's prompt pass, each marked a prompt chunk's, so the
@@ -630,11 +641,12 @@ fn oracle_road(bf16: bool) {
         DECODES - 1,
         (DECODES - 1) as f64 / decode_seconds,
     );
-    // **A decode row alone and in a batch**: seats b, c and d take the prompt alone (the same passes as a); c's first
-    // decode row runs alone in its own order, as a's did (role 23); d's runs alone under `--decode-precision exact` and
-    // b's beside another seat's row, and those two rows' bits are equal.
+    // **A decode row alone and in a batch**: seats b, c, d and e take the prompt alone (the same passes as a); c's first
+    // decode row runs alone in its own order, as a's did (role 23). b's runs beside a's in one pass with role 23 on (the
+    // served default: a pass of two rows is never a lone row's), d's alone under `--decode-precision exact`, and e's
+    // beside c's with role 23 off: the three rows' bits are equal.
     engine.set_prompt_rows(true);
-    for &seat in &[b, c, d] {
+    for &seat in &[b, c, d, e] {
         let mut at = 0_usize;
         for pass in prompt.chunks(crate::placement::METAL_PROMPT_PASS as usize) {
             let keys: Vec<_> = pass
@@ -659,13 +671,7 @@ fn oracle_road(bf16: bool) {
         .expect("c alone")
         .rows;
     side.commit(histories);
-    engine.set_lone_decode_row(false);
-    let histories = staged(&mut side, &mut engine, &[key(d, token, at)]);
-    let exact_alone = engine
-        .step_batch(device, &arena, &[(d, at, token)], &[Pick::Logits])
-        .expect("d alone")
-        .rows;
-    side.commit(histories);
+    // role 23 still on: the pass of two rows takes the batch's order (the golden's rows)
     let histories = staged(
         &mut side,
         &mut engine,
@@ -681,6 +687,29 @@ fn oracle_road(bf16: bool) {
         .expect("a and b in one pass")
         .rows;
     side.commit(histories);
+    engine.set_lone_decode_row(false);
+    let histories = staged(&mut side, &mut engine, &[key(d, token, at)]);
+    let exact_alone = engine
+        .step_batch(device, &arena, &[(d, at, token)], &[Pick::Logits])
+        .expect("d alone")
+        .rows;
+    side.commit(histories);
+    // role 23 off: e beside c (c one lone step past its prompt)
+    let histories = staged(
+        &mut side,
+        &mut engine,
+        &[key(c, generated[1], at + 1), key(e, token, at)],
+    );
+    let exact_batch = engine
+        .step_batch(
+            device,
+            &arena,
+            &[(c, at + 1, generated[1]), (e, at, token)],
+            &[Pick::Logits, Pick::Logits],
+        )
+        .expect("c and e in one pass")
+        .rows;
+    side.commit(histories);
     assert_eq!(
         engine.pass_scratch_bytes() as u64,
         priced.pass_scratch_bytes,
@@ -691,14 +720,19 @@ fn oracle_road(bf16: bool) {
     assert!(
         engine_rows
             .iter()
-            .chain([&alone, &exact_alone, &batch])
+            .chain([&alone, &exact_alone, &batch, &exact_batch])
             .all(|row| row.iter().all(|value| value.is_finite())),
         "a row of numbers"
     );
     assert_eq!(
         bits(&exact_alone),
         bits(&batch[vocabulary..]),
-        "a decode row's bits alone (exact) and in a batch"
+        "a decode row's bits alone (exact) and in a batch with role 23 on"
+    );
+    assert_eq!(
+        bits(&exact_alone),
+        bits(&exact_batch[vocabulary..]),
+        "a decode row's bits alone (exact) and in a batch with role 23 off"
     );
     assert_eq!(
         bits(&alone),
@@ -3732,6 +3766,47 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
         give_back(&mut engine, &mut side, second);
         eprintln!("kept {kept}: rows and records are the plain steps', alone and in a batch");
     }
+    // **role 23 on** (the served default): a verify is never a lone decode row, so its rows are still the plain steps'
+    // (the batch order's), alone and beside another seat
+    engine.set_lone_decode_row(true);
+    let seat = seat_of(&mut engine, &mut side, long);
+    let rows = verify(&mut engine, &mut side, &[(seat, long.len(), long_draft)]);
+    assert!(
+        rows == references[0].0,
+        "alone with role 23 on: the verify rows are not the plain steps'"
+    );
+    commit(&mut engine, &mut side, seat, ROWS);
+    check(&engine, seat, long.len(), 0, ROWS, "alone with role 23 on");
+    give_back(&mut engine, &mut side, seat);
+    let (first, second) = (
+        seat_of(&mut engine, &mut side, long),
+        seat_of(&mut engine, &mut side, short),
+    );
+    let rows = verify(
+        &mut engine,
+        &mut side,
+        &[
+            (first, long.len(), long_draft),
+            (second, short.len(), short_draft),
+        ],
+    );
+    assert!(
+        rows[..ROWS] == references[0].0[..] && rows[ROWS..] == references[1].0[..],
+        "batch with role 23 on: the verify rows are not the plain steps'"
+    );
+    commit(&mut engine, &mut side, first, ROWS);
+    commit(&mut engine, &mut side, second, ROWS);
+    check(&engine, first, long.len(), 0, ROWS, "batch with role 23 on");
+    check(
+        &engine,
+        second,
+        short.len(),
+        1,
+        ROWS,
+        "batch beside with role 23 on",
+    );
+    give_back(&mut engine, &mut side, first);
+    give_back(&mut engine, &mut side, second);
 }
 
 /// **A DFlash 2 draft on the Metal Stream program is its seat's own bits, whatever road its prompt took and whatever

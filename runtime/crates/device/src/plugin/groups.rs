@@ -820,6 +820,8 @@ pub enum GroupFunction {
     CommitVerified = 381,
     AttachDrafter = 382,
     Draft = 383,
+    // ABI 84 appends a model's verify-call rows.
+    VerifyCallRows = 384,
     // One model across several devices (ABI 21): the group's own decade.
     SpanModel = 390,
     GetStageLedger = 391,
@@ -1081,6 +1083,7 @@ impl GroupFunction {
             Self::CommitVerified => "commit_verified",
             Self::AttachDrafter => "attach_drafter",
             Self::Draft => "draft",
+            Self::VerifyCallRows => "verify_call_rows",
             Self::SpanModel => "span_model",
             Self::GetStageLedger => "get_stage_ledger",
             Self::PlanStageWorkingSet => "plan_stage_working_set",
@@ -1394,6 +1397,8 @@ impl GroupFunction {
             // a verify a drain would otherwise wait on forever.
             Self::VerifyRows | Self::AttachDrafter | Self::Draft => DrainingAdmission::NewWork,
             Self::CommitVerified => DrainingAdmission::Drain,
+            // A bound the model answers for as long as it is loaded: a read (ABI 84).
+            Self::VerifyCallRows => DrainingAdmission::Observation,
             // **A span places the load's weights on further devices**: new work, as the load it
             // shapes is. A stage's ledger is a read, as the whole model's is.
             Self::SpanModel => DrainingAdmission::NewWork,
@@ -2028,7 +2033,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
     GroupEntry {
         group: FunctionGroup::SpeculativeVerify,
         name: "speculative-verify",
-        scope: "verify_rows: one batched call of up to 32 proposed tokens per seat and 64 rows in all, every row bit for bit the row a single step answers, leaving each named seat verify-pending; commit_verified: keep a prefix per seat and end its verify; attach_drafter and draft (under speculative-draft): propose tokens from a drafter model",
+        scope: "verify_rows: one batched call of up to 32 proposed tokens per seat and at most the model's verify_call_rows rows in all (64 unless the model answers more), every row bit for bit the row a single step answers, leaving each named seat verify-pending; commit_verified: keep a prefix per seat and end its verify; attach_drafter and draft (under speculative-draft): propose tokens from a drafter model; since ABI 84, verify_call_rows: the most rows one verify call of a model takes, and the most runs one commit_verified call names, zero the default 64, at most 128 (ADR-0013 amendment of 2026-12-15 on a verify call's rows)",
         // **All three predicates**, for group 17's reason: every word names a seat context, whose
         // model and workspace group 13 mints and whose seat group 15 defines, and the verify runs
         // the step a bound executable runs.
@@ -2045,6 +2050,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
             GroupFunction::CommitVerified,
             GroupFunction::AttachDrafter,
             GroupFunction::Draft,
+            GroupFunction::VerifyCallRows,
         ],
     },
     GroupEntry {

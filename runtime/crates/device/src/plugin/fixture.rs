@@ -6340,7 +6340,7 @@ fn fixture_verify_rows(
         tokens_of.push(tokens);
     }
     let total: usize = tokens_of.iter().map(Vec::len).sum();
-    if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
         return Err(Status::INVALID);
     }
     let state = state();
@@ -6441,7 +6441,7 @@ extern "C" fn verify_rows(
         let Ok(runs) = ffi::with_slice_bounded(
             function,
             runs,
-            crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize,
             |borrowed| Ok(borrowed.to_vec()),
         ) else {
             return Status::INVALID;
@@ -6490,7 +6490,7 @@ extern "C" fn commit_verified(
         let Ok(commits) = ffi::with_slice_bounded(
             function,
             commits,
-            crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize,
             |borrowed| Ok(borrowed.to_vec()),
         ) else {
             return Status::INVALID;
@@ -10219,7 +10219,7 @@ extern "C" fn verify_greedy(
         let Ok(runs) = ffi::with_slice_bounded(
             function,
             runs,
-            crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize,
             |borrowed| Ok(borrowed.to_vec()),
         ) else {
             return Status::INVALID;
@@ -10233,8 +10233,15 @@ extern "C" fn verify_greedy(
             Err(status) => return status,
         };
         let widths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
-        if crate::plugin::repr::admit_verify_greedy(&runs, &flags, &widths, answers.len, None)
-            .is_err()
+        if crate::plugin::repr::admit_verify_greedy(
+            &runs,
+            &flags,
+            &widths,
+            answers.len,
+            None,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+        )
+        .is_err()
         {
             return Status::INVALID;
         }
@@ -10503,7 +10510,7 @@ extern "C" fn verify_sampled(
         let Ok(runs) = ffi::with_slice_bounded(
             function,
             runs,
-            crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize,
             |borrowed| Ok(borrowed.to_vec()),
         ) else {
             return Status::INVALID;
@@ -10529,6 +10536,7 @@ extern "C" fn verify_sampled(
             greedy.len,
             sampled.len,
             None,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
         )
         .is_err()
         {
@@ -10645,7 +10653,7 @@ extern "C" fn verify_speculative(
             Ok(value) => value,
             Err(status) => return status,
         };
-        let bound = crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize;
+        let bound = crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize;
         let Ok(runs) =
             ffi::with_slice_bounded(function, runs, bound, |borrowed| Ok(borrowed.to_vec()))
         else {
@@ -13943,7 +13951,43 @@ pub fn speculative_verify_table() -> crate::plugin::api::SpeculativeVerifyApi {
         commit_verified: Some(commit_verified),
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
+        verify_call_rows: Some(verify_call_rows),
     }
+}
+
+/// **The fixture's verify-call rows** (ABI 84): zero, the default, for a workspace it holds.
+extern "C" fn verify_call_rows(workspace: *const SeatContextRepr, out: *mut u64) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::VerifyCallRows;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        if !can_write(out) {
+            return Status::INVALID;
+        }
+        let context = match seat_context(workspace, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if context.slot != 0 {
+            return Status::INVALID;
+        }
+        let state = state();
+        if let Err(status) = admitted_workspace(
+            &state,
+            context.model,
+            context.workspace,
+            context.security,
+            context.device_incarnation,
+        ) {
+            return status;
+        }
+        drop(state);
+        match ffi::write_out_within_call(function, out, 0_u64) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
 }
 
 /// The ABI 21 device-span words (group 23).

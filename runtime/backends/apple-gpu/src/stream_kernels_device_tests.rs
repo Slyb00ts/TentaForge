@@ -1659,7 +1659,8 @@ fn lone_alone(
 
 /// **A lone decode row's products in fewer launches are their definitions bit for bit**: four planes over one input in
 /// one launch (Qwen4-35B-A3B's recurrent mixer's shapes and a row count no whole number of groups) and one plane alone
-/// (its out-projection's shape), each row MLX's `qmv` order (`test_support::lone_qmv_oracle`, the ADR-0050 amendment of
+/// (its out-projection's shape, and 384 columns over a partial group, whose lanes' last pass is half active; a NaN
+/// among the activations makes every row a NaN), each row MLX's `qmv` order (`test_support::lone_qmv_oracle`, the ADR-0050 amendment of
 /// 2026-12-14) and within the order's bound of the exact product, nothing written past a plane's rows; and the shared
 /// expert's gate and up with `gated_silu_f32`'s activation against `gemv_lone_row` alone; under activations from 1e-3
 /// to 30 of both signs, the steps' pairs `f32` and `BF16`.
@@ -1742,9 +1743,14 @@ fn a_lone_rows_products_in_fewer_launches_are_their_definitions_bit_for_bit() {
                     within_the_orders_bound("four planes", &got, &matrices[at], p.setting, &values);
                 }
             }
-            // one plane (an out-projection of the Stream program): Qwen4-35B-A3B's, and a row count no whole number of
-            // groups
-            for (width, group, rows, columns) in [(8, 64, 2_048, 4_096), (4, 32, 101, 1_024)] {
+            // one plane (an out-projection of the Stream program): Qwen4-35B-A3B's, a row count no whole number of
+            // groups, and 384 columns (48 chunks: the lanes' last pass over a row half active) over a partial 32-row group
+            for (width, group, rows, columns) in [
+                (8, 64, 2_048, 4_096),
+                (4, 32, 101, 1_024),
+                (8, 64, 45, 384),
+                (5, 32, 45, 384),
+            ] {
                 let p = plane(setting(width, group), rows, columns);
                 let matrix = lone_plane(&mut numbers, p);
                 let weights = upload(device, &matrix);
@@ -1780,6 +1786,28 @@ fn a_lone_rows_products_in_fewer_launches_are_their_definitions_bit_for_bit() {
                     &matrix,
                     p.setting,
                     &values,
+                );
+                // a NaN among the activations: every row reads every column, so every row is a NaN, and the rows past
+                // the plane's are untouched
+                let mut poisoned = values.clone();
+                poisoned[columns as usize - 7] = f32::NAN;
+                let input = upload(device, &bytes(&poisoned));
+                let mut output = upload(device, &vec![0xee_u8; rows as usize * 4 + 64]);
+                device
+                    .run(&[stream
+                        .lone_row(p, &weights, &input, &mut output)
+                        .expect("one plane")])
+                    .expect("ran");
+                let all = floats(&output, rows as usize + 16);
+                assert!(
+                    all[..rows as usize].iter().all(|v| v.is_nan()),
+                    "one plane {p:?}: a NaN input reaches every row"
+                );
+                assert!(
+                    all[rows as usize..]
+                        .iter()
+                        .all(|v| v.to_bits() == 0xeeee_eeee),
+                    "one plane {p:?} wrote past its rows under a NaN"
                 );
             }
             // the shared expert's gate and up with its activation

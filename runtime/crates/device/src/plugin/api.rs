@@ -1063,8 +1063,8 @@ api_table! {
     /// every [`VerifyRunRepr`] names its own seat, at most once. A run checks one to
     /// [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_TOKENS`] tokens on a seat that holds exactly
     /// `first_position` positions and is not verify-pending, with `first_position + len` inside the
-    /// seat's reservation; the call answers at most
-    /// [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS`] rows in all. `rows` holds one
+    /// seat's reservation; the call answers at most the model's verify-call rows in all
+    /// (`verify_call_rows`, ABI 84; [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`] where it answers zero). `rows` holds one
     /// destination per token, in run order then token order, each one vocabulary wide exactly as
     /// `step_rows` requires, and each receives — bit for bit, whatever the other runs are — the
     /// row a single `step_rows` of `(slot, token, position)` answers after the earlier tokens were
@@ -1091,12 +1091,22 @@ api_table! {
     /// positions and not verify-pending, and never changes the target seat; refused when no drafter
     /// is attached.
     ///
+    /// **ABI 84: `verify_call_rows`**, mandatory with the group: the most rows one verify call of the model its context
+    /// names takes (`slot == 0`), the same bound on the runs or commits one call of `verify_rows`, `verify_greedy`,
+    /// `verify_sampled`, `verify_speculative` and `commit_verified` names. Zero is the default,
+    /// [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`]; any other answer lies from it to
+    /// [`crate::plugin::repr::SPECULATIVE_VERIFY_MOST_ROWS`] (read by
+    /// [`crate::plugin::repr::verify_call_rows_of`]), and one outside them is a broken bound. The answer is the model's
+    /// for as long as it is loaded; the host asks it once a model and holds every verify word to it before crossing. A
+    /// verify row's bits stay the row its plain step answers, at any width the answer allows.
+    ///
     /// **Complete on return**, as group 17 is: no event is minted and no token is an authorization.
     SpeculativeVerifyApi, "SpeculativeVerifyApi", FunctionGroup::SpeculativeVerify, {
         verify_rows: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<VerifyRunRepr>, SliceRepr<MutSliceRepr<f32>>, *mut u64) -> Status => GroupFunction::VerifyRows,
         commit_verified: extern "C" fn(*const SeatContextRepr, SliceRepr<CommitVerifiedRepr>, *mut u64) -> Status => GroupFunction::CommitVerified,
         attach_drafter: extern "C" fn(*const SeatContextRepr, *const SeatContextRepr) -> Status => GroupFunction::AttachDrafter,
         draft: extern "C" fn(ExecutableHandle, *const SeatContextRepr, u32, MutSliceRepr<u32>, *mut u64) -> Status => GroupFunction::Draft,
+        verify_call_rows: extern "C" fn(*const SeatContextRepr, *mut u64) -> Status => GroupFunction::VerifyCallRows,
     }
 }
 

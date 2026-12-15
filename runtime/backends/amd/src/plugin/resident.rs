@@ -8431,6 +8431,14 @@ impl LoadedModel {
     }
 
     fn commit_word(&mut self, commits: &[(u32, u64)]) -> AmdPluginResult<usize> {
+        // the runs one commit names are the model's verify-call rows (ABI 84): the default, which this backend answers
+        if commits.len() as u64 > tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
+            return Err(AmdPluginRefusal::VerifyRefused(format!(
+                "a commit of {} runs: the model's verify_call_rows is {}",
+                commits.len(),
+                tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS
+            )));
+        }
         let mut seen = Vec::with_capacity(commits.len());
         for (slot, kept) in commits {
             let seat = self.seat_of(*slot)?.index();

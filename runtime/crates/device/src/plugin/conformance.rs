@@ -367,11 +367,17 @@ pub enum ConformanceCheck {
     /// well-formed payload behind a ticket nobody enqueued refuses a seat context naming no workspace, never fencing;
     /// with any undeclared the host refuses it as an undeclared capability.
     SideRowsBehindFollowDeclaration,
+    /// **Check 66 (ABI 84): a model's verify-call rows follow their declaration.** The host reads an answer of zero as
+    /// the default 64, one from 64 to 128 as itself and any other as a broken bound; with `model-artifact-load`,
+    /// `model-execution-state` and `speculative-verify` declared (in process and over the bridge, which carries the
+    /// word), `verify_call_rows` refuses a seat context naming no workspace, never fencing; with any undeclared the host
+    /// refuses it as an undeclared capability.
+    VerifyCallRowsFollowDeclaration,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 66] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -483,6 +489,8 @@ impl ConformanceCheck {
         Self::StepSideRowsFollowDeclaration,
         // Check 65, appended in its turn (ABI 79).
         Self::SideRowsBehindFollowDeclaration,
+        // Check 66, appended in its turn (ABI 84).
+        Self::VerifyCallRowsFollowDeclaration,
     ];
 
     #[must_use]
@@ -569,6 +577,7 @@ impl ConformanceCheck {
             Self::RegionLendingFollowsDeclaration => "region-lending-follows-declaration",
             Self::StepSideRowsFollowDeclaration => "step-side-rows-follow-declaration",
             Self::SideRowsBehindFollowDeclaration => "side-rows-behind-follow-declaration",
+            Self::VerifyCallRowsFollowDeclaration => "verify-call-rows-follow-declaration",
         }
     }
 
@@ -936,6 +945,14 @@ impl ConformanceCheck {
                  crate's fixture test enqueues a side-reading model's rounds behind the round in flight and stages their \
                  rows behind them, and each backend that declares the predicate holds its served texts to the given-token \
                  chain's (ADR-0013 amendment of 2026-12-10 on side rows behind a step in flight).",
+            ),
+            Self::VerifyCallRowsFollowDeclaration => Some(
+                "that a backend's verify passes of the rows it answers are bit for bit its plain steps. The suite loads \
+                 no model, so the word is refused for its seat before the backend is reached. What IS checked: the host's \
+                 reading of an answer (zero the default, 64 to 128 itself, anything else a broken bound), that the word \
+                 follows the declaration, that the bridge carries it, and that nothing fences. Each backend that answers \
+                 past the default keeps a card test of its widest verify call against its plain steps (ADR-0013 amendment \
+                 of 2026-12-15 on a verify call's rows).",
             ),
             Self::ShapeLayerKindsAreAdmitted => Some(
                 "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
@@ -4719,7 +4736,14 @@ pub(super) fn verify_greedy_host_rules_hold() -> bool {
             .take(row_count)
             .map(|row| row.as_mut_slice())
             .collect();
-        admit_verify_greedy_request(runs, picks, &rows, answers, function)
+        admit_verify_greedy_request(
+            runs,
+            picks,
+            &rows,
+            answers,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            function,
+        )
     };
     let refused = |result: crate::plugin::error::PluginResult<(usize, u32)>| {
         result == Err(PluginRefusal::MalformedBuffer { function })
@@ -4835,6 +4859,7 @@ pub(super) fn sampled_rows_host_rules_hold() -> bool {
             greedy,
             sampled,
             true,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
             verify_word,
         )
     };
@@ -4981,6 +5006,7 @@ pub(super) fn speculative_sampling_host_rules_hold() -> bool {
             &picks,
             &records,
             true,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
             word,
         )
     };
@@ -9913,6 +9939,50 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::SideRowsBehindFollowDeclaration,
         outcome: behind_outcome,
+        not_applicable: None,
+    });
+    // **Check 66 (ABI 84)**: the host's reading of an answer, then the word on a seat context naming no workspace.
+    let verify_rows_outcome = {
+        use crate::plugin::repr::{
+            SPECULATIVE_VERIFY_DEFAULT_ROWS, SPECULATIVE_VERIFY_MOST_ROWS, verify_call_rows_of,
+        };
+        let read = verify_call_rows_of(0) == Some(SPECULATIVE_VERIFY_DEFAULT_ROWS)
+            && verify_call_rows_of(SPECULATIVE_VERIFY_DEFAULT_ROWS)
+                == Some(SPECULATIVE_VERIFY_DEFAULT_ROWS)
+            && verify_call_rows_of(SPECULATIVE_VERIFY_MOST_ROWS)
+                == Some(SPECULATIVE_VERIFY_MOST_ROWS)
+            && verify_call_rows_of(1).is_none()
+            && verify_call_rows_of(SPECULATIVE_VERIFY_DEFAULT_ROWS - 1).is_none()
+            && verify_call_rows_of(SPECULATIVE_VERIFY_MOST_ROWS + 1).is_none()
+            && verify_call_rows_of(u64::MAX).is_none();
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let answer = adapter.verify_call_rows(&seat);
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::SpeculativeVerify.bit());
+        let follows = serving_support_follows_declaration(
+            expected_predicates & mask == mask,
+            &answer,
+            adapter.terminally_fenced(),
+        );
+        // a reading that took an answer outside zero and 64 to 128 as a bound is the boundary letting one through
+        if read {
+            follows
+        } else {
+            CheckOutcome::Unrefused
+        }
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::VerifyCallRowsFollowDeclaration,
+        outcome: verify_rows_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

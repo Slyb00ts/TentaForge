@@ -332,6 +332,8 @@ pub enum Opcode {
     // ABI 78's step side rows: a workspace context, the rows (each a `BatchedStepRepr`), the heads, the row bytes and the
     // payload's bytes (length-prefixed, bounded against the frame on both sides first); its reply nothing.
     StageSideRows = 137,
+    // ABI 84's verify-call rows: a workspace context; its reply the worker's admitted answer (a `u64`).
+    VerifyCallRows = 138,
 }
 
 /// Maximum encoded payload, excluding the four-byte frame prefix.
@@ -775,7 +777,7 @@ pub(crate) fn checked_frame_length(current: usize, additional: usize) -> PluginR
 }
 
 impl Opcode {
-    const ALL: [Opcode; 137] = [
+    const ALL: [Opcode; 138] = [
         Opcode::Create,
         Opcode::Destroy,
         Opcode::OpenDevice,
@@ -913,6 +915,7 @@ impl Opcode {
         Opcode::SpillPrefix,
         Opcode::SetDiskDirectory,
         Opcode::StageSideRows,
+        Opcode::VerifyCallRows,
     ];
 
     fn from_raw(raw: u32) -> PluginResult<Self> {
@@ -1074,6 +1077,7 @@ impl Opcode {
             Self::SpillPrefix => Some(GroupFunction::SpillPrefix),
             Self::SetDiskDirectory => Some(GroupFunction::SetDiskDirectory),
             Self::StageSideRows => Some(GroupFunction::StageSideRows),
+            Self::VerifyCallRows => Some(GroupFunction::VerifyCallRows),
         }
     }
 }
@@ -3526,7 +3530,7 @@ impl Wire for GreedyRowsMessage {
 }
 
 /// The runs of one [`Opcode::VerifyRows`] request (ABI 20): `(slot, first_position, tokens)` per
-/// run, owned. At most [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS`] runs, and a claim of
+/// run, owned. At most [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`] runs, and a claim of
 /// more runs than the frame could hold is refused before anything is allocated for it.
 fn decode_verify_runs(
     decoder: &mut Decoder<'_>,
@@ -3535,7 +3539,7 @@ fn decode_verify_runs(
     let count = decoder.usize()?;
     // A run is at least its slot, its position and a length prefix, twenty bytes.
     ensure_count_fits(decoder, count, 4 + 8 + 8)?;
-    if count as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if count as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
         return Err(PluginRefusal::MalformedBuffer { function });
     }
     let mut runs = Vec::new();
@@ -3830,7 +3834,7 @@ fn decode_commits(
 ) -> PluginResult<Vec<crate::plugin::repr::CommitVerifiedRepr>> {
     let count = decoder.usize()?;
     ensure_count_fits(decoder, count, 4 + 8)?;
-    if count as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if count as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
         return Err(PluginRefusal::MalformedBuffer {
             function: GroupFunction::CommitVerified,
         });
@@ -5269,6 +5273,7 @@ fn function_bearing_refusal(opcode: Opcode) -> bool {
             | Opcode::SpillPrefix
             | Opcode::SetDiskDirectory
             | Opcode::StageSideRows
+            | Opcode::VerifyCallRows
     )
 }
 
@@ -10029,7 +10034,12 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
     ) -> PluginResult<u64> {
         let function = GroupFunction::VerifyRows;
         self.admit_seat(seat, function)?;
-        let total = crate::plugin::hosting::admit_verify_rows_request(runs, rows, function)?;
+        let total = crate::plugin::hosting::admit_verify_rows_request(
+            runs,
+            rows,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            function,
+        )?;
         let width = rows.first().map_or(0, |row| row.len());
         // **Bounded before the call, not after it** (ADR-0012), as `step_rows` is: a reply whose
         // encoding could not fit a frame is refused here rather than after a worker has verified
@@ -10539,7 +10549,12 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         let function = GroupFunction::VerifyGreedy;
         self.admit_seat(seat, function)?;
         let (total, vocabulary) = crate::plugin::hosting::admit_verify_greedy_request(
-            runs, picks, rows, answers, function,
+            runs,
+            picks,
+            rows,
+            answers,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            function,
         )?;
         let width = rows.first().map_or(0, |row| row.len());
         // **Bounded before the call, not after it** (ADR-0012), as `verify_rows` is.
@@ -10707,6 +10722,7 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
             greedy,
             sampled,
             self.soft_cap_declared(seat.workspace),
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
             function,
         )?;
         let width = rows.first().map_or(0, |row| row.len());
@@ -10781,6 +10797,7 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
             sampled,
             speculative,
             self.soft_cap_declared(seat.workspace),
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
             function,
         )?;
         let width = rows.first().map_or(0, |row| row.len());
@@ -10892,7 +10909,11 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
     ) -> PluginResult<u64> {
         let function = GroupFunction::CommitVerified;
         self.admit_seat(seat, function)?;
-        crate::plugin::hosting::admit_commit_request(commits, function)?;
+        crate::plugin::hosting::admit_commit_request(
+            commits,
+            crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            function,
+        )?;
         let mut encoder = Encoder::with_opcode(Opcode::CommitVerified);
         seat.encode(&mut encoder);
         encoder.usize(commits.len());
@@ -10955,6 +10976,26 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
             destination.copy_from_slice(proposed);
         }
         Ok(answer.written)
+    }
+
+    /// **The worker's answer, held to the bridge's own bound** (ABI 84): a reply of verify rows is bounded by the frame,
+    /// which holds no more than [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`] vocabulary-wide rows, so a
+    /// worker-hosted model takes the default whatever its plugin answers. An answer outside the word's bounds is the
+    /// worker's broken bound and loses the bridge.
+    fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64> {
+        let function = GroupFunction::VerifyCallRows;
+        self.admit_local(function)?;
+        workspace.admit(function)?;
+        if workspace.slot != 0 {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let mut encoder = Encoder::with_opcode(Opcode::VerifyCallRows);
+        workspace.encode(&mut encoder);
+        let answer: u64 = self.call(Opcode::VerifyCallRows, encoder)?;
+        let Some(rows) = crate::plugin::repr::verify_call_rows_of(answer) else {
+            return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
+        };
+        Ok(rows.min(crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS))
     }
 
     fn begin_graph_load(
@@ -12738,6 +12779,9 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
             SeatContextRepr::decode(decoder)?;
             decoder.u32()?;
             decoder.usize()?;
+        }
+        Opcode::VerifyCallRows => {
+            SeatContextRepr::decode(decoder)?;
         }
         Opcode::RunGraph => {
             SeatContextRepr::decode(decoder)?;
@@ -14542,7 +14586,7 @@ fn dispatch(
             let function = GroupFunction::VerifyRows;
             let total: usize = owned.iter().map(|(_, _, tokens)| tokens.len()).sum();
             if total == 0
-                || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS
+                || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS
                 || width == 0
             {
                 return Err(PluginRefusal::MalformedBuffer { function });
@@ -15051,7 +15095,7 @@ fn dispatch(
                 return Err(PluginRefusal::MalformedBuffer { function });
             }
             let total: usize = owned.iter().map(|(_, _, tokens)| tokens.len()).sum();
-            if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+            if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
                 return Err(PluginRefusal::MalformedBuffer { function });
             }
             let records: usize = owned
@@ -15209,7 +15253,7 @@ fn dispatch(
                 return Err(PluginRefusal::MalformedBuffer { function });
             }
             let total: usize = owned.iter().map(|(_, _, tokens)| tokens.len()).sum();
-            if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+            if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
                 return Err(PluginRefusal::MalformedBuffer { function });
             }
             let counted = |wanted: u8| -> usize {
@@ -15297,7 +15341,7 @@ fn dispatch(
                 return Err(PluginRefusal::MalformedBuffer { function });
             }
             let total: usize = owned.iter().map(|(_, _, tokens)| tokens.len()).sum();
-            if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+            if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
                 return Err(PluginRefusal::MalformedBuffer { function });
             }
             let counted = |wanted: u8| -> usize {
@@ -15440,6 +15484,13 @@ fn dispatch(
             adapter
                 .draft(executable, &seat, last_token, &mut tokens)
                 .and_then(|written| encode_reply_into(reply, &DraftMessage { written, tokens }))
+        }
+        Opcode::VerifyCallRows => {
+            let workspace = SeatContextRepr::decode(decoder)?;
+            decoder.expect_end()?;
+            adapter
+                .verify_call_rows(&workspace)
+                .and_then(|rows| encode_reply_into(reply, &rows))
         }
         Opcode::BeginGraphLoad => {
             let device = DeviceHandle::decode(decoder)?;

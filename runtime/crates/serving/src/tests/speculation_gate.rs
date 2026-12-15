@@ -30,6 +30,7 @@ const ROW_SECONDS: f64 = 0.000_36;
 /// seconds, slope)`.
 fn prices(plain: f64, verify: &[(usize, f64, f64, Option<f64>)]) -> RoundPrices {
     RoundPrices {
+        call_rows: 0,
         plain,
         verify: verify
             .iter()

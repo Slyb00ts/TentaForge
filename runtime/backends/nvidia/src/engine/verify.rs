@@ -33,7 +33,7 @@ pub const VERIFY_LANES: usize = 32;
 /// **The most rows one verify pass carries**: the verify word's bound (ABI 20 group 22, 64 rows a call), which the host
 /// cuts every round to. The saved sets hold this many rows, never the engine's widest prompt pass.
 pub const VERIFY_PASS_ROWS: usize =
-    tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize;
+    tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS as usize;
 
 /// **The verify passes that may wait for their commits at once**: each keeps its layer inputs in a saved set of its
 /// own until every run of more than one token in it is committed or cancelled. Two, because the host cuts a speculative

@@ -3108,6 +3108,7 @@ extern "C" fn verify_greedy(
             &widths,
             answers.len,
             None,
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
         )
         .is_err()
         {
@@ -3136,7 +3137,12 @@ extern "C" fn verify_greedy(
         let answered = with_greedy_rows(&destinations, |words| {
             with_out_picks(answers, |records| {
                 if tenta_device::plugin::hosting::admit_verify_greedy_request(
-                    &inputs, &flags, words, records, function,
+                    &inputs,
+                    &flags,
+                    words,
+                    records,
+                    tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                    function,
                 )
                 .is_err()
                 {
@@ -3317,6 +3323,7 @@ extern "C" fn verify_sampled(
             greedy.len,
             sampled.len,
             None,
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
         )
         .is_err()
         {
@@ -3346,7 +3353,15 @@ extern "C" fn verify_sampled(
             with_out_picks(greedy, |records| {
                 with_out_sampled(sampled, |drawn| {
                     if tenta_device::plugin::hosting::admit_verify_sampled_request(
-                        &inputs, &kinds, &params, words, records, drawn, true, function,
+                        &inputs,
+                        &kinds,
+                        &params,
+                        words,
+                        records,
+                        drawn,
+                        true,
+                        tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                        function,
                     )
                     .is_err()
                     {
@@ -3464,8 +3479,17 @@ extern "C" fn verify_speculative(
                 with_out_sampled(sampled, |drawn| {
                     with_out_list(speculative, |judged| {
                         if tenta_device::plugin::hosting::admit_verify_speculative_request(
-                            &inputs, &kinds, &params, &proposals, words, records, drawn, judged,
-                            true, function,
+                            &inputs,
+                            &kinds,
+                            &params,
+                            &proposals,
+                            words,
+                            records,
+                            drawn,
+                            judged,
+                            true,
+                            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                            function,
                         )
                         .is_err()
                         {
@@ -3800,7 +3824,27 @@ pub fn speculative_verify_table() -> SpeculativeVerifyApi {
         commit_verified: Some(commit_verified),
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
+        verify_call_rows: Some(verify_call_rows),
     }
+}
+
+/// **ABI 84 `verify_call_rows`**: zero, the default rows a verify call takes, for a workspace the executor admits as
+/// every group 22 word's ([`executor::AmdBackend::verify_call_rows`]).
+extern "C" fn verify_call_rows(workspace: *const SeatContextRepr, out: *mut u64) -> Status {
+    core_ffi::guard(|| {
+        let workspace = match model_in(workspace) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if workspace.slot != 0 {
+            return Status::INVALID;
+        }
+        answering(out, || {
+            on_model(workspace.model.0.raw, |backend| {
+                backend.verify_call_rows(&workspace)
+            })
+        })
+    })
 }
 
 /// **ABI 21 group 23 `span_model`**: a load's stages, admitted whole before the executor reads

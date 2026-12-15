@@ -281,6 +281,7 @@ fn eight_lanes_twenty_clients_with_the_round_gate() {
     let whole = vec![(
         20,
         RoundPrices {
+            call_rows: 0,
             plain: 0.030,
             verify: vec![VerifyRoundPrice {
                 calls: 1,
@@ -311,6 +312,7 @@ fn the_gate_prices_the_round_the_lanes_allow() {
     let whole = vec![(
         20,
         RoundPrices {
+            call_rows: 0,
             plain: 0.030,
             verify: vec![VerifyRoundPrice {
                 calls: 1,
@@ -741,6 +743,7 @@ fn the_gate_lets_go_of_seats_that_propose_nothing() {
     let whole = vec![(
         8,
         RoundPrices {
+            call_rows: 0,
             plain: 0.021,
             verify: vec![VerifyRoundPrice {
                 calls: 1,
@@ -959,6 +962,7 @@ fn the_words_a_laned_round_gate_asks_are_todays() {
     let whole = vec![(
         20,
         RoundPrices {
+            call_rows: 0,
             plain: 0.030,
             verify: vec![VerifyRoundPrice {
                 calls: 1,

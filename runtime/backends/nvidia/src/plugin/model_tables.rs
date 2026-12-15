@@ -3161,6 +3161,7 @@ extern "C" fn verify_sampled(
             greedy.len,
             sampled.len,
             None,
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_MOST_ROWS,
         )
         .is_err()
         {
@@ -3363,7 +3364,26 @@ pub(crate) fn speculative_verify_table() -> SpeculativeVerifyApi {
         commit_verified: Some(commit_verified),
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
+        verify_call_rows: Some(verify_call_rows),
     }
+}
+
+/// **The rows one verify call of the model takes** (ABI 84, group 22): zero, the default, but on Gemma 4's dense program
+/// on one card ([`crate::plugin::span::DENSE_GEMMA4_VERIFY_CALL_ROWS`]).
+extern "C" fn verify_call_rows(workspace: *const SeatContextRepr, out: *mut u64) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(workspace) else {
+            return Status::INVALID;
+        };
+        if seat.slot != 0 {
+            return Status::INVALID;
+        }
+        answering(out, || {
+            with_seat_observing(&seat, GroupFunction::VerifyCallRows, |served, _| {
+                Ok(served.verify_call_rows_answer())
+            })
+        })
+    })
 }
 
 extern "C" fn set_disk_directory(

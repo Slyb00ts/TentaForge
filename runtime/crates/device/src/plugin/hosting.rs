@@ -1207,6 +1207,13 @@ pub trait TrustedModelTransport {
         out: &mut [u32],
     ) -> PluginResult<u64>;
 
+    /// **The rows one verify call of the model `workspace` names takes** (ABI 84, group 22; `slot == 0`): the backend's
+    /// answer read by [`crate::plugin::repr::verify_call_rows_of`], zero the default
+    /// [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`]. An answer outside the word's bounds is a broken bound
+    /// and fences the adapter. From the answer on, every verify word and `commit_verified` naming the model is held to
+    /// it before crossing; a model never asked is held to the default.
+    fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64>;
+
     // ---- a loaded tensor graph on caller-owned tensors (ADR-0045, group 21) --------------------
 
     /// **Begins a group-13 load of a specialised graph** in place of `begin_model_load`.
@@ -2110,6 +2117,11 @@ pub struct InProcessAdapter {
     /// **Models whose words reach more than one device another way**: a target with a drafter
     /// attached on another device (or one that itself spans), and that drafter. Only grows.
     multi_device_models: HandleSet<(u64, u64)>,
+    /// **The rows one verify call of a model takes** (ABI 84), as its `verify_call_rows` answered through this adapter,
+    /// read by [`crate::plugin::repr::verify_call_rows_of`]: every verify word and `commit_verified` naming the model
+    /// is held to it before it crosses. A model never asked takes the default,
+    /// [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`].
+    verify_call_rows: HandleMap<(u64, u64), u64>,
     /// **Tickets accepted and not yet collected** (ADR-0064), by `(executable raw, generation,
     /// ticket)`: what each was accepted for, so a collect is held to it and a seat with a live
     /// ticket refuses every word that would change it. Bounded per executable by
@@ -2348,6 +2360,7 @@ impl InProcessAdapter {
             lost_devices: HandleSet::default(),
             spanning_loads: HandleSet::default(),
             multi_device_models: HandleSet::default(),
+            verify_call_rows: HandleMap::default(),
             async_tickets: HandleMap::default(),
             graph_tickets: HandleMap::default(),
             transfers: Transfers::default(),
@@ -2394,6 +2407,7 @@ impl InProcessAdapter {
             lost_devices: HandleSet::default(),
             spanning_loads: HandleSet::default(),
             multi_device_models: HandleSet::default(),
+            verify_call_rows: HandleMap::default(),
             async_tickets: HandleMap::default(),
             graph_tickets: HandleMap::default(),
             transfers: Transfers::default(),
@@ -3616,6 +3630,15 @@ impl InProcessAdapter {
     }
 
     /// The whole preamble of a group-15 call: admission, struct admission and ownership.
+    /// **The rows one verify call of the model `seat` names takes** (ABI 84): its `verify_call_rows` answer, or the
+    /// default where it was never asked.
+    fn verify_rows_of(&self, seat: &SeatContextRepr) -> u64 {
+        self.verify_call_rows
+            .get(&(seat.model.0.raw, seat.model.0.generation))
+            .copied()
+            .unwrap_or(crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS)
+    }
+
     /// **Whether the device a workspace lives on declared `sampled-soft-cap`** (ABI 71), as its `get_capabilities`
     /// answered through this adapter; a device never asked declared nothing.
     fn soft_cap_declared(&self, workspace: crate::plugin::repr::WorkspaceHandle) -> bool {
@@ -4041,6 +4064,7 @@ impl InProcessAdapter {
             self.released_models.remove(&model);
             self.graph_models.remove(&model);
             self.multi_device_models.remove(&model);
+            self.verify_call_rows.remove(&model);
         }
         self.model_loads.remove(&load);
         self.load_workspaces.remove(&load);
@@ -5145,6 +5169,8 @@ impl BackendAdapter for InProcessAdapter {
             .retain(|_, model| self.models.contains_key(&(model.0.raw, model.0.generation)));
         self.released_models
             .retain(|model| self.models.contains_key(model));
+        self.verify_call_rows
+            .retain(|model, _| self.models.contains_key(model));
         self.uncertain_begins
             .retain(|key| registry.holds_device(*key));
         self.uncertain_writes
@@ -5298,6 +5324,8 @@ impl BackendAdapter for InProcessAdapter {
             .retain(|_, model| self.models.contains_key(&(model.0.raw, model.0.generation)));
         self.released_models
             .retain(|model| self.models.contains_key(model));
+        self.verify_call_rows
+            .retain(|model, _| self.models.contains_key(model));
         // A graph's load-kind records go with the device's other records (TF-P02-080 S3): kept while
         // their family is live, reclaimed with it once fully released when a table is full
         // (`make_room`), and dropped here at the latest, so a device reopened takes new graph loads.
@@ -8617,7 +8645,7 @@ impl TrustedModelTransport for InProcessAdapter {
     ) -> PluginResult<u64> {
         let function = GroupFunction::CommitVerified;
         self.admit_seat_call(seat, function, true)?;
-        admit_commit_request(commits, function)?;
+        admit_commit_request(commits, self.verify_rows_of(seat), function)?;
         let commit = self
             .speculative_verify_table()?
             .commit_verified
@@ -8709,6 +8737,26 @@ impl TrustedModelTransport for InProcessAdapter {
             out,
         })?;
         self.settle_crossed(crossing.cross())
+    }
+
+    fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64> {
+        let function = GroupFunction::VerifyCallRows;
+        self.admit_workspace_call(workspace, function)?;
+        let get = self
+            .speculative_verify_table()?
+            .verify_call_rows
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let answer = self.model_state_out(function, u64::MAX, |out| get(workspace, out))?;
+        let Some(rows) = crate::plugin::repr::verify_call_rows_of(answer) else {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        };
+        self.verify_call_rows
+            .try_reserve(1)
+            .map_err(|_| PluginRefusal::MalformedBuffer { function })?;
+        self.verify_call_rows
+            .insert((workspace.model.0.raw, workspace.model.0.generation), rows);
+        Ok(rows)
     }
 
     fn begin_graph_load(
@@ -11316,7 +11364,8 @@ impl InProcessAdapter {
                 self.admit_seat_call(seat, function, false)?;
                 self.refuse_live_slots(seat.workspace, runs.iter().map(|run| run.slot), function)?;
                 let lost = self.loss_scope(seat);
-                let total = admit_verify_rows_request(runs, rows, function)?;
+                let total =
+                    admit_verify_rows_request(runs, rows, self.verify_rows_of(seat), function)?;
                 let call = self
                     .speculative_verify_table()?
                     .verify_rows
@@ -11351,8 +11400,14 @@ impl InProcessAdapter {
                 self.admit_seat_call(seat, function, false)?;
                 self.refuse_live_slots(seat.workspace, runs.iter().map(|run| run.slot), function)?;
                 let lost = self.loss_scope(seat);
-                let (total, vocabulary) =
-                    admit_verify_greedy_request(runs, picks, rows, answers, function)?;
+                let (total, vocabulary) = admit_verify_greedy_request(
+                    runs,
+                    picks,
+                    rows,
+                    answers,
+                    self.verify_rows_of(seat),
+                    function,
+                )?;
                 let call = self
                     .greedy_rows_table()?
                     .verify_greedy
@@ -11402,6 +11457,7 @@ impl InProcessAdapter {
                     greedy,
                     sampled,
                     self.soft_cap_declared(seat.workspace),
+                    self.verify_rows_of(seat),
                     function,
                 )?;
                 let call = self
@@ -11459,6 +11515,7 @@ impl InProcessAdapter {
                     sampled,
                     speculative,
                     self.soft_cap_declared(seat.workspace),
+                    self.verify_rows_of(seat),
                     function,
                 )?;
                 let call = self.sampled_rows_table()?.verify_speculative.ok_or(
@@ -12242,13 +12299,13 @@ pub(crate) fn admit_row_destinations(
 /// **What a caller may ask a `verify_rows` for, checked before the call (ABI 20)**, in both
 /// hosting modes by this one function, and answering the rows it asks for: at least one run, each
 /// of one to [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_TOKENS`] tokens at positions that do not
-/// overflow, no slot named twice, at most [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS`]
-/// rows in all, and one destination per row at one non-zero width — the rule
+/// overflow, no slot named twice, at most `most_rows` rows in all (the model's verify-call rows, ABI 84), and one destination per row at one non-zero width — the rule
 /// [`admit_row_destinations`] holds a step word's rows to. The width against the vocabulary, the
 /// seats' positions, a pending verify and the reservations are the backend's to check.
 pub fn admit_verify_rows_request(
     runs: &[crate::plugin::repr::VerifyRunInput<'_>],
     rows: &[&mut [f32]],
+    most_rows: u64,
     function: GroupFunction,
 ) -> PluginResult<usize> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
@@ -12268,7 +12325,7 @@ pub fn admit_verify_rows_request(
         }
         total = total.saturating_add(run.tokens.len());
     }
-    if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if total == 0 || total as u64 > most_rows {
         return Err(malformed());
     }
     admit_row_destinations(total, rows, function)?;
@@ -12471,6 +12528,7 @@ pub fn admit_verify_greedy_request(
     picks: &[u8],
     rows: &[&mut [f32]],
     answers: &[crate::plugin::repr::GreedyPickRepr],
+    most_rows: u64,
     function: GroupFunction,
 ) -> PluginResult<(usize, u32)> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
@@ -12495,7 +12553,7 @@ pub fn admit_verify_greedy_request(
         }
         total = total.saturating_add(run.tokens.len());
     }
-    if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if total == 0 || total as u64 > most_rows {
         return Err(malformed());
     }
     let flags = runs
@@ -12703,6 +12761,7 @@ pub fn admit_verify_sampled_request(
     greedy: &[crate::plugin::repr::GreedyPickRepr],
     sampled: &[crate::plugin::repr::SampledPickRepr],
     soft_cap_declared: bool,
+    most_rows: u64,
     function: GroupFunction,
 ) -> PluginResult<(usize, u32)> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
@@ -12725,7 +12784,7 @@ pub fn admit_verify_sampled_request(
         }
         total = total.saturating_add(run.tokens.len());
     }
-    if total == 0 || total as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if total == 0 || total as u64 > most_rows {
         return Err(malformed());
     }
     let vocabulary = admit_sampled_destinations(
@@ -12823,6 +12882,7 @@ pub fn admit_verify_speculative_request(
     sampled: &[crate::plugin::repr::SampledPickRepr],
     speculative: &[crate::plugin::repr::SpeculativePickRepr],
     soft_cap_declared: bool,
+    most_rows: u64,
     function: GroupFunction,
 ) -> PluginResult<(usize, u32)> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
@@ -12858,7 +12918,7 @@ pub fn admit_verify_speculative_request(
         None,
         function,
     )?;
-    if total > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS {
+    if total > most_rows {
         return Err(malformed());
     }
     let vocabulary = widths
@@ -13078,14 +13138,14 @@ fn try_reserve_exact_vec<T>(
 }
 
 /// **What a caller may ask a `commit_verified` for, checked before the call (ABI 20)**: one to
-/// [`crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS`] admitted commits, no slot named twice.
+/// `most_rows` admitted commits (the model's verify-call rows, ABI 84), no slot named twice.
 pub fn admit_commit_request(
     commits: &[crate::plugin::repr::CommitVerifiedRepr],
+    most_rows: u64,
     function: GroupFunction,
 ) -> PluginResult<()> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
-    if commits.is_empty() || commits.len() as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS
-    {
+    if commits.is_empty() || commits.len() as u64 > most_rows {
         return Err(malformed());
     }
     for (index, commit) in commits.iter().enumerate() {

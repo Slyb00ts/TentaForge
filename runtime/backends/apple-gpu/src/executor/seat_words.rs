@@ -1976,6 +1976,13 @@ impl AppleBackend {
         Ok(drafted.len() as u64)
     }
 
+    /// **ABI 84's `verify_call_rows`**: the workspace and its model admitted as every group 22 word's (the context's
+    /// structure, its security and its workspace's ownership), then zero, the default rows one verify call takes.
+    pub fn verify_call_rows(&mut self, seat: &SeatContextRepr) -> AppleResult<u64> {
+        self.admit_seat(seat, GroupFunction::VerifyCallRows)?;
+        Ok(0)
+    }
+
     /// **Ends each named seat's verify keeping a prefix of its rows** (ABI 20 group 22).
     pub fn commit_verified(
         &mut self,
@@ -1983,6 +1990,12 @@ impl AppleBackend {
         commits: &[(u32, u64)],
     ) -> AppleResult<u64> {
         let model = self.admit_seat(seat, GroupFunction::CommitVerified)?;
+        // the runs one commit names are the model's verify-call rows (ABI 84): the default, which this backend answers
+        if commits.len() as u64 > tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
+            return Err(AppleRefusal::MalformedStepPayload(
+                "a commit of more runs than the model's verify_call_rows",
+            ));
+        }
         let device = self
             .models
             .get(&model)

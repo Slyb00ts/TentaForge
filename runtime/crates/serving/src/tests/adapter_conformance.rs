@@ -7254,7 +7254,7 @@ fn a_verify_round_wider_than_one_call_is_verified_in_two() {
         run_of(seats[2], 2, 300),
     ];
     assert_eq!(
-        crate::execute::verify_calls(&runs, crate::execute::SPECULATION_PASS_MOST_ROWS),
+        crate::execute::verify_calls(&runs, crate::execute::SPECULATION_PASS_DEFAULT_ROWS),
         vec![0..2, 2..3]
     );
     assert_eq!(executor.prepare_verify_batch(&runs).expect("a round"), 3);

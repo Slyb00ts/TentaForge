@@ -518,8 +518,8 @@ use tenta_schedule::planner::{
     plan_verify, plan_verify_lanes, round_draft_choice, verify_gate_inputs, verify_width,
 };
 pub use tenta_schedule::planner::{
-    ROUND_GATE_MARGIN, RoundPrices, SPECULATION_PASS_MOST_ROWS, VerifyRoundPrice,
-    round_draft_lengths, verify_round_calls_of,
+    ROUND_GATE_MARGIN, RoundPrices, SPECULATION_PASS_DEFAULT_ROWS, SPECULATION_PASS_MOST_ROWS,
+    VerifyRoundPrice, round_draft_lengths, verify_round_calls_of,
 };
 
 /// **Dispatches after which a measured verify round no longer prices the gate** (TF-P02-130): a
@@ -2032,6 +2032,18 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **The rows one verify call of this executor's model carries** (ABI 84, group 22's
+    /// `verify_call_rows`), zero for [`SPECULATION_PASS_DEFAULT_ROWS`]: the runtime shapes a
+    /// round's calls to it and counts a round's calls by it ([`verify_round_calls_of`]).
+    fn verify_call_rows(&self) -> usize {
+        0
+    }
+
+    /// **The widest verify call the composition shapes** (`batch-invariance-20261023`, ABI 84): a composition whose
+    /// tensor group compresses its exchange holds every call to [`COMPRESSED_EXCHANGE_PASS_ROWS`], and the executor
+    /// admits no wider call before dispatch ([`admitted_verify_round`]). Nothing for an executor that verifies nothing.
+    fn cap_verify_calls(&mut self, _rows: usize) {}
+
     /// **A non-generating forward pass per input, answered into rows the caller owns (ADR-0043).**
     ///
     /// Each input runs as a whole sequence from position zero on `slot`, which must hold no
@@ -3488,6 +3500,13 @@ pub struct AdapterModelStepExecutor {
     /// have a run of more than one token pending at once. `None` for a backend whose plan has no
     /// such entry (no lane limit); `Some(0)` turns the verify word off.
     verify_lanes: Option<usize>,
+    /// **The rows one verify call carries** (ABI 84, group 22's `verify_call_rows`), asked once at
+    /// construction where the verify word is offered: zero for [`SPECULATION_PASS_DEFAULT_ROWS`],
+    /// else the device's wider answer, at most [`SPECULATION_PASS_MOST_ROWS`].
+    verify_call_rows: usize,
+    /// **The widest verify call the composition shapes** ([`ModelStepExecutor::cap_verify_calls`]), zero for none: the
+    /// compressed exchange's [`COMPRESSED_EXCHANGE_PASS_ROWS`] where its group compresses.
+    verify_call_cap: usize,
     /// **Whether the last verify call was refused the verify word's ordinary `BUSY`**, read by
     /// [`ModelStepExecutor::prepare_verify_batch`] alone: on a backend that sizes lanes, such a
     /// refusal of a round's first call is the round outnumbering them.
@@ -4181,6 +4200,8 @@ impl AdapterModelStepExecutor {
             parked_ahead: Vec::new(),
             verify_offered: false,
             verify_lanes: None,
+            verify_call_rows: 0,
+            verify_call_cap: 0,
             verify_busy: false,
             verify_short: std::cell::Cell::new(None),
             import_word_sent: std::cell::Cell::new(false),
@@ -4366,6 +4387,18 @@ impl AdapterModelStepExecutor {
             if built.verify_lanes == Some(0) {
                 built.verify_offered = false;
             }
+        }
+        // **The rows one verify call carries** (ABI 84): asked once where the verify word is
+        // offered; the adapter admitted the answer (zero, or 64 to 128) before it came back, and a
+        // refusal keeps the default.
+        if built.verify_offered {
+            built.verify_call_rows = built
+                .workspace_seat_context()
+                .ok()
+                .and_then(|seat| built.resources.execution().verify_call_rows(&seat).ok())
+                .and_then(|rows| usize::try_from(rows).ok())
+                .filter(|&rows| rows > SPECULATION_PASS_DEFAULT_ROWS)
+                .map_or(0, |rows| rows.min(SPECULATION_PASS_MOST_ROWS));
         }
         // **A plan that orders a lone decode row in its own order** (role 23), off the sealed model's effective plan
         built.lone_row_ordered = declares_predicate(
@@ -7845,7 +7878,7 @@ impl AdapterModelStepExecutor {
                 self.round_prices(was_seats).and_then(|prices| {
                     prices.verify_seconds(
                         was_rows.saturating_sub(was_seats),
-                        verify_round_calls_of(was_rows),
+                        verify_round_calls_of(was_rows, self.verify_call_rows),
                     )
                 })
             } else {
@@ -7888,14 +7921,18 @@ impl AdapterModelStepExecutor {
                     .insert(was_seats, plain_floor_after(floor, mean));
             }
             if was_verify {
-                self.last_verify_key = Some((was_seats, verify_round_calls_of(was_rows), was_warm));
+                self.last_verify_key = Some((
+                    was_seats,
+                    verify_round_calls_of(was_rows, self.verify_call_rows),
+                    was_warm,
+                ));
             }
             if was_verify && was_warm {
                 // **A round is held to half again what the gate expected of it** (TF-P02-130): the
                 // first verify round at a new seat count is often one in which a request finished
                 // or seats joined with cold drafters (58-119 ms against 35-56 on the pair), and as
                 // the fit's only sample it would stand for every round at that count.
-                let calls = verify_round_calls_of(was_rows);
+                let calls = verify_round_calls_of(was_rows, self.verify_call_rows);
                 let held = expected.map_or(seconds, |expected| {
                     seconds.min(expected * ROUND_SAMPLE_MOST_OVER_EXPECTED)
                 });
@@ -9998,7 +10035,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 })
             })
             .collect();
-        (!verify.is_empty()).then_some(RoundPrices { plain, verify })
+        (!verify.is_empty()).then_some(RoundPrices {
+            plain,
+            verify,
+            call_rows: self.verify_call_rows,
+        })
     }
 
     fn last_verify_round(&self) -> Option<VerifyRoundSample> {
@@ -10299,7 +10340,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // cut changes no token. The runtime shapes a round to fit [`VERIFY_ROUND_CALLS`] calls;
         // a round that does not is offered nothing, and each step verifies on its own.
         // **No more runs than one commit call carries** (`commit_verified` admits at most
-        // `SPECULATIVE_VERIFY_MAX_ROWS` commits, and a round's commits are flushed together): the
+        // `SPECULATIVE_VERIFY_DEFAULT_ROWS` commits, and a round's commits are flushed together): the
         // shaping drafts nothing past sixty-three live requests, so a round with drafts never
         // carries more; one that did would be offered nothing.
         // **No more runs of more than one token than the backend holds lanes for** (ADR-0050
@@ -10314,23 +10355,25 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 rows: run.tokens.len(),
             })
             .collect();
-        let bounds = VerifyBounds {
-            most_rows: SPECULATION_PASS_MOST_ROWS,
-            most_calls: self.verify_round_calls(),
-            most_runs: usize::try_from(tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS)
-                .unwrap_or(usize::MAX),
-            lanes: self.verify_lanes,
-        };
-        let calls: Vec<Vec<VerifyCallRun<RequestSlotId>>> = match plan_verify(&drafted, bounds) {
+        // A call's rows and a commit call's runs are the model's verify-call rows (ABI 84), held to the composition's
+        // width, a round to its calls at that width and to [`SPECULATION_ROUND_MOST_ROWS`], all before dispatch.
+        let call_rows = verify_call_width(self.verify_call_rows, self.verify_call_cap);
+        let most_calls = round_calls(call_rows, self.verify_round_calls());
+        let calls: Vec<Vec<VerifyCallRun<RequestSlotId>>> = match admitted_verify_round(
+            &drafted,
+            call_rows,
+            self.verify_round_calls(),
+            self.verify_lanes,
+        ) {
             Ok(Word::Verify { calls }) => calls,
             Ok(_) => return Ok(0),
             Err(VerifyDeclined::Wide { rows, calls }) => {
                 self.tell(&ExecutorEvent::BatchedOfferRefused {
                     width: runs.len(),
                     error: format!(
-                        "a verify round of {rows} rows needs {calls} calls of at most {SPECULATION_PASS_MOST_ROWS} \
-                         rows; a round makes at most {}",
-                        self.verify_round_calls()
+                        "a verify round of {rows} rows needs {calls} calls of at most {call_rows} \
+                         rows; a round makes at most {most_calls}, of at most \
+                         {SPECULATION_ROUND_MOST_ROWS} rows"
                     ),
                 });
                 return Ok(0);
@@ -10488,6 +10531,18 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn verify_lanes(&self) -> Option<usize> {
         self.verify_lanes
+    }
+
+    fn verify_call_rows(&self) -> usize {
+        if self.verify_offered {
+            self.verify_call_rows
+        } else {
+            0
+        }
+    }
+
+    fn cap_verify_calls(&mut self, rows: usize) {
+        self.verify_call_cap = rows;
     }
 
     // ---- the sixteen operations the adapter path used to default away --------------------------
@@ -14736,6 +14791,10 @@ pub(crate) struct SpeculationTally {
     /// [`COMPRESSED_EXCHANGE_PASS_ROWS`] for a model whose tensor group compresses its exchange
     /// ([`ExecutorFlowRuntime::with_widest_verify_pass`]).
     widest: std::cell::Cell<usize>,
+    /// **The rows one verify call of the executor's model carries** (ABI 84,
+    /// [`ModelStepExecutor::verify_call_rows`]), zero for [`SPECULATION_PASS_DEFAULT_ROWS`]: read
+    /// off the executor when speculation is turned on.
+    call_rows: std::cell::Cell<usize>,
     /// **Verify calls one round may make** ([`ModelStepExecutor::verify_round_calls`]), zero for
     /// one: read off the executor when speculation is turned on.
     calls: std::cell::Cell<usize>,
@@ -15092,12 +15151,17 @@ impl SpeculationTally {
         cell.set(cell.get().saturating_add(by as u64));
     }
 
-    /// The widest verify pass this runtime shapes: [`SPECULATION_PASS_MOST_ROWS`] unless the
-    /// composition declared a narrower one.
+    /// The widest verify pass this runtime shapes: the model's verify-call rows (ABI 84,
+    /// [`SPECULATION_PASS_DEFAULT_ROWS`] where it answers no wider) unless the composition declared
+    /// a narrower one.
     fn widest(&self) -> usize {
-        match self.widest.get() {
-            0 => SPECULATION_PASS_MOST_ROWS,
+        let call = match self.call_rows.get() {
+            0 => SPECULATION_PASS_DEFAULT_ROWS,
             rows => rows.min(SPECULATION_PASS_MOST_ROWS),
+        };
+        match self.widest.get() {
+            0 => call,
+            rows => rows.min(call),
         }
     }
 
@@ -16554,28 +16618,81 @@ fn round_share(rows: usize, live: usize, widest: usize, calls: usize) -> usize {
 }
 
 /// **Verify calls one round makes at most** (TF-P02-026, 128 clients): two calls of
-/// [`SPECULATION_PASS_MOST_ROWS`] rows, the verify word's rows a call
-/// (`tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS`). Two, because the AMD mixed engine
+/// [`SPECULATION_PASS_DEFAULT_ROWS`] rows, the verify word's rows a call
+/// (`tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`). Two, because the AMD mixed engine
 /// keeps the saved inputs of two whole passes waiting for their commits (`saved_capacity_rows`,
 /// twice its verify rows), and every commit of a round is made only after the round's last call:
 /// a third call could find no room for its saved inputs.
 pub const VERIFY_ROUND_CALLS: usize = 2;
 
 /// **The rows one verify round carries at most**: [`VERIFY_ROUND_CALLS`] calls of
-/// [`SPECULATION_PASS_MOST_ROWS`] rows.
-pub const SPECULATION_ROUND_MOST_ROWS: usize = VERIFY_ROUND_CALLS * SPECULATION_PASS_MOST_ROWS;
+/// [`SPECULATION_PASS_DEFAULT_ROWS`] rows. A model whose calls are wider (ABI 84) makes fewer calls
+/// of a round, never more rows ([`round_calls`]): what a backend keeps waiting for a round's
+/// commits is what it kept before.
+pub const SPECULATION_ROUND_MOST_ROWS: usize = VERIFY_ROUND_CALLS * SPECULATION_PASS_DEFAULT_ROWS;
+
+/// **The rows one verify call carries**: the model's verify-call rows (ABI 84, zero for
+/// [`SPECULATION_PASS_DEFAULT_ROWS`], at most [`SPECULATION_PASS_MOST_ROWS`]), held to the composition's width `cap`
+/// (zero none; the compressed exchange's [`COMPRESSED_EXCHANGE_PASS_ROWS`]).
+fn verify_call_width(model_rows: usize, cap: usize) -> usize {
+    let rows = match model_rows {
+        0 => SPECULATION_PASS_DEFAULT_ROWS,
+        rows => rows.min(SPECULATION_PASS_MOST_ROWS),
+    };
+    match cap {
+        0 => rows,
+        cap => rows.min(cap),
+    }
+}
+
+/// **A verify round admitted before dispatch** (ABI 84): the planner's cut ([`plan_verify`]) into calls of at most
+/// `call_rows` rows, no more calls than [`round_calls`] allows at that width (one 128-row call where two 64-row calls
+/// were), no more runs than a commit call carries (`call_rows`), and the lanes; then **no round past
+/// [`SPECULATION_ROUND_MOST_ROWS`] rows and no call past `call_rows`** (a lone run wider than a call is its own call in
+/// the planner's cut). Whatever the shaping offered (a fixed `verify-width`, a round shaped before any price), nothing
+/// wider reaches the device.
+fn admitted_verify_round<S: Copy>(
+    runs: &[DraftedRun<S>],
+    call_rows: usize,
+    declared_calls: usize,
+    lanes: Option<usize>,
+) -> Result<Word<S>, VerifyDeclined> {
+    let bounds = VerifyBounds {
+        most_rows: call_rows,
+        most_calls: round_calls(call_rows, declared_calls),
+        most_runs: call_rows,
+        lanes,
+    };
+    let word = plan_verify(runs, bounds)?;
+    if let Word::Verify { calls } = &word {
+        let rows: usize = runs.iter().map(|run| run.rows).sum();
+        let wide_call = calls
+            .iter()
+            .any(|call| call.iter().map(|run| run.rows).sum::<usize>() > call_rows);
+        if rows > SPECULATION_ROUND_MOST_ROWS || wide_call {
+            return Err(VerifyDeclined::Wide {
+                rows,
+                calls: calls.len(),
+            });
+        }
+    }
+    Ok(word)
+}
 
 /// **The verify calls a round makes, for a runtime whose widest call is `widest` and whose
 /// executor declares `declared`** (zero for one): one under a compressed exchange, whose passes
 /// are held to the width the backend compresses so that no request's rows depend on its
 /// neighbours (`batch-invariance-20261023`) — a server under it derives at most that many slots,
 /// so one call holds every live request's next token; otherwise what the executor declares, at
-/// most [`VERIFY_ROUND_CALLS`].
+/// most [`VERIFY_ROUND_CALLS`], and no more than [`SPECULATION_ROUND_MOST_ROWS`] hold at the
+/// model's call width (one 128-row call where two 64-row calls were, ABI 84).
 fn round_calls(widest: usize, declared: usize) -> usize {
-    if widest < SPECULATION_PASS_MOST_ROWS {
+    if widest < SPECULATION_PASS_DEFAULT_ROWS {
         return 1;
     }
-    declared.clamp(1, VERIFY_ROUND_CALLS)
+    declared
+        .clamp(1, VERIFY_ROUND_CALLS)
+        .min((SPECULATION_ROUND_MOST_ROWS / widest).max(1))
 }
 
 /// **The runs of more than one token in `runs`** ([`tenta_schedule::planner::multi_token_runs`] over the runs' lengths).
@@ -16718,7 +16835,7 @@ pub const COMPRESSED_EXCHANGE_PASS_ROWS: usize =
 
 const _: () = assert!(
     COMPRESSED_EXCHANGE_PASS_ROWS >= DRAFTER_PASS_ROWS
-        && COMPRESSED_EXCHANGE_PASS_ROWS <= SPECULATION_PASS_MOST_ROWS
+        && COMPRESSED_EXCHANGE_PASS_ROWS <= SPECULATION_PASS_DEFAULT_ROWS
 );
 
 /// **The verify width the sweep instrument fixes** (`tenta --diagnostics verify-width=<rows>`,
@@ -25429,10 +25546,10 @@ impl ExecutorFlowRuntime {
     /// Turns prompt-lookup speculation on or off. Off by default; see [`Self::speculation`].
     #[must_use]
     pub fn speculating(mut self, speculating: bool) -> Self {
-        let (calls, lanes, whole_block, verify_rows, verify_cost, break_even) = self
+        let (calls, lanes, whole_block, verify_rows, verify_cost, break_even, call_rows) = self
             .executor
             .try_borrow()
-            .map_or((1, None, 0, Vec::new(), None, None), |executor| {
+            .map_or((1, None, 0, Vec::new(), None, None, 0), |executor| {
                 (
                     executor.verify_round_calls(),
                     executor.verify_lanes(),
@@ -25440,11 +25557,13 @@ impl ExecutorFlowRuntime {
                     executor.drafter_verify_rows(),
                     executor.drafter_verify_cost(),
                     executor.draft_break_even(),
+                    executor.verify_call_rows(),
                 )
             });
         self.speculation = speculating.then(|| {
             let tally = SpeculationTally::default();
             tally.widest.set(self.widest_verify_pass);
+            tally.call_rows.set(call_rows);
             tally.whole_block.set(whole_block);
             *tally.verify_rows.borrow_mut() = verify_rows;
             tally.verify_cost.set(verify_cost);
@@ -25465,6 +25584,10 @@ impl ExecutorFlowRuntime {
         self.widest_verify_pass = rows.clamp(DRAFTER_PASS_ROWS, SPECULATION_PASS_MOST_ROWS);
         if let Some(tally) = &self.speculation {
             tally.widest.set(self.widest_verify_pass);
+        }
+        // the executor admits no wider call before dispatch, whatever the shaping offers
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            executor.cap_verify_calls(self.widest_verify_pass);
         }
         self
     }
@@ -32525,7 +32648,7 @@ impl ExecutorFlowRuntime {
             }
             // The rows its seats may add beyond the gate's lengths: up to the calls it priced.
             let rows = seats.len() + lengths.iter().sum::<usize>();
-            let calls_chosen = verify_round_calls_of(rows);
+            let calls_chosen = verify_round_calls_of(rows, tally.call_rows.get());
             tally
                 .gate_room
                 .set((calls_chosen * widest).saturating_sub(rows));
@@ -32815,7 +32938,7 @@ mod lookup_beats_draft_tests {
     /// three tokens beside seven**, whatever the diagnostic pass-rows override says.
     #[test]
     fn a_lookup_share_follows_the_live_requests() {
-        let widest = super::SPECULATION_PASS_MOST_ROWS;
+        let widest = super::SPECULATION_PASS_DEFAULT_ROWS;
         assert_eq!(lookup_share(0, widest, 1), LOOKUP_MAX_DRAFT);
         assert_eq!(lookup_share(1, widest, 1), LOOKUP_MAX_DRAFT);
         assert_eq!(lookup_share(2, widest, 1), 15);
@@ -33256,6 +33379,7 @@ mod adaptive_draft_tests {
     fn the_let_go_budget_reads_the_kindest_prices() {
         use tenta_schedule::planner::{RoundPrices, VerifyRoundPrice, round_draft_choice};
         let burst = RoundPrices {
+            call_rows: 0,
             plain: 0.037_55,
             verify: vec![VerifyRoundPrice {
                 calls: 1,
@@ -33270,6 +33394,7 @@ mod adaptive_draft_tests {
         let budget = super::let_go_budget((&rates, &[]), 15, 64, &burst, 0.918);
         assert!(budget.iter().all(|length| *length > 0), "{budget:?}");
         let eight = RoundPrices {
+            call_rows: 0,
             plain: 0.049_58,
             verify: vec![VerifyRoundPrice {
                 calls: 1,
@@ -33795,6 +33920,127 @@ mod adaptive_draft_tests {
         );
     }
 
+    /// **A model whose verify calls are wider makes fewer calls of a round, never more rows** (ABI 84):
+    /// the tally shapes to the executor's verify-call rows, a composition's narrower width still holds,
+    /// one 128-row call stands where two 64-row calls stood, and a round's calls are counted by the
+    /// model's width.
+    ///
+    /// **Mutation caught:** `widest` read off the ceiling instead of the executor's answer; a 128-row
+    /// round counted as two calls; `round_calls` letting two 128-row calls through.
+    #[test]
+    fn a_wider_verify_call_makes_fewer_calls_never_more_rows() {
+        assert_eq!(super::round_calls(128, 2), 1);
+        assert_eq!(super::round_calls(64, 2), 2);
+        assert_eq!(super::round_calls(32, 2), 1);
+        let tally = super::SpeculationTally::default();
+        assert_eq!(tally.widest(), 64);
+        tally.call_rows.set(128);
+        assert_eq!(tally.widest(), 128);
+        assert_eq!(
+            tally.widest() * super::round_calls(tally.widest(), 2),
+            super::SPECULATION_ROUND_MOST_ROWS
+        );
+        tally.widest.set(32);
+        assert_eq!(tally.widest(), 32);
+        assert_eq!(super::verify_round_calls_of(100, 128), 1);
+        assert_eq!(super::verify_round_calls_of(100, 0), 2);
+        assert_eq!(super::verify_round_calls_of(129, 128), 2);
+    }
+
+    /// **The executor admits no round past its call width or the round ceiling before dispatch** (ABI 84, the review's
+    /// High): at a model's 128 rows a call, eight runs of sixteen (128 rows) are one call; 129 rows and nine runs of
+    /// sixteen (144, as a fixed `verify-width=16` offers nine drafting seats before any price) are refused, not cut into
+    /// 128 + 16; at the default 64, 128 rows are two calls and 144 refused; under the compressed exchange's 32 a
+    /// lone run of 33 and two runs of 33 rows are refused.
+    ///
+    /// **Mutation caught:** `most_calls` the executor's declared two instead of [`super::round_calls`]; the round
+    /// ceiling or the per-call check dropped; the cap not applied in [`super::verify_call_width`].
+    #[test]
+    fn the_executor_admits_no_round_past_its_width_or_the_ceiling() {
+        use tenta_schedule::planner::{DraftedRun, VerifyDeclined, Word};
+        let runs = |lengths: &[usize]| -> Vec<DraftedRun<u32>> {
+            lengths
+                .iter()
+                .enumerate()
+                .map(|(seat, &rows)| DraftedRun {
+                    seat: seat as u32,
+                    rows,
+                })
+                .collect()
+        };
+        let calls_of = |word: Result<Word<u32>, VerifyDeclined>| match word {
+            Ok(Word::Verify { calls }) => Ok(calls.len()),
+            Ok(other) => panic!("a verify round answered {other:?}"),
+            Err(declined) => Err(declined),
+        };
+        let wide = super::verify_call_width(128, 0);
+        assert_eq!(wide, 128);
+        assert_eq!(
+            calls_of(super::admitted_verify_round(&runs(&[16; 8]), wide, 2, None)),
+            Ok(1)
+        );
+        let mut past = vec![16; 8];
+        past.push(1);
+        assert!(matches!(
+            calls_of(super::admitted_verify_round(&runs(&past), wide, 2, None)),
+            Err(VerifyDeclined::Wide { rows: 129, .. })
+        ));
+        assert!(matches!(
+            calls_of(super::admitted_verify_round(&runs(&[16; 9]), wide, 2, None)),
+            Err(VerifyDeclined::Wide { rows: 144, .. })
+        ));
+        let default = super::verify_call_width(0, 0);
+        assert_eq!(default, 64);
+        assert_eq!(
+            calls_of(super::admitted_verify_round(
+                &runs(&[16; 8]),
+                default,
+                2,
+                None
+            )),
+            Ok(2)
+        );
+        assert!(matches!(
+            calls_of(super::admitted_verify_round(
+                &runs(&[16; 9]),
+                default,
+                2,
+                None
+            )),
+            Err(VerifyDeclined::Wide { rows: 144, .. })
+        ));
+        let compressed = super::verify_call_width(128, super::COMPRESSED_EXCHANGE_PASS_ROWS);
+        assert_eq!(compressed, super::COMPRESSED_EXCHANGE_PASS_ROWS);
+        let over = super::COMPRESSED_EXCHANGE_PASS_ROWS + 1;
+        assert!(matches!(
+            calls_of(super::admitted_verify_round(
+                &runs(&[over]),
+                compressed,
+                2,
+                None
+            )),
+            Err(VerifyDeclined::Wide { .. })
+        ));
+        assert!(matches!(
+            calls_of(super::admitted_verify_round(
+                &runs(&[16, over - 16]),
+                compressed,
+                2,
+                None
+            )),
+            Err(VerifyDeclined::Wide { .. })
+        ));
+        assert_eq!(
+            calls_of(super::admitted_verify_round(
+                &runs(&[16, 16]),
+                compressed,
+                2,
+                None
+            )),
+            Ok(1)
+        );
+    }
+
     /// **The card's verify width table decides a DSpine run's rows** (TF-P02-104 S4, window
     /// a49-dspine-sweep): one live request drafts its whole block, two to eight seven proposals each,
     /// so eight runs of eight rows are one verify call; past the table the shaped share stands.
@@ -33803,7 +34049,7 @@ mod adaptive_draft_tests {
     /// taken off; the round shaped to the whole block where the table gives fewer rows.
     #[test]
     fn the_cards_verify_width_table_decides_a_runs_rows() {
-        let widest = super::SPECULATION_PASS_MOST_ROWS;
+        let widest = super::SPECULATION_PASS_DEFAULT_ROWS;
         let tally = super::SpeculationTally::default();
         tally.whole_block.set(16);
         assert_eq!(tally.table_draft_length(8), None, "no table");
@@ -33815,7 +34061,7 @@ mod adaptive_draft_tests {
         // the round's rows follow the table: eight runs of eight rows, one call's 64
         assert_eq!(tally.drafter_rows(8, widest, 2), 64);
         assert_eq!(
-            super::verify_round_calls_of(tally.drafter_rows(8, widest, 2)),
+            super::verify_round_calls_of(tally.drafter_rows(8, widest, 2), 0),
             1
         );
         assert_eq!(
@@ -33902,7 +34148,7 @@ mod adaptive_draft_tests {
     /// **A verify pass widens with the live requests**, so sixteen clients still draft.
     #[test]
     fn a_whole_block_drafter_drafts_its_block_wherever_the_round_holds_it() {
-        let widest = super::SPECULATION_PASS_MOST_ROWS;
+        let widest = super::SPECULATION_PASS_DEFAULT_ROWS;
         // a DSpine block of sixteen: one call holds four seats' blocks, two calls eight
         for (live, calls, rows) in [
             (1, 1, 16),
@@ -33942,7 +34188,7 @@ mod adaptive_draft_tests {
     #[test]
     fn a_pass_widens_so_sixteen_clients_still_draft() {
         // Prompt lookup: sixteen rows until eight clients, then one drafted token each.
-        let widest = super::SPECULATION_PASS_MOST_ROWS;
+        let widest = super::SPECULATION_PASS_DEFAULT_ROWS;
         assert_eq!(super::shaped_pass_rows(false, 8, widest, 1), 16);
         assert_eq!(super::shaped_pass_rows(false, 16, widest, 1), 32);
         // A drafter: thirty-two rows until eight clients, then three tokens each, up to the
@@ -33960,7 +34206,7 @@ mod adaptive_draft_tests {
     fn a_compressed_exchange_keeps_every_pass_at_thirty_two_rows() {
         let compressed = super::COMPRESSED_EXCHANGE_PASS_ROWS;
         assert_eq!(compressed, 32);
-        for live in 1..=super::SPECULATION_PASS_MOST_ROWS {
+        for live in 1..=super::SPECULATION_PASS_DEFAULT_ROWS {
             assert!(super::shaped_pass_rows(true, live, compressed, 1) <= compressed);
             assert!(super::shaped_pass_rows(false, live, compressed, 1) <= compressed);
         }
@@ -33968,7 +34214,7 @@ mod adaptive_draft_tests {
         for live in 1..=8 {
             assert_eq!(
                 super::shaped_pass_rows(true, live, compressed, 1),
-                super::shaped_pass_rows(true, live, super::SPECULATION_PASS_MOST_ROWS, 1)
+                super::shaped_pass_rows(true, live, super::SPECULATION_PASS_DEFAULT_ROWS, 1)
             );
         }
         assert_eq!(super::shaped_pass_rows(true, 12, compressed, 1), 32);
@@ -33981,7 +34227,7 @@ mod adaptive_draft_tests {
     /// of four rows each would need a third call for some order of runs).
     #[test]
     fn a_round_of_two_calls_holds_every_share_it_hands_out() {
-        let widest = super::SPECULATION_PASS_MOST_ROWS;
+        let widest = super::SPECULATION_PASS_DEFAULT_ROWS;
         let calls = super::VERIFY_ROUND_CALLS;
         assert_eq!(calls, 2);
         let share = |drafting, live| {
@@ -34183,6 +34429,7 @@ mod verify_entry_tests {
     #[test]
     fn a_slopeless_entry_prices_a_narrower_round_flat() {
         let prices = RoundPrices {
+            call_rows: 0,
             plain: 0.010,
             verify: vec![VerifyRoundPrice {
                 calls: 1,
@@ -34210,6 +34457,7 @@ mod proposal_yield_tests {
     /// Eight seats: a 21 ms plain step and a 44 ms verify round of three drafts a seat, 0.36 ms a row.
     fn eight_seats() -> RoundPrices {
         RoundPrices {
+            call_rows: 0,
             plain: 0.021,
             verify: vec![VerifyRoundPrice {
                 calls: 1,

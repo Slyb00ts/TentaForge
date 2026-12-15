@@ -32,7 +32,7 @@ use std::io;
 /// rows a call). Every pass the serving shapes over that many live requests holds them: a plain
 /// batched step carries one row a request and the AMD engines step up to `BATCH_TILE` (256) seats
 /// in one dispatch, and a verify round is cut into [`crate::execute::VERIFY_ROUND_CALLS`] calls of
-/// at most `tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS` rows
+/// at most `tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS` rows
 /// ([`crate::execute::SPECULATION_ROUND_MOST_ROWS`]), with every request's share of the round
 /// shaped so that its runs fit them — a request drafts nothing beside sixty-three others. It is
 /// the deployment's hard bound on concurrent requests too (`tools/tenta`'s
@@ -41,8 +41,10 @@ pub const SLOT_CEILING: usize = 128;
 
 const _: () = assert!(
     SLOT_CEILING <= crate::execute::SPECULATION_ROUND_MOST_ROWS
+        && crate::execute::SPECULATION_PASS_DEFAULT_ROWS as u64
+            == tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS
         && crate::execute::SPECULATION_PASS_MOST_ROWS as u64
-            == tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS
+            == tenta_device::plugin::repr::SPECULATIVE_VERIFY_MOST_ROWS
 );
 
 /// **Why the slot count stopped where it did**, as the start-up line names it.

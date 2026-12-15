@@ -2283,6 +2283,7 @@ extern "C" fn verify_greedy(
             &widths,
             answers.len,
             None,
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
         )
         .is_err()
         {
@@ -2311,7 +2312,12 @@ extern "C" fn verify_greedy(
         let answered = with_rows_or_none(&destinations, |words| {
             with_out_picks(answers, |records| {
                 if tenta_device::plugin::hosting::admit_verify_greedy_request(
-                    &inputs, &flags, words, records, function,
+                    &inputs,
+                    &flags,
+                    words,
+                    records,
+                    tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                    function,
                 )
                 .is_err()
                 {
@@ -2477,6 +2483,7 @@ extern "C" fn verify_sampled(
             greedy.len,
             sampled.len,
             None,
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
         )
         .is_err()
         {
@@ -2507,7 +2514,15 @@ extern "C" fn verify_sampled(
                 with_out_sampled(sampled, |drawn| {
                     // `sampled-soft-cap` is declared wherever this word is (`capability.rs`)
                     if tenta_device::plugin::hosting::admit_verify_sampled_request(
-                        &inputs, &kinds, &params, words, records, drawn, true, function,
+                        &inputs,
+                        &kinds,
+                        &params,
+                        words,
+                        records,
+                        drawn,
+                        true,
+                        tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                        function,
                     )
                     .is_err()
                     {
@@ -2614,7 +2629,22 @@ pub fn speculative_verify_table() -> SpeculativeVerifyApi {
         commit_verified: Some(commit_verified),
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
+        verify_call_rows: Some(verify_call_rows),
     }
+}
+
+/// **ABI 84 `verify_call_rows`**: zero, the default rows a verify call takes, for a workspace the executor admits as every
+/// group 22 word's (`AppleBackend::verify_call_rows`).
+extern "C" fn verify_call_rows(workspace: *const SeatContextRepr, out: *mut u64) -> Status {
+    guard(|| {
+        let Ok(workspace) = read(workspace) else {
+            return Status::INVALID;
+        };
+        if workspace.slot != 0 {
+            return Status::INVALID;
+        }
+        answering(out, || executor::backend().verify_call_rows(&workspace))
+    })
 }
 
 /// **The ADR-0038 step word** (group 17): one decode step per named seat, each row into the

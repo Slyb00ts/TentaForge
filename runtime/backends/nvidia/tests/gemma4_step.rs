@@ -901,6 +901,80 @@ fn the_fused_geglus_boundary_moves_no_rows_bits() {
     }
 }
 
+/// **A verify call of 64 and of 128 rows answers the plain steps' bits** (ABI 84; ignored: a card and the E2B file, the
+/// 31B NVFP4 release where present): Gemma 4's dense program answers verify calls of up to 128 rows
+/// (`verify_call_rows`), and its verify pass is the ordinary step over the runs' rows (`verify_step`: one pass, a decode
+/// row a token). Four and eight seats' runs of sixteen tokens (the DFlash block) in one pass of 64 and of 128 rows
+/// answer, row for row, the bits of each token stepped alone on a reference seat that holds the same prompt; the
+/// prompts stand at and across block edges and, for the last seat, past the sliding window.
+#[test]
+#[ignore = "a card and the E2B file; the 31B NVFP4 release where present"]
+fn a_verify_call_of_64_and_128_rows_answers_the_plain_steps() {
+    let card = card();
+    for model in present(&[MODEL, MODEL_31B_NVFP4]) {
+        println!("== {model}");
+        verify_calls_answer_the_plain_steps(&card, model);
+    }
+}
+
+/// [`a_verify_call_of_64_and_128_rows_answers_the_plain_steps`] on `model`.
+fn verify_calls_answer_the_plain_steps(card: &Arc<Card>, model: &'static str) {
+    const RUN: usize = 16;
+    const MOST_SEATS: usize = 8;
+    let image = Image::of(model);
+    let seats = 2 * MOST_SEATS;
+    let mut engine = image.engine_with(
+        card,
+        EngineLimits {
+            seats,
+            pool_blocks: seats * image.lanes() * MAX_BLOCKS,
+            max_blocks: MAX_BLOCKS,
+            max_rows: LONG_PROMPT,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        },
+        None,
+    );
+    let lengths = [7, 16, 31, 40, 100, 200, 300, LONG_PROMPT - RUN];
+    for verify_seats in [4_usize, MOST_SEATS] {
+        let mut runs = Vec::new();
+        let mut want = Vec::new();
+        for (seat, &length) in lengths.iter().enumerate().take(verify_seats) {
+            let seed = (60 + seat + 10 * verify_seats) as u32;
+            let tokens = prompt(seed, length);
+            let reference = seat + MOST_SEATS;
+            for slot in [seat, reference] {
+                engine
+                    .step_prompt(&rows_of(slot as u32, &tokens, 0), length)
+                    .expect("the prompt");
+            }
+            let proposed = prompt(seed + 500, RUN + 1)[1..].to_vec();
+            for (at, &token) in proposed.iter().enumerate() {
+                engine
+                    .step(&rows_of(reference as u32, &[token], length + at), 1)
+                    .expect("a plain step");
+                want.push(bits(&engine.logits(0).expect("the plain step's row")));
+            }
+            runs.extend(rows_of(seat as u32, &proposed, length));
+        }
+        assert_eq!(runs.len(), verify_seats * RUN);
+        engine.step(&runs, 1).expect("the verify pass");
+        for (row, want) in want.iter().enumerate() {
+            assert_eq!(
+                &bits(&engine.logits(row).expect("a verify row")),
+                want,
+                "{model}: row {row} of a verify call of {} rows",
+                runs.len()
+            );
+        }
+        println!(
+            "{model}: a verify call of {} rows ({verify_seats} runs of {RUN}) answers the plain steps bit for bit",
+            runs.len()
+        );
+    }
+}
+
 /// [`a_rows_bits_do_not_depend_on_the_pass`] on `model`.
 fn rows_bits_alone_and_in_a_batch(card: &Arc<Card>, model: &'static str) {
     let image = Image::of(model);

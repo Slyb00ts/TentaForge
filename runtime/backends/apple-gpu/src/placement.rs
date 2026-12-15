@@ -979,9 +979,9 @@ pub(crate) fn id_bound_table_bytes(seats: u64, positions: u64, page: u64) -> Opt
 
 /// **The most rows one pass of an engine cut for `seats` seats picks on the device** (ABI group
 /// 33): a batched step names each seat once, and a verify call holds at most
-/// `SPECULATIVE_VERIFY_MAX_ROWS` rows; a prompt chunk decides one row.
+/// `SPECULATIVE_VERIFY_DEFAULT_ROWS` rows; a prompt chunk decides one row.
 pub(crate) fn pick_rows_capacity(seats: u64) -> u64 {
-    seats.max(tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS)
+    seats.max(tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS)
 }
 
 /// **The engine's two persistent pick buffers** (`pick_rows_f32`, `sample_rows_f32`), allocated at
@@ -1459,7 +1459,7 @@ pub(crate) const BATCHED_STEP_MOST_ROWS: u64 = 128;
 /// call's rows, whatever the prompt pass, a function of no seat count (ABI 50: under one budget the word has no slope in the
 /// seats). The pass scratch's last normed rows and logits are cut for it.
 pub(crate) const PASS_ANSWER_ROWS: u64 = {
-    let verify_rows = tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS;
+    let verify_rows = tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS;
     if BATCHED_STEP_MOST_ROWS > verify_rows {
         BATCHED_STEP_MOST_ROWS
     } else {

@@ -164,6 +164,12 @@ pub(crate) trait StepEngine {
     fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
         None
     }
+    /// **The most rows one verify call takes on this engine** (ABI 84, `verify_call_rows`), before the served model's
+    /// pass bounds it: the ABI's default, [`crate::engine::VERIFY_PASS_ROWS`], unless an engine runs a wider verify pass
+    /// whose rows are each its plain step's bits.
+    fn verify_call_rows(&self) -> usize {
+        crate::engine::VERIFY_PASS_ROWS
+    }
     /// **The card bytes one stored block keeps on the card and the store slots one map of them covers** (ADR-0069
     /// amendment of 2026-12-13, `tenta_pool_runtime::StoredHold`): `None` for an engine whose stored blocks keep nothing.
     fn stored_lane_hold(&self) -> Option<(u64, usize, usize)> {
@@ -16085,7 +16091,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             wide,
-            NvidiaRefusal::InvalidCall("a verify call of more than VERIFY_PASS_ROWS (64) rows")
+            NvidiaRefusal::InvalidCall(
+                "a verify call of more rows than the model's verify_call_rows"
+            )
         );
         assert_eq!(wide.status(), Status::INVALID);
         assert_eq!(
@@ -20036,7 +20044,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            refused.to_string().contains("VERIFY_PASS_ROWS"),
+            refused.to_string().contains("verify_call_rows"),
             "{refused}"
         );
         let engine_runs: Vec<SpeculativeRun> = (0..3)

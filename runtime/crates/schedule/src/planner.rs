@@ -808,6 +808,10 @@ pub struct RoundPrices {
     pub plain: f64,
     /// Verify rounds, one entry per number of verify calls measured.
     pub verify: Vec<VerifyRoundPrice>,
+    /// **The rows one verify call of the model carries** (ABI 84, the model's `verify_call_rows`),
+    /// zero for [`SPECULATION_PASS_DEFAULT_ROWS`]: a round's calls are counted by it
+    /// ([`verify_round_calls_of`]).
+    pub call_rows: usize,
 }
 
 /// One kind of verify round in [`RoundPrices`]: those that made `calls` verify calls.
@@ -865,12 +869,18 @@ impl RoundPrices {
     }
 }
 
-/// The verify calls a round of `rows` rows is counted as making: one per
-/// [`SPECULATION_PASS_MOST_ROWS`] rows (TF-P02-130). The executor keys its measured verify rounds
-/// by it and the round gate predicts with it, so the two always mean the same thing.
+/// The verify calls a round of `rows` rows is counted as making: one per `call_rows` rows, the
+/// model's verify-call rows (ABI 84; zero for [`SPECULATION_PASS_DEFAULT_ROWS`]) (TF-P02-130). The
+/// executor keys its measured verify rounds by it and the round gate predicts with it, so the two
+/// always mean the same thing.
 #[must_use]
-pub const fn verify_round_calls_of(rows: usize) -> usize {
-    let calls = rows.div_ceil(SPECULATION_PASS_MOST_ROWS);
+pub const fn verify_round_calls_of(rows: usize, call_rows: usize) -> usize {
+    let call = if call_rows == 0 {
+        SPECULATION_PASS_DEFAULT_ROWS
+    } else {
+        call_rows
+    };
+    let calls = rows.div_ceil(call);
     if calls == 0 { 1 } else { calls }
 }
 
@@ -989,7 +999,9 @@ pub fn round_draft_choice(
             break;
         }
         expected += worth;
-        let Some(seconds) = prices.verify_seconds(drafted, verify_round_calls_of(rows)) else {
+        let Some(seconds) =
+            prices.verify_seconds(drafted, verify_round_calls_of(rows, prices.call_rows))
+        else {
             return (lengths, 0.0, 0.0);
         };
         let rate = expected / seconds;
@@ -1027,9 +1039,14 @@ pub fn round_draft_choice(
     (lengths, best.0, plain)
 }
 
-/// **The widest verify pass serving shapes**: what the AMD engines cut a verify pass's buffers for
+/// **The rows of a verify call where the model answers no wider** (ABI 84's default,
+/// `SPECULATIVE_VERIFY_DEFAULT_ROWS`): what the AMD engines cut a verify pass's buffers for
 /// (`VERIFY_PASS_ROWS`, `DENSE_VERIFY_ROWS`, both 64).
-pub const SPECULATION_PASS_MOST_ROWS: usize = 64;
+pub const SPECULATION_PASS_DEFAULT_ROWS: usize = 64;
+
+/// **The widest verify call serving shapes** (ABI 84's ceiling, `SPECULATIVE_VERIFY_MOST_ROWS`):
+/// taken only by a model whose device answers it in `verify_call_rows` (NVIDIA's dense Gemma 4).
+pub const SPECULATION_PASS_MOST_ROWS: usize = 128;
 
 /// **Mixed rounds: every ready decode row rides the round's prefill call** (TF-P02-128, ADR-0062
 /// slice S2, option C1, no ABI change; moved here from the serving driver with [`BackendRules`], ADR-0069 step 6's
@@ -1638,7 +1655,7 @@ pub struct VerifyCallRun<S> {
 
 /// **The bounds a verify round is composed under**: the verify word's rows a call (`most_rows`, ABI 20's 64, or a
 /// narrower pass a composition shapes), the calls one round may make, the runs one commit call carries (ABI 20's
-/// `SPECULATIVE_VERIFY_MAX_ROWS`), and the verify lanes the backend answered (`None` limits nothing).
+/// `SPECULATIVE_VERIFY_DEFAULT_ROWS`), and the verify lanes the backend answered (`None` limits nothing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyBounds {
     pub most_rows: usize,
