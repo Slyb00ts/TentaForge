@@ -1046,7 +1046,7 @@ impl MetalDevice {
 #[cfg(test)]
 thread_local! {
     /// **An ablation (a diagnostic of the tests alone)**: a batch on this thread encodes no dispatch whose kernel's name
-    /// is one of these, so a step's device time with a family left out says what the family costs in place, beside its
+    /// begins with one of these, so a step's device time with a family left out says what the family costs in place, beside its
     /// neighbours, where `--diagnostics apple-profile` isolates each dispatch. Its rows are wrong; only the time is read.
     pub(crate) static ABLATED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1059,7 +1059,7 @@ fn ablated(dispatch: &MetalDispatch<'_>) -> bool {
             names
                 .borrow()
                 .iter()
-                .any(|name| name == dispatch.pipeline.function())
+                .any(|name| dispatch.pipeline.function().starts_with(name.as_str()))
         })
     }
     #[cfg(not(test))]
@@ -1097,6 +1097,19 @@ impl<'s> MetalBatch<'s> {
             self.batch.flush().map_err(MetalError::Execution)?;
         }
         Ok(())
+    }
+
+    /// [`Self::encode_unordered`] where `beside` holds, [`Self::encode`] otherwise: a dispatch whose independence of the
+    /// group before it holds on one road only.
+    pub fn encode_beside<F>(&mut self, beside: bool, build: F) -> Result<(), MetalError>
+    where
+        F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
+    {
+        if beside {
+            self.encode_unordered(build)
+        } else {
+            self.encode(build)
+        }
     }
 
     /// [`Self::encode`] for a dispatch that **reads and writes nothing an earlier unordered

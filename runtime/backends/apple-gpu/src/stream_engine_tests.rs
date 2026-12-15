@@ -1198,7 +1198,10 @@ fn rate_decode(
         walls.push(started.elapsed().as_secs_f64() * 1e3);
         devices.push(crate::pool_view::ArenaHost::pool(&*engine).occupancy(seat) as f64 / 1e6);
         *held += 1;
-        *token = answer.picks[0].token;
+        // an ablated step may pick no token; the token before it is fed again
+        if answer.picks[0].token != u32::MAX {
+            *token = answer.picks[0].token;
+        }
         tokens.push(*token);
     }
     (walls, devices, tokens)
@@ -1504,67 +1507,39 @@ fn ablate(
     (seat, held, token): (usize, &mut usize, &mut u32),
 ) {
     // each family left out, in place
-    let families: [(&str, &[&str]); 10] = [
+    // each family left out, in place, by the beginnings of its kernels' names
+    let families: [(&str, &[&str]); 15] = [
         ("whole step", &[]),
+        ("HC read, down", &["stream_read_down_by_branch"]),
+        ("HC read, up", &["stream_read_up_by_branch"]),
+        ("in-projection with conv", &["stream_lone_rows_conv"]),
+        ("lone rows", &["stream_lone_rows_affine"]),
+        ("routed gate_up", &["stream_lone_route_gate_up"]),
+        ("down combine", &["stream_lone_down_combine"]),
+        ("router", &["stream_lone_route_logits", "stream_route"]),
+        ("head", &["vec_decode_affine_lone_row_b6"]),
+        ("n-gram products", &["vec_decode_affine_lone_row_b8"]),
+        ("GDN", &["stream_gdn_step"]),
         (
-            "expert products",
+            "attention",
             &[
-                "stream_expert_gate_up_affine_b4_g64",
-                "stream_expert_gate_up_one_row_affine_b4_g64",
-                "stream_expert_down_affine_b4_g64",
+                "stream_masked_",
+                "stream_attn_prep",
+                "sigmoid_gate",
+                "stream_kv_append",
             ],
         ),
+        ("QSA indexer", &["stream_qsa_"]),
+        ("n-gram layer", &["stream_ngram_"]),
         (
-            "lone-row products",
+            "norms and mixes",
             &[
-                "vec_decode_affine_lone_row_b8_g64",
-                "vec_decode_affine_lone_row_b8_g128",
-                "vec_decode_affine_lone_row_b6_g64",
-                "stream_lone_rows_affine_b8_g64",
-                "stream_lone_gated_affine_b8_g128",
+                "stream_norm",
+                "stream_write_norm",
+                "stream_mix_",
+                "stream_combine",
             ],
         ),
-        (
-            "route",
-            &[
-                "stream_route_logits_f32",
-                "stream_route_f32",
-                "stream_route_order_one_row",
-            ],
-        ),
-        ("order", &["stream_route_order_count", "stream_route_order"]),
-        (
-            "QSA indexer",
-            &[
-                "stream_qsa_prep_f32",
-                "stream_qsa_ring_f32",
-                "stream_qsa_scores_f32",
-                "stream_qsa_select_u32",
-            ],
-        ),
-        (
-            "masked attention",
-            &["stream_masked_attention_f16", "stream_masked_combine_f32"],
-        ),
-        (
-            "stream residual",
-            &[
-                "stream_norm_f32",
-                "stream_write_norm_f32",
-                "stream_mix_scalars_f32",
-                "stream_mix_read_f32",
-                "stream_combine_f32",
-            ],
-        ),
-        (
-            "n-gram layer",
-            &[
-                "stream_ngram_gate_f32",
-                "stream_ngram_conv_f32",
-                "stream_ngram_keep_f32",
-            ],
-        ),
-        ("the pick", &["pick_rows_f32"]),
     ];
     let mut times: Vec<Vec<f64>> = vec![Vec::new(); families.len()];
     for _ in 0..2 {

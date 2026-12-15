@@ -594,6 +594,14 @@ struct RunInfo {
     qsa: QsaShape,
 }
 
+/// **Whether a run's index scores are read**: `stream_qsa_select_u32` reads a row's scores only where the row selects
+/// among its blocks (`tenta_schedule::qsa::selects`: more complete blocks than the budget); a row at or before
+/// `DENSE_LAST_POSITION` attends every block without them. A run's last row is its furthest, so a run none of whose rows
+/// selects is given no scores launch (every other launch and word kept).
+fn index_scored(info: &RunInfo) -> bool {
+    tenta_schedule::qsa::selects(info.first + info.count - 1)
+}
+
 fn words_of(values: &[u32]) -> Vec<u8> {
     values
         .iter()
@@ -3404,20 +3412,30 @@ impl HybridEngine {
                             })?;
                             // (item 6) the lanes and the rings written, the tail's rows attend nothing
                             if !tail {
-                                let run_rows = seat_rows.clone();
-                                batch.encode(move |set| {
-                                    let ([rows_buffer, queries, lane], [scores_buffer]) =
-                                        set.slots([rows_slot, queries_slot, lane], [scores_slot])?;
-                                    sk.qsa_scores(
-                                        qsa,
-                                        &run_rows,
-                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                        MetalView::new(queries, index_queries.0, index_queries.1)?,
-                                        lane,
-                                        whole_table,
-                                        MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
-                                    )
-                                })?;
+                                // the scores only where a row selects (`index_scored`)
+                                if infos.iter().any(index_scored) {
+                                    let run_rows = seat_rows.clone();
+                                    batch.encode(move |set| {
+                                        let ([rows_buffer, queries, lane], [scores_buffer]) = set
+                                            .slots(
+                                            [rows_slot, queries_slot, lane],
+                                            [scores_slot],
+                                        )?;
+                                        sk.qsa_scores(
+                                            qsa,
+                                            &run_rows,
+                                            MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                            MetalView::new(
+                                                queries,
+                                                index_queries.0,
+                                                index_queries.1,
+                                            )?,
+                                            lane,
+                                            whole_table,
+                                            MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
+                                        )
+                                    })?;
+                                }
                                 let run_rows = seat_rows.clone();
                                 batch.encode(move |set| {
                                     let ([rows_buffer, scores_buffer], [mask_buffer]) =
@@ -3467,6 +3485,12 @@ impl HybridEngine {
                                 })?;
                             }
                         } else {
+                            // **A lone row's index runs beside its attention's prep** (one run, the prep in one
+                            // launch): the index's prep reads the index rows, the turns and the ring and writes the
+                            // index queries and the lane, none of which the attention's prep reads or writes, and the
+                            // index's scores read the queries and the lane, not the ring its ring launch writes. Every
+                            // launch keeps its words; two barriers an attention layer go.
+                            let beside = prep_fused && infos.len() == 1;
                             for (run, info) in infos.iter().enumerate() {
                                 let table = tables[run];
                                 let ring_slot = place_slot(run, ring)?;
@@ -3495,7 +3519,7 @@ impl HybridEngine {
                                 let main =
                                     (info.offset * attended_width * 4, n * attended_width * 4);
                                 let run_rows = info.rows.clone();
-                                batch.encode(move |set| {
+                                batch.encode_beside(beside, move |set| {
                                     let (
                                         [rows_buffer, projected_buffer, turns, ring],
                                         [queries, lane],
@@ -3567,20 +3591,30 @@ impl HybridEngine {
                                 if tail {
                                     continue;
                                 }
-                                let run_rows = info.rows.clone();
-                                batch.encode(move |set| {
-                                    let ([rows_buffer, queries, lane], [scores_buffer]) =
-                                        set.slots([rows_slot, queries_slot, lane], [scores_slot])?;
-                                    sk.qsa_scores(
-                                        qsa,
-                                        &run_rows,
-                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                        MetalView::new(queries, index_queries.0, index_queries.1)?,
-                                        lane,
-                                        table,
-                                        MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
-                                    )
-                                })?;
+                                // the scores only where the run's last row selects (`index_scored`)
+                                if index_scored(info) {
+                                    let run_rows = info.rows.clone();
+                                    batch.encode_beside(beside, move |set| {
+                                        let ([rows_buffer, queries, lane], [scores_buffer]) = set
+                                            .slots(
+                                            [rows_slot, queries_slot, lane],
+                                            [scores_slot],
+                                        )?;
+                                        sk.qsa_scores(
+                                            qsa,
+                                            &run_rows,
+                                            MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                            MetalView::new(
+                                                queries,
+                                                index_queries.0,
+                                                index_queries.1,
+                                            )?,
+                                            lane,
+                                            table,
+                                            MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
+                                        )
+                                    })?;
+                                }
                                 let run_rows = info.rows.clone();
                                 batch.encode(move |set| {
                                     let ([rows_buffer, scores_buffer], [mask_buffer]) =

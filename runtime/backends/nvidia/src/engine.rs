@@ -4002,10 +4002,10 @@ impl Engine {
         let lane_wanted = graphs_enabled() && exchange.is_none();
         let overlap_probed = exchange.is_some() && crate::diagnostics::tp_overlap_probe_on();
         let halved = match exchange.as_ref() {
-            Some(group) if halved_pass::halved_pass_rule(target_of(card)?, group.ranks()) => {
-                Some(halved_pass::HalvedPass::new(card)?)
-            }
-            _ => None,
+            Some(group) => halved_pass::halved_pass_rule(target_of(card)?, group.ranks())
+                .map(|priority| halved_pass::HalvedPass::new(card, priority))
+                .transpose()?,
+            None => None,
         };
         let graph_counts = if exchange.is_some() {
             group_warm_counts(&limits)
@@ -8336,6 +8336,14 @@ impl Engine {
         let take_halves = halved.is_some()
             && scatter.is_some()
             && m == halved_pass::HALVED_PASS_ROWS
+            && layer_list.iter().all(|layer| {
+                let out = match &layer.mixer {
+                    Mixer::Delta { out, .. } | Mixer::Attention { out, .. } => out,
+                };
+                [out.k, layer.ffn_down.k]
+                    .into_iter()
+                    .all(|k| halved_pass::half_codes_fit(k, m / 2, (q8c.len(), q8s.len())))
+            })
             && verify_plan.is_none()
             && !*drafter_pass
             && overlap_probe.is_none()
@@ -8384,21 +8392,34 @@ impl Engine {
             }
             Ok(())
         };
-        // a half's MXFP4 quantiser of its rows of `input` (`k` wide), the codes in the down product's codes area of
-        // `act_b` and the BF16 operands where `quantise` puts them
+        // the areas a half's quantiser writes its (dead) MXFP4 codes and block scales to: `q8c` and `q8s`, sized by the
+        // widest contraction; a view past them refuses (`take_halves` takes no pass whose codes do not fit)
+        let half_codes =
+            |k: u32,
+             rows: u32|
+             -> R<(crate::driver::DeviceView<'_>, crate::driver::DeviceView<'_>)> {
+                let (codes, scales) = halved_pass::half_code_bytes(k, rows);
+                Ok((
+                    q8c.view(0, codes).map_err(fail)?,
+                    q8s.view(0, scales).map_err(fail)?,
+                ))
+            };
+        // a half's MXFP4 quantiser of its rows of `input` (`k` wide), the codes in `half_codes` and the BF16 operands
+        // where `quantise` puts them
         let half_quantise = |input: &DeviceBuffer, k: u32, (first, rows): (u32, u32)| -> R<()> {
             let ((xb, xsf), decoded) = decoded_into()
                 .zip(kernels.decoded.as_ref())
                 .ok_or("a pass in halves without the decoding quantiser")?;
             let q = mxfp4_quantize::launch_config(k, rows).map_err(|e| format!("{e:?}"))?;
+            let (codes, scales) = half_codes(k, rows)?;
             decoded.quant.launch(
                 q.grid,
                 q.block,
                 0,
                 &[
                     Arg::View(&rows_of(input, k as usize, first as usize, rows as usize)?),
-                    Arg::View(&silu_codes),
-                    Arg::View(&silu_scales),
+                    Arg::View(&codes),
+                    Arg::View(&scales),
                     Arg::Ptr(xb),
                     Arg::Ptr(xsf),
                     Arg::U32(k),
@@ -8414,6 +8435,7 @@ impl Engine {
                 .zip(kernels.decoded.as_ref())
                 .ok_or("a pass in halves without the decoding quantiser")?;
             let q = mxfp4_quantize::launch_config(k, rows).map_err(|e| format!("{e:?}"))?;
+            let (codes, scales) = half_codes(k, rows)?;
             let (first, count) = (first as usize, rows as usize);
             decoded.silu_quant.launch(
                 q.grid,
@@ -8422,8 +8444,8 @@ impl Engine {
                 &[
                     Arg::View(&rows_of(gate_b, k as usize, first, count)?),
                     Arg::View(&rows_of(up_b, k as usize, first, count)?),
-                    Arg::View(&silu_codes),
-                    Arg::View(&silu_scales),
+                    Arg::View(&codes),
+                    Arg::View(&scales),
                     Arg::Ptr(xb),
                     Arg::Ptr(xsf),
                     Arg::U32(k),
@@ -11604,6 +11626,44 @@ mod tests {
             "a rank's pieces are not cut"
         );
         assert_eq!(parts_width(&qwen38_27b()), 6144);
+    }
+
+    /// **A half's codes fit the areas sized by the widest contraction, where the down product's area of `act_b` would
+    /// not hold them** (the review of `b644ff202`): a rank of a hybrid MXFP4 model with a feed-forward of 1,024 (512 a
+    /// rank) and 96 query heads of 256 (12,288 attention columns a rank). At 1,024 rows `act_b` holds 2 MiB, one half's
+    /// attention codes take 3 MiB; `q8c` and `q8s`, sized by `widest_k`, hold every contraction of the rank's at a half's
+    /// rows (up to four times the widest, a byte an element over the whole pass, and not past it).
+    #[test]
+    fn a_halfs_codes_fit_the_widest_contraction_and_not_act_b() {
+        use super::halved_pass::{HALVED_PASS_ROWS, half_code_bytes, half_codes_fit};
+        let rank = EngineShape {
+            feed_forward: 512,
+            q_heads: 48,
+            head_dim: 256,
+            ..qwen38_27b()
+        };
+        let rows = HALVED_PASS_ROWS as usize;
+        let half = HALVED_PASS_ROWS / 2;
+        let attention = rank.q_heads * rank.head_dim;
+        assert_eq!(attention, 12_288);
+        let act_b = 4 * rank.feed_forward as usize * rows;
+        assert_eq!(act_b, 2 << 20);
+        assert_eq!(half_code_bytes(attention, half).0, 3 << 20);
+        assert!(!half_codes_fit(attention, half, (act_b, act_b)));
+        let widest = widest_k(&rank);
+        assert_eq!(widest, attention);
+        let areas = (widest as usize * rows, widest as usize / 8 * rows);
+        for k in [
+            rank.feed_forward,
+            rank.hidden,
+            attention,
+            rank.value_heads * rank.width,
+        ] {
+            assert!(half_codes_fit(k, half, areas), "{k} columns");
+        }
+        // a byte an element over every row of the pass: a half holds codes of four times the widest, and no more
+        assert!(half_codes_fit(4 * widest, half, areas));
+        assert!(!half_codes_fit(4 * widest + 32, half, areas));
     }
 
     fn qwen38_27b() -> EngineShape {

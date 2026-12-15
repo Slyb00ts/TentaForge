@@ -2096,12 +2096,9 @@ mod tests {
         crate::plugin::test_cards_or_skip(&DEFAULT_TEST_CARDS, least)
     }
 
-    /// The hybrid model the card tests load: `TENTA_NVIDIA_TP_MODEL`, else the bench's Qwen 3.8 27B MXFP4.
+    /// The hybrid model the card tests load: the bench's Qwen 3.8 27B MXFP4 in the test-models directory.
     fn test_model() -> std::path::PathBuf {
-        std::env::var_os("TENTA_NVIDIA_TP_MODEL").map_or_else(
-            || tenta_test_models::path("bench/qwen38-27b-mxfp4-w4a4.gguf").into(),
-            Into::into,
-        )
+        tenta_test_models::path("bench/qwen38-27b-mxfp4-w4a4.gguf").into()
     }
 
     const LAYERS: usize = 8;
@@ -2281,13 +2278,37 @@ mod tests {
             })
     }
 
-    /// Runs the six prompts on `group` from empty seats, in calls of one `chunk`-row chunk, or (`pack`) of the next
-    /// chunk of every seat up to 1,024 rows, then two decode steps of every seat: each seat's last prompt row's logits,
-    /// its two decode rows' logits and its whole recurrent state, folded, and last the logits of every call's head rows
-    /// in call order (a pass's head reads the residual rows its last layer gathered).
-    fn halved_answers(group: &mut TensorGroup<Engine>, chunk: usize, pack: bool) -> Vec<[u64; 4]> {
-        let seats = HALVED_LENGTHS.len();
-        let prompts: Vec<Vec<u32>> = (0..seats).map(halved_tokens).collect();
+    /// One labelled hash: a row's logits, or a seat's recurrent state.
+    type Answer = (String, u64);
+
+    /// The logits of head row `row` of `group`'s last call, folded; every value a number.
+    fn head_hash(group: &TensorGroup<Engine>, row: usize) -> u64 {
+        let row = group.logits(row).expect("logits");
+        assert!(
+            row.iter().all(|value| value.is_finite()),
+            "a row with no number"
+        );
+        fold(row.iter().flat_map(|value| value.to_bits().to_le_bytes()))
+    }
+
+    /// **The rows a call of `rows` rows reads its head for**: each run's last row (`ends`), the call's first two rows, the
+    /// rows either side of the halves' cut and interior rows every 61 rows, ascending and within a pass's logit rows.
+    fn spread_heads(rows: usize, ends: &[usize]) -> Vec<u32> {
+        let half = crate::engine::halved_pass::HALVED_PASS_ROWS as usize / 2;
+        let mut heads: Vec<usize> = (0..rows)
+            .step_by(61)
+            .chain([1, half - 1, half, half + 1, rows - 1])
+            .chain(ends.iter().copied())
+            .filter(|&row| row < rows)
+            .collect();
+        heads.sort_unstable();
+        heads.dedup();
+        assert!(heads.len() <= crate::engine::PASS_LOGIT_ROWS);
+        heads.into_iter().map(|row| row as u32).collect()
+    }
+
+    /// Seats `0..seats` emptied, each on its own blocks.
+    fn empty_seats(group: &mut TensorGroup<Engine>, seats: usize) {
         for slot in 0..seats {
             let table: Vec<u32> = (0..HALVED_LIMITS.max_blocks)
                 .map(|b| (slot * HALVED_LIMITS.max_blocks + b) as u32)
@@ -2295,6 +2316,43 @@ mod tests {
             group.set_table_row(slot, &table).expect("table row");
             group.reset_slot(slot).expect("empty seat");
         }
+    }
+
+    /// Runs `runs` as one call with [`spread_heads`] and answers every head row, labelled by `name` and the row.
+    fn call_rows(
+        group: &mut TensorGroup<Engine>,
+        name: &str,
+        runs: &[crate::engine::MixedRun<'_>],
+    ) -> Vec<Answer> {
+        let mut end = 0;
+        let ends: Vec<usize> = runs
+            .iter()
+            .map(|run| {
+                end += run.tokens.len();
+                end - 1
+            })
+            .collect();
+        let heads = spread_heads(end, &ends);
+        group.step_runs(runs, &heads).expect("a call");
+        heads
+            .iter()
+            .enumerate()
+            .map(|(k, &row)| (format!("{name} row {row}"), head_hash(group, k)))
+            .collect()
+    }
+
+    /// **The six prompts on `group` from empty seats**, in calls of one `chunk`-row chunk, or (`pack`) of the next chunk
+    /// of every seat up to 1,024 rows, then two decode steps of every seat. Answers first each seat's last prompt row, its
+    /// two decode rows and its whole recurrent state (which no call layout may move), then every call's head rows
+    /// ([`spread_heads`]: interior rows and the rows either side of the halves' cut among them) in call order.
+    fn halved_answers(
+        group: &mut TensorGroup<Engine>,
+        chunk: usize,
+        pack: bool,
+    ) -> (Vec<Answer>, Vec<Answer>) {
+        let seats = HALVED_LENGTHS.len();
+        let prompts: Vec<Vec<u32>> = (0..seats).map(halved_tokens).collect();
+        empty_seats(group, seats);
         let mut queue: Vec<(usize, usize, usize)> = Vec::new();
         if pack {
             for index in 0..HALVED_LENGTHS[0].div_ceil(chunk) {
@@ -2312,16 +2370,8 @@ mod tests {
                 }
             }
         }
-        let logits = |group: &TensorGroup<Engine>, row: usize| {
-            let row = group.logits(row).expect("logits");
-            assert!(
-                row.iter().all(|value| value.is_finite()),
-                "a row with no number"
-            );
-            fold(row.iter().flat_map(|value| value.to_bits().to_le_bytes()))
-        };
-        let mut answers = vec![[0_u64; 4]; seats];
-        let mut heads_seen = 0xcbf2_9ce4_8422_2325_u64;
+        let mut last = vec![0_u64; seats];
+        let mut calls = Vec::new();
         let mut at = 0;
         while at < queue.len() {
             let mut call: Vec<(usize, usize, usize)> = Vec::new();
@@ -2346,28 +2396,24 @@ mod tests {
                     decode: false,
                 })
                 .collect();
+            let rows = call_rows(group, &format!("{chunk}-row call {}", calls.len()), &runs);
+            // each run's last row is a head row: its row of the call is the run's end
             let mut end = 0;
-            let heads: Vec<u32> = call
-                .iter()
-                .map(|item| {
-                    end += item.2;
-                    (end - 1) as u32
-                })
-                .collect();
-            group.step_runs(&runs, &heads).expect("a prompt call");
-            for (k, &(slot, first, width)) in call.iter().enumerate() {
-                let row = logits(group, k);
-                heads_seen = fold(
-                    heads_seen
-                        .to_le_bytes()
-                        .into_iter()
-                        .chain(row.to_le_bytes()),
-                );
+            for &(slot, first, width) in &call {
+                end += width;
                 if first + width == HALVED_LENGTHS[slot] {
-                    answers[slot][0] = row;
+                    let label = format!(" row {}", end - 1);
+                    last[slot] = rows
+                        .iter()
+                        .find(|(name, _)| name.ends_with(&label))
+                        .expect("a run's last row is read")
+                        .1;
                 }
             }
+            calls.push(rows);
         }
+        let mut seat_answers = Vec::new();
+        let mut decoded = vec![Vec::new(); seats];
         for step in 0..HALVED_DECODES {
             let tokens: Vec<[u32; 1]> = (0..seats)
                 .map(|slot| [prompts[slot][HALVED_LENGTHS[slot] + step]])
@@ -2382,23 +2428,67 @@ mod tests {
                 .collect();
             let heads: Vec<u32> = (0..seats as u32).collect();
             group.step_runs(&runs, &heads).expect("a decode call");
-            for (slot, answer) in answers.iter_mut().enumerate() {
-                answer[1 + step] = logits(group, slot);
+            for (slot, rows) in decoded.iter_mut().enumerate() {
+                rows.push(head_hash(group, slot));
             }
         }
-        for (slot, answer) in answers.iter_mut().enumerate() {
-            answer[3] = fold(group.snapshot_slot(slot).expect("the seat's state"));
+        for slot in 0..seats {
+            seat_answers.push((format!("seat {slot} last prompt row"), last[slot]));
+            for (step, &hash) in decoded[slot].iter().enumerate() {
+                seat_answers.push((format!("seat {slot} decode {step}"), hash));
+            }
+            let state = fold(group.snapshot_slot(slot).expect("the seat's state"));
+            seat_answers.push((format!("seat {slot} state"), state));
         }
-        answers.push([heads_seen, 0, 0, 0]);
+        (seat_answers, calls.concat())
+    }
+
+    /// **Odd, narrower and mixed passes beside the halved ones**, from empty seats 0 to 2: seat 0's first 1,024 rows (a
+    /// halved pass), its next 476 (a narrower pass), its first decode row beside seat 1's first 1,023 prompt rows (a mixed
+    /// pass of 1,024 rows), then seat 2's first 177 (an odd pass: a recurrent seat's prompt run starts on a multiple of
+    /// 16, so seat 1 is not continued at 1,023); every call's head rows and the three seats' states.
+    fn mixed_answers(group: &mut TensorGroup<Engine>) -> Vec<Answer> {
+        let prompts: Vec<Vec<u32>> = (0..3).map(halved_tokens).collect();
+        empty_seats(group, 3);
+        let run = |slot: usize, first: usize, width: usize, decode: bool| crate::engine::MixedRun {
+            slot: slot as u32,
+            first: first as u32,
+            tokens: &prompts[slot][first..first + width],
+            decode,
+        };
+        let mut answers = call_rows(group, "halved", &[run(0, 0, 1024, false)]);
+        answers.extend(call_rows(group, "narrower", &[run(0, 1024, 476, false)]));
+        answers.extend(call_rows(
+            group,
+            "mixed",
+            &[run(0, 1500, 1, true), run(1, 0, 1023, false)],
+        ));
+        answers.extend(call_rows(group, "odd", &[run(2, 0, 177, false)]));
+        for slot in 0..3 {
+            let state = fold(group.snapshot_slot(slot).expect("the seat's state"));
+            answers.push((format!("seat {slot} state after the mixed calls"), state));
+        }
         answers
+    }
+
+    /// Every answer of `halves` equals the same-labelled answer of `wide`, named where one differs.
+    fn same_answers(halves: &[Answer], wide: &[Answer], what: &str) {
+        assert_eq!(halves.len(), wide.len(), "{what}: the answers' count");
+        for ((label, a), (other, b)) in halves.iter().zip(wide) {
+            assert_eq!(label, other, "{what}: the answers' order");
+            assert_eq!(a, b, "{what}: {label}");
+        }
     }
 
     /// **A group of four answers its passes in halves with the wide passes' bytes.** On four cards (the rule's group of
     /// sm_86), the six prompts of [`HALVED_LENGTHS`] (eight layers of the 27B MXFP4) run in calls of 1,024 rows (seat 0's
     /// and seat 1's first 1,024 rows: one seat whose rows lie in both halves) and then packed in chunks of 256 (four seats
-    /// in one pass of 1,024 rows), once on a group whose ranks run those passes in halves and once on a group whose halves were taken
-    /// away: every seat's last prompt row, its two decode rows, its whole recurrent state and every call's head rows hash
-    /// alike, and every rank of the first group ran those three passes in halves.
+    /// in one pass of 1,024 rows), then [`mixed_answers`]'s halved, narrower, mixed (one decode row beside 1,023 prompt
+    /// rows) and odd passes, once on a group whose ranks run those passes in halves and once on a group whose halves were
+    /// taken away. Row by row, every call's head rows (interior rows and the rows either side of the halves' cut among
+    /// them, [`spread_heads`]), every seat's last prompt row, its two decode rows and its whole recurrent state are the
+    /// same bytes; on each group the two call layouts answer each seat alike; and every rank of the first group ran those
+    /// five passes of 1,024 rows in halves.
     ///
     /// **Mutation.** Drop the side's wait for a half's products (`hand_to_side`), or the pass's wait for a half's exchange
     /// before its input products or before its feed-forward products (`wait_side`): the bytes differ. (The wait at the
@@ -2407,11 +2497,24 @@ mod tests {
     #[test]
     #[ignore = "opens cards 1, 3, 4 and 5 (or TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID) and reads the model"]
     fn a_group_of_four_answers_its_passes_in_halves_with_the_wide_bytes() {
-        let Some(cards) = cards_or_skip(4) else {
+        halves_answer_the_wide_bytes(4);
+    }
+
+    /// **A pair answers its passes in halves with the wide passes' bytes**: [`halves_answer_the_wide_bytes`] on two
+    /// cards, the rule's pair of sm_86, whose side stream is the urgent one.
+    #[test]
+    #[ignore = "opens cards 1 and 3 (or TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID) and reads the model"]
+    fn a_pair_answers_its_passes_in_halves_with_the_wide_bytes() {
+        halves_answer_the_wide_bytes(2);
+    }
+
+    /// The halves against the wide passes on the first `ranks` test cards (the group of four's doc).
+    fn halves_answer_the_wide_bytes(ranks: usize) {
+        let Some(cards) = cards_or_skip(ranks) else {
             return;
         };
         let driver = Driver::load().expect("libcuda loads");
-        let opened: Vec<Arc<Card>> = cards[..4]
+        let opened: Vec<Arc<Card>> = cards[..ranks]
             .iter()
             .map(|&o| driver.open(o).expect("open"))
             .collect();
@@ -2420,7 +2523,7 @@ mod tests {
             return;
         }
         let path = test_model();
-        let mut answers = Vec::new();
+        let mut answers: Vec<Vec<Answer>> = Vec::new();
         for wide in [false, true] {
             let mut group =
                 TensorGroup::<Engine>::load(&opened, &path, HALVED_LIMITS, Some(LAYERS))
@@ -2430,20 +2533,31 @@ mod tests {
                     rank.take_halves_away();
                 }
             }
-            let mut run = halved_answers(&mut group, 1024, false);
-            run.extend(halved_answers(&mut group, 256, true));
+            let (whole_seats, whole_calls) = halved_answers(&mut group, 1024, false);
+            let (packed_seats, packed_calls) = halved_answers(&mut group, 256, true);
+            same_answers(
+                &whole_seats,
+                &packed_seats,
+                "calls of 1,024 rows against packed chunks of 256",
+            );
+            let mixed = mixed_answers(&mut group);
             for (index, rank) in group.ranks.iter().enumerate() {
                 let passes = rank.halved_passes();
                 if wide {
                     assert_eq!(passes, None, "rank {index}");
                 } else {
-                    // seats 0's and 1's first calls, and the packed call of seats 0 to 3
-                    assert_eq!(passes, Some(3), "rank {index}");
+                    // seats 0's and 1's first calls, the packed call of seats 0 to 3, the mixed answers' halved and
+                    // mixed calls
+                    assert_eq!(passes, Some(5), "rank {index}");
                 }
             }
-            answers.push(run);
+            answers.push([whole_seats, whole_calls, packed_seats, packed_calls, mixed].concat());
         }
-        assert_eq!(answers[0], answers[1], "the halves against the wide passes");
+        same_answers(
+            &answers[0],
+            &answers[1],
+            "the halves against the wide passes",
+        );
     }
 
     /// **A rank that stops between a pass's two halves' exchanges fences the group by name, and nothing hangs.** On four

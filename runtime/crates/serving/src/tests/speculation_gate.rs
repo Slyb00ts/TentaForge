@@ -524,6 +524,7 @@ fn a_verify_round_is_read_against_its_own_expectation() {
         seats: 8,
         committed,
         seconds: 1.0,
+        warm: true,
     };
     let expected = [(5, 8, 100.0)];
     assert!((after(&expected, &[sample(4, 50)], 8) - 1.0).abs() < 1e-12);

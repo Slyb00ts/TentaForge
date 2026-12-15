@@ -530,6 +530,9 @@ pub struct VerifyRoundSample {
     pub committed: u64,
     /// Its seconds, as recorded in the cost fits.
     pub seconds: f64,
+    /// **Whether the round was warm** (its draft made a pass ahead): a lone request's cold round is read only to judge a
+    /// probe's first round (`crate::lone_gate::LoneGate::judge_probe`); every other reader takes warm rounds alone.
+    pub warm: bool,
 }
 
 use tenta_schedule::planner::DraftBreakEven;
@@ -1895,6 +1898,14 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// judges its drafts by. Both `None` before one, and for an executor that measures nothing.
     fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<LonePlainSample>) {
         (None, None)
+    }
+
+    /// **The lone verify round in hand** (2026-12-15, the review of 1184782df, its Medium 1): a round of one seat whose
+    /// commit is in, with no round opened after it, read as it stands: its seconds so far (what its sample will read
+    /// once the next round opens, less the host time between). A probe's first round is judged on it before the next
+    /// round is dispatched (`crate::lone_gate::LoneGate::judge_in_hand`). `None` where no such round is open.
+    fn lone_round_in_hand(&self) -> Option<VerifyRoundSample> {
+        None
     }
 
     /// **The dispatches this executor has recorded** (TF-P02-130): the next dispatch is this plus
@@ -8015,16 +8026,17 @@ impl AdapterModelStepExecutor {
                 self.last_lone_round = (None, None);
             } else if was_seats == 1 {
                 self.last_lone_round = match (was_verify, was_warm) {
-                    (true, true) => (
+                    // (a cold round too: a probe's first round is judged by time, the lone gate's opening lever)
+                    (true, warm) => (
                         Some(VerifyRoundSample {
                             dispatch: was_dispatch,
                             seats: 1,
                             committed,
                             seconds,
+                            warm,
                         }),
                         None,
                     ),
-                    (true, false) => (None, None),
                     (false, _) => (
                         None,
                         Some(LonePlainSample {
@@ -8042,6 +8054,7 @@ impl AdapterModelStepExecutor {
                     seats: was_seats,
                     committed,
                     seconds,
+                    warm: true,
                 });
             }
             if was_verify
@@ -10134,6 +10147,27 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             return (None, None);
         }
         self.last_lone_round
+    }
+
+    fn lone_round_in_hand(&self) -> Option<VerifyRoundSample> {
+        if self.timing_free_policy {
+            return None;
+        }
+        let (true, 1, _, started, drafted) = self.round? else {
+            return None;
+        };
+        let committed = self.round_committed.get();
+        (committed > 0).then(|| VerifyRoundSample {
+            dispatch: self.round_dispatch,
+            seats: 1,
+            committed,
+            seconds: (started.elapsed().as_secs_f64()
+                - self.drafting_seconds
+                - self.prompt_seconds.get())
+            .max(0.0)
+                + drafted,
+            warm: self.round_warm,
+        })
     }
 
     fn dispatches(&self) -> u64 {
@@ -18423,6 +18457,7 @@ impl ExecutorBackend {
                     );
                     // (a lone seat its acceptance holds probes at its break-even length, never at one draft)
                     let mut lone_probe = false;
+                    let mut lone_held = false;
                     let probe_due = if limit == 0 {
                         // (nothing to draft here, for room or share: no probe is asked, and no wait starts)
                         false
@@ -18430,14 +18465,22 @@ impl ExecutorBackend {
                         // **A lone seat its acceptance holds plain probes on the lone gate's schedule**
                         // (`crate::lone_gate::LoneGate::acceptance_probe`): the wait counted from the last draft
                         // it proposed, a bounded number of probes, before its greedy steps may chain.
-                        let own_plain = adaptive_draft_length(
-                            limit,
-                            speculation.acceptance,
-                            row_cost,
-                            fixed_cost,
-                            seats,
-                            false,
-                        ) == 0;
+                        // (a seat whose probe's first round lost by time is held as its acceptance holds it until
+                        // its next probe: `crate::lone_gate::LoneGate::judge_probe`, the opening lever)
+                        let probe_holds = speculation
+                            .tally
+                            .lone
+                            .try_borrow_mut()
+                            .is_ok_and(|mut lone| lone.probe_holds(seats));
+                        let own_plain = probe_holds
+                            || adaptive_draft_length(
+                                limit,
+                                speculation.acceptance,
+                                row_cost,
+                                fixed_cost,
+                                seats,
+                                false,
+                            ) == 0;
                         let due = speculation
                             .tally
                             .lone
@@ -18454,6 +18497,7 @@ impl ExecutorBackend {
                             .lone_acceptance_held
                             .set(own_plain && !due);
                         lone_probe = own_plain && due;
+                        lone_held = own_plain && !due;
                         due
                     } else if row_cost.is_some() {
                         probe.due(position, live)
@@ -18473,6 +18517,10 @@ impl ExecutorBackend {
                     );
                     let own = if lone_probe {
                         lone_probe_length(limit, row_cost, fixed_cost, seats)
+                    } else if lone_held {
+                        // (held: by its own price, which drafts nothing here anyway, or by its probe's lost first
+                        // round, where its own price would draft)
+                        0
                     } else {
                         own
                     };
@@ -18971,7 +19019,7 @@ impl ExecutorBackend {
                     (Some(verify), _) => Some(crate::lone_gate::LoneRoundSample {
                         dispatch: verify.dispatch,
                         verify: true,
-                        warm: true,
+                        warm: verify.warm,
                         committed: verify.committed,
                         seconds: verify.seconds,
                         chained: false,
@@ -19006,6 +19054,33 @@ impl ExecutorBackend {
         }
         if let Some(sample) = sample {
             lone.note(sample);
+        }
+        // (a probe's first round judged in hand, before the next round is dispatched: the review of 1184782df, its
+        // Medium 1)
+        if let Some(hand) = self
+            .executor
+            .try_borrow()
+            .ok()
+            .and_then(|executor| executor.lone_round_in_hand())
+        {
+            let judged = lone.judge_in_hand(crate::lone_gate::LoneRoundSample {
+                dispatch: hand.dispatch,
+                verify: true,
+                warm: hand.warm,
+                committed: hand.committed,
+                seconds: hand.seconds,
+                chained: false,
+                fed: true,
+                length,
+            });
+            if judged && gate_trace() {
+                eprintln!(
+                    "tenta lone_gate in_hand dispatch={} seconds_ms={:.2} committed={}",
+                    hand.dispatch,
+                    hand.seconds * 1e3,
+                    hand.committed
+                );
+            }
         }
         if let Some(late) = late {
             lone.set_late_probes(late);
