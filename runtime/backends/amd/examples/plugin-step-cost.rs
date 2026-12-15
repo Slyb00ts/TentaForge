@@ -1041,6 +1041,7 @@ fn abi(
         model_binding: Some(binding),
         prefix_store_budget: None,
         observer: None,
+        host_available: None,
     })
     .map_err(|error| format!("executor: {:?}", error.refusal()))?;
     executor

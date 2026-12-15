@@ -111,7 +111,7 @@ fn load_pooled(
         .expect("the load snapshot");
     let vocabulary = snapshot.shape.vocabulary as usize;
     let produced = ManifestProducer::produce_qwen4exp(&model).expect("the stream manifest");
-    let side = tenta_serving::side_rows::side_rows_of(&model)
+    let side = tenta_serving::side_rows::side_rows_of(&model, None)
         .expect("the side rows' reader")
         .expect("a qwen4exp step reads side rows");
     let mut host = if pair {

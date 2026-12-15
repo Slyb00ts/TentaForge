@@ -829,6 +829,7 @@ fn build_executor(
         model_binding: Some(sealed.binding),
         prefix_store_budget,
         observer: None,
+        host_available: None,
     };
     let mut executor = AdapterModelStepExecutor::new(options)
         .map_err(|error| format!("executor: {:?}", error.refusal()))?;

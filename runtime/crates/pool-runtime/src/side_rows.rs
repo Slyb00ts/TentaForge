@@ -207,6 +207,9 @@ impl ReadAhead {
 /// **The host's n-gram side rows of one served model**: the gather (hash, row encoding and width), the table's reader,
 /// each seat's record and each handle's, and the read ahead in flight.
 pub struct NgramSideRows {
+    /// **What lives exactly as long as these side rows** ([`Self::keep_beside`]): the serving host's table warm-up, whose
+    /// thread is stopped and joined when it drops. First, so it drops before anything else of the side rows.
+    beside: Option<Box<dyn std::any::Any + Send + Sync>>,
     gather: NgramGather,
     table: Arc<Mutex<Box<dyn TableRows>>>,
     ahead: Option<ReadAhead>,
@@ -248,6 +251,7 @@ impl NgramSideRows {
     #[must_use]
     pub fn new(gather: NgramGather, table: Box<dyn TableRows>) -> Self {
         Self {
+            beside: None,
             gather,
             table: Arc::new(Mutex::new(table)),
             ahead: None,
@@ -258,6 +262,13 @@ impl NgramSideRows {
             handles: BTreeMap::new(),
             verifying: BTreeMap::new(),
         }
+    }
+
+    /// **Keeps `held` as long as these side rows live**, dropped with them (before their table): the serving host's
+    /// table warm-up (`tenta_serving::side_rows::WarmUp`), so a model retired or refused at its bind stops its warm-up
+    /// and joins its thread with the records that own it. A second call drops the first.
+    pub fn keep_beside(&mut self, held: Box<dyn std::any::Any + Send + Sync>) {
+        self.beside = Some(held);
     }
 
     /// Side rows a step row carries: the hash's heads.

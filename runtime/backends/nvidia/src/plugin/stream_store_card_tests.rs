@@ -160,7 +160,7 @@ fn a_stream_seat_whose_oldest_blocks_spilled_answers_the_resident_rows() {
     const PROMPT: usize = 4_096;
     const STEPS: usize = 9;
     let Some(()) = with_sealed_qwen4((POSITIONS, 3, HOST_STORE), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let text = tokens(64_019, PROMPT + STEPS, vocabulary as u64);
@@ -234,7 +234,7 @@ fn stream_seats_with_stored_blocks_answer_their_resident_rows_in_one_batch() {
     const ROUNDS: usize = 4;
     const RUNS: [usize; 3] = [3, 1, 5];
     let Some(()) = with_sealed_qwen4((POSITIONS, 6, HOST_STORE), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let texts: Vec<Vec<u32>> = PROMPTS
@@ -332,7 +332,7 @@ fn a_drafted_stream_seat_over_a_stored_context_answers_the_resident_rows() {
         return;
     };
     let Some(()) = with_sealed_qwen4((POSITIONS, 2, HOST_STORE), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let text = tokens(27_113, PROMPT + 1, vocabulary as u64);
@@ -424,7 +424,7 @@ fn a_staged_chunk_run_over_a_stored_history_answers_the_resident_grid() {
     const RUN: usize = 2_560;
     const STEPS: usize = 2;
     let Some(()) = with_sealed_qwen4((POSITIONS, 2, HOST_STORE), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let prompt = HISTORY + RUN;
@@ -531,7 +531,7 @@ fn a_new_turn_on_a_spilled_seat_answers_the_resident_seat() {
     const TURN: usize = 512;
     const STEPS: usize = 2;
     let Some(()) = with_sealed_qwen4((POSITIONS, 3, HOST_STORE), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let prompt = FIRST + TURN;

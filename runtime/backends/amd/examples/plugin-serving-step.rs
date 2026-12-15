@@ -591,6 +591,7 @@ fn main() -> std::process::ExitCode {
             model_binding: None,
             prefix_store_budget: None,
             observer: None,
+            host_available: None,
         };
         let mut executor =
             AdapterModelStepExecutor::new(options).map_err(DiagnosticError::Executor)?;

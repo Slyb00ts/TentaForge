@@ -4982,19 +4982,36 @@ impl HybridEngine {
 }
 
 /// `values` as bf16 words (round to nearest even, a NaN kept a quiet NaN), the bytes `bfloat(float)` writes on the device.
+/// A long run is packed over the host's cores, each value its own word (one thread took 4 ms a 4,096-row pass).
 fn bf16_bytes(values: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(values.len() * 2);
-    for value in values {
-        let bits = value.to_bits();
-        let word = if value.is_nan() {
-            (bits >> 16) | 0x40
-        } else {
-            (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
-        };
-        bytes.extend((word as u16).to_le_bytes());
+    fn pack(values: &[f32], bytes: &mut [u8]) {
+        for (value, out) in values.iter().zip(bytes.as_chunks_mut::<2>().0) {
+            let bits = value.to_bits();
+            let word = if value.is_nan() {
+                (bits >> 16) | 0x40
+            } else {
+                (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+            };
+            *out = (word as u16).to_le_bytes();
+        }
     }
+    let mut bytes = vec![0_u8; values.len() * 2];
+    let lanes = crate::stream_side_rows::host_lanes(values.len(), BF16_PACK_A_LANE);
+    if lanes <= 1 {
+        pack(values, &mut bytes);
+        return bytes;
+    }
+    let per = values.len().div_ceil(lanes);
+    std::thread::scope(|scope| {
+        for (values, bytes) in values.chunks(per).zip(bytes.chunks_mut(per * 2)) {
+            scope.spawn(move || pack(values, bytes));
+        }
+    });
     bytes
 }
+
+/// **The fewest values a host thread of [`bf16_bytes`] packs**.
+const BF16_PACK_A_LANE: usize = 1 << 18;
 
 #[cfg(test)]
 mod prompt_pass_lengths_tests {

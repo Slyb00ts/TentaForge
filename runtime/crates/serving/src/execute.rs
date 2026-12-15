@@ -1317,6 +1317,7 @@ pub(crate) fn side_rows_offered(
     predicates: u64,
     bound: bool,
     model: Option<&crate::model::AdmittedModel>,
+    host_available: Option<u64>,
 ) -> Option<Result<tenta_pool_runtime::side_rows::NgramSideRows, String>> {
     if !bound
         || !declares_predicate(
@@ -1326,7 +1327,7 @@ pub(crate) fn side_rows_offered(
     {
         return None;
     }
-    crate::side_rows::side_rows_of(model?)
+    crate::side_rows::side_rows_of(model?, host_available)
         .map_err(|refusal| refusal.to_string())
         .transpose()
 }
@@ -3192,6 +3193,10 @@ pub struct AdapterModelStepExecutorOptions {
     /// what every existing caller and the conforming fixture get; a composition root that prints
     /// the direct path's executor lines passes one here.
     pub observer: Option<ExecutorObserver>,
+    /// **The host's available memory as the binary reads it where `/proc/meminfo` is absent** (the Apple GPU's own
+    /// reading on a Mac, Windows' call): read only for the side rows' table warm-up ([`crate::side_rows::side_rows_of`]),
+    /// never for a pool or any other division. `None` leaves `/proc/meminfo` the only reading, as before.
+    pub host_available: Option<u64>,
 }
 
 /// Refusal to construct an executor from a complete owned resource bundle.
@@ -4138,6 +4143,7 @@ impl AdapterModelStepExecutor {
         // road (`decode_batched`: nothing prepared, never truncated); the row-buffer road (`step_rows`) writes into host rows and has no such bound. The allocation was cut for
         // `seats` rows before the composition's rows were cut to what one allocation can hold (the CPU's 4 MiB holds four rows of a 262,144-entry vocabulary), and a CPU server
         // of sixteen seats is not four seats.
+        let host_available = options.host_available;
         let seats = *options.declarations.concurrency.request_slots.end();
         let required_output_bytes = u64::from(options.vocabulary).checked_mul(4);
         let refusal = if options.resources.execution().terminally_fenced() {
@@ -4521,6 +4527,7 @@ impl AdapterModelStepExecutor {
             predicates,
             built.model_binding.is_some(),
             built.model.as_deref(),
+            host_available,
         )
         .map(|side| {
             side.and_then(|side| {

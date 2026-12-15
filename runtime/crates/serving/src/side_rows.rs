@@ -4,7 +4,7 @@
 //              gather and its table read in place from the admitted bytes (`tenta_ngram::TableFile`: a llama.cpp file's
 //              one tensor, or an MLX release's codes, scales and biases in its shards), built once where the device
 //              declares `step-side-rows`; the records and the gather are `tenta_pool_runtime`'s.
-// Example: let side = side_rows_of(&model)?; // None for a model whose step reads no side rows
+// Example: let side = side_rows_of(&model, None)?; // None for a model whose step reads no side rows
 // =============================================================================
 
 use crate::error::{ServingRefusal, ServingResult};
@@ -23,12 +23,18 @@ fn refusal(reason: impl Into<String>) -> ServingRefusal {
 }
 
 /// **The side rows of `model`**, `None` for a model whose step reads none (every family but `qwen4exp`): its document's
-/// ([`side_rows_of_document`]) over a reader of its own on the admitted bytes.
+/// ([`side_rows_of_document`]) over a reader of its own on the admitted bytes. The table's warm-up is sized from
+/// `/proc/meminfo`'s `MemAvailable`, else from `host_available` (the binary's own reading where that file is absent: the
+/// Mac, where the warm-up had never run and a new prompt's first rows came from untouched pages, 21 to 33 ms of an 8K
+/// prompt's first token against 4.5 to 10 once the table was warm).
 ///
 /// # Errors
 ///
 /// What [`side_rows_of_document`] refuses, or a descriptor the system does not duplicate.
-pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option<NgramSideRows>> {
+pub fn side_rows_of(
+    model: &crate::model::AdmittedModel,
+    host_available: Option<u64>,
+) -> ServingResult<Option<NgramSideRows>> {
     if model.recognised().family != tenta_core_types::ModelFamily::Qwen4Exp {
         return Ok(None);
     }
@@ -42,7 +48,7 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
     // one mapping of the admitted files, shared by the table's reads and its warm-up, so the pages the warm-up touches
     // are the ones the reads copy from
     let mapped = std::sync::Arc::new(MappedBytes::of(descriptor()?));
-    let side = side_rows_of_document(document, std::sync::Arc::clone(&mapped))?;
+    let mut side = side_rows_of_document(document, std::sync::Arc::clone(&mapped))?;
     let (_, parts, rows) = table_of(document)?;
     let spans: Vec<(u64, u64)> = parts
         .iter()
@@ -52,21 +58,64 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
     // and are never pushed out of it for the table): what `MemAvailable` leaves past the file's other bytes and a margin
     let table: u64 = spans.iter().map(|(_, bytes)| bytes).sum();
     let kept = model.source().file_len().saturating_sub(table);
-    let available = crate::placement::SystemMemory::read().available();
+    let available = warm_reading(
+        crate::placement::SystemMemory::read().available(),
+        host_available,
+    );
     let limit = warm_budget(available, table, kept);
     eprintln!(
         "tenta side-rows warm={limit} table={table} kept={kept} mem_available={}",
         available.map_or_else(|| "unread".to_owned(), |bytes| bytes.to_string())
     );
     if limit > 0 {
-        let warm = mapped;
-        // a thread the system will not start leaves the table cold: its rows are read as they are asked for, nothing
-        // else
-        let _ = std::thread::Builder::new()
-            .name("side-rows-warm".to_owned())
-            .spawn(move || warm_spans(&warm, &spans, limit));
+        // **the warm-up lives exactly as long as the side rows** (the review of 015fb7128, its High): a model retired, or
+        // refused at its bind, drops them, which stops the warm-up between two windows and joins its thread, so nothing
+        // reads the model's mapping past its records. A thread the system will not start leaves the table cold: its rows
+        // are read as they are asked for, nothing else.
+        if let Some(warm) = WarmUp::start(mapped, spans, limit) {
+            side.keep_beside(Box::new(warm));
+        }
     }
     Ok(Some(side))
+}
+
+/// **A table warm-up in flight** ([`warm_spans`] on a thread of its own), owned by the side rows it warms
+/// (`NgramSideRows::keep_beside`): dropped, it sets its stop flag, which the thread reads before every window, and joins
+/// the thread, so the warm-up never outlives the model's records nor reads its mapping past them.
+pub struct WarmUp {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<u64>>,
+}
+
+impl WarmUp {
+    /// Starts warming `spans` of `bytes`, at most `limit` bytes; `None` where the system starts no thread.
+    #[must_use]
+    pub fn start(
+        bytes: std::sync::Arc<dyn PositionalRead + Send + Sync>,
+        spans: Vec<(u64, u64)>,
+        limit: u64,
+    ) -> Option<Self> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("side-rows-warm".to_owned())
+            .spawn(move || warm_spans(&*bytes, &spans, limit, &stopped))
+            .ok()?;
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for WarmUp {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            // (a warm-up that panicked has nothing to give back: its rows are read as they are asked for)
+            let _ = thread.join();
+        }
+    }
 }
 
 /// **The admitted bytes read through read-only mappings of their files** (`tenta_device::plugin::ffi::FileMapping`): a
@@ -156,6 +205,17 @@ pub const WARM_MARGIN_BYTES: u64 = 4 << 30;
 /// **The least warm-up worth its reads**: a budget below it warms nothing, and every row is read as it is asked for.
 pub const WARM_FLOOR_BYTES: u64 = 256 << 20;
 
+/// **The host reading a table warm-up is sized from**: `MemAvailable` where `/proc/meminfo` answers it, else the binary's
+/// own reading (`host_available`, the Mac's and Windows' memory calls). Nothing but the warm-up reads the second: the pool
+/// plans and every other division keep [`crate::placement::SystemMemory::read`] alone.
+#[must_use]
+pub const fn warm_reading(meminfo: Option<u64>, host_available: Option<u64>) -> Option<u64> {
+    match meminfo {
+        Some(available) => Some(available),
+        None => host_available,
+    }
+}
+
 /// **How many bytes of a `table`-byte n-gram table to warm**, front to back, where `available` is `MemAvailable` at the
 /// bind and `kept` the model file's other bytes: what the host has beside those bytes and [`WARM_MARGIN_BYTES`], at most
 /// the table; nothing where that is under [`WARM_FLOOR_BYTES`] or `MemAvailable` could not be read. The file's other
@@ -186,8 +246,14 @@ pub const WARM_READ_BYTES: usize = 8 << 20;
 /// step's critical path (Qwen4-35B-A3B on one AMD card, eight clients: 332 against 421 tokens a second in aggregate
 /// with the table evicted). Reads at most `limit` bytes ([`warm_budget`]), the spans' front; checks the files before each
 /// window it reads ([`PositionalRead::before_batch`]: a mapping's files at their admitted lengths, so a file truncated
-/// since is never touched); stops at the first check or read that fails; answers the bytes read.
-pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)], limit: u64) -> u64 {
+/// since is never touched); stops at the first check or read that fails, and before any window once `stop` is set (its
+/// [`WarmUp`] dropped with the model's records); answers the bytes read.
+pub fn warm_spans(
+    bytes: &dyn PositionalRead,
+    spans: &[(u64, u64)],
+    limit: u64,
+    stop: &std::sync::atomic::AtomicBool,
+) -> u64 {
     let mut buffer = vec![0_u8; WARM_READ_BYTES];
     let mut read = 0_u64;
     for &(offset, length) in spans {
@@ -197,7 +263,10 @@ pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)], limit: u64) 
             let Some(window) = buffer.get_mut(..take) else {
                 return read;
             };
-            if bytes.before_batch().is_err() || bytes.read_exact_at(window, offset + at).is_err() {
+            if stop.load(std::sync::atomic::Ordering::Relaxed)
+                || bytes.before_batch().is_err()
+                || bytes.read_exact_at(window, offset + at).is_err()
+            {
                 return read;
             }
             at += take as u64;
@@ -264,6 +333,45 @@ pub fn side_rows_of_document(
 
 #[cfg(test)]
 mod tests {
+    /// **The binary's own host reading sizes the table warm-up alone** (the coordinator's conditions of 2026-12-15 on the
+    /// Mac's warm-up): `/proc/meminfo` wins where it answers, the binary's reading only where it does not;
+    /// `SystemMemory::read` is the file's alone (unread on a Mac, as before); and the executor's field reaches the side
+    /// rows' builder and nothing else, so no pool plan reads it.
+    ///
+    /// **Mutation caught.** Preferring the binary's reading over `MemAvailable`, reading it in `SystemMemory::read`, or
+    /// handing the field to any other part of the executor each fail an assertion.
+    #[test]
+    fn the_binarys_host_reading_sizes_the_warm_up_alone() {
+        assert_eq!(super::warm_reading(Some(7), Some(9)), Some(7));
+        assert_eq!(super::warm_reading(None, Some(9)), Some(9));
+        assert_eq!(super::warm_reading(None, None), None);
+        let read = crate::placement::SystemMemory::read().available();
+        if std::path::Path::new("/proc/meminfo").exists() {
+            assert!(read.is_some(), "MemAvailable is read where the file is");
+        } else {
+            assert_eq!(read, None, "SystemMemory::read reads the file alone");
+        }
+        let execute = include_str!("execute.rs");
+        assert_eq!(execute.matches("options.host_available").count(), 1);
+        assert_eq!(
+            execute.matches("host_available,\n").count(),
+            1,
+            "one call hands it on"
+        );
+        assert_eq!(
+            execute
+                .matches("side_rows_of(model?, host_available)")
+                .count(),
+            1
+        );
+        for source in [include_str!("placement.rs"), include_str!("concurrent.rs")] {
+            assert!(
+                !source.contains("host_available"),
+                "no pool plan reads the warm-up's reading"
+            );
+        }
+    }
+
     use crate::execute::side_rows_offered;
     use tenta_device::plugin::groups::CapabilityPredicate;
 
@@ -285,7 +393,7 @@ mod tests {
         let chunk = super::WARM_READ_BYTES as u64;
         let spans = [(100, 2 * chunk + 7), (10 * chunk, 5)];
         assert_eq!(
-            super::warm_spans(&recorded, &spans, u64::MAX),
+            super::warm_spans(&recorded, &spans, u64::MAX, &Default::default()),
             2 * chunk + 12
         );
         let reads = recorded.0.into_inner().expect("the record");
@@ -334,9 +442,61 @@ mod tests {
         let counted = Counted(std::sync::Mutex::new(Vec::new()));
         let chunk = super::WARM_READ_BYTES as u64;
         let spans = [(0, 3 * chunk), (100 * chunk, chunk)];
-        assert_eq!(super::warm_spans(&counted, &spans, chunk + 9), chunk + 9);
+        assert_eq!(
+            super::warm_spans(&counted, &spans, chunk + 9, &Default::default()),
+            chunk + 9
+        );
         let reads = counted.0.into_inner().expect("the record");
         assert_eq!(reads, vec![(0, chunk as usize), (chunk, 9)]);
+    }
+
+    /// **A model retired while its warm-up runs stops the warm-up and joins its thread before its records go** (the
+    /// review of 015fb7128, its High): a warm-up over a slow reader of a long table, dropped with the side rows that keep
+    /// it (`NgramSideRows::keep_beside`), reads no window after the drop answers, and the thread's hold of the mapping
+    /// is given back by then (the reader's last strong reference is the test's).
+    ///
+    /// **Mutation caught.** The stop flag not read between windows (the drop waits out the whole table: the test's
+    /// deadline fails); the thread detached instead of joined (a read after the drop, and the mapping still held).
+    #[test]
+    fn a_retired_models_warm_up_stops_and_joins_before_its_records_go() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Slow(AtomicUsize);
+        impl tenta_ngram::PositionalRead for Slow {
+            fn read_exact_at(&self, _into: &mut [u8], _at: u64) -> std::io::Result<()> {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let slow = std::sync::Arc::new(Slow(AtomicUsize::new(0)));
+        // a terabyte of table: hours of windows at 2 ms each
+        let spans = vec![(0, 1_u64 << 40)];
+        let warm = super::WarmUp::start(std::sync::Arc::clone(&slow) as _, spans, u64::MAX)
+            .expect("a thread");
+        while slow.0.load(Ordering::SeqCst) < 3 {
+            std::thread::yield_now();
+        }
+        let dropped = std::time::Instant::now();
+        let held = std::sync::Mutex::new(Some(warm));
+        // the side rows that keep it go, and with them the warm-up
+        drop(held.lock().expect("the guard").take());
+        assert!(
+            dropped.elapsed() < std::time::Duration::from_secs(5),
+            "the drop waited {:?}: the warm-up was not stopped",
+            dropped.elapsed()
+        );
+        let at_drop = slow.0.load(Ordering::SeqCst);
+        assert_eq!(
+            std::sync::Arc::strong_count(&slow),
+            1,
+            "the warm-up's thread still holds the mapping"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            slow.0.load(Ordering::SeqCst),
+            at_drop,
+            "a window was read after the warm-up was dropped"
+        );
     }
 
     /// **A model whose device does not declare `step-side-rows` gets no payload** (ABI 78): no predicate, no bound
@@ -345,11 +505,11 @@ mod tests {
     fn no_payload_without_the_predicate() {
         let every = u64::MAX;
         let without = every & !(1_u64 << CapabilityPredicate::StepSideRows.bit());
-        assert!(side_rows_offered(without, true, None).is_none());
-        assert!(side_rows_offered(0, true, None).is_none());
-        assert!(side_rows_offered(every, false, None).is_none());
+        assert!(side_rows_offered(without, true, None, None).is_none());
+        assert!(side_rows_offered(0, true, None, None).is_none());
+        assert!(side_rows_offered(every, false, None, None).is_none());
         // the predicate beside a bound model the executor was handed none of: nothing to read
-        assert!(side_rows_offered(every, true, None).is_none());
+        assert!(side_rows_offered(every, true, None, None).is_none());
     }
 
     /// **A model whose step reads no side rows gets none, whatever the device declares**: a dense Llama file beside
@@ -358,7 +518,7 @@ mod tests {
     #[test]
     fn no_payload_for_a_model_that_reads_none() {
         let (path, model) = crate::model::tests::tiny_model("no-side-rows");
-        assert!(side_rows_offered(u64::MAX, true, Some(&model)).is_none());
+        assert!(side_rows_offered(u64::MAX, true, Some(&model), None).is_none());
         drop(model);
         let _ = std::fs::remove_file(path);
     }
@@ -532,7 +692,7 @@ mod tests {
             let mapped_after =
                 super::MappedBytes::of(AdmittedBytes::Release(files.try_clone().expect("a clone")));
             assert_eq!(
-                super::warm_spans(&mapped_after, &[(0, length)], u64::MAX),
+                super::warm_spans(&mapped_after, &[(0, length)], u64::MAX, &Default::default()),
                 0,
                 "the warm-up reads nothing of a changed release"
             );

@@ -9568,6 +9568,7 @@ impl PluginSession {
             model_binding: Some(binding),
             prefix_store_budget,
             observer,
+            host_available: crate::backend::system_memory_or_os().available(),
         }) {
             Ok(executor) => executor,
             Err(error) => {

@@ -113,7 +113,7 @@ fn bytes(row: &[f32]) -> Vec<u8> {
 #[ignore = "a GPU process: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
 fn a_stream_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
     let Some(()) = with_sealed_qwen4((POSITIONS, SEATS, 0), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let text = tokens(80_211, PREFIX + CUT_CHUNK + 1, vocabulary as u64);

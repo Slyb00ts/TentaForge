@@ -281,6 +281,7 @@ fn executor_options(
         model_binding: None,
         prefix_store_budget: None,
         observer: None,
+        host_available: None,
     }
 }
 

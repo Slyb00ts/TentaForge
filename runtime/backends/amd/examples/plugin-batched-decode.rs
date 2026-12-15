@@ -512,6 +512,7 @@ fn main() -> std::process::ExitCode {
             model_binding: Some(binding),
             prefix_store_budget: None,
             observer: None,
+            host_available: None,
         };
         let mut executor = AdapterModelStepExecutor::new(options)
             .map_err(|error| format!("executor: {:?}", error.refusal()))?;

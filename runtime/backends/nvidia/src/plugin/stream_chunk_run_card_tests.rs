@@ -323,7 +323,7 @@ fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
     let split: usize = a.iter().sum();
     let Some((snapshots, states, prompt_rows, decode_rows, vocabulary)) =
         with_sealed_qwen4((POSITIONS, SEATS, 0), |served, model, vocabulary| {
-            let mut side = tenta_serving::side_rows::side_rows_of(model)
+            let mut side = tenta_serving::side_rows::side_rows_of(model, None)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
             let text = tokens(90_210, prompt + STEPS, vocabulary as u64);
@@ -523,7 +523,7 @@ fn a_replayed_stream_decode_step_answers_the_plain_steps_bits() {
     let Some((rows, figures, eager)) = with_sealed_qwen4(
         (4_096, seats as u64, 0),
         |served, model, vocabulary| {
-            let mut side = tenta_serving::side_rows::side_rows_of(model)
+            let mut side = tenta_serving::side_rows::side_rows_of(model, None)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
             let text = tokens(31_337, prompt + GRAPH_STEPS, vocabulary as u64);
@@ -659,7 +659,7 @@ fn stream_decode_graph_launch_timing() {
     const SEATS: usize = 2;
     let prompt: usize = PROMPT.iter().sum();
     with_sealed_qwen4((4_096, SEATS as u64, 0), |served, model, vocabulary| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         let text = tokens(4_242, prompt + 16, vocabulary as u64);
@@ -791,7 +791,7 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
     let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
     let Some(()) =
         with_sealed_qwen4((4_096, seats as u64, 0), |served, model, vocabulary| {
-            let mut side = tenta_serving::side_rows::side_rows_of(model)
+            let mut side = tenta_serving::side_rows::side_rows_of(model, None)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
             let text = tokens(77_001, prompt + VERIFY_RUN + 1, vocabulary as u64);

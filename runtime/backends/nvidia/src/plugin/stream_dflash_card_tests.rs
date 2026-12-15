@@ -169,7 +169,7 @@ fn a_stream_draft_is_its_seats_own_alone_batched_after_a_chunk_run_and_a_graph()
     const DECODED: usize = 3;
     let Some((alone, batched, chained)) =
         with_sealed_qwen4((4_096, 3, 0), |served, model, vocabulary| {
-            let mut side = tenta_serving::side_rows::side_rows_of(model)
+            let mut side = tenta_serving::side_rows::side_rows_of(model, None)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
             let text = tokens(41_003, prompt + DECODED + 1, vocabulary as u64);
@@ -335,7 +335,7 @@ fn the_stream_drafter_accepts_the_greedy_dumps_as_the_reference_does() {
         return;
     }
     let Some(results) = with_sealed_qwen4((4_096, dumps.len() as u64, 0), |served, model, _| {
-        let mut side = tenta_serving::side_rows::side_rows_of(model)
+        let mut side = tenta_serving::side_rows::side_rows_of(model, None)
             .expect("the side rows")
             .expect("a qwen4exp model reads side rows");
         served

@@ -136,35 +136,78 @@ impl StreamSideRows {
                 keys.len()
             )));
         }
+        // **each key's row, found once** (`StepSideRows::row_of`'s first match, by one map of the payload's keys): a
+        // pass's rows looked up one search a row cost 3 ms a 4,096-row pass on the serving loop
+        let mut first_of: std::collections::HashMap<SideRowKey, usize> =
+            std::collections::HashMap::with_capacity(staged.keys().len());
+        for (index, key) in staged.keys().iter().enumerate() {
+            first_of.entry(*key).or_insert(index);
+        }
         let rows = keys
             .iter()
             .map(|key| {
                 key.map(|key| {
-                    staged.row_of(key).ok_or_else(|| {
-                        refused(format!(
-                            "no side rows staged for seat {}, token {}, position {}",
-                            key.slot, key.token, key.position
-                        ))
-                    })
+                    first_of
+                        .get(&key)
+                        .and_then(|index| staged.row(*index))
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "no side rows staged for seat {}, token {}, position {}",
+                                key.slot, key.token, key.position
+                            ))
+                        })
                 })
                 .transpose()
             })
             .collect::<AppleResult<Vec<Option<&[u8]>>>>()?;
-        for (bytes, out) in rows.into_iter().zip(into.chunks_exact_mut(values)) {
-            let Some(bytes) = bytes else {
-                continue;
-            };
-            for (part, head) in bytes
-                .chunks_exact(self.row_bytes)
-                .zip(out.chunks_exact_mut(self.width))
-            {
-                self.encoding
-                    .decode(part, head)
-                    .map_err(|error| refused(format!("a side row: {error}")))?;
+        // **the rows decoded over the host's cores** (each row by the shared definition, so the values are the one
+        // thread's bits): one thread took 8 ms a 4,096-row pass of the MLX affine table before the pass was encoded
+        let (row_bytes, width, encoding) = (self.row_bytes, self.width, self.encoding);
+        let decode_rows = |rows: &[Option<&[u8]>], into: &mut [f32]| -> AppleResult<()> {
+            for (bytes, out) in rows.iter().zip(into.chunks_exact_mut(values)) {
+                let Some(bytes) = bytes else {
+                    continue;
+                };
+                for (part, head) in bytes
+                    .chunks_exact(row_bytes)
+                    .zip(out.chunks_exact_mut(width))
+                {
+                    encoding
+                        .decode(part, head)
+                        .map_err(|error| refused(format!("a side row: {error}")))?;
+                }
             }
+            Ok(())
+        };
+        let lanes = host_lanes(rows.len(), SIDE_ROWS_A_LANE);
+        if lanes <= 1 {
+            return decode_rows(&rows, into);
         }
-        Ok(())
+        let per = rows.len().div_ceil(lanes);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = rows
+                .chunks(per)
+                .zip(into.chunks_mut(per * values))
+                .map(|(rows, into)| scope.spawn(move || decode_rows(rows, into)))
+                .collect();
+            workers.into_iter().try_for_each(|worker| {
+                worker.join().unwrap_or_else(|_| {
+                    Err(refused("a side rows' decode thread panicked".to_owned()))
+                })
+            })
+        })
     }
+}
+
+/// **The fewest rows a host thread of a pass's side-row decode takes**: below it the rows are decoded on the caller's
+/// thread (a decode step's few rows, where a thread's start would outweigh its share).
+const SIDE_ROWS_A_LANE: usize = 256;
+
+/// **The host threads a pass's per-row work of `items` takes**: one per `floor` items, at most the host's cores and
+/// eight, at least one.
+pub(crate) fn host_lanes(items: usize, floor: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    (items / floor.max(1)).clamp(1, cores.clamp(1, 8))
 }
 
 #[cfg(test)]
@@ -249,5 +292,52 @@ mod tests {
         assert!(side.decode(&[key(0, 1, 0)], &mut [0.0; 3]).is_err());
         assert!(StreamSideRows::new(RowEncoding::Q4_0, 1, 30).is_err());
         assert!(StreamSideRows::new(RowEncoding::F32, 0, 4).is_err());
+    }
+
+    /// **Mutation caught.** A lane that decodes another lane's rows, a key found at its last match, or a row skipped
+    /// past a lane's end each break the comparison with each row's own decode.
+    #[test]
+    fn a_long_pass_decoded_over_threads_is_each_rows_own_decode() {
+        let rows = 1_500_usize;
+        let mut side = StreamSideRows::new(RowEncoding::Q4_0, 2, 32).expect("a table");
+        let values = side.values();
+        // every row's two blocks differ: a scale and codes of their own
+        let block = |row: usize, head: usize| -> Vec<u8> {
+            let scale = 0x3000_u16 + ((row * 7 + head * 3) % 1_024) as u16;
+            q4_0_block(
+                scale,
+                std::array::from_fn(|j| ((row + head * 5 + j) % 16) as u8),
+            )
+        };
+        let staged_keys: Vec<SideRowKey> = (0..rows)
+            .map(|row| key(1, row as u32 % 97, row as u64))
+            .collect();
+        let mut bytes = Vec::new();
+        for row in 0..rows {
+            bytes.extend(block(row, 0));
+            bytes.extend(block(row, 1));
+        }
+        side.stage(
+            StepSideRows::new(staged_keys.clone(), 2, 18, bytes.clone()).expect("a payload"),
+        )
+        .expect("staged");
+        // the pass names the rows out of the payload's order
+        let order: Vec<usize> = (0..rows).map(|at| (at * 389) % rows).collect();
+        let keys: Vec<SideRowKey> = order.iter().map(|row| staged_keys[*row]).collect();
+        let mut into = vec![f32::NAN; rows * values];
+        side.decode(&keys, &mut into).expect("decoded");
+        for (at, row) in order.iter().enumerate() {
+            let mut own = vec![0.0_f32; values];
+            for head in 0..2 {
+                RowEncoding::Q4_0
+                    .decode(&block(*row, head), &mut own[head * 32..(head + 1) * 32])
+                    .expect("a row");
+            }
+            let got = &into[at * values..(at + 1) * values];
+            assert!(
+                own.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "row {row} at {at}"
+            );
+        }
     }
 }

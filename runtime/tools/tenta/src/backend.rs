@@ -6757,7 +6757,8 @@ pub(crate) mod drafter_sizing_tests {
     /// Apple GPU (the cache pair and the prompt pass), never the CPU backend.
     /// **Only the readings that move no pool read the OS where `/proc` is absent** (Windows 4090: the pool plan regressed from
     /// 980 to 68 MB when the host tier was fed from the OS). A source census: `system_memory_or_os` is called once in the
-    /// drafter plan and, in `main.rs`, only by the graph road, the cut of the optional stores' defaults and the prefix cache's
+    /// drafter plan, once for the side rows' table warm-up alone (the executor's `host_available`, 2026-12-15) and, in
+    /// `main.rs`, only by the graph road, the cut of the optional stores' defaults and the prefix cache's
     /// memory tier's default (a host store's size, cut under `--ram` with the others), never by a pool division; a load's
     /// peak reads it through `host_available_for_a_load`, which cuts nothing.
     ///
@@ -6766,7 +6767,14 @@ pub(crate) mod drafter_sizing_tests {
     fn only_the_readings_that_move_no_pool_read_the_os_memory_where_proc_is_absent() {
         let session = include_str!("plugin_session.rs");
         let main = include_str!("main.rs");
-        assert_eq!(session.matches("system_memory_or_os()").count(), 1);
+        assert_eq!(session.matches("system_memory_or_os()").count(), 2);
+        // the second: the side rows' table warm-up alone (`AdapterModelStepExecutorOptions::host_available`)
+        assert_eq!(
+            session
+                .matches("host_available: crate::backend::system_memory_or_os().available(),")
+                .count(),
+            1
+        );
         let body = |name: &str| {
             main.split_once(&format!("\nfn {name}("))
                 .expect("the function")
