@@ -60,7 +60,7 @@ pub const QSA_INDEX_PREP_GROUP_SEGMENT: u32 = 2_688;
 pub const QSA_INDEX_SCORES_THREADS: u16 = 256;
 pub const QSA_INDEX_SCORES_GROUP_SEGMENT: u32 = 0;
 pub const QSA_INDEX_SELECT_THREADS: u16 = 1_024;
-pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 384;
+pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
 /// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
 pub const QSA_SELECT_MOST_BLOCKS: u32 = 32_768;
 /// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two

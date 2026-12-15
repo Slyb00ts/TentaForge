@@ -20,7 +20,7 @@
 //! across the eight waves is `recurrence::attention_wide_fold`'s, a wave a row.
 //!
 //! **Slices, as the wide attention cuts them** (TF-P02-095 S12). The hybrid engine cuts a head into
-//! slices from a reach of `8 192` on (`ATTENTION_WALK`). A workgroup is then a run of rows, a query
+//! slices by the row's reach (`schedule::wide_row_slices`). A workgroup is then a run of rows, a query
 //! head and a slice: the host cuts runs so that every row of one has the same slice count and the
 //! same positions to a slice, so slice `s` is `[s · per, (s + 1) · per)` for all of them and each
 //! row stops at its own reach inside it — exactly the positions, in exactly the waves and order,

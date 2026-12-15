@@ -67,8 +67,13 @@ const SCORE_KEY: usize = 64;
 /// Threads of `qsa_index_select`: one mask word (32 blocks) a thread, so a row selects among at most 32,768 blocks.
 pub const SELECT_THREADS: usize = 1024;
 pub const SELECT_MOST_BLOCKS: usize = SELECT_THREADS * 32;
-/// Local memory of `qsa_index_select`: two banks of the waves' counts, then the waves' tie counts.
-pub const SELECT_GROUP_SEGMENT: usize = 3 * (SELECT_THREADS / 32) * 4;
+/// Local memory of `qsa_index_select`: two banks of the waves' counts, the waves' tie counts, then the threshold's two
+/// banks of sixteen counts a wave.
+pub const SELECT_GROUP_SEGMENT: usize = RADIX_BANKS + 2 * RADIX_BANK_BYTES;
+/// Where the threshold's two banks of counts begin: past the count banks (`0`, `128`) and the ties' row (`256`).
+const RADIX_BANKS: usize = 3 * (SELECT_THREADS / 32) * 4;
+/// A bank of the threshold's counts: sixteen a wave.
+const RADIX_BANK_BYTES: usize = (SELECT_THREADS / 32) * 16 * 4;
 /// Complete blocks a row selects at most.
 pub const BUDGET_BLOCKS: usize = 512;
 
@@ -600,6 +605,78 @@ fn ordered_key(out: &mut Source, value: u32, valid: &str) {
     out.line(&format!("v_cndmask_b32_e64 v{value}, 0, v9, {valid}"));
 }
 
+/// **The threshold's rounds at a digit of `bits` bits** (`s20` from zero, the keys `v[64:95]`, `s28` a thread): `s42`
+/// the digit's shift, from the top; `s44` its bank (two, by the shift's lowest set bit, so a bank is never written
+/// while another wave reads it); lane `d` of `v5` this wave's count at or above candidate `d`, its lanes `0..2^bits`
+/// stored at the wave's row and summed over the waves in wave order; the largest digit whose count holds the budget
+/// joins `s20` (digit zero always does: the prefix's own count).
+fn threshold_rounds(out: &mut Source, bits: u32) {
+    let candidates = 1_u32 << bits;
+    out.line(&format!("s_mov_b32 s42, {}", 32 - bits));
+    out.label(&format!(".Ldigit{bits}"));
+    out.line(&format!("s_and_b32 s44, s42, {bits}"));
+    out.line(&format!(
+        "s_lshl_b32 s44, s44, {}",
+        11 - bits.trailing_zeros()
+    ));
+    out.line(&format!("s_add_u32 s44, s44, {RADIX_BANKS}"));
+    out.line("v_mov_b32 v5, 0");
+    for digit in 1..candidates {
+        out.line(&format!("s_lshl_b32 s21, {digit}, s42"));
+        out.line("s_or_b32 s21, s20, s21");
+        out.line("s_mov_b32 s40, 0");
+        for key in 0..32 {
+            out.line(&format!("s_cmp_le_u32 s28, {key}"));
+            out.line(&format!("s_cbranch_scc1 .Lcount{bits}_{digit}"));
+            out.line(&format!("v_cmp_ge_u32 vcc_lo, v{}, s21", 64 + key));
+            out.line("s_bcnt1_i32_b32 s41, vcc_lo");
+            out.line("s_add_u32 s40, s40, s41");
+        }
+        out.label(&format!(".Lcount{bits}_{digit}"));
+        out.line(&format!("v_writelane_b32 v5, s40, {digit}"));
+    }
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {}, v55", candidates * 4));
+    out.line("s_and_saveexec_b32 s30, vcc_lo");
+    out.line("v_add3_u32 v53, v54, v55, s44");
+    out.line("ds_store_b32 v53, v5");
+    out.line("s_mov_b32 exec_lo, s30");
+    barrier(out);
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {}, v55", candidates * 4));
+    out.line("s_and_saveexec_b32 s30, vcc_lo");
+    out.line("v_add_u32 v53, s44, v55");
+    for wave in 0..SELECT_THREADS / 32 {
+        out.line(&format!(
+            "ds_load_b32 v{}, v53 offset:{}",
+            8 + wave,
+            wave * 64
+        ));
+    }
+    out.line("s_wait_dscnt 0x0");
+    for step in [16, 8, 4, 2, 1] {
+        for word in 0..step {
+            out.line(&format!(
+                "v_add_u32 v{0}, v{0}, v{1}",
+                8 + word,
+                8 + word + step
+            ));
+        }
+    }
+    out.line("s_mov_b32 exec_lo, s30");
+    out.line(&format!("v_cmp_le_u32 vcc_lo, {BUDGET_BLOCKS}, v8"));
+    out.line(&format!(
+        "s_and_b32 vcc_lo, vcc_lo, 0x{:x}",
+        ((1_u64 << candidates) - 2) as u32
+    ));
+    out.line("s_or_b32 vcc_lo, vcc_lo, 1");
+    out.line("s_clz_i32_u32 s46, vcc_lo");
+    out.line("s_sub_u32 s46, 31, s46");
+    out.line("s_lshl_b32 s46, s46, s42");
+    out.line("s_or_b32 s20, s20, s46");
+    out.line(&format!("s_sub_u32 s42, s42, {bits}"));
+    out.line("s_cmp_lt_i32 s42, 0");
+    out.line(&format!("s_cbranch_scc0 .Ldigit{bits}"));
+}
+
 /// **`qsa_index_select`**: each row's mask of the blocks it attends.
 ///
 /// Kernarg block: `0x00` the scores (`f32`, row 0 the dispatch's), `0x08` the masks out (`u32`, `words` a row), `0x10`
@@ -692,9 +769,23 @@ pub fn index_select() -> String {
         ordered_key(&mut out, 64 + key, "s31");
     }
     out.label(".Lordered");
-    out.comment("s20 the threshold: the largest T with at least 512 keys at or above it, bit by bit from the top");
-    out.comment("s42 the bit, s43 its mask, s44 its count bank (two banks, so a count is never overwritten while read)");
+    out.comment(
+        "s20 the threshold: the largest T with at least 512 keys at or above it, found from the top a digit a round: a \
+         round counts the keys at or above each candidate of its digit, every wave its counts into a bank, and takes \
+         the largest digit whose count holds the budget (integers: the same T at any digit's width). The width is the \
+         row's own: four bits where a thread holds at most two keys (8K: 19.8 against 26.2 us bit by bit), two at \
+         most sixteen (32K: 23.5 against 28.2), one past that (128K, whose count reads the banks four words a load)",
+    );
+    out.comment("v54 this wave's row of sixteen counts in a bank, v55 this lane's count in every wave's row");
     out.line("s_mov_b32 s20, 0");
+    out.line("v_lshlrev_b32 v54, 4, v2");
+    out.line("v_and_b32 v55, 31, v0");
+    out.line("v_lshlrev_b32 v55, 2, v55");
+    out.line("s_cmp_le_u32 s28, 2");
+    out.line("s_cbranch_scc1 .Lwidth4");
+    out.line("s_cmp_le_u32 s28, 16");
+    out.line("s_cbranch_scc1 .Lwidth2");
+    out.comment("one bit a round, each round's count through the two count banks (s44 0 or 128)");
     out.line("s_mov_b32 s42, 31");
     out.label(".Lbit");
     out.line("s_lshl_b32 s43, 1, s42");
@@ -707,6 +798,13 @@ pub fn index_select() -> String {
     out.line("s_sub_u32 s42, s42, 1");
     out.line("s_cmp_lt_i32 s42, 0");
     out.line("s_cbranch_scc0 .Lbit");
+    out.line("s_branch .Lthreshold");
+    out.label(".Lwidth2");
+    threshold_rounds(&mut out, 2);
+    out.line("s_branch .Lthreshold");
+    out.label(".Lwidth4");
+    threshold_rounds(&mut out, 4);
+    out.label(".Lthreshold");
     out.comment("s23 the keys above T, s24 the ties at T still taken");
     out.line("s_add_u32 s21, s20, 1");
     out.line("s_mov_b32 s44, 128");

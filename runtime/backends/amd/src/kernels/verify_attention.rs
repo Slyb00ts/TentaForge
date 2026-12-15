@@ -85,24 +85,28 @@ pub struct VerifyAttentionBench {
     slice_pairs: MemoryBuffer,
     slice_counters: MemoryBuffer,
     rows: usize,
+    /// Positions a slice walks where a sweep sets it; `None` cuts as the engine cuts
+    /// ([`super::schedule::wide_row_slices`]).
+    pub walk: Option<usize>,
 }
 
 /// The slices the bench's sliced rows may hold at most, the engine's `MAX_ATTENTION_SLICES`.
 const WIDE_SLICES_MOST: usize = 32;
-/// Positions one slice of a sliced head walks before the head takes another, the engine's
-/// `ATTENTION_WALK`.
-const WIDE_WALK: usize = 4_096;
 /// A row's region of each slice buffer.
 const SLICE_ROW_BYTES: usize = WIDE_SLICES_MOST * WIDE_HEADS * WIDE_HEAD * 4;
 const SLICE_PAIR_BYTES: usize = WIDE_SLICES_MOST * WIDE_HEADS * 2 * 4;
 const SLICE_COUNTER_BYTES: usize = WIDE_HEADS * 4;
 
 /// **How the hybrid engine cuts a row's head** (`ScheduleEngine::slices_for` and `write_fold`'s
-/// positions to a slice): a slice per `WIDE_WALK` positions of the row's reach, at most
-/// `WIDE_SLICES_MOST`, and the positions to a slice rounded to eight. One slice under `WIDE_WALK`.
-fn wide_slicing(position: usize) -> (usize, usize) {
+/// positions to a slice): [`super::schedule::wide_row_slices`] of the row's reach, or a slice per
+/// `walk` positions of it where a sweep names one, at most `WIDE_SLICES_MOST`, and the positions
+/// to a slice rounded to eight.
+fn wide_slicing(position: usize, walk: Option<usize>) -> (usize, usize) {
     let reach = position + 1;
-    let slices = (reach / WIDE_WALK).clamp(1, WIDE_SLICES_MOST);
+    let slices = walk.map_or_else(
+        || super::schedule::wide_row_slices(reach),
+        |walk| (reach / walk).clamp(1, WIDE_SLICES_MOST),
+    );
     (slices, reach.div_ceil(slices).next_multiple_of(8))
 }
 
@@ -158,6 +162,7 @@ impl VerifyAttentionBench {
             slice_pairs: runner.allocate_device((rows * SLICE_PAIR_BYTES) as u64)?,
             slice_counters: runner.allocate_device((rows * SLICE_COUNTER_BYTES) as u64)?,
             rows,
+            walk: None,
             runner,
         };
         Ok(bench)
@@ -364,7 +369,7 @@ impl VerifyAttentionBench {
         let reach = stream.position as usize + 1;
         let scale = 1.0 / (WIDE_HEAD as f32).sqrt();
         let (slices, per) = if sliced {
-            wide_slicing(stream.position as usize)
+            wide_slicing(stream.position as usize, self.walk)
         } else {
             (1, reach.next_multiple_of(8))
         };
@@ -459,7 +464,7 @@ impl VerifyAttentionBench {
             set(7, u64::from(stream.position.wrapping_sub(first.position)));
             let cut = |stream: BatchStream| {
                 if sliced {
-                    let (slices, per) = wide_slicing(stream.position as usize);
+                    let (slices, per) = wide_slicing(stream.position as usize, self.walk);
                     (slices as u64, per as u64)
                 } else {
                     (1, (stream.position as u64 + 1).next_multiple_of(8))
@@ -508,7 +513,7 @@ impl VerifyAttentionBench {
                     WIDE_HEADS,
                     |position: usize| {
                         if sliced {
-                            wide_slicing(position)
+                            wide_slicing(position, self.walk)
                         } else {
                             (1, (position + 1).next_multiple_of(8))
                         }
@@ -771,7 +776,7 @@ mod tests {
         let mut bench = VerifyAttentionBench::open(1, 33_024, 1, LAYERS).expect("the card opens");
         bench.fill(17).expect("the bench fills");
         for first in [8_191_usize, 32_767] {
-            let (slices, per) = wide_slicing(first);
+            let (slices, per) = wide_slicing(first, bench.walk);
             bench.wide_single_layers_timed(first, LAYERS).expect("warm");
             let mut best = u128::MAX;
             for _ in 0..5 {
@@ -785,6 +790,60 @@ mod tests {
                 first + 1,
                 best as f64 / 1e3 / LAYERS as f64
             );
+        }
+    }
+
+    /// **The 27B's decode attention priced by the positions a slice walks** (diagnostic, not a gate
+    /// result): one decode row, then eight rows of eight seats folded into one dispatch, at 2K, 8K,
+    /// 32K and 128K, over eight layers. caches (two at 128K) so no layer is read from the last one.s cache
+    /// lines, at walks of 4,096 down to 256 positions (at most 32 slices a head), then the engine's own cut.
+    #[test]
+    #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+    fn wide_decode_rows_priced_by_their_walk() {
+        for (positions, layers) in [(33_024_usize, 8_usize), (131_328, 2)] {
+            let mut bench =
+                VerifyAttentionBench::open(8, positions, 8, layers).expect("the card opens");
+            bench.fill(19).expect("the bench fills");
+            let reaches: &[usize] = if positions > 40_000 {
+                &[131_071]
+            } else {
+                &[2_047, 8_191, 32_767]
+            };
+            for &first in reaches {
+                for walk in [
+                    Some(4_096_usize),
+                    Some(2_048),
+                    Some(1_024),
+                    Some(512),
+                    Some(256),
+                    None,
+                ] {
+                    bench.walk = walk;
+                    let (slices, _) = wide_slicing(first, walk);
+                    bench.wide_single_layers_timed(first, layers).expect("warm");
+                    let mut one = u128::MAX;
+                    for _ in 0..5 {
+                        let elapsed = bench
+                            .wide_single_layers_timed(first, layers)
+                            .expect("the row runs");
+                        one = one.min(elapsed.as_nanos());
+                    }
+                    let firsts: Vec<usize> = (0..8).map(|seat| first - seat).collect();
+                    let mut eight = u128::MAX;
+                    for _ in 0..5 {
+                        let (_, elapsed) = bench
+                            .wide_pass_sliced(&firsts, 1, layers)
+                            .expect("the rows run");
+                        eight = eight.min(elapsed.as_nanos());
+                    }
+                    println!(
+                        "wide_walk positions={} walk={walk:?} slices={slices} one_us={:.2} eight_us={:.2}",
+                        first + 1,
+                        one as f64 / 1e3 / layers as f64,
+                        eight as f64 / 1e3 / layers as f64
+                    );
+                }
+            }
         }
     }
 

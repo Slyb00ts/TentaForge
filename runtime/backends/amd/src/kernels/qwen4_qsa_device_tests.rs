@@ -599,8 +599,8 @@ fn qwen4_the_selection_answers_the_host_bit_for_bit() {
 }
 
 /// **One decode row's index path timed** (a diagnostic, never a gate): the prep's two dispatches (queries and closing
-/// block, then the ring) at 2,047 and 8,191 positions, and past the dense length the scores over the row's 2,048 blocks
-/// and the selection of its 512, at 8,191. Ten of each (the model's full-attention layers) in one submission, best of
+/// block, then the ring) at 2,047, 8,191, 32,767 and 131,071 positions, and past the dense length the scores over the
+/// row's blocks and the selection of its 512. Ten of each (the model's full-attention layers) in one submission, best of
 /// five; prints a dispatch's microseconds.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
@@ -617,7 +617,7 @@ fn qwen4_decode_index_path_timed() {
         best * 1e6
     };
     let key = WHOLE;
-    for positions in [2_048_usize, 8_192] {
+    for positions in [2_048_usize, 8_192, 32_768, 131_072] {
         let first = positions - 1;
         let iq: Vec<f32> = (0..QUERY).map(|i| value(21, i)).collect();
         let ik: Vec<f32> = (0..WIDTH).map(|i| value(22, i)).collect();

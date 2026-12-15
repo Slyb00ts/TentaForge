@@ -623,9 +623,17 @@
         v_cndmask_b32 v9, v9, 0, vcc_lo
         v_cndmask_b32_e64 v95, 0, v9, s31
 .Lordered:
-        // s20 the threshold: the largest T with at least 512 keys at or above it, bit by bit from the top
-        // s42 the bit, s43 its mask, s44 its count bank (two banks, so a count is never overwritten while read)
+        // s20 the threshold: the largest T with at least 512 keys at or above it, found from the top a digit a round: a round counts the keys at or above each candidate of its digit, every wave its counts into a bank, and takes the largest digit whose count holds the budget (integers: the same T at any digit's width). The width is the row's own: four bits where a thread holds at most two keys (8K: 19.8 against 26.2 us bit by bit), two at most sixteen (32K: 23.5 against 28.2), one past that (128K, whose count reads the banks four words a load)
+        // v54 this wave's row of sixteen counts in a bank, v55 this lane's count in every wave's row
         s_mov_b32 s20, 0
+        v_lshlrev_b32 v54, 4, v2
+        v_and_b32 v55, 31, v0
+        v_lshlrev_b32 v55, 2, v55
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lwidth4
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lwidth2
+        // one bit a round, each round's count through the two count banks (s44 0 or 128)
         s_mov_b32 s42, 31
 .Lbit:
         s_lshl_b32 s43, 1, s42
@@ -847,6 +855,3165 @@
         s_sub_u32 s42, s42, 1
         s_cmp_lt_i32 s42, 0
         s_cbranch_scc0 .Lbit
+        s_branch .Lthreshold
+.Lwidth2:
+        s_mov_b32 s42, 30
+.Ldigit2:
+        s_and_b32 s44, s42, 2
+        s_lshl_b32 s44, s44, 10
+        s_add_u32 s44, s44, 384
+        v_mov_b32 v5, 0
+        s_lshl_b32 s21, 1, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount2_1
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount2_1:
+        v_writelane_b32 v5, s40, 1
+        s_lshl_b32 s21, 2, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount2_2
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount2_2:
+        v_writelane_b32 v5, s40, 2
+        s_lshl_b32 s21, 3, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount2_3
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount2_3:
+        v_writelane_b32 v5, s40, 3
+        v_cmp_gt_u32 vcc_lo, 16, v55
+        s_and_saveexec_b32 s30, vcc_lo
+        v_add3_u32 v53, v54, v55, s44
+        ds_store_b32 v53, v5
+        s_mov_b32 exec_lo, s30
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait 0xffff
+        v_cmp_gt_u32 vcc_lo, 16, v55
+        s_and_saveexec_b32 s30, vcc_lo
+        v_add_u32 v53, s44, v55
+        ds_load_b32 v8, v53 offset:0
+        ds_load_b32 v9, v53 offset:64
+        ds_load_b32 v10, v53 offset:128
+        ds_load_b32 v11, v53 offset:192
+        ds_load_b32 v12, v53 offset:256
+        ds_load_b32 v13, v53 offset:320
+        ds_load_b32 v14, v53 offset:384
+        ds_load_b32 v15, v53 offset:448
+        ds_load_b32 v16, v53 offset:512
+        ds_load_b32 v17, v53 offset:576
+        ds_load_b32 v18, v53 offset:640
+        ds_load_b32 v19, v53 offset:704
+        ds_load_b32 v20, v53 offset:768
+        ds_load_b32 v21, v53 offset:832
+        ds_load_b32 v22, v53 offset:896
+        ds_load_b32 v23, v53 offset:960
+        ds_load_b32 v24, v53 offset:1024
+        ds_load_b32 v25, v53 offset:1088
+        ds_load_b32 v26, v53 offset:1152
+        ds_load_b32 v27, v53 offset:1216
+        ds_load_b32 v28, v53 offset:1280
+        ds_load_b32 v29, v53 offset:1344
+        ds_load_b32 v30, v53 offset:1408
+        ds_load_b32 v31, v53 offset:1472
+        ds_load_b32 v32, v53 offset:1536
+        ds_load_b32 v33, v53 offset:1600
+        ds_load_b32 v34, v53 offset:1664
+        ds_load_b32 v35, v53 offset:1728
+        ds_load_b32 v36, v53 offset:1792
+        ds_load_b32 v37, v53 offset:1856
+        ds_load_b32 v38, v53 offset:1920
+        ds_load_b32 v39, v53 offset:1984
+        s_wait_dscnt 0x0
+        v_add_u32 v8, v8, v24
+        v_add_u32 v9, v9, v25
+        v_add_u32 v10, v10, v26
+        v_add_u32 v11, v11, v27
+        v_add_u32 v12, v12, v28
+        v_add_u32 v13, v13, v29
+        v_add_u32 v14, v14, v30
+        v_add_u32 v15, v15, v31
+        v_add_u32 v16, v16, v32
+        v_add_u32 v17, v17, v33
+        v_add_u32 v18, v18, v34
+        v_add_u32 v19, v19, v35
+        v_add_u32 v20, v20, v36
+        v_add_u32 v21, v21, v37
+        v_add_u32 v22, v22, v38
+        v_add_u32 v23, v23, v39
+        v_add_u32 v8, v8, v16
+        v_add_u32 v9, v9, v17
+        v_add_u32 v10, v10, v18
+        v_add_u32 v11, v11, v19
+        v_add_u32 v12, v12, v20
+        v_add_u32 v13, v13, v21
+        v_add_u32 v14, v14, v22
+        v_add_u32 v15, v15, v23
+        v_add_u32 v8, v8, v12
+        v_add_u32 v9, v9, v13
+        v_add_u32 v10, v10, v14
+        v_add_u32 v11, v11, v15
+        v_add_u32 v8, v8, v10
+        v_add_u32 v9, v9, v11
+        v_add_u32 v8, v8, v9
+        s_mov_b32 exec_lo, s30
+        v_cmp_le_u32 vcc_lo, 512, v8
+        s_and_b32 vcc_lo, vcc_lo, 0xe
+        s_or_b32 vcc_lo, vcc_lo, 1
+        s_clz_i32_u32 s46, vcc_lo
+        s_sub_u32 s46, 31, s46
+        s_lshl_b32 s46, s46, s42
+        s_or_b32 s20, s20, s46
+        s_sub_u32 s42, s42, 2
+        s_cmp_lt_i32 s42, 0
+        s_cbranch_scc0 .Ldigit2
+        s_branch .Lthreshold
+.Lwidth4:
+        s_mov_b32 s42, 28
+.Ldigit4:
+        s_and_b32 s44, s42, 4
+        s_lshl_b32 s44, s44, 9
+        s_add_u32 s44, s44, 384
+        v_mov_b32 v5, 0
+        s_lshl_b32 s21, 1, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_1
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_1:
+        v_writelane_b32 v5, s40, 1
+        s_lshl_b32 s21, 2, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_2
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_2:
+        v_writelane_b32 v5, s40, 2
+        s_lshl_b32 s21, 3, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_3
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_3:
+        v_writelane_b32 v5, s40, 3
+        s_lshl_b32 s21, 4, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_4
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_4:
+        v_writelane_b32 v5, s40, 4
+        s_lshl_b32 s21, 5, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_5
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_5:
+        v_writelane_b32 v5, s40, 5
+        s_lshl_b32 s21, 6, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_6
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_6:
+        v_writelane_b32 v5, s40, 6
+        s_lshl_b32 s21, 7, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_7
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_7:
+        v_writelane_b32 v5, s40, 7
+        s_lshl_b32 s21, 8, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_8
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_8:
+        v_writelane_b32 v5, s40, 8
+        s_lshl_b32 s21, 9, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_9
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_9:
+        v_writelane_b32 v5, s40, 9
+        s_lshl_b32 s21, 10, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_10
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_10:
+        v_writelane_b32 v5, s40, 10
+        s_lshl_b32 s21, 11, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_11
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_11:
+        v_writelane_b32 v5, s40, 11
+        s_lshl_b32 s21, 12, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_12
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_12:
+        v_writelane_b32 v5, s40, 12
+        s_lshl_b32 s21, 13, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_13
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_13:
+        v_writelane_b32 v5, s40, 13
+        s_lshl_b32 s21, 14, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_14
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_14:
+        v_writelane_b32 v5, s40, 14
+        s_lshl_b32 s21, 15, s42
+        s_or_b32 s21, s20, s21
+        s_mov_b32 s40, 0
+        s_cmp_le_u32 s28, 0
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v64, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 1
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v65, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 2
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v66, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 3
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v67, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 4
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v68, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 5
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v69, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 6
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v70, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 7
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v71, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 8
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v72, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 9
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v73, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 10
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v74, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 11
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v75, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 12
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v76, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 13
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v77, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 14
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v78, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 15
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v79, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 16
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v80, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 17
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v81, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 18
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v82, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 19
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v83, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 20
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v84, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 21
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v85, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 22
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v86, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 23
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v87, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 24
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v88, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 25
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v89, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 26
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v90, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 27
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v91, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 28
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v92, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 29
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v93, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 30
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v94, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+        s_cmp_le_u32 s28, 31
+        s_cbranch_scc1 .Lcount4_15
+        v_cmp_ge_u32 vcc_lo, v95, s21
+        s_bcnt1_i32_b32 s41, vcc_lo
+        s_add_u32 s40, s40, s41
+.Lcount4_15:
+        v_writelane_b32 v5, s40, 15
+        v_cmp_gt_u32 vcc_lo, 64, v55
+        s_and_saveexec_b32 s30, vcc_lo
+        v_add3_u32 v53, v54, v55, s44
+        ds_store_b32 v53, v5
+        s_mov_b32 exec_lo, s30
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait 0xffff
+        v_cmp_gt_u32 vcc_lo, 64, v55
+        s_and_saveexec_b32 s30, vcc_lo
+        v_add_u32 v53, s44, v55
+        ds_load_b32 v8, v53 offset:0
+        ds_load_b32 v9, v53 offset:64
+        ds_load_b32 v10, v53 offset:128
+        ds_load_b32 v11, v53 offset:192
+        ds_load_b32 v12, v53 offset:256
+        ds_load_b32 v13, v53 offset:320
+        ds_load_b32 v14, v53 offset:384
+        ds_load_b32 v15, v53 offset:448
+        ds_load_b32 v16, v53 offset:512
+        ds_load_b32 v17, v53 offset:576
+        ds_load_b32 v18, v53 offset:640
+        ds_load_b32 v19, v53 offset:704
+        ds_load_b32 v20, v53 offset:768
+        ds_load_b32 v21, v53 offset:832
+        ds_load_b32 v22, v53 offset:896
+        ds_load_b32 v23, v53 offset:960
+        ds_load_b32 v24, v53 offset:1024
+        ds_load_b32 v25, v53 offset:1088
+        ds_load_b32 v26, v53 offset:1152
+        ds_load_b32 v27, v53 offset:1216
+        ds_load_b32 v28, v53 offset:1280
+        ds_load_b32 v29, v53 offset:1344
+        ds_load_b32 v30, v53 offset:1408
+        ds_load_b32 v31, v53 offset:1472
+        ds_load_b32 v32, v53 offset:1536
+        ds_load_b32 v33, v53 offset:1600
+        ds_load_b32 v34, v53 offset:1664
+        ds_load_b32 v35, v53 offset:1728
+        ds_load_b32 v36, v53 offset:1792
+        ds_load_b32 v37, v53 offset:1856
+        ds_load_b32 v38, v53 offset:1920
+        ds_load_b32 v39, v53 offset:1984
+        s_wait_dscnt 0x0
+        v_add_u32 v8, v8, v24
+        v_add_u32 v9, v9, v25
+        v_add_u32 v10, v10, v26
+        v_add_u32 v11, v11, v27
+        v_add_u32 v12, v12, v28
+        v_add_u32 v13, v13, v29
+        v_add_u32 v14, v14, v30
+        v_add_u32 v15, v15, v31
+        v_add_u32 v16, v16, v32
+        v_add_u32 v17, v17, v33
+        v_add_u32 v18, v18, v34
+        v_add_u32 v19, v19, v35
+        v_add_u32 v20, v20, v36
+        v_add_u32 v21, v21, v37
+        v_add_u32 v22, v22, v38
+        v_add_u32 v23, v23, v39
+        v_add_u32 v8, v8, v16
+        v_add_u32 v9, v9, v17
+        v_add_u32 v10, v10, v18
+        v_add_u32 v11, v11, v19
+        v_add_u32 v12, v12, v20
+        v_add_u32 v13, v13, v21
+        v_add_u32 v14, v14, v22
+        v_add_u32 v15, v15, v23
+        v_add_u32 v8, v8, v12
+        v_add_u32 v9, v9, v13
+        v_add_u32 v10, v10, v14
+        v_add_u32 v11, v11, v15
+        v_add_u32 v8, v8, v10
+        v_add_u32 v9, v9, v11
+        v_add_u32 v8, v8, v9
+        s_mov_b32 exec_lo, s30
+        v_cmp_le_u32 vcc_lo, 512, v8
+        s_and_b32 vcc_lo, vcc_lo, 0xfffe
+        s_or_b32 vcc_lo, vcc_lo, 1
+        s_clz_i32_u32 s46, vcc_lo
+        s_sub_u32 s46, 31, s46
+        s_lshl_b32 s46, s46, s42
+        s_or_b32 s20, s20, s46
+        s_sub_u32 s42, s42, 4
+        s_cmp_lt_i32 s42, 0
+        s_cbranch_scc0 .Ldigit4
+.Lthreshold:
         // s23 the keys above T, s24 the ties at T still taken
         s_add_u32 s21, s20, 1
         s_mov_b32 s44, 128

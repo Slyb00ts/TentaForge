@@ -1286,12 +1286,13 @@ mod tests {
 
     /// **The half cache stages what its rows' ring spans read and nothing else** (the F16 review's
     /// H1): a row's span is its whole slices inside the prefix, at most one short of its own, so a row
-    /// of fewer than 8,192 positions (one slice) or a prefix shorter than a slice stages nothing and the
+    /// of fewer than 8,192 positions (one slice of the cut handed here) or a prefix shorter than a slice stages nothing and the
     /// pass reads in place; a prefix past a slice stages the blocks of the slices it holds, the take is
     /// the widest of the seat's rows, and the cut at the block a run writes still bounds it.
     #[test]
     fn the_half_cache_stages_only_what_a_ring_span_reads() {
-        // the engine's cut: a slice a 4,096 positions of the reach, the positions to a slice to eight
+        // a cut of a slice a 4,096 positions of the reach (the mechanism takes any cut it is handed;
+        // the engine's is `wide_row_slices`), the positions to a slice to eight
         let cut = |position: usize| {
             let reach = position + 1;
             let slices = (reach / 4_096).clamp(1, 32);

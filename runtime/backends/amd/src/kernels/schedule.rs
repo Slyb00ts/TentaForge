@@ -1063,23 +1063,45 @@ pub(crate) const CACHE_SLACK_ROWS: usize = 16;
 /// The most pieces a continuation cuts one head's cache into.
 pub(crate) const MAX_ATTENTION_SLICES: usize = 32;
 
-/// Positions one workgroup should walk, which is what the number of slices is chosen to hold.
-///
-/// **Measured, and it is the same number at both ends.** At sixteen thousand the stage costs
-/// `2.86 / 2.30 / 1.88 / 1.93 / 2.01 ms` at one, two, four, eight and thirty-two slices — a minimum
-/// at four. At a hundred and twenty-eight thousand thirty-two beats eight. Four slices of sixteen
-/// thousand and thirty-two of a hundred and twenty-eight thousand are both a walk of four thousand.
-///
-/// Cutting further does not pay because the fold across slices grows with their number while the
-/// walk shrinks; cutting less does not pay because the walk is then long enough that nothing hides
-/// its latency.
-const ATTENTION_WALK: usize = 4_096;
+/// **How a card cuts a decode or verify row's head into slices for the wide attention** (TF-P02-140, within the owner's
+/// decision G of 2026-11-08: a split by the row's own length, ADR-0050 amendment of that date). A row reaching `reach`
+/// positions is cut into `⌊√(reach / 2^fold_shift)⌋` slices, at least one and at most [`MAX_ATTENTION_SLICES`]
+/// ([`wide_row_slices`]): the slice grows as the square root of the reach, which balances the walk a workgroup chains
+/// against the fold across slices, which grows with their number. A function of the row's own reach and the target,
+/// never of its batch, its run, the seats or the entry point: a verify row and the single step at its position cut alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WideSplitRule {
+    /// A row is cut into the square root of its reach over `2^fold_shift` slices.
+    pub(crate) fold_shift: u32,
+}
 
-/// **Positions of an indexed row's reach one workgroup walks** (the sparse attention, ADR-0068 §9): a row past the
-/// dense length attends its 512 selected blocks wherever they lie, so a slice's work is the selection's share of its
-/// range, and the walk is cut finer than [`ATTENTION_WALK`]: one slice a head at 8K held a row's 2,052 positions in one
-/// workgroup's chain (82 us a layer, the decode after 8K slower than after 32K).
-const INDEXED_ATTENTION_WALK: usize = 1_024;
+/// **The rule of `target`.** gfx1201, measured on one decode row and on eight rows of eight seats in one dispatch
+/// (`evidence/TF-P02-140/amd-decode-attention-split-20261215.md`): the 27B's `AttentionWide` over four key heads at
+/// 2K, 8K, 32K and 128K is fastest at 4, 8, 16 and 32 slices (32.7, 87.4, 256.4 and 993 us a layer against 48.0, 119.3,
+/// 297.5 and 1,045 at the former walk of 4,096 positions a slice), its eight rows no slower anywhere and 9 % faster at
+/// 8K; Qwen4's `AttentionWideIndexed` over two key heads at 2K, 8K and 32K at 4 to 8, 8 and 16 (24.3, 27.8 and
+/// 72.8 us). Both are the slices this rule cuts, whatever the key heads, so the rule reads none.
+#[must_use]
+pub(crate) const fn wide_split_rule(target: Fp8Target) -> WideSplitRule {
+    match target {
+        Fp8Target::Gfx1201 => WideSplitRule { fold_shift: 7 },
+    }
+}
+
+/// **The slices a decode or verify row reaching `reach` positions cuts each head into** ([`WideSplitRule`]): at least
+/// one, at most [`MAX_ATTENTION_SLICES`], and never fewer for a longer row.
+#[must_use]
+pub(crate) const fn wide_row_slices(reach: usize) -> usize {
+    let slices = (reach >> wide_split_rule(FP8_TARGET).fold_shift).isqrt();
+    if slices == 0 {
+        1
+    } else if slices > MAX_ATTENTION_SLICES {
+        MAX_ATTENTION_SLICES
+    } else {
+        slices
+    }
+}
+
 /// **The widest batched step this engine will take.**
 ///
 /// A pass is as wide as its batch — [`batch_width`] rounds the requests up to a power of two, at
@@ -2033,7 +2055,7 @@ impl Fold {
 
 // ---- the lossy FP8 cache prototype (TF-P02-095 S14, default off) -------------------------------
 
-/// **The cards the FP8 cache attention is written for**, each a row of [`fp8_split_rule`].
+/// **The cards this engine's attention is written for**, each a row of [`fp8_split_rule`] and [`wide_split_rule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fp8Target {
     /// RDNA4 (the R9700): 64 CUs, 640 GB/s.
@@ -15412,20 +15434,7 @@ impl ScheduleEngine {
     /// places and the two disagreed the moment one of them gained a slack entry.
     /// How many slices a step's attention cuts a head into, for a row of this reach.
     fn slices_for(&self, reach: usize) -> usize {
-        let walk = self.attention_walk();
-        self.slices
-            .unwrap_or_else(|| (reach / walk).clamp(1, MAX_ATTENTION_SLICES))
-    }
-
-    /// **The positions of a row's reach one attention workgroup walks**: [`ATTENTION_WALK`], or
-    /// [`INDEXED_ATTENTION_WALK`] where the cache is indexed (ADR-0068 §9), whose rows past the dense
-    /// length attend a selection of a fixed size spread over their reach.
-    fn attention_walk(&self) -> usize {
-        if indexed_keys(self.stream.as_deref()) {
-            INDEXED_ATTENTION_WALK
-        } else {
-            ATTENTION_WALK
-        }
+        self.slices.unwrap_or_else(|| wide_row_slices(reach))
     }
 
     /// Writes the row tables of a batched step and returns what its folded dispatches carry.
@@ -15477,14 +15486,12 @@ impl ScheduleEngine {
         // `slices_for` reads one field; taken here so the closures below hold no borrow of `self`,
         // which the row mapping needs mutably.
         let slices_knob = self.slices;
-        let walk = self.attention_walk();
         // **A grid card's row reaches its own slice's positions** (ADR-0049 S24-8): the attention
         // walks the slice's compacted cache, so a row's reach, its slices and its positions to a
         // slice are of the positions its slice holds of the row's true reach
         let own = self.pool.table.reach_map();
-        let slices_of_own = move |reach: usize| -> usize {
-            slices_knob.unwrap_or_else(|| (reach / walk).clamp(1, MAX_ATTENTION_SLICES))
-        };
+        let slices_of_own =
+            move |reach: usize| -> usize { slices_knob.unwrap_or_else(|| wide_row_slices(reach)) };
         let slices_for = move |reach: usize| -> usize { slices_of_own(own.of(reach)) };
         // **Three, not four.** The second element was this row's cache region, folded into the key
         // and value pointers by fold slots two and three. Every attention dispatch reaches the cache
@@ -32726,6 +32733,46 @@ mod s18_rewrite_tests {
         fold_half_quantization(&mut batched);
         assert_eq!(batched.len(), 1);
         assert_eq!(batched[0].program, by_name("SiluHalfMx"));
+    }
+
+    // ---- the wide attention's split rule (TF-P02-140) ----
+
+    /// **A decode row's slice count grows as the square root of its reach**: on gfx1201 one slice
+    /// below 512 positions, 2 from 512, 4 from 2,048, 8 from 8,192, 16 from 32,768 and 32 from
+    /// 131,072 on, never more; a longer row never takes fewer slices.
+    ///
+    /// **Mutation.** Take `fold_shift` 6 or 8, or cap at 16: this fails.
+    #[test]
+    fn the_wide_split_rule_grows_a_rows_slices_as_its_square_root() {
+        assert_eq!(wide_split_rule(Fp8Target::Gfx1201).fold_shift, 7);
+        for (reach, slices) in [
+            (1, 1),
+            (511, 1),
+            (512, 2),
+            (1_151, 2),
+            (1_152, 3),
+            (2_047, 3),
+            (2_048, 4),
+            (8_191, 7),
+            (8_192, 8),
+            (9_216, 8),
+            (32_768, 16),
+            (131_071, 31),
+            (131_072, 32),
+            (1 << 22, 32),
+        ] {
+            assert_eq!(wide_row_slices(reach), slices, "a row reaching {reach}");
+        }
+        let mut last = 1;
+        for reach in 1..300_000 {
+            let slices = wide_row_slices(reach);
+            assert!((1..=MAX_ATTENTION_SLICES).contains(&slices));
+            assert!(
+                slices >= last,
+                "a row reaching {reach} fell from {last} to {slices}"
+            );
+            last = slices;
+        }
     }
 
     // ---- the FP8 attention's split rule (TF-P02-104 lever G) ----
