@@ -480,12 +480,16 @@ impl AmdBackend {
             .resident_model(seat.model.0.raw)
             .expect("the seat's resident model");
         let index = model.seat_of(seat.slot).expect("the seat").index();
-        match &mut model.engine {
-            crate::plugin::resident::ResidentEngine::Mixed(engine) => engine
-                .stream_record_for_a_test(index, positions)
-                .expect("the record read back"),
-            _ => panic!("a routed stream runs on the mixed engine"),
-        }
+        // every card's record in rank order (a tensor group's ranks each hold their share)
+        std::iter::once(&mut model.engine)
+            .chain(model.stages.iter_mut())
+            .flat_map(|card| match card {
+                crate::plugin::resident::ResidentEngine::Mixed(engine) => engine
+                    .stream_record_for_a_test(index, positions)
+                    .expect("the record read back"),
+                _ => panic!("a routed stream runs on the mixed engine"),
+            })
+            .collect()
     }
 
     /// The blocks `seat` may map now on each card of its model (rank order).

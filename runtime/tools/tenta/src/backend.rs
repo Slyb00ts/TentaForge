@@ -2777,13 +2777,23 @@ const AMD_ONE_CARD_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
         points: &[(2, 0.52), (8, 0.67)],
     };
 
+/// **Qwen4-35B-A3B's DFlash 2 drafter on a tensor group of two R9700s**: a measured row
+/// ([`tenta_serving::concurrent::DraftBreakEven`]; HTTP, T = 0, measured 2026-12-15 on the served gate's own prices,
+/// `evidence/TF-P02-140/amd-qwen4-pair-dflash-20261215.md`). At two seats a plain step 12.4 ms and a verify round of
+/// three drafts a seat 20.5 ms, 1.66 plain steps, so a three-token draft ties at a per-token acceptance of 0.42; at
+/// eight seats a plain step 16.6 ms and a verify round of three drafts a seat 29.3 ms, 1.77 plain steps, a tie at 0.46.
+const AMD_PAIR_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(2, 0.42), (8, 0.46)],
+    };
+
 /// **Where `backend`'s attached drafter stops paying, by card, drafter, target and cards**
 /// ([`tenta_serving::concurrent::BackendRules::draft_break_even`], the shared gate's break-even rule of 2026-12-10, as
 /// vLLM 0.34's batch-size schedule of speculative tokens): a measured row where one is measured, `None` elsewhere, where
 /// the gate decides as before. NVIDIA's row is Gemma 4 31B's DFlash drafter (a plain DFlash drafter over a target of
 /// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]); AMD's is the same drafter on one R9700
 /// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]), and Qwen4-35B-A3B's DFlash 2
-/// drafter on one R9700 ([`AMD_ONE_CARD_QWEN4_DFLASH`]).
+/// drafter on one R9700 ([`AMD_ONE_CARD_QWEN4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_QWEN4_DFLASH`]).
 fn draft_break_even(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -2800,6 +2810,14 @@ fn draft_break_even(
             if facts.drafter_attached && facts.shape.stream.stream_present != 0 =>
         {
             Some(AMD_ONE_CARD_QWEN4_DFLASH)
+        }
+        // (the pair's row is the DFlash 2 drafter's split over both cards, never another drafter's beside the stream)
+        (Backend::Amd, _, 2)
+            if facts.drafter_attached
+                && facts.drafter_table == DrafterTable::DFlash { devices: 2 }
+                && facts.shape.stream.stream_present != 0 =>
+        {
+            Some(AMD_PAIR_QWEN4_DFLASH)
         }
         _ => None,
     }
@@ -3982,7 +4000,7 @@ impl DrafterPlace {
 /// ([`drafts_for_target`], AMD and the frozen Q4_K_M's `Q6_K` head) the list is DFlash 2 alone, so the plan, the slot count
 /// and the start line count the drafter that attaches. `host` says where the drafter would attach ([`DrafterPlace`]): NVIDIA
 /// lists Gemma 4's drafter only on one card or a tensor group ([`nvidia_hosts_gemma4_drafter`]), AMD Qwen4's on one card
-/// alone.
+/// or a tensor group (split by key heads over a pair).
 pub(crate) fn serving_drafters(
     backend: Backend,
     targets: &[tenta_serving::dflash::DraftTarget],
@@ -4013,11 +4031,11 @@ pub(crate) fn serving_drafters(
     // landed): on one R9700 it is level with DSpine at 32 clients and 25 % and 23 % faster at 8 and 1
     // (`evidence/TF-P02-104/adaptive-verification-amd-20261209.md`); DSpine stays the operator's `--drafter-id`.
     // **Qwen4 35B-A3B drafts with its DFlash 2 drafter beside the mixed engine's routed stream** (TF-P02-140), which
-    // hosts it whole on one card alone (`DrafterPlace::OneCard`: a span by layers or a member attaches none, and a tensor
-    // group's attach is refused by name, so a group neither loads nor plans it); the catalogue matches each drafter to its
-    // own classes alone
+    // hosts it whole on one card or split by key heads over an in-process tensor pair (a span by layers or a member
+    // attaches none; a group past its two key heads leaves it out, `drafter_key_heads_short`); the catalogue matches each
+    // drafter to its own classes alone
     if backend == Backend::Amd {
-        return if host == DrafterPlace::OneCard {
+        return if host.hosted() {
             &[
                 tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
                 tenta_serving::dflash::SERVING_QWEN4_DFLASH,
@@ -4088,14 +4106,15 @@ pub(crate) fn drafter_split_device_bytes(
 }
 
 /// **Whether `backend` splits a DFlash drafter over a tensor group of `ranks` by key heads, each rank's share holding its
-/// contexts** (AMD's Gemma 4 drafter over a pair, `capability::gemma4_dflash_splits`).
+/// contexts** (AMD's Gemma 4 drafter and its routed stream's shared DFlash 2 drafter over a pair,
+/// `capability::dflash_splits_by_key_heads`).
 pub(crate) fn drafter_splits_by_key_heads(
     backend: Backend,
     shape: &tenta_serving::dflash::DFlashShape,
     ranks: usize,
 ) -> bool {
     backend == Backend::Amd
-        && tenta_backend_amd::plugin::capability::gemma4_dflash_splits(shape, ranks)
+        && tenta_backend_amd::plugin::capability::dflash_splits_by_key_heads(shape, ranks)
 }
 
 /// **The load-time peak a DFlash drafter split by key heads holds on its card past its share** (AMD's Gemma 4 drafter over
@@ -4110,7 +4129,7 @@ pub(crate) fn drafter_split_load_peak(
     if !drafter_splits_by_key_heads(backend, shape, ranks) {
         return 0;
     }
-    tenta_backend_amd::plugin::capability::gemma4_dflash_split_peak(
+    tenta_backend_amd::plugin::capability::dflash_key_head_split_peak(
         shape,
         seats,
         prefill_chunk_tokens(),
@@ -4258,6 +4277,17 @@ pub(crate) fn drafter_seat_record_bytes(
         ]),
         // the mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4's) maps a ring a seat in a piece of its
         // own over every layer; every other DFlash drafter its ring
+        // (split over a pair by key heads: every rank maps its share's ring)
+        (Backend::Amd, DrafterSizing::DFlash(shape))
+            if split_ranks.is_some_and(|ranks| {
+                tenta_backend_amd::plugin::capability::stream_dflash_splits(shape, ranks)
+            }) =>
+        {
+            tenta_backend_amd::plugin::capability::stream_split_seat_record_bytes(
+                shape,
+                split_ranks.unwrap_or(1),
+            )
+        }
         (Backend::Amd, DrafterSizing::DFlash(shape)) => {
             tenta_backend_amd::plugin::capability::shared_drafter_seat_record_bytes(shape)
                 .map_or_else(
@@ -6925,14 +6955,16 @@ pub(crate) mod drafter_sizing_tests {
     }
 
     /// **AMD offers Qwen4 35B-A3B's DFlash 2 drafter where the mixed engine hosts it, and prices it as the engine
-    /// holds it** (TF-P02-140): listed for a model hosted on one card and for no tensor group, span or member; a drafting seat asks
+    /// holds it** (TF-P02-140): listed for a model hosted on one card or a tensor group (split by key heads over a pair) and for
+    /// no span or member; a drafting seat asks
     /// its ring as the pool backs it (a piece of its own over ten slices of 136 blocks of 16 rows of 256 halves, 11,141,120
     /// bytes in six 2 MiB granules, 12,582,912: each ring has its own piece and a seat's record is what its ring holds
     /// backed), not the hybrid engine's ring; a snapshot page carries none of its context; and its fixed part is the
     /// backend's answer through the shared tables (`capability::dflash_drafter_one_budget_bytes`).
     ///
-    /// **Mutation caught:** the drafter left out of AMD's list or listed for a span or a tensor group; the seat's record taken from the
-    /// hybrid drafter's ring; a snapshot section planned for it.
+    /// **Mutation caught:** the drafter left out of AMD's list, listed for a span, or left out of a tensor group; a pair's
+    /// rank priced as the whole drafter; the seat's record taken from the hybrid drafter's ring; a snapshot section
+    /// planned for it.
     #[test]
     fn amd_offers_and_prices_the_qwen4_drafter() {
         let shape = qwen4_dflash2();
@@ -6944,11 +6976,36 @@ pub(crate) mod drafter_sizing_tests {
             !serving_drafters(Backend::Amd, &[], DrafterPlace::Elsewhere)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
-        // nor for an in-process tensor group, whose attach the mixed engine refuses: it is neither loaded nor planned
+        // and for an in-process tensor group, which splits it by key heads over a pair: each rank's share priced as the
+        // rank shape's (its ring a seat on every rank, its fixed part a rank), the whole drafter's past its share the
+        // drafter card's load-time peak, and a group past its two key heads leaves it out
         assert!(
-            !serving_drafters(Backend::Amd, &[], DrafterPlace::TensorGroup)
+            serving_drafters(Backend::Amd, &[], DrafterPlace::TensorGroup)
                 .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
+        assert!(drafter_splits_by_key_heads(Backend::Amd, &shape, 2));
+        assert!(!drafter_splits_by_key_heads(Backend::Amd, &shape, 4));
+        assert!(drafter_key_heads_short(Backend::Amd, &shape, 4));
+        assert!(!drafter_key_heads_short(Backend::Amd, &shape, 2));
+        let rank_records =
+            drafter_seat_record_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape), Some(2))
+                .expect("a rank's ring");
+        assert_eq!(rank_records.len(), 2);
+        assert!(
+            rank_records[0] > 0 && rank_records[0] < 6 * (2 << 20),
+            "{rank_records:?}"
+        );
+        let shares = tenta_backend_amd::plugin::capability::dflash_group_one_budget_bytes(
+            &shape, 32, 2048, 2, 262_144,
+        )
+        .expect("the pair's shares");
+        let (whole, _) = tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
+            &shape, 32, 2048, 262_144,
+        )
+        .expect("the whole drafter");
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0], shares[1]);
+        assert!(shares[0] < whole, "{shares:?} {whole}");
         for hosted in [
             DrafterPlace::Elsewhere,
             DrafterPlace::TensorGroup,
@@ -9009,13 +9066,14 @@ mod pass_rules_tests {
         }
     }
 
-    /// **AMD states Qwen4-35B-A3B's DFlash 2 break-even on one card alone** ([`draft_break_even`]): beside a routed-stream
-    /// target with its drafter whole on one card; none with no drafter, over two cards or beside a target without the
-    /// stream block.
+    /// **AMD states Qwen4-35B-A3B's DFlash 2 break-even on one card and on a pair** ([`draft_break_even`]): beside a
+    /// routed-stream target with its drafter, each card count its own row; none with no drafter, over four cards or
+    /// beside a target without the stream block.
     ///
-    /// **Mutation caught:** the row stated beside a model with no drafter, over two cards, or beside the hybrid.
+    /// **Mutation caught:** the row stated beside a model with no drafter, over four cards, or beside the hybrid; the
+    /// pair given the one card's row, or its row stated beside another drafter than the split DFlash 2 one.
     #[test]
-    fn amd_states_qwen4s_break_even_on_one_card() {
+    fn amd_states_qwen4s_break_even_on_one_card_and_a_pair() {
         let shape = qwen38_27b();
         let mut stream = shape;
         stream.stream.stream_present = 1;
@@ -9035,9 +9093,18 @@ mod pass_rules_tests {
             row(&stream, DrafterTable::DFlash { devices: 1 }, 1),
             Some(AMD_ONE_CARD_QWEN4_DFLASH)
         );
+        assert_eq!(
+            row(&stream, DrafterTable::DFlash { devices: 2 }, 2),
+            Some(AMD_PAIR_QWEN4_DFLASH)
+        );
+        assert_ne!(AMD_PAIR_QWEN4_DFLASH, AMD_ONE_CARD_QWEN4_DFLASH);
         for (shape, table, cards) in [
             (&stream, DrafterTable::None, 1),
-            (&stream, DrafterTable::DFlash { devices: 1 }, 2),
+            (&stream, DrafterTable::None, 2),
+            (&stream, DrafterTable::DFlash { devices: 2 }, 4),
+            (&stream, DrafterTable::DFlashBlock, 2),
+            (&stream, DrafterTable::DSpine { devices: 2 }, 2),
+            (&shape, DrafterTable::DFlash { devices: 2 }, 2),
             (&shape, DrafterTable::DFlash { devices: 1 }, 1),
         ] {
             assert_eq!(row(shape, table, cards), None);

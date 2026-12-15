@@ -898,6 +898,9 @@ pub(super) struct TensorStep {
     /// first reading dispatch names, and the turn's posted and done signals, placed in the segment holding that
     /// dispatch ([`Self::turn_before_reading`]).
     turn: Option<(u64, u64, u64)>,
+    /// **A split drafter's pass** ([`Self::draft_frame`]): its segments are published as the drafter planned them, none
+    /// of the target pass's rewrites applied (they name the target's programs and buffers).
+    raw: bool,
 }
 
 /// **The sum an all-reduce ended with**, as the dispatch that adds it and where that dispatch stands in
@@ -3124,7 +3127,15 @@ impl ScheduleEngine {
                 .map(|remote| remote.cuts(state.group.rank())),
             ring_ready: None,
             ring_cuts: None,
+            raw: false,
         }))
+    }
+}
+
+impl TensorState {
+    /// How many cards the group holds.
+    pub(super) const fn ranks(&self) -> usize {
+        self.group.ranks()
     }
 }
 
@@ -3236,6 +3247,9 @@ impl TensorStep {
     /// **Shapes a segment before it is published**: the W4A8 rewrite where it is on, the folds, the
     /// narrowed products, and the plan dump and census where a trace asks for them.
     fn shape_segment(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
+        if self.raw {
+            return Ok(());
+        }
         if !self.w4a8.is_empty() {
             super::w4a8_rewrite(plan, &self.w4a8);
         }
@@ -3568,6 +3582,32 @@ impl TensorStep {
             self.clear_from_zeros(plan, hidden, count * width * 4)?;
         }
         self.all_reduce(runner, plan, index * EXCHANGES + 1, hidden, width, real)
+    }
+
+    /// **This frame runs a split drafter's pass** (the drafter split over the group by key heads): its segments are
+    /// published as planned, and its sums are [`Self::draft_sum`]'s.
+    pub(super) fn draft_frame(&mut self) {
+        self.raw = true;
+    }
+
+    /// **A split drafter's layer sum** (the drafter split by key heads, as vLLM sums a DFlash drafter's row-parallel
+    /// output and down projections over the group): the drafter wrote this card's partial of `count` rows of `width` into
+    /// [`Self::stream_partial`]; `into` (its projected rows) is cleared and the group's partials all-reduced into it as
+    /// exchange `exchange` of the frame, in the group's order and exchange precision, so every rank holds the same sum.
+    ///
+    /// # Errors
+    ///
+    /// What the clear and the all-reduce refuse.
+    pub(super) fn draft_sum(
+        &mut self,
+        runner: &mut DispatchRunner,
+        plan: &mut Vec<Dispatch>,
+        exchange: usize,
+        (into, width): (u64, usize),
+        count: usize,
+    ) -> io::Result<()> {
+        self.clear_from_zeros(plan, into, count * width * 4)?;
+        self.all_reduce(runner, plan, exchange, into, width, count)
     }
 
     /// **Holds this chained pass at a turn to the host before its first dispatch reading `reads`** (ABI 79,
@@ -4571,6 +4611,7 @@ mod head_tests {
     fn step() -> TensorStep {
         TensorStep {
             remote: None,
+            raw: false,
             ring_ready: None,
             ring_cuts: None,
             head_exchange: 2,
@@ -6057,6 +6098,7 @@ mod tree_tests {
     fn group_step(rank: usize, ranks: usize) -> TensorStep {
         TensorStep {
             remote: None,
+            raw: false,
             ring_ready: None,
             ring_cuts: None,
             head_exchange: 2,

@@ -1932,17 +1932,23 @@ impl LoadedModel {
             ResidentEngine::Dense(engine) if report.one_budget => engine.account_cap().unwrap_or(0),
             _ => 0,
         };
-        // the verify lanes of a routed stream whole on one card (role 12): its verify shadows; none elsewhere
-        report.verify_lanes = match &self.engine {
-            ResidentEngine::Mixed(engine)
-                if !self.spanned()
-                    && !self.tensor
-                    && self.member.is_none()
-                    && self.member_link.is_none() =>
-            {
-                engine.stream_verify_lanes() as u64
-            }
-            _ => 0,
+        // the verify lanes of a routed stream whole on one card or over an in-process tensor group (role 12): the
+        // fewest verify shadows any of its cards holds (every rank takes a shadow for each verifying seat); none on a
+        // span by layers or a member
+        report.verify_lanes = if (!self.spanned() || self.tensor)
+            && self.member.is_none()
+            && self.member_link.is_none()
+        {
+            std::iter::once(&self.engine)
+                .chain(self.stages.iter())
+                .map(|card| match card {
+                    ResidentEngine::Mixed(engine) => engine.stream_verify_lanes() as u64,
+                    _ => 0,
+                })
+                .min()
+                .unwrap_or(0)
+        } else {
+            0
         };
         super::precision::effective_plan(&report, &self.plan)
     }
@@ -2620,11 +2626,15 @@ impl LoadedModel {
         }
         // the mixed engine's shared DFlash 2 drafter keeps the context an image's drafter part gave it, and holds none
         // otherwise
-        if let ResidentEngine::Mixed(engine) = self.last_stage()
-            && !usize::try_from(positions)
-                .is_ok_and(|positions| engine.shared_drafter_holds(seat, positions))
-        {
-            engine.shared_drafter_release(seat);
+        // (on every rank of a pair that split it: a context every share holds, or none)
+        let held = usize::try_from(positions).is_ok_and(|positions| {
+            self.mixed_cards()
+                .all(|engine| engine.shared_drafter_holds(seat, positions))
+        });
+        if !held {
+            for engine in self.mixed_cards_mut() {
+                engine.shared_drafter_release(seat);
+            }
         }
     }
 
@@ -2971,7 +2981,7 @@ impl LoadedModel {
     }
 
     /// Every card's mixed engine of this model, in rank order.
-    fn mixed_cards_mut(&mut self) -> impl Iterator<Item = &mut ScheduleEngine> {
+    pub(super) fn mixed_cards_mut(&mut self) -> impl Iterator<Item = &mut ScheduleEngine> {
         std::iter::once(&mut self.engine)
             .chain(self.stages.iter_mut())
             .filter_map(|engine| match engine {
@@ -4286,7 +4296,7 @@ impl LoadedModel {
             drafter.publish(seat.index(), share.handle, positions);
         }
         // and so does the mixed engine's shared DFlash 2 drafter (Qwen4-35B-A3B's), the window behind the end with it
-        if let ResidentEngine::Mixed(engine) = self.last_stage() {
+        for engine in self.mixed_cards_mut() {
             engine.shared_drafter_publish(seat.index(), share.handle, positions);
         }
         Ok(true)
@@ -4378,7 +4388,7 @@ impl LoadedModel {
             drafter.attach(seat.index(), share.handle, positions);
         }
         // as does the mixed engine's shared drafter, or it lets the seat's context go (a handle that keeps no window)
-        if let ResidentEngine::Mixed(engine) = self.last_stage() {
+        for engine in self.mixed_cards_mut() {
             engine.shared_drafter_attach(seat.index(), share.handle, positions);
         }
         Ok((share.positions, None))
@@ -4473,7 +4483,7 @@ impl LoadedModel {
         for drafter in self.gemma4_drafters_mut() {
             drafter.drop_prefix(share.handle);
         }
-        if let ResidentEngine::Mixed(engine) = self.last_stage() {
+        for engine in self.mixed_cards_mut() {
             engine.shared_drafter_drop_prefix(share.handle);
         }
         if self
@@ -6206,27 +6216,149 @@ impl LoadedModel {
         Ok(())
     }
 
-    /// **Whether the shared DFlash 2 drafter can attach to this model**: a routed stream whole on one card (no span, no
-    /// group, no member), the drafter not lent elsewhere, and the engine's own checks
+    /// **Whether the shared DFlash 2 drafter can attach to this model**: a routed stream whole on one card, or a tensor
+    /// pair in this process that splits it by key heads (`capability::stream_dflash_splits`, every rank asked with its
+    /// share's shape); no span by layers, no member; the drafter not lent elsewhere, and the engine's own checks
     /// (`ScheduleEngine::shared_drafter_refusal`).
     fn admit_stream_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
         let lent = drafter
             .gemma4
             .as_deref()
             .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
-        if self.spanned() || self.tensor || self.member.is_some() || self.member_link.is_some() {
+        if (self.spanned() && !self.tensor) || self.member.is_some() || self.member_link.is_some() {
             return Err(stream_drafter_refused());
         }
-        let ResidentEngine::Mixed(engine) = self.drafting_engine() else {
-            return Err(stream_drafter_refused());
-        };
-        match engine.shared_drafter_refusal(lent) {
+        let answer = |refusal: Option<io::Error>| match refusal {
             None => Ok(()),
             Some(error) if error.kind() == io::ErrorKind::ResourceBusy => {
                 Err(AmdPluginRefusal::DrafterSeatsHeld)
             }
             Some(error) => Err(verify_refusal(&error)),
+        };
+        if self.tensor {
+            let ranks = self.stages.len() + 1;
+            if !super::capability::stream_dflash_splits(lent.shape(), ranks) {
+                return Err(stream_drafter_refused());
+            }
+            let rank_shape = tenta_execution_artifact::dflash_rank_shape(lent.shape(), ranks)
+                .map_err(|_| stream_drafter_refused())?;
+            for card in std::iter::once(&self.engine).chain(self.stages.iter()) {
+                let ResidentEngine::Mixed(engine) = card else {
+                    return Err(stream_drafter_refused());
+                };
+                answer(
+                    engine.shared_drafter_refusal_of(&rank_shape, |rows| lent.captures_pass(rows)),
+                )?;
+            }
+            return Ok(());
         }
+        let ResidentEngine::Mixed(engine) = self.drafting_engine() else {
+            return Err(stream_drafter_refused());
+        };
+        answer(engine.shared_drafter_refusal(lent))
+    }
+
+    /// **Splits the shared DFlash 2 drafter over this tensor pair by key heads** (as [`Self::split_gemma4_drafter`],
+    /// vLLM's cut of a DFlash drafter): every rank's image cut out of the whole one on the drafter's card (its
+    /// convolutions, norms, selector projection and codebooks whole on each), the whole drafter dropped once the last
+    /// rank's image is read, each share made on its rank's card and attached to that rank's engine. Admitted first
+    /// ([`Self::admit_stream_drafter`]); a cut that fails before the whole drafter is dropped answers it back, and a share
+    /// a rank refuses gives every attached share back (a split drafts on every rank or on none).
+    #[allow(clippy::type_complexity)]
+    fn split_stream_drafter(
+        &mut self,
+        mut lent: Box<crate::kernels::gemma4::dflash::Gemma4Drafter>,
+    ) -> Result<
+        (),
+        (
+            AmdPluginRefusal,
+            Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
+        ),
+    > {
+        use crate::kernels::gemma4::dflash::Gemma4Drafter;
+        use tenta_execution_artifact::{DFlashLayout, dflash_rank_shape, dflash_rank_shares};
+        let ranks = self.stages.len() + 1;
+        let shape = lent.shape().clone();
+        let text = |error: &dyn std::fmt::Display| error.to_string();
+        let (seats, window, rows) = lent.made_for();
+        let cut = (|| -> Result<(Vec<Box<Gemma4Drafter>>, Vec<u8>, tenta_execution_artifact::DFlashShape, usize), String> {
+            let shares = dflash_rank_shares(&shape, ranks).map_err(|error| text(&error))?;
+            let rank_shape = dflash_rank_shape(&shape, ranks).map_err(|error| text(&error))?;
+            let whole = DFlashLayout::of(&shape).map_err(|error| text(&error))?;
+            let rank = DFlashLayout::of(&rank_shape).map_err(|error| text(&error))?;
+            let device = rank.device_bytes();
+            let mut made = Vec::with_capacity(ranks - 1);
+            let mut last_image = Vec::new();
+            for (index, share) in shares.iter().enumerate() {
+                let copies = whole.rank_copies(&rank, share).map_err(|error| text(&error))?;
+                let mut image = lent
+                    .cut_rank_image(&copies, rank.total_bytes())
+                    .map_err(|error| text(&error))?;
+                if index + 1 == ranks {
+                    last_image = image;
+                    break;
+                }
+                let tables = image.split_off(device);
+                let ResidentEngine::Mixed(engine) = (if index == 0 {
+                    &self.engine
+                } else {
+                    &self.stages[index - 1]
+                }) else {
+                    return Err("a rank of another engine".to_owned());
+                };
+                let context = engine.card().clone();
+                let drafter = rank_drafter(&context, &rank_shape, (image, tables), (seats, window, rows))
+                    .map_err(|error| format!("rank {index}: {}", text(&error)))?;
+                made.push(drafter);
+            }
+            Ok((made, last_image, rank_shape, device))
+        })();
+        let (mut made, mut last_image, rank_shape, device) = match cut {
+            Ok(cut) => cut,
+            Err(why) => {
+                return Err((
+                    AmdPluginRefusal::VerifyRefused(format!(
+                        "the shared DFlash 2 drafter does not split over the pair: {why}"
+                    )),
+                    Some(lent),
+                ));
+            }
+        };
+        let context = lent.card().clone();
+        drop(lent);
+        let tables = last_image.split_off(device);
+        let last = rank_drafter(
+            &context,
+            &rank_shape,
+            (last_image, tables),
+            (seats, window, rows),
+        )
+        .map_err(|error| (load_refusal(&error), None))?;
+        made.push(last);
+        for (rank, drafter) in made.into_iter().enumerate() {
+            let engine = if rank == 0 {
+                &mut self.engine
+            } else {
+                &mut self.stages[rank - 1]
+            };
+            let attached = match engine {
+                ResidentEngine::Mixed(engine) => engine
+                    .attach_shared_drafter(drafter)
+                    .map_err(|(error, _)| error),
+                _ => Err(io::Error::other("a rank of another engine")),
+            };
+            if let Err(error) = attached {
+                for engine in self.mixed_cards_mut() {
+                    drop(engine.detach_shared_drafter());
+                }
+                return Err((verify_refusal(&error), None));
+            }
+        }
+        eprintln!(
+            "tenta-backend-amd drafter split=over-{ranks} kv_heads_a_rank={} image_a_rank={device}",
+            rank_shape.kv_heads
+        );
+        Ok(())
     }
 
     pub fn admit_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
@@ -6460,6 +6592,15 @@ impl LoadedModel {
                 .gemma4
                 .take()
                 .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
+            // **a tensor pair splits it by key heads** (admitted above), every rank drafting its share
+            if self.tensor {
+                if let Err((refusal, returned)) = self.split_stream_drafter(lent) {
+                    drafter.gemma4 = returned;
+                    return Err(refusal);
+                }
+                self.set_group_drafts(true);
+                return Ok(());
+            }
             let ResidentEngine::Mixed(engine) = self.last_stage() else {
                 drafter.gemma4 = Some(lent);
                 return Err(stream_drafter_refused());
@@ -6854,6 +6995,22 @@ impl LoadedModel {
         {
             let _ = first.ship_captures(Vec::new());
         }
+        // **the shared DFlash 2 drafter split over a pair: every rank's share kept here** (the review of cbf15f7a4), as a
+        // split DSpine drafter's ranks are, so it attaches again to this model alone
+        if self.tensor
+            && self.mixed_cards().count() == self.stages.len() + 1
+            && self.mixed_cards().all(ScheduleEngine::drafts_shared)
+        {
+            let mut kept = 0;
+            for engine in self.mixed_cards_mut() {
+                kept += usize::from(engine.keep_detached_share());
+            }
+            eprintln!(
+                "tenta-backend-amd drafter split=detached kept=over-{} shares_kept={kept}",
+                self.stages.len() + 1
+            );
+            return DetachedDrafter::SplitKept;
+        }
         let split = self.tensor
             && matches!(self.last_stage(), ResidentEngine::Mixed(engine) if engine.drafts_split_only());
         if self.tensor {
@@ -6946,6 +7103,18 @@ impl LoadedModel {
         self.admit_unfenced()?;
         let mut kept = 0;
         for engine in self.mixed_cards() {
+            // (a share of the shared DFlash 2 drafter split over a pair, kept as a rank is)
+            if let Some(refusal) = engine.kept_share_refusal() {
+                kept += 1;
+                match refusal {
+                    None => {}
+                    Some(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                        return Err(AmdPluginRefusal::DrafterSeatsHeld);
+                    }
+                    Some(error) => return Err(verify_refusal(&error)),
+                }
+                continue;
+            }
             let Some(rank) = engine.kept_rank() else {
                 continue;
             };
@@ -6978,8 +7147,14 @@ impl LoadedModel {
     pub(crate) fn attach_kept_split(&mut self) -> AmdPluginResult<()> {
         let mut attached = 0;
         let mut outcome = Ok(());
+        let shares = self.mixed_cards().any(ScheduleEngine::keeps_a_share);
         for engine in self.mixed_cards_mut() {
-            if let Err(error) = engine.attach_kept_rank() {
+            let again = if shares {
+                engine.attach_kept_share()
+            } else {
+                engine.attach_kept_rank()
+            };
+            if let Err(error) = again {
                 outcome = Err(if error.kind() == io::ErrorKind::ResourceBusy {
                     AmdPluginRefusal::DrafterSeatsHeld
                 } else {
@@ -6991,9 +7166,20 @@ impl LoadedModel {
         }
         if outcome.is_err() {
             for engine in self.mixed_cards_mut().take(attached) {
-                engine.keep_detached_rank();
+                if shares {
+                    engine.keep_detached_share();
+                } else {
+                    engine.keep_detached_rank();
+                }
             }
             return outcome;
+        }
+        // (the shared drafter's split drafts on every rank, as its first attach set it: no feed-forward halves, no head
+        // copies of the older drafter)
+        if shares {
+            self.set_group_drafts(true);
+            eprintln!("tenta-backend-amd drafter split=attached-again shares={attached}");
+            return Ok(());
         }
         if self.tensor {
             self.share_drafter_mlp();
@@ -7010,6 +7196,7 @@ impl LoadedModel {
         let mut dropped = false;
         for engine in self.mixed_cards_mut() {
             dropped |= engine.drop_kept_rank();
+            dropped |= engine.drop_kept_share();
         }
         dropped
     }
@@ -9093,7 +9280,19 @@ pub(super) fn commit_on(
         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
         ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
-        ResidentEngine::Mixed(engine) => engine.commit_verified(planned),
+        ResidentEngine::Mixed(engine) => {
+            engine.commit_verified(planned)?;
+            // the shared DFlash 2 drafter's share on this rank keeps the context its target kept
+            for (seat, kept) in planned {
+                let (first, _) = pending
+                    .get(seat.index())
+                    .copied()
+                    .flatten()
+                    .unwrap_or((0, 0));
+                engine.shared_drafter_keep(seat.index(), first as usize + kept);
+            }
+            Ok(())
+        }
         ResidentEngine::Dense(engine) => {
             for (seat, kept) in planned {
                 let (first, _) = pending
@@ -9690,7 +9889,8 @@ fn drafts_in_the_stream(drafter: &LoadedDrafter) -> bool {
 
 fn stream_drafter_refused() -> AmdPluginRefusal {
     AmdPluginRefusal::VerifyRefused(
-        "the shared DFlash 2 drafter drafts only beside a routed stream whole on one card"
+        "the shared DFlash 2 drafter drafts only beside a routed stream whole on one card or split over a tensor pair \
+         in this process"
             .to_owned(),
     )
 }

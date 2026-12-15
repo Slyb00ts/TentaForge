@@ -626,6 +626,28 @@ pub fn write_qwen4_dflash_sliding_seats() -> String {
     emit_with(QWEN4_DFLASH_SLIDING, false, true)
 }
 
+/// **One rank's share of Qwen4-35B-A3B's DFlash 2 drafter's attention over a pair** (ADR-0049, the drafter split over a
+/// tensor group's ranks by key heads, as vLLM shards a DFlash drafter): eight heads of one hundred and twenty-eight over
+/// one key head, a query row of 1,024 and a cache row of 128; everything else the whole drafter's program, so each head
+/// answers the bits it answers on one card.
+const QWEN4_DFLASH_RANK_SLIDING: Geometry = Geometry {
+    query_stride: 1024,
+    heads: 8,
+    kv_stride: 128,
+    ..QWEN4_DFLASH_SLIDING
+};
+
+/// Workgroups one seat of a pair rank's share of the Qwen4 DFlash 2 attention takes, as a shift: eight heads and
+/// [`GEMMA4_DFLASH_KEY_SPLITS`] splits.
+pub const QWEN4_DFLASH_RANK_SEAT_SHIFT: u32 = 6;
+const _: () = assert!(1 << QWEN4_DFLASH_RANK_SEAT_SHIFT == 8 * GEMMA4_DFLASH_KEY_SPLITS);
+const _: () = assert!(QWEN4_DFLASH_RANK_SEAT_SHIFT == QWEN4_DFLASH_RANK_SLIDING.seat_shift());
+
+/// A pair rank's share of Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft.
+pub fn write_qwen4_dflash_rank_sliding_seats() -> String {
+    emit_with(QWEN4_DFLASH_RANK_SLIDING, false, true)
+}
+
 const GEMMA_SLIDING: Geometry = Geometry {
     head_dim: 256,
     query_stride: 1024,
@@ -2433,6 +2455,15 @@ fn emit_body(
                 } else {
                     "no mask, the seat's whole drafter context and every row of the block"
                 },
+                geometry.key_splits
+            ),
+        )
+    } else if HEAD_DIM == 128 && HEADS == 8 && GROUP == 8 && CAUSAL && radius == Some(2047) && seats
+    {
+        Source::new(
+            "attention_flash_qwen4_dflash_rank_sliding_seats_gfx1201_v1.s",
+            &format!(
+                "Project-owned gfx1201 block attention of one pair rank's share of Qwen4-35B-A3B's DFlash 2 drafter over every seat of a draft in one dispatch: eight heads of one hundred and twenty-eight elements over one key head, causal, every query of the block over the seat's drafter context and the block's rows up to its own, a key at most 2047 positions behind its query, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's ring row: the whole drafter's program at the rank's geometry, so every head and seat answers the bits it answers on one card.",
                 geometry.key_splits
             ),
         )

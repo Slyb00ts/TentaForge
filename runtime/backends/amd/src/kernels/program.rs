@@ -162,11 +162,13 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// 292 in a hundred and sixty-five, and a tensor group's in-kernel handoff over uncached flags
 /// (`tenta_tensor_parallel::flags`) 293 in the same, and a pair's and a group of four's card of Qwen3-Reranker 4B's
 /// prompt attention (its cache split by key heads) 295 in a hundred and sixty-six, and a card's key head of Qwen3.5's
-/// small hybrids on a tensor group (four heads of 256 over one) 296 in a hundred and sixty-seven.
+/// small hybrids on a tensor group (four heads of 256 over one) 296 in a hundred and sixty-seven, and a pair rank's share
+/// of Qwen4-35B-A3B's DFlash 2 drafter's block attention (eight heads over one, the drafter split by key heads) 297 in a
+/// hundred and sixty-eight.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 167 * 65_536;
+pub const CODE_BYTES: u64 = 168 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -452,6 +454,8 @@ pub enum Program {
     /// The same over one rank's eight heads of a group of four.
     AttentionFlashDspineSeatsH8,
     AttentionFlashQwen4DflashSlidingSeats,
+    /// One pair rank's share of it: eight heads over one key head (the drafter split by key heads).
+    AttentionFlashQwen4DflashRankSlidingSeats,
     /// **Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft** (ADR-0016
     /// amendment of 2026-12-07): sixty-four heads of 128 over eight key heads, causal within 2,047
     /// positions behind the query.
@@ -999,7 +1003,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 296;
+    pub const COUNT: usize = 297;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1080,6 +1084,7 @@ impl Program {
         Self::AttentionFlashGemma4DflashRankFullSeats,
         Self::AttentionFlashDspineSeatsH8,
         Self::AttentionFlashQwen4DflashSlidingSeats,
+        Self::AttentionFlashQwen4DflashRankSlidingSeats,
         Self::DspineRowScale,
         Self::DspineMessage,
         Self::DspineFinish,
@@ -1419,6 +1424,9 @@ impl Program {
             Self::AttentionFlashQwen4DflashSlidingSeats => {
                 "emit_attention_flash_qwen4_dflash_sliding_seats"
             }
+            Self::AttentionFlashQwen4DflashRankSlidingSeats => {
+                "emit_attention_flash_qwen4_dflash_rank_sliding_seats"
+            }
             Self::DspineRowScale => "emit_dspine_row_scale",
             Self::DspineMessage => "emit_dspine_message",
             Self::DspineFinish => "emit_dspine_finish",
@@ -1754,6 +1762,9 @@ impl Program {
             Self::AttentionFlashDspineSeatsH8 => emitter.emit_attention_flash_dspine_seats_h8(),
             Self::AttentionFlashQwen4DflashSlidingSeats => {
                 emitter.emit_attention_flash_qwen4_dflash_sliding_seats()
+            }
+            Self::AttentionFlashQwen4DflashRankSlidingSeats => {
+                emitter.emit_attention_flash_qwen4_dflash_rank_sliding_seats()
             }
             Self::DspineRowScale => emitter.emit_dspine_row_scale(),
             Self::DspineMessage => emitter.emit_dspine_message(),
@@ -2098,6 +2109,9 @@ impl Program {
             }
             Self::AttentionFlashQwen4DflashSlidingSeats => {
                 Some("attention_flash_qwen4_dflash_sliding_seats_gfx1201_v1.s")
+            }
+            Self::AttentionFlashQwen4DflashRankSlidingSeats => {
+                Some("attention_flash_qwen4_dflash_rank_sliding_seats_gfx1201_v1.s")
             }
             Self::DspineRowScale => Some("dspine_row_scale_gfx1201_v1.s"),
             Self::DspineMessage => Some("dspine_message_gfx1201_v1.s"),
@@ -2454,6 +2468,7 @@ impl Program {
             | Self::AttentionFlashGemma4DflashRankFullSeats => 32,
             Self::AttentionFlashDspineSeatsH8 => 32,
             Self::AttentionFlashQwen4DflashSlidingSeats => 32,
+            Self::AttentionFlashQwen4DflashRankSlidingSeats => 32,
             Self::DspineRowScale => 256,
             Self::DspineMessage => 256,
             Self::DspineFinish => 256,
@@ -2765,6 +2780,7 @@ impl Program {
             | Self::AttentionFlashGemma4DflashRankFullSeats => 0,
             Self::AttentionFlashDspineSeatsH8 => 0,
             Self::AttentionFlashQwen4DflashSlidingSeats => 0,
+            Self::AttentionFlashQwen4DflashRankSlidingSeats => 0,
             // the workgroup's 256 partial sums
             Self::DspineRowScale => 1024,
             Self::DspineMessage => 0,

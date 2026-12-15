@@ -1108,6 +1108,55 @@ mod dflash_layout_tests {
         }
     }
 
+    /// **A selector drafter's rank image keeps its convolutions, its selector projection and its codebooks whole**
+    /// (RadixArk's Qwen4-35B-A3B DFlash 2 drafter split over a pair by key heads): both convolutions of every layer, the
+    /// selector's projection and both host tables are copied byte for byte from the whole image into each rank's, and
+    /// the rank layout's device part ends where the rank shape's own does.
+    #[test]
+    fn a_selector_rank_image_keeps_its_convolutions_and_selector_whole() {
+        let shape = DFlashShape {
+            model_dim: 512,
+            hidden_dim: 1024,
+            vocabulary: 2048,
+            ..qwen4()
+        };
+        let whole = DFlashLayout::of(&shape).expect("whole");
+        let image: Vec<u8> = (0..whole.total_bytes())
+            .map(|at| (at.wrapping_mul(2_654_435_761) >> 9) as u8)
+            .collect();
+        let rank_shape = dflash_rank_shape(&shape, 2).expect("rank shape");
+        assert_eq!((rank_shape.heads, rank_shape.kv_heads), (8, 1));
+        let rank = DFlashLayout::of(&rank_shape).expect("rank layout");
+        assert!(!rank.tables.is_empty());
+        for share in &dflash_rank_shares(&shape, 2).expect("a pair") {
+            let cut = cut_dflash_rank_image(&whole, &rank, share, &image).expect("cut");
+            let mut whole_planes = vec![(DFlashMatrix::SelectorProjection, 0)];
+            for layer in 0..shape.layers {
+                whole_planes.push((DFlashMatrix::MixerConv, layer));
+                whole_planes.push((DFlashMatrix::MlpConv, layer));
+            }
+            for (kind, layer) in whole_planes {
+                let (w, r) = (
+                    whole.placed_matrix(kind, layer).expect("whole plane"),
+                    rank.placed_matrix(kind, layer).expect("rank plane"),
+                );
+                assert_eq!(w.bytes(), r.bytes(), "{kind:?} {layer}");
+                assert_eq!(
+                    &cut[r.offset..r.offset + r.bytes()],
+                    &image[w.offset..w.offset + w.bytes()],
+                    "{kind:?} {layer}"
+                );
+            }
+            for ((_, w), (_, r)) in whole.tables.iter().zip(&rank.tables) {
+                assert_eq!(w.bytes(), r.bytes());
+                assert_eq!(
+                    &cut[r.offset..r.offset + r.bytes()],
+                    &image[w.offset..w.offset + w.bytes()]
+                );
+            }
+        }
+    }
+
     fn mirai() -> DFlashShape {
         DFlashShape {
             model_dim: 5120,

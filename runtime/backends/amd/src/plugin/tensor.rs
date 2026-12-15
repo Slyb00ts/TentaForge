@@ -1665,6 +1665,104 @@ impl LoadedModel {
                 })
     }
 
+    /// **Whether a routed stream's pair drafts with the shared DFlash 2 drafter split by key heads**: a rank's share
+    /// attached to every rank's engine (`split_stream_drafter`), so a draft runs on every rank in one frame.
+    pub(super) fn stream_split_drafts(&self) -> bool {
+        self.member.is_none()
+            && self.member_link.is_none()
+            && !self.stages.is_empty()
+            && std::iter::once(&self.engine).chain(self.stages.iter()).all(
+                |engine| matches!(engine, ResidentEngine::Mixed(engine) if engine.drafts_shared()),
+            )
+    }
+
+    /// **One draft word of a routed stream's pair whose shared DFlash 2 drafter is split by key heads** (as
+    /// [`Self::gemma4_group_draft`]): every rank notes the ask and must hold the seat a verify shadow; rank zero, which
+    /// runs the whole head and the selector, plans the passes and every other rank adopts its plan (its asks noted and
+    /// its blocks mapped alike); every rank then runs the passes at once, its share of every layer summed with the
+    /// other's in one frame, and rank zero answers. Where a rank cannot map a seat of the plan no rank drafts, and the
+    /// seat proposes what kept drafts give; a draft that fails lets the seat's context go on every rank.
+    fn stream_group_draft(
+        &mut self,
+        seat: usize,
+        last_token: u32,
+        want: usize,
+    ) -> AmdPluginResult<Vec<u32>> {
+        let failed = |error: io::Error| AmdPluginRefusal::DraftPassFailed(error.to_string());
+        fn mixed(
+            engine: &mut ResidentEngine,
+        ) -> io::Result<&mut crate::kernels::schedule::ScheduleEngine> {
+            match engine {
+                ResidentEngine::Mixed(engine) => Ok(engine.as_mut()),
+                _ => Err(io::Error::other(
+                    "a routed stream group's rank of another engine",
+                )),
+            }
+        }
+        // (an ask keeps the seat feeding the drafter on every rank: the shared idle rule, fed alike)
+        let mut lacks = None;
+        for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            let engine = mixed(engine).map_err(failed)?;
+            if engine.lacks_verify_shadow(seat).map_err(failed)? && lacks.is_none() {
+                lacks = Some(engine.verify_shadow_room_short(seat, 1).detail);
+            }
+            engine.note_draft_asked(seat);
+        }
+        if let Some(short) = lacks {
+            return Err(AmdPluginRefusal::PoolRoomShort(short));
+        }
+        let lead = mixed(&mut self.engine).map_err(failed)?;
+        let position = lead.folded_positions(Seat::admitted(seat));
+        let requests = [(seat, position, last_token)];
+        let mut plan = lead.shared_plan_draft(&requests, want).map_err(failed)?;
+        let mut plans = Vec::with_capacity(self.stages.len());
+        let mut mapped = true;
+        for engine in &mut self.stages {
+            let (adopted, held) = mixed(engine)
+                .and_then(|engine| engine.shared_adopt_draft(&requests, want, &plan.drafting))
+                .map_err(failed)?;
+            mapped &= held;
+            plans.push(adopted);
+        }
+        if !mapped {
+            plan.drafting.clear();
+            for adopted in &mut plans {
+                adopted.drafting.clear();
+            }
+        }
+        let requests = &requests;
+        let run = |engine: &mut ResidentEngine,
+                   plan: tenta_pool_runtime::draft_contexts::DraftPlan,
+                   answers: bool| {
+            mixed(engine)
+                .and_then(|engine| engine.shared_group_run_draft(requests, want, plan, answers))
+        };
+        let results = run_group(
+            &mut self.engine,
+            |engine| run(engine, plan, true),
+            self.stages.iter_mut().zip(plans).map(|(engine, plan)| {
+                (engine, move |engine: &mut ResidentEngine| {
+                    run(engine, plan, false)
+                })
+            }),
+        );
+        // **A split draft settles as every word of the group does** (`settle_group`, the review of cbf15f7a4): every
+        // rank refusing before it moved is the draft's refusal, and a rank that failed after the ranks met breaks the
+        // group up and fences the model, as the target's words do; either way the seat's drafter context is let go
+        match self.settle_group(
+            |error| AmdPluginRefusal::DraftPassFailed(error.to_string()),
+            results,
+        ) {
+            Ok((answers, _)) => Ok(answers.into_iter().next().unwrap_or_default()),
+            Err(refusal) => {
+                for engine in self.mixed_cards_mut() {
+                    engine.shared_drafter_release(seat);
+                }
+                Err(refusal)
+            }
+        }
+    }
+
     /// **One draft word of a Gemma 4 group whose drafter is split by key heads** (ADR-0049, the drafter's cache split as
     /// the target's): the drafter's card (the last rank) plans the passes, each other rank takes that plan (its asks
     /// noted and its blocks mapped alike, `Gemma4Engine::adopt_draft`), and every rank runs the passes at once, its share
@@ -2143,6 +2241,9 @@ impl LoadedModel {
     ) -> AmdPluginResult<Option<Vec<u32>>> {
         if self.gemma4_split_drafts() {
             return self.gemma4_group_draft(seat, last_token, want).map(Some);
+        }
+        if self.stream_split_drafts() {
+            return self.stream_group_draft(seat, last_token, want).map(Some);
         }
         let failed = |error: io::Error| AmdPluginRefusal::DraftPassFailed(error.to_string());
         // **The ranks of a split drafter are held to one state before they draft** (TF-P02-104,

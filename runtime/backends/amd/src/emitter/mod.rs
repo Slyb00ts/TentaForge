@@ -72,6 +72,7 @@ mod attention_flash_int4_keys_fp8_values;
 mod attention_flash_mha128;
 mod attention_flash_mha128_h4;
 mod attention_flash_mha128_h8;
+mod attention_flash_qwen4_dflash_rank_sliding_seats;
 mod attention_flash_qwen4_dflash_sliding_seats;
 mod attention_flash_wide;
 mod attention_flash_wide_grid;
@@ -878,6 +879,7 @@ pub enum Instruction {
     AttentionFlashGemma4DflashRankFullSeatsProgram,
     AttentionFlashDspineSeatsH8Program,
     AttentionFlashQwen4DflashSlidingSeatsProgram,
+    AttentionFlashQwen4DflashRankSlidingSeatsProgram,
     DspineRowScaleProgram,
     DspineMessageProgram,
     DspineFinishProgram,
@@ -8161,6 +8163,11 @@ impl Emitter {
                 output.extend_from_slice(&attention_flash_qwen4_dflash_sliding_seats::program());
                 return Ok(());
             }
+            Instruction::AttentionFlashQwen4DflashRankSlidingSeatsProgram => {
+                output
+                    .extend_from_slice(&attention_flash_qwen4_dflash_rank_sliding_seats::program());
+                return Ok(());
+            }
             Instruction::AttentionFlashDspineProgram => {
                 output.extend_from_slice(&attention_flash_dspine::program());
                 return Ok(());
@@ -9971,6 +9978,13 @@ impl Emitter {
         self,
     ) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_qwen4_dflash_sliding_seats(self)
+    }
+
+    /// One pair rank's share of Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft.
+    pub fn emit_attention_flash_qwen4_dflash_rank_sliding_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_qwen4_dflash_rank_sliding_seats(self)
     }
 
     pub fn emit_attention_flash_dspine(self) -> Result<NativeModule, EmitterError> {
@@ -11864,6 +11878,10 @@ fn attention_flash_dspine_seats_h8_program() -> [Instruction; 1] {
 
 fn attention_flash_qwen4_dflash_sliding_seats_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashQwen4DflashSlidingSeatsProgram]
+}
+
+fn attention_flash_qwen4_dflash_rank_sliding_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashQwen4DflashRankSlidingSeatsProgram]
 }
 
 fn attention_flash_dspine_program() -> [Instruction; 1] {

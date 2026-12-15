@@ -6752,6 +6752,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionFlashGemma4DflashRankFullSeats
         | Program::AttentionFlashDspineSeatsH8
         | Program::AttentionFlashQwen4DflashSlidingSeats
+        | Program::AttentionFlashQwen4DflashRankSlidingSeats
         | Program::DspineRowScale
         | Program::DspineMessage
         | Program::DspineFinish
@@ -10169,6 +10170,10 @@ pub struct ScheduleEngine {
     /// ([`Self::attach_kept_rank`]) or dropped with its drafter's release ([`Self::drop_kept_rank`]),
     /// and in any case with the engine. A detach never makes the whole drafter again.
     kept_rank: Option<Box<crate::kernels::drafter::Drafter>>,
+    /// **This card's share of the shared DFlash 2 drafter split over a pair, detached and kept here** (the review of
+    /// cbf15f7a4, as [`Self::kept_rank`] for a split DSpine drafter): out of [`Self::shared_drafter`], its contexts given
+    /// back; attached again where it is or dropped with its drafter's release (`schedule::shared_drafter`).
+    kept_shared_drafter: Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
     /// **This card's slot region of a split DSpine drafter's exchange**, mapped into every other card
     /// of the group and so kept for the life of the engine (`MemoryBuffer::map_into_peer`); reused by
     /// a later attach that fits in it.
@@ -12335,6 +12340,7 @@ impl ScheduleEngine {
             drafter_mlp: None,
             drafter_mlp_peer: false,
             kept_rank: None,
+            kept_shared_drafter: None,
             drafter_slots: None,
             draft_head: None,
             precision,
@@ -18269,16 +18275,17 @@ impl ScheduleEngine {
             && (self.drafter.is_some() || self.group_drafts || self.verifies_asked)
     }
 
-    /// **The verify lanes a routed stream whole on this card holds** (`verify-lanes`, ADR-0050 amendment of 2026-10-28):
-    /// its verify shadows, the most seats a verify word carries runs of more than one row for (a seat past them is the
-    /// verify's own `BUSY`); zero for every other model, which answers no lanes and verifies as it did. A routed stream's
-    /// seat reads side rows, and the host verifies such a model only where its plan answers lanes
-    /// (`side_reading_model_verifies`): this one verifies its seats over their shadows (`25cf338ed`).
+    /// **The verify lanes a routed stream whole on this card, or this card's rank of a tensor group, holds**
+    /// (`verify-lanes`, ADR-0050 amendment of 2026-10-28): its verify shadows, the most seats a verify word carries runs
+    /// of more than one row for (a seat past them is the verify's own `BUSY`); zero for every other model, which answers
+    /// no lanes and verifies as it did. A routed stream's seat reads side rows, and the host verifies such a model only
+    /// where its plan answers lanes (`side_reading_model_verifies`): this one verifies its seats over their shadows
+    /// (`25cf338ed`), a rank over its share of the state (`qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record_on_a_pair`).
     #[must_use]
     pub(crate) fn stream_verify_lanes(&self) -> usize {
+        // (a tensor rank holds a port over every layer: only a pipeline stage is refused)
         if self.stream.is_none()
-            || self.tensor.is_some()
-            || self.stage.is_some()
+            || self.pipeline_stage()
             || self.verify_rows == 0
             || self.recurrent_layers == 0
         {

@@ -3248,6 +3248,11 @@ pub(crate) fn row_top(row: &[f32]) -> Option<[usize; SELECTOR_TOP_K]> {
 }
 
 impl Selector {
+    /// The image's host tables, as the load wrote them (a rank's image cut copies them whole).
+    pub(crate) fn host_tables(&self) -> &[u8] {
+        &self.tables
+    }
+
     /// **The selector of `shape`** (`None` for a drafter without one), its codebooks read in place in the image's host
     /// `tables` laid out by `layout`, and host-visible buffers for `rows` proposal rows.
     ///
@@ -3499,16 +3504,24 @@ fn walk_paths(
         (indices, values),
         hidden,
         (predecessor, successor),
-        &mut |_, _, candidates, scores| {
-            let mut best: Option<(f32, u32)> = None;
-            for (score, candidate) in scores.iter().zip(candidates) {
-                if best.is_none_or(|(top, _)| *score > top) {
-                    best = Some((*score, *candidate));
-                }
-            }
-            best.map(|(_, chosen)| chosen)
-        },
+        &mut |_, _, candidates, scores| greedy_choice(candidates, scores),
     )
+}
+
+/// **The greedy walk's choice among a row's candidates**: the first candidate of the largest score. **A NaN score never
+/// wins** (the review of cbf15f7a4; the rule that a NaN goes to the no-token pick): it is passed over, and a row of no
+/// number chooses nothing.
+fn greedy_choice(candidates: &[u32], scores: &[f32]) -> Option<u32> {
+    let mut best: Option<(f32, u32)> = None;
+    for (score, candidate) in scores.iter().zip(candidates) {
+        if score.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|(top, _)| *score > top) {
+            best = Some((*score, *candidate));
+        }
+    }
+    best.map(|(_, chosen)| chosen)
 }
 
 /// **[`walk_paths`] with each row's proposal chosen by `choose`** (the request's slot, the
@@ -6022,5 +6035,29 @@ mod pass_over_tests {
             }
             assert!(short > 0, "chunk {chunk}: some boundary carries less");
         }
+    }
+}
+
+#[cfg(test)]
+mod greedy_choice_tests {
+    use super::greedy_choice;
+
+    /// **A NaN score never wins the greedy walk** (the review of cbf15f7a4): a first NaN is passed over for the largest
+    /// number, a tie keeps the first, and a row of no number chooses nothing.
+    ///
+    /// **Mutation caught:** the NaN check dropped (a first NaN becomes the best, as `score > NaN` is false for every
+    /// later candidate).
+    #[test]
+    fn a_nan_score_never_wins() {
+        let candidates = [7, 8, 9, 10];
+        assert_eq!(
+            greedy_choice(&candidates, &[f32::NAN, 1.0, 3.0, 3.0]),
+            Some(9)
+        );
+        assert_eq!(
+            greedy_choice(&candidates, &[2.0, f32::NAN, -1.0, 0.5]),
+            Some(7)
+        );
+        assert_eq!(greedy_choice(&candidates, &[f32::NAN; 4]), None);
     }
 }

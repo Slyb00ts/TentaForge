@@ -1758,11 +1758,24 @@ impl Loaded {
 /// keeps the n-gram history or the ring of the rows it did not keep, or keeps none of the ones it did.
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
-#[allow(clippy::too_many_lines)]
 fn qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record() {
+    stream_verify_bits(false);
+}
+
+/// [`qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record`] on the in-process tensor pair: every
+/// verify row is the pair's own plain step, and every rank's committed record (its share of the state and the n-gram
+/// history) is the record of the pair's plain steps.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_stream_verify_answers_the_plain_steps_and_commits_their_record_on_a_pair() {
+    stream_verify_bits(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn stream_verify_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load(None, 4_096) else {
+    let Some(mut loaded) = load_on(None, 4_096, &QUESTIONS, pair) else {
         return;
     };
     let vocabulary = loaded.vocabulary as u32;
@@ -2121,10 +2134,25 @@ fn accepted(drafted: &Drafted, seat: usize) -> Vec<usize> {
 /// **Mutation caught:** a tap taken from the wrong layer or before the read (acceptance near zero), a capture or an
 /// append that reads another seat's rows or another pass's (a batched or chunk-run draft unlike the lone one), a
 /// context the append leaves behind its seat's position (every draft empty).
+///
+/// **On a pair** (`..._on_a_pair`) the drafter is split by key heads, each rank drafting its share in one frame with the
+/// other: every draft must be the pair's own lone draft alike, the verified continuation the pair's greedy one and
+/// every draft after a commit the plain steps' draft; the acceptance it prints is compared with one card's.
 #[test]
 #[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
-#[allow(clippy::too_many_lines)]
 fn qwen4_shared_drafter_drafts_its_seats_own_continuation() {
+    shared_drafter_bits(false);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both cards, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; both \
+            cards under their locks"]
+fn qwen4_shared_drafter_drafts_its_seats_own_continuation_on_a_pair() {
+    shared_drafter_bits(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn shared_drafter_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
     let dir = std::path::PathBuf::from(tenta_test_models::path(
@@ -2134,7 +2162,7 @@ fn qwen4_shared_drafter_drafts_its_seats_own_continuation() {
         eprintln!("SKIPPED: {} is absent", dir.display());
         return;
     }
-    let Some(mut loaded) = load_asking(None, 4_096, &DRAFT_QUESTIONS) else {
+    let Some(mut loaded) = load_on(None, 4_096, &DRAFT_QUESTIONS, pair) else {
         return;
     };
     let target = loaded.host.seat(&loaded.text, 0);

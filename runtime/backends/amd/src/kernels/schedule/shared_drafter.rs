@@ -38,17 +38,35 @@ impl ScheduleEngine {
     /// inside the pass), its capture as wide as this engine's passes, no other drafter attached, no seat holding
     /// positions and no prompt pass cut. Asked before anything moves (ABI 20).
     pub(crate) fn shared_drafter_refusal(&self, drafter: &Gemma4Drafter) -> Option<io::Error> {
-        let shape = drafter.shape();
+        self.shared_drafter_refusal_of(drafter.shape(), |rows| drafter.captures_pass(rows))
+    }
+
+    /// [`Self::shared_drafter_refusal`] of a drafter of `shape` capturing the passes `captures` answers: a tensor group
+    /// asks it with a rank's share's shape before the whole drafter is cut.
+    pub(crate) fn shared_drafter_refusal_of(
+        &self,
+        shape: &tenta_execution_artifact::DFlashShape,
+        captures: impl Fn(usize) -> bool,
+    ) -> Option<io::Error> {
         if self.attention.require_vocabulary_head().is_err() || self.verify_rows == 0 {
             return Some(refused(
                 io::ErrorKind::Unsupported,
                 "a drafter needs a model this engine verifies on",
             ));
         }
-        if self.stream.is_none() || self.tensor.is_some() || self.stage.is_some() {
+        // (a tensor group's rank takes its share of a drafter split by key heads, and nothing else; one card the whole
+        // drafter)
+        let rank_share = crate::kernels::gemma4::dflash::stream_rank_geometry(shape);
+        if self.stream.is_none()
+            // (a tensor rank holds a port over every layer: only a pipeline stage is refused)
+            || self.pipeline_stage()
+            || self.tensor.is_some() != rank_share
+            || self.tensor.as_ref().is_some_and(|tensor| tensor.ranks() != 2)
+        {
             return Some(refused(
                 io::ErrorKind::Unsupported,
-                "the shared DFlash 2 drafter drafts beside a routed stream whole on one card",
+                "the shared DFlash 2 drafter drafts beside a routed stream whole on one card, or split over a pair by \
+                 its key heads",
             ));
         }
         if shape.model_dim != self.shape.hidden
@@ -57,7 +75,7 @@ impl ScheduleEngine {
                 .target_layers
                 .iter()
                 .any(|layer| *layer as usize + 1 >= self.shape.layers)
-            || !drafter.captures_pass(self.pass.max(super::PACKED_PROMPT_ROWS))
+            || !captures(self.pass.max(super::PACKED_PROMPT_ROWS))
         {
             return Some(refused(
                 io::ErrorKind::InvalidInput,
@@ -90,6 +108,18 @@ impl ScheduleEngine {
         if let Some(refusal) = self.shared_drafter_refusal(&drafter) {
             return Err((refusal, drafter));
         }
+        // **its rings are records of the one budget** (the review of cbf15f7a4): beside a pool cut at its size every ring
+        // would be backed at the attach, 6 MiB a seat a rank no placement prices, so a card with no budget takes none
+        if self.record_ledger.is_none() && drafter.shape().every_layer_slides() {
+            return Err((
+                refused(
+                    io::ErrorKind::Unsupported,
+                    "the shared DFlash 2 drafter's rings are records of the one budget: a card whose pool is cut at its \
+                     size takes no such drafter",
+                ),
+                drafter,
+            ));
+        }
         let drawn = self
             .runner
             .wait_behind()
@@ -101,6 +131,62 @@ impl ScheduleEngine {
         self.prebuilt = None;
         self.shared_drafter = Some(drafter);
         Ok(())
+    }
+
+    /// **Detaches this rank's share of the shared drafter split over a pair and keeps it here** (the review of cbf15f7a4,
+    /// as `keep_detached_rank` keeps a split DSpine drafter's rank): its contexts are given back at the detach, the share
+    /// itself (its image and buffers) stays on this card, so the same drafter attaches again to this model with nothing
+    /// made or copied. Answers whether a share was kept; one card's whole drafter is never kept.
+    pub(crate) fn keep_detached_share(&mut self) -> bool {
+        if self.tensor.is_none() {
+            return false;
+        }
+        let Some(share) = self.detach_shared_drafter() else {
+            return false;
+        };
+        self.kept_shared_drafter = Some(share);
+        true
+    }
+
+    /// **Why the share kept here cannot attach again now** (asked before anything moves): `None` where no share is kept,
+    /// else the engine's own checks of the share ([`Self::shared_drafter_refusal_of`]).
+    pub(crate) fn kept_share_refusal(&self) -> Option<Option<io::Error>> {
+        let share = self.kept_shared_drafter.as_deref()?;
+        Some(self.shared_drafter_refusal_of(share.shape(), |rows| share.captures_pass(rows)))
+    }
+
+    /// Whether a share of the split shared drafter is kept here.
+    pub(crate) const fn keeps_a_share(&self) -> bool {
+        self.kept_shared_drafter.is_some()
+    }
+
+    /// **Attaches the share kept here again** ([`Self::attach_shared_drafter`] over it). A refused attach keeps it here.
+    ///
+    /// # Errors
+    ///
+    /// No share kept, or the attach's refusal.
+    pub(crate) fn attach_kept_share(&mut self) -> io::Result<()> {
+        let share = self.kept_shared_drafter.take().ok_or_else(|| {
+            refused(
+                io::ErrorKind::Unsupported,
+                "no share of the split shared drafter is kept on this card",
+            )
+        })?;
+        self.attach_shared_drafter(share).map_err(|(error, share)| {
+            self.kept_shared_drafter = Some(share);
+            error
+        })
+    }
+
+    /// **Drops the share kept here** (its drafter is released, or another drafter attaches in its place), the card's
+    /// queue waited first. Answers whether one was.
+    pub(crate) fn drop_kept_share(&mut self) -> bool {
+        let Some(share) = self.kept_shared_drafter.take() else {
+            return false;
+        };
+        let _ = self.runner.wait_behind();
+        drop(share);
+        true
     }
 
     /// **Detaches the shared drafter**, if one is attached, the card's queue waited first (its extents are unmapped as
@@ -202,14 +288,17 @@ impl ScheduleEngine {
     /// and any other continues one only while the seat holds it and has not gone `DRAFTER_IDLE_PASSES` decode passes
     /// without asking a draft (a seat the host's gate holds plain or let go). `false` with no drafter.
     pub(super) fn shared_drafter_feeds(&self, seat: usize, first: usize) -> bool {
-        self.shared_drafter.as_deref().is_some_and(|drafter| {
-            first == 0
-                || tenta_pool_runtime::draft_contexts::feeds_drafter(
-                    &self.asked,
-                    seat,
-                    drafter.held(seat),
-                )
-        })
+        // (a seat whose request drafts nothing, `seat_drafts`, was promised no ring: it captures and appends nothing, so
+        // it never takes a ring its promise did not price; the review of cbf15f7a4)
+        self.seat_drafts(seat)
+            && self.shared_drafter.as_deref().is_some_and(|drafter| {
+                first == 0
+                    || tenta_pool_runtime::draft_contexts::feeds_drafter(
+                        &self.asked,
+                        seat,
+                        drafter.held(seat),
+                    )
+            })
     }
 
     /// **Whether a pass of `real` rows feeds the shared drafter**: one of its seats does ([`Self::shared_drafter_feeds`]).
@@ -552,6 +641,160 @@ impl ScheduleEngine {
             });
         self.shared_drafter = Some(drafter);
         Ok(drafted?.into_iter().next().unwrap_or_default())
+    }
+
+    /// **A split draft's plan on the drafter's card** (rank zero of a pair whose drafter is split by key heads): the
+    /// answers kept drafts give and the passes to run, each drafted seat's block mapped
+    /// (`Gemma4Drafter::plan_draft`).
+    ///
+    /// # Errors
+    /// No drafter attached.
+    pub(crate) fn shared_plan_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+    ) -> io::Result<tenta_pool_runtime::draft_contexts::DraftPlan> {
+        let drafter = self
+            .shared_drafter
+            .as_deref_mut()
+            .ok_or_else(|| refused(io::ErrorKind::Unsupported, "no drafter is attached"))?;
+        Ok(drafter.plan_draft(requests, want))
+    }
+
+    /// **Another rank takes the drafter's card's plan** (`Gemma4Drafter::adopt_draft_plan`): its plan and whether every
+    /// seat of `drafting` stands mapped here.
+    ///
+    /// # Errors
+    /// No drafter attached.
+    pub(crate) fn shared_adopt_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+        drafting: &[(usize, usize, u32)],
+    ) -> io::Result<(tenta_pool_runtime::draft_contexts::DraftPlan, bool)> {
+        let drafter = self
+            .shared_drafter
+            .as_deref_mut()
+            .ok_or_else(|| refused(io::ErrorKind::Unsupported, "no drafter is attached"))?;
+        Ok(drafter.adopt_draft_plan(requests, want, drafting))
+    }
+
+    /// **Runs a split draft's passes on this rank** (the drafter split over a pair by key heads, every rank at once): each
+    /// pass in one frame of the group, this rank's share of every layer summed with the other's before the residual
+    /// reads it (`TensorStep::draft_sum`), so both ranks hold the same rows; the drafter's card (`answers`, rank zero)
+    /// then runs this program's whole head over the proposal rows, the selector and its walk, and answers every request
+    /// as [`Self::shared_draft`] does. Another rank answers nothing.
+    ///
+    /// # Errors
+    /// No drafter attached, a group that frames no pass of the draft's width, or a pass that failed.
+    pub(crate) fn shared_group_run_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+        mut plan: tenta_pool_runtime::draft_contexts::DraftPlan,
+        answers: bool,
+    ) -> io::Result<Vec<Vec<u32>>> {
+        let mut drafter = self
+            .shared_drafter
+            .take()
+            .ok_or_else(|| refused(io::ErrorKind::Unsupported, "no drafter is attached"))?;
+        let want = want.clamp(1, drafter.shape().block_size - 1);
+        let drafting = std::mem::take(&mut plan.drafting);
+        let mut ran = Ok(());
+        for chunk in drafting.chunks(tenta_pool_runtime::draft_contexts::DRAFT_REQUESTS) {
+            match self.shared_group_draft_pass(&mut drafter, chunk, want, answers) {
+                Ok(picked) => drafter.note_drafted(requests, chunk, picked, &mut plan.answers),
+                Err(error) => {
+                    ran = Err(error);
+                    break;
+                }
+            }
+        }
+        self.shared_drafter = Some(drafter);
+        ran.map(|()| plan.answers)
+    }
+
+    /// **One pass of a split draft on this rank** (the group's frame at the pass's width): the program's gather of the
+    /// block's words, the drafter's layers with each reduce point's sum, and on the drafter's card (`answers`) the head,
+    /// the selector and the walk.
+    fn shared_group_draft_pass(
+        &mut self,
+        drafter: &mut Gemma4Drafter,
+        drafting: &[(usize, usize, u32)],
+        want: usize,
+        answers: bool,
+    ) -> io::Result<Vec<Vec<u32>>> {
+        let pass = drafter.draft_pass_rows(drafting.len());
+        let table = self.weights.address(self.embedding_offset)?;
+        let head_base = self.weights.base_for(self.head.offset)?;
+        let head = self.head;
+        let (plane, base) = self.draft_head_plane(&head, head_base);
+        let vocabulary = self.vocabulary;
+        let hidden = self.shape.hidden;
+        let (ids, hidden_rows, rows) =
+            drafter.write_block_ids(drafting.iter().map(|(_, _, anchor)| *anchor))?;
+        let mut segment = vec![embedding_gather(
+            self.embedding_kind,
+            self.embedding_group_shift,
+            hidden_rows,
+            table,
+            ids,
+            rows,
+            hidden,
+            self.embedding_row_bytes,
+        )?];
+        let placed: Vec<(usize, usize)> = drafting
+            .iter()
+            .map(|(seat, position, _)| (*seat, *position))
+            .collect();
+        let mut step = self.tensor_frame(pass, None)?.ok_or_else(|| {
+            refused(
+                io::ErrorKind::Unsupported,
+                "the group frames no pass of a split draft's width",
+            )
+        })?;
+        step.draft_frame();
+        let (layers, points) =
+            drafter.draft_layers_plan(&placed, want, Some(step.stream_partial()))?;
+        let projected = drafter.projected_rows();
+        let mut at = 0;
+        for (cut, exchange) in points {
+            segment.extend_from_slice(&layers[at..cut]);
+            at = cut;
+            step.draft_sum(
+                &mut self.runner,
+                &mut segment,
+                exchange,
+                (projected, hidden),
+                pass,
+            )?;
+        }
+        segment.extend_from_slice(&layers[at..]);
+        let scanned = drafting.len() * want;
+        if answers {
+            segment.extend(drafter.proposals_plan(scanned, |logits, tile, rows| {
+                pass_width_admitted(rows)?;
+                Ok(tensor::with_output_stride(
+                    gemm(&plane, logits, tile, base, rows),
+                    vocabulary,
+                ))
+            })?);
+        }
+        step.finish(&mut self.runner, &segment, self.tensor.as_mut())?;
+        if !answers {
+            return Ok(vec![Vec::new(); drafting.len()]);
+        }
+        let requests: Vec<crate::kernels::dflash::DraftRequest> = drafting
+            .iter()
+            .map(
+                |&(seat, position, anchor)| crate::kernels::dflash::DraftRequest {
+                    seat,
+                    position,
+                    anchor,
+                },
+            )
+            .collect();
+        drafter.walk_proposals(&requests, want)
     }
 
     /// **One draft pass** over `drafting` (`(seat, position, anchor)`, each seat's context standing at its position and

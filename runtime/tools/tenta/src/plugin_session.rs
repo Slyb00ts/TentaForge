@@ -6711,6 +6711,10 @@ impl PluginHost {
         let mut host_bytes = crate::backend::drafter_host_bytes(self.chosen, &sizing)
             .transpose()?
             .unwrap_or(0);
+        // (a DFlash drafter split by key heads holds its host tables, a selector's codebooks, on every rank)
+        if split_dspine && matches!(sizing, crate::backend::DrafterSizing::DFlash(_)) {
+            host_bytes = host_bytes.saturating_mul(rank_bytes.len() as u64);
+        }
         let mapped_host_bytes =
             crate::backend::drafter_mapped_host_bytes(self.chosen, &sizing, window)
                 .saturating_mul(rank_bytes.len().max(1) as u64);
@@ -7027,9 +7031,17 @@ impl PluginHost {
                 DrafterImage::DSpine(image) => crate::backend::DrafterSizing::DSpine(&image.shape),
                 DrafterImage::Mtp(_) => return None,
             };
-            // a DSpine drafter its group really split carries a share a rank in its plan (never the flag alone)
-            let split_ranks = (matches!(image, DrafterImage::DSpine(_))
-                && plan.rank_bytes.len() > 1)
+            // a DSpine drafter its group really split carries a share a rank in its plan (never the flag alone), and so
+            // does a DFlash drafter split by key heads
+            let split_ranks = (match &image {
+                DrafterImage::DSpine(_) => true,
+                DrafterImage::DFlash(image) => crate::backend::drafter_splits_by_key_heads(
+                    self.chosen,
+                    &image.shape,
+                    plan.rank_bytes.len(),
+                ),
+                DrafterImage::Mtp(_) => false,
+            } && plan.rank_bytes.len() > 1)
                 .then_some(plan.rank_bytes.len());
             crate::backend::drafter_seat_record_bytes(self.chosen, &sizing, split_ranks)
         });

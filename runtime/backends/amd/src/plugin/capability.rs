@@ -283,8 +283,8 @@ pub fn dflash_group_one_budget_bytes(
     ranks: usize,
     window: usize,
 ) -> std::io::Result<Vec<u64>> {
-    if gemma4_dflash_splits(shape, ranks) {
-        return gemma4_split_shares(shape, (seats, window), append_rows, ranks);
+    if dflash_splits_by_key_heads(shape, ranks) {
+        return key_head_split_shares(shape, (seats, window), append_rows, ranks);
     }
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
@@ -294,6 +294,43 @@ pub fn dflash_group_one_budget_bytes(
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;
     }
     Ok(shares)
+}
+
+/// **Whether the shared DFlash 2 drafter of `shape` splits over a tensor group of `ranks` cards by key heads**: a pair
+/// only (the rank program's geometry, eight heads of 128 over one), the whole shape the mixed engine's stream geometry.
+/// A group of more cards than the drafter's two key heads would need vLLM's replication of key heads, not built.
+#[must_use]
+pub fn stream_dflash_splits(shape: &tenta_execution_artifact::DFlashShape, ranks: usize) -> bool {
+    ranks == 2
+        && crate::kernels::gemma4::dflash::stream_geometry(shape)
+        && tenta_execution_artifact::dflash_rank_shape(shape, ranks)
+            .is_ok_and(|rank| crate::kernels::gemma4::dflash::stream_rank_geometry(&rank))
+}
+
+/// **Whether this backend splits a DFlash drafter over a tensor group of `ranks` by key heads, each rank's share holding
+/// its contexts**: Gemma 4's ([`gemma4_dflash_splits`]) or the mixed engine's shared DFlash 2 drafter
+/// ([`stream_dflash_splits`]).
+#[must_use]
+pub fn dflash_splits_by_key_heads(
+    shape: &tenta_execution_artifact::DFlashShape,
+    ranks: usize,
+) -> bool {
+    gemma4_dflash_splits(shape, ranks) || stream_dflash_splits(shape, ranks)
+}
+
+/// **One drafting seat's record of `P` on each rank of a pair that splits the shared DFlash 2 drafter by key heads**
+/// ([`stream_dflash_splits`]): every rank maps its share's ring, the rank shape's
+/// ([`shared_drafter_seat_record_bytes`]). `None` where the group does not split it.
+#[must_use]
+pub fn stream_split_seat_record_bytes(
+    shape: &tenta_execution_artifact::DFlashShape,
+    ranks: usize,
+) -> Option<Vec<u64>> {
+    if !stream_dflash_splits(shape, ranks) {
+        return None;
+    }
+    let rank = tenta_execution_artifact::dflash_rank_shape(shape, ranks).ok()?;
+    Some(vec![shared_drafter_seat_record_bytes(&rank)?; ranks])
 }
 
 /// **Whether this backend splits Gemma 4's DFlash drafter over a tensor group of `ranks` by key heads** (ADR-0049, the
@@ -309,17 +346,18 @@ pub fn gemma4_dflash_splits(shape: &tenta_execution_artifact::DFlashShape, ranks
             .is_ok_and(|rank| crate::kernels::gemma4::dflash::gemma4_rank_geometry(&rank))
 }
 
-/// **What each rank of a group of `ranks` holds of Gemma 4's drafter split by key heads** ([`gemma4_dflash_splits`]),
+/// **What each rank of a group of `ranks` holds of a DFlash drafter split by key heads** ([`dflash_splits_by_key_heads`]),
 /// in rank order: its share's buffers and image and its share's contexts, backed whole at the attach (a rank backs its
-/// pool whole at the cut). The drafter's card's load-time peak past it is [`gemma4_dflash_split_peak`].
-fn gemma4_split_shares(
+/// pool whole at the cut; the shared DFlash 2 drafter's contexts are records of `P`, none here). The drafter's card's
+/// load-time peak past it is [`dflash_key_head_split_peak`].
+fn key_head_split_shares(
     shape: &tenta_execution_artifact::DFlashShape,
     (seats, window): (usize, usize),
     append_rows: usize,
     ranks: usize,
 ) -> std::io::Result<Vec<u64>> {
     Ok(vec![
-        gemma4_split_share(
+        key_head_split_share(
             shape,
             (seats, window),
             append_rows,
@@ -329,7 +367,7 @@ fn gemma4_split_shares(
     ])
 }
 
-fn gemma4_split_share(
+fn key_head_split_share(
     shape: &tenta_execution_artifact::DFlashShape,
     (seats, window): (usize, usize),
     append_rows: usize,
@@ -344,20 +382,20 @@ fn gemma4_split_share(
     )
 }
 
-/// **The bytes the drafter's card holds past its share of Gemma 4's drafter split by key heads, from the drafter's load
+/// **The bytes the drafter's card holds past its share of a DFlash drafter split by key heads, from the drafter's load
 /// to the attach that cuts it** (the whole drafter's fixed part over the share; zero where the share is the larger).
 ///
 /// # Errors
 ///
 /// A shape whose layout the drafter refuses, or a group it does not split over.
-pub fn gemma4_dflash_split_peak(
+pub fn dflash_key_head_split_peak(
     shape: &tenta_execution_artifact::DFlashShape,
     seats: usize,
     append_rows: usize,
     ranks: usize,
     window: usize,
 ) -> std::io::Result<u64> {
-    let share = gemma4_split_share(shape, (seats, window), append_rows, ranks)?;
+    let share = key_head_split_share(shape, (seats, window), append_rows, ranks)?;
     let whole = gemma4_dflash_device_bytes(shape, (seats, window), append_rows)?;
     Ok(whole.saturating_sub(share))
 }
@@ -502,8 +540,8 @@ pub fn dflash_group_device_bytes(
     ranks: usize,
     window: usize,
 ) -> std::io::Result<Vec<u64>> {
-    if gemma4_dflash_splits(shape, ranks) {
-        return gemma4_split_shares(shape, (seats, window), append_rows, ranks);
+    if dflash_splits_by_key_heads(shape, ranks) {
+        return key_head_split_shares(shape, (seats, window), append_rows, ranks);
     }
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
