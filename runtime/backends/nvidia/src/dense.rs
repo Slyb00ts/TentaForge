@@ -916,6 +916,15 @@ impl DenseProgram {
         }
     }
 
+    /// **Whether Gemma 4's pool holds E4M3 codes** (a byte an element, chosen at its cut); false for every other
+    /// program, whose E4M3 cache is [`DenseEngine::set_kv_e4m3`]'s.
+    fn gemma4_codes(&self) -> bool {
+        match self {
+            Self::Llama(_) => false,
+            Self::Gemma4(gemma) => gemma.codes(),
+        }
+    }
+
     /// **The lanes a seat's table holds a region of each** (Gemma 4's, `KvRows::lanes`): one for every other
     /// program.
     fn lanes(&self) -> usize {
@@ -2379,7 +2388,11 @@ impl DenseEngine {
                 kv_heads,
                 longest,
             );
-            let slot_bytes = (CUDA_POOL_BLOCK_POSITIONS * kv_heads * head) as usize * 2;
+            let slot_bytes = crate::engine::staged_reads::staging_slot_bytes(
+                kv_heads,
+                head,
+                gemma.element_bytes(),
+            );
             // every query head's split records of a pass's rows (the floor's, the word of a seat past the card) at the
             // window's most splits, the most the windows map; a seat's map takes its reach's
             let target = target_of(&self.card)?;
@@ -2538,10 +2551,13 @@ impl DenseEngine {
         self.pools.len()
     }
 
-    /// Bytes one block of one layer's key pool (or value pool) takes: the f16 rows, or the E4M3 rows with their scales.
+    /// Bytes one block of one layer's key pool (or value pool) takes: the f16 rows, the E4M3 rows with their scales, or
+    /// Gemma 4's E4M3 codes (a byte an element, no scale).
     #[must_use]
     pub fn pool_block_bytes(&self) -> u64 {
-        if self.kv_e4m3.is_some() {
+        if self.program.gemma4_codes() {
+            u64::from(self.program.kv_heads() * CUDA_POOL_BLOCK_POSITIONS * self.program.head_dim())
+        } else if self.kv_e4m3.is_some() {
             kv_e4m3::block_bytes(
                 self.program.kv_heads(),
                 CUDA_POOL_BLOCK_POSITIONS,
@@ -2553,10 +2569,10 @@ impl DenseEngine {
         }
     }
 
-    /// Whether the pools hold E4M3 rows ([`Self::set_kv_e4m3`]).
+    /// Whether the pools hold E4M3 rows ([`Self::set_kv_e4m3`]) or Gemma 4's E4M3 codes.
     #[must_use]
-    pub const fn kv_e4m3(&self) -> bool {
-        self.kv_e4m3.is_some()
+    pub fn kv_e4m3(&self) -> bool {
+        self.kv_e4m3.is_some() || self.program.gemma4_codes()
     }
 
     /// **Switches the key/value cache to E4M3** (`evidence/TF-P02-104/fp8-kv-design-20261027.md`): every position of every kv

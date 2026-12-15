@@ -60,6 +60,8 @@ pub(crate) const STAGED_PARTS_A_LAUNCH: usize = 4;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StagedSource {
     pub(crate) width: usize,
+    /// A pool element's bytes (2, or 1 for Gemma 4's E4M3 codes): the slot pitch the tiles read is `width` over it.
+    pub(crate) element_bytes: usize,
     pub(crate) pitch: usize,
     pub(crate) block_bytes: usize,
     pub(crate) keys_at: usize,
@@ -183,6 +185,13 @@ const fn whole_granules(len: usize, granule: usize) -> usize {
     } else {
         len.div_ceil(granule) * granule
     }
+}
+
+/// **A staging slot's bytes a side**: a block's 16 rows of the full lane's key heads, `element_bytes` an element (2, or 1
+/// for Gemma 4's E4M3 codes). A run's copy lands its slots this far apart, and the staged tiles read a slot's rows
+/// [`StagedLayer::tier`]'s pitch (`width / element_bytes` elements) apart, so the two meet only at the pool's own element.
+pub(crate) const fn staging_slot_bytes(kv_heads: u32, head: u32, element_bytes: usize) -> usize {
+    (16 * kv_heads * head) as usize * element_bytes
 }
 
 /// **The plan of the pass in flight**: the lane it stages, the split its parts were cut for, the first staged id and
@@ -535,7 +544,7 @@ impl StagedLayer<'_> {
             base,
             base + half,
             self.pass.stage_from,
-            u32::try_from(self.source.width / 2).unwrap_or(u32::MAX),
+            u32::try_from(self.source.width / self.source.element_bytes).unwrap_or(u32::MAX),
         )
     }
 
@@ -571,10 +580,18 @@ impl StagedLayer<'_> {
             width,
             pitch,
             block_bytes,
+            element_bytes: _,
             keys_at,
             values_at,
             lanes_at,
         } = self.source;
+        // the slots the copies land are the slots the tiles read (`staging_slot_bytes` at the pool's element)
+        if 16 * width != windows.slot_bytes {
+            return Err(EngineError(format!(
+                "staged slots of {} bytes beside rows of {width} bytes: the windows were sized at another element",
+                windows.slot_bytes
+            )));
+        }
         for run in &part.copies {
             let rows = 16 * run.count as usize;
             for (side, at) in [(0, keys_at), (half, values_at)] {
@@ -647,10 +664,124 @@ impl Drop for StagedWindows {
 #[cfg(test)]
 mod tests {
     use super::{
-        STAGED_WINDOWS, StagedParts, StagingCut, StagingShape, staging_sizes, whole_granules,
-        windows_reach,
+        STAGED_WINDOWS, StagedParts, StagedSource, StagedWindows, StagingCut, StagingShape,
+        staging_sizes, staging_slot_bytes, whole_granules, windows_reach,
     };
     use crate::kernel::Target;
+
+    /// **A staged pass's runs land where its tiles read them, at either element** (ignored: a card): a seat's history in
+    /// store slots 0, 1, 4 and 5 (two runs, the second landing at staging slot 2) is staged into the windows of a pool
+    /// of halves and one of E4M3 codes (two key heads of 64, store rows 64 bytes wider than a position's), and every
+    /// staged entry of the table holds, at the address [`super::StagedLayer::tier`] names (its slot's 16 rows a pitch of
+    /// `width / element_bytes` elements apart), its store block's rows, keys and values. **Mutation.** Size the slots at
+    /// two bytes an element again (the windows the dense engine opened for its code pool): the second run lands at the
+    /// half-precision slot and the code pool's check fails.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_staged_passs_runs_land_where_its_tiles_read_them() {
+        let card = crate::driver::Driver::load()
+            .expect("driver")
+            .open(0)
+            .expect("card 0");
+        let compute = card
+            .create_stream(crate::driver::StreamKind::blocking())
+            .expect("a stream");
+        let (kv_heads, head, store_blocks) = (2_u32, 64_u32, 8_usize);
+        let entries = [100_u32, 101, 104, 105];
+        for element_bytes in [2_usize, 1] {
+            let width = (kv_heads * head) as usize * element_bytes;
+            let pitch = width + 64;
+            let block_bytes = 16 * pitch;
+            let values_at = store_blocks * block_bytes;
+            let mut store = card.alloc_pinned(2 * values_at).expect("a store");
+            let bytes: Vec<u8> = (0..2 * values_at)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            store.copy_in(0, &bytes).expect("filled");
+            let mut windows = StagedWindows::new(
+                &card,
+                (
+                    store_blocks as u32,
+                    staging_slot_bytes(kv_heads, head, element_bytes),
+                    0,
+                ),
+                (0, StagedParts::Whole),
+                store_blocks,
+            )
+            .expect("windows");
+            let reach = 16 * entries.len();
+            assert!(windows.map(reach, StagingCut::WHOLE).expect("mapped"));
+            assert!(
+                windows.plan(0, (reach as u32, 1), &entries, entries.len(), (100, 16)),
+                "the history is staged"
+            );
+            let plan = windows.pass.as_ref().expect("a plan");
+            assert!(
+                plan.plan
+                    .parts
+                    .iter()
+                    .map(|part| part.copies.len())
+                    .sum::<usize>()
+                    >= 2,
+                "two runs"
+            );
+            let layer = windows
+                .layer(
+                    0,
+                    &store,
+                    StagedSource {
+                        width,
+                        element_bytes,
+                        pitch,
+                        block_bytes,
+                        keys_at: 0,
+                        values_at,
+                        lanes_at: None,
+                    },
+                )
+                .expect("the lane's layer");
+            windows.begin(&compute).expect("begun");
+            for part in 0..layer.parts().len() {
+                layer.stage(part, &compute).expect("staged");
+            }
+            compute.synchronize().expect("synchronized");
+            windows.copy.synchronize().expect("copied");
+            let (keys, values, stage_from, tier_pitch) = layer.tier();
+            let base = windows.windows.buffer().address();
+            let mut staged = vec![0_u8; windows.windows.mapped_bytes()];
+            windows
+                .windows
+                .buffer()
+                .view(0, staged.len())
+                .expect("a view")
+                .read(&mut staged)
+                .expect("read");
+            let row = tier_pitch as usize * element_bytes;
+            let table: Vec<u32> = windows
+                .table_bytes
+                .chunks(4)
+                .map(|word| u32::from_le_bytes(word.try_into().expect("a word")))
+                .collect();
+            let mut checked = 0;
+            for (entry, &id) in entries.iter().zip(&table) {
+                assert!(id >= stage_from, "every block of the history is staged");
+                let (slot, from) = ((id - stage_from) as usize, (entry - 100) as usize);
+                for (side, store_at) in [(keys, 0), (values, values_at)] {
+                    for r in 0..16 {
+                        let at = (side - base) as usize + (slot * 16 + r) * row;
+                        let source = store_at + from * block_bytes + r * pitch;
+                        assert_eq!(
+                            staged[at..at + width],
+                            bytes[source..source + width],
+                            "element {element_bytes}: store slot {from}'s row {r} at staged slot {slot}"
+                        );
+                    }
+                }
+                checked += 1;
+            }
+            assert_eq!(checked, entries.len());
+        }
+    }
 
     /// Gemma 4 31B's full lane on sm_86: four key heads of 512, 32 query heads, records of 1,040 bytes (half columns), a
     /// 256-row floor, windows of 512 slots of 64 KiB at most (the 262,400-position window's split of 8,192).

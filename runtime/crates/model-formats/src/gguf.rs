@@ -574,6 +574,9 @@ pub trait GgufMetadata {
     fn array(&self, key: &str) -> Option<&MetadataArray>;
     /// The tensor directory, in the file's order.
     fn tensors(&self) -> &[TensorDescriptor];
+    /// **Whether the release door wrote this header** (a release directory's: no header, `data_offset` zero), not a GGUF
+    /// file: a key only the door writes (`tentaforge.release.*`) is read from such a header alone.
+    fn is_release(&self) -> bool;
     /// The value of a key.
     fn metadata(&self, key: &str) -> Option<&MetadataValue> {
         self.metadata_entries()
@@ -593,6 +596,9 @@ impl GgufMetadata for GgufDocument {
     fn tensors(&self) -> &[TensorDescriptor] {
         GgufDocument::tensors(self)
     }
+    fn is_release(&self) -> bool {
+        GgufDocument::is_release(self)
+    }
 }
 
 impl GgufMetadata for GgufHeader {
@@ -607,6 +613,9 @@ impl GgufMetadata for GgufHeader {
     }
     fn tensors(&self) -> &[TensorDescriptor] {
         &self.tensors
+    }
+    fn is_release(&self) -> bool {
+        self.data_offset == 0
     }
 }
 

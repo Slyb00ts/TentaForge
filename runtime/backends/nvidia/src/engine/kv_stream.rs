@@ -2627,13 +2627,13 @@ impl KvStreamSide {
     }
 
     /// **What attention layer `layer` (its pool pair's index in the store) of lane `lane` reads staged**, its key heads
-    /// `width` bytes a position at `offset` bytes of a store row of `pitch` bytes, and its indexer lane where the store
+    /// `width` bytes a position at `offset` bytes of a store row of `pitch` bytes (elements of `element_bytes`), and its indexer lane where the store
     /// holds lanes (the `Stream` engine's, the layer's `layer`-th): `None` where the pass in flight stages nothing of the
     /// lane.
     pub(crate) fn staged_layer(
         &self,
         (lane, layer): (usize, usize),
-        (width, pitch, offset): (usize, usize, usize),
+        (width, pitch, offset, element_bytes): (usize, usize, usize, usize),
     ) -> Option<super::staged_reads::StagedLayer<'_>> {
         let streaming = self.streaming.as_ref()?;
         let (store, keys_at, values_at, block_bytes) = streaming.store_source(layer)?;
@@ -2643,6 +2643,7 @@ impl KvStreamSide {
             store,
             super::staged_reads::StagedSource {
                 width,
+                element_bytes,
                 pitch,
                 block_bytes,
                 keys_at: keys_at + offset,

@@ -2082,6 +2082,9 @@ struct FlashSplit {
 /// The model's shape, read from the GGUF metadata.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineShape {
+    /// **An E4M3 cache of this shape holds codes alone**: a byte an element and no scale a position (Gemma 4's pool,
+    /// ADR-0050 amendment of 2026-12-15); false where it holds E4M3 rows beside an `f32` scale (the dense cache).
+    pub e4m3_codes_alone: bool,
     pub layers: usize,
     pub hidden: u32,
     pub q_heads: u32,
@@ -2138,10 +2141,13 @@ pub(crate) fn streamed_store_pieces(
 }
 
 /// **Bytes one pool block of one cached layer of `shape` takes**, keys and values: E4M3 rows (`head_dim` codes and an
-/// `f32` scale a position and key head) under `kv_e4m3`, else half precision.
+/// `f32` scale a position and key head, or the codes alone where [`EngineShape::e4m3_codes_alone`]) under `kv_e4m3`,
+/// else half precision.
 #[must_use]
 pub(crate) const fn pool_block_bytes_of(shape: &EngineShape, kv_e4m3: bool) -> u64 {
-    if kv_e4m3 {
+    if kv_e4m3 && shape.e4m3_codes_alone {
+        2 * shape.kv_heads as u64 * CUDA_POOL_BLOCK_POSITIONS as u64 * shape.head_dim as u64
+    } else if kv_e4m3 {
         2 * kv_e4m3::block_bytes(shape.kv_heads, CUDA_POOL_BLOCK_POSITIONS, shape.head_dim)
     } else {
         shape.kv_block_bytes_per_layer()
@@ -2798,6 +2804,7 @@ impl Engine {
     pub fn shape_of(file: &GgufFile) -> R<EngineShape> {
         let u = |k: &str| file.unsigned(k).map_err(fail);
         Ok(EngineShape {
+            e4m3_codes_alone: false,
             // a model with a multi-token-prediction block keeps it after its last layer: the engine runs the others
             layers: (u("qwen35.block_count")?
                 - file.unsigned("qwen35.nextn_predict_layers").unwrap_or(0))
@@ -10485,6 +10492,7 @@ impl EngineShape {
     #[must_use]
     pub const fn of_dense(shape: &crate::dense::DenseShape) -> Self {
         Self {
+            e4m3_codes_alone: false,
             layers: shape.layers,
             hidden: shape.hidden,
             q_heads: shape.q_heads,
@@ -11600,6 +11608,7 @@ mod tests {
 
     fn qwen38_27b() -> EngineShape {
         EngineShape {
+            e4m3_codes_alone: false,
             layers: 64,
             hidden: 5120,
             q_heads: 24,

@@ -165,6 +165,8 @@ fn byte_rows(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowedPlace {
     pub(crate) offset: u32,
+    /// A pool element's bytes: 2 (half precision) or 1 (Gemma 4's E4M3 codes).
+    pub(crate) element_bytes: u32,
     pub(crate) pitch: u32,
     pub(crate) window: u32,
     pub(crate) origins: u64,
@@ -228,7 +230,7 @@ impl PassAttention<'_> {
                     .into(),
             );
         }
-        let at = place.offset as usize * 2;
+        let at = place.offset as usize * place.element_bytes as usize;
         let view = |pool: &'p DeviceBuffer| {
             pool.view(at, pool.len().saturating_sub(at))
                 .map_err(super::fail)
@@ -259,7 +261,7 @@ impl PassAttention<'_> {
     fn place_store(&self) -> (u64, u64, u32) {
         match self.place {
             Some(place) if place.store.2 != u32::MAX => {
-                let at = u64::from(place.offset) * 2;
+                let at = u64::from(place.offset) * u64::from(place.element_bytes);
                 (place.store.0 + at, place.store.1 + at, place.store.2)
             }
             _ => NO_TIER,

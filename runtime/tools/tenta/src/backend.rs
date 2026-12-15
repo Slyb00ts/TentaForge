@@ -807,6 +807,19 @@ impl Backend {
         matches!(self, Self::Amd)
     }
 
+    /// **Whether a release's own FP8 cache declaration is this backend's default cache** (ADR-0050 amendment of
+    /// 2026-12-15; `kv_cache_scheme` / `kv_cache_quant_algo`, [`tenta_serving::ModelClass::release_cache_fp8`]): asked as
+    /// a preferred plan entry where nothing is written, which a load whose card does not build the release's cache answers
+    /// with the half-precision one. NVIDIA's (Gemma 4's pool of codes on one sm_121a card); AMD and the Apple GPU read a
+    /// class's own declaration instead, and adopt the release's when their roads do (`evidence/PERF-EXCHANGE`).
+    pub(crate) const fn takes_a_releases_declared_cache(self) -> bool {
+        match self {
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => true,
+            _ => false,
+        }
+    }
+
     /// Whether `--precision fp8` means the FP8 (E4M3) key/value cache alone on this backend: the NVIDIA backend
     /// computes the cache pair (dense models) and no FP8 prompt or decode products, so its prompt and decode parts stay
     /// exact and its model-declared defaults do not apply.
@@ -1537,11 +1550,20 @@ pub(crate) fn may_share_host_memory(backend: Backend) -> bool {
 /// from 980 to 68 MB when its host tier was fed from the OS).
 pub(crate) fn system_memory_or_os() -> tenta_serving::placement::SystemMemory {
     let read = tenta_serving::placement::SystemMemory::read();
-    match (read.available(), os_available_memory()) {
-        (None, Some(available)) => {
+    match available_or_os(read.available(), os_available_memory()) {
+        Some(available) if read.available().is_none() => {
             tenta_serving::placement::SystemMemory::from_os_available(available)
         }
         _ => read,
+    }
+}
+
+/// **[`system_memory_or_os`]'s rule over its two readings**: `MemAvailable` where `/proc/meminfo` answers it, else the
+/// operating system's own call, else unread.
+pub(crate) const fn available_or_os(meminfo: Option<u64>, os: Option<u64>) -> Option<u64> {
+    match meminfo {
+        Some(available) => Some(available),
+        None => os,
     }
 }
 
@@ -1760,13 +1782,23 @@ pub(crate) fn nvidia_mixed_proven(scope: MixedScope) -> Result<(), &'static str>
     not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
     allow(dead_code)
 )]
-const NVIDIA_DENSE_MIXED_PROVEN: &[MixedProof] = &[MixedProof {
-    compute_capability: (12, 1),
-    kv_cache: "f16",
-    tower: false,
-    cards: 1,
-    evidence: "evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-riders-20261213.md",
-}];
+const NVIDIA_DENSE_MIXED_PROVEN: &[MixedProof] = &[
+    MixedProof {
+        compute_capability: (12, 1),
+        kv_cache: "f16",
+        tower: false,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-riders-20261213.md",
+    },
+    // the pool of E4M3 codes (ADR-0050 amendment of 2026-12-15): the mixed-pass test's second road
+    MixedProof {
+        compute_capability: (12, 1),
+        kv_cache: "fp8",
+        tower: false,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fp8-cache-20261215.md",
+    },
+];
 
 /// [`NVIDIA_DENSE_MIXED_PROVEN`]'s scope: `Ok` where an entry covers it (a drafter attached or not), else the name of what
 /// is outside it.
@@ -6753,6 +6785,41 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(nvidia_driver_ordinal(0), None);
     }
 
+    /// **The NVIDIA road's table warm-up, on Linux and on Windows** (the review of 015fb7128, its Medium 1): the shared
+    /// executor sizes the n-gram table's warm-up from the reading the session hands it (`host_available`,
+    /// [`system_memory_or_os`]) on every backend, so NVIDIA's Stream engine on Windows (no `/proc/meminfo`, the driver
+    /// layer's own reading) now warms where it read nothing and warmed nothing, and on Linux it reads `MemAvailable` as
+    /// before. Each row: `/proc/meminfo`'s figure, the OS call's, and the warm-up's bytes for Qwen4-35B-A3B's 12.8 GB
+    /// table beside its 20.2 GB of other bytes.
+    #[test]
+    fn the_nvidia_roads_warm_up_reads_one_reading_on_every_system() {
+        use tenta_serving::side_rows::{WARM_MARGIN_BYTES, warm_budget, warm_reading};
+        let gib = 1_u64 << 30;
+        let (table, kept) = (12_800_000_000_u64, 20_200_000_000_u64);
+        let room = |available: u64| available - kept - WARM_MARGIN_BYTES;
+        // (system, /proc/meminfo, the OS call, the warm-up's bytes)
+        let rows: [(&str, Option<u64>, Option<u64>, u64); 5] = [
+            ("Linux, a 128 GiB host", Some(128 * gib), Some(1), table),
+            (
+                "Linux, a 30 GiB host",
+                Some(30 * gib),
+                Some(128 * gib),
+                room(30 * gib),
+            ),
+            ("Windows, a 64 GiB host", None, Some(64 * gib), table),
+            ("Windows, a 24.4 GB host", None, Some(24_400_000_000), 0),
+            ("a host read by neither", None, None, 0),
+        ];
+        for (system, meminfo, os, warmed) in rows {
+            let handed = available_or_os(meminfo, os);
+            assert_eq!(
+                warm_budget(warm_reading(meminfo, handed), table, kept),
+                warmed,
+                "{system}"
+            );
+        }
+    }
+
     /// **A backend that offers ABI 22's precision plan is asked for one** (ADR-0050): AMD and the
     /// Apple GPU (the cache pair and the prompt pass), never the CPU backend.
     /// **Only the readings that move no pool read the OS where `/proc` is absent** (Windows 4090: the pool plan regressed from
@@ -9433,6 +9500,7 @@ pub(crate) mod release_classes {
         layout: [u8; 32],
     ) -> ModelClass {
         ModelClass {
+            release_cache_fp8: false,
             family,
             kind,
             bulk,

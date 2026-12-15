@@ -580,3 +580,69 @@ fn the_qwen4_drafter_accepts_its_targets_greedy_text() {
         "and no other read drafts as far"
     );
 }
+
+/// **The same drafter over the Apple GPU's own taps** (diagnostic, TF-P02-140): the dumps the Metal Stream program's
+/// capture wrote of its greedy answers to the served prompts (`qwen4-35b-a3b/dflash2-taps-apple-<name>.bin`, written by
+/// `tenta-backend-apple-gpu`'s `diagnostic_qwen4_35b_a3b_dflash_tap_dump`, its reads keyed `(id + 1, 0)`), the target's
+/// embedding and head read from the MLX release the program serves (`mlx/Qwen4-35B-A3B-oQ4e-mtp`, dequantized). Where
+/// this drafts several tokens a step the taps are right and the device's drafter is not; where it drafts about none the
+/// taps are wrong.
+#[test]
+#[ignore = "reads the 790 MB drafter, the MLX release's embedding and head and the Apple GPU's tap dumps"]
+fn the_qwen4_drafter_accepts_apples_taps() {
+    let drafter = Drafter::load(Path::new(tenta_test_models::path(
+        "drafter-cache/radixark-qwen4-35b-a3b-dflash2",
+    )));
+    let release = ReferenceSafetensors::open(Path::new(tenta_test_models::path(
+        "mlx/Qwen4-35B-A3B-oQ4e-mtp",
+    )))
+    .expect("the release");
+    let vocabulary = 248_320;
+    let target = Target {
+        embedding: release
+            .read("language_model.model.embed_tokens.weight", &[vocabulary, D])
+            .expect("the embedding"),
+        head: release
+            .read("language_model.lm_head.weight", &[vocabulary, D])
+            .expect("the head"),
+    };
+    for name in ["prose1024", "1024"] {
+        let path = tenta_test_models::path(&format!("qwen4-35b-a3b/dflash2-taps-apple-{name}.bin"));
+        if !Path::new(path).is_file() {
+            println!("no dump {path}");
+            continue;
+        }
+        let dump = read_dump(Path::new(path));
+        let kv = context(&drafter, &dump, 1, 0);
+        let (mut steps, mut accepted, mut by_argmax) = (0_usize, 0_usize, 0_usize);
+        let (mut early_steps, mut early) = (0_usize, 0_usize);
+        let mut at = dump.prompt;
+        while at + BLOCK < dump.tokens.len() {
+            let (path, greedy) = draft(&drafter, &target, &kv, dump.tokens[at], at);
+            let run = |path: &[u32]| {
+                path.iter()
+                    .zip(&dump.tokens[at + 1..])
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            };
+            let hit = run(&path);
+            by_argmax += run(&greedy) + 1;
+            steps += 1;
+            accepted += hit + 1;
+            if at < dump.prompt + 64 {
+                early_steps += 1;
+                early += hit + 1;
+            }
+            at += hit + 1;
+        }
+        println!(
+            "apple taps, {name}: the first 64 tokens {early_steps} steps, mean accepted length {:.3}",
+            early as f64 / early_steps as f64
+        );
+        println!(
+            "apple taps, {name}: {steps} steps, mean accepted length {:.3} (of {BLOCK}), {:.3} by each row's argmax",
+            accepted as f64 / steps as f64,
+            by_argmax as f64 / steps as f64
+        );
+    }
+}

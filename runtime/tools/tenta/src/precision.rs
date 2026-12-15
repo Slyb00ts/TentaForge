@@ -1713,6 +1713,30 @@ fn declared_lineage(models: &[ModelClass]) -> Option<&'static PrecisionLineage> 
         .and(models.first().and_then(|model| model.default_precision()))
 }
 
+/// **Whether a release's declared FP8 cache replaces `cache`** (ADR-0050 amendment of 2026-12-15): where the backend takes
+/// a release's declaration (`takes`), every model is a release that declares it
+/// ([`tenta_serving::ModelClass::release_cache_fp8`]) and no option wrote the cache (`--kv-cache`, `--precision`).
+pub(crate) fn release_cache_default(
+    cache: (KvCache, Chooser),
+    takes: bool,
+    models: &[ModelClass],
+) -> bool {
+    takes
+        && cache.1 != Chooser::Option
+        && !models.is_empty()
+        && models.iter().all(|model| model.release_cache_fp8)
+}
+
+/// **Whether every model of a composition declares its release's FP8 cache** (ADR-0050 amendment of 2026-12-15): `None`
+/// a model whose header names no class (a graph, an unreadable or unrecognised file), which declares nothing. A server of
+/// several models resolves each model alone, so [`release_cache_default`] reads this over the whole composition.
+pub(crate) fn every_model_declares_its_cache(classes: &[Option<ModelClass>]) -> bool {
+    !classes.is_empty()
+        && classes
+            .iter()
+            .all(|class| class.is_some_and(|class| class.release_cache_fp8))
+}
+
 /// **Whether the models' declared FP8 cache goes with their prompt** (Gemma 4 31B's, ADR-0050 amendment of 2026-12-07): a
 /// tensor group keeps the half-precision cache there on a backend whose ranks do not cut it
 /// (`Backend::group_reads_a_models_fp8_cache`).
@@ -1745,6 +1769,11 @@ pub(crate) fn resolve(
     if !takes_precision {
         // the recurrent state's storage is the one option a backend that computes the exact path only may take
         // (it answers the plan: a backend that offers no plan group refuses a lowered state by name)
+        // **the opt-outs of a release's declared cache are every command's** (ADR-0050 amendment of 2026-12-15): `run`,
+        // `bench` and `gate` are `serve` without the socket, so `--kv-cache f16` and `--precision exact` keep half
+        // precision there too; they ask for nothing this branch does not compute
+        let opts_out =
+            options.kv_cache == Some(KvCache::F16) || options.umbrella == Some(Umbrella::Exact);
         let others = Options {
             state: None,
             attention: None,
@@ -1754,6 +1783,10 @@ pub(crate) fn resolve(
             decode_activation: None,
             // a graph model's option: the graph loads read it ([`graph_plan`]), and no decoder does
             activation_storage: None,
+            umbrella: options
+                .umbrella
+                .filter(|umbrella| *umbrella != Umbrella::Exact),
+            kv_cache: options.kv_cache.filter(|cache| *cache != KvCache::F16),
             ..*options
         };
         if others.any() {
@@ -1764,6 +1797,9 @@ pub(crate) fn resolve(
             );
         }
         let mut resolved = Resolved::EXACT;
+        if opts_out {
+            resolved.kv_cache = (KvCache::F16, Chooser::Option);
+        }
         if let Some(state) = options.state {
             resolved.state = state;
         }
@@ -3798,6 +3834,77 @@ mod tests {
         Ok(options)
     }
 
+    /// **A release's own FP8 cache is the default where the backend takes it and nothing is written** (ADR-0050 amendment
+    /// of 2026-12-15): every model a release that declares it; a model that declares none, a backend that does not take
+    /// the declaration, `--kv-cache f16` and `--precision exact` keep half precision.
+    ///
+    /// **Mutation caught:** the declaration taken beside a model that declares none, or over a written cache.
+    #[test]
+    fn a_releases_declared_cache_is_the_default_where_nothing_is_written() {
+        let declared = tenta_serving::model::ModelClass {
+            release_cache_fp8: true,
+            ..NVFP4
+        };
+        let cache = |words: &[(&str, &str)]| {
+            resolve(&options(words).expect("options"), &[declared], true, true)
+                .expect("resolved")
+                .kv_cache
+        };
+        assert!(release_cache_default(cache(&[]), true, &[declared]));
+        // **the opt-outs are every command's**: `bench` and `gate` (no precision taken) accept `--kv-cache f16` and
+        // `--precision exact`, which keep half precision, and still refuse `--kv-cache fp8`
+        for written in [("--kv-cache", "f16"), ("--precision", "exact")] {
+            let resolved = resolve(
+                &options(&[written]).expect("options"),
+                &[declared],
+                false,
+                false,
+            )
+            .expect("an opt-out");
+            assert_eq!(resolved.kv_cache, (KvCache::F16, Chooser::Option));
+            assert!(!release_cache_default(resolved.kv_cache, true, &[declared]));
+        }
+        assert!(
+            resolve(
+                &options(&[("--kv-cache", "fp8")]).expect("options"),
+                &[declared],
+                false,
+                false
+            )
+            .is_err()
+        );
+        let unwritten = resolve(&options(&[]).expect("options"), &[declared], false, false)
+            .expect("nothing written");
+        assert!(release_cache_default(unwritten.kv_cache, true, &[declared]));
+        // **the composition's rule**: a release served beside a model that declares nothing (or a graph, or a file of no
+        // class) takes no FP8 cache, though its own resolution sees itself alone
+        assert!(every_model_declares_its_cache(&[Some(declared)]));
+        assert!(every_model_declares_its_cache(&[
+            Some(declared),
+            Some(declared)
+        ]));
+        assert!(!every_model_declares_its_cache(&[
+            Some(declared),
+            Some(NVFP4)
+        ]));
+        assert!(!every_model_declares_its_cache(&[Some(declared), None]));
+        assert!(!every_model_declares_its_cache(&[]));
+        assert!(!release_cache_default(cache(&[]), false, &[declared]));
+        assert!(!release_cache_default(cache(&[]), true, &[NVFP4]));
+        assert!(!release_cache_default(cache(&[]), true, &[declared, NVFP4]));
+        assert!(!release_cache_default(cache(&[]), true, &[]));
+        assert!(!release_cache_default(
+            cache(&[("--kv-cache", "f16")]),
+            true,
+            &[declared]
+        ));
+        assert!(!release_cache_default(
+            cache(&[("--precision", "exact")]),
+            true,
+            &[declared]
+        ));
+    }
+
     /// **Gemma 4 31B's FP8 cache goes with its FP8 prompt** (ADR-0050 amendment of 2026-12-07): its declared default is
     /// the FP8 prompt and the FP8 cache, both chosen by the model; a written `--prompt-precision exact` takes the cache
     /// back with it, a written `--kv-cache f16` the cache alone, and a written `--kv-cache fp8` beside an exact prompt
@@ -4375,7 +4482,8 @@ mod tests {
         assert!(prompt_stays_withdrawn(&[gib(17)], Some(gib(3)), None, 0));
     }
 
-    /// **A command that takes no precision is exact, and refuses the options.**
+    /// **A command that takes no precision is exact, and refuses the options** but the opt-outs of a release's cache
+    /// (`--kv-cache f16`, `--precision exact`: what it computes already).
     #[test]
     fn other_commands_are_exact_and_refuse_the_options() {
         assert_eq!(
@@ -4383,7 +4491,7 @@ mod tests {
             Ok(Resolved::EXACT)
         );
         let refused = resolve(
-            &options(&[("--precision", "exact")]).unwrap(),
+            &options(&[("--precision", "fp8")]).unwrap(),
             &[MXFP4],
             false,
             false,

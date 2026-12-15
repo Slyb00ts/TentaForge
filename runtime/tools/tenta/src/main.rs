@@ -21353,9 +21353,16 @@ fn configure_precision(arguments: &Arguments) -> Result<(), String> {
     }
     let mut startups = Vec::with_capacity(arguments.models.len());
     let mut withdrawals = Vec::with_capacity(arguments.models.len());
+    // **a release's declared cache is the composition's** (ADR-0050 amendment of 2026-12-15): its default holds only where
+    // every model served declares it, so each model's resolution reads it over the whole composition
+    let composition_declares = composition_declares_a_release_cache(&arguments.models);
     for declared in &arguments.models {
-        let (line, startup, withdrawn) = precision_of(arguments, std::slice::from_ref(declared))
-            .map_err(|message| format!("model `{}`: {message}", declared.name))?;
+        let (line, startup, withdrawn) = precision_of_in(
+            arguments,
+            std::slice::from_ref(declared),
+            composition_declares,
+        )
+        .map_err(|message| format!("model `{}`: {message}", declared.name))?;
         println!("tenta model={} {line}", declared.name);
         if startups.is_empty() {
             precision::record(line);
@@ -21456,6 +21463,34 @@ fn precision_of(
     arguments: &Arguments,
     models: &[DeclaredModel],
 ) -> Result<(String, precision::Startup, Option<precision::Withdrawn>), String> {
+    precision_of_in(
+        arguments,
+        models,
+        composition_declares_a_release_cache(models),
+    )
+}
+
+/// **Whether every model of a composition is a release that declares its FP8 cache** (`ModelClass::release_cache_fp8`, read
+/// from the header alone, ADR-0070): a graph, an unreadable or an unrecognised file declares nothing.
+fn composition_declares_a_release_cache(models: &[DeclaredModel]) -> bool {
+    let classes: Vec<Option<tenta_serving::ModelClass>> = models
+        .iter()
+        .map(|declared| {
+            (!is_graph_model(&declared.path))
+                .then(|| tenta_serving::ModelClass::read(&declared.path).ok())
+                .flatten()
+        })
+        .collect();
+    precision::every_model_declares_its_cache(&classes)
+}
+
+/// [`precision_of`] for `models` of a composition, `composition_declares` whether every model it serves declares its
+/// release's FP8 cache ([`composition_declares_a_release_cache`]).
+fn precision_of_in(
+    arguments: &Arguments,
+    models: &[DeclaredModel],
+    composition_declares: bool,
+) -> Result<(String, precision::Startup, Option<precision::Withdrawn>), String> {
     let takes = matches!(arguments.command, Command::Run | Command::Serve)
         && arguments.backend.takes_precision();
     let mut classes = Vec::new();
@@ -21531,6 +21566,18 @@ fn precision_of(
         && precision::declared_cache_goes_with_prompt(&classes)
     {
         resolved.kv_cache = (precision::KvCache::F16, precision::Chooser::Model);
+    }
+    // **a release's own FP8 cache is its default** where the backend takes the declaration (ADR-0050 amendment of
+    // 2026-12-15): every model a release that declares it, nothing written (`--kv-cache f16` or `--precision exact`
+    // keeps half precision), one card; asked preferred, so a card that does not build it answers half precision
+    if composition_declares
+        && precision::release_cache_default(
+            resolved.kv_cache,
+            arguments.backend.takes_a_releases_declared_cache() && !arguments.tensor_span,
+            &classes,
+        )
+    {
+        resolved.kv_cache = (precision::KvCache::Fp8, precision::Chooser::Model);
     }
     // a layout whose W8A8 prompt is its default on this backend takes it where nothing was written: an exact prompt the
     // model declared (`Model`) or the one left when nothing else applies (`Exact`, a model that declares no lossy
@@ -35167,7 +35214,10 @@ mod ",
                 .0
         };
         let configure = body("configure_precision");
-        assert!(configure.contains("precision_of(arguments, std::slice::from_ref(declared))"));
+        assert!(
+            configure
+                .contains("std::slice::from_ref(declared),\n            composition_declares,")
+        );
         assert!(configure.contains("precision::keep_startups(startups);"));
         let serve = body("execute_serve");
         assert!(serve.contains("let windows = model_windows(&admitted, shape)?;"));

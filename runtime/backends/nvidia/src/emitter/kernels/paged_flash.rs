@@ -188,6 +188,73 @@ pub(super) fn emit_half_rescale(k: &mut KernelBuilder, acc: &[[Reg; 2]], alpha0:
 
 /// Splits the number `piece` of a 16-byte piece of a key and value tile into its key row `key` and its part `part` of
 /// the row (`parts` of them to a row): shifts where `parts` is a power of two, else a division.
+/// **The plain E4M3 pool's codes** (Gemma 4's FP8 cache, ADR-0050 amendment of 2026-12-15, AMD's definition of
+/// 2026-12-07): a byte an element and no scale, a key `k` stored as the code of `16 k` and a value as its own code. The
+/// readers widen a piece of eight codes to the eight halves the half-precision copy would have staged, a key's divided
+/// by 16 (exact: E4M3 widens exactly into half precision, and the least E4M3 magnitude over 16 is a normal half), so over
+/// a cache holding those numbers a reader answers the half-precision kernel's bits. The NaN codes widen to NaN.
+#[derive(Clone, Copy)]
+pub(super) struct CodePiece {
+    words: [Reg; 2],
+    pair: [Reg; 2],
+    halves: [Reg; 4],
+    sixteenth: Reg,
+}
+
+impl CodePiece {
+    /// The registers of a kernel's widening (`sm_121a`'s `cvt.rn.f16x2.e4m3x2`).
+    pub(super) fn new(k: &mut KernelBuilder) -> Self {
+        let words = [k.reg(RegClass::B32), k.reg(RegClass::B32)];
+        let pair = [k.reg(RegClass::B16), k.reg(RegClass::B16)];
+        let halves = [
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+        ];
+        let sixteenth = k.reg(RegClass::B32);
+        // 1/16 in both halves
+        k.line(format!("mov.b32 {sixteenth}, 0x2C002C00;"));
+        Self {
+            words,
+            pair,
+            halves,
+            sixteenth,
+        }
+    }
+
+    /// Stages the eight codes at global `src` (where `inside`, else zeros: the half copy's zero fill) as eight halves at
+    /// shared `dst` (16 bytes), divided by 16 for `keys`. `src` is 8-byte aligned.
+    pub(super) fn emit(
+        &self,
+        k: &mut KernelBuilder,
+        (dst, src, inside): (Reg, Reg, Reg),
+        keys: bool,
+    ) {
+        let [w0, w1] = self.words;
+        let [lo, hi] = self.pair;
+        k.line(format!("mov.b32 {w0}, 0;"));
+        k.line(format!("mov.b32 {w1}, 0;"));
+        k.line(format!(
+            "@{inside} ld.global.nc.v2.u32 {{{w0}, {w1}}}, [{src}];"
+        ));
+        for (i, word) in [w0, w1].into_iter().enumerate() {
+            k.line(format!("mov.b32 {{{lo}, {hi}}}, {word};"));
+            for (j, codes) in [lo, hi].into_iter().enumerate() {
+                let h = self.halves[2 * i + j];
+                k.line(format!("cvt.rn.f16x2.e4m3x2 {h}, {codes};"));
+                if keys {
+                    k.line(format!("mul.rn.f16x2 {h}, {h}, {};", self.sixteenth));
+                }
+            }
+        }
+        let [h0, h1, h2, h3] = self.halves;
+        k.line(format!(
+            "st.shared.v4.b32 [{dst}], {{{h0}, {h1}, {h2}, {h3}}};"
+        ));
+    }
+}
+
 pub(super) fn emit_piece_split(k: &mut KernelBuilder, key: Reg, part: Reg, piece: Reg, parts: u32) {
     if parts.is_power_of_two() {
         k.line(format!(

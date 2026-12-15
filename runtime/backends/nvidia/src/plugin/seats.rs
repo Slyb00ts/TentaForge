@@ -2080,9 +2080,11 @@ fn spill_for(
 }
 
 /// Bytes one pool block costs over every attention layer of `shape`, keys and values: a pool of E4M3 rows (`kv_e4m3`: `kv_heads x 16 x (head_dim + 4)` a key pool and as many a
-/// value pool) or of half precision.
+/// value pool; `kv_heads x 16 x head_dim` where the shape's cache is codes alone, Gemma 4's) or of half precision.
 pub(crate) fn pool_block_bytes_in(shape: &EngineShape, kv_e4m3: bool) -> NvidiaResult<u64> {
-    let per_layer = if kv_e4m3 {
+    let per_layer = if kv_e4m3 && shape.e4m3_codes_alone {
+        crate::engine::pool_block_bytes_of(shape, true)
+    } else if kv_e4m3 {
         2 * crate::emitter::kernels::kv_e4m3::block_bytes(
             shape.kv_heads,
             crate::engine::CUDA_POOL_BLOCK_POSITIONS,
@@ -2232,6 +2234,7 @@ pub(crate) mod tests {
     /// A small hybrid shape: 4 layers, one in four attention, 2 key/value heads of 8.
     pub(crate) fn small_shape() -> EngineShape {
         EngineShape {
+            e4m3_codes_alone: false,
             layers: 4,
             hidden: 16,
             q_heads: 2,

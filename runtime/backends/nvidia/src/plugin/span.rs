@@ -849,15 +849,10 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
 )> {
     let mut weights = ResidentWeights::of(sealed);
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
-    // **Gemma 4's program**: a half-precision pool, under the one byte budget where the plan names it; its cut reads
-    // the image's constants alone (the layers' output scales, the rotary factors), in place, and its records arrive as
-    // they lie
+    // **Gemma 4's program**: a half-precision pool, or (the plan's E4M3 cache, sm_121a's builds alone) a pool of E4M3
+    // codes, under the one byte budget where the plan names it; its cut reads the image's constants alone (the layers'
+    // output scales, the rotary factors), in place, and its records arrive as they lie
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
-        if kv_e4m3 {
-            return Err(NvidiaRefusal::NotComputed(
-                placement::GEMMA4_HALF_POOL.to_owned(),
-            ));
-        }
         let source = SealedImage {
             arena: &sealed.arena,
             spans: [sealed.weights_span, sealed.constants_span],
@@ -870,7 +865,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             (one_budget, scratch_floor),
             None,
             weight_copy,
-            bf16_activations,
+            (bf16_activations, kv_e4m3),
         )
         .map(|cut| {
             (
@@ -3685,7 +3680,7 @@ pub(crate) fn gemma4_tensor_placement(
     }
     if let Some(why) = compute_capability
         .and_then(placement::gemma4_card_refusal)
-        .or_else(|| placement::gemma4_plan_refusal(plan))
+        .or_else(|| placement::gemma4_plan_refusal(plan, false))
     {
         return Err(why.to_owned());
     }
@@ -4511,7 +4506,7 @@ mod tests {
                 )),
         );
         let one_card = one_card_working(&shape, &query(4));
-        let block = placement::kv_block_bytes(&shape, 1, 1).unwrap();
+        let block = placement::kv_block_bytes(&shape, 1, 1, true).unwrap();
         let rank_shape = crate::tp::rank_shapes(&placement::engine_shape(&shape).unwrap(), 4)
             .unwrap()
             .remove(0);

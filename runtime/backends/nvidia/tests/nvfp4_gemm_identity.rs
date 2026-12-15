@@ -258,6 +258,199 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
     eprintln!("{compared} passes compared");
 }
 
+/// **The row counts the BF16-output products are held at**: the verify widths where the engine's choice moves (one row,
+/// eight, Gemma 4's crossing at 48, the pipelined tile's first verify pass at 64 and its edges 63 and 65, 96, the tile's
+/// end at 127, 128 and 129) and two tiles (255, 256).
+const BF16_ROW_COUNTS: [usize; 14] = [1, 8, 9, 48, 63, 64, 65, 96, 127, 128, 129, 255, 256, 257];
+
+/// **Every BF16-output NVFP4 product answers a row the same bytes, at every verify width and alone** (Gemma 4's `down`
+/// product on the BF16 activation road, ADR-0050 amendment of 2026-12-13; the review of 905b81bae): over Gemma 4 31B's
+/// `down` (21,504 into 5,376) and a small shape whose columns are not whole 128-row tiles, operands drawn as
+/// [`every_nvfp4_product_kernel_answers_a_row_the_same_bytes`] draws them, the tiled BF16 kernel's answer over 257 rows
+/// is the reference; at each of [`BF16_ROW_COUNTS`] every BF16-output kernel that takes the shape answers its first rows
+/// byte for byte, and rows taken alone answer the bytes they have inside the pass.
+#[test]
+#[ignore = "opens card 0"]
+fn every_bf16_output_nvfp4_product_answers_a_row_the_same_bytes() {
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    assert_eq!(
+        card.info().compute_capability,
+        (12, 1),
+        "the block-scaled FP4 matrix unit is sm_121a's"
+    );
+    let t = Target::Sm121a;
+    type Config = Box<dyn Fn(u32, u32, u32) -> Option<LaunchConfig>>;
+    let ok = |c: Result<LaunchConfig, g::GemmShapeRefusal>| c.ok();
+    let unrolled = |unroll: u32| -> Config {
+        Box::new(move |k, n, m| {
+            (k / 64)
+                .is_multiple_of(unroll)
+                .then(|| g::launch_config(k, n, m).ok())?
+        })
+    };
+    let kernels: Vec<(&str, (Arc<LoadedModule>, Function), Config)> = vec![
+        (
+            "decode",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major_bf16(t, 1)),
+            unrolled(1),
+        ),
+        (
+            "decode x4",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major_bf16(t, 4)),
+            unrolled(4),
+        ),
+        (
+            "decode x12",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major_bf16(t, 12)),
+            unrolled(12),
+        ),
+        (
+            "tiled",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_bf16(t)),
+            Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
+        ),
+        (
+            "deep",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_deep_bf16(t)),
+            Box::new(move |k, n, m| ok(g::launch_config_tiled_deep(k, n, m, true))),
+        ),
+        (
+            "wide",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_wide_bf16(t)),
+            Box::new(move |k, n, m| ok(g::launch_config_tiled_wide(k, n, m, true))),
+        ),
+        (
+            "pipelined 128:3:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined_bf16(t, 128, 3, 2)),
+            Box::new(move |k, n, m| ok(g::launch_config_nvfp4_pipelined(k, n, m, 128, 3))),
+        ),
+    ];
+    let mut state = 0x1319_8a2e_0370_7344_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let most = *BF16_ROW_COUNTS.last().expect("a row count");
+    let scale2 = 0.012_3_f32;
+    let mut compared = 0_usize;
+    for (k, n) in [(21_504_usize, 5376_usize), (1024, 208)] {
+        let mut codes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| match (i / 97) % 11 {
+                    0 => 0x77,
+                    1 => 0xff,
+                    _ => (next() >> 33) as u8,
+                })
+                .collect()
+        };
+        let w_codes = codes(n * k / 2);
+        let x_codes = codes(most * k / 2);
+        let mut scales = |rows: usize| -> Vec<u8> {
+            let a_row = k / 16;
+            (0..rows * a_row)
+                .map(|i| match ((i / a_row) % 9, (i / a_row) % 13, i % a_row) {
+                    (3, _, 5) => 0,
+                    (_, 4, 7) => 0x7f,
+                    _ => 20 + (next() % 60) as u8,
+                })
+                .collect()
+        };
+        let w_scales = scales(n);
+        let x_scales = scales(most);
+        let wd = upload(&card, &g::tile_major_repack(&w_codes, n, k));
+        let ws = upload(&card, &w_scales);
+        let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
+        let out = card.alloc(most * n * 2).expect("the output");
+        let run = |function: &Function,
+                   config: &LaunchConfig,
+                   x: (&DeviceBuffer, &DeviceBuffer),
+                   m: usize| {
+            out.fill(0xee).expect("fill");
+            function
+                .launch(
+                    config.grid,
+                    config.block,
+                    config.dynamic_shared_bytes,
+                    &[
+                        Arg::Ptr(&wd),
+                        Arg::Ptr(&ws),
+                        Arg::Ptr(x.0),
+                        Arg::Ptr(x.1),
+                        Arg::Ptr(&out),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(m as u32),
+                        Arg::U32(scale2.to_bits()),
+                    ],
+                    None,
+                )
+                .expect("the launch");
+            card.synchronize().expect("the wait");
+            let mut host = vec![0_u8; m * n * 2];
+            out.read(&mut host).expect("read");
+            host
+        };
+        let tiled = kernels
+            .iter()
+            .find(|(name, _, _)| *name == "tiled")
+            .expect("the tiled kernel");
+        let reference = run(
+            &tiled.1.1,
+            &tiled.2(k as u32, n as u32, most as u32).expect("the tiled launch"),
+            (&xd, &xs),
+            most,
+        );
+        let values = || {
+            reference
+                .chunks_exact(2)
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+        };
+        assert!(
+            values().any(f32::is_nan),
+            "K {k} N {n}: no NaN reached an output"
+        );
+        assert!(
+            values().filter(|v| v.is_finite() && *v != 0.0).count() > most * n / 2,
+            "K {k} N {n}: the outputs are not numbers"
+        );
+        for m in BF16_ROW_COUNTS {
+            for (name, (_, function), config) in &kernels {
+                let Some(config) = config(k as u32, n as u32, m as u32) else {
+                    continue;
+                };
+                let got = run(function, &config, (&xd, &xs), m);
+                let differing = got.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differing, 0,
+                    "K {k} N {n}: {name} over {m} rows differs from the tiled kernel's rows in {differing} bytes"
+                );
+                compared += 1;
+            }
+        }
+        for row in [0_usize, 1, 47, 63, 64, 128, 256] {
+            let alone = (
+                upload(&card, &x_codes[row * k / 2..(row + 1) * k / 2]),
+                upload(&card, &x_scales[row * k / 16..(row + 1) * k / 16]),
+            );
+            for (name, (_, function), config) in &kernels {
+                let Some(config) = config(k as u32, n as u32, 1) else {
+                    continue;
+                };
+                let got = run(function, &config, (&alone.0, &alone.1), 1);
+                assert!(
+                    got == reference[row * n * 2..(row + 1) * n * 2],
+                    "K {k} N {n}: row {row} alone through {name} is not the row inside the pass"
+                );
+                compared += 1;
+            }
+        }
+        eprintln!("K {k} N {n}: every BF16-output kernel equal at every row count and alone");
+    }
+    eprintln!("{compared} BF16-output passes compared");
+}
+
 /// **What each NVFP4 prompt kernel costs at the feed-forward's shapes** (a measurement, printed): the tiled, deep
 /// and wide tiles and the pipelined ones, twenty launches each after five, at 1,024 and 462 rows.
 #[test]

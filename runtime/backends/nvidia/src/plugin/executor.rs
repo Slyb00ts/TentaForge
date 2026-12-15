@@ -575,8 +575,14 @@ impl<P: CardPort> NvidiaBackend<P> {
         value_encoding: u32,
     ) -> NvidiaResult<KvBlockBytesRepr> {
         self.admit_call(GroupFunction::GetKvBlockBytes)?;
-        self.device_raw(device)?;
-        placement::kv_block_bytes(shape, key_encoding, value_encoding)
+        let raw = self.device_raw(device)?;
+        let facts = P::facts(self.device_card(raw)?);
+        placement::kv_block_bytes(
+            shape,
+            key_encoding,
+            value_encoding,
+            placement::gemma4_codes_built(Some(facts.compute_capability)),
+        )
     }
 
     /// The working set of the engine that runs a shape.

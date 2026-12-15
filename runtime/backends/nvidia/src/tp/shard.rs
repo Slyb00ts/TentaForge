@@ -378,6 +378,7 @@ mod tests {
     /// The hybrid Qwen 3.8 27B's shape.
     fn qwen38_27b() -> EngineShape {
         EngineShape {
+            e4m3_codes_alone: false,
             layers: 64,
             hidden: 5120,
             q_heads: 24,
@@ -495,6 +496,7 @@ mod tests {
 
     fn small() -> (EngineShape, Fake) {
         let shape = EngineShape {
+            e4m3_codes_alone: false,
             layers: 4,
             hidden: 1024,
             q_heads: 8,

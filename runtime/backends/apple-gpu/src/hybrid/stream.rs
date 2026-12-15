@@ -1112,6 +1112,21 @@ impl HybridEngine {
         }
     }
 
+    /// Tests: the engine's capture as `f32` values (the last pass's taps, `stride` rows a tap), `None` where none is kept.
+    #[cfg(test)]
+    pub(crate) fn drafter_capture_values(&self) -> Option<Vec<f32>> {
+        let buffer = self.scratch.kept(CAPTURE)?;
+        Some(
+            buffer
+                .as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect(),
+        )
+    }
+
     /// Tests: **the two capture buffers a Stream program's drafter holds**, by address: the live one the scratch keeps and
     /// the cut one the program keeps (`None` where it is not where it rests between passes).
     #[cfg(test)]

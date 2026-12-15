@@ -6,6 +6,7 @@ use super::*;
 /// Qwen4-35B-A3B's engine shape (`qwen4exp` GGUF's figures).
 fn engine() -> EngineShape {
     EngineShape {
+        e4m3_codes_alone: false,
         layers: 40,
         hidden: 2048,
         q_heads: 16,

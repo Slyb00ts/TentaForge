@@ -1224,6 +1224,10 @@ pub struct ModelClass {
     /// is its default only where it is computed; an activation format's ([`tenta_core_types::ActivationFormat`]) is
     /// declared everywhere, as it was.
     pub class_prompt_computed: bool,
+    /// **Whether the release declares an FP8 key/value cache** (its `config.json` or `hf_quant_config.json`, written
+    /// into the header as [`tenta_model_formats::RELEASE_KV_CACHE_KEY`]; a GGUF file declares none): the served cache's
+    /// default where the backend takes a release's declaration (ADR-0050 amendment of 2026-12-15).
+    pub release_cache_fp8: bool,
 }
 
 impl ModelClass {
@@ -1288,6 +1292,7 @@ impl ModelClass {
             layout: tenta_model_formats::layout_digest(document),
             vocabulary: tenta_model_formats::vocabulary_digest(document),
             class_prompt_computed: false,
+            release_cache_fp8: release_declares_its_cache(document),
         }
     }
 
@@ -1430,6 +1435,17 @@ fn read_header(path: &std::path::Path) -> HeaderAnswer {
     let class = ModelClass::of(&model, &header);
     let target = class.draft_target(&model);
     Ok((class, target))
+}
+
+/// **Whether a header carries a release's FP8 cache declaration** ([`ModelClass::release_cache_fp8`]): the release door's
+/// key, read from the door's own header alone; a GGUF file's header declares nothing, whatever keys it writes.
+fn release_declares_its_cache(document: &dyn tenta_model_formats::GgufMetadata) -> bool {
+    document.is_release()
+        && matches!(
+            document.metadata(tenta_model_formats::RELEASE_KV_CACHE_KEY),
+            Some(tenta_model_formats::MetadataValue::String(value))
+                if value == tenta_model_formats::RELEASE_KV_CACHE_FP8
+        )
 }
 
 /// The hybrid's kind by its matrices' encodings ([`resident_profile_kind`]).
@@ -2400,6 +2416,39 @@ pub(crate) mod tests {
         let mut bytes = Vec::new();
         tenta_model_formats::write_gguf(&mut bytes, &metadata, &[], |_, _| Ok(())).unwrap();
         admitted_fixture(label, bytes, tenta_core_types::ModelFamily::GemmaEmbedding2)
+    }
+
+    /// **A GGUF file's own header never declares a release's cache** (the release door's key, ADR-0050 amendment of
+    /// 2026-12-15): a file that writes `tentaforge.release.kv_cache = fp8_e4m3` itself is read as declaring none. The door's
+    /// header is held by the NVFP4 release's model-file test. **Mutation.** Read the key from any header: this fails.
+    #[test]
+    fn a_gguf_files_own_header_declares_no_release_cache() {
+        use tenta_model_formats::{
+            GgufHeader, GgufLimits, GgufMetadata, GgufReadConstruction, GgufReadInput,
+        };
+        let metadata = vec![(
+            tenta_model_formats::RELEASE_KV_CACHE_KEY.to_owned(),
+            tenta_model_formats::WrittenValue::String(
+                tenta_model_formats::RELEASE_KV_CACHE_FP8.to_owned(),
+            ),
+        )];
+        let mut bytes = Vec::new();
+        tenta_model_formats::write_gguf(&mut bytes, &metadata, &[], |_, _| Ok(())).unwrap();
+        let mut source = GgufReadConstruction::holding(
+            GgufReadInput::Reader {
+                reader: &bytes[..],
+                file_len: bytes.len() as u64,
+            },
+            GgufLimits::default(),
+        );
+        let header = GgufHeader::read(&mut source).expect("the header");
+        assert!(
+            header
+                .metadata(tenta_model_formats::RELEASE_KV_CACHE_KEY)
+                .is_some()
+        );
+        assert!(!header.is_release());
+        assert!(!release_declares_its_cache(&header));
     }
 
     pub(crate) fn tiny_model(label: &str) -> (std::path::PathBuf, AdmittedModel) {
@@ -3527,6 +3576,7 @@ pub(crate) mod tests {
     #[test]
     fn gemma4_31b_declares_the_fp8_prompt_by_its_shape_where_computed() {
         let class = |layers: usize, hidden: usize, bulk: QuantizationType| ModelClass {
+            release_cache_fp8: false,
             family: tenta_core_types::ModelFamily::Gemma4Text,
             kind: ResidentProfileKind::Gemma4Text,
             bulk,

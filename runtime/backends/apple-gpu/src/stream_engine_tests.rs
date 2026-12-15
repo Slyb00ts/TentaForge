@@ -4384,6 +4384,314 @@ fn diagnostic_qwen4_35b_a3b_dflash_plain_pass_cost() {
     );
 }
 
+/// **The Stream program's DFlash taps of the target's own greedy text, as the reference reads them** (diagnostic,
+/// TF-P02-140): each served prompt of `qwen4-chat-prompts.txt` (under the test-models directory) answered greedily for
+/// `GENERATED` tokens, then the prompt and the answer written again in passes of 512 with RadixArk's drafter attached,
+/// each pass's capture read back: the five taps of every fed position, written as the reference's `DTAP` dump
+/// (`qwen4-35b-a3b/dflash2-taps-apple-<name>.bin`; read `(id + 1, 0)`, `tenta-reference`'s
+/// `the_qwen4_drafter_accepts_apples_taps` reads them).
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib diagnostic_qwen4_35b_a3b_dflash_tap_dump -- --ignored --nocapture`
+#[test]
+#[ignore = "diagnostic: opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release and its DFlash 2 drafter"]
+fn diagnostic_qwen4_35b_a3b_dflash_tap_dump() {
+    use crate::hybrid::DflashDrive as _;
+    const GENERATED: usize = 320;
+    const HIDDEN: usize = 2_048;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+    )
+    .expect("the entry");
+    let drafter = std::path::PathBuf::from(tenta_test_models::path(&format!(
+        "drafter-cache/{}",
+        entry.id
+    )));
+    let Ok(prompts) = std::fs::read_to_string(tenta_test_models::path("qwen4-chat-prompts.txt"))
+    else {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: qwen4-chat-prompts.txt is not under the test-models directory\n"
+        );
+        return;
+    };
+    if !directory.is_dir() || !drafter.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: the release or its drafter is not under the test-models directory\n"
+        );
+        return;
+    }
+    let image = tenta_serving::dflash::load_pinned(entry, &drafter, 8).expect("the drafter");
+    let taps: Vec<u32> = image.shape.target_layers.to_vec();
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    for line in prompts.lines().filter(|line| !line.is_empty()) {
+        let mut words = line.split(' ');
+        let name = words.next().expect("a name");
+        let prompt: Vec<u32> = words.map(|word| word.parse().expect("an id")).collect();
+        if prompt.len() + GENERATED + 64 > DRAFT_WINDOW {
+            continue;
+        }
+        let mut engine = verify_engine(device, &landed, &arena, 2, Some(4_096));
+        engine
+            .attach_dflash_image(
+                device,
+                crate::hybrid::DflashImage::Bytes(&image.bytes),
+                &image.shape,
+            )
+            .expect("the drafter attached");
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        // the target's greedy answer
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + GENERATED + 64)
+            .expect("the promise");
+        write_prompt(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            seat,
+            &prompt[..prompt.len() - 1],
+        );
+        let mut tokens = prompt.clone();
+        for _ in 0..GENERATED {
+            let at = tokens.len() - 1;
+            let bits = plain_step(
+                device,
+                &arena,
+                &mut engine,
+                &mut side,
+                (seat, at, tokens[at]),
+            );
+            let row: Vec<f32> = bits.iter().map(|bits| f32::from_bits(*bits)).collect();
+            tokens.push(argmax(&row) as u32);
+        }
+        // the whole text again in passes of 512, every pass's capture read: `count` rows a tap
+        let again = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, again, tokens.len() + 64)
+            .expect("the promise");
+        let fed = &tokens[..tokens.len() - 1];
+        let mut reads = vec![Vec::<f32>::with_capacity(fed.len() * HIDDEN); taps.len()];
+        let mut at = 0_usize;
+        for pass in fed.chunks(chunk) {
+            let keys: Vec<_> = pass
+                .iter()
+                .enumerate()
+                .map(|(offset, token)| key(again, *token, at + offset))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            engine.set_prompt_rows(true);
+            engine
+                .step_from(device, &arena, again, at, pass, pass.len(), Pick::Logits)
+                .expect("a prompt pass");
+            engine.set_prompt_rows(false);
+            side.commit(histories);
+            let capture = engine.drafter_capture_values().expect("a capture");
+            let count = pass.len();
+            assert!(
+                capture.len() >= taps.len() * count * HIDDEN,
+                "the capture holds the pass"
+            );
+            for (tap, read) in reads.iter_mut().enumerate() {
+                read.extend_from_slice(&capture[tap * count * HIDDEN..(tap + 1) * count * HIDDEN]);
+            }
+            at += count;
+        }
+        let mut dump: Vec<u32> = vec![
+            0x5041_5444,
+            tokens.len() as u32,
+            prompt.len() as u32,
+            taps.len() as u32,
+        ];
+        dump.extend(&tokens);
+        for (tap, read) in taps.iter().zip(&reads) {
+            dump.extend([tap + 1, 0]);
+            dump.extend(read.iter().map(|value| value.to_bits()));
+        }
+        let path = tenta_test_models::path(&format!("qwen4-35b-a3b/dflash2-taps-apple-{name}.bin"));
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(parent).expect("the dump's directory");
+        }
+        let bytes: Vec<u8> = dump.iter().flat_map(|word| word.to_le_bytes()).collect();
+        std::fs::write(path, bytes).expect("the dump");
+        eprintln!(
+            "{name}: {} tokens ({} the prompt's) dumped to {path}; the answer {:?}",
+            tokens.len(),
+            prompt.len(),
+            tokenizer.decode(&tokens[prompt.len()..prompt.len() + 40])
+        );
+    }
+}
+
+/// **What Qwen4-35B-A3B's DFlash 2 drafter would have accepted on the target's own tokens** (diagnostic, TF-P02-140): the
+/// served prompts (chat-templated token ids, `qwen4-chat-prompts.txt` under the test-models directory, one line a prompt:
+/// its name, then its ids) written in passes of 512 (`wide`: `step_wide` at 4,096 rows), then `GENERATED` greedy plain
+/// steps of the target, a draft of `DRAFTED` asked before each, so the drafter follows every step. Each draft is scored
+/// against the target's own next tokens (teacher forcing: the drafter's quality alone, no verify, no gate), printed as the
+/// mean accepted prefix and the tokens a round would commit.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib diagnostic_qwen4_35b_a3b_dflash_teacher_forced -- --ignored --nocapture`
+#[test]
+#[ignore = "diagnostic: opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release and its DFlash 2 drafter"]
+fn diagnostic_qwen4_35b_a3b_dflash_teacher_forced() {
+    use crate::hybrid::DflashDrive as _;
+    const DRAFTED: usize = 15;
+    const GENERATED: usize = 64;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+    )
+    .expect("the entry");
+    let drafter = std::path::PathBuf::from(tenta_test_models::path(&format!(
+        "drafter-cache/{}",
+        entry.id
+    )));
+    let Ok(prompts) = std::fs::read_to_string(tenta_test_models::path("qwen4-chat-prompts.txt"))
+    else {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: qwen4-chat-prompts.txt is not under the test-models directory\n"
+        );
+        return;
+    };
+    if !directory.is_dir() || !drafter.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: the release or its drafter is not under the test-models directory\n"
+        );
+        return;
+    }
+    let image = tenta_serving::dflash::load_pinned(entry, &drafter, 8).expect("the drafter");
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    for line in prompts.lines().filter(|line| !line.is_empty()) {
+        let mut words = line.split(' ');
+        let name = words.next().expect("a name");
+        let prompt: Vec<u32> = words.map(|word| word.parse().expect("an id")).collect();
+        if prompt.len() + GENERATED + 64 > DRAFT_WINDOW {
+            continue;
+        }
+        for wide in [false, true] {
+            let mut engine = verify_engine(device, &landed, &arena, 1, Some(4_096));
+            engine
+                .attach_dflash_image(
+                    device,
+                    crate::hybrid::DflashImage::Bytes(&image.bytes),
+                    &image.shape,
+                )
+                .expect("the drafter attached");
+            let mut side = tenta_serving::side_rows::side_rows_of_document(
+                &landed.document,
+                landed.files.clone(),
+            )
+            .expect("the side rows");
+            let seat = engine
+                .acquire(device)
+                .expect("acquired")
+                .expect("a free seat");
+            engine
+                .reserve(device, seat, prompt.len() + GENERATED + 64)
+                .expect("the promise");
+            let head = &prompt[..prompt.len() - 1];
+            if wide {
+                let keys: Vec<_> = head
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, token)| key(seat, *token, offset))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                engine.set_prompt_rows(true);
+                engine
+                    .step_wide(device, &arena, seat, 0, head, chunk, Pick::Logits)
+                    .expect("a wide prompt");
+                engine.set_prompt_rows(false);
+                side.commit(histories);
+            } else {
+                write_prompt(device, &arena, &mut engine, &mut side, seat, head);
+            }
+            if !wide {
+                // **the taps of the prompt's last fed position** (`head`'s last row): the last pass's capture, `count`
+                // rows a tap, row `count - 1`
+                let count = (head.len() - 1) % chunk + 1;
+                let capture = engine.drafter_capture_values().expect("a capture");
+                let hidden = 2_048;
+                for tap in 0..5 {
+                    let at = (tap * count + count - 1) * hidden;
+                    let row = &capture[at..at + hidden];
+                    let rms = (row
+                        .iter()
+                        .map(|v| f64::from(*v) * f64::from(*v))
+                        .sum::<f64>()
+                        / hidden as f64)
+                        .sqrt();
+                    eprintln!(
+                        "{name}: tap {tap} at position {} rms {rms:.5} first {:?}",
+                        head.len() - 1,
+                        &row[..8]
+                    );
+                }
+            }
+            let mut token = prompt[prompt.len() - 1];
+            let mut drafts = Vec::new();
+            let mut generated = Vec::new();
+            for at in (head.len()..).take(GENERATED) {
+                let draft = engine
+                    .dflash_draft_one(device, &arena, seat, token, DRAFTED)
+                    .expect("a draft");
+                let bits = plain_step(device, &arena, &mut engine, &mut side, (seat, at, token));
+                let row: Vec<f32> = bits.iter().map(|bits| f32::from_bits(*bits)).collect();
+                token = argmax(&row) as u32;
+                drafts.push(draft);
+                generated.push(token);
+            }
+            // a draft asked before step `i` proposes the tokens after the anchor: `generated[i..]`
+            let accepted: Vec<usize> = drafts
+                .iter()
+                .enumerate()
+                .map(|(index, draft)| {
+                    draft
+                        .iter()
+                        .zip(&generated[index..])
+                        .take_while(|(drafted, written)| drafted == written)
+                        .count()
+                })
+                .collect();
+            let mean = accepted.iter().sum::<usize>() as f64 / accepted.len() as f64;
+            eprintln!(
+                "{name} ({} tokens, {}): accepted a draft {mean:.2} on the target's own tokens, {:?}; text {:?}; first draft {:?}",
+                prompt.len(),
+                if wide { "wide pass" } else { "passes of 512" },
+                accepted,
+                tokenizer.decode(&generated[..24]),
+                tokenizer.decode(&drafts[0]),
+            );
+        }
+    }
+}
+
 /// The decode rounds of [`qwen4_35b_a3b_chained_rounds_are_the_plain_steps`].
 const CHAINED_ROUNDS: usize = 12;
 

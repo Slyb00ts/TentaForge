@@ -1441,6 +1441,9 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
     let four_bit = release_quantization(config)?;
     let mut metadata = Metadata::default();
     let rope_factors = gemma4_metadata(text, &mut metadata)?;
+    if release_declares_fp8_cache(directory, config)? {
+        metadata.text(RELEASE_KV_CACHE_KEY, RELEASE_KV_CACHE_FP8);
+    }
     for (index, base) in card_base_models(directory).iter().enumerate() {
         metadata.text(
             &format!("general.base_model.{index}.repo_url"),
@@ -1782,11 +1785,52 @@ fn release_quantization(config: &[(String, JsonValue)]) -> Result<Option<FourBit
     }
 }
 
+/// **The header key a release's own cache declaration is written under** (ADR-0050 amendment of 2026-12-15): not an
+/// architecture's key, so no layout digest reads it; [`RELEASE_KV_CACHE_FP8`] where the release declares an FP8 cache.
+pub const RELEASE_KV_CACHE_KEY: &str = "tentaforge.release.kv_cache";
+
+/// [`RELEASE_KV_CACHE_KEY`]'s value for a release calibrated for an E4M3 key/value cache.
+pub const RELEASE_KV_CACHE_FP8: &str = "fp8_e4m3";
+
+/// **Whether the release declares an FP8 key/value cache**: `config.json`'s `quantization_config.kv_cache_scheme` a static
+/// 8-bit float (compressed-tensors' and ModelOpt's form), or `hf_quant_config.json`'s `quantization.kv_cache_quant_algo`
+/// `FP8` (ModelOpt's). A release that names neither declares none; one that names another cache quantization is read as
+/// declaring none (its served cache stays half precision).
+fn release_declares_fp8_cache(
+    directory: &Path,
+    config: &[(String, JsonValue)],
+) -> Result<bool, ReleaseError> {
+    let scheme = member(config, "quantization_config")
+        .and_then(JsonValue::as_object)
+        .and_then(|quantization| member(quantization, "kv_cache_scheme"))
+        .and_then(JsonValue::as_object);
+    // a static scheme alone: `dynamic` absent or false (a dynamic one scales each step's cache, which the static cache
+    // is not)
+    if let Some(scheme) = scheme
+        && member(scheme, "num_bits").and_then(|bits| bits.as_unsigned().ok().flatten()) == Some(8)
+        && text_at(scheme, "type") == Some("float")
+        && member(scheme, "dynamic").is_none_or(|dynamic| matches!(dynamic, JsonValue::Bool(false)))
+    {
+        return Ok(true);
+    }
+    if !directory.join("hf_quant_config.json").is_file() {
+        return Ok(false);
+    }
+    let bytes = read_file(directory, "hf_quant_config.json")?;
+    let quant = json_of(&bytes, "hf_quant_config.json")?;
+    let quant = object(&quant, "hf_quant_config.json")?;
+    Ok(member(quant, "quantization")
+        .and_then(JsonValue::as_object)
+        .and_then(|quantization| text_at(quantization, "kv_cache_quant_algo"))
+        == Some("FP8"))
+}
+
 /// **NVIDIA's ModelOpt NVFP4 scheme, held** (see the module documentation): `quant_algo` `NVFP4`, one group of `Linear`
 /// targets whose weights and activations are static four-bit floats a group of 16, and what it leaves out only the
 /// head (tied to the word table), the towers and their projector, and whole attention blocks, which stay as released
-/// (16 bits). The release's `kv_cache_scheme` names the cache it was calibrated for and is not read: the served cache
-/// is the operator's (`--kv-cache`). Anything else refused by name.
+/// (16 bits). The release's `kv_cache_scheme` names the cache it was calibrated for, read beside it into the header
+/// ([`release_declares_fp8_cache`]): the served cache's default where the backend takes it, `--kv-cache` the operator's.
+/// Anything else refused by name.
 fn modelopt_nvfp4(quantization: &[(String, JsonValue)]) -> Result<(), ReleaseError> {
     let not_nvfp4 = |what: &str| {
         refused(format!(
@@ -2140,6 +2184,53 @@ mod quark_tests {
         )
     }
 
+    /// **A release's FP8 cache is read from its own declaration** (ADR-0050 amendment of 2026-12-15): `config.json`'s
+    /// `kv_cache_scheme` a static 8-bit float, or `hf_quant_config.json`'s `kv_cache_quant_algo` `FP8`; a release that
+    /// names neither, or another cache, declares none.
+    ///
+    /// **Mutation caught.** The scheme's bits or type not read; the second file not read, or read as declaring
+    /// whatever it names.
+    #[test]
+    fn a_releases_fp8_cache_is_read_from_its_own_declaration() {
+        let spec = r#""dynamic": false, "num_bits": 4, "type": "float", "group_size": 16"#;
+        let directory =
+            std::env::temp_dir().join(format!("tenta-release-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let declares =
+            |text: &str| release_declares_fp8_cache(&directory, &config(text)).expect("read");
+        assert!(declares(&modelopt(spec, spec, "")));
+        assert!(!declares(
+            &modelopt(spec, spec, "").replace(r#""num_bits": 8"#, r#""num_bits": 4"#)
+        ));
+        assert!(!declares(
+            &modelopt(spec, spec, "").replace(r#""type": "float"}"#, r#""type": "int"}"#)
+        ));
+        // a dynamic scheme is not the static cache; a scheme that names no `dynamic` is static
+        let cache_scheme = r#""kv_cache_scheme": {"dynamic": false, "num_bits": 8"#;
+        assert!(!declares(&modelopt(spec, spec, "").replace(
+            cache_scheme,
+            r#""kv_cache_scheme": {"dynamic": true, "num_bits": 8"#
+        )));
+        assert!(declares(
+            &modelopt(spec, spec, "").replace(cache_scheme, r#""kv_cache_scheme": {"num_bits": 8"#)
+        ));
+        assert!(!declares("{}"));
+        let quant = directory.join("hf_quant_config.json");
+        std::fs::write(
+            &quant,
+            r#"{"quantization": {"quant_algo": "NVFP4", "kv_cache_quant_algo": "FP8"}}"#,
+        )
+        .expect("the file");
+        assert!(declares("{}"));
+        std::fs::write(
+            &quant,
+            r#"{"quantization": {"quant_algo": "NVFP4", "kv_cache_quant_algo": "INT8"}}"#,
+        )
+        .expect("the file");
+        assert!(!declares("{}"));
+        std::fs::remove_dir_all(&directory).expect("removed");
+    }
+
     /// **The door reads exactly NVIDIA's ModelOpt NVFP4 scheme**: static FP4 weights and activations a group of 16, one
     /// `Linear` group, and left out only the head, the towers and whole attention blocks; a dynamic activation, a group
     /// of 32, another algorithm or a feed-forward matrix left out are refused by name.
@@ -2304,6 +2395,12 @@ mod quark_tests {
     fn the_gemma4_31b_modelopt_release_is_read_as_nvfp4_matrices() {
         let directory = PathBuf::from(tenta_test_models::path("hf/gemma-4-31B-it-NVFP4"));
         let header = read_release_header(&directory).expect("header");
+        // the door's header, and the release's own FP8 cache declaration in it
+        assert!(crate::GgufMetadata::is_release(&header));
+        assert!(matches!(
+            crate::GgufMetadata::metadata(&header, RELEASE_KV_CACHE_KEY),
+            Some(crate::MetadataValue::String(value)) if value == RELEASE_KV_CACHE_FP8
+        ));
         let of = |kind: QuantizationType| {
             header
                 .tensors

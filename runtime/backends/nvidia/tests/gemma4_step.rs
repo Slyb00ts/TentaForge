@@ -283,7 +283,7 @@ impl Image {
         scratch_floor: Option<usize>,
         copy: u64,
     ) -> DenseEngine {
-        self.engine_full(card, limits, scratch_floor, copy, false)
+        self.engine_full(card, limits, scratch_floor, copy, (false, false))
     }
 
     fn engine_bf16(
@@ -293,7 +293,38 @@ impl Image {
         scratch_floor: Option<usize>,
         copy: u64,
     ) -> DenseEngine {
-        self.engine_full(card, limits, scratch_floor, copy, true)
+        self.engine_full(card, limits, scratch_floor, copy, (true, false))
+    }
+
+    /// **The served road of the NVFP4 31B on sm_121a over a pool of E4M3 codes** (ADR-0050 amendment of 2026-12-15): the
+    /// BF16 activations and the head's load-time `Q8_0` copy, as [`Self::engine_bf16`] with `copy`, the pool's keys and
+    /// values E4M3 codes.
+    fn engine_codes(
+        &self,
+        card: &Arc<Card>,
+        limits: EngineLimits,
+        scratch_floor: Option<usize>,
+        copy: u64,
+    ) -> DenseEngine {
+        self.engine_full(card, limits, scratch_floor, copy, (true, true))
+    }
+
+    /// [`Self::engine_codes`] at [`Self::engine`]'s limits, the head copied.
+    fn engine_codes_default(&self, card: &Arc<Card>) -> DenseEngine {
+        self.engine_codes(
+            card,
+            EngineLimits {
+                seats: SEATS,
+                pool_blocks: SEATS * self.lanes() * MAX_BLOCKS,
+                max_blocks: MAX_BLOCKS,
+                max_rows: LONG_PROMPT,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: None,
+            },
+            None,
+            tenta_device::plugin::repr::precision_role::WEIGHT_COPY_HEAD,
+        )
     }
 
     fn engine_full(
@@ -302,7 +333,7 @@ impl Image {
         limits: EngineLimits,
         scratch_floor: Option<usize>,
         copy: u64,
-        bf16_activations: bool,
+        activations_and_codes: (bool, bool),
     ) -> DenseEngine {
         let (seats, max_blocks) = (limits.seats, limits.max_blocks);
         let mut engine = DenseEngine::from_gemma4_with_activations(
@@ -312,7 +343,7 @@ impl Image {
             limits,
             (false, scratch_floor),
             copy,
-            bf16_activations,
+            activations_and_codes,
         )
         .expect("the engine");
         // every prompt row of a pass is read and compared
@@ -812,8 +843,36 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
     let card = card();
     for model in present(&MODELS) {
         println!("== {model}");
-        rows_bits_alone_and_in_a_batch(&card, model);
+        rows_bits_alone_and_in_a_batch(&card, model, false);
     }
+}
+
+/// **A row's bits do not depend on the pass over a pool of E4M3 codes** (ignored: a card of sm_121a and the NVFP4 31B
+/// release; ADR-0050 amendment of 2026-12-15): [`a_rows_bits_do_not_depend_on_the_pass`]'s seats, chunks and skip on the
+/// served road over the codes ([`Image::engine_codes_default`]: BF16 activations, the head's `Q8_0` copy).
+#[test]
+#[ignore = "a card of sm_121a and the NVFP4 31B release"]
+fn a_rows_bits_do_not_depend_on_the_pass_over_e4m3_codes() {
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    rows_bits_alone_and_in_a_batch(&card, MODEL_31B_NVFP4, true);
+}
+
+/// **The golden digests of the NVFP4 31B over a pool of E4M3 codes on sm_121a** (ignored: that card and release): as
+/// [`the_decode_digests_match_the_architectures_golden`] on the served road over the codes, held to
+/// `evidence/TF-P02-104/gemma4-31b-nvfp4-fp8-digests-sm121a.txt`.
+#[test]
+#[ignore = "a card of sm_121a and the NVFP4 31B release"]
+fn the_e4m3_pools_decode_digests_match_the_golden() {
+    let card = card();
+    if target(&card) != Target::Sm121a || present(&[MODEL_31B_NVFP4]).is_empty() {
+        eprintln!("skipped: the NVFP4 31B release on sm_121a");
+        return;
+    }
+    digests_match_the_golden(&card, MODEL_31B_NVFP4, true);
 }
 
 /// **The fused GeGLU's boundary moves no row's bits** (ignored: a card and the 31B NVFP4 release): the dense engine takes
@@ -976,9 +1035,13 @@ fn verify_calls_answer_the_plain_steps(card: &Arc<Card>, model: &'static str) {
 }
 
 /// [`a_rows_bits_do_not_depend_on_the_pass`] on `model`.
-fn rows_bits_alone_and_in_a_batch(card: &Arc<Card>, model: &'static str) {
+fn rows_bits_alone_and_in_a_batch(card: &Arc<Card>, model: &'static str, codes: bool) {
     let image = Image::of(model);
-    let mut engine = image.engine(card, None);
+    let mut engine = if codes {
+        image.engine_codes_default(card)
+    } else {
+        image.engine(card, None)
+    };
     let vocabulary = image.vocabulary();
     // each seat's prompt: its last `BATCHED` tokens are stepped in the batch, the rest before it alone
     const BATCHED: usize = 24;
@@ -1568,7 +1631,7 @@ fn the_decode_digests_match_the_architectures_golden() {
     let card = card();
     for model in present(&MODELS) {
         println!("== {model}");
-        digests_match_the_golden(&card, model);
+        digests_match_the_golden(&card, model, false);
     }
 }
 
@@ -1585,8 +1648,12 @@ fn tag(model: &str) -> &'static str {
 }
 
 /// [`the_decode_digests_match_the_architectures_golden`] on `model`.
-fn digests_match_the_golden(card: &Arc<Card>, model: &'static str) {
-    let tag = tag(model);
+fn digests_match_the_golden(card: &Arc<Card>, model: &'static str, codes: bool) {
+    let tag = if codes {
+        format!("{}-fp8", tag(model))
+    } else {
+        tag(model).to_owned()
+    };
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../../evidence/TF-P02-104/gemma4-{tag}-digests-{}.txt",
         target(card).key()
@@ -1602,7 +1669,11 @@ fn digests_match_the_golden(card: &Arc<Card>, model: &'static str) {
         return;
     }
     let image = Image::of(model);
-    let mut engine = image.engine(card, None);
+    let mut engine = if codes {
+        image.engine_codes_default(card)
+    } else {
+        image.engine(card, None)
+    };
     let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
     drop(engine);
     let mut lines = Vec::new();
@@ -3089,27 +3160,44 @@ fn a_packed_prompt_pass_answers_each_runs_rows_alone() {
 /// its lone decode step's, the chunk's last row its plain pass's, and every seat's next decode after the pass reads what
 /// it reads after the separate words (each run wrote its own keys and values). Two passes: a 512-row chunk from position
 /// zero beside a short seat and one past the sliding window; a 37-row chunk past the window beside the first two seats.
+/// On sm_121a the 31B NVFP4 release runs it a second time on its served road over a pool of E4M3 codes
+/// ([`Image::engine_codes`], ADR-0050 amendment of 2026-12-15).
 #[test]
 #[ignore = "a card and the 31B NVFP4 release; the 12B and the 31B Q4_0 where present; E2B refuses"]
 fn a_mixed_passs_runs_answer_their_own_passes_bits() {
     use tenta_backend_nvidia::engine::MixedRun;
     let card = card();
-    for model in present(&[MODEL_31B_NVFP4, MODEL_12B, MODEL_31B, MODEL]) {
+    let mut roads: Vec<(&'static str, bool)> =
+        present(&[MODEL_31B_NVFP4, MODEL_12B, MODEL_31B, MODEL])
+            .into_iter()
+            .map(|model| (model, false))
+            .collect();
+    if target(&card) == Target::Sm121a && !present(&[MODEL_31B_NVFP4]).is_empty() {
+        roads.push((MODEL_31B_NVFP4, true));
+    }
+    for (model, codes) in roads {
         let image = Image::of(model);
         let max_blocks = 140;
-        let mut engine = image.engine_with(
-            &card,
-            EngineLimits {
-                seats: SEATS,
-                pool_blocks: SEATS * image.lanes() * max_blocks,
-                max_blocks,
-                max_rows: LONG_PROMPT,
-                verify_lanes: 0,
-                state_pages: 0,
-                attention_accumulate: None,
-            },
-            None,
-        );
+        let limits = EngineLimits {
+            seats: SEATS,
+            pool_blocks: SEATS * image.lanes() * max_blocks,
+            max_blocks,
+            max_rows: LONG_PROMPT,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut engine = if codes {
+            println!("== {model} over a pool of E4M3 codes");
+            image.engine_codes(
+                &card,
+                limits,
+                None,
+                tenta_device::plugin::repr::precision_role::WEIGHT_COPY_HEAD,
+            )
+        } else {
+            image.engine_with(&card, limits, None)
+        };
         if !engine.packs_prompt_runs() {
             let refused = engine.step_runs(
                 &[
@@ -3852,9 +3940,23 @@ fn the_bf16_activations_road_holds_vllms_envelope_bar() {
         let mut eng = image.engine_bf16(&card, limits, None, WEIGHT_COPY_HEAD);
         run_served(&mut eng, Some(&exact_picks))
     };
+    // the E4M3 pool's road (ADR-0050 amendment of 2026-12-15): the BF16 activations over a pool of codes, vLLM's own
+    // configuration (bf16 + FP8 KV)
+    let (codes_exact_raw, _) = {
+        let mut eng = image.engine_codes(&card, limits, None, 0);
+        run_served(&mut eng, Some(&exact_picks))
+    };
+    let (codes_q8_raw, _) = {
+        let mut eng = image.engine_codes(&card, limits, None, WEIGHT_COPY_HEAD);
+        run_served(&mut eng, Some(&exact_picks))
+    };
     assert_raw_finite("exact ref", &exact_raw);
     assert_raw_finite("bf16_activations (exact head)", &bf16_exact_raw);
     assert_raw_finite("bf16_activations (Q8 head)", &bf16_q8_raw);
+    assert_raw_finite("bf16 + E4M3 pool (exact head)", &codes_exact_raw);
+    assert_raw_finite("bf16 + E4M3 pool (Q8 head)", &codes_q8_raw);
+    let codes_exact_capped: Vec<Vec<f64>> = codes_exact_raw.iter().map(|r| cap(r)).collect();
+    let codes_q8_capped: Vec<Vec<f64>> = codes_q8_raw.iter().map(|r| cap(r)).collect();
     let exact_capped: Vec<Vec<f64>> = exact_raw.iter().map(|r| cap(r)).collect();
     let bf16_exact_capped: Vec<Vec<f64>> = bf16_exact_raw.iter().map(|r| cap(r)).collect();
     let bf16_q8_capped: Vec<Vec<f64>> = bf16_q8_raw.iter().map(|r| cap(r)).collect();
@@ -3896,6 +3998,8 @@ fn the_bf16_activations_road_holds_vllms_envelope_bar() {
     for (label, rows) in [
         ("bf16_activations (exact head)", &bf16_exact_capped),
         ("bf16_activations (Q8 head)", &bf16_q8_capped),
+        ("bf16 + E4M3 pool (exact head)", &codes_exact_capped),
+        ("bf16 + E4M3 pool (Q8 head)", &codes_q8_capped),
     ] {
         let (max_kl, max_worst, mean_worst, bad_flips) = envelope(label, &exact_capped, rows);
         assert!(

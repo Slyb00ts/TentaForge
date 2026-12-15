@@ -183,6 +183,9 @@ struct WorkspaceRecord {
     limits: EngineLimits,
     served_window: u64,
     model: Option<u64>,
+    /// The lanes a seat's pool is laid out by (Gemma 4's, [`crate::plugin::placement::gemma4_kv_lanes`]), zero for a
+    /// pool of one region a seat: the seal cuts an E4M3 pool over the same regions the workspace was planned by.
+    lanes: u64,
 }
 
 struct ModelRecord {
@@ -714,12 +717,14 @@ fn lane_pool_policy(
 /// the hybrid or the dense engine for: no Whisper, vision tower or encoder) E4M3 pool under one budget, which
 /// holds what [`workspace_pool_blocks`] answers `policy` at its E4M3 block's bytes over every attention layer of `shape`,
 /// under the same caps (the blocks `shape`'s kernels address, every seat's whole window of `limits.max_blocks` blocks).
-/// The workspace is planned before the precision plan, at half-precision blocks.
+/// The workspace is planned before the precision plan, at half-precision blocks. A pool laid out by `lanes` (Gemma 4's:
+/// a region a lane of each seat, its blocks placed in 64 bits) is cut as [`plan_workspace`] cut it, over every seat's
+/// lanes and the blocks [`crate::dense::GEMMA4_BLOCK_OFFSET`] addresses; zero `lanes` is a region a seat.
 fn sealed_pool_blocks(
     policy: &WorkspacePolicyRepr,
     shape: &crate::engine::EngineShape,
     limits: &EngineLimits,
-    kv_e4m3: bool,
+    (kv_e4m3, lanes): (bool, u64),
     profile: &str,
 ) -> NvidiaResult<usize> {
     use crate::plugin::model_load::{
@@ -737,13 +742,25 @@ fn sealed_pool_blocks(
         return Ok(limits.pool_blocks);
     }
     let block_bytes = crate::plugin::seats::pool_block_bytes_in(shape, true)?;
+    let seats = u64::from(policy.seats);
+    let (regions, addressable) = if lanes > 0 {
+        (
+            seats.saturating_mul(lanes),
+            crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64,
+        )
+    } else {
+        (
+            seats,
+            addressable_pool_blocks(u64::from(shape.kv_heads) * u64::from(shape.head_dim)),
+        )
+    };
     let blocks = workspace_pool_blocks(
         policy,
-        (u64::from(policy.seats), limits.max_blocks as u64),
+        (regions, limits.max_blocks as u64),
         u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS),
         block_bytes,
         0,
-        addressable_pool_blocks(u64::from(shape.kv_heads) * u64::from(shape.head_dim)),
+        addressable,
     )
     .ok_or_else(|| malformed_struct("WorkspacePolicyRepr pool kind"))?;
     usize::try_from(blocks).map_err(|_| NvidiaRefusal::TooLarge)
@@ -1041,7 +1058,13 @@ fn engine_limits(
             workspace.policy,
         )
     };
-    limits.pool_blocks = sealed_pool_blocks(&policy, shape, &limits, plan.kv_e4m3, profile)?;
+    limits.pool_blocks = sealed_pool_blocks(
+        &policy,
+        shape,
+        &limits,
+        (plan.kv_e4m3, workspace.lanes),
+        profile,
+    )?;
     if let Some(lanes) = rank_lanes.filter(|_| {
         matches!(
             policy.pool_kind,
@@ -1518,6 +1541,8 @@ impl Models {
                 limits,
                 served_window: window,
                 model: None,
+                lanes: crate::plugin::placement::gemma4_kv_lanes(&snapshot.shape)
+                    .map_or(0, |lanes| lanes.lanes().len() as u64),
             },
         );
         Ok(ModelLoadWorkspacePairRepr {
@@ -2162,14 +2187,18 @@ impl Models {
         if record.chunked || !matches!(record.state, LoadState::Loading) {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
         }
-        // **Gemma 4's program takes no disk tier below the card, no E4M3 cache** (ADR-0016 amendment of 2026-12-02; the
-        // coordinator's ruling of 2026-12-03 on role 21; the host store, role 19, taken since 2026-12-08): a plan naming
-        // one is refused by name, nothing changed
+        // **Gemma 4's program takes no disk tier below the card, and an E4M3 cache on one sm_121a card alone** (ADR-0016
+        // amendment of 2026-12-02; the coordinator's ruling of 2026-12-03 on role 21; the host store, role 19, taken since
+        // 2026-12-08; the E4M3 pool, ADR-0050 amendment of 2026-12-15): a plan naming another is refused by name, nothing
+        // changed
+        let codes_built = record.tensor.is_none()
+            && crate::engine::target_of(&record.card)
+                .is_ok_and(|target| target == crate::kernel::Target::Sm121a);
         if record
             .session
             .as_ref()
             .is_some_and(NvidiaModelLoad::runs_gemma4)
-            && let Some(why) = placement::gemma4_plan_refusal(plan)
+            && let Some(why) = placement::gemma4_plan_refusal(plan, codes_built)
         {
             return Ok(Err(why.to_owned()));
         }
@@ -2183,7 +2212,7 @@ impl Models {
         {
             return Ok(Err(why.to_owned()));
         }
-        let (state, answers) = match crate::plugin::precision::resolve(
+        let (state, mut answers) = match crate::plugin::precision::resolve(
             plan,
             crate::plugin::precision::flash_attention(&record.card),
             record.activations,
@@ -2191,6 +2220,13 @@ impl Models {
             Ok(resolved) => resolved,
             Err(why) => return Ok(Err(why)),
         };
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_gemma4)
+        {
+            placement::gemma4_cache_falls_back(plan, &mut answers, codes_built);
+        }
         // a tensor group takes the default state, which for it is f32; a written lower one is refused
         let state = if record.tensor.is_some() && !crate::plugin::precision::state_written(plan) {
             crate::emitter::kernels::recurrence::StateFormat::F32
@@ -3513,6 +3549,7 @@ mod tests {
         let mut file = crate::loader::GgufFile::open(bielik_file()).ok()?;
         let dense = crate::dense::DenseShape::of(&file).expect("a llama shape");
         let shape = crate::engine::EngineShape {
+            e4m3_codes_alone: false,
             layers: dense.layers,
             hidden: dense.hidden,
             q_heads: dense.q_heads,
@@ -3704,6 +3741,7 @@ mod tests {
     #[test]
     fn the_seal_cuts_a_decoders_e4m3_pool_at_its_own_block() {
         let shape = crate::engine::EngineShape {
+            e4m3_codes_alone: false,
             layers: 40,
             hidden: 4_096,
             q_heads: 32,
@@ -3744,11 +3782,41 @@ mod tests {
         };
         let decoder = crate::plugin::model_load::NVIDIA_DENSE_PROFILE_NAME;
         let sealed = |policy: &WorkspacePolicyRepr, limits: &EngineLimits, e4m3, profile| {
-            sealed_pool_blocks(policy, &shape, limits, e4m3, profile).expect("a pool")
+            sealed_pool_blocks(policy, &shape, limits, (e4m3, 0), profile).expect("a pool")
         };
         assert_eq!(planned(window).pool_blocks, 2_457, "the workspace's cut");
         assert_eq!(sealed(&policy, &planned(window), true, decoder), 4_766);
         assert_eq!(sealed(&policy, &planned(300), true, decoder), 3_000);
+        // **a pool laid out by lanes** (Gemma 4's) is cut over every seat's lanes and the blocks its programs place in 64
+        // bits: one seat of a 8,192-position window over eleven lanes holds eleven windows, not one; a budget past the
+        // 32-bit cut of a 4,096-value key reaches past its 65,535 blocks.
+        let one_seat = WorkspacePolicyRepr {
+            seats: 1,
+            ..pool_policy(WorkspacePolicyRepr::POOL_ONE_BUDGET, 64 << 30)
+        };
+        let lanes_of = |lanes, max_blocks| {
+            sealed_pool_blocks(
+                &one_seat,
+                &shape,
+                &planned(max_blocks),
+                (true, lanes),
+                decoder,
+            )
+            .expect("a pool")
+        };
+        assert_eq!(lanes_of(0, 513), 513);
+        assert_eq!(lanes_of(11, 513), 11 * 513);
+        let big = WorkspacePolicyRepr {
+            seats: 16,
+            ..pool_policy(WorkspacePolicyRepr::POOL_ONE_BUDGET, 1 << 40)
+        };
+        let wide = sealed_pool_blocks(&big, &shape, &planned(window), (true, 11), decoder)
+            .expect("a pool");
+        assert_eq!(
+            wide as u64,
+            crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64
+        );
+        assert!(wide > 65_535, "the lanes' pool past the 32-bit cut: {wide}");
         for (policy, e4m3, profile) in [
             (policy, false, decoder),
             (

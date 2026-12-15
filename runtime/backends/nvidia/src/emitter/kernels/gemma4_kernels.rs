@@ -791,7 +791,7 @@ pub fn gemma4_head_prep_f32(
     head: u32,
     owning: bool,
 ) -> Result<PtxKernel, EmitError> {
-    build_gemma4_head_prep(target, head, owning, false)
+    build_gemma4_head_prep(target, head, owning, (false, false))
 }
 
 /// Builds `gemma4_head_prep_h{256,512}[_shared]_bf16`: [`gemma4_head_prep_f32`] reading BF16 query, key and value rows
@@ -804,7 +804,29 @@ pub fn gemma4_head_prep_bf16(
     head: u32,
     owning: bool,
 ) -> Result<PtxKernel, EmitError> {
-    build_gemma4_head_prep(target, head, owning, true)
+    build_gemma4_head_prep(target, head, owning, (true, false))
+}
+
+/// Builds `gemma4_head_prep_h{256,512}_{f32,bf16}_fp8`: an owning layer's [`gemma4_head_prep_f32`] (or `_bf16`, by
+/// `bf16_in`) over a pool of E4M3 codes, a byte an element (ADR-0050 amendment of 2026-12-15, AMD's layout of
+/// 2026-12-07): the query rows still `f16`, a key head's element written as the code of `16 k` and a value's as its own
+/// code, each from its `f32` value in one rounding ([`super::kv_e4m3::emit_e4m3_encode`]: nearest even, 448 past it,
+/// the NaN code for no number). A block is `16 pitch` bytes. sm_121a's alone, the target whose readers widen codes in
+/// one instruction; elsewhere refused.
+///
+/// # Errors
+/// As [`gemma4_head_prep_f32`], and [`EmitError::BadOperand`] off sm_121a.
+pub fn gemma4_head_prep_fp8(
+    target: Target,
+    head: u32,
+    bf16_in: bool,
+) -> Result<PtxKernel, EmitError> {
+    if target != Target::Sm121a {
+        return Err(EmitError::BadOperand(
+            "Gemma 4's E4M3 pool is written on sm_121a alone",
+        ));
+    }
+    build_gemma4_head_prep(target, head, true, (bf16_in, true))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -812,16 +834,18 @@ fn build_gemma4_head_prep(
     target: Target,
     head: u32,
     owning: bool,
-    bf16_in: bool,
+    (bf16_in, codes): (bool, bool),
 ) -> Result<PtxKernel, EmitError> {
     if head != 256 && head != 512 {
         return Err(EmitError::BadOperand("a Gemma 4 head of 256 or 512 values"));
     }
     let name = format!(
-        "gemma4_head_prep_h{head}{}_{}",
+        "gemma4_head_prep_h{head}{}_{}{}",
         if owning { "" } else { "_shared" },
-        if bf16_in { "bf16" } else { "f32" }
+        if bf16_in { "bf16" } else { "f32" },
+        if codes { "_fp8" } else { "" }
     );
+    let element_bytes = if codes { 1 } else { 2 };
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([ROW_THREADS, 1, 1])?;
     // the warp sums, then the normed head where a 256-wide head's pairs cross threads
@@ -925,13 +949,19 @@ fn build_gemma4_head_prep(
         k.line(format!("mad.wide.u32 {a}, {blk}, 4, {table};"));
         k.line(format!("ld.global.u32 {blk}, [{a}];"));
         k.line(format!("and.b32 {slot}, {pos}, 15;"));
-        k.line(format!("shl.b32 {first}, {pitch}, 5;"));
+        // a block's bytes: 16 positions of `pitch` elements
+        k.line(format!(
+            "shl.b32 {first}, {pitch}, {};",
+            if codes { 4 } else { 5 }
+        ));
         k.line(format!("mul.wide.u32 {place}, {blk}, {first};"));
         k.line(format!("mul.lo.u32 {first}, {slot}, {slot_stride};"));
         k.line(format!(
             "mad.lo.u32 {first}, {index}, {head_stride}, {first};"
         ));
-        k.line(format!("mad.wide.u32 {place}, {first}, 2, {place};"));
+        k.line(format!(
+            "mad.wide.u32 {place}, {first}, {element_bytes}, {place};"
+        ));
         k.line(format!("add.u64 {a}, {place}, {v_pool};"));
         k.line(format!("@{is_key} add.u64 {a}, {place}, {k_pool};"));
         k.line(format!("mov.u64 {place}, {a};"));
@@ -1034,15 +1064,29 @@ fn build_gemma4_head_prep(
     }
     // the outputs rounded to `f16`: a query head into the query rows, a key or value head at its place of the pool
     let half = k.reg(RegClass::B16);
+    let (scaled, code) = (k.reg(RegClass::F32), k.reg(RegClass::B32));
     for (j, value) in values.iter().enumerate() {
         k.line(format!("add.u32 {element}, {tid}, {};", 256 * j));
         k.line(format!("add.u32 {count}, {index}, {element};"));
         k.line(format!("mad.wide.u32 {at}, {count}, 2, {q_out};"));
         k.line(format!("cvt.rn.f16.f32 {half}, {value};"));
         k.line(format!("@{is_query} st.global.b16 [{at}], {half};"));
-        if let Some(place) = placed {
-            k.line(format!("mad.wide.u32 {out}, {element}, 2, {place};"));
-            k.line(format!("@!{is_query} st.global.b16 [{out}], {half};"));
+        match placed {
+            Some(place) if codes => {
+                // a key's code is that of 16 k (exact in `f32`), a value's its own
+                k.line(format!("mov.b32 {scaled}, {value};"));
+                k.line(format!(
+                    "@{is_key} mul.rn.f32 {scaled}, {scaled}, 0f41800000;"
+                ));
+                super::kv_e4m3::emit_e4m3_encode(&mut k, code, scaled);
+                k.line(format!("mad.wide.u32 {out}, {element}, 1, {place};"));
+                k.line(format!("@!{is_query} st.global.u8 [{out}], {code};"));
+            }
+            Some(place) => {
+                k.line(format!("mad.wide.u32 {out}, {element}, 2, {place};"));
+                k.line(format!("@!{is_query} st.global.b16 [{out}], {half};"));
+            }
+            None => {}
         }
     }
     k.line("ret;");

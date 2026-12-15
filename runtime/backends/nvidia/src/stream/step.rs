@@ -1671,7 +1671,7 @@ impl NvidiaStreamEngine {
         let width = (e.kv_heads * e.head_dim) as usize * 2;
         let staged = if let Some(planned) = s.staged {
             staged_plan_holds(planned, self.staged_for)?;
-            let layer = self.kv.staged_layer((0, at), (width, width, 0));
+            let layer = self.kv.staged_layer((0, at), (width, width, 0, 2));
             if layer.is_none() {
                 return Err(EngineError(format!(
                     "a staged pass's QSA layer {at} has no staged reads"

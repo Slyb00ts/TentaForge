@@ -93,6 +93,21 @@ pub(super) const HEAD_WINDOW_ALIGN: u32 = 32;
 /// write copies 32-bit words and the attention reads its keys and values in 16-byte pieces from the pools' bases.
 const KV_ALIGN_ELEMENTS: u32 = 8;
 
+/// **Why a Gemma 4 file's keys are refused an E4M3 pool** (ADR-0050 amendment of 2026-12-15): a layer's key norm lets
+/// `16 k` pass E4M3's 448; the file is served with `--kv-cache f16`.
+/// **How far 16 times an RMS-normed key head of `head` under `gain` reaches** (`sqrt(head) max |w| 16`), `None` where a
+/// gain is NaN (`f32::max` would pass it over).
+fn fp8_key_reach(gain: &[f32], head: u32) -> Option<f32> {
+    if gain.iter().any(|w| w.is_nan()) {
+        return None;
+    }
+    let peak = gain.iter().fold(0.0_f32, |peak, w| peak.max(w.abs()));
+    Some((head as f32).sqrt() * peak * 16.0)
+}
+
+pub const GEMMA4_FP8_KEY_BOUND_REFUSED: &str = "a Gemma 4 layer's key norm lets 16 times a key pass E4M3's 448: the \
+     E4M3 pool would clamp it; serve the file with --kv-cache f16";
+
 /// **A matrix on the card**, `n` rows of `k` columns, in its file's own encoding.
 struct Gemma4Matrix {
     weights: MatrixWeights,
@@ -210,6 +225,10 @@ struct Gemma4Kernels {
     /// combine output are stored as BF16 while the residual stream `x` stays `f32` and every sum inside a kernel stays
     /// `f32`. One-card NVFP4 + BF16 attention + BF16 word table only.
     bf16_activations: bool,
+    /// **The pool holds E4M3 codes** (ADR-0050 amendment of 2026-12-15, AMD's layout of 2026-12-07): a byte an element,
+    /// a key the code of `16 k`, a value its own code; the owning head preparation writes them and the windowed
+    /// attention widens them to the half kernels' numbers (sm_121a's builds alone).
+    codes: bool,
     quantize: Function,
     /// The block-scaled W4A4 products of an MXFP4 program, one for each [`BlockScaledKernel`].
     mxfp4: Option<Mxfp4Kernels>,
@@ -524,6 +543,16 @@ pub(super) struct Gemma4Part {
 }
 
 impl Gemma4Part {
+    /// **A pool element's bytes**: 1 where the pool holds E4M3 codes ([`Gemma4Kernels::codes`]), else 2.
+    pub(super) const fn element_bytes(&self) -> usize {
+        if self.kernels.codes { 1 } else { 2 }
+    }
+
+    /// Whether the pool holds E4M3 codes ([`Gemma4Kernels::codes`]).
+    pub(super) const fn codes(&self) -> bool {
+        self.kernels.codes
+    }
+
     /// The pool's figures ([`Self::shape`]'s field).
     pub(super) const fn shape(&self) -> &DenseShape {
         &self.shape
@@ -2657,11 +2686,12 @@ impl DenseEngine {
             limits,
             (one_budget, scratch_floor),
             copy,
-            false,
+            (false, false),
         )
     }
 
-    /// As [`Self::from_gemma4`], with explicit control over the BF16 activation road (`bf16_activations`).
+    /// As [`Self::from_gemma4`], with explicit control over the BF16 activation road (`bf16_activations`) and the E4M3
+    /// pool (`codes`, [`Gemma4Kernels::codes`]).
     #[allow(clippy::too_many_lines)]
     pub fn from_gemma4_with_activations(
         card: &Arc<Card>,
@@ -2670,7 +2700,7 @@ impl DenseEngine {
         limits: EngineLimits,
         (one_budget, scratch_floor): (bool, Option<usize>),
         copy: u64,
-        bf16_activations: bool,
+        (bf16_activations, codes): (bool, bool),
     ) -> R<Self> {
         let image = Image {
             metadata,
@@ -2685,7 +2715,7 @@ impl DenseEngine {
             (one_budget, scratch_floor),
             None,
             copy,
-            bf16_activations,
+            (bf16_activations, codes),
         )?
         .filled_with(&mut |name, pull| match pull {
             Pull::F32s => image.vector_bytes(name).map(Pulled::Bytes),
@@ -2761,8 +2791,13 @@ impl DenseEngine {
         (one_budget, scratch_floor): (bool, Option<usize>),
         place: Option<super::DenseRankPlace>,
         copy: u64,
-        bf16_activations: bool,
+        (bf16_activations, codes): (bool, bool),
     ) -> R<EngineCut<Self>> {
+        if codes && place.is_some() {
+            return Err(EngineError(
+                "a Gemma 4 rank's pools hold half precision: the E4M3 pool is one card's".into(),
+            ));
+        }
         if place.as_ref().is_some_and(|place| {
             one_budget || scratch_floor.is_some() || place.whole_attention.is_some()
         }) {
@@ -2821,6 +2856,27 @@ impl DenseEngine {
                  beside a window, not {per_layer} and {hidden}",
                 gemma4_kernels::PER_LAYER_WIDTH
             )));
+        }
+        // **the E4M3 pool's key bound** (ADR-0050 amendment of 2026-12-15, AMD's of 2026-12-07), over every owning layer
+        // before anything is placed: an RMS-normed key head of `n` is at most `sqrt(n) max |w|`, so `16 k` stays inside
+        // E4M3's 448 where that times 16 does; a file whose keys could pass it, or whose gain holds a NaN, is refused by
+        // name, never clamped silently
+        if codes {
+            for (index, row) in block.layers.iter().enumerate() {
+                if size(row.producer) != index {
+                    continue;
+                }
+                let gain = image.vector(
+                    &format!("blk.{index}.attn_k_norm.weight"),
+                    size(row.head_width),
+                )?;
+                let reach = fp8_key_reach(&gain, row.head_width);
+                if reach.is_none_or(|reach| reach > 448.0) {
+                    return Err(EngineError(format!(
+                        "{GEMMA4_FP8_KEY_BOUND_REFUSED}: layer {index}'s keys reach {reach:?} at the scale of 16"
+                    )));
+                }
+            }
         }
         let epsilon = f32::from_bits(block.epsilon_bits);
         let mut layers = Vec::with_capacity(count);
@@ -3128,6 +3184,7 @@ impl DenseEngine {
                 &word_table,
                 head_copy.is_some(),
                 bf16_activations && place.is_none(),
+                codes,
             ),
             (sliding_width, full_width),
             hidden,
@@ -3210,7 +3267,7 @@ impl DenseEngine {
             drafter: None,
             shape,
         };
-        let block_bytes = size(pitch) * CUDA_POOL_BLOCK_POSITIONS as usize * 2;
+        let block_bytes = size(pitch) * CUDA_POOL_BLOCK_POSITIONS as usize * part.element_bytes();
         let pool_bytes = limits.pool_blocks * block_bytes;
         let mut maps = Vec::new();
         let mut pools = Vec::with_capacity(lanes.width());
@@ -3696,7 +3753,12 @@ impl DenseEngine {
         // an owning layer's keys and values written at its place of the pools (a shared layer reads none of it): the
         // pools from the layer's offset, every layer's heads side by side at its place of a position-major row
         // (`KvRows`), the placed attention's read
-        let at = if owns { layer.offset as usize * 2 } else { 0 };
+        let element_bytes = gemma.element_bytes();
+        let at = if owns {
+            layer.offset as usize * element_bytes
+        } else {
+            0
+        };
         let (keys, values_pool) = (
             view(k_pool, at, k_pool.len() - at)?,
             view(v_pool, at, v_pool.len() - at)?,
@@ -3739,9 +3801,10 @@ impl DenseEngine {
             self.kv.staged_layer(
                 (layer.lane, layer.slot),
                 (
-                    (kv_heads * head) as usize * 2,
-                    gemma.pitch as usize * 2,
-                    layer.offset as usize * 2,
+                    (kv_heads * head) as usize * element_bytes,
+                    gemma.pitch as usize * element_bytes,
+                    layer.offset as usize * element_bytes,
+                    element_bytes,
                 ),
             )
         };
@@ -3784,6 +3847,7 @@ impl DenseEngine {
             // every layer is read at its place; a full layer's window is 0, every position
             place: Some(WindowedPlace {
                 offset: layer.offset,
+                element_bytes: element_bytes as u32,
                 pitch: gemma.pitch,
                 window: if layer.sliding { gemma.window } else { 0 },
                 origins: origins.address(),
@@ -4477,9 +4541,10 @@ impl Gemma4Kernels {
     #[allow(clippy::too_many_lines)]
     fn load(
         card: &Arc<Card>,
-        (layers, word_table, head_copy, ask_bf16_activations): (
+        (layers, word_table, head_copy, ask_bf16_activations, codes): (
             &[Gemma4Layer],
             &WordTable,
+            bool,
             bool,
             bool,
         ),
@@ -4636,7 +4701,9 @@ impl Gemma4Kernels {
         let mut head_prep = BTreeMap::new();
         for head in [sliding_width, full_width] {
             for owning in [false, true] {
-                let kernel = e(if bf16_activations {
+                let kernel = e(if codes && owning {
+                    gemma4_kernels::gemma4_head_prep_fp8(t, head, bf16_activations)
+                } else if bf16_activations {
                     gemma4_kernels::gemma4_head_prep_bf16(t, head, owning)
                 } else {
                     gemma4_kernels::gemma4_head_prep_f32(t, head, owning)
@@ -4708,7 +4775,24 @@ impl Gemma4Kernels {
             let (q_heads, kv_heads) = layers_heads(layers, width);
             let plan = flash_decode_plan(t, width, q_heads, kv_heads, limits)
                 .ok_or_else(|| unserved_attention(width, q_heads, kv_heads))?;
-            let (decode, combine, tiles) = if windowed {
+            if codes
+                && (!windowed
+                    || plan.accumulate
+                        != crate::emitter::kernels::paged_flash::AttentionAccumulate::F32)
+            {
+                return Err(EngineError(format!(
+                    "Gemma 4's E4M3 pool is read by the windowed builds under f32 accumulators, not heads of {width} \
+                     under {:?}",
+                    plan.accumulate
+                )));
+            }
+            let (decode, combine, tiles) = if codes {
+                (
+                    paged_flash_decode::paged_flash_decode_split_windowed_fp8(t, width),
+                    paged_flash_split::paged_flash_combine_windowed_f32(t, width, plan.accumulate),
+                    paged_flash_split::paged_flash_prompt_split_windowed_fp8(t, width),
+                )
+            } else if windowed {
                 (
                     paged_flash_decode::paged_flash_decode_split_windowed_f16(
                         t,
@@ -4756,11 +4840,15 @@ impl Gemma4Kernels {
                 {
                     Some(load_kernel(
                         card,
-                        e(paged_flash_decode::paged_flash_decode_split_stacked_f16(
-                            t,
-                            width,
-                            plan.accumulate,
-                        ))?,
+                        e(if codes {
+                            paged_flash_decode::paged_flash_decode_split_stacked_fp8(t, width)
+                        } else {
+                            paged_flash_decode::paged_flash_decode_split_stacked_f16(
+                                t,
+                                width,
+                                plan.accumulate,
+                            )
+                        })?,
                         &mut keep,
                     )?)
                 } else {
@@ -4908,6 +4996,7 @@ impl Gemma4Kernels {
             blocks,
             bf16_attention,
             bf16_activations,
+            codes,
             mxfp4,
             nvfp4,
             bf16,
@@ -5436,6 +5525,17 @@ impl Gemma4LaneBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The E4M3 pool's key bound reads every gain** (ADR-0050 amendment of 2026-12-15): 16 times a head of 256 under a
+    /// gain of at most 1.75 reaches 448, one past it passes it, and a NaN gain answers no reach (refused), where `f32::max`
+    /// passed over it. **Mutation.** Fold the peak with `f32::max` alone: the NaN gain reads as 1.
+    #[test]
+    fn the_fp8_key_bound_refuses_a_nan_gain() {
+        assert_eq!(fp8_key_reach(&[1.0, -1.75, 0.5], 256), Some(448.0));
+        assert!(fp8_key_reach(&[1.0, 1.76], 256).is_some_and(|reach| reach > 448.0));
+        assert_eq!(fp8_key_reach(&[1.0, f32::NAN, 0.5], 256), None);
+        assert_eq!(fp8_key_reach(&[f32::NAN], 512), None);
+    }
 
     /// **Gemma 4's drafter's picks a window at a time are the whole row's** (`Gemma4Part::head_rows`, the draft pass's
     /// windows): the card's pick kernel over each window of a logits row, joined in order (`greedy_pick::join_picks`),
@@ -6254,7 +6354,8 @@ mod tests {
 
     /// **Every Gemma 4 program that reads or writes the pool places a block in 64 bits** ([`GEMMA4_BLOCK_OFFSET`]): the
     /// windowed decode and prompt tile builds at the sliding and full heads' widths (256 and 512), at both accumulations
-    /// on every target, and the owning head preparation at both widths, take each table entry's bytes as a `mul.wide` and never put an entry
+    /// on every target, the owning head preparation at both widths, and the E4M3 pool's readers and writer (sm_121a's
+    /// alone, refused elsewhere) take each table entry's bytes as a `mul.wide` and never put an entry
     /// through a 32-bit product, so a pool of the table's every block is reached whatever its pitch.
     ///
     /// **Mutation caught:** an entry multiplied in 32 bits before its widening (the write's `shl.b32` of the block, the
@@ -6281,6 +6382,22 @@ mod tests {
             }
             for head in [256, 512] {
                 kernels.push(gemma4_kernels::gemma4_head_prep_f32(target, head, true));
+                // the E4M3 pool's programs: sm_121a's alone, refused by name elsewhere
+                let codes = [
+                    paged_flash_decode::paged_flash_decode_split_windowed_fp8(target, head),
+                    paged_flash_decode::paged_flash_decode_split_stacked_fp8(target, head),
+                    paged_flash_split::paged_flash_prompt_split_windowed_fp8(target, head),
+                    gemma4_kernels::gemma4_head_prep_fp8(target, head, false),
+                    gemma4_kernels::gemma4_head_prep_fp8(target, head, true),
+                ];
+                if target == Target::Sm121a {
+                    kernels.extend(codes);
+                } else {
+                    assert!(
+                        codes.iter().all(Result::is_err),
+                        "an E4M3 pool's program builds off sm_121a"
+                    );
+                }
             }
         }
         for kernel in kernels {

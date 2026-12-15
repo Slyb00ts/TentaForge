@@ -2,7 +2,7 @@
 // File: placement.rs
 // Description: ADR-0039 group 18 for the NVIDIA engine: what the card and the engine cost, answered before
 //              anything is loaded. Descriptive only: no word reserves memory or grants a placement.
-// Example: placement::kv_block_bytes(&shape, ENCODING_FP16, ENCODING_FP16)?
+// Example: placement::kv_block_bytes(&shape, ENCODING_FP16, ENCODING_FP16, codes_built)?
 // =============================================================================
 
 //! The engine (`crate::engine`) pages its key and value pool in blocks of 16 positions, 2 bytes a value (f16), for
@@ -483,8 +483,8 @@ pub(crate) fn speech_extra_bytes(shape: &ModelShapeRepr, limits: &EngineLimits) 
 /// them where they lie (ADR-0069 amendment of 2026-12-08).
 pub(crate) const GEMMA4_GROUP_BY_MANIFEST: &str = "a Gemma 4 text model's tensor group (profile kind 16) is placed by \
      the residency rule's layered cut of its manifest: the hybrid engine's group placement does not price it";
-pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds half-precision keys and values on this backend: no \
-     E4M3 key/value cache";
+pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds E4M3 keys and values on one sm_121a card alone: \
+     another architecture and a tensor group hold half precision";
 pub(crate) const GEMMA4_NO_DISK_TIER: &str = "a Gemma 4 pool takes no key/value disk tier below the NVIDIA card \
      (role 21): its program runs no pass staged from the disk";
 pub(crate) const GEMMA4_NO_PROJECTION_BUILD: &str = "a Gemma 4 text model (profile kind 16) runs on an NVIDIA card whose \
@@ -517,15 +517,58 @@ pub(crate) fn gemma4_card_refusal(compute_capability: (u32, u32)) -> Option<&'st
 }
 
 /// **The entry of a precision plan Gemma 4's program does not take**, by its sentence: a key/value disk store (role 21),
-/// [`GEMMA4_NO_DISK_TIER`], or an E4M3 key/value cache, [`GEMMA4_HALF_POOL`]; `None` for a plan it runs (a host store,
-/// role 19, among them).
+/// [`GEMMA4_NO_DISK_TIER`], or a required E4M3 key/value cache where the card does not build its pool of codes
+/// (`codes_built`: one sm_121a card, [`gemma4_codes_built`]), [`GEMMA4_HALF_POOL`]; `None` for a plan it runs (a host
+/// store, role 19, and a preferred E4M3 cache, which [`gemma4_cache_falls_back`] answers half precision there, among
+/// them).
 pub(crate) fn gemma4_plan_refusal(
     plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    codes_built: bool,
 ) -> Option<&'static str> {
     if crate::plugin::precision::kv_disk_store_of(plan).is_some() {
         return Some(GEMMA4_NO_DISK_TIER);
     }
-    crate::plugin::precision::kv_e4m3(plan).then_some(GEMMA4_HALF_POOL)
+    // a preferred cache (a release's declaration) falls back to half precision there: only a required one is refused
+    let required = plan.iter().any(|entry| {
+        is_e4m3_cache(entry)
+            && entry.requirement == tenta_device::plugin::repr::PrecisionRoleRepr::REQUIRED
+    });
+    (crate::plugin::precision::kv_e4m3(plan) && required && !codes_built)
+        .then_some(GEMMA4_HALF_POOL)
+}
+
+/// Whether `entry` asks a cache role in E4M3.
+fn is_e4m3_cache(entry: &tenta_device::plugin::repr::PrecisionRoleRepr) -> bool {
+    use tenta_device::plugin::repr::precision_role as role;
+    matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE)
+        && entry.encoding == crate::plugin::precision::PLAN_E4M3
+}
+
+/// **A preferred E4M3 cache Gemma 4's card does not build falls back to half precision** (ADR-0050 amendment of
+/// 2026-12-15): where `codes_built` is false, each preferred E4M3 cache entry of `plan` is answered native (half
+/// precision), `NOT_COMPUTED`, so the load cuts a half-precision pool; a required one was refused before
+/// ([`gemma4_plan_refusal`]).
+pub(crate) fn gemma4_cache_falls_back(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    answers: &mut [tenta_device::plugin::repr::PrecisionRoleRepr],
+    codes_built: bool,
+) {
+    use tenta_device::plugin::repr::PrecisionRoleRepr as Role;
+    if codes_built {
+        return;
+    }
+    for (entry, answer) in plan.iter().zip(answers) {
+        if is_e4m3_cache(entry) && entry.requirement != Role::REQUIRED {
+            *answer = Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+        }
+    }
+}
+
+/// **Whether a card of `compute_capability` builds Gemma 4's pool of E4M3 codes** (ADR-0050 amendment of 2026-12-15):
+/// sm_121a's alone, whose readers widen a pair of codes in one instruction.
+pub(crate) fn gemma4_codes_built(compute_capability: Option<(u32, u32)>) -> bool {
+    compute_capability.and_then(|capability| crate::engine::target_of_capability(capability).ok())
+        == Some(crate::kernel::Target::Sm121a)
 }
 
 /// **The engine shape of a closed Gemma 4 text shape, priced by its rows** (ADR-0016 amendment of 2026-12-02): the
@@ -558,6 +601,7 @@ pub(crate) fn gemma4_engine_of(
     let row = u32::try_from(rows.row_elements())
         .map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))?;
     Ok(EngineShape {
+        e4m3_codes_alone: true,
         layers: rows.lanes().width(),
         hidden: block.hidden,
         q_heads: block.query_heads,
@@ -603,6 +647,7 @@ pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> 
         ));
     }
     Ok(EngineShape {
+        e4m3_codes_alone: false,
         layers: usize::try_from(shape.layers)
             .map_err(|_| NvidiaRefusal::PlacementUnanswered("layers"))?,
         hidden: narrow(shape.hidden)?,
@@ -650,11 +695,14 @@ pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> 
 }
 
 /// What one pool block costs for `shape`: every attention layer holds a key and a value of `kv_elements` values a
-/// position, two bytes a value.
+/// position, two bytes a value. **A Gemma 4 pool is priced as the card builds it** (`codes_built`, [`gemma4_codes_built`]):
+/// an E4M3 cache a card that builds no code pool is asked falls back to half precision at the seal
+/// ([`gemma4_cache_falls_back`]), so its blocks are priced at two bytes an element, never at the codes' one.
 pub(crate) fn kv_block_bytes(
     shape: &ModelShapeRepr,
     key_encoding: u32,
     value_encoding: u32,
+    codes_built: bool,
 ) -> NvidiaResult<KvBlockBytesRepr> {
     let e4m3 = key_encoding == KvBlockBytesRepr::ENCODING_FP8_E4M3
         && value_encoding == KvBlockBytesRepr::ENCODING_FP8_E4M3;
@@ -671,14 +719,16 @@ pub(crate) fn kv_block_bytes(
     if let Some((honest, _)) =
         tenta_pool_runtime::gemma4_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
     {
-        if e4m3 {
-            return Err(NvidiaRefusal::PlacementUnanswered(GEMMA4_HALF_POOL));
-        }
         let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
             NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
         )?;
+        // an E4M3 pool's element is its code, a byte, on a card that builds the code pool; elsewhere the seal cuts half
+        // precision, two bytes
         let side = rows
-            .block_bytes(u64::from(CUDA_POOL_BLOCK_POSITIONS), 2)
+            .block_bytes(
+                u64::from(CUDA_POOL_BLOCK_POSITIONS),
+                if e4m3 && codes_built { 1 } else { 2 },
+            )
             .filter(|bytes| *bytes > 0)
             .ok_or(NvidiaRefusal::PlacementUnanswered(
                 "a block past 64 bits or of no bytes",
@@ -1936,10 +1986,9 @@ pub(crate) fn gemma4_working_parts(
         .compute_capability
         .and_then(gemma4_card_refusal)
         .or_else(|| {
-            query
-                .beside
-                .as_ref()
-                .and_then(|beside| gemma4_plan_refusal(&beside.plan))
+            query.beside.as_ref().and_then(|beside| {
+                gemma4_plan_refusal(&beside.plan, gemma4_codes_built(query.compute_capability))
+            })
         })
     {
         return Err(NvidiaRefusal::PlacementUnanswered(why));
@@ -2364,12 +2413,12 @@ mod tests {
 
     #[test]
     fn a_block_costs_16_positions_of_f16_keys_and_values_in_16_layers() {
-        let row = kv_block_bytes(&qwen38(), 1, 1).unwrap();
+        let row = kv_block_bytes(&qwen38(), 1, 1, true).unwrap();
         assert_eq!(row.cache_layers, 16);
         assert_eq!(row.key_bytes_per_block, 1024 * 16 * 2);
         assert_eq!(row.value_bytes_per_block, row.key_bytes_per_block);
         // the hybrid engine's attention layers hold E4M3 rows too: 4 heads x 16 positions x (256 + 4) bytes a key pool
-        let e4m3 = kv_block_bytes(&qwen38(), 3, 3).unwrap();
+        let e4m3 = kv_block_bytes(&qwen38(), 3, 3, true).unwrap();
         assert_eq!(e4m3.cache_layers, 16);
         assert_eq!(e4m3.key_bytes_per_block, 4 * 16 * 260);
         assert_eq!(e4m3.value_bytes_per_block, e4m3.key_bytes_per_block);
@@ -2401,16 +2450,16 @@ mod tests {
 
     #[test]
     fn an_e4m3_block_is_a_dense_models_pair_of_rows_with_their_scales() {
-        let row = kv_block_bytes(&bielik(), 3, 3).unwrap();
+        let row = kv_block_bytes(&bielik(), 3, 3, true).unwrap();
         assert_eq!(row.cache_layers, 40);
         // 8 key heads x 16 positions x (128 codes + the f32 scale)
         assert_eq!(row.key_bytes_per_block, 8 * 16 * 132);
         assert_eq!(row.value_bytes_per_block, row.key_bytes_per_block);
-        let half = kv_block_bytes(&bielik(), 1, 1).unwrap();
+        let half = kv_block_bytes(&bielik(), 1, 1, true).unwrap();
         assert!(row.key_bytes_per_block * 100 < half.key_bytes_per_block * 52);
         // only the pair
-        assert!(kv_block_bytes(&bielik(), 3, 1).is_err());
-        assert!(kv_block_bytes(&bielik(), 1, 3).is_err());
+        assert!(kv_block_bytes(&bielik(), 3, 1, true).is_err());
+        assert!(kv_block_bytes(&bielik(), 1, 3, true).is_err());
         let pairs = cache_encodings().pairs;
         assert_ne!(pairs & 1, 0);
         assert_ne!(pairs & (1 << 8), 0);
@@ -3021,16 +3070,16 @@ mod tests {
     #[test]
     fn a_towers_pool_block_is_a_block_of_image_rows() {
         let tower = vision_tower();
-        let block = kv_block_bytes(&tower, 1, 1).expect("an answer");
+        let block = kv_block_bytes(&tower, 1, 1, true).expect("an answer");
         assert_eq!(block.cache_layers, 1);
         assert_eq!(block.block_positions, 16);
         assert_eq!(
             block.key_bytes_per_block + block.value_bytes_per_block,
             16 * 5120 * 2
         );
-        assert!(kv_block_bytes(&tower, 3, 3).is_err());
+        assert!(kv_block_bytes(&tower, 3, 3, true).is_err());
         // a decoder is still priced as one
-        let decoder = kv_block_bytes(&qwen38(), 1, 1).expect("an answer");
+        let decoder = kv_block_bytes(&qwen38(), 1, 1, true).expect("an answer");
         assert!(
             decoder.cache_layers > 1 && decoder.key_bytes_per_block != block.key_bytes_per_block
         );
@@ -3094,7 +3143,9 @@ mod tests {
         assert!(with.bytes >= without.bytes + extra - 4096);
         // one pool block costs the layers' keys and values: 12 layers of 512 values, 16 positions, two bytes
         assert_eq!(
-            kv_block_bytes(&shape, 1, 1).unwrap().key_bytes_per_block,
+            kv_block_bytes(&shape, 1, 1, true)
+                .unwrap()
+                .key_bytes_per_block,
             512 * 16 * 2
         );
         assert_eq!(speech_extra_bytes(&qwen38(), &limits), 0);
@@ -3980,7 +4031,7 @@ mod tests {
     fn a_gemma4_pool_block_is_its_rows() {
         let (shape, _) = gemma4_e2b();
         let fp16 = KvBlockBytesRepr::ENCODING_FP16;
-        let block = kv_block_bytes(&shape, fp16, fp16).expect("a half-precision block");
+        let block = kv_block_bytes(&shape, fp16, fp16, true).expect("a half-precision block");
         assert_eq!(
             (
                 block.cache_layers,
@@ -4000,18 +4051,40 @@ mod tests {
             engine.kv_block_bytes_per_layer() * engine.attention_layers() as u64,
             98_304
         );
+        // an E4M3 pool's block is its codes', half the bytes
         let e4m3 = KvBlockBytesRepr::ENCODING_FP8_E4M3;
-        assert!(matches!(
-            kv_block_bytes(&shape, e4m3, e4m3),
-            Err(NvidiaRefusal::PlacementUnanswered(why)) if why == GEMMA4_HALF_POOL
-        ));
+        let codes = kv_block_bytes(&shape, e4m3, e4m3, true).expect("a pool of codes");
+        assert_eq!(
+            (
+                codes.cache_layers,
+                codes.key_bytes_per_block,
+                codes.value_bytes_per_block
+            ),
+            (9, 8_192, 8_192)
+        );
+        // a card that builds no code pool prices the asked E4M3 cache as the half-precision pool its seal cuts
+        let fallen = kv_block_bytes(&shape, e4m3, e4m3, false).expect("a fallen-back pool");
+        assert_eq!(
+            (
+                fallen.key_encoding,
+                fallen.key_bytes_per_block,
+                fallen.value_bytes_per_block
+            ),
+            (e4m3, 16_384, 16_384)
+        );
+        assert_eq!(
+            fallen.most_pool_bytes,
+            kv_block_bytes(&shape, fp16, fp16, true)
+                .expect("a half block")
+                .most_pool_bytes
+        );
         // a layout beside figures of no Gemma 4 size is refused by the shared sentence, never priced by its widest
         // figures (E2B's 35 layers of 512)
         let mut no_size_shape = shape;
         no_size_shape.hidden += 256;
         let no_size = tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE;
         assert!(matches!(
-            kv_block_bytes(&no_size_shape, fp16, fp16),
+            kv_block_bytes(&no_size_shape, fp16, fp16, true),
             Err(NvidiaRefusal::PlacementUnanswered(why)) if why == no_size
         ));
         assert!(matches!(
@@ -4140,29 +4213,53 @@ mod tests {
             Role::request(which, Role::REQUIRED, encoding, [first, 0, 0, 0])
         };
         let accounting = entry(role::POOL_ACCOUNTING, Role::NATIVE, 1);
-        assert_eq!(gemma4_plan_refusal(&[accounting]), None);
+        assert_eq!(gemma4_plan_refusal(&[accounting], false), None);
         assert_eq!(
-            gemma4_plan_refusal(&[
-                accounting,
-                entry(role::KV_HOST_STORE, Role::NATIVE, 1 << 30)
-            ]),
+            gemma4_plan_refusal(
+                &[
+                    accounting,
+                    entry(role::KV_HOST_STORE, Role::NATIVE, 1 << 30)
+                ],
+                false
+            ),
             None
         );
         assert_eq!(
-            gemma4_plan_refusal(&[
-                accounting,
-                entry(role::KV_DISK_STORE, Role::NATIVE, 1 << 30)
-            ]),
+            gemma4_plan_refusal(
+                &[
+                    accounting,
+                    entry(role::KV_DISK_STORE, Role::NATIVE, 1 << 30)
+                ],
+                true
+            ),
             Some(GEMMA4_NO_DISK_TIER)
         );
         let e4m3 = crate::plugin::precision::PLAN_E4M3;
-        assert_eq!(
-            gemma4_plan_refusal(&[
-                entry(role::KV_CACHE_KEY, e4m3, 0),
-                entry(role::KV_CACHE_VALUE, e4m3, 0)
-            ]),
-            Some(GEMMA4_HALF_POOL)
-        );
+        let cache = [
+            entry(role::KV_CACHE_KEY, e4m3, 0),
+            entry(role::KV_CACHE_VALUE, e4m3, 0),
+        ];
+        assert_eq!(gemma4_plan_refusal(&cache, false), Some(GEMMA4_HALF_POOL));
+        assert_eq!(gemma4_plan_refusal(&cache, true), None);
+        // a preferred cache (a release's declaration) is no refusal: off the card that builds it, it falls back
+        let preferred = [
+            Role::request(role::KV_CACHE_KEY, Role::PREFERRED, e4m3, [0; 4]),
+            Role::request(role::KV_CACHE_VALUE, Role::PREFERRED, e4m3, [0; 4]),
+        ];
+        assert_eq!(gemma4_plan_refusal(&preferred, false), None);
+        let honoured = |codes_built: bool| {
+            let mut answers: Vec<Role> = preferred
+                .iter()
+                .map(|entry| Role::answer(entry, e4m3, [0; 4], Role::REASON_HONOURED))
+                .collect();
+            gemma4_cache_falls_back(&preferred, &mut answers, codes_built);
+            answers.iter().all(|answer| answer.encoding == e4m3)
+        };
+        assert!(honoured(true));
+        assert!(!honoured(false));
+        assert!(gemma4_codes_built(Some((12, 1))));
+        assert!(!gemma4_codes_built(Some((8, 6))) && !gemma4_codes_built(Some((8, 9))));
+        assert!(!gemma4_codes_built(None));
         assert_eq!(gemma4_card_refusal((8, 6)), None);
         assert_eq!(gemma4_card_refusal((8, 9)), None);
         assert_eq!(gemma4_card_refusal((12, 1)), None);
