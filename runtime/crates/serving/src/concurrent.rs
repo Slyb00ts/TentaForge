@@ -3018,8 +3018,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             let held = self.held_cut.is_some() && self.held_call().as_ref() == Some(&call);
             // **a call that leads a burst** ([`Self::leads_the_burst`], read before its chunks are taken): the burst's
             // other seats are remembered, and the head's first token ends the slice
-            slice.leading =
-                !held && matches!(call.as_slice(), [(slot, _)] if self.leads_the_burst(&[*slot]));
+            slice.leading = !held
+                && matches!(call.as_slice(), [(slot, _)] if self.leads_the_burst(&[*slot]).is_some());
             if slice.leading
                 && let Some(head) = call.first().and_then(|(slot, _)| {
                     self.seated.iter().find(|seat| seat.flight.slot() == *slot)
@@ -3297,7 +3297,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // prompt whatever crosses, and no decode step waits, so its prompt crosses as one run where it would cross as a
         // pass a chunk
         let beside = (self.seated.len() > 1 || self.queued > 0)
-            && !(self.leads_the_burst(&[*slot]) && !self.a_decoder_waits());
+            && !(self.leads_the_burst(&[*slot]).is_some() && !self.a_decoder_waits());
         let most = tenta_schedule::planner::plan_chunk_run(
             &self.rules,
             prompt_left(seat),
@@ -3807,18 +3807,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let mut prompts = self.prompts_ready(&order);
         let held = self.held_seats();
         // **a burst's head is written ahead of it** (the backend's row, [`tenta_schedule::planner::burst_lead`]): the
-        // call carries the head's chunk alone, the head the first seat with a chunk to name that the card's room does not
-        // hold, as the planner reads it
+        // call carries the head's chunk alone, the head as `leads_the_burst` reads it among the seats with a chunk to
+        // name that the card's room does not hold
         let waiting: Vec<RequestSlotId> = prompts
             .iter()
             .filter(|prompt| prompt.chunk.is_some() && !held.contains(&prompt.seat))
             .map(|prompt| prompt.seat)
             .collect();
-        if self.leads_the_burst(&waiting) {
-            for prompt in prompts
-                .iter_mut()
-                .filter(|prompt| Some(&prompt.seat) != waiting.first())
-            {
+        if let Some(head) = self.leads_the_burst(&waiting) {
+            for prompt in prompts.iter_mut().filter(|prompt| prompt.seat != head) {
                 prompt.chunk = None;
             }
         }
@@ -3845,18 +3842,33 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
     }
 
-    /// **Whether the first of `waiting` (seats with a chunk to name, in the host's order) is written ahead of a burst**
-    /// ([`tenta_schedule::planner::burst_lead`] over the backend's row, the seats waiting beside it, whether any seat
-    /// seated has started (a burst is led once, at its start, so its later seats are not led one by one), the head's
-    /// prompt left and the backend's call rows). A call of one seat counts every seat with a prompt left as waiting
-    /// beside it.
-    fn leads_the_burst(&self, waiting: &[RequestSlotId]) -> bool {
-        let Some(head) = waiting
-            .first()
-            .and_then(|slot| self.seated.iter().find(|seat| seat.flight.slot() == *slot))
-        else {
-            return false;
-        };
+    /// **The seat of `waiting` (seats with a chunk to name) written ahead of a burst, if one is**
+    /// ([`tenta_schedule::planner::burst_lead`] over the backend's row, the seats waiting beside it, whether any other
+    /// seat seated has written a chunk or decoded (a burst is led once, at its start, so its later seats are not led one
+    /// by one, and a lead ends at once where another seat writes or decodes), and the head's prompt left). The head is the
+    /// first of `waiting` in the slices' own order ([`Self::prefill_order`]: the starved, then the fewest tokens left),
+    /// never the carried seat a call promotes (the review of 7438bef29, its M1), except that a seat that has written
+    /// alone keeps the head where its rest is no more than one call's rows longer than that seat's: a newcomer much
+    /// shorter takes the head (and, the started seat beside it, nothing leads), a near-tie leaves the started seat
+    /// leading. A call of one seat counts every seat with a prompt left as waiting beside it.
+    fn leads_the_burst(&self, waiting: &[RequestSlotId]) -> Option<RequestSlotId> {
+        let mut order = self
+            .prefill_order()
+            .into_iter()
+            .filter_map(|index| self.seated.get(index))
+            .filter(|seat| waiting.contains(&seat.flight.slot()));
+        let first = order.next()?;
+        // a seat that has written alone keeps the head over a seat that is shorter by no more than one call's rows: its
+        // first token is then at most one call later than the shorter one's (eight own 64K prompts within 330 tokens of
+        // each other, the first started alone, 2026-12-15)
+        let head = std::iter::once(first)
+            .chain(order)
+            .find(|seat| {
+                seat.flight.prompt_started()
+                    && seat.flight.prefill_remaining()
+                        <= first.flight.prefill_remaining() + self.rules.prefill_call_rows
+            })
+            .unwrap_or(first);
         let prompts = self
             .seated
             .iter()
@@ -3865,12 +3877,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         tenta_schedule::planner::burst_lead(
             self.rules.packed_cut,
             waiting.len().max(prompts),
-            // any seat seated that has written a chunk, its prompt written or not: a burst is led once, at its start
-            self.seated.iter().any(|seat| seat.flight.prompt_started()),
+            // any other seat seated that has written a chunk, its prompt written or not (a decoder too): a burst is led
+            // once, at its start, and a lead never survives another seat's chunk or decode (the review of 7438bef29, its
+            // H); the head's own chunks, written alone before the burst seated beside it or as its lead, start nothing
+            self.seated.iter().any(|seat| {
+                seat.flight.slot() != head.flight.slot() && seat.flight.prompt_started()
+            }),
             head.flight.prefill_remaining(),
-            // the lead's own request goes on leading until its prompt is written (a run or a cut stopped it short)
-            self.burst_leader == Some(head.flight.request()),
         )
+        .then(|| head.flight.slot())
     }
 
     /// **Whether the call the slice would make next carries a member of the last led burst** ([`Self::led_burst`]): the

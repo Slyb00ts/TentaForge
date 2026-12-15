@@ -88,7 +88,8 @@ where several decode at once.
   1.02× at 128K, 3 to 4 % behind from 8K to 64K; eight 2K clients 2.1×. RTX 3090: prompt 1.14× to 2.38× (2K to the whole 131K window). RTX
   4090: prompt 1.03× to 2.21×; decode 1.23× for one client, 2.4× to 6× for 8 and 32. Apple GPU: prompt 1.24× to 1.35×.
 - **Qwen4-35B-A3B.** One R9700 against llama.cpp (Vulkan): prompt 1.4× to 1.9× (2K to 128K); one client's decode level
-  from 32K, 2 to 3 % behind at 2K and 8K; eight clients 1.8×. Its drafter decodes code 1.6× and arithmetic 2.6×
+  from 32K, 2 to 3 % behind at 2K and 8K; eight 2K clients 1.1× in aggregate, the first answering in 0.40 s against
+  2.03 s. Its drafter decodes code 1.6× and arithmetic 2.6×
   faster than without it. DGX Spark against llama.cpp (CUDA): prompt 1.09× to 1.19× (2K, 8K) and 1.03× at 120K; one
   client's decode 1.04×, 8 and 32 clients 1.24× to 1.39×. Apple GPU: the drafter decodes code 1.9× and arithmetic 3.1×
   faster than without it; a 128K prompt is behind oMLX's (45.5 s against 26.3 s).

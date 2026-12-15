@@ -470,8 +470,9 @@ pub struct PackedCut {
 
 /// **Whether a packed call carries the head's prompt alone, ahead of a burst** ([`PackedCut::burst_lead`]; the Apple
 /// GPU's eight simultaneous 1K clients of 2026-12-14): where the backend's row says so (`cut`, its row whether or not
-/// decoders wait), at least two prompts wait for the call (`waiting`), no seat seated has written a chunk (`started`
-/// false: a burst is led once, at its start, never seat by seat, and never beside seats already served), and the
+/// decoders wait), at least two prompts wait for the call (`waiting`), no seat seated other than the head has written a
+/// chunk (`started` false: a burst is led once, at its start, never seat by seat, and never beside seats already served;
+/// the head's own chunks, written alone before the burst seated beside it, start nothing, 2026-12-15), and the
 /// head's prompt (`head_rest` tokens, the first in the host's order: the fewest left) is no longer than the row (`cut`'s
 /// `burst_lead`). The head is then written in passes of its own rows (one run where
 /// the backend runs one and no decoder waits) and answers its first token about one call ahead of the burst, where it
@@ -487,22 +488,15 @@ pub struct PackedCut {
 /// starvation guard (the review of ead4ee887, its H1), so a stream of refused short leaders never holds a longer prompt
 /// back for good.
 ///
-/// **A lead goes on until its head's prompt is written** (`head_leads`: the head is the request the lead began for; the
-/// review of ead4ee887, its M1): a run the planner stopped short (its unpriced 2,048 tokens of a 3,072-token head) or a
-/// room or snapshot cut leaves the head started, and it is still written alone, from where it stands, within each run's
-/// own bounds.
+/// **A lead goes on until its head's prompt is written, and only while no other seat writes or decodes** (the reviews
+/// of ead4ee887, its M1, and of 7438bef29, its H): a run the planner stopped short (its unpriced 2,048 tokens of a
+/// 3,072-token head) or a room or snapshot cut leaves the head started, and since the head's own chunks start nothing
+/// it is still written alone, from where it stands, within each run's own bounds; a seat seated since that writes a
+/// chunk or decodes (a short newcomer packed beside it) ends the lead for good, so no remembered leader ever shuts a
+/// burst's progressed seat out beside a decoder.
 #[must_use]
-pub fn burst_lead(
-    cut: Option<PackedCut>,
-    waiting: usize,
-    started: bool,
-    head_rest: usize,
-    head_leads: bool,
-) -> bool {
-    cut.is_some_and(|cut| head_rest <= cut.burst_lead)
-        && waiting >= 2
-        && (!started || head_leads)
-        && head_rest > 0
+pub fn burst_lead(cut: Option<PackedCut>, waiting: usize, started: bool, head_rest: usize) -> bool {
+    cut.is_some_and(|cut| head_rest <= cut.burst_lead) && waiting >= 2 && !started && head_rest > 0
 }
 
 /// **The chunks one packed call the backend cuts carries** (ABI 82): [`pack_prompts`] within `cut` ([`PackedCut`]): a
@@ -3447,22 +3441,20 @@ mod tests {
             burst_lead: usize::MAX,
             ..cut
         });
-        assert!(super::burst_lead(on, 8, false, 905, false));
-        assert!(super::burst_lead(on, 2, false, 4_096, false));
-        assert!(!super::burst_lead(on, 1, false, 905, false));
-        assert!(!super::burst_lead(on, 8, true, 905, false));
-        assert!(!super::burst_lead(on, 8, false, 4_097, false));
-        assert!(!super::burst_lead(on, 8, false, 0, false));
-        assert!(!super::burst_lead(off, 8, false, 905, false));
-        assert!(!super::burst_lead(None, 8, false, 905, false));
+        assert!(super::burst_lead(on, 8, false, 905));
+        assert!(super::burst_lead(on, 2, false, 4_096));
+        assert!(!super::burst_lead(on, 1, false, 905));
+        assert!(!super::burst_lead(on, 8, true, 905));
+        assert!(!super::burst_lead(on, 8, false, 4_097));
+        assert!(!super::burst_lead(on, 8, false, 0));
+        assert!(!super::burst_lead(off, 8, false, 905));
+        assert!(!super::burst_lead(None, 8, false, 905));
         // a row past any call: a 64K head leads, a lone prompt still does not
-        assert!(super::burst_lead(any, 8, false, 65_536, false));
-        assert!(!super::burst_lead(any, 1, false, 65_536, false));
-        // the lead's own head goes on leading from where its run stopped, under the row
-        assert!(super::burst_lead(on, 8, true, 1_024, true));
-        assert!(!super::burst_lead(on, 8, true, 1_024, false));
-        assert!(!super::burst_lead(off, 8, true, 1_024, true));
-        assert!(!super::burst_lead(on, 8, true, 0, true));
+        assert!(super::burst_lead(any, 8, false, 65_536));
+        assert!(!super::burst_lead(any, 1, false, 65_536));
+        // a head part-written alone still leads (its own chunks start nothing); another seat's chunk or decode ends it
+        assert!(super::burst_lead(on, 8, false, 1_024));
+        assert!(!super::burst_lead(on, 8, true, 1_024));
     }
 
     #[test]
