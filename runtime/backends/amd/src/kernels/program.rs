@@ -25,7 +25,7 @@ use super::qwen::{
 /// **The delta rule's group segment** (TF-P02-095 S12): the output normalization's sums, then the
 /// register-resident walk's two halves of a token's key and query rows. Bound to `kernel-forge`'s
 /// `recurrence::DELTA_RULE_SEGMENT`.
-pub const DELTA_RULE_SEGMENT: u32 = 2_112;
+pub const DELTA_RULE_SEGMENT: u32 = 36_928;
 
 /// **The routed feed-forward's router** (ADR-0066): threads of one workgroup, thirty-two experts'
 /// sixteen partial sums at a time, and its local memory (the partials, the logits, the selection

@@ -900,43 +900,229 @@ const AHEAD_GATE: u32 = 59;
 /// the four waves' sums the output normalization exchanges: two halves of 1,024 bytes, a token's in
 /// one while the next token's elements are fetched (TF-P02-095 S12).
 const RESIDENT_ROWS_OFFSET: usize = 64;
-/// The group segment the delta rule declares: the normalization's sums, then the two halves.
-pub const DELTA_RULE_SEGMENT: usize = RESIDENT_ROWS_OFFSET + 2 * 1024;
+/// **Where the register-resident walk stages its state rows** (2026-12-15), past the token rows: each wave's own region,
+/// its 32 rows at [`STAGE_STRIDE`] (f32: two passes of 16 rows; half: one pass of 32 rows at half the row's bytes plus
+/// the pad), so no wave reads another's and no barrier is needed.
+const RESIDENT_STAGE_OFFSET: usize = RESIDENT_ROWS_OFFSET + 2 * 1024;
+/// A staged row's stride: the row's bytes and 16 more, so a lane's row starts four banks past the lane before it and
+/// the lanes that read their rows at once read without conflict.
+const fn stage_stride(half: bool) -> usize {
+    if half { 256 + 16 } else { 512 + 16 }
+}
+/// One wave's staging region: f32 stages 16 rows a pass, half all 32 at once.
+const STAGE_WAVE_BYTES: usize = 32 * (256 + 16);
+/// The group segment the delta rule declares: the normalization's sums, the two token-row halves, then the four waves'
+/// staging regions.
+pub const DELTA_RULE_SEGMENT: usize = RESIDENT_STAGE_OFFSET + 4 * STAGE_WAVE_BYTES;
+/// The bank registers the staging walks through, free at the walk's start and end (a token's key and query banks).
+const STAGE_TEMP: usize = RESIDENT_KEY;
 
-/// **The walk with the state row in registers** (TF-P02-021, eight clients): loaded from the
-/// source once, every token's two passes over it in the streamed walk's order, stored once.
-fn delta_resident(out: &mut Source, half: bool, gate: NormGate) {
-    let steps = RESIDENT_WIDTH / 4;
-    let chunks = RESIDENT_WIDTH / (UNROLL * 4);
-    let state = |index: usize| RESIDENT_STATE + index;
-    out.label(".Lresident");
+/// **The lane's coalesced address and its staging addresses** (2026-12-15): `v18` the lane's address for a whole-row
+/// read (`v3` less `lane * (row - 16)` bytes: lane `l` reads bytes `16 l` of the rows the instruction's offset names),
+/// `v19` the wave's staging region plus the lane's 16 bytes as a whole-row read stages them, `v20` the wave's region plus
+/// the lane's own row.
+fn stage_addresses(out: &mut Source, half: bool) {
+    let row = if half { 256 } else { 512 };
+    let stride = stage_stride(half);
+    out.line("v_and_b32 v20, 31, v0");
+    out.line(&format!("v_mul_u32_u24 v18, {}, v20", row - 16));
+    out.line("v_sub_u32 v18, v3, v18");
+    out.line("v_lshrrev_b32 v21, 5, v0");
+    out.line(&format!("v_mul_u32_u24 v21, {STAGE_WAVE_BYTES}, v21"));
+    out.line(&format!("v_add_u32 v21, {RESIDENT_STAGE_OFFSET}, v21"));
     if half {
-        // sixteen loads of eight halves into the upper half of the row's registers, widened
-        // from the front: a pair's destinations are always below the registers still to be read
-        let held = RESIDENT_WIDTH / 2;
-        for step in 0..steps / 2 {
+        // an instruction's 512 bytes are two rows: lanes 0-15 the first, 16-31 the second
+        out.line("v_lshrrev_b32 v19, 4, v20");
+        out.line(&format!("v_mul_u32_u24 v19, {stride}, v19"));
+        out.line("v_and_b32 v22, 15, v20");
+        out.line("v_lshlrev_b32 v22, 4, v22");
+        out.line("v_add3_u32 v19, v21, v19, v22");
+    } else {
+        out.line("v_lshlrev_b32 v19, 4, v20");
+        out.line("v_add_u32 v19, v21, v19");
+    }
+    out.line(&format!("v_mul_u32_u24 v20, {stride}, v20"));
+    out.line("v_add_u32 v20, v21, v20");
+}
+
+/// **The state rows read whole and staged** (2026-12-15): a lane's own 512-byte row, read by the lane, touched 32 cache
+/// lines an instruction (9.9 against 5.5 us a decode dispatch at 48 heads); each wave now reads its rows whole, 512
+/// bytes an instruction, through the bank registers into its staging region, and each lane takes its row from there into
+/// `state`. The words and their registers are the ones the lane's own read gave, so every product is the one it was.
+fn stage_in(out: &mut Source, half: bool, state: impl Fn(usize) -> usize) {
+    out.comment("the state rows read whole, staged, and taken back each by its lane");
+    stage_addresses(out, half);
+    let stride = stage_stride(half);
+    if half {
+        for row in 0..16 {
+            let temp = STAGE_TEMP + row * 4;
             out.line(&format!(
-                "global_load_dwordx4 v[{}:{}], v3, s[38:39] offset:{}",
+                "global_load_dwordx4 v[{}:{}], v18, s[38:39] offset:{}",
+                temp,
+                temp + 3,
+                row * 512
+            ));
+        }
+        out.line("s_wait_loadcnt 0x0");
+        for row in 0..16 {
+            let temp = STAGE_TEMP + row * 4;
+            out.line(&format!(
+                "ds_store_b128 v19, v[{}:{}] offset:{}",
+                temp,
+                temp + 3,
+                row * 2 * stride
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        let held = RESIDENT_WIDTH / 2;
+        for step in 0..16 {
+            out.line(&format!(
+                "ds_load_b128 v[{}:{}], v20 offset:{}",
                 state(held + step * 4),
                 state(held + step * 4 + 3),
                 step * 16
             ));
         }
-        out.line("s_waitcnt vmcnt(0)");
+        out.line("s_wait_dscnt 0x0");
+    } else {
+        for pass in 0..2 {
+            for row in 0..16 {
+                let temp = STAGE_TEMP + row * 4;
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v18, s[38:39] offset:{}",
+                    temp,
+                    temp + 3,
+                    (pass * 16 + row) * 512
+                ));
+            }
+            out.line("s_wait_loadcnt 0x0");
+            for row in 0..16 {
+                let temp = STAGE_TEMP + row * 4;
+                out.line(&format!(
+                    "ds_store_b128 v19, v[{}:{}] offset:{}",
+                    temp,
+                    temp + 3,
+                    row * stride
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
+            // the pass's sixteen lanes take their rows; their row is 16 rows back from the lane's own on pass one
+            out.line(&format!(
+                "s_mov_b32 exec_lo, 0x{:x}",
+                0xffffu32 << (pass * 16)
+            ));
+            for step in 0..32 {
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v20 offset:{}",
+                    state(step * 4),
+                    state(step * 4 + 3),
+                    step * 16
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
+            out.line("s_mov_b32 exec_lo, -1");
+            if pass == 0 {
+                out.line(&format!("v_subrev_u32 v20, {}, v20", 16 * stride));
+            }
+        }
+    }
+}
+
+/// **The state rows given back whole** (2026-12-15): [`stage_in`] in reverse, each lane's row into the staging region,
+/// each wave's rows out 512 bytes an instruction from the bank registers.
+fn stage_out(out: &mut Source, half: bool, state: impl Fn(usize) -> usize) {
+    out.comment("the state rows staged by their lanes and written whole");
+    stage_addresses(out, half);
+    let stride = stage_stride(half);
+    if half {
+        for step in 0..16 {
+            out.line(&format!(
+                "ds_store_b128 v20, v[{}:{}] offset:{}",
+                state(step * 4),
+                state(step * 4 + 3),
+                step * 16
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        for row in 0..16 {
+            let temp = STAGE_TEMP + row * 4;
+            out.line(&format!(
+                "ds_load_b128 v[{}:{}], v19 offset:{}",
+                temp,
+                temp + 3,
+                row * 2 * stride
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        for row in 0..16 {
+            let temp = STAGE_TEMP + row * 4;
+            out.line(&format!(
+                "global_store_dwordx4 v18, v[{}:{}], s[6:7] offset:{}",
+                temp,
+                temp + 3,
+                row * 512
+            ));
+        }
+    } else {
+        for pass in 0..2 {
+            out.line(&format!(
+                "s_mov_b32 exec_lo, 0x{:x}",
+                0xffffu32 << (pass * 16)
+            ));
+            for step in 0..32 {
+                out.line(&format!(
+                    "ds_store_b128 v20, v[{}:{}] offset:{}",
+                    state(step * 4),
+                    state(step * 4 + 3),
+                    step * 16
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
+            out.line("s_mov_b32 exec_lo, -1");
+            for row in 0..16 {
+                let temp = STAGE_TEMP + row * 4;
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v19 offset:{}",
+                    temp,
+                    temp + 3,
+                    row * stride
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
+            for row in 0..16 {
+                let temp = STAGE_TEMP + row * 4;
+                out.line(&format!(
+                    "global_store_dwordx4 v18, v[{}:{}], s[6:7] offset:{}",
+                    temp,
+                    temp + 3,
+                    (pass * 16 + row) * 512
+                ));
+            }
+            if pass == 0 {
+                // the bank registers are read again on pass one: the stores must have taken them
+                out.line("s_wait_storecnt 0x0");
+                out.line(&format!("v_subrev_u32 v20, {}, v20", 16 * stride));
+            }
+        }
+    }
+}
+
+/// **The walk with the state row in registers** (TF-P02-021, eight clients): loaded from the
+/// source once, every token's two passes over it in the streamed walk's order, stored once.
+fn delta_resident(out: &mut Source, half: bool, gate: NormGate) {
+    let chunks = RESIDENT_WIDTH / (UNROLL * 4);
+    let state = |index: usize| RESIDENT_STATE + index;
+    out.label(".Lresident");
+    stage_in(out, half, state);
+    if half {
+        // sixteen loads of eight halves into the upper half of the row's registers, widened
+        // from the front: a pair's destinations are always below the registers still to be read
+        let held = RESIDENT_WIDTH / 2;
         for pair in 0..held {
             let from = state(held + pair);
             out.line(&format!("v_lshrrev_b32 v18, 16, v{from}"));
             out.line(&format!("v_cvt_f32_f16 v{}, v{from}", state(2 * pair)));
             out.line(&format!("v_cvt_f32_f16 v{}, v18", state(2 * pair + 1)));
-        }
-    } else {
-        for step in 0..steps {
-            out.line(&format!(
-                "global_load_dwordx4 v[{}:{}], v3, s[38:39] offset:{}",
-                state(step * 4),
-                state(step * 4 + 3),
-                step * 16
-            ));
         }
     }
     // **The token's key and query through the group segment** (TF-P02-095 S12): each thread
@@ -1063,24 +1249,8 @@ fn delta_resident(out: &mut Source, half: bool, gate: NormGate) {
             out.line(&format!("v_cvt_f16_f32 v19, v{}", state(2 * pair + 1)));
             out.line(&format!("v_pack_b32_f16 v{}, v18, v19", state(pair)));
         }
-        for step in 0..steps / 2 {
-            out.line(&format!(
-                "global_store_dwordx4 v3, v[{}:{}], s[6:7] offset:{}",
-                state(step * 4),
-                state(step * 4 + 3),
-                step * 16
-            ));
-        }
-    } else {
-        for step in 0..steps {
-            out.line(&format!(
-                "global_store_dwordx4 v3, v[{}:{}], s[6:7] offset:{}",
-                state(step * 4),
-                state(step * 4 + 3),
-                step * 16
-            ));
-        }
     }
+    stage_out(out, half, state);
     out.line("s_endpgm");
 }
 

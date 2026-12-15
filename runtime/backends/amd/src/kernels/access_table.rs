@@ -70,7 +70,7 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
         "delta_rule_sigmoid_gfx1201_v1.s",
         Roles {
             reads: 0x334fcfddff7c,
-            writes: 0xcc40300d0f7f,
+            writes: 0xcc4030dd0f7f,
             scalar_reads: 0x007000000000,
             atomics: 0x000000000000,
             indexed: 0xff4c3fddff7f,

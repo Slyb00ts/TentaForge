@@ -185,3 +185,81 @@ fn a_half_state_walks_the_f32_programs_arithmetic() {
         assert_eq!(wrong, 0, "the state differs at {tokens} tokens");
     }
 }
+
+/// **Diagnostic: one decode row's delta rule, timed alone** (2026-12-15, the decode-step profile): `REPEATS`
+/// dispatches of one token each in one submission, each behind a barrier, at the 27B's shape (48 value heads, 16 key
+/// heads) and Qwen4-35B-A3B's (32 and 16), f32 and half state. Prints the mean a dispatch; asserts nothing.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_decode_rows_delta_rule_timed_alone() {
+    const REPEATS: usize = 400;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (value_heads, key_heads) in [(48_usize, 16_usize), (32, 16)] {
+        for (program, element) in [(Program::DeltaRule, 4_usize), (Program::DeltaRuleF16, 2)] {
+            let key_span = key_heads * WIDTH;
+            let value_row = value_heads * WIDTH;
+            let channels = 2 * key_span + value_row;
+            let mut stir = Stir(7);
+            let source: Vec<f32> = (0..channels).map(|_| stir.unit() * 0.1).collect();
+            let coefficients = 128;
+            let decay = vec![0.95_f32; coefficients];
+            let strength = vec![0.5_f32; coefficients];
+            let mut states = runner
+                .allocate_device((value_heads * WIDTH * WIDTH * element) as u64)
+                .expect("state buffer");
+            states
+                .write(0, &vec![0_u8; value_heads * WIDTH * WIDTH * element])
+                .expect("state zeroed");
+            let mut input = runner
+                .allocate_device((channels * 4) as u64)
+                .expect("input");
+            input.write(0, &bytes_of(&source)).expect("input written");
+            let mut gate = runner
+                .allocate_device((coefficients * 4) as u64)
+                .expect("gate");
+            gate.write(0, &bytes_of(&decay)).expect("gate written");
+            let mut beta = runner
+                .allocate_device((coefficients * 4) as u64)
+                .expect("beta");
+            beta.write(0, &bytes_of(&strength)).expect("beta written");
+            let output = runner
+                .allocate_device((value_row * 4) as u64)
+                .expect("output");
+            let dispatch = Dispatch {
+                program,
+                barrier: true,
+                workgroups: value_heads as u32,
+                arguments: delta_arguments(
+                    output.va(),
+                    states.va(),
+                    input.va(),
+                    WIDTH,
+                    input.va() + (key_span * 4) as u64,
+                    input.va() + (2 * key_span * 4) as u64,
+                    gate.va(),
+                    beta.va(),
+                    key_heads,
+                    1,
+                    channels,
+                    value_row,
+                    coefficients,
+                    1e-6,
+                    1.0 / WIDTH as f32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+            };
+            let plan = vec![dispatch; REPEATS];
+            runner.submit(&plan).expect("warm");
+            let start = std::time::Instant::now();
+            runner.submit(&plan).expect("timed");
+            let each = start.elapsed().as_secs_f64() * 1e6 / REPEATS as f64;
+            println!(
+                "delta_rule_alone program={program:?} value_heads={value_heads} key_heads={key_heads} us_each={each:.2}"
+            );
+        }
+    }
+}

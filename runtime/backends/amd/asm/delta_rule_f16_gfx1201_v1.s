@@ -530,24 +530,71 @@
         s_cbranch_scc1 .Ltoken
         s_endpgm
 .Lresident:
-        global_load_dwordx4 v[189:192], v3, s[38:39] offset:0
-        global_load_dwordx4 v[193:196], v3, s[38:39] offset:16
-        global_load_dwordx4 v[197:200], v3, s[38:39] offset:32
-        global_load_dwordx4 v[201:204], v3, s[38:39] offset:48
-        global_load_dwordx4 v[205:208], v3, s[38:39] offset:64
-        global_load_dwordx4 v[209:212], v3, s[38:39] offset:80
-        global_load_dwordx4 v[213:216], v3, s[38:39] offset:96
-        global_load_dwordx4 v[217:220], v3, s[38:39] offset:112
-        global_load_dwordx4 v[221:224], v3, s[38:39] offset:128
-        global_load_dwordx4 v[225:228], v3, s[38:39] offset:144
-        global_load_dwordx4 v[229:232], v3, s[38:39] offset:160
-        global_load_dwordx4 v[233:236], v3, s[38:39] offset:176
-        global_load_dwordx4 v[237:240], v3, s[38:39] offset:192
-        global_load_dwordx4 v[241:244], v3, s[38:39] offset:208
-        global_load_dwordx4 v[245:248], v3, s[38:39] offset:224
-        global_load_dwordx4 v[249:252], v3, s[38:39] offset:240
+        // the state rows read whole, staged, and taken back each by its lane
+        v_and_b32 v20, 31, v0
+        v_mul_u32_u24 v18, 240, v20
+        v_sub_u32 v18, v3, v18
+        v_lshrrev_b32 v21, 5, v0
+        v_mul_u32_u24 v21, 8704, v21
+        v_add_u32 v21, 2112, v21
+        v_lshrrev_b32 v19, 4, v20
+        v_mul_u32_u24 v19, 272, v19
+        v_and_b32 v22, 15, v20
+        v_lshlrev_b32 v22, 4, v22
+        v_add3_u32 v19, v21, v19, v22
+        v_mul_u32_u24 v20, 272, v20
+        v_add_u32 v20, v21, v20
+        global_load_dwordx4 v[61:64], v18, s[38:39] offset:0
+        global_load_dwordx4 v[65:68], v18, s[38:39] offset:512
+        global_load_dwordx4 v[69:72], v18, s[38:39] offset:1024
+        global_load_dwordx4 v[73:76], v18, s[38:39] offset:1536
+        global_load_dwordx4 v[77:80], v18, s[38:39] offset:2048
+        global_load_dwordx4 v[81:84], v18, s[38:39] offset:2560
+        global_load_dwordx4 v[85:88], v18, s[38:39] offset:3072
+        global_load_dwordx4 v[89:92], v18, s[38:39] offset:3584
+        global_load_dwordx4 v[93:96], v18, s[38:39] offset:4096
+        global_load_dwordx4 v[97:100], v18, s[38:39] offset:4608
+        global_load_dwordx4 v[101:104], v18, s[38:39] offset:5120
+        global_load_dwordx4 v[105:108], v18, s[38:39] offset:5632
+        global_load_dwordx4 v[109:112], v18, s[38:39] offset:6144
+        global_load_dwordx4 v[113:116], v18, s[38:39] offset:6656
+        global_load_dwordx4 v[117:120], v18, s[38:39] offset:7168
+        global_load_dwordx4 v[121:124], v18, s[38:39] offset:7680
         s_wait_loadcnt 0x0
-        s_wait_storecnt 0x0
+        ds_store_b128 v19, v[61:64] offset:0
+        ds_store_b128 v19, v[65:68] offset:544
+        ds_store_b128 v19, v[69:72] offset:1088
+        ds_store_b128 v19, v[73:76] offset:1632
+        ds_store_b128 v19, v[77:80] offset:2176
+        ds_store_b128 v19, v[81:84] offset:2720
+        ds_store_b128 v19, v[85:88] offset:3264
+        ds_store_b128 v19, v[89:92] offset:3808
+        ds_store_b128 v19, v[93:96] offset:4352
+        ds_store_b128 v19, v[97:100] offset:4896
+        ds_store_b128 v19, v[101:104] offset:5440
+        ds_store_b128 v19, v[105:108] offset:5984
+        ds_store_b128 v19, v[109:112] offset:6528
+        ds_store_b128 v19, v[113:116] offset:7072
+        ds_store_b128 v19, v[117:120] offset:7616
+        ds_store_b128 v19, v[121:124] offset:8160
+        s_wait_dscnt 0x0
+        ds_load_b128 v[189:192], v20 offset:0
+        ds_load_b128 v[193:196], v20 offset:16
+        ds_load_b128 v[197:200], v20 offset:32
+        ds_load_b128 v[201:204], v20 offset:48
+        ds_load_b128 v[205:208], v20 offset:64
+        ds_load_b128 v[209:212], v20 offset:80
+        ds_load_b128 v[213:216], v20 offset:96
+        ds_load_b128 v[217:220], v20 offset:112
+        ds_load_b128 v[221:224], v20 offset:128
+        ds_load_b128 v[225:228], v20 offset:144
+        ds_load_b128 v[229:232], v20 offset:160
+        ds_load_b128 v[233:236], v20 offset:176
+        ds_load_b128 v[237:240], v20 offset:192
+        ds_load_b128 v[241:244], v20 offset:208
+        ds_load_b128 v[245:248], v20 offset:224
+        ds_load_b128 v[249:252], v20 offset:240
+        s_wait_dscnt 0x0
         v_lshrrev_b32 v18, 16, v189
         v_cvt_f32_f16 v125, v189
         v_cvt_f32_f16 v126, v18
@@ -2054,20 +2101,68 @@
         v_cvt_f16_f32 v18, v251
         v_cvt_f16_f32 v19, v252
         v_pack_b32_f16 v188, v18, v19
-        global_store_dwordx4 v3, v[125:128], s[6:7] offset:0
-        global_store_dwordx4 v3, v[129:132], s[6:7] offset:16
-        global_store_dwordx4 v3, v[133:136], s[6:7] offset:32
-        global_store_dwordx4 v3, v[137:140], s[6:7] offset:48
-        global_store_dwordx4 v3, v[141:144], s[6:7] offset:64
-        global_store_dwordx4 v3, v[145:148], s[6:7] offset:80
-        global_store_dwordx4 v3, v[149:152], s[6:7] offset:96
-        global_store_dwordx4 v3, v[153:156], s[6:7] offset:112
-        global_store_dwordx4 v3, v[157:160], s[6:7] offset:128
-        global_store_dwordx4 v3, v[161:164], s[6:7] offset:144
-        global_store_dwordx4 v3, v[165:168], s[6:7] offset:160
-        global_store_dwordx4 v3, v[169:172], s[6:7] offset:176
-        global_store_dwordx4 v3, v[173:176], s[6:7] offset:192
-        global_store_dwordx4 v3, v[177:180], s[6:7] offset:208
-        global_store_dwordx4 v3, v[181:184], s[6:7] offset:224
-        global_store_dwordx4 v3, v[185:188], s[6:7] offset:240
+        // the state rows staged by their lanes and written whole
+        v_and_b32 v20, 31, v0
+        v_mul_u32_u24 v18, 240, v20
+        v_sub_u32 v18, v3, v18
+        v_lshrrev_b32 v21, 5, v0
+        v_mul_u32_u24 v21, 8704, v21
+        v_add_u32 v21, 2112, v21
+        v_lshrrev_b32 v19, 4, v20
+        v_mul_u32_u24 v19, 272, v19
+        v_and_b32 v22, 15, v20
+        v_lshlrev_b32 v22, 4, v22
+        v_add3_u32 v19, v21, v19, v22
+        v_mul_u32_u24 v20, 272, v20
+        v_add_u32 v20, v21, v20
+        ds_store_b128 v20, v[125:128] offset:0
+        ds_store_b128 v20, v[129:132] offset:16
+        ds_store_b128 v20, v[133:136] offset:32
+        ds_store_b128 v20, v[137:140] offset:48
+        ds_store_b128 v20, v[141:144] offset:64
+        ds_store_b128 v20, v[145:148] offset:80
+        ds_store_b128 v20, v[149:152] offset:96
+        ds_store_b128 v20, v[153:156] offset:112
+        ds_store_b128 v20, v[157:160] offset:128
+        ds_store_b128 v20, v[161:164] offset:144
+        ds_store_b128 v20, v[165:168] offset:160
+        ds_store_b128 v20, v[169:172] offset:176
+        ds_store_b128 v20, v[173:176] offset:192
+        ds_store_b128 v20, v[177:180] offset:208
+        ds_store_b128 v20, v[181:184] offset:224
+        ds_store_b128 v20, v[185:188] offset:240
+        s_wait_dscnt 0x0
+        ds_load_b128 v[61:64], v19 offset:0
+        ds_load_b128 v[65:68], v19 offset:544
+        ds_load_b128 v[69:72], v19 offset:1088
+        ds_load_b128 v[73:76], v19 offset:1632
+        ds_load_b128 v[77:80], v19 offset:2176
+        ds_load_b128 v[81:84], v19 offset:2720
+        ds_load_b128 v[85:88], v19 offset:3264
+        ds_load_b128 v[89:92], v19 offset:3808
+        ds_load_b128 v[93:96], v19 offset:4352
+        ds_load_b128 v[97:100], v19 offset:4896
+        ds_load_b128 v[101:104], v19 offset:5440
+        ds_load_b128 v[105:108], v19 offset:5984
+        ds_load_b128 v[109:112], v19 offset:6528
+        ds_load_b128 v[113:116], v19 offset:7072
+        ds_load_b128 v[117:120], v19 offset:7616
+        ds_load_b128 v[121:124], v19 offset:8160
+        s_wait_dscnt 0x0
+        global_store_dwordx4 v18, v[61:64], s[6:7] offset:0
+        global_store_dwordx4 v18, v[65:68], s[6:7] offset:512
+        global_store_dwordx4 v18, v[69:72], s[6:7] offset:1024
+        global_store_dwordx4 v18, v[73:76], s[6:7] offset:1536
+        global_store_dwordx4 v18, v[77:80], s[6:7] offset:2048
+        global_store_dwordx4 v18, v[81:84], s[6:7] offset:2560
+        global_store_dwordx4 v18, v[85:88], s[6:7] offset:3072
+        global_store_dwordx4 v18, v[89:92], s[6:7] offset:3584
+        global_store_dwordx4 v18, v[93:96], s[6:7] offset:4096
+        global_store_dwordx4 v18, v[97:100], s[6:7] offset:4608
+        global_store_dwordx4 v18, v[101:104], s[6:7] offset:5120
+        global_store_dwordx4 v18, v[105:108], s[6:7] offset:5632
+        global_store_dwordx4 v18, v[109:112], s[6:7] offset:6144
+        global_store_dwordx4 v18, v[113:116], s[6:7] offset:6656
+        global_store_dwordx4 v18, v[117:120], s[6:7] offset:7168
+        global_store_dwordx4 v18, v[121:124], s[6:7] offset:7680
         s_endpgm
