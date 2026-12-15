@@ -72,6 +72,25 @@ pub(crate) struct PassAttention<'a> {
     /// one-row kernel alone; `None` the one-row kernel.
     pub(crate) runs: Option<&'a DeviceBuffer>,
     pub(crate) store: Option<(u64, u64, u32)>,
+    /// **A card's attention of a layer cut in sequence slices** ([`SliceAttention`]): the slice forms in `fd`, each
+    /// (row, head)'s splits combined into one record of the card's slice instead of a row; `None` every other layer.
+    pub(crate) slice: Option<SliceAttention<'a>>,
+}
+
+/// **A card's attention of a layer cut in sequence slices** (ADR-0049 amendment of 2026-12-12): the card's slice and the
+/// slices, the slice forms' two words ([`paged_flash_split::slice_words`]), and where the records combine
+/// (`paged_flash_split::paged_flash_combine_records_f32`) leaves each head's record of the card's slice: the card's own
+/// heads `own_first..own_first + own_heads` to `own` (`[row][own_heads][record]`), every other head to `peer`
+/// (`[row][q_heads - own_heads][record]`), records of [`paged_flash_split::slice_record_floats`]. The layer then folds
+/// every slice's record of its own heads in slice order (`paged_flash_split::paged_flash_fold_slices_f32`).
+#[derive(Clone, Copy)]
+pub(crate) struct SliceAttention<'a> {
+    pub(crate) slice: (u32, u32),
+    pub(crate) words: (u32, u32),
+    pub(crate) own_first: u32,
+    pub(crate) own_heads: u32,
+    pub(crate) own: &'a DeviceBuffer,
+    pub(crate) peer: &'a DeviceBuffer,
 }
 
 /// **The one-row tensor-core attention's kernels that read a selection** of each row's key blocks over an f16 pool of
@@ -300,6 +319,66 @@ impl PassAttention<'_> {
             vec![Arg::U32(place.window), Arg::U32(first_split)]
         })
     }
+
+    /// The slice forms' last two arguments ([`SliceAttention::words`]); none off a sliced layer.
+    fn slice_tail(&self) -> Vec<Arg<'static>> {
+        self.slice.map_or_else(Vec::new, |slice| {
+            vec![Arg::U32(slice.words.0), Arg::U32(slice.words.1)]
+        })
+    }
+
+    /// The records combine's arguments after the windowed combine's: the card's own heads, then the slice words.
+    fn slice_combine_tail(&self) -> Vec<Arg<'static>> {
+        self.slice.map_or_else(Vec::new, |slice| {
+            vec![
+                Arg::U32(slice.own_first),
+                Arg::U32(slice.own_heads),
+                Arg::U32(slice.words.0),
+                Arg::U32(slice.words.1),
+            ]
+        })
+    }
+
+    /// The rows `[first, first + count)` of a sliced layer's two record arrays (the card's heads', the others');
+    /// `None` off a sliced layer.
+    fn slice_views(
+        &self,
+        first: usize,
+        count: usize,
+    ) -> R<Option<(crate::driver::DeviceView<'_>, crate::driver::DeviceView<'_>)>> {
+        let Some(slice) = self.slice else {
+            return Ok(None);
+        };
+        let words = paged_flash_split::slice_record_floats(self.head_dim) as usize;
+        let own = rows_of(slice.own, slice.own_heads as usize * words, first, count)?;
+        let peer = rows_of(
+            slice.peer,
+            (self.q_heads - slice.own_heads) as usize * words,
+            first,
+            count,
+        )?;
+        Ok(Some((own, peer)))
+    }
+
+    /// **What a sliced layer's attention refuses**: a ring, a staged layer, a selection, a gate or a quantised combine
+    /// (its records are folded over the slices before any row exists).
+    fn slice_admits(&self, ring: bool, staged: bool) -> R<()> {
+        if self.slice.is_some()
+            && (ring
+                || staged
+                || self.select.is_some()
+                || self.gate.is_some()
+                || self.quantized.is_some()
+                || self.place.is_none())
+        {
+            return Err(
+                "a layer cut in sequence slices attends its own pools at its place, ungated, its records combined to its \
+                 slice"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl PassAttention<'_> {
@@ -339,6 +418,7 @@ impl PassAttention<'_> {
         // an ungated pass reads no gate rows and writes no gated output
         let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
         self.selection_reach(ring)?;
+        self.slice_admits(ring.is_some(), false)?;
         let bases = self.bases(k_pool, v_pool, ring.is_some())?;
         // the rows in launches of at most `plan.rows`, the workspace reused in stream order
         let (plan, mut first) = (fd.plan, rows_from);
@@ -447,6 +527,7 @@ impl PassAttention<'_> {
                     args.extend([Arg::View(select), Arg::U32(*words)]);
                 }
                 args.extend(self.attention_tail(from));
+                args.extend(self.slice_tail());
                 match (stacked, &rows_runs) {
                     (Some((kernel, _)), Some(runs)) => {
                         args.push(Arg::View(runs));
@@ -637,18 +718,23 @@ impl PassAttention<'_> {
                     Some(stream),
                 )?;
             } else {
-                let mut args = vec![
-                    Arg::View(&records),
-                    Arg::View(&v_len),
-                    Arg::View(&v_out),
+                // a sliced layer's combine leaves each head's record of the slice in place of its row
+                let sliced = self.slice_views(first_row, rows)?;
+                let mut args = vec![Arg::View(&records), Arg::View(&v_len)];
+                match &sliced {
+                    Some((own, peer)) => args.extend([Arg::View(own), Arg::View(peer)]),
+                    None => args.push(Arg::View(&v_out)),
+                }
+                args.extend([
                     Arg::U32(q_heads),
                     Arg::U32(plan.splits),
                     Arg::U32(plan.split),
                     Arg::U32(0),
                     Arg::U32(0),
                     Arg::U32(q_heads),
-                ];
+                ]);
                 args.extend(self.combine_tail(0));
+                args.extend(self.slice_combine_tail());
                 fd.combine
                     .launch(cc.grid, cc.block, 0, &args, Some(stream))?;
             }
@@ -697,6 +783,7 @@ impl PassAttention<'_> {
         // an ungated pass reads no gate rows and writes no gated output
         let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
         self.selection_reach(ring)?;
+        self.slice_admits(ring.is_some(), staged.is_some())?;
         let (lo, hi) = ring.map_or((0, m), |ring| ring.rows);
         // the activation blocks' combine is the windowed build, so a windowed place's alone
         let quantized = match self.quantized {
@@ -745,7 +832,11 @@ impl PassAttention<'_> {
             pass_firsts,
             kv_heads,
             (head_dim, fd.plan.accumulate),
-            (self.place.map_or(0, |place| place.window), selected),
+            (
+                self.place.map_or(0, |place| place.window),
+                selected,
+                self.slice.map(|slice| slice.slice),
+            ),
             flash_work.len() / 4,
         ) {
             match run {
@@ -1075,6 +1166,7 @@ impl PassAttention<'_> {
                                 ]);
                             }
                             args.extend(self.prompt_tail(tier, first_split_of_run));
+                            args.extend(self.slice_tail());
                             tiles.launch(
                                 fc.config.grid,
                                 fc.config.block,
@@ -1211,18 +1303,25 @@ impl PassAttention<'_> {
                                 Some(stream),
                             )?;
                         } else {
-                            let mut args = vec![
-                                Arg::View(&records),
-                                Arg::View(&v_len),
-                                Arg::View(&v_out),
+                            // a sliced layer's combine leaves each head's record of the slice in place of its row
+                            let sliced = self.slice_views(first, count_rows)?;
+                            let mut args = vec![Arg::View(&records), Arg::View(&v_len)];
+                            match &sliced {
+                                Some((own, peer)) => {
+                                    args.extend([Arg::View(own), Arg::View(peer)]);
+                                }
+                                None => args.push(Arg::View(&v_out)),
+                            }
+                            args.extend([
                                 Arg::U32(q_heads),
                                 Arg::U32(splits),
                                 Arg::U32(split),
                                 Arg::U32(0),
                                 Arg::U32(head_first),
                                 Arg::U32(heads),
-                            ];
+                            ]);
                             args.extend(self.combine_tail(first_split));
+                            args.extend(self.slice_combine_tail());
                             fd.combine
                                 .launch(cc.grid, cc.block, 0, &args, Some(stream))?;
                         }

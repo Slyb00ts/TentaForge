@@ -9334,6 +9334,7 @@ impl Engine {
                                     place: None,
                                     select: None,
                                     store: None,
+                                    slice: None,
                                 }
                                 .pass(k_pool, v_pool, ring, None)?;
                             } else {

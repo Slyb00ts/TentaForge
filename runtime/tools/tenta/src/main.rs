@@ -1760,6 +1760,7 @@ fn resolve_declared_window(
         )));
     }
     hold_drafter_id_to_the_file(arguments)?;
+    hold_a_written_drafter_to_the_catalogue(arguments)?;
     let named = arguments.positions;
     // Every served model's pinned drafter converts beside the admission this window query runs (AMD's per-model rule of
     // 2026-11-17).
@@ -6152,6 +6153,43 @@ fn drafter_id_mismatch(
     ))
 }
 
+/// **Holds a written `--drafter on` to a drafter the catalogue names for a served file** (CLAUDE.md: "a written
+/// `--drafter on` keeps its refusal"): where no served model's file has an entry that drafts for it on this backend (under
+/// a written `--drafter-id`, that id's), the command reserves no drafter row ([`wants_pinned_drafter`]), so it plans none,
+/// loads none and would have served without one; the start is refused here by name instead, on every road and before
+/// anything loads (`PluginHost::plan_pinned_drafter`'s own refusal is asked only of a model given a row). A server of
+/// several models is refused only where the flag drafts for none of them, as the id's rule is; a file that cannot be read
+/// is left to the load's own refusal.
+///
+/// # Errors
+/// The written drafter's refusal (`plugin_session::uncatalogued_drafter`, of kind `Unsupported`).
+fn hold_a_written_drafter_to_the_catalogue(arguments: &Arguments) -> io::Result<()> {
+    if !(arguments.drafter_forced && arguments.speculation && arguments.drafter)
+        || !arguments.command.answers_requests()
+    {
+        return Ok(());
+    }
+    let readable: Vec<&DeclaredModel> = arguments
+        .models
+        .iter()
+        .filter(|declared| std::fs::metadata(&declared.path).is_ok())
+        .collect();
+    let Some(first) = readable.first() else {
+        return Ok(());
+    };
+    if readable
+        .iter()
+        .any(|declared| wants_pinned_drafter(arguments, declared))
+    {
+        return Ok(());
+    }
+    plugin_session::uncatalogued_drafter(&first.name, true, UNCATALOGUED_WRITTEN_DRAFTER)
+}
+
+/// Why a written `--drafter on` found no drafter to load ([`hold_a_written_drafter_to_the_catalogue`]).
+const UNCATALOGUED_WRITTEN_DRAFTER: &str =
+    "no pinned drafter is catalogued for this model file on this backend";
+
 /// **Holds a written `--drafter-id` to the served file** (one path for `serve`, `run`, `bench` and `gate`): under a written
 /// `--drafter on` a mismatch refuses the start by name; otherwise the command serves without a drafter and the decision line
 /// carries the same named reason, instead of the generic "not a text model" text.
@@ -10438,79 +10476,98 @@ fn span_cards(
     // runs every layer.
     let mut held_weights: Vec<u64> = Vec::new();
     let mut stage_cached: Vec<u64> = Vec::new();
-    let (ends, blocks) =
-        if let Some(answer) = declared_group.as_ref().filter(|_| arguments.tensor_span) {
-            held_weights = answer.iter().map(|rank| rank.weight_bytes).collect();
-            per_block = answer
-                .iter()
-                .map(|rank| rank.cache_bytes_per_block)
-                .max()
-                .unwrap_or(per_block);
-            // **Each card keeps its own report's working set**, moved by what the group changes in
-            // it (S24-12a review L3): the placement was asked of the first card, so the group's
-            // difference — the FP8 partials at the busiest rank's heads, a grid's records — is its
-            // answer less the first card's own one-card figure; a card whose own figure differs
-            // (another context-save size) keeps that difference. Equal cards get the answer itself.
-            let cards_before_the_group = devices.clone();
-            tenta_serving::stages::tensor_card_fixed(
-                &mut devices,
+    let (ends, blocks) = if let Some(answer) =
+        declared_group.as_ref().filter(|_| arguments.tensor_span)
+    {
+        held_weights = answer.iter().map(|rank| rank.weight_bytes).collect();
+        per_block = answer
+            .iter()
+            .map(|rank| rank.cache_bytes_per_block)
+            .max()
+            .unwrap_or(per_block);
+        // **Each card keeps its own report's working set**, moved by what the group changes in
+        // it (S24-12a review L3): the placement was asked of the first card, so the group's
+        // difference — the FP8 partials at the busiest rank's heads, a grid's records — is its
+        // answer less the first card's own one-card figure; a card whose own figure differs
+        // (another context-save size) keeps that difference. Equal cards get the answer itself.
+        let cards_before_the_group = devices.clone();
+        tenta_serving::stages::tensor_card_fixed(
+            &mut devices,
+            headrooms.first().copied().unwrap_or(0),
+            answer.first().map_or(0, |rank| rank.working_budgeted),
+        );
+        let exchange = answer.first().map_or(0, |rank| rank.exchange_bytes);
+        let cached = first_reports
+            .as_ref()
+            .and_then(|reports| reports.models.first())
+            .ok_or_else(|| io::Error::other("a placement report for no model"))
+            .and_then(|(block, _)| tensor_pool_rows(block))?;
+        // each cached layer's two pool arenas in whole granules, as the card allocates them
+        let granule = first_reports
+            .as_ref()
+            .map_or(0, |reports| reports.capabilities.allocation_granule);
+        let least = if crate::diagnostics::host_on("rank-ledger") {
+            rank_ledger_pool(
+                arguments,
+                answer,
+                &cards_before_the_group,
                 headrooms.first().copied().unwrap_or(0),
-                answer.first().map_or(0, |rank| rank.working_budgeted),
-            );
-            let exchange = answer.first().map_or(0, |rank| rank.exchange_bytes);
-            let cached = first_reports
+                (cached, granule),
+            )?
+        } else {
+            tensor_pool(
+                &held_weights,
+                exchange,
+                cached,
+                (per_block, granule),
+                &devices,
+            )?
+        };
+        // **the pool within the table's reach** (ABI 74, as the one byte budget cuts a card's `P`): a rank's table
+        // addresses no more bytes than the model's reach (a sliced rank's table block of `16 · s` positions costs it a
+        // whole block of sixteen), so the blocks past it would be priced and never placed (E2B's sequence-sliced pair
+        // was priced 18.8 GB a card beside a table that places 12.9 GB)
+        let least = first_reports
                 .as_ref()
                 .and_then(|reports| reports.models.first())
-                .ok_or_else(|| io::Error::other("a placement report for no model"))
-                .and_then(|(block, _)| tensor_pool_rows(block))?;
-            // each cached layer's two pool arenas in whole granules, as the card allocates them
-            let granule = first_reports
-                .as_ref()
-                .map_or(0, |reports| reports.capabilities.allocation_granule);
-            let least = if crate::diagnostics::host_on("rank-ledger") {
-                rank_ledger_pool(
-                    arguments,
-                    answer,
-                    &cards_before_the_group,
-                    headrooms.first().copied().unwrap_or(0),
-                    (cached, granule),
-                )?
-            } else {
-                tensor_pool(
-                    &held_weights,
-                    exchange,
-                    cached,
-                    (per_block, granule),
-                    &devices,
-                )?
-            };
-            let slices = answer
-                .iter()
-                .map(|rank| rank.slices as usize)
-                .max()
-                .unwrap_or(1);
-            (
-                Vec::new(),
-                tenta_serving::stages::tensor_grid_pool(least, seats, slices)?,
-            )
-        } else {
-            match &arguments.split {
-                Some(boundaries) => {
-                    let ends = declared_split(boundaries, layers.len(), ordinals.len())?;
-                    let granule = first_reports
-                        .as_ref()
-                        .map_or(0, |reports| reports.capabilities.allocation_granule);
-                    let blocks = stage_pool(&layers, &tail, (per_block, granule), &devices, &ends)?;
-                    (ends, blocks)
-                }
-                None => {
-                    let granule = first_reports
-                        .as_ref()
-                        .map_or(0, |reports| reports.capabilities.allocation_granule);
-                    stage_split(&layers, &tail, (per_block, granule), &devices)?
-                }
+                .map(|(block, _)| block.most_pool_bytes)
+                .filter(|reach| *reach > 0)
+                .map_or(least, |reach| {
+                    let within = reach / cached.saturating_mul(per_block).max(1);
+                    if within < least {
+                        println!(
+                            "tenta serve tensor_group p_cap=pool-reach reach={reach} blocks={within} blocks_were={least}"
+                        );
+                    }
+                    least.min(within)
+                });
+        let slices = answer
+            .iter()
+            .map(|rank| rank.slices as usize)
+            .max()
+            .unwrap_or(1);
+        (
+            Vec::new(),
+            tenta_serving::stages::tensor_grid_pool(least, seats, slices)?,
+        )
+    } else {
+        match &arguments.split {
+            Some(boundaries) => {
+                let ends = declared_split(boundaries, layers.len(), ordinals.len())?;
+                let granule = first_reports
+                    .as_ref()
+                    .map_or(0, |reports| reports.capabilities.allocation_granule);
+                let blocks = stage_pool(&layers, &tail, (per_block, granule), &devices, &ends)?;
+                (ends, blocks)
             }
-        };
+            None => {
+                let granule = first_reports
+                    .as_ref()
+                    .map_or(0, |reports| reports.capabilities.allocation_granule);
+                stage_split(&layers, &tail, (per_block, granule), &devices)?
+            }
+        }
+    };
     // **each stage's own working set** (ABI 56 `plan_stage_working_set`, AMD's decision of 2026-11-17): where the backend
     // prices its stages, every card is charged its stage's figure in place of the model-wide working set (the 27B pair:
     // card 0 1,591,279,616 B, card 1 2,314,010,624 B with the seam's slots, against 1,923,088,384 B each), and the split is
@@ -34428,6 +34485,40 @@ mod ",
         hold_drafter_id_to_the_file(&parsed(&[&["--drafter", "off"][..], &id[..]].concat()))
             .expect("off");
         hold_drafter_id_to_the_file(&parsed(&["--drafter", "on"])).expect("no id");
+    }
+
+    /// **A written `--drafter on` for a file no catalogue entry drafts for refuses the start by name, as one whole sentence**
+    /// (the review of 0bd17aa5f..496ee45e4, its High 2: an NVIDIA Gemma 4 E2B or 12B pair reserved no drafter row and served
+    /// without one); the default `on` and `--drafter off` serve without one.
+    ///
+    /// **Mutation caught:** the hold dropped, or kept only where a row was reserved.
+    #[test]
+    fn a_written_drafter_with_no_catalogued_entry_refuses_the_start() {
+        let parsed = |extra: &[&str]| {
+            // a file that exists on every host and is no model a drafter drafts for
+            let mut all = vec![
+                "--model",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+                "serve",
+            ];
+            all.extend_from_slice(extra);
+            parsed_arguments(words(&all)).expect("parsed")
+        };
+        let written = parsed(&["--drafter", "on"]);
+        let refusal =
+            hold_a_written_drafter_to_the_catalogue(&written).expect_err("refused by name");
+        assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "model `{}`: the drafter `--drafter on` asks for did not load: {UNCATALOGUED_WRITTEN_DRAFTER}; drop \
+                 `--drafter on` to serve without it",
+                written.models[0].name
+            )
+        );
+        hold_a_written_drafter_to_the_catalogue(&parsed(&[]))
+            .expect("the default serves without one");
+        hold_a_written_drafter_to_the_catalogue(&parsed(&["--drafter", "off"])).expect("off");
     }
 
     /// **`--mmproj` is read for `serve` over one text model on one card or an in-process tensor

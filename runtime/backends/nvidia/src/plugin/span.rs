@@ -1297,7 +1297,9 @@ fn seal_gemma4_group<A: NvidiaArena>(
     hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
     eprintln!(
         "tenta-backend-nvidia gemma4_group ranks={ranks} attention={} weights_held={}",
-        if engine.replicates_key_heads() {
+        if engine.table_block_positions() > crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize {
+            "sequence-slices"
+        } else if engine.replicates_key_heads() {
             crate::tp::gemma4_group::GEMMA4_REPLICATED_LAYOUT
         } else {
             "key-heads"
@@ -1378,20 +1380,31 @@ impl NvidiaResidentEngine {
                 group.engine.shape().hidden,
                 group.engine.exchange_wire(),
             ),
-            // a group whose every rank caches every key head (Gemma 4's query heads over a replicated key head) is laid
-            // out whole, as its placement answers ([`gemma4_tensor_placement`])
-            Self::DenseGroup(group) => TensorCompositionRepr {
-                layout: if group.engine.replicates_key_heads() {
-                    TensorPlacementRepr::LAYOUT_WHOLE
+            // a group whose widest kind is cut in sequence slices is laid out as a grid of its key-head groups over its
+            // slices (a group that cuts its kinds differently answers its widest kind's cut, the 12B's key heads); a
+            // group whose every rank caches every key head (Gemma 4's query heads over a replicated key head) whole, as
+            // its placement answers ([`gemma4_tensor_placement`])
+            Self::DenseGroup(group) => {
+                let ranks = group.engine.ranks() as u32;
+                let slices = group.engine.widest_slices() as u32;
+                let (layout, key_groups) = if slices > 1 {
+                    (TensorPlacementRepr::LAYOUT_GRID, ranks / slices)
+                } else if group.engine.replicates_key_heads() {
+                    (TensorPlacementRepr::LAYOUT_WHOLE, 1)
                 } else {
-                    TensorPlacementRepr::LAYOUT_KEY_HEADS
-                },
-                ..crate::plugin::composition::of_group(
-                    group.engine.ranks() as u32,
-                    group.engine.shape().hidden,
-                    group.engine.exchange_wire(),
-                )
-            },
+                    (TensorPlacementRepr::LAYOUT_KEY_HEADS, 1)
+                };
+                TensorCompositionRepr {
+                    layout,
+                    key_groups,
+                    slices: slices.max(1),
+                    ..crate::plugin::composition::of_group(
+                        ranks,
+                        group.engine.shape().hidden,
+                        group.engine.exchange_wire(),
+                    )
+                }
+            }
         }
     }
 
@@ -1620,6 +1633,13 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => StepEngine::kv_lanes(&**engine),
             Self::DenseGroup(group) => group.engine.kv_lanes(),
             _ => None,
+        }
+    }
+
+    fn table_block_positions(&self) -> usize {
+        match self {
+            Self::DenseGroup(group) => group.engine.table_block_positions(),
+            _ => crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
         }
     }
 
@@ -2732,6 +2752,13 @@ impl StepEngine for NvidiaResidentEngine {
                         "the DFlash drafter is not built for the dense engine".into(),
                     ));
                 }
+                // a pair cut in sequence slices drafts nothing yet (the owner's word of 2026-12-15, step one): an
+                // unwritten drafter is left out, a written `--drafter on` refused by this name
+                if group.engine.table_block_positions()
+                    > crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize
+                {
+                    return Err(EngineError(SLICED_PAIR_DRAFTS_NOTHING.into()));
+                }
                 group.told(|engine| engine.attach_gemma4_drafter(shape, image))
             }
         }
@@ -3642,6 +3669,11 @@ pub(crate) fn dense_tensor_placement(
         .collect()
 }
 
+/// **The refusal of a drafter on a Gemma 4 pair cut in sequence slices** (ADR-0049 amendment of 2026-12-12; the owner's
+/// word of 2026-12-15: the slices' first step serves no drafter, the drafter is the next).
+pub(crate) const SLICED_PAIR_DRAFTS_NOTHING: &str =
+    "a Gemma 4 pair cut in sequence slices drafts nothing yet: serve it with --drafter off";
+
 /// **What every rank of a Gemma 4 model's group of `query.ranks` holds** (`get_tensor_placement` of a Gemma 4 shape), by
 /// the residency rule's layered cut of the model's `manifest` (`crate::tp::gemma4_group`, the figures the group's seal
 /// holds its ranks to): each rank's share of the widest kind's key heads, its pool block over its own rows (its bytes a
@@ -3702,7 +3734,24 @@ pub(crate) fn gemma4_tensor_placement(
         compute_capability,
     )
     .map_err(|e| e.to_string())?;
-    let exchange = crate::tp::dense_exchange_bytes(&whole, &limits, ranks);
+    // **a pair cut in sequence slices** (ADR-0049 amendment of 2026-12-12, E2B's and the 12B's): each rank caches every
+    // key head over its slice of every table block, so a block of the group's pool costs it its row over the slices, and
+    // its exchange carries its records of the other rank's heads
+    let slices = tenta_tensor_parallel::residency::layered_slices(&model.shape, ranks);
+    // (the layout answered is the widest kind's cut, as AMD's: a grid where that kind is sliced, its slices the place's)
+    let widest_layer = (0..block.layers.len())
+        .max_by_key(|&layer| {
+            let row = &block.layers[layer];
+            (row.kv_heads * row.head_width, std::cmp::Reverse(layer))
+        })
+        .unwrap_or(0);
+    let widest_slices =
+        tenta_tensor_parallel::residency::layered_rank_places(&model.shape, 0, ranks)
+            .ok()
+            .and_then(|places| places.get(widest_layer).map(|place| place.slices))
+            .unwrap_or(1);
+    let exchange =
+        crate::tp::gemma4_group::gemma4_exchange_bytes(&whole, &limits, &block, (slices, ranks));
     let rows_of = |shape: &tenta_core_types::ModelShape| {
         tenta_pool_runtime::KvRows::of(shape)
             .and_then(|rows| {
@@ -3726,12 +3775,15 @@ pub(crate) fn gemma4_tensor_placement(
         integrated,
         beside: None,
     };
+    // the lanes a sliced group's ranks read in tiles of its table block (the 12B's sliding lanes)
+    let tiled = crate::tp::gemma4_group::tiled_lanes_of(&model, &honest, ranks).map_err(|e| e.0)?;
     let mut answer = (0..ranks)
         .map(|rank| {
             let own = crate::tp::gemma4_group::rank_block(&block, &model, rank, ranks)
                 .map_err(|e| e.0)?;
             let own_shape = own.model_shape().map_err(|e| e.to_string())?;
-            let (own_rows, side) = rows_of(&own_shape)?;
+            // (a sliced group lays every rank's pool by the model's rows, `layered_pool_shape`)
+            let (own_rows, side) = rows_of(if slices > 1 { &honest } else { &own_shape })?;
             let weight_bytes = crate::tp::DenseCut::of(&model, rank, ranks)
                 .and_then(|cut| {
                     cut.rank_weights_on_card(&manifest.profile.name, &manifest.tensors, integrated)
@@ -3739,9 +3791,19 @@ pub(crate) fn gemma4_tensor_placement(
                 .map_err(|e| e.0)?;
             let engine =
                 placement::gemma4_engine_of(&own_shape, &own).map_err(|e| e.to_string())?;
-            let parts =
-                placement::gemma4_parts_at((&own_shape, &own), &engine, &limits, None, &card_query)
-                    .map_err(|e| e.to_string())?;
+            let parts = placement::gemma4_parts_at(
+                (
+                    if slices > 1 { &honest } else { &own_shape },
+                    &own,
+                    u32::try_from(slices).map_err(|e| e.to_string())?,
+                    &tiled,
+                ),
+                &engine,
+                &limits,
+                None,
+                &card_query,
+            )
+            .map_err(|e| e.to_string())?;
             let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge())
                 .map_err(|past| past.to_string())?;
             // and the rounding of the one allocation its pools are cut from (`dense::dense_pools`)
@@ -3749,13 +3811,23 @@ pub(crate) fn gemma4_tensor_placement(
             Ok(TensorPlacementRepr {
                 struct_size: std::mem::size_of::<TensorPlacementRepr>(),
                 rank: rank as u32,
-                layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                layout: if widest_slices > 1 {
+                    TensorPlacementRepr::LAYOUT_GRID
+                } else {
+                    TensorPlacementRepr::LAYOUT_KEY_HEADS
+                },
                 whole_reason: 0,
                 cached_key_heads: u32::try_from(own_shape.kv_heads).map_err(|e| e.to_string())?,
-                key_groups: 1,
-                slices: 1,
-                // the rank's bytes a block over every row it caches, a row of the model's word
-                cache_bytes_per_block: (2 * side * own_rows).div_ceil(whole_rows.max(1)),
+                key_groups: if widest_slices > 1 {
+                    u32::try_from(ranks / widest_slices).map_err(|e| e.to_string())?
+                } else {
+                    1
+                },
+                slices: u32::try_from(widest_slices).map_err(|e| e.to_string())?,
+                // the rank's bytes a block over every row it caches, a row of the model's word, over the slices
+                cache_bytes_per_block: (2 * side * own_rows)
+                    .div_ceil(whole_rows.max(1))
+                    .div_ceil(slices as u64),
                 weight_bytes,
                 exchange_bytes: exchange,
                 working_allocations: working.allocations,
@@ -3764,10 +3836,12 @@ pub(crate) fn gemma4_tensor_placement(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // (a sliced group's key-head groups each hold their heads over their slices)
     let cached: u64 = answer
         .iter()
         .map(|rank| u64::from(rank.cached_key_heads))
-        .sum();
+        .sum::<u64>()
+        / widest_slices as u64;
     if cached != shape.kv_heads {
         if !answer
             .iter()
@@ -5004,21 +5078,35 @@ mod tests {
                 (None, &[]),
                 (None, Some((8, 6)), false),
             );
-            // E2B's one key head a kind and the 12B's full layers' one are cut in sequence slices, which no engine runs yet: the pair is
-            // refused by name (the owner's rule: a tensor group's cache is never whole on a rank)
+            // E2B's one key head a kind and the 12B's full layers' one are cut in sequence slices (ADR-0049 amendment of
+            // 2026-12-12): a grid of one key-head group over two slices, each rank caching every key head over its slice,
+            // its block its row's over the slices; the host admits it
             if matches!(honest.layers, 35 | 48) {
-                let Err(error) = answered else {
-                    panic!(
-                        "{} layers: a pair caching its key heads whole",
-                        honest.layers
+                let answer = answered.expect("a sliced pair's placement");
+                tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
+                    .expect("the host admits the sliced pair");
+                let side = tenta_pool_runtime::KvRows::of(&honest)
+                    .and_then(|rows| {
+                        rows.block_bytes(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS), 2)
+                    })
+                    .expect("a block");
+                // E2B's widest kind is sliced (a grid); the 12B's is cut by key heads over the sliced table
+                let grid = honest.layers == 35;
+                for placed in &answer {
+                    assert_eq!(
+                        placed.layout,
+                        if grid {
+                            TensorPlacementRepr::LAYOUT_GRID
+                        } else {
+                            TensorPlacementRepr::LAYOUT_KEY_HEADS
+                        }
                     );
-                };
-                assert!(
-                    format!("{error:?}")
-                        .contains(tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED),
-                    "{} layers: {error:?}",
-                    honest.layers
-                );
+                    if grid {
+                        assert_eq!((placed.key_groups, placed.slices), (1, 2));
+                        assert_eq!(u64::from(placed.cached_key_heads), wire.kv_heads);
+                    }
+                    assert_eq!(placed.cache_bytes_per_block, (2 * side).div_ceil(2));
+                }
                 continue;
             }
             let answer = answered.expect("the pair's placement");

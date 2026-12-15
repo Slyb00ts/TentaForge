@@ -38,6 +38,10 @@ impl StepEngine for DenseEngine {
         Self::kv_lanes(self)
     }
 
+    fn table_block_positions(&self) -> usize {
+        Self::table_block_positions(self)
+    }
+
     fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
         self.check_seat(slot)
     }

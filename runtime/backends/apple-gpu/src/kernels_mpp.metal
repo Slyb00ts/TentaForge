@@ -973,7 +973,7 @@ inline half query_at(thread const DeviceQuery &q, uint step, uint e) {
 }
 
 template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
-          bool InfiniteIsNan = false, typename Query = half[D / 16][8]>
+          bool InfiniteIsNan = false, typename Query = half[D / 16][8], uint Unroll = 0>
 inline void chunk_score_block(thread const Query &q_frag, thread const Rows &rows, uint kv_head,
                               uint first_position, uint total_positions, thread const uint (&low)[2],
                               thread const uint (&visible)[2], float scale2, uint fm, uint fn, Exchange exchange,
@@ -1040,8 +1040,9 @@ inline void chunk_score_block(thread const Query &q_frag, thread const Rows &row
     // ops in the same order either way: no bit moves. The partials are faster up to 8K positions and within 1 % at
     // 64K. The prompt rows and the DSpine block attention (not `KeysAhead`) never took the pool and keep the plain
     // unroll's code, written as a count past the loop's most trips (8 at width 256): a count equal to the trips,
-    // `D / 32`, left the prompt attention 20 to 40 % slower.
-    #pragma unroll(KeysAhead ? 4 : 64)
+    // `D / 32`, left the prompt attention 20 to 40 % slower. A caller's `Unroll` names its own count (Gemma 4's prompt
+    // walk, `GEMMA4_PROMPT_SCORE_UNROLL`): the same ops in the same order, so no bit moves.
+    #pragma unroll(Unroll != 0 ? Unroll : (KeysAhead ? 4 : 64))
     for (uint w = 0; w < D / 32; ++w) {
         half query_hand[16];
         half key_hand[32];
@@ -2812,6 +2813,15 @@ inline device float *gemma4_prompt_carry(device float *carry, constant PromptPar
 // every row keeps its bits.
 // Under HALF each output value is also written as the half copy the output product reads (`f32_to_f16`'s rounding of
 // the same float), at the same element of `half_output`.
+// **The prompt walk's score loop runs two ops an unrolled trip** (2026-12-15): each 32-wide op's keys loaded just before
+// it, as the whole unroll loads them, but the compiler holds two ops' loads in flight where the whole unroll hoisted all
+// sixteen (width 512) and waited on them together. The same loads and ops in the same order: the bits are the whole
+// unroll's. Measured on the walk (`gemma4_prompt_walk_speed`, the row "the whole unroll" keeps the old count): the 31B's
+// full layers 1 to 5 % faster (most at short range), its sliding layers 5 to 6 %; four (and keys loaded an op ahead)
+// were 7 to 15 % slower.
+#ifndef GEMMA4_PROMPT_SCORE_UNROLL
+#define GEMMA4_PROMPT_SCORE_UNROLL 2
+#endif
 template <uint D, bool HALF, uint ROW_GROUPS>
 kernel void gemma4_attention_prompt(device const half *query [[buffer(0)]],
                                     device const uchar *keys [[buffer(1)]],
@@ -2915,7 +2925,7 @@ kernel void gemma4_attention_prompt(device const half *query [[buffer(0)]],
         const uint job_chunk = pair_first + (simd_group >> 1) * CHUNK_POSITIONS;
         if (job_chunk >= walk_first && job_chunk < part_limit) {
             float s[16];
-            chunk_score_block<D, decltype(rows), true, false, NoStage, true, PromptQuery>(
+            chunk_score_block<D, decltype(rows), true, false, NoStage, true, PromptQuery, GEMMA4_PROMPT_SCORE_UNROLL>(
                 q_frag, rows, kv_head, job_chunk + 32 * (simd_group & 1), total_positions, low, visible, scale2, fm,
                 fn, exchange, s);
             #pragma unroll

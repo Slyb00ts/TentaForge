@@ -398,6 +398,29 @@ pub fn paged_flash_decode_split_windowed_f16(
     )
 }
 
+/// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}_win_slc`: [`paged_flash_decode_split_windowed_f16`] on a card
+/// of a layer cut in sequence slices (ADR-0049 amendment of 2026-12-12). Its parameters are that kernel's, then
+/// `slice_first` and `slice_shift` ([`super::paged_flash_split::slice_words`]): the row's length and first visible
+/// position are read as its true ones and counted in the card's compact rows
+/// ([`super::paged_flash_split::emit_slice_positions`]), its splits and record the plain kernel's over those counts; a
+/// row whose slice holds no position it sees writes no record.
+///
+/// # Errors
+/// As [`paged_flash_decode_split_windowed_f16`].
+pub fn paged_flash_decode_split_windowed_sliced_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    decode_split_built(
+        target,
+        head_dim,
+        (false, accumulate, true),
+        RecordColumns::of(accumulate),
+        (false, false, false, true),
+    )
+}
+
 /// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_decode_split_f16`] reading a
 /// selection of each row's key blocks (Qwen4-35B-A3B's sparse attention). Its parameters are that kernel's, then `select`
 /// (one `u32` word a bit of 32 blocks of [`super::paged_flash_split::SELECTION_BLOCK_POSITIONS`] positions,
@@ -473,7 +496,7 @@ pub fn paged_flash_decode_split_stacked_f16(
         head_dim,
         (false, accumulate, true),
         RecordColumns::of(accumulate),
-        (false, true, false),
+        (false, true, false, false),
     )
 }
 
@@ -494,7 +517,7 @@ pub fn paged_flash_decode_split_windowed_fp8(
         head_dim,
         (false, AttentionAccumulate::F32, true),
         RecordColumns::F32,
-        (false, false, true),
+        (false, false, true, false),
     )
 }
 
@@ -512,7 +535,7 @@ pub fn paged_flash_decode_split_stacked_fp8(
         head_dim,
         (false, AttentionAccumulate::F32, true),
         RecordColumns::F32,
-        (false, true, true),
+        (false, true, true, false),
     )
 }
 
@@ -534,7 +557,7 @@ pub(super) fn paged_flash_decode_split(
         head_dim,
         (e4m3, accumulate, windowed),
         record,
-        (selected, false, false),
+        (selected, false, false, false),
     )
 }
 
@@ -546,8 +569,13 @@ fn decode_split_built(
     head_dim: u32,
     (e4m3, accumulate, windowed): (bool, AttentionAccumulate, bool),
     record: RecordColumns,
-    (selected, stacked, codes): (bool, bool, bool),
+    (selected, stacked, codes, sliced): (bool, bool, bool, bool),
 ) -> Result<PtxKernel, EmitError> {
+    if sliced && (!windowed || e4m3 || codes || selected || stacked) {
+        return Err(EmitError::BadOperand(
+            "a slice form is built over an f16 pool under a window, one row a block, without a selection",
+        ));
+    }
     if codes
         && (target != Target::Sm121a
             || e4m3
@@ -615,7 +643,7 @@ fn decode_split_built(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_decode_split_{}_d{d}{}{}{}{}{}",
+            "paged_flash_decode_split_{}_d{d}{}{}{}{}{}{}",
             if e4m3 {
                 "e4m3"
             } else if codes {
@@ -627,7 +655,8 @@ fn decode_split_built(
             record.suffix(),
             if windowed { "_win" } else { "" },
             if selected { "_sel" } else { "" },
-            if stacked { "_stk" } else { "" }
+            if stacked { "_stk" } else { "" },
+            if sliced { "_slc" } else { "" }
         ),
     )?;
     k.exact_block([128, 1, 1])?;
@@ -678,6 +707,9 @@ fn decode_split_built(
     if stacked {
         k.param("runs", ArgKind::Ptr)?;
     }
+    if sliced {
+        super::paged_flash_split::slice_params(&mut k)?;
+    }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
         k.ld_param("k_pool")?,
@@ -721,6 +753,14 @@ fn decode_split_built(
     // this lane's two rows of the mma tile are two query heads of the key head's group (rows past the group are
     // clamped copies of the last head and never stored); every warp holds the same tile
     let (head0, head1, len, kmax) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    // a slice form: the row's true length kept for its window, its length counted in the card's rows
+    let slice = if sliced {
+        Some(super::paged_flash_split::slice_count(&mut k)?)
+    } else {
+        None
+    };
+    let true_len = if sliced { r(&mut k) } else { len };
+    let window_len = true_len;
     let (ok0, ok1, lead) = (p(&mut k), p(&mut k), p(&mut k));
     let la = rd(&mut k);
     // a stack's row count and its last row's first visible position (the tiles its rows see differently)
@@ -862,6 +902,10 @@ fn decode_split_built(
         k.line(format!("mad.lo.u32 {head1}, {kvh}, {group}, {head1};"));
         k.line(format!("mad.wide.u32 {la}, {row}, 4, {lens};"));
         k.line(format!("ld.global.u32 {len}, [{la}];"));
+        if let Some(slice) = slice {
+            k.line(format!("mov.u32 {true_len}, {len};"));
+            super::paged_flash_split::emit_slice_positions(&mut k, len, slice);
+        }
         k.line(format!("mov.u32 {kmax}, {len};"));
     }
     // the split's positions: a block whose split starts past the row's length has nothing to add
@@ -908,12 +952,15 @@ fn decode_split_built(
     };
     if let Some(low) = low {
         let (window, short) = (k.ld_param("window")?, p(&mut k));
-        k.line(format!("sub.u32 {low}, {len}, {window};"));
+        k.line(format!("sub.u32 {low}, {window_len}, {window};"));
         k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
         k.line(format!(
-            "setp.gt.and.u32 {short}, {len}, {window}, {short};"
+            "setp.gt.and.u32 {short}, {window_len}, {window}, {short};"
         ));
         k.line(format!("selp.b32 {low}, {low}, 0, {short};"));
+        if let Some(slice) = slice {
+            super::paged_flash_split::emit_slice_positions(&mut k, low, slice);
+        }
         k.line(format!("setp.le.u32 {idle}, {end}, {low};"));
         k.line(format!("@{idle} ret;"));
     }
@@ -1705,6 +1752,10 @@ fn decode_split_built(
             k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
             k.line(format!("setp.gt.and.u32 {short}, {ln}, {window}, {short};"));
             k.line(format!("selp.b32 {lw}, {lw}, 0, {short};"));
+            if let Some(slice) = slice {
+                super::paged_flash_split::emit_slice_positions(&mut k, ln, slice);
+                super::paged_flash_split::emit_slice_positions(&mut k, lw, slice);
+            }
             k.line(format!("and.b32 {first}, {lw}, {};", !(key_tile - 1)));
             k.line(format!("max.u32 {first}, {first}, {start};"));
             k.line(format!("add.u32 {last}, {start}, {split};"));

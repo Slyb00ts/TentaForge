@@ -142,6 +142,17 @@ pub(crate) const LONE_MEASURE_EXTRA: u32 = 3;
 /// (within [`LONE_PLAIN_REACH`]'s eighth, a fed step's mean against the least unfed one) and kept as a ratio; until it is
 /// measured the request probes as before (the review of b4578eb5f, its Highs 2 and 3).
 pub(crate) const LONE_REPROBE_FED_MOST: f64 = 0.01;
+/// **How much dearer than a plain step that fed nothing a fed one may be, for the fed price kept across requests**
+/// ([`LoneGate`]'s `fed_floor`, 2026-12-15): a verify token pays without a measure where it costs less than the fed
+/// price over this. A step that feeds the drafter costs the drafter's feed beside the plain step: 8.3 % on the R9700
+/// pair at 32K (Qwen4-35B-A3B), about 10 % on the GB10 (Gemma 4 31B NVFP4, a 15 ms draft pass beside a 143 ms step).
+pub(crate) const LONE_FED_FLOOR_OVER: f64 = 1.25;
+/// **Lone requests a fed price kept across requests holds for** after the one that set or lowered it, before a request
+/// measures again (2026-12-15): the price is the least a measure read, so a card whose plain step slowed is read afresh
+/// within this many requests. A request counts once, at its run's first ask ([`LoneGate::open_run`]), however many
+/// resets came before it; a measure that reads no lower price does not refresh it (the review of 83a1f0225, its
+/// Medium 1).
+pub(crate) const LONE_FED_FLOOR_RUNS: u32 = 32;
 
 /// **The time gate of one request alone** (the module's doc). Reset whenever the live requests change, but for the last
 /// sample read, the plain price that fed nothing at the length it was read at (a plain step costs no less at a longer
@@ -156,6 +167,17 @@ pub(crate) struct LoneGate {
     /// **The plain price kept across requests** and the length it was read at: only a chained step that fed nothing sets
     /// or lowers it (the review of b4578eb5f, its High 1).
     floor: Option<(u64, f64)>,
+    /// **The plain price kept across requests from steps that fed the drafter** and the length it was read at, with the
+    /// requests since it was set or lowered (kept by a reset, dropped past [`LONE_FED_FLOOR_RUNS`]; 2026-12-15). It
+    /// stands only while no unfed price is known: a chained step that fed nothing drops it and no measure sets it again
+    /// (the review of 83a1f0225, its High: a fed 15 ms kept beside a later unfed 8 ms let a 10 ms verify token draft
+    /// at a loss for a whole request). On a
+    /// backend whose measured steps all feed (NVIDIA's dense engine), no unfed floor is ever read, and every lone request
+    /// measured its plain price afresh: two plain steps of 141 ms in a maths answer on the GB10 whose verify token cost
+    /// 44 ms, 5 % of its decode. A verify token pays against it only under [`LONE_FED_FLOOR_OVER`]'s share, so a fed step
+    /// never prices the let-go road as the unfed floor does (the review of b4578eb5f, its High 1).
+    fed_floor: Option<(u64, f64)>,
+    fed_floor_runs: u32,
     /// **This request's own plain price at the length its last measure read it**, fed or not (dropped by a reset): a
     /// floor within the request alone, so a request that drafts measures once and not at every eighth of its length
     /// (code on the R9700 pair fell from 336 to 305 t/s without it); never kept for the next request, whose steps may
@@ -254,6 +276,8 @@ impl LoneGate {
             seen: self.seen,
             run_unopened: true,
             floor: self.floor,
+            fed_floor: self.fed_floor,
+            fed_floor_runs: self.fed_floor_runs,
             chained_seen: self.chained_seen,
             fed_ratio: self.fed_ratio,
             late_on: self.late_on,
@@ -292,6 +316,13 @@ impl LoneGate {
         self.dispatched = dispatches;
         if std::mem::take(&mut self.run_unopened) {
             self.seen = Some(self.seen.map_or(dispatches, |seen| seen.max(dispatches)));
+            // a request counts once against the fed price's age ([`LONE_FED_FLOOR_RUNS`])
+            if self.fed_floor.is_some() {
+                self.fed_floor_runs = self.fed_floor_runs.saturating_add(1);
+                if self.fed_floor_runs > LONE_FED_FLOOR_RUNS {
+                    self.fed_floor = None;
+                }
+            }
         }
     }
 
@@ -305,6 +336,26 @@ impl LoneGate {
             Some((_, floor)) if seconds <= floor => Some((length, seconds)),
             kept => kept,
         };
+    }
+
+    /// **A measured step at `length` that fed the drafter**: the fed price kept across requests, by
+    /// [`Self::lower_floor`]'s rule, its age from zero only where it was set or moved. Never where an unfed price is
+    /// known ([`Self::floor`]): that one prices the plain road.
+    fn lower_fed_floor(&mut self, length: u64, seconds: f64) {
+        if self.floor.is_some() {
+            self.fed_floor = None;
+            return;
+        }
+        let lowered = match self.fed_floor {
+            None => Some((length, seconds)),
+            Some((at, floor)) if length >= at => Some((at, floor.min(seconds))),
+            Some((_, floor)) if seconds <= floor => Some((length, seconds)),
+            kept => kept,
+        };
+        if lowered != self.fed_floor {
+            self.fed_floor = lowered;
+            self.fed_floor_runs = 0;
+        }
     }
 
     /// **Whether `length` is within reach of a price read at `at`** ([`LONE_PLAIN_REACH`]'s eighth either way).
@@ -348,6 +399,8 @@ impl LoneGate {
                 Some((at, least)) => (at, least.min(sample.seconds)),
             });
             self.lower_floor(length, sample.seconds);
+            // an unfed price prices the plain road from now on: the fed one, dearer by the drafter's feed, goes
+            self.fed_floor = None;
         }
         if let (Some((fed_at, fed, _)), Some((unfed_at, unfed))) = (self.fed_run, self.unfed_run)
             && Self::comparable(fed_at, unfed_at)
@@ -574,6 +627,9 @@ impl LoneGate {
                 };
                 self.plain_fresh = self.plain_fresh.saturating_add(1);
                 self.run_floor = Some((self.plain_at, self.plain.0));
+                if sample.fed {
+                    self.lower_fed_floor(self.plain_at, seconds);
+                }
             }
         }
     }
@@ -812,7 +868,12 @@ impl LoneGate {
         }
         // a verify that pays against a plain step measured at a shorter length pays here: the floor kept across
         // requests, or this request's own
-        if [self.floor, self.run_floor]
+        // (and the fed price kept across requests, under its share: [`LONE_FED_FLOOR_OVER`])
+        let fed = self
+            .fed_floor
+            .filter(|_| self.floor.is_none())
+            .map(|(at, seconds)| (at, seconds / LONE_FED_FLOOR_OVER));
+        if [self.floor, self.run_floor, fed]
             .into_iter()
             .flatten()
             .any(|(at, seconds)| at <= length && verify < seconds)
@@ -1806,6 +1867,18 @@ mod tests {
         chains: bool,
         rounds: u64,
     ) -> u64 {
+        run_lagged_as(gate, start, prices, chains, rounds, false)
+    }
+
+    /// [`run_lagged`] for a model whose seats rewind or not (`rewinds`, the gate's `plain_now` word).
+    fn run_lagged_as(
+        gate: &mut LoneGate,
+        start: u64,
+        prices: &Prices,
+        chains: bool,
+        rounds: u64,
+        rewinds: bool,
+    ) -> u64 {
         let mut plain_rounds = 0;
         let mut length = start;
         let mut pending: Option<LoneRoundSample> = None;
@@ -1817,7 +1890,7 @@ mod tests {
             if let Some(sample) = pending.take() {
                 gate.note(sample);
             }
-            let stepped_plain = gate.plain_now(length, false);
+            let stepped_plain = gate.plain_now(length, rewinds);
             pending = Some(if stepped_plain {
                 plain_rounds += 1;
                 let fed = since_ask < tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES;
@@ -1922,6 +1995,146 @@ mod tests {
             ..at(140, sample(3, false, 1, 0.005))
         });
         assert_eq!(low.floor, Some((100, 0.008)));
+    }
+
+    /// **A second lone request takes no plain measure where its verify token pays against the fed price the first
+    /// measured** (2026-12-15, the GB10's maths answer): on a backend whose measured steps all feed the drafter no unfed
+    /// floor is read, and every request measured afresh (two plain steps of 141 ms where a verify token cost 44). The fed
+    /// price holds only under [`LONE_FED_FLOOR_OVER`]'s share, at no shorter a length, and for
+    /// [`LONE_FED_FLOOR_RUNS`] runs.
+    ///
+    /// **Mutation caught:** the fed price not kept by a reset, read without its share, read at a shorter length than its
+    /// own, or kept past its runs.
+    #[test]
+    fn a_second_lone_request_takes_no_plain_measure_against_the_fed_price() {
+        // the GB10's maths answer: a fed chained step of 143 ms, 16-row verify rounds of 152 ms committing 9 tokens
+        let maths = Prices {
+            unfed: 0.130,
+            fed: 0.143,
+            unchained: 0.143,
+            verify: 0.152,
+            tokens: 9,
+        };
+        let mut gate = LoneGate::default();
+        let first = run_lagged(&mut gate, 200, &maths, true, 40);
+        assert!(first > 0, "the first request measures");
+        assert_eq!(gate.counts().measures, 1);
+        assert_eq!(gate.floor, None, "its steps fed: no unfed floor");
+        let (at, fed) = gate.fed_floor.expect("a fed price");
+        assert_eq!(at, 200 + 3 * 9);
+        assert!((fed - 0.143).abs() < 1e-9, "fed {fed}");
+        // a second request, as long or longer: no plain step at all
+        gate.reset();
+        assert_eq!(run_lagged(&mut gate, 1_500, &maths, true, 40), 0);
+        assert_eq!(gate.counts().measures, 1);
+        // a shorter one measures its own
+        gate.reset();
+        assert!(run_lagged(&mut gate, 100, &maths, true, 40) > 0);
+        assert_eq!(gate.counts().measures, 2);
+        // a verify token within the share of the fed price (the drafter's feed may be what it pays for) measures
+        let close = Prices {
+            verify: 0.143 * 9.0 / 1.2,
+            ..maths
+        };
+        let mut near = LoneGate {
+            fed_floor: Some((100, 0.143)),
+            ..LoneGate::default()
+        };
+        assert!(run_lagged(&mut near, 200, &close, true, 40) > 0);
+        assert_eq!(near.counts().measures, 1);
+        // the fed price goes after its runs, and the request after them measures again
+        let mut old = LoneGate {
+            fed_floor: Some((100, 0.143)),
+            ..LoneGate::default()
+        };
+        // a request counts once however many resets come before it (a request joins and leaves: two)
+        for request in 0..u64::from(LONE_FED_FLOOR_RUNS) {
+            old.reset();
+            old.reset();
+            old.open_run(request);
+        }
+        assert!(
+            old.fed_floor.is_some(),
+            "{} requests hold it",
+            LONE_FED_FLOOR_RUNS
+        );
+        old.reset();
+        old.open_run(u64::from(LONE_FED_FLOOR_RUNS));
+        assert_eq!(old.fed_floor, None);
+        assert!(run_lagged(&mut old, 200, &maths, true, 40) > 0);
+        // a measure that reads no lower price does not refresh its age
+        let mut kept = LoneGate {
+            fed_floor: Some((100, 0.143)),
+            fed_floor_runs: 5,
+            ..LoneGate::default()
+        };
+        kept.lower_fed_floor(200, 0.150);
+        assert_eq!(
+            (kept.fed_floor, kept.fed_floor_runs),
+            (Some((100, 0.143)), 5)
+        );
+        kept.lower_fed_floor(200, 0.140);
+        assert_eq!(
+            (kept.fed_floor, kept.fed_floor_runs),
+            (Some((100, 0.140)), 0)
+        );
+    }
+
+    /// **A fed price never outlives an unfed one** (the review of 83a1f0225, its High): a request measures its plain
+    /// step at 15 ms fed, then reads an unfed chained step of 8 ms (a ratio of 1.875). The fed price kept across
+    /// requests would let the next request's verify token of 10 ms skip its measure (10 under 15 over 1.25) and draft
+    /// at a loss where a plain step costs 8; the unfed price drops it, so the next request measures and is held plain.
+    /// The same on a model whose seats rewind (the Apple GPU's dense Gemma 4 with its DFlash drafter, NVIDIA's dense
+    /// engine), whose plain steps all chain.
+    ///
+    /// **Mutation caught:** the fed price kept beside an unfed one, set again by a measure where an unfed price is known,
+    /// or read by the skip where an unfed price stands.
+    #[test]
+    fn a_fed_price_never_outlives_an_unfed_one() {
+        let prices = Prices {
+            unfed: 0.008,
+            fed: 0.015,
+            unchained: 0.015,
+            verify: 0.040,
+            tokens: 4,
+        };
+        for rewinds in [false, true] {
+            let mut gate = LoneGate::default();
+            assert!(
+                run_lagged_as(&mut gate, 200, &prices, true, 40, rewinds) > 0,
+                "rewinds {rewinds}"
+            );
+            let (fed_at, fed) = gate.fed_floor.expect("a fed price");
+            assert!((fed - 0.015).abs() < 1e-9, "fed {fed}");
+            assert!(
+                !gate.held_plain(),
+                "10 ms a token against 15 fed: it drafts"
+            );
+            // the same request reads an unfed chained step of 8 ms beside its fed ones
+            let dispatch = gate.seen.map_or(0, |seen| seen + 1);
+            gate.note(LoneRoundSample {
+                chained: true,
+                fed: false,
+                ..at(fed_at, sample(dispatch, false, 1, 0.008))
+            });
+            assert_eq!(gate.fed_floor, None, "rewinds {rewinds}");
+            assert_eq!(gate.floor, Some((fed_at, 0.008)));
+            let ratio = gate.fed_ratio.expect("a ratio at comparable lengths");
+            assert!((ratio - 1.875).abs() < 1e-9, "ratio {ratio}");
+            // the next request measures (its fed steps read at 8 ms by the ratio) and is held plain
+            let measures = gate.counts().measures;
+            gate.reset();
+            assert!(
+                run_lagged_as(&mut gate, 1_500, &prices, true, 40, rewinds) > 0,
+                "rewinds {rewinds}"
+            );
+            assert_eq!(gate.counts().measures, measures + 1);
+            assert!(
+                gate.held_plain(),
+                "10 ms a token against 8 unfed: it steps plain"
+            );
+            assert_eq!(gate.fed_floor, None, "no measure sets it again");
+        }
     }
 
     /// **A losing opening on a backend that never chains a seat with a drafter attached probes as before** (the review of

@@ -533,6 +533,8 @@ struct OpenRun {
 /// architecture's [`SelectedPrompt`]) runs its tiles of [`SelectedPrompt::tile`] (a run's tiles and records counted in
 /// them, its records sized for one tile's heads) and a tile whose shortest row stands at or past position
 /// [`SelectedPrompt::rows_from`] (its length past it) row by row; every other pass runs tiles of [`PromptTile::Rows`].
+/// On a card of a layer cut in sequence slices (`slice`, the card's slice and the slices) every length, split and window
+/// start is counted in the card's own rows, as the slice forms count them.
 #[must_use]
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn prompt_runs(
@@ -541,9 +543,20 @@ pub(crate) fn prompt_runs(
     firsts: &[u32],
     kv_heads: u32,
     (head_dim, accumulate): (u32, AttentionAccumulate),
-    (window, selected): (u32, Option<SelectedPrompt>),
+    (window, selected, slice): (u32, Option<SelectedPrompt>, Option<(u32, u32)>),
     workspace_floats: usize,
 ) -> Vec<PromptAttentionRun> {
+    // a card of a layer cut in sequence slices (`slice`: the card's slice and the slices) counts every length and window
+    // start in its own rows, as its slice form does on the card (`partition::slice_positions`)
+    let count = |positions: u32| {
+        slice.map_or(positions, |(slice, slices)| {
+            tenta_tensor_parallel::partition::slice_positions(
+                positions as usize,
+                slice as usize,
+                slices as usize,
+            ) as u32
+        })
+    };
     let SelectedPrompt { tile, rows_from } = selected.unwrap_or(SelectedPrompt {
         tile: PromptTile::Rows,
         rows_from: u32::MAX,
@@ -584,10 +597,11 @@ pub(crate) fn prompt_runs(
             let seat = seat as u32;
             let row = seat * per_seat + t * tile_rows;
             let valid = (per_seat - t * tile_rows).min(tile_rows);
-            let longest = first + t * tile_rows + valid;
+            let longest = count(first + t * tile_rows + valid);
             // a tile is a tile run where every row of it has the decode attention's one effective split and the
             // tile's splits fit; a tile across a doubling of the split runs the decode attention row by row
-            let shortest = first + t * tile_rows + 1;
+            let true_shortest = first + t * tile_rows + 1;
+            let shortest = count(true_shortest);
             let split = paged_flash_decode_effective_split(target, kv_heads, longest);
             let split = if split == paged_flash_decode_effective_split(target, kv_heads, shortest)
                 && shortest <= rows_from
@@ -597,7 +611,9 @@ pub(crate) fn prompt_runs(
                 0
             };
             // the tile's shortest row sees the least first position of its rows
-            let first_split = window_low(shortest, window).checked_div(split).unwrap_or(0);
+            let first_split = count(window_low(true_shortest, window))
+                .checked_div(split)
+                .unwrap_or(0);
             let tile = seat * tps + t;
             open = match open {
                 Some(run)
@@ -1197,7 +1213,7 @@ fn paged_flash_split(
         head_dim,
         (e4m3, false),
         accumulate,
-        windowed,
+        (windowed, false),
         record,
         selected,
     )
@@ -1219,7 +1235,7 @@ pub fn paged_flash_prompt_split_windowed_fp8(
         head_dim,
         (false, true),
         AttentionAccumulate::F32,
-        true,
+        (true, false),
         RecordColumns::F32,
         None,
     )
@@ -1232,7 +1248,7 @@ fn paged_flash_split_built(
     head_dim: u32,
     (e4m3, codes): (bool, bool),
     accumulate: AttentionAccumulate,
-    windowed: bool,
+    (windowed, sliced): (bool, bool),
     record: RecordColumns,
     selected: Option<PromptTile>,
 ) -> Result<PtxKernel, EmitError> {
@@ -1252,6 +1268,11 @@ fn paged_flash_split_built(
     let folded = selected == Some(PromptTile::Folded);
     let tile_rows = selected.map_or(PAGED_FLASH_ROWS, PromptTile::rows);
     let selected = selected.is_some();
+    if sliced && (!windowed || e4m3 || codes || selected) {
+        return Err(EmitError::BadOperand(
+            "a slice form is built over an f16 pool under a window, without a selection",
+        ));
+    }
     if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
         return Err(EmitError::BadOperand(
             "records of half columns hold half accumulators only",
@@ -1302,7 +1323,7 @@ fn paged_flash_split_built(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_split_{}_d{d}{}{}{}{}",
+            "paged_flash_split_{}_d{d}{}{}{}{}{}",
             if e4m3 {
                 "e4m3"
             } else if codes {
@@ -1313,6 +1334,7 @@ fn paged_flash_split_built(
             accumulate.suffix(),
             record.suffix(),
             if windowed { "_win" } else { "" },
+            if sliced { "_slc" } else { "" },
             if folded {
                 "_sel_fold"
             } else if selected {
@@ -1405,6 +1427,9 @@ fn paged_flash_split_built(
         // **the first split the records hold** (a part of a staged pass launches some of the run's splits, its records in
         // the run's slots): the run's own first split for a launch over the run
         k.param("records_from", ArgKind::U32)?;
+    }
+    if sliced {
+        slice_params(&mut k)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -1550,6 +1575,21 @@ fn paged_flash_split_built(
     k.line(format!("sub.u32 {tmp}, {tmp}, 1;"));
     k.line(format!("mad.wide.u32 {la}, {tmp}, 4, {lens};"));
     k.line(format!("ld.global.u32 {kmax}, [{la}];"));
+    // a slice form: the rows' true lengths kept for their windows, then every length counted in the card's rows
+    let slice = if sliced {
+        Some(slice_count(&mut k)?)
+    } else {
+        None
+    };
+    let true_lens = slice.map(|slice| {
+        let (true0, true1) = (r(&mut k), r(&mut k));
+        k.line(format!("mov.u32 {true0}, {len0};"));
+        k.line(format!("mov.u32 {true1}, {len1};"));
+        for len in [len0, len1, kmax] {
+            emit_slice_positions(&mut k, len, slice);
+        }
+        (true0, true1)
+    });
     // the split's positions: a block whose (first) split starts past its longest row has nothing to add
     let (z, start, end) = (r(&mut k), r(&mut k), r(&mut k));
     let idle = p(&mut k);
@@ -1596,13 +1636,19 @@ fn paged_flash_split_built(
         let (low0, low1, lowest, short) = (r(&mut k), r(&mut k), r(&mut k), p(&mut k));
         k.line(format!("mad.wide.u32 {la}, {base_row}, 4, {lens};"));
         k.line(format!("ld.global.u32 {lowest}, [{la}];"));
-        for (low, len) in [(low0, len0), (low1, len1), (lowest, lowest)] {
+        let (true0, true1) = true_lens.unwrap_or((len0, len1));
+        for (low, len) in [(low0, true0), (low1, true1), (lowest, lowest)] {
             k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
             k.line(format!(
                 "setp.gt.and.u32 {short}, {len}, {window}, {short};"
             ));
             k.line(format!("sub.u32 {tmp}, {len}, {window};"));
             k.line(format!("selp.b32 {low}, {tmp}, 0, {short};"));
+        }
+        if let Some(slice) = slice {
+            for low in [low0, low1, lowest] {
+                emit_slice_positions(&mut k, low, slice);
+            }
         }
         if let Some((walk, walkers)) = walk {
             // a walking block (heads of 512) starts at the split holding the block's least visible position where its
@@ -1999,6 +2045,104 @@ fn paged_flash_split_built(
                     stage: Reg,
                     bits: Option<Reg>| {
         let keys_a_step = threads / parts;
+        // **a thread's pieces from its first** (the hoisted half copies): piece `j` is key `key0 + step j` at the first
+        // piece's part, so its slot is the first's `step j` rows on (the swizzle's third bit flipped where a step is four
+        // rows) and its source the first's `(step j) % 16` rows on in its own block; a block's base, pitch and bytes are
+        // read once for its pieces. No address of a piece is held across the tile loop: held there, ptxas computed them
+        // again in every tile beside the NaN guard's cold path (sm_86, heads of 256: 65 instructions more a tile, 32K
+        // prompts 1.2 to 1.6 % slower on the 3090). The same bytes land in the same places.
+        let pool_plain = tier.is_none() && row_pitch.is_none() && block_pitch.is_none();
+        let pool_rows = tier.is_some() && row_pitch.is_some() && block_pitch.is_some();
+        // (the ring, heads of 512, copies in the loop by its own road: its first tile keeps this road as it stood)
+        let from_first = hoisted
+            && !ring
+            && bits.is_none()
+            && code_piece.is_none()
+            && (pool_plain || pool_rows)
+            && threads.is_multiple_of(parts)
+            && keys_a_step.is_multiple_of(4)
+            && FLASH_BLOCK_POSITIONS.is_multiple_of(keys_a_step);
+        if from_first {
+            // the first piece's key and part, its slot (and the odd pieces' where the swizzle flips)
+            let (slot_odd, inner, first) = (
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+            );
+            k.line(format!("mov.u32 {piece}, {tid};"));
+            emit_piece_split(k, key, part, piece, parts);
+            k.line(format!("mad.lo.u32 {pos}, {key}, {pitch}, {stage};"));
+            if values {
+                k.line(format!("add.u32 {pos}, {pos}, {tile_bytes};"));
+            }
+            let flips = swizzled && keys_a_step % 8 == 4;
+            if swizzled {
+                k.line(format!("and.b32 {tmp2}, {key}, 7;"));
+                k.line(format!("xor.b32 {tmp2}, {tmp2}, {part};"));
+                k.line(format!("mad.lo.u32 {dst}, {tmp2}, 16, {pos};"));
+                if flips {
+                    k.line(format!("xor.b32 {tmp2}, {tmp2}, 4;"));
+                    k.line(format!("mad.lo.u32 {slot_odd}, {tmp2}, 16, {pos};"));
+                }
+            } else {
+                k.line(format!("mad.lo.u32 {dst}, {part}, 16, {pos};"));
+            }
+            // the first piece's position, and its elements inside its block's row past the row's start (the plain pool:
+            // its row too, the pool's head-major rows of `d`)
+            k.line(format!("add.u32 {first}, {tile}, {key};"));
+            k.line(format!("mul.lo.u32 {tmp2}, {part}, 8;"));
+            if pool_plain {
+                k.line(format!("mad.lo.u32 {inner}, {key}, {d}, {tmp2};"));
+            } else {
+                k.line(format!("mad.lo.u32 {inner}, {kvh}, {d}, {tmp2};"));
+            }
+            for j in 0..per_thread {
+                let ahead = keys_a_step * j;
+                let row = ahead % FLASH_BLOCK_POSITIONS;
+                let block = blocks[(ahead / FLASH_BLOCK_POSITIONS) as usize];
+                let base = if pool_plain {
+                    k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
+                    k.line(format!(
+                        "mad.lo.u32 {tmp}, {tmp}, {}, {inner};",
+                        FLASH_BLOCK_POSITIONS * d
+                    ));
+                    k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
+                    if values { vp } else { kp }
+                } else {
+                    let Some((_, pitch_now, bytes_now)) = block_pitch else {
+                        unreachable!("a pool of rows has a block pitch")
+                    };
+                    if row == 0 {
+                        // the block's base, pitch and bytes, and where its first piece's row begins
+                        k.line(format!("mov.b32 {blk}, {block};"));
+                        let base = tier_base(k, blk, values);
+                        k.line(format!("mul.wide.u32 {src_v}, {blk}, {bytes_now};"));
+                        k.line(format!("add.u64 {src_v}, {src_v}, {base};"));
+                    }
+                    k.line(format!("add.u32 {tmp}, {key}, {row};"));
+                    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {pitch_now}, {inner};"));
+                    k.line(format!("mul.wide.u32 {wide}, {tmp}, {element_bytes};"));
+                    src_v
+                };
+                k.line(format!("add.u32 {pos}, {first}, {ahead};"));
+                k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+                if let Some((_, _, lowest)) = lows {
+                    k.line(format!(
+                        "setp.ge.and.u32 {inside}, {pos}, {lowest}, {inside};"
+                    ));
+                }
+                k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+                k.line(format!("add.u64 {src_k}, {wide}, {base};"));
+                let slot = if flips && j % 2 == 1 { slot_odd } else { dst };
+                let past = if pool_plain { row * d * 2 } else { 0 };
+                k.line(format!(
+                    "cp.async.cg.shared.global [{slot}+{}], [{src_k}+{past}], 16, {size};",
+                    ahead * pitch
+                ));
+            }
+            k.line("cp.async.commit_group;");
+            return;
+        }
         for j in 0..per_thread {
             k.line(format!("add.u32 {piece}, {tid}, {};", threads * j));
             emit_piece_split(k, key, part, piece, parts);
@@ -2335,6 +2479,44 @@ fn paged_flash_split_built(
         (next_ts, Vec::new())
     };
 
+    // the block's inner tiles: its rows ascend (its longest row is its last valid one, its least visible position its
+    // first row's), so a tile every row sees whole ends within the first row's length and starts at or past the last
+    // row's first visible position
+    // (on a slice form both counted in the card's rows, as the rows' own lengths and first visible positions are)
+    let (inner_len, inner) = (r(&mut k), p(&mut k));
+    k.line(format!("mad.wide.u32 {la}, {base_row}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {inner_len}, [{la}];"));
+    if let Some(slice) = slice {
+        emit_slice_positions(&mut k, inner_len, slice);
+    }
+    let inner_low = if windowed {
+        let (low, short) = (r(&mut k), p(&mut k));
+        let window = k.ld_param("window")?;
+        // the last row's own length: `kmax` off a slice form, read again on one (whose `kmax` is counted)
+        let last = if slice.is_some() {
+            let last = r(&mut k);
+            k.line(format!("add.u32 {tmp}, {base_row}, {valid};"));
+            k.line(format!("sub.u32 {tmp}, {tmp}, 1;"));
+            k.line(format!("mad.wide.u32 {la}, {tmp}, 4, {lens};"));
+            k.line(format!("ld.global.u32 {last}, [{la}];"));
+            last
+        } else {
+            kmax
+        };
+        k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
+        k.line(format!(
+            "setp.gt.and.u32 {short}, {last}, {window}, {short};"
+        ));
+        k.line(format!("sub.u32 {tmp}, {last}, {window};"));
+        k.line(format!("selp.b32 {low}, {tmp}, 0, {short};"));
+        if let Some(slice) = slice {
+            emit_slice_positions(&mut k, low, slice);
+        }
+        Some(low)
+    } else {
+        None
+    };
+
     // ---- a split of the walk: its positions to the longest row's length, and its state from the start; its first tile
     // is `ts` (the walk's first, or the tile the split before it ended at, whose keys are on their way) ----
     if walks {
@@ -2347,661 +2529,703 @@ fn paged_flash_split_built(
     k.label("TILES")?;
     k.line(format!("setp.ge.u32 {more}, {ts}, {end};"));
     k.line(format!("@{more} bra FINISH;"));
-    // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
-    if e4m3 {
-        E4m3TileStage {
-            target,
-            d,
-            tile_bytes,
-            parts,
-            per_thread,
-            pitch,
-            tid,
-            piece,
-            key,
-            part,
-            pos,
-            inside,
-            size,
-            tmp,
-            tmp2,
-            ta,
-            tbase,
-            blk,
-            kv_heads,
-            kvh,
-            wide,
-            src_k,
-            src_v,
-            dst,
-            sbase,
-            kp,
-            vp,
-            ts,
-            kmax,
-            e,
-        }
-        .emit(&mut k);
-        k.line("bar.sync 0;");
-    } else if let Some((.., ahead)) = ring_regs {
-        // the block of the tile after the next, for the next tile's copies (pipelined: the next tile's values and the keys
-        // of the tile after it, so the block of the tile after that)
-        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
-        if pipelined {
-            k.line(format!("add.u32 {after_next}, {ts}, {};", 2 * key_tile));
-            k.line(format!("add.u32 {ahead}, {ts}, {};", 3 * key_tile));
-            load_blocks(&mut k, ahead, &far);
-        } else {
-            k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
-            load_blocks(&mut k, ahead, &nxt);
-        }
-        // the one block-wide meeting of a tile: every copy of this tile has landed, and every warp has finished the
-        // tile before it, so the stage it read (and the exchange it wrote) may be written again
-        k.line("cp.async.wait_group 0;");
-        if let (true, Some((read, fill, ..))) = (codes, ring_regs) {
-            // the copies landed: this tile's values (into the stage read) and the next tile's keys (the stage filled)
-            widen_ring(&mut k, true, read);
-            widen_ring(&mut k, false, fill);
-        }
-        k.line("bar.sync 0;");
-    } else {
-        // under a selection the next tile is the next one a row of the block attends a position of
-        if hoisted || selection.is_some() {
-            k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
-        }
-        if let Some(sel) = &selection {
-            advance(&mut k, sel, next_ts, sel.next, "SKIP_NEXT")?;
-        }
-        if hoisted {
-            load_blocks(&mut k, next_ts, &nxt);
-        }
-        if codes {
-            // a pool of codes: the tile's keys and values, staged a tile ago, widened into their tiles (free since the
-            // last tile's meeting)
-            k.line("cp.async.wait_group 0;");
-            widen_tile(&mut k, false, sbase);
-            widen_tile(&mut k, true, sbase);
-        } else {
-            copy(&mut k, ts, true, &cur, sbase, cur_bits);
-            // the tile's keys are in (its values may still be on their way)
-            k.line("cp.async.wait_group 1;");
-        }
-        k.line("bar.sync 0;");
-    }
-    // ---- S = Q K^T ----
-    let s16: Vec<[Reg; 2]> = if pipelined {
-        early16.clone()
-    } else if half {
-        s.iter().map(|_| [r(&mut k), r(&mut k)]).collect()
-    } else {
-        Vec::new()
-    };
-    // pipelined, this tile's scores were formed a tile ago (or before the loop) and its softmax below runs beside the next
-    // tile's products
-    if !pipelined {
-        let keys_at = ring_regs.map_or(sbase, |(read, ..)| read);
-        scores(&mut k, keys_at, &s16, &s)?;
-    }
-    if let Some((read, fill, ..)) = ring_regs.filter(|_| pipelined) {
-        // the next tile's scores from the other stage's keys (landed at the meeting) while this tile's softmax waits on
-        // its exchange (the two share no register: the compiler interleaves them), then the next tile's values into the
-        // other stage and the keys of the tile after it into this stage's keys, which the meeting freed (the tile before
-        // read them)
-        if half {
-            scores(&mut k, fill, &s16n, &s)?;
-        }
-        copy(&mut k, next_ts, true, &cur, fill, None);
-        copy(&mut k, after_next, false, &nxt, read, None);
-    } else if let Some((_, fill, ..)) = ring_regs {
-        // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so
-        // that their address arithmetic fills the products' latency rather than delaying the first of them
-        copy(&mut k, next_ts, false, &cur, fill, None);
-        copy(&mut k, next_ts, true, &cur, fill, None);
-    }
-    for (c, h) in s.iter().zip(&s16) {
-        if windowed || wide_head {
-            emit_half_widen(&mut k, *h, *c);
-        } else {
-            emit_half_to_f32(&mut k, *h, *c);
-        }
-    }
-    if wide_head {
-        // the two halves of the head width: each warp's scores through shared memory, then its partner's (warp `wid ^ 1`)
-        // added in `f32`, the same sum in both warps; the exchange lies past the ring's two stages, and only the pair
-        // meets over it (a warp writes its slot again after the next tile's block-wide meeting, which its partner reaches
-        // only once it has read the slot). Half accumulators cross as they stand (16 bytes a lane) and the partner's are
-        // widened exactly on arrival, the same `f32` values the partner adds; `f32` accumulators cross as they are.
-        let exchange_at = 4 * tile_bytes;
-        let (_, _, pair, _) = ring_regs.ok_or(EmitError::BadOperand(
-            "heads of 512 exchange their halves past the ring",
-        ))?;
-        let (xoff, xaddr) = (r(&mut k), r(&mut k));
-        let other_half = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
-        // a lane's bytes of the exchange: the four words of its half accumulators, or its eight `f32`
-        let lane_bytes: u32 = if half { 16 } else { 32 };
-        k.line(format!("mad.lo.u32 {xoff}, {wid}, 32, {lane};"));
+    k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
+    k.line(format!("setp.le.u32 {inner}, {tmp}, {inner_len};"));
+    if let Some(inner_low) = inner_low {
         k.line(format!(
-            "shl.b32 {xoff}, {xoff}, {};",
-            lane_bytes.trailing_zeros()
+            "setp.ge.and.u32 {inner}, {ts}, {inner_low}, {inner};"
         ));
-        k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
-        k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
-        if half {
-            debug_assert_eq!(s16.len(), 2, "a lane exchanges one 16-byte piece");
-            k.line(format!(
-                "st.shared.v4.b32 [{xaddr}], {{{},{},{},{}}};",
-                s16[0][0], s16[0][1], s16[1][0], s16[1][1]
-            ));
-        } else {
-            for (nt, c) in s.iter().enumerate() {
-                k.line(format!(
-                    "st.shared.v4.f32 [{xaddr}+{}], {{{},{},{},{}}};",
-                    nt * 16,
-                    c[0],
-                    c[1],
-                    c[2],
-                    c[3]
-                ));
-            }
-        }
-        k.line(format!("bar.sync {pair}, 64;"));
-        // the partner's slot: a warp's 32 lanes away
-        k.line(format!("xor.b32 {xoff}, {xoff}, {};", 32 * lane_bytes));
-        k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
-        k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
-        if half {
-            let other16 = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
-            k.line(format!(
-                "ld.shared.v4.b32 {{{},{},{},{}}}, [{xaddr}];",
-                other16[0], other16[1], other16[2], other16[3]
-            ));
-            for (c, pairs) in s
-                .iter()
-                .zip([[other16[0], other16[1]], [other16[2], other16[3]]])
-            {
-                emit_half_widen(&mut k, pairs, other_half);
-                for (reg, other) in c.iter().zip(&other_half) {
-                    k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
-                }
-            }
-        } else {
-            for (nt, c) in s.iter().enumerate() {
-                k.line(format!(
-                    "ld.shared.v4.f32 {{{},{},{},{}}}, [{xaddr}+{}];",
-                    other_half[0],
-                    other_half[1],
-                    other_half[2],
-                    other_half[3],
-                    nt * 16
-                ));
-                for (reg, other) in c.iter().zip(&other_half) {
-                    k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
-                }
-            }
-        }
     }
-    for c in &s {
-        for reg in c {
-            k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
+    k.line(format!("@{inner} bra TILES_INNER;"));
+    // the tile walk's two copies of a tile: the guarded one (a tile some row of the block leaves a position of) and the
+    // inner one (a tile every row of the block sees whole), the same tiles in the same ascending order, so a row's bits
+    // are those of one walk; the inner copy walks on by itself while its tiles stay inner, so its loop holds none of the
+    // guard's registers
+    for guarded in [true, false] {
+        let tag = if guarded { "" } else { "_INNER" };
+        if !guarded {
+            k.label("TILES_INNER")?;
         }
-    }
-    if !e4m3 && !ring {
-        // every warp has read the keys: the next tile's go in their place (under a selection `next_ts` is the next
-        // tile a row attends a position of, formed at the tile's start)
-        k.line("bar.sync 0;");
-        if selection.is_none() {
+        // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
+        if e4m3 {
+            E4m3TileStage {
+                target,
+                d,
+                tile_bytes,
+                parts,
+                per_thread,
+                pitch,
+                tid,
+                piece,
+                key,
+                part,
+                pos,
+                inside,
+                size,
+                tmp,
+                tmp2,
+                ta,
+                tbase,
+                blk,
+                kv_heads,
+                kvh,
+                wide,
+                src_k,
+                src_v,
+                dst,
+                sbase,
+                kp,
+                vp,
+                ts,
+                kmax,
+                e,
+            }
+            .emit(&mut k);
+            k.line("bar.sync 0;");
+        } else if let Some((.., ahead)) = ring_regs {
+            // the block of the tile after the next, for the next tile's copies (pipelined: the next tile's values and the keys
+            // of the tile after it, so the block of the tile after that)
             k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+            if pipelined {
+                k.line(format!("add.u32 {after_next}, {ts}, {};", 2 * key_tile));
+                k.line(format!("add.u32 {ahead}, {ts}, {};", 3 * key_tile));
+                load_blocks(&mut k, ahead, &far);
+            } else {
+                k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
+                load_blocks(&mut k, ahead, &nxt);
+            }
+            // the one block-wide meeting of a tile: every copy of this tile has landed, and every warp has finished the
+            // tile before it, so the stage it read (and the exchange it wrote) may be written again
+            k.line("cp.async.wait_group 0;");
+            if let (true, Some((read, fill, ..))) = (codes, ring_regs) {
+                // the copies landed: this tile's values (into the stage read) and the next tile's keys (the stage filled)
+                widen_ring(&mut k, true, read);
+                widen_ring(&mut k, false, fill);
+            }
+            k.line("bar.sync 0;");
+        } else {
+            // under a selection the next tile is the next one a row of the block attends a position of
+            if hoisted || selection.is_some() {
+                k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+            }
+            if let Some(sel) = &selection {
+                advance(&mut k, sel, next_ts, sel.next, &format!("SKIP_NEXT{tag}"))?;
+            }
+            if hoisted {
+                load_blocks(&mut k, next_ts, &nxt);
+            }
+            if codes {
+                // a pool of codes: the tile's keys and values, staged a tile ago, widened into their tiles (free since the
+                // last tile's meeting)
+                k.line("cp.async.wait_group 0;");
+                widen_tile(&mut k, false, sbase);
+                widen_tile(&mut k, true, sbase);
+            } else {
+                copy(&mut k, ts, true, &cur, sbase, cur_bits);
+                // the tile's keys are in (its values may still be on their way)
+                k.line("cp.async.wait_group 1;");
+            }
+            k.line("bar.sync 0;");
         }
-        copy(
-            &mut k,
-            next_ts,
-            false,
-            if hoisted { &nxt } else { &cur },
-            sbase,
-            next_bits,
-        );
-        if codes {
-            // a pool of codes stages the next tile's values beside its keys (this tile's were widened at its start)
+        // ---- S = Q K^T ----
+        let s16: Vec<[Reg; 2]> = if pipelined {
+            early16.clone()
+        } else if half {
+            s.iter().map(|_| [r(&mut k), r(&mut k)]).collect()
+        } else {
+            Vec::new()
+        };
+        // pipelined, this tile's scores were formed a tile ago (or before the loop) and its softmax below runs beside the next
+        // tile's products
+        if !pipelined {
+            let keys_at = ring_regs.map_or(sbase, |(read, ..)| read);
+            scores(&mut k, keys_at, &s16, &s)?;
+        }
+        if let Some((read, fill, ..)) = ring_regs.filter(|_| pipelined) {
+            // the next tile's scores from the other stage's keys (landed at the meeting) while this tile's softmax waits on
+            // its exchange (the two share no register: the compiler interleaves them), then the next tile's values into the
+            // other stage and the keys of the tile after it into this stage's keys, which the meeting freed (the tile before
+            // read them)
+            if half {
+                scores(&mut k, fill, &s16n, &s)?;
+            }
+            copy(&mut k, next_ts, true, &cur, fill, None);
+            copy(&mut k, after_next, false, &nxt, read, None);
+        } else if let Some((_, fill, ..)) = ring_regs {
+            // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so
+            // that their address arithmetic fills the products' latency rather than delaying the first of them
+            copy(&mut k, next_ts, false, &cur, fill, None);
+            copy(&mut k, next_ts, true, &cur, fill, None);
+        }
+        for (c, h) in s.iter().zip(&s16) {
+            if windowed || wide_head {
+                emit_half_widen(&mut k, *h, *c);
+            } else {
+                emit_half_to_f32(&mut k, *h, *c);
+            }
+        }
+        if wide_head {
+            // the two halves of the head width: each warp's scores through shared memory, then its partner's (warp `wid ^ 1`)
+            // added in `f32`, the same sum in both warps; the exchange lies past the ring's two stages, and only the pair
+            // meets over it (a warp writes its slot again after the next tile's block-wide meeting, which its partner reaches
+            // only once it has read the slot). Half accumulators cross as they stand (16 bytes a lane) and the partner's are
+            // widened exactly on arrival, the same `f32` values the partner adds; `f32` accumulators cross as they are.
+            let exchange_at = 4 * tile_bytes;
+            let (_, _, pair, _) = ring_regs.ok_or(EmitError::BadOperand(
+                "heads of 512 exchange their halves past the ring",
+            ))?;
+            let (xoff, xaddr) = (r(&mut k), r(&mut k));
+            let other_half = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
+            // a lane's bytes of the exchange: the four words of its half accumulators, or its eight `f32`
+            let lane_bytes: u32 = if half { 16 } else { 32 };
+            k.line(format!("mad.lo.u32 {xoff}, {wid}, 32, {lane};"));
+            k.line(format!(
+                "shl.b32 {xoff}, {xoff}, {};",
+                lane_bytes.trailing_zeros()
+            ));
+            k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
+            k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
+            if half {
+                debug_assert_eq!(s16.len(), 2, "a lane exchanges one 16-byte piece");
+                k.line(format!(
+                    "st.shared.v4.b32 [{xaddr}], {{{},{},{},{}}};",
+                    s16[0][0], s16[0][1], s16[1][0], s16[1][1]
+                ));
+            } else {
+                for (nt, c) in s.iter().enumerate() {
+                    k.line(format!(
+                        "st.shared.v4.f32 [{xaddr}+{}], {{{},{},{},{}}};",
+                        nt * 16,
+                        c[0],
+                        c[1],
+                        c[2],
+                        c[3]
+                    ));
+                }
+            }
+            k.line(format!("bar.sync {pair}, 64;"));
+            // the partner's slot: a warp's 32 lanes away
+            k.line(format!("xor.b32 {xoff}, {xoff}, {};", 32 * lane_bytes));
+            k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
+            k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
+            if half {
+                let other16 = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+                k.line(format!(
+                    "ld.shared.v4.b32 {{{},{},{},{}}}, [{xaddr}];",
+                    other16[0], other16[1], other16[2], other16[3]
+                ));
+                for (c, pairs) in s
+                    .iter()
+                    .zip([[other16[0], other16[1]], [other16[2], other16[3]]])
+                {
+                    emit_half_widen(&mut k, pairs, other_half);
+                    for (reg, other) in c.iter().zip(&other_half) {
+                        k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
+                    }
+                }
+            } else {
+                for (nt, c) in s.iter().enumerate() {
+                    k.line(format!(
+                        "ld.shared.v4.f32 {{{},{},{},{}}}, [{xaddr}+{}];",
+                        other_half[0],
+                        other_half[1],
+                        other_half[2],
+                        other_half[3],
+                        nt * 16
+                    ));
+                    for (reg, other) in c.iter().zip(&other_half) {
+                        k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
+                    }
+                }
+            }
+        }
+        for c in &s {
+            for reg in c {
+                k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
+            }
+        }
+        if !e4m3 && !ring {
+            // every warp has read the keys: the next tile's go in their place (under a selection `next_ts` is the next
+            // tile a row attends a position of, formed at the tile's start)
+            k.line("bar.sync 0;");
+            if selection.is_none() {
+                k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+            }
             copy(
                 &mut k,
                 next_ts,
-                true,
+                false,
                 if hoisted { &nxt } else { &cur },
                 sbase,
                 next_bits,
             );
-        }
-    }
-    // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
-    {
-        let (key, bad, rem0, rem1) = (r(&mut k), p(&mut k), r(&mut k), r(&mut k));
-        k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
-        for (rem, len) in [(rem0, len0), (rem1, len1)] {
-            k.line(format!("sub.s32 {rem}, {len}, {key};"));
-            k.line(format!("max.s32 {rem}, {rem}, 0;"));
-        }
-        // under a window, the keys before each row's first visible position (negative where there are none)
-        let before = lows.map(|(low0, low1, _)| {
-            let (before0, before1) = (r(&mut k), r(&mut k));
-            k.line(format!("sub.s32 {before0}, {low0}, {key};"));
-            k.line(format!("sub.s32 {before1}, {low1}, {key};"));
-            (before0, before1)
-        });
-        for (nt, c) in s.iter().enumerate() {
-            for (i, reg) in c.iter().enumerate() {
-                // a visible -inf score is NaN first (half accumulators without a window saturated it already): a
-                // non-finite input reaches the output, a masked key is excluded
-                if windowed || wide_head || !half {
-                    k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
-                    k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
-                }
-                let offset = nt as u32 * 8 + (i as u32 & 1);
-                k.line(format!(
-                    "setp.ge.u32 {bad}, {offset}, {};",
-                    if i < 2 { rem0 } else { rem1 }
-                ));
-                if let Some((before0, before1)) = before {
-                    k.line(format!(
-                        "setp.gt.or.s32 {bad}, {}, {offset}, {bad};",
-                        if i < 2 { before0 } else { before1 }
-                    ));
-                }
-                k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
-            }
-        }
-        // a position a row's selection leaves out scores -inf: each of the lane's two rows by its own bits
-        if let Some(sel) = &selection {
-            // a folded lane's two matrix rows are one row of the pass: its one selection masks both
-            let lane_bits = if folded {
-                emit_row_tile_bits(
+            if codes {
+                // a pool of codes stages the next tile's values beside its keys (this tile's were widened at its start)
+                copy(
                     &mut k,
-                    sel.row0,
-                    sel.scratch,
-                    ts,
-                    sel.lane_bits[0],
-                    tile_blocks,
+                    next_ts,
+                    true,
+                    if hoisted { &nxt } else { &cur },
+                    sbase,
+                    next_bits,
                 );
-                [sel.lane_bits[0]; 2]
-            } else {
-                for (row, bits) in [sel.row0, sel.row1].into_iter().zip(sel.lane_bits) {
-                    emit_row_tile_bits(&mut k, row, sel.scratch, ts, bits, tile_blocks);
-                }
-                sel.lane_bits
-            };
-            emit_selection_mask(&mut k, &s, (lane_bits, t), (sel.x, sel.off));
-        }
-    }
-    // ---- online softmax ----
-    let (tmax0, tmax1, mnew0, mnew1, alpha0, alpha1, msafe0, msafe1) = (
-        fr(&mut k),
-        fr(&mut k),
-        fr(&mut k),
-        fr(&mut k),
-        fr(&mut k),
-        fr(&mut k),
-        fr(&mut k),
-        fr(&mut k),
-    );
-    k.line(format!("mov.b32 {tmax0}, 0fFF800000;"));
-    k.line(format!("mov.b32 {tmax1}, 0fFF800000;"));
-    for c in &s {
-        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[0]));
-        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[1]));
-        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[2]));
-        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[3]));
-    }
-    for tm in [tmax0, tmax1] {
-        for offset in [1u32, 2] {
-            k.line(format!("mov.b32 {bits}, {tm};"));
-            k.line(format!(
-                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
-            ));
-            k.line(format!("mov.b32 {other}, {other_bits};"));
-            k.line(format!("max.f32 {tm}, {tm}, {other};"));
-        }
-    }
-    let neg_inf = p(&mut k);
-    for (tmax, m, mnew, msafe, alpha) in [
-        (tmax0, m0, mnew0, msafe0, alpha0),
-        (tmax1, m1, mnew1, msafe1, alpha1),
-    ] {
-        k.line(format!("max.f32 {mnew}, {m}, {tmax};"));
-        k.line(format!("setp.eq.f32 {neg_inf}, {mnew}, 0fFF800000;"));
-        k.line(format!("selp.f32 {msafe}, 0f00000000, {mnew}, {neg_inf};"));
-        k.line(format!("sub.rn.f32 {alpha}, {m}, {msafe};"));
-        k.line(format!("ex2.approx.ftz.f32 {alpha}, {alpha};"));
-        k.line(format!("mov.b32 {m}, {mnew};"));
-    }
-    for c in &s {
-        for (i, reg) in c.iter().enumerate() {
-            let msafe = if i < 2 { msafe0 } else { msafe1 };
-            k.line(format!("sub.rn.f32 {reg}, {reg}, {msafe};"));
-            k.line(format!("ex2.approx.ftz.f32 {reg}, {reg};"));
-        }
-    }
-    k.line(format!("mul.rn.f32 {l0}, {l0}, {alpha0};"));
-    k.line(format!("mul.rn.f32 {l1}, {l1}, {alpha1};"));
-    for c in &s {
-        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[0]));
-        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[1]));
-        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[2]));
-        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[3]));
-    }
-    if half {
-        emit_half_rescale(&mut k, &o16, alpha0, alpha1);
-    } else {
-        // at heads of 512 a warp whose rows' maxima all stood still (every factor exactly one) leaves its outputs as they
-        // stand: a product by one is the value itself, so no bit moves (a NaN output keeps the payload the products gave
-        // it, as the device's own NaN does on NVIDIA)
-        let still = if wide_head {
-            let (one0, one1) = (p(&mut k), p(&mut k));
-            k.line(format!("setp.eq.f32 {one0}, {alpha0}, 0f3F800000;"));
-            k.line(format!("setp.eq.f32 {one1}, {alpha1}, 0f3F800000;"));
-            k.line(format!("and.pred {one0}, {one0}, {one1};"));
-            k.line(format!("vote.sync.all.pred {one0}, {one0}, 0xffffffff;"));
-            k.line(format!("@{one0} bra RESCALED;"));
-            true
-        } else {
-            false
-        };
-        for c in &o {
-            k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[0], c[0]));
-            k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[1], c[1]));
-            k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[2], c[2]));
-            k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[3], c[3]));
-        }
-        if still {
-            k.label("RESCALED")?;
-        }
-    }
-    // ---- P as half A fragments ----
-    for (kk, frag) in pfr.iter().enumerate() {
-        let (lo, hi) = (&s[2 * kk], &s[2 * kk + 1]);
-        k.line(format!(
-            "cvt.rn.f16x2.f32 {}, {}, {};",
-            frag[0], lo[1], lo[0]
-        ));
-        k.line(format!(
-            "cvt.rn.f16x2.f32 {}, {}, {};",
-            frag[1], lo[3], lo[2]
-        ));
-        k.line(format!(
-            "cvt.rn.f16x2.f32 {}, {}, {};",
-            frag[2], hi[1], hi[0]
-        ));
-        k.line(format!(
-            "cvt.rn.f16x2.f32 {}, {}, {};",
-            frag[3], hi[3], hi[2]
-        ));
-    }
-    if !e4m3 && !ring && !codes {
-        // the tile's values are in (the next keys may still be on their way)
-        k.line("cp.async.wait_group 1;");
-        k.line("bar.sync 0;");
-    }
-    // under `f32` accumulators the next tile's scores are formed beside this tile's value products: the two share no
-    // register, so their products interleave. They are emitted in each road of the products below, so the plain tile's
-    // scores and products stay one block (a branch between them would part them)
-    let next_scores = ring_regs
-        .filter(|_| pipelined && !half)
-        .map(|(_, fill, ..)| fill);
-    // ---- O += P V ----
-    {
-        // the ring's value tile follows the key tile of the stage read: its distance rides on each load's offset
-        let (values_at, values_past) =
-            ring_regs.map_or((vbase, 0), |(read, ..)| (read, tile_bytes));
-        let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
-        k.line(format!("shr.u32 {m}, {lane}, 3;"));
-        k.line(format!("and.b32 {rr}, {lane}, 7;"));
-        k.line(format!("and.b32 {tmp}, {m}, 1;"));
-        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 8, {rr};"));
-        k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {values_at};"));
-        k.line(format!("shr.u32 {m}, {m}, 1;"));
-        if let Some(h) = half_of {
-            // the warp's half of the value columns: its 16-byte pieces past the swizzle's reach
-            k.line(format!("mad.lo.u32 {base}, {h}, {}, {base};", columns * 2));
-        }
-        let vcol: Vec<Reg> = (0..columns / 16).map(|_| r(&mut k)).collect();
-        for (ndp, col) in vcol.iter().enumerate() {
-            k.line(format!("add.u32 {tmp}, {m}, {};", 2 * ndp));
-            if swizzled {
-                k.line(format!("xor.b32 {tmp}, {tmp}, {rr};"));
             }
-            k.line(format!("mad.lo.u32 {col}, {tmp}, 16, {base};"));
         }
-        let load_values = |k: &mut KernelBuilder, kk: usize, ndp: u32| {
-            let off = kk as u32 * 16 * pitch + values_past;
-            k.line(format!("add.u32 {vaddr}, {}, {off};", vcol[ndp as usize]));
-            k.line(format!(
-                "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{},{},{},{}}}, [{vaddr}];",
-                bfr[0], bfr[1], bfr[2], bfr[3]
-            ));
-        };
-        // the tile's product: every row of the mma tile reads the tile's values as they are
-        let plain = |k: &mut KernelBuilder| -> Result<(), EmitError> {
-            for (kk, frag) in pfr.iter().enumerate() {
-                for ndp in 0..columns / 16 {
-                    load_values(k, kk, ndp);
-                    if half {
-                        emit_mma_half(k, o16[2 * ndp as usize], *frag, [bfr[0], bfr[1]]);
-                        emit_mma_half(k, o16[2 * ndp as usize + 1], *frag, [bfr[2], bfr[3]]);
-                    } else {
-                        k.mma_f16_m16n8k16_to(
-                            o[2 * ndp as usize],
-                            *frag,
-                            [bfr[0], bfr[1]],
-                            o[2 * ndp as usize],
-                        )?;
-                        k.mma_f16_m16n8k16_to(
-                            o[2 * ndp as usize + 1],
-                            *frag,
-                            [bfr[2], bfr[3]],
-                            o[2 * ndp as usize + 1],
-                        )?;
+        // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
+        {
+            let (key, bad, rem0, rem1) = (r(&mut k), p(&mut k), r(&mut k), r(&mut k));
+            k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
+            for (rem, len) in [(rem0, len0), (rem1, len1)] {
+                k.line(format!("sub.s32 {rem}, {len}, {key};"));
+                k.line(format!("max.s32 {rem}, {rem}, 0;"));
+            }
+            // under a window, the keys before each row's first visible position (negative where there are none)
+            let before = lows.map(|(low0, low1, _)| {
+                let (before0, before1) = (r(&mut k), r(&mut k));
+                k.line(format!("sub.s32 {before0}, {low0}, {key};"));
+                k.line(format!("sub.s32 {before1}, {low1}, {key};"));
+                (before0, before1)
+            });
+            for (nt, c) in s.iter().enumerate() {
+                for (i, reg) in c.iter().enumerate() {
+                    // a visible -inf score is NaN first (half accumulators without a window saturated it already): a
+                    // non-finite input reaches the output, a masked key is excluded
+                    if windowed || wide_head || !half {
+                        k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
+                        k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
                     }
+                    let offset = nt as u32 * 8 + (i as u32 & 1);
+                    k.line(format!(
+                        "setp.ge.u32 {bad}, {offset}, {};",
+                        if i < 2 { rem0 } else { rem1 }
+                    ));
+                    if let Some((before0, before1)) = before {
+                        k.line(format!(
+                            "setp.gt.or.s32 {bad}, {}, {offset}, {bad};",
+                            if i < 2 { before0 } else { before1 }
+                        ));
+                    }
+                    k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
                 }
             }
-            Ok(())
-        };
-        // **a row never multiplies a value it leaves out** (a zero weight times a value that is not a number is not a
-        // number): a tile holding a position some row of the warp leaves out (past the warp's first row's length, or
-        // below its last row's first visible position) whose values the warp reads hold one that is not finite takes
-        // one product a row of the warp, each over the values that row's own block holds (a position it leaves out
-        // zero, as a block of that row alone zero-fills it) and kept only in that row's accumulators; a row that sees no
-        // position of the tile adds zero products, so its accumulators are what they were. Every other tile is the one
-        // product.
-        let lbase = r(&mut k);
-        let (ragged, bad, any, inside, more_rows, short, sel0, sel1) = (
-            p(&mut k),
-            p(&mut k),
-            p(&mut k),
-            p(&mut k),
-            p(&mut k),
-            p(&mut k),
-            p(&mut k),
-            p(&mut k),
-        );
-        let (e, part, pass, own, ln, lw, pos, mlo, mhi) = (
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-            r(&mut k),
-        );
-        let at = rd(&mut k);
-        let tq = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
-        let tq16 = [r(&mut k), r(&mut k)];
-        // the test reads only what every tile holds (each lane's two rows' lengths and first visible positions, the
-        // warp's rows between them): nothing of it stays live past the tile
-        k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
-        k.line(format!("setp.gt.u32 {ragged}, {tmp}, {len0};"));
-        k.line(format!("setp.gt.or.u32 {ragged}, {tmp}, {len1}, {ragged};"));
-        if let Some((low0, low1, _)) = lows {
-            k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low0}, {ragged};"));
-            k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low1}, {ragged};"));
-        }
-        k.line(format!(
-            "vote.sync.any.pred {ragged}, {ragged}, 0xffffffff;"
-        ));
-        k.line(format!("@!{ragged} bra PV_PLAIN;"));
-        if let Some(fill) = next_scores {
-            scores(&mut k, fill, &[], &s_next)?;
-        }
-        // the cold path's registers: Q fragments it does not read wait in the thread's local memory until it ends, so
-        // the plain tile's register budget is the kernel's (ptxas holds the tile under its 255 registers, no spill)
-        let stashed = afr.len().min(PV_STASHED_FRAGMENTS[usize::from(!half)]);
-        k.line(format!(".local .align 16 .b8 pv_stash[{}];", stashed * 16));
-        let stash = |k: &mut KernelBuilder, load: bool| {
-            for (i, f) in afr.iter().take(stashed).enumerate() {
-                let regs = format!("{{{},{},{},{}}}", f[0], f[1], f[2], f[3]);
-                if load {
-                    k.line(format!("ld.local.v4.b32 {regs}, [pv_stash+{}];", i * 16));
+            // a position a row's selection leaves out scores -inf: each of the lane's two rows by its own bits
+            if let Some(sel) = &selection {
+                // a folded lane's two matrix rows are one row of the pass: its one selection masks both
+                let lane_bits = if folded {
+                    emit_row_tile_bits(
+                        &mut k,
+                        sel.row0,
+                        sel.scratch,
+                        ts,
+                        sel.lane_bits[0],
+                        tile_blocks,
+                    );
+                    [sel.lane_bits[0]; 2]
                 } else {
-                    k.line(format!("st.local.v4.b32 [pv_stash+{}], {regs};", i * 16));
-                }
-            }
-        };
-        stash(&mut k, false);
-        k.line(format!("setp.ne.u32 {bad}, 0, 0;"));
-        for kk in 0..pfr.len() {
-            for ndp in 0..columns / 16 {
-                load_values(&mut k, kk, ndp);
-                for b in bfr {
-                    k.line(format!("and.b32 {e}, {b}, 0x7C007C00;"));
-                    k.line(format!("and.b32 {part}, {e}, 0xFFFF;"));
-                    k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C00, {bad};"));
-                    k.line(format!("and.b32 {part}, {e}, 0xFFFF0000;"));
-                    k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C000000, {bad};"));
-                }
+                    for (row, bits) in [sel.row0, sel.row1].into_iter().zip(sel.lane_bits) {
+                        emit_row_tile_bits(&mut k, row, sel.scratch, ts, bits, tile_blocks);
+                    }
+                    sel.lane_bits
+                };
+                emit_selection_mask(&mut k, &s, (lane_bits, t), (sel.x, sel.off));
             }
         }
-        k.line(format!("vote.sync.any.pred {any}, {bad}, 0xffffffff;"));
-        k.line(format!("@{any} bra PV_ROWS;"));
-        stash(&mut k, true);
-        plain(&mut k)?;
-        k.line("bra PV_DONE;");
-        k.label("PV_ROWS")?;
-        k.line(format!("mov.u32 {lbase}, %laneid;"));
-        k.line(format!("shr.u32 {lbase}, {lbase}, 2;"));
-        k.line(format!("sub.u32 {lbase}, {lr0}, {lbase};"));
-        k.line(format!("mov.u32 {pass}, 0;"));
-        k.label("PV_ROW")?;
-        k.line(format!("add.u32 {pass}, {pass}, {lbase};"));
-        k.line(format!("sub.u32 {tmp}, {valid}, 1;"));
-        k.line(format!("min.u32 {own}, {pass}, {tmp};"));
-        k.line(format!("add.u32 {own}, {own}, {base_row};"));
-        k.line(format!("mad.wide.u32 {at}, {own}, 4, {lens};"));
-        k.line(format!("ld.global.u32 {ln}, [{at}];"));
-        if windowed {
-            let window = k.ld_param("window")?;
-            k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
-            k.line(format!("setp.gt.and.u32 {short}, {ln}, {window}, {short};"));
-            k.line(format!("sub.u32 {tmp}, {ln}, {window};"));
-            k.line(format!("selp.b32 {lw}, {tmp}, 0, {short};"));
+        // ---- online softmax ----
+        let (tmax0, tmax1, mnew0, mnew1, alpha0, alpha1, msafe0, msafe1) = (
+            fr(&mut k),
+            fr(&mut k),
+            fr(&mut k),
+            fr(&mut k),
+            fr(&mut k),
+            fr(&mut k),
+            fr(&mut k),
+            fr(&mut k),
+        );
+        k.line(format!("mov.b32 {tmax0}, 0fFF800000;"));
+        k.line(format!("mov.b32 {tmax1}, 0fFF800000;"));
+        for c in &s {
+            k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[0]));
+            k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[1]));
+            k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[2]));
+            k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[3]));
+        }
+        for tm in [tmax0, tmax1] {
+            for offset in [1u32, 2] {
+                k.line(format!("mov.b32 {bits}, {tm};"));
+                k.line(format!(
+                    "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+                ));
+                k.line(format!("mov.b32 {other}, {other_bits};"));
+                k.line(format!("max.f32 {tm}, {tm}, {other};"));
+            }
+        }
+        let neg_inf = p(&mut k);
+        for (tmax, m, mnew, msafe, alpha) in [
+            (tmax0, m0, mnew0, msafe0, alpha0),
+            (tmax1, m1, mnew1, msafe1, alpha1),
+        ] {
+            k.line(format!("max.f32 {mnew}, {m}, {tmax};"));
+            k.line(format!("setp.eq.f32 {neg_inf}, {mnew}, 0fFF800000;"));
+            k.line(format!("selp.f32 {msafe}, 0f00000000, {mnew}, {neg_inf};"));
+            k.line(format!("sub.rn.f32 {alpha}, {m}, {msafe};"));
+            k.line(format!("ex2.approx.ftz.f32 {alpha}, {alpha};"));
+            k.line(format!("mov.b32 {m}, {mnew};"));
+        }
+        for c in &s {
+            for (i, reg) in c.iter().enumerate() {
+                let msafe = if i < 2 { msafe0 } else { msafe1 };
+                k.line(format!("sub.rn.f32 {reg}, {reg}, {msafe};"));
+                k.line(format!("ex2.approx.ftz.f32 {reg}, {reg};"));
+            }
+        }
+        k.line(format!("mul.rn.f32 {l0}, {l0}, {alpha0};"));
+        k.line(format!("mul.rn.f32 {l1}, {l1}, {alpha1};"));
+        for c in &s {
+            k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[0]));
+            k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[1]));
+            k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[2]));
+            k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[3]));
+        }
+        if half {
+            emit_half_rescale(&mut k, &o16, alpha0, alpha1);
         } else {
-            k.line(format!("mov.u32 {lw}, 0;"));
-        }
-        k.line(format!("setp.eq.u32 {sel0}, {lr0}, {pass};"));
-        k.line(format!("setp.eq.u32 {sel1}, {lr1}, {pass};"));
-        k.line(format!("sub.u32 {pass}, {pass}, {lbase};"));
-        for (kk, frag) in pfr.iter().enumerate() {
-            // the lane's two pairs of positions (`2t`, `2t + 1` and eight on), each half kept where the row sees it
-            for (past, mask) in [(0u32, mlo), (8, mhi)] {
-                k.line(format!("mad.lo.u32 {pos}, {t}, 2, {ts};"));
-                k.line(format!("add.u32 {pos}, {pos}, {};", kk as u32 * 16 + past));
-                k.line(format!("setp.ge.u32 {inside}, {pos}, {lw};"));
-                k.line(format!("setp.lt.and.u32 {inside}, {pos}, {ln}, {inside};"));
-                k.line(format!("selp.b32 {mask}, 0xFFFF, 0, {inside};"));
-                k.line(format!("add.u32 {pos}, {pos}, 1;"));
-                k.line(format!("setp.ge.u32 {inside}, {pos}, {lw};"));
-                k.line(format!("setp.lt.and.u32 {inside}, {pos}, {ln}, {inside};"));
-                k.line(format!("selp.b32 {part}, 0xFFFF0000, 0, {inside};"));
-                k.line(format!("or.b32 {mask}, {mask}, {part};"));
+            // at heads of 512 a warp whose rows' maxima all stood still (every factor exactly one) leaves its outputs as they
+            // stand: a product by one is the value itself, so no bit moves (a NaN output keeps the payload the products gave
+            // it, as the device's own NaN does on NVIDIA)
+            let still = if wide_head {
+                let (one0, one1) = (p(&mut k), p(&mut k));
+                k.line(format!("setp.eq.f32 {one0}, {alpha0}, 0f3F800000;"));
+                k.line(format!("setp.eq.f32 {one1}, {alpha1}, 0f3F800000;"));
+                k.line(format!("and.pred {one0}, {one0}, {one1};"));
+                k.line(format!("vote.sync.all.pred {one0}, {one0}, 0xffffffff;"));
+                k.line(format!("@{one0} bra RESCALED{tag};"));
+                true
+            } else {
+                false
+            };
+            for c in &o {
+                k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[0], c[0]));
+                k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[1], c[1]));
+                k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[2], c[2]));
+                k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[3], c[3]));
             }
-            for ndp in 0..columns / 16 {
-                load_values(&mut k, kk, ndp);
-                for (b, mask) in bfr.iter().zip([mlo, mhi, mlo, mhi]) {
-                    k.line(format!("and.b32 {b}, {b}, {mask};"));
+            if still {
+                k.label(&format!("RESCALED{tag}"))?;
+            }
+        }
+        // ---- P as half A fragments ----
+        for (kk, frag) in pfr.iter().enumerate() {
+            let (lo, hi) = (&s[2 * kk], &s[2 * kk + 1]);
+            k.line(format!(
+                "cvt.rn.f16x2.f32 {}, {}, {};",
+                frag[0], lo[1], lo[0]
+            ));
+            k.line(format!(
+                "cvt.rn.f16x2.f32 {}, {}, {};",
+                frag[1], lo[3], lo[2]
+            ));
+            k.line(format!(
+                "cvt.rn.f16x2.f32 {}, {}, {};",
+                frag[2], hi[1], hi[0]
+            ));
+            k.line(format!(
+                "cvt.rn.f16x2.f32 {}, {}, {};",
+                frag[3], hi[3], hi[2]
+            ));
+        }
+        if !e4m3 && !ring && !codes {
+            // the tile's values are in (the next keys may still be on their way)
+            k.line("cp.async.wait_group 1;");
+            k.line("bar.sync 0;");
+        }
+        // under `f32` accumulators the next tile's scores are formed beside this tile's value products: the two share no
+        // register, so their products interleave. They are emitted in each road of the products below, so the plain tile's
+        // scores and products stay one block (a branch between them would part them)
+        let next_scores = ring_regs
+            .filter(|_| pipelined && !half)
+            .map(|(_, fill, ..)| fill);
+        // ---- O += P V ----
+        {
+            // the ring's value tile follows the key tile of the stage read: its distance rides on each load's offset
+            let (values_at, values_past) =
+                ring_regs.map_or((vbase, 0), |(read, ..)| (read, tile_bytes));
+            let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+            k.line(format!("shr.u32 {m}, {lane}, 3;"));
+            k.line(format!("and.b32 {rr}, {lane}, 7;"));
+            k.line(format!("and.b32 {tmp}, {m}, 1;"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, 8, {rr};"));
+            k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {values_at};"));
+            k.line(format!("shr.u32 {m}, {m}, 1;"));
+            if let Some(h) = half_of {
+                // the warp's half of the value columns: its 16-byte pieces past the swizzle's reach
+                k.line(format!("mad.lo.u32 {base}, {h}, {}, {base};", columns * 2));
+            }
+            let vcol: Vec<Reg> = (0..columns / 16).map(|_| r(&mut k)).collect();
+            for (ndp, col) in vcol.iter().enumerate() {
+                k.line(format!("add.u32 {tmp}, {m}, {};", 2 * ndp));
+                if swizzled {
+                    k.line(format!("xor.b32 {tmp}, {tmp}, {rr};"));
                 }
-                for (f, b) in [
-                    (2 * ndp as usize, [bfr[0], bfr[1]]),
-                    (2 * ndp as usize + 1, [bfr[2], bfr[3]]),
-                ] {
-                    if half {
-                        k.line(format!("mov.b32 {}, {};", tq16[0], o16[f][0]));
-                        k.line(format!("mov.b32 {}, {};", tq16[1], o16[f][1]));
-                        emit_mma_half(&mut k, tq16, *frag, b);
-                        for (i, sel) in [sel0, sel1].into_iter().enumerate() {
-                            k.line(format!(
-                                "selp.b32 {}, {}, {}, {sel};",
-                                o16[f][i], tq16[i], o16[f][i]
-                            ));
-                        }
-                    } else {
-                        k.mma_f16_m16n8k16_to(tq, *frag, b, o[f])?;
-                        for (i, (dst, src)) in o[f].iter().zip(tq).enumerate() {
-                            let sel = if i < 2 { sel0 } else { sel1 };
-                            k.line(format!("selp.f32 {dst}, {src}, {dst}, {sel};"));
+                k.line(format!("mad.lo.u32 {col}, {tmp}, 16, {base};"));
+            }
+            let load_values = |k: &mut KernelBuilder, kk: usize, ndp: u32| {
+                let off = kk as u32 * 16 * pitch + values_past;
+                k.line(format!("add.u32 {vaddr}, {}, {off};", vcol[ndp as usize]));
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{},{},{},{}}}, [{vaddr}];",
+                    bfr[0], bfr[1], bfr[2], bfr[3]
+                ));
+            };
+            // the tile's product: every row of the mma tile reads the tile's values as they are
+            let plain = |k: &mut KernelBuilder| -> Result<(), EmitError> {
+                for (kk, frag) in pfr.iter().enumerate() {
+                    for ndp in 0..columns / 16 {
+                        load_values(k, kk, ndp);
+                        if half {
+                            emit_mma_half(k, o16[2 * ndp as usize], *frag, [bfr[0], bfr[1]]);
+                            emit_mma_half(k, o16[2 * ndp as usize + 1], *frag, [bfr[2], bfr[3]]);
+                        } else {
+                            k.mma_f16_m16n8k16_to(
+                                o[2 * ndp as usize],
+                                *frag,
+                                [bfr[0], bfr[1]],
+                                o[2 * ndp as usize],
+                            )?;
+                            k.mma_f16_m16n8k16_to(
+                                o[2 * ndp as usize + 1],
+                                *frag,
+                                [bfr[2], bfr[3]],
+                                o[2 * ndp as usize + 1],
+                            )?;
                         }
                     }
                 }
+                Ok(())
+            };
+            // **a row never multiplies a value it leaves out** (a zero weight times a value that is not a number is not a
+            // number): a tile holding a position some row of the warp leaves out (past the warp's first row's length, or
+            // below its last row's first visible position) whose values the warp reads hold one that is not finite takes
+            // one product a row of the warp, each over the values that row's own block holds (a position it leaves out
+            // zero, as a block of that row alone zero-fills it) and kept only in that row's accumulators; a row that sees no
+            // position of the tile adds zero products, so its accumulators are what they were. Every other tile is the one
+            // product.
+            if guarded {
+                let lbase = r(&mut k);
+                let (ragged, bad, any, inside, more_rows, short, sel0, sel1) = (
+                    p(&mut k),
+                    p(&mut k),
+                    p(&mut k),
+                    p(&mut k),
+                    p(&mut k),
+                    p(&mut k),
+                    p(&mut k),
+                    p(&mut k),
+                );
+                let (e, part, pass, own, ln, lw, pos, mlo, mhi) = (
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                    r(&mut k),
+                );
+                let at = rd(&mut k);
+                let tq = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
+                let tq16 = [r(&mut k), r(&mut k)];
+                // the test reads only what every tile holds (each lane's two rows' lengths and first visible positions, the
+                // warp's rows between them): nothing of it stays live past the tile
+                k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
+                k.line(format!("setp.gt.u32 {ragged}, {tmp}, {len0};"));
+                k.line(format!("setp.gt.or.u32 {ragged}, {tmp}, {len1}, {ragged};"));
+                if let Some((low0, low1, _)) = lows {
+                    k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low0}, {ragged};"));
+                    k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low1}, {ragged};"));
+                }
+                k.line(format!(
+                    "vote.sync.any.pred {ragged}, {ragged}, 0xffffffff;"
+                ));
+                k.line(format!("@!{ragged} bra PV_PLAIN;"));
+                if let Some(fill) = next_scores {
+                    scores(&mut k, fill, &[], &s_next)?;
+                }
+                // the cold path's registers: Q fragments it does not read wait in the thread's local memory until it ends, so
+                // the plain tile's register budget is the kernel's (ptxas holds the tile under its 255 registers, no spill)
+                let stashed = afr.len().min(PV_STASHED_FRAGMENTS[usize::from(!half)]);
+                k.line(format!(".local .align 16 .b8 pv_stash[{}];", stashed * 16));
+                let stash = |k: &mut KernelBuilder, load: bool| {
+                    for (i, f) in afr.iter().take(stashed).enumerate() {
+                        let regs = format!("{{{},{},{},{}}}", f[0], f[1], f[2], f[3]);
+                        if load {
+                            k.line(format!("ld.local.v4.b32 {regs}, [pv_stash+{}];", i * 16));
+                        } else {
+                            k.line(format!("st.local.v4.b32 [pv_stash+{}], {regs};", i * 16));
+                        }
+                    }
+                };
+                stash(&mut k, false);
+                k.line(format!("setp.ne.u32 {bad}, 0, 0;"));
+                for kk in 0..pfr.len() {
+                    for ndp in 0..columns / 16 {
+                        load_values(&mut k, kk, ndp);
+                        for b in bfr {
+                            k.line(format!("and.b32 {e}, {b}, 0x7C007C00;"));
+                            k.line(format!("and.b32 {part}, {e}, 0xFFFF;"));
+                            k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C00, {bad};"));
+                            k.line(format!("and.b32 {part}, {e}, 0xFFFF0000;"));
+                            k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C000000, {bad};"));
+                        }
+                    }
+                }
+                k.line(format!("vote.sync.any.pred {any}, {bad}, 0xffffffff;"));
+                k.line(format!("@{any} bra PV_ROWS;"));
+                stash(&mut k, true);
+                plain(&mut k)?;
+                k.line("bra PV_DONE;");
+                k.label("PV_ROWS")?;
+                k.line(format!("mov.u32 {lbase}, %laneid;"));
+                k.line(format!("shr.u32 {lbase}, {lbase}, 2;"));
+                k.line(format!("sub.u32 {lbase}, {lr0}, {lbase};"));
+                k.line(format!("mov.u32 {pass}, 0;"));
+                k.label("PV_ROW")?;
+                k.line(format!("add.u32 {pass}, {pass}, {lbase};"));
+                k.line(format!("sub.u32 {tmp}, {valid}, 1;"));
+                k.line(format!("min.u32 {own}, {pass}, {tmp};"));
+                k.line(format!("add.u32 {own}, {own}, {base_row};"));
+                k.line(format!("mad.wide.u32 {at}, {own}, 4, {lens};"));
+                k.line(format!("ld.global.u32 {ln}, [{at}];"));
+                if windowed {
+                    let window = k.ld_param("window")?;
+                    k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
+                    k.line(format!("setp.gt.and.u32 {short}, {ln}, {window}, {short};"));
+                    k.line(format!("sub.u32 {tmp}, {ln}, {window};"));
+                    k.line(format!("selp.b32 {lw}, {tmp}, 0, {short};"));
+                    if let Some(slice) = slice {
+                        emit_slice_positions(&mut k, ln, slice);
+                        emit_slice_positions(&mut k, lw, slice);
+                    }
+                } else {
+                    k.line(format!("mov.u32 {lw}, 0;"));
+                }
+                k.line(format!("setp.eq.u32 {sel0}, {lr0}, {pass};"));
+                k.line(format!("setp.eq.u32 {sel1}, {lr1}, {pass};"));
+                k.line(format!("sub.u32 {pass}, {pass}, {lbase};"));
+                for (kk, frag) in pfr.iter().enumerate() {
+                    // the lane's two pairs of positions (`2t`, `2t + 1` and eight on), each half kept where the row sees it
+                    for (past, mask) in [(0u32, mlo), (8, mhi)] {
+                        k.line(format!("mad.lo.u32 {pos}, {t}, 2, {ts};"));
+                        k.line(format!("add.u32 {pos}, {pos}, {};", kk as u32 * 16 + past));
+                        k.line(format!("setp.ge.u32 {inside}, {pos}, {lw};"));
+                        k.line(format!("setp.lt.and.u32 {inside}, {pos}, {ln}, {inside};"));
+                        k.line(format!("selp.b32 {mask}, 0xFFFF, 0, {inside};"));
+                        k.line(format!("add.u32 {pos}, {pos}, 1;"));
+                        k.line(format!("setp.ge.u32 {inside}, {pos}, {lw};"));
+                        k.line(format!("setp.lt.and.u32 {inside}, {pos}, {ln}, {inside};"));
+                        k.line(format!("selp.b32 {part}, 0xFFFF0000, 0, {inside};"));
+                        k.line(format!("or.b32 {mask}, {mask}, {part};"));
+                    }
+                    for ndp in 0..columns / 16 {
+                        load_values(&mut k, kk, ndp);
+                        for (b, mask) in bfr.iter().zip([mlo, mhi, mlo, mhi]) {
+                            k.line(format!("and.b32 {b}, {b}, {mask};"));
+                        }
+                        for (f, b) in [
+                            (2 * ndp as usize, [bfr[0], bfr[1]]),
+                            (2 * ndp as usize + 1, [bfr[2], bfr[3]]),
+                        ] {
+                            if half {
+                                k.line(format!("mov.b32 {}, {};", tq16[0], o16[f][0]));
+                                k.line(format!("mov.b32 {}, {};", tq16[1], o16[f][1]));
+                                emit_mma_half(&mut k, tq16, *frag, b);
+                                for (i, sel) in [sel0, sel1].into_iter().enumerate() {
+                                    k.line(format!(
+                                        "selp.b32 {}, {}, {}, {sel};",
+                                        o16[f][i], tq16[i], o16[f][i]
+                                    ));
+                                }
+                            } else {
+                                k.mma_f16_m16n8k16_to(tq, *frag, b, o[f])?;
+                                for (i, (dst, src)) in o[f].iter().zip(tq).enumerate() {
+                                    let sel = if i < 2 { sel0 } else { sel1 };
+                                    k.line(format!("selp.f32 {dst}, {src}, {dst}, {sel};"));
+                                }
+                            }
+                        }
+                    }
+                }
+                k.line(format!("add.u32 {pass}, {pass}, 1;"));
+                k.line(format!(
+                    "setp.lt.u32 {more_rows}, {pass}, {};",
+                    if folded { 8 } else { 16 }
+                ));
+                k.line(format!("@{more_rows} bra PV_ROW;"));
+                stash(&mut k, true);
+                k.line("bra PV_DONE;");
+                k.label("PV_PLAIN")?;
+                if let Some(fill) = next_scores {
+                    scores(&mut k, fill, &[], &s_next)?;
+                }
+                plain(&mut k)?;
+                k.label("PV_DONE")?;
+            } else {
+                // a tile inside every row of the block: the one product, no guard
+                if let Some(fill) = next_scores {
+                    scores(&mut k, fill, &[], &s_next)?;
+                }
+                plain(&mut k)?;
             }
         }
-        k.line(format!("add.u32 {pass}, {pass}, 1;"));
-        k.line(format!(
-            "setp.lt.u32 {more_rows}, {pass}, {};",
-            if folded { 8 } else { 16 }
-        ));
-        k.line(format!("@{more_rows} bra PV_ROW;"));
-        stash(&mut k, true);
-        k.line("bra PV_DONE;");
-        k.label("PV_PLAIN")?;
-        if let Some(fill) = next_scores {
-            scores(&mut k, fill, &[], &s_next)?;
+        if let Some((read, fill, ..)) = ring_regs {
+            // the stage filled becomes the one read; the next tile's meeting guards the one read before it is filled
+            k.line(format!("mov.u32 {tmp}, {read};"));
+            k.line(format!("mov.u32 {read}, {fill};"));
+            k.line(format!("mov.u32 {fill}, {tmp};"));
+        } else {
+            k.line("bar.sync 0;");
         }
-        plain(&mut k)?;
-        k.label("PV_DONE")?;
-    }
-    if let Some((read, fill, ..)) = ring_regs {
-        // the stage filled becomes the one read; the next tile's meeting guards the one read before it is filled
-        k.line(format!("mov.u32 {tmp}, {read};"));
-        k.line(format!("mov.u32 {read}, {fill};"));
-        k.line(format!("mov.u32 {fill}, {tmp};"));
-    } else {
-        k.line("bar.sync 0;");
-    }
-    if hoisted {
-        for (c, n) in cur.iter().zip(&nxt) {
-            k.line(format!("mov.b32 {c}, {n};"));
-        }
-    }
-    if pipelined {
-        // the next tile's scores and the block of the tile after the next move up
-        for (c, n) in s16.iter().zip(&s16n) {
-            k.line(format!("mov.b32 {}, {};", c[0], n[0]));
-            k.line(format!("mov.b32 {}, {};", c[1], n[1]));
-        }
-        for (c, n) in s.iter().zip(&s_next) {
-            for (c, n) in c.iter().zip(n) {
+        if hoisted {
+            for (c, n) in cur.iter().zip(&nxt) {
                 k.line(format!("mov.b32 {c}, {n};"));
             }
         }
-        for (n, f) in nxt.iter().zip(&far) {
-            k.line(format!("mov.b32 {n}, {f};"));
+        if pipelined {
+            // the next tile's scores and the block of the tile after the next move up
+            for (c, n) in s16.iter().zip(&s16n) {
+                k.line(format!("mov.b32 {}, {};", c[0], n[0]));
+                k.line(format!("mov.b32 {}, {};", c[1], n[1]));
+            }
+            for (c, n) in s.iter().zip(&s_next) {
+                for (c, n) in c.iter().zip(n) {
+                    k.line(format!("mov.b32 {c}, {n};"));
+                }
+            }
+            for (n, f) in nxt.iter().zip(&far) {
+                k.line(format!("mov.b32 {n}, {f};"));
+            }
+        }
+        if let Some(sel) = &selection {
+            // the next tile a row attends a position of, whose keys are on their way
+            k.line(format!("mov.u32 {ts}, {next_ts};"));
+            k.line(format!("mov.b32 {}, {};", sel.cur, sel.next));
+        } else {
+            k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+        }
+        if guarded {
+            k.line("bra TILES;");
+        } else {
+            // the next tile is inner where it starts before the split's end and ends within the block's first row (it
+            // starts past the last row's first visible position, as this one did)
+            k.line(format!("setp.lt.u32 {inner}, {ts}, {end};"));
+            k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
+            k.line(format!(
+                "setp.le.and.u32 {inner}, {tmp}, {inner_len}, {inner};"
+            ));
+            k.line(format!("@{inner} bra TILES_INNER;"));
+            k.line("bra TILES;");
         }
     }
-    if let Some(sel) = &selection {
-        // the next tile a row attends a position of, whose keys are on their way
-        k.line(format!("mov.u32 {ts}, {next_ts};"));
-        k.line(format!("mov.b32 {}, {};", sel.cur, sel.next));
-    } else {
-        k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
-    }
-    k.line("bra TILES;");
 
     // ---- the split's sums over the quad, stored with its maximum and output for the rows the tile holds ----
     k.label("FINISH")?;
@@ -3257,6 +3481,9 @@ pub fn paged_flash_combine_gated_f32(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CombineOutput {
     Plain,
+    /// A slice's record of every head, the card's own heads to `out` and the others to `peer`
+    /// ([`paged_flash_combine_records_f32`]).
+    Records,
     Gated,
     Quantised,
     Blocks(ActivationBlocks),
@@ -3283,7 +3510,10 @@ fn combine_kernel(
     }
     // heads of 512 take the plain combine, with a window or without
     let wide_plain = head_dim == PAGED_FLASH_WIDE_HEAD
-        && matches!(output, CombineOutput::Plain | CombineOutput::Blocks(_));
+        && matches!(
+            output,
+            CombineOutput::Plain | CombineOutput::Blocks(_) | CombineOutput::Records
+        );
     if !paged_flash_supports(head_dim) && !wide_plain {
         return Err(EmitError::BadOperand(
             "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144, or 512 for the plain combine",
@@ -3291,7 +3521,14 @@ fn combine_kernel(
     }
     let d = head_dim;
     let rec = record.suffix();
+    let records_out = output == CombineOutput::Records;
+    if records_out && !windowed {
+        return Err(EmitError::BadOperand(
+            "a slice's records are combined by the windowed build",
+        ));
+    }
     let name = match output {
+        CombineOutput::Records => format!("paged_flash_combine_records_f32_d{d}{rec}_win_slc"),
         CombineOutput::Gated => format!("paged_flash_combine_gated_f32_d{d}{rec}"),
         CombineOutput::Quantised => format!("paged_flash_combine_quantize_f32_d{d}{rec}"),
         CombineOutput::Blocks(blocks) => format!(
@@ -3316,6 +3553,8 @@ fn combine_kernel(
         &["partial", "lens", "xq", "xd", "xa"]
     } else if blocks.is_some() {
         &["partial", "lens", "x_codes", "x_blocks"]
+    } else if records_out {
+        &["partial", "lens", "out", "peer"]
     } else {
         &["partial", "lens", "out"]
     };
@@ -3338,6 +3577,11 @@ fn combine_kernel(
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("first_split", ArgKind::U32)?;
+    }
+    if records_out {
+        k.param("own_first", ArgKind::U32)?;
+        k.param("own_heads", ArgKind::U32)?;
+        slice_params(&mut k)?;
     }
     let (partial, lens) = (k.ld_param("partial")?, k.ld_param("lens")?);
     let out = if quantised || blocks.is_some() {
@@ -3415,6 +3659,21 @@ fn combine_kernel(
     k.line(format!("mov.u32 {row}, %ctaid.y;"));
     k.line(format!("mad.wide.u32 {a}, {row}, 4, {lens};"));
     k.line(format!("ld.global.u32 {len}, [{a}];"));
+    // a slice's records: the row's true length kept for its window, its length counted in the card's rows
+    let slice = if records_out {
+        Some(slice_count(&mut k)?)
+    } else {
+        None
+    };
+    let window_len = match slice {
+        Some(slice) => {
+            let true_len = r(&mut k);
+            k.line(format!("mov.u32 {true_len}, {len};"));
+            emit_slice_positions(&mut k, len, slice);
+            true_len
+        }
+        None => len,
+    };
     let split = emit_effective_split(&mut k, len, split, splits, "EFFECTIVE")?;
     k.line(format!("add.u32 {n}, {len}, {split};"));
     k.line(format!("sub.u32 {n}, {n}, 1;"));
@@ -3427,10 +3686,13 @@ fn combine_kernel(
         let held_from = k.ld_param("first_split")?;
         k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
         k.line(format!(
-            "setp.gt.and.u32 {short}, {len}, {window}, {short};"
+            "setp.gt.and.u32 {short}, {window_len}, {window}, {short};"
         ));
-        k.line(format!("sub.u32 {first}, {len}, {window};"));
+        k.line(format!("sub.u32 {first}, {window_len}, {window};"));
         k.line(format!("selp.b32 {first}, {first}, 0, {short};"));
+        if let Some(slice) = slice {
+            emit_slice_positions(&mut k, first, slice);
+        }
         k.line(format!("div.u32 {first}, {first}, {split};"));
         // (at most `n`: a row whose records all lie below `first_split` folds none)
         k.line(format!("max.u32 {first}, {first}, {held_from};"));
@@ -3545,6 +3807,47 @@ fn combine_kernel(
     k.line(format!("add.u32 {z}, {z}, 1;"));
     k.line("bra SUM;");
     k.label("STORE")?;
+    if records_out {
+        // the record of (row, head): the card's own heads' to `out`, every other head's to `peer`, each array's heads in
+        // order; the maximum, the total and two zero words by the first thread, an output a thread
+        let (peer, own_first, own_heads) = (
+            k.ld_param("peer")?,
+            k.ld_param("own_first")?,
+            k.ld_param("own_heads")?,
+        );
+        let out = out.ok_or(EmitError::BadOperand("a slice's records have no array"))?;
+        let (own, first_thread) = (p(&mut k), p(&mut k));
+        let (slot, count, at) = (r(&mut k), r(&mut k), rd(&mut k));
+        let (base_out, zero) = (rd(&mut k), fr(&mut k));
+        k.line(format!("sub.u32 {slot}, {head}, {own_first};"));
+        k.line(format!("setp.ge.u32 {own}, {head}, {own_first};"));
+        k.line(format!(
+            "setp.lt.and.u32 {own}, {slot}, {own_heads}, {own};"
+        ));
+        // another head's slot among the others: below the card's heads its own index, past them less the card's heads
+        k.line(format!("setp.lt.u32 {first_thread}, {head}, {own_first};"));
+        k.line(format!("sub.u32 {tmp}, {head}, {own_heads};"));
+        k.line(format!("selp.b32 {tmp}, {head}, {tmp}, {first_thread};"));
+        k.line(format!("selp.b32 {slot}, {slot}, {tmp}, {own};"));
+        k.line(format!("sub.u32 {count}, {q_heads}, {own_heads};"));
+        k.line(format!("selp.b32 {count}, {own_heads}, {count}, {own};"));
+        k.line(format!("selp.b64 {base_out}, {out}, {peer}, {own};"));
+        k.line(format!("mad.lo.u32 {slot}, {row}, {count}, {slot};"));
+        k.line(format!(
+            "mul.lo.u32 {slot}, {slot}, {};",
+            record_floats(d, RecordColumns::F32)
+        ));
+        k.line(format!("mad.wide.u32 {at}, {slot}, 4, {base_out};"));
+        k.line(format!("mad.wide.u32 {a}, {j}, 4, {at};"));
+        k.line(format!("st.global.f32 [{a}+16], {num};"));
+        k.line(format!("setp.eq.u32 {first_thread}, {j}, 0;"));
+        k.line(format!("mov.b32 {zero}, 0f00000000;"));
+        k.line(format!(
+            "@{first_thread} st.global.v4.f32 [{at}], {{{big}, {den}, {zero}, {zero}}};"
+        ));
+        k.line("ret;");
+        return k.finish();
+    }
     k.line(format!("rcp.rn.f32 {inv}, {den};"));
     k.line(format!("mul.rn.f32 {num}, {num}, {inv};"));
     k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {head};"));
@@ -3590,9 +3893,298 @@ fn combine_kernel(
     k.finish()
 }
 
+/// **A slice form's two words** (ADR-0049 amendment of 2026-12-12, a layer cut in sequence slices): `slice_first`,
+/// sixteen times the card's slice, and `slice_shift`, `log2(16 · slices)`, the last parameters of a slice form.
+#[derive(Clone, Copy)]
+pub(super) struct SliceCount {
+    first: Reg,
+    shift: Reg,
+}
+
+/// Declares a slice form's two parameters ([`SliceCount`]), after every other parameter of the kernel.
+pub(super) fn slice_params(k: &mut KernelBuilder) -> Result<(), EmitError> {
+    k.param("slice_first", ArgKind::U32)?;
+    k.param("slice_shift", ArgKind::U32)?;
+    Ok(())
+}
+
+/// Loads a slice form's two words ([`slice_params`]).
+pub(super) fn slice_count(k: &mut KernelBuilder) -> Result<SliceCount, EmitError> {
+    Ok(SliceCount {
+        first: k.ld_param("slice_first")?,
+        shift: k.ld_param("slice_shift")?,
+    })
+}
+
+/// **Emits `x` replaced by the positions below it that the card's slice holds** (`partition::slice_positions`): the
+/// slice's sixteen rows of every whole table block of `16 · slices` positions below `x`, and of the block `x` stands in
+/// the rows of the slice's own sixteen below it. A slice's rows are a prefix of its compact pool in position order, so a
+/// row that sees the positions below `x` sees exactly the card's compact rows below the answer: a slice form counts
+/// every length, window start and split in them.
+pub(super) fn emit_slice_positions(k: &mut KernelBuilder, x: Reg, slice: SliceCount) {
+    let (hi, lo) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+    k.line(format!("shr.u32 {hi}, {x}, {};", slice.shift));
+    k.line(format!("shl.b32 {lo}, {hi}, {};", slice.shift));
+    k.line(format!("sub.u32 {lo}, {x}, {lo};"));
+    k.line(format!("sub.s32 {lo}, {lo}, {};", slice.first));
+    k.line(format!("max.s32 {lo}, {lo}, 0;"));
+    k.line(format!("min.s32 {lo}, {lo}, 16;"));
+    k.line(format!("shl.b32 {hi}, {hi}, 4;"));
+    k.line(format!("add.u32 {x}, {hi}, {lo};"));
+}
+
+/// **A slice form's two words for card `slice` of `slices`** ([`SliceCount`]): `16 · slice` and `log2(16 · slices)`;
+/// `None` unless `slices` is a power of two past one and `slice` lies below it.
+#[must_use]
+pub const fn slice_words(slice: u32, slices: u32) -> Option<(u32, u32)> {
+    if slices < 2 || !slices.is_power_of_two() || slice >= slices {
+        None
+    } else {
+        Some((16 * slice, 4 + slices.trailing_zeros()))
+    }
+}
+
+/// Builds `paged_flash_split_f16_d{head_dim}{_acc16}_win_slc`: [`paged_flash_prompt_split_windowed_f16`] on a card of a
+/// layer cut in sequence slices (ADR-0049 amendment of 2026-12-12). Its parameters are that kernel's, then
+/// `slice_first` and `slice_shift` ([`slice_words`]). The card's pool holds its slice's rows compactly (table entry `i`
+/// its sixteen rows of table block `i`), so every row's length and first visible position is read as its true one and
+/// counted in the card's rows ([`emit_slice_positions`]); the tiles, splits and records are the plain kernel's over those
+/// counts, and a row whose slice holds no position it sees writes no record.
+///
+/// # Errors
+/// As [`paged_flash_prompt_split_windowed_f16`].
+pub fn paged_flash_prompt_split_windowed_sliced_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split_built(
+        target,
+        head_dim,
+        (false, false),
+        accumulate,
+        (true, true),
+        RecordColumns::of(accumulate),
+        None,
+    )
+}
+
+/// Builds `paged_flash_combine_records_f32_d{head_dim}{rec}_win_slc`: [`paged_flash_combine_windowed_f32`] on a card of a
+/// layer cut in sequence slices, whose fold of a (row, head)'s splits is not normalized but left as one record of the
+/// card's slice: the largest maximum `M`, the sum of the weighed totals and two zero words, then the `f32` sum of the
+/// weighed outputs, [`split_record_floats`] of `f32` columns (the splits' order and instructions the plain combine's). A
+/// head of the card's own (`own_first..own_first + own_heads`) is written to `out` (`[row][own_heads][record]`), any
+/// other to `peer` (`[row][q_heads - own_heads][record]`, the heads in order). Its parameters are the windowed combine's
+/// with `peer` after `out`, then `own_first`, `own_heads`, `slice_first` and `slice_shift`; the rows' lengths are read
+/// as their true ones and counted in the card's rows. A row whose slice holds no position it sees leaves `M = -inf`, a
+/// total and outputs of zero, a record that weighs nothing in [`paged_flash_fold_slices_f32`].
+///
+/// # Errors
+/// As [`paged_flash_combine_windowed_f32`].
+pub fn paged_flash_combine_records_f32(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    combine_kernel(
+        target,
+        head_dim,
+        CombineOutput::Records,
+        true,
+        RecordColumns::of(accumulate),
+    )
+}
+
+/// **The words of a slice record** ([`paged_flash_combine_records_f32`]): its maximum, total, two zero words and
+/// `head_dim` `f32` outputs.
+#[must_use]
+pub const fn slice_record_floats(head_dim: u32) -> u32 {
+    record_floats(head_dim, RecordColumns::F32)
+}
+
+/// Builds `paged_flash_fold_slices_f32_d{head_dim}`: the one combine of a (row, head)'s two slice records, slice 0's
+/// then slice 1's (ADR-0049 amendment of 2026-12-12, `partition::combine_slice_records` with the factor one, the maxima
+/// in the base-2 domain): the largest maximum `M`, clamped to the largest finite negative; then in slice order its weight
+/// `w = 2^(m − M)`, `total = fma(w, t, total)` and each output `o = fma(w, o_s, o)`; one reciprocal of the total and a
+/// multiply. A row's bits are a function of its two records alone. Parameters `first`, `second`, `out` (pointers),
+/// `first_pitch` and `second_pitch` (the words of a row of each record array), `heads`; record `(row, head)` of an array
+/// lies at word `row · pitch + head · words`; `out` is `f32` `[row][heads · head_dim]`. Launch
+/// [`paged_flash_combine_launch_config`] over `heads`.
+///
+/// # Errors
+/// A builder error.
+pub fn paged_flash_fold_slices_f32(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
+    let d = head_dim;
+    let words = slice_record_floats(d);
+    let mut k = KernelBuilder::new(target, &format!("paged_flash_fold_slices_f32_d{d}"))?;
+    k.exact_block([d, 1, 1])?;
+    for name in ["first", "second", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["first_pitch", "second_pitch", "heads"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (first, second, out) = (
+        k.ld_param("first")?,
+        k.ld_param("second")?,
+        k.ld_param("out")?,
+    );
+    let (first_pitch, second_pitch, heads) = (
+        k.ld_param("first_pitch")?,
+        k.ld_param("second_pitch")?,
+        k.ld_param("heads")?,
+    );
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let (j, head, row, tmp) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let a = rd(&mut k);
+    k.line(format!("mov.u32 {j}, %tid.x;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    let mut loaded = Vec::new();
+    for (base, pitch) in [(first, first_pitch), (second, second_pitch)] {
+        let (m, t, o, at) = (fr(&mut k), fr(&mut k), fr(&mut k), rd(&mut k));
+        k.line(format!("mul.lo.u32 {tmp}, {head}, {words};"));
+        k.line(format!("mad.lo.u32 {tmp}, {row}, {pitch}, {tmp};"));
+        k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {base};"));
+        k.line(format!("ld.global.v2.f32 {{{m},{t}}}, [{at}];"));
+        k.line(format!("mad.wide.u32 {a}, {j}, 4, {at};"));
+        k.line(format!("ld.global.f32 {o}, [{a}+16];"));
+        loaded.push((m, t, o));
+    }
+    let (big, w, total, sum, inv) = (fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k));
+    k.line(format!("max.f32 {big}, {}, {};", loaded[0].0, loaded[1].0));
+    k.line(format!("max.f32 {big}, {big}, 0fFF7FFFFF;"));
+    k.line(format!("mov.b32 {total}, 0f00000000;"));
+    k.line(format!("mov.b32 {sum}, 0f00000000;"));
+    for (m, t, o) in &loaded {
+        k.line(format!("sub.rn.f32 {w}, {m}, {big};"));
+        k.line(format!("ex2.approx.ftz.f32 {w}, {w};"));
+        k.line(format!("fma.rn.f32 {total}, {w}, {t}, {total};"));
+        k.line(format!("fma.rn.f32 {sum}, {w}, {o}, {sum};"));
+    }
+    k.line(format!("rcp.rn.f32 {inv}, {total};"));
+    k.line(format!("mul.rn.f32 {sum}, {inv}, {sum};"));
+    k.line(format!("mad.lo.u32 {tmp}, {row}, {heads}, {head};"));
+    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {d}, {j};"));
+    k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {out};"));
+    k.line(format!("st.global.f32 [{a}], {sum};"));
+    k.line("ret;");
+    k.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Every slice form builds for Gemma 4's heads** (256 and 512, both accumulations, on sm_86 and sm_121a): the sliced
+    /// prompt and decode attention, the records combine and the fold. **Mutation.** Leave the records combine out of the
+    /// wide plain combine's admission: the 512-wide build is refused.
+    #[test]
+    fn every_slice_form_builds_for_gemma4s_heads() {
+        for target in [Target::Sm86, Target::Sm121a] {
+            for head in [256, 512] {
+                for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                    paged_flash_prompt_split_windowed_sliced_f16(target, head, accumulate)
+                        .expect("the sliced prompt form");
+                    super::super::paged_flash_decode::paged_flash_decode_split_windowed_sliced_f16(
+                        target, head, accumulate,
+                    )
+                    .expect("the sliced decode form");
+                    paged_flash_combine_records_f32(target, head, accumulate)
+                        .expect("the records combine");
+                }
+                paged_flash_fold_slices_f32(target, head).expect("the fold");
+            }
+        }
+    }
+
+    /// **The slice forms' arithmetic is the shared map** (ADR-0049 amendment of 2026-12-12): for each card of two and four
+    /// slices, over every count of a few table blocks, the words of [`slice_words`] run through the instructions of
+    /// [`emit_slice_positions`] (a length's count) and of the sliced head preparation (whether a position is the card's
+    /// and its compact row) answer `partition::slice_positions`, `slice_owns` and `slice_compact_row`. **Mutation.** Clamp
+    /// at 15 in the count: a length that ends a slice's block counts one row short.
+    #[test]
+    fn the_slice_words_count_the_shared_rows() {
+        use tenta_tensor_parallel::partition::{slice_compact_row, slice_owns, slice_positions};
+        assert_eq!(slice_words(0, 1), None);
+        assert_eq!(slice_words(2, 2), None);
+        assert_eq!(slice_words(0, 3), None);
+        for slices in [2_u32, 4] {
+            for slice in 0..slices {
+                let (first, shift) = slice_words(slice, slices).expect("the words");
+                for x in 0..16 * slices * 6 + 9 {
+                    // emit_slice_positions
+                    let hi = x >> shift;
+                    let lo = (x - (hi << shift)) as i32 - first as i32;
+                    let count = (hi << 4) + lo.clamp(0, 16) as u32;
+                    let (at, c, s) = (x as usize, slice as usize, slices as usize);
+                    assert_eq!(
+                        count as usize,
+                        slice_positions(at, c, s),
+                        "{x} of {slice}/{slices}"
+                    );
+                    // the sliced head preparation
+                    let low = (x & ((1 << shift) - 1)).wrapping_sub(first);
+                    assert_eq!(low < 16, slice_owns(at, c, s), "{x} of {slice}/{slices}");
+                    let row = ((x >> shift) << 4) | (x & 15);
+                    assert_eq!(row as usize, slice_compact_row(at, s));
+                }
+            }
+        }
+    }
+
+    /// **The fold of two slice records is the shared fold** (`partition::combine_slice_records` at the factor one): the
+    /// fold kernel's instructions over records of a few shapes (a slice that saw nothing, equal maxima, one far below)
+    /// answer the reference's bits, with `exp2` standing for `ex2.approx` on the host. **Mutation.** Fold slice 1 first:
+    /// the sums' rounding differs.
+    #[test]
+    fn the_fold_is_the_shared_fold() {
+        use tenta_tensor_parallel::partition::{SliceRecord, combine_slice_records};
+        let records = [
+            [
+                (0.5_f32, 3.0_f32, [0.25_f32, -1.5]),
+                (2.0, 1.5, [0.75, 0.125]),
+            ],
+            [
+                (f32::NEG_INFINITY, 0.0, [0.0, 0.0]),
+                (1.0, 2.0, [3.0, -4.0]),
+            ],
+            [(7.0, 1.0, [1.0, 1.0]), (7.0, 1.0, [1.0e-3, 2.0])],
+            [(30.0, 4.0, [5.0, 6.0]), (-10.0, 9.0, [7.0, 8.0])],
+        ];
+        for pair in records {
+            // the kernel: M the larger maximum clamped to the largest finite negative, then slice 0 and slice 1 with fma
+            let big = pair[0].0.max(pair[1].0).max(-f32::MAX);
+            let (mut total, mut sum) = (0.0_f32, [0.0_f32; 2]);
+            for (m, t, o) in pair {
+                let w = (m - big).exp2();
+                total = w.mul_add(t, total);
+                for (acc, value) in sum.iter_mut().zip(o) {
+                    *acc = w.mul_add(value, *acc);
+                }
+            }
+            let kernel = sum.map(|acc| (1.0 / total) * acc);
+            let reference = combine_slice_records(
+                &pair.map(|(m, t, o)| SliceRecord {
+                    accumulator: o.to_vec(),
+                    maximum: m,
+                    total: t,
+                }),
+                1.0,
+            )
+            .expect("the reference fold");
+            assert_eq!(
+                kernel.map(f32::to_bits).to_vec(),
+                reference
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "{pair:?}"
+            );
+        }
+    }
 
     /// **A selecting pass runs the architecture's tile and cut**: the GB10 (and sm_89) runs 64-row tiles below
     /// [`SELECTED_ROWS_FROM`] and the rows past it row by row; sm_86 runs folded tiles of 8 rows at every length, a tile
@@ -3611,6 +4203,7 @@ mod tests {
                 (
                     0,
                     selected.then(|| flash_split_rule(target).selected_prompt),
+                    None,
                 ),
                 room,
             )
@@ -3694,7 +4287,7 @@ mod tests {
                 &[0],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 room
             ),
             vec![PromptAttentionRun::Tiles {
@@ -3716,7 +4309,7 @@ mod tests {
                 &[600, 70_000],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 room
             ),
             vec![
@@ -3748,7 +4341,7 @@ mod tests {
                 &[98_290],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 room
             ),
             vec![PromptAttentionRun::Rows {
@@ -3764,7 +4357,7 @@ mod tests {
                 &[8_000],
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 room
             ),
             vec![PromptAttentionRun::Tiles {
@@ -3784,7 +4377,7 @@ mod tests {
                 &[8_170],
                 2,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 room
             ),
             vec![PromptAttentionRun::Rows {
@@ -3826,7 +4419,7 @@ mod tests {
                 &[0],
                 8,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 one
             )
             .len(),
@@ -3840,7 +4433,7 @@ mod tests {
             &[0, 5, 70_000, 9],
             2,
             (head_dim, AttentionAccumulate::F32),
-            (0, None),
+            (0, None, None),
             room,
         ) {
             let (first, rows) = match run {
@@ -3871,7 +4464,7 @@ mod tests {
                 &[first],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                (window, None),
+                (window, None, None),
                 room,
             )
         };
@@ -3961,7 +4554,7 @@ mod tests {
                 &[first],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                (window, None),
+                (window, None, None),
                 room,
             )
         };
@@ -4016,7 +4609,7 @@ mod tests {
                 &[40_000],
                 1,
                 (head_dim, AttentionAccumulate::F32),
-                (0, None),
+                (0, None, None),
                 wide_room,
             )
         };
@@ -4044,7 +4637,7 @@ mod tests {
             &[2_048, 2_300],
             1,
             (head_dim, AttentionAccumulate::F32),
-            (window, None),
+            (window, None, None),
             room,
         );
         assert!(matches!(
@@ -4662,15 +5255,17 @@ mod tests {
     /// row that leaves it out (2026-12-15, `a_nan_value_a_row_leaves_out_reaches_no_row_that_leaves_it_out`; a tile of
     /// finite values runs the one product it ran, the goldens unchanged) moved them, and its test moved into the tile with
     /// its registers off the plain tile's and the ring's next scores in each road (the same day, the goldens unchanged)
-    /// moved them last.
+    /// moved them, and a thread's copies read from its first piece's slot and offset (the same day, the same bytes into
+    /// the same places) moved them, and the tile walk in two copies, the guard only on the tiles some row of the block
+    /// leaves a position of (the same day, the same tiles in the same order) moved them last.
     #[test]
     fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
         assert_eq!(
             [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
             [
-                "546fac8cee768cb36c20905a26f67c3a8f9fec0fbe7aa41e7fc7a87d2e4f7622",
-                "546fac8cee768cb36c20905a26f67c3a8f9fec0fbe7aa41e7fc7a87d2e4f7622",
-                "0b161346b55fecb3563180567b41befa0d86f3670e97fe771defab285f4a473c",
+                "5851d5660ce8c8a6cc178f52ed94a54d402732c3b00f5292dd7eacc00ec22d16",
+                "5851d5660ce8c8a6cc178f52ed94a54d402732c3b00f5292dd7eacc00ec22d16",
+                "6adb88b8f97dc7115fe0f675c8f5f6d22b77ef62dc4524807b273b821cd53c9b",
             ]
             .map(str::to_owned)
         );
@@ -5596,7 +6191,7 @@ mod flash_order {
             &firsts,
             kv_heads,
             (head_dim, a),
-            (0, None),
+            (0, None, None),
             work_floats,
         ) {
             match run {
@@ -6728,7 +7323,7 @@ mod flash_order {
             firsts,
             kv_heads,
             (head_dim, sized),
-            (cut_by, None),
+            (cut_by, None, None),
             work_floats,
         ) {
             match run {
@@ -9052,6 +9647,7 @@ mod flash_order {
                             tile,
                             rows_from: u32::MAX,
                         }),
+                        None,
                     ),
                     self.work_floats,
                 ) {
@@ -9439,6 +10035,7 @@ mod flash_order {
                     tile,
                     rows_from: u32::MAX,
                 }),
+                None,
             ),
             fx.work_floats,
         )

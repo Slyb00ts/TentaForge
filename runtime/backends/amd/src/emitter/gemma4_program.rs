@@ -99,9 +99,11 @@ pub(crate) fn gemma4_slice_row_entry(
     position: u32,
     (slice, slices): (u32, u32),
 ) -> [u8; GEMMA4_ROW_ENTRY_BYTES] {
-    let own = (position / 16) % slices == slice;
+    // the shared map of a card's compact rows (`partition::slice_owns`, `partition::slice_compact_row`)
+    let (at, of) = (position as usize, slices as usize);
+    let own = tenta_tensor_parallel::partition::slice_owns(at, slice as usize, of);
     let mut entry = gemma4_row_entry(if own { table_row } else { 0 }, position);
-    let row = position / (16 * slices) * 16 + position % 16;
+    let row = tenta_tensor_parallel::partition::slice_compact_row(at, of) as u32;
     entry[12..16].copy_from_slice(&row.to_le_bytes());
     entry
 }

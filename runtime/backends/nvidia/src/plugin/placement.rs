@@ -1883,11 +1883,17 @@ pub(crate) fn gemma4_working_bytes(
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
     };
     Some(
-        crate::dense::gemma4_step_buffer_sizes(&honest, &block, limits, target, limits.max_rows)
-            .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
-            .ok_or(NvidiaRefusal::PlacementUnanswered(
-                "a Gemma 4 program's step buffers past 64 bits",
-            )),
+        crate::dense::gemma4_step_buffer_sizes(
+            &honest,
+            &block,
+            limits,
+            target,
+            (limits.max_rows, 1, &[]),
+        )
+        .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
+        .ok_or(NvidiaRefusal::PlacementUnanswered(
+            "a Gemma 4 program's step buffers past 64 bits",
+        )),
     )
 }
 
@@ -2018,7 +2024,7 @@ pub(crate) fn gemma4_working_parts(
         limits.max_rows,
         query.chunk_tokens + riders,
     )?;
-    gemma4_parts_at((honest, block), &engine, &limits, floor, query)
+    gemma4_parts_at((honest, block, 1, &[]), &engine, &limits, floor, query)
 }
 
 /// **The working set of the `qwen4-exp` stream engine** on one card: its step buffers and, outside the one budget, its
@@ -2141,9 +2147,11 @@ pub(crate) fn pass_scratch_floor(
 /// # Errors
 /// A block that names no sliding and full layers, or a figure past 64 bits.
 pub(crate) fn gemma4_parts_at(
-    (honest, block): (
+    (honest, block, slices, tiled): (
         &tenta_core_types::ModelShape,
         &tenta_execution_artifact::Gemma4Metadata,
+        u32,
+        &[bool],
     ),
     engine: &EngineShape,
     limits: &EngineLimits,
@@ -2159,7 +2167,7 @@ pub(crate) fn gemma4_parts_at(
         )
     };
     let at = |rows: usize| {
-        crate::dense::gemma4_step_buffer_sizes(honest, block, limits, target, rows)
+        crate::dense::gemma4_step_buffer_sizes(honest, block, limits, target, (rows, slices, tiled))
             .ok_or_else(unanswered)
     };
     let widest = at(limits.max_rows)?;
@@ -4142,7 +4150,7 @@ mod tests {
                 &block,
                 &limits,
                 Some(crate::kernel::Target::Sm86),
-                limits.max_rows,
+                (limits.max_rows, 1, &[]),
             )
             .expect("sizes");
             let angles = [reach * 256 * 4, reach * 512 * 4];

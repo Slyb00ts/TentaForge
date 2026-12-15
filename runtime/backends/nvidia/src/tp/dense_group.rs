@@ -144,6 +144,7 @@ impl TensorGroup<DenseEngine> {
                 whole_attention,
                 rank,
                 replicated_key_heads: false,
+                slice: None,
             };
             let engine = DenseEngine::cut_rank(
                 card,
@@ -276,6 +277,21 @@ impl TensorGroup<DenseEngine> {
     #[must_use]
     pub fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
         self.ranks.first().and_then(DenseEngine::kv_lanes)
+    }
+
+    /// **The positions a block of every rank's table holds** (rank zero's, [`DenseEngine::table_block_positions`]: a
+    /// group cut in sequence slices lays one table of `16 · s`-position blocks on every rank).
+    #[must_use]
+    pub fn table_block_positions(&self) -> usize {
+        self.ranks.first().map_or(
+            crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+            DenseEngine::table_block_positions,
+        )
+    }
+
+    /// **The slices of the widest kind's cut** on the ranks ([`DenseEngine::widest_slices`]): the layout the group answers.
+    pub fn widest_slices(&self) -> usize {
+        self.ranks.first().map_or(1, DenseEngine::widest_slices)
     }
 
     /// Writes the entry region `region`'s table row begins at on every rank ([`DenseEngine::write_lane_origin`]), in rank

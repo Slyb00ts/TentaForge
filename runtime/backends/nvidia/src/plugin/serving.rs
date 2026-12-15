@@ -164,6 +164,12 @@ pub(crate) trait StepEngine {
     fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
         None
     }
+    /// **The positions a block of the engine's table holds** (its seat pool's block): the card's sixteen, or a group cut
+    /// in sequence slices' `16 · s` (ADR-0049 amendment of 2026-12-12), each rank caching its own sixteen rows of a table
+    /// block, as `slots::table_block_positions` counts the group's pool on the host.
+    fn table_block_positions(&self) -> usize {
+        crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize
+    }
     /// **The most rows one verify call takes on this engine** (ABI 84, `verify_call_rows`), before the served model's
     /// pass bounds it: the ABI's default, [`crate::engine::VERIFY_PASS_ROWS`], unless an engine runs a wider verify pass
     /// whose rows are each its plain step's bits.
@@ -2521,6 +2527,7 @@ impl<E: StepEngine> ServedModel<E> {
                 limits.pool_blocks,
                 block_bytes,
                 lanes,
+                engine.table_block_positions(),
             )?,
             None => NvidiaSeatPool::for_engine_in(shape, limits, engine.kv_e4m3(), lanes)?,
         };
@@ -2617,7 +2624,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// `rows` rows' blocks and one more.
     pub(crate) fn narrow_keep_tail(&mut self, rows: usize) {
         self.seats
-            .narrow_keep_tail(rows.div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize) + 1);
+            .narrow_keep_tail(rows.div_ceil(self.seats.block()) + 1);
     }
 
     /// **Gives the seat pool the engine's host store** of `slots` slots (plan role `kv-host-store`): a seat that needs a block
@@ -3475,7 +3482,7 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(Some("a-transfer-in-flight"));
         }
         let mut holds = tenta_pool_runtime::SeatPool::holds_of(self, self.seats.spill_keep(), &[])?;
-        let block_positions = crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+        let block_positions = self.seats.block();
         for hold in &mut holds {
             if let Some(&(_, from)) = writes.iter().find(|&&(member, _)| member == hold.seat) {
                 hold.before = hold.before.min(from / block_positions);
@@ -3630,8 +3637,7 @@ impl<E: StepEngine> ServedModel<E> {
         let before = self.seats.promised_blocks(seat);
         let opening = before == 0 && self.seats.held(seat) == 0;
         if opening
-            && (positions as usize).div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize)
-                >= self.seats.window_blocks()
+            && (positions as usize).div_ceil(self.seats.block()) >= self.seats.window_blocks()
         {
             self.warm_up_seat = Some(seat);
         } else if positions == 0 && self.warm_up_seat == Some(seat) {
@@ -3996,10 +4002,8 @@ impl<E: StepEngine> ServedModel<E> {
             // host told the blocks it asked for against the card's, and the bytes the rings still lack
             Err(RingsShort::Bytes(short)) => {
                 rings_short = Some((short.max(1), self.seats.block_limit()));
-                self.seats.reserve(
-                    seat,
-                    before * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
-                )?;
+                let block = self.seats.block();
+                self.seats.reserve(seat, before * block)?;
                 // as every other road answers: the ask's growth past what the seat holds, against the room
                 let card = self.seats.block_limit();
                 shortfall = Some((
@@ -4062,10 +4066,8 @@ impl<E: StepEngine> ServedModel<E> {
                 })
                 .or_else(|short| self.hold_undrafted(seat, short))
         {
-            self.seats.reserve(
-                seat,
-                before * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
-            )?;
+            let block = self.seats.block();
+            self.seats.reserve(seat, before * block)?;
             let block = self.seats.block_bytes().max(1);
             rings_short = None;
             shortfall = Some((
@@ -4200,7 +4202,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// **The blocks a promise of `positions` asks**, at most one window's (as the seat pool caps a promise).
     fn asked_blocks(&self, positions: u64) -> NvidiaResult<usize> {
         Ok(position(positions)?
-            .div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize)
+            .div_ceil(self.seats.block())
             .min(self.seats.window_blocks()))
     }
 
@@ -4664,7 +4666,7 @@ impl<E: StepEngine> ServedModel<E> {
             let floor_ring = self.engine.streaming_ring_bytes_for(
                 1,
                 tile,
-                (self.seats.block_limit() + 1) * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+                (self.seats.block_limit() + 1) * self.seats.block(),
             );
             let streams = floor_ring == 0
                 || self
@@ -4684,7 +4686,7 @@ impl<E: StepEngine> ServedModel<E> {
         if self.engine.snapshot_page_bytes() == 0 && self.prefix_budget > 0 {
             let widest = self.widest_parked_bytes();
             capacity.prefix_bytes_per_block = self.seats.block_bytes();
-            capacity.prefix_block_positions = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS);
+            capacity.prefix_block_positions = self.seats.block() as u64;
             capacity.widest_parked_prefix_bytes = widest;
             capacity.parked_prefix_capacity = self
                 .prefix_budget
@@ -5602,7 +5604,7 @@ impl<E: StepEngine> ServedModel<E> {
                 "the drafter's ring of {ring} bytes leaves the key/value disk tier's one request {card} card blocks the \
                  account backs, below the tier's floor of {floor} blocks ({} positions): serve a smaller window, give \
                  more --vram, or serve with --drafter off",
-                floor * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize
+                floor * self.seats.block()
             )));
         }
         Ok((card < held).then_some(card))
@@ -6233,7 +6235,7 @@ impl<E: StepEngine> ServedModel<E> {
         let before = if from_zero {
             0
         } else {
-            self.seats.held(seat) / crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize
+            self.seats.held(seat) / self.seats.block()
         };
         // **a pool spilling over one card's device makes its room on the shared room road** (`P` backed first, then the
         // one spill order; nothing to do where the admission made it), maps the seat and writes its row: no spill here
@@ -6533,6 +6535,8 @@ mod tests {
         drawn: RefCell<usize>,
         /// An engine that folds no recurrence (the dense engine): an empty snapshot page.
         rewinds: bool,
+        /// The positions of a table block (zero: the card's sixteen), a sequence-sliced pair's `16 · s`.
+        table_block: usize,
         /// The key/value bytes imported into each pool block; a block never imported reads its own id.
         kv: RefCell<BTreeMap<u32, Vec<u8>>>,
         /// The page each seat was restored from and the positions it stood at then, read back until it steps.
@@ -6991,7 +6995,7 @@ mod tests {
             seat: usize,
             position: usize,
         ) -> Result<(), EngineError> {
-            let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+            let block = self.table_block_positions();
             let count = lanes.lanes().len();
             for (lane, of_lane) in lanes.lanes().iter().enumerate() {
                 let region = seat * count + lane;
@@ -7896,8 +7900,16 @@ mod tests {
 
         fn pool_block_bytes(&self) -> Option<u64> {
             // a fake of ring lanes states no block of its own, as the dense engine it stands for: its seat pool is laid out
-            // by its lanes over the shape's block
-            self.pooled.then_some(16 * 5120 * 2)
+            // by its lanes over the shape's block (a fake of a sliced pair's table block too, as the dense group it stands for)
+            (self.pooled || self.table_block != 0).then_some(16 * 5120 * 2)
+        }
+
+        fn table_block_positions(&self) -> usize {
+            if self.table_block == 0 {
+                CUDA_POOL_BLOCK_POSITIONS as usize
+            } else {
+                self.table_block
+            }
         }
 
         fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
@@ -11857,6 +11869,63 @@ mod tests {
 
         let limits = served.seat_image_limits(0).expect("limits");
         assert_eq!((limits.max_image_bytes, limits.ranged), (0, 0));
+    }
+
+    /// **A sequence-sliced pair's prefix is published and attached in its table blocks** (ADR-0049 amendment of
+    /// 2026-12-15): the pool of E2B's ring lanes over table blocks of 32 positions (two slices) publishes a handle at the
+    /// seat's end of `end / 32` blocks, and seat 1 attaches it at that end, standing where seat 0 stands, every lane's row
+    /// the handle's and no block taken. **Mutation.** Count the prefix in sixteens (`positions / 16`): the share asks
+    /// twice the positions the seat holds, publication answers 0 and the attach misses, and this fails.
+    #[test]
+    fn a_sliced_pairs_prefix_is_published_and_attached_in_its_table_blocks() {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let count = lanes.lanes().len();
+        let table_block = 2 * CUDA_POOL_BLOCK_POSITIONS as usize;
+        // (a seat's window is counted in sixteens, as the group's limits name it; its pool in table blocks)
+        let max_blocks = 4 * window / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: 2 * count * 4 * window / table_block,
+            max_blocks,
+            max_rows: 64,
+            verify_lanes: 2,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let engine = FakeEngine {
+            table_block,
+            ..FakeEngine::in_lanes(2, lanes.clone())
+        };
+        let mut served = ServedModel::new(engine, &small_shape(), &limits).expect("served");
+        served.bind_word(32).expect("bound");
+        assert_eq!(served.seats().block(), table_block);
+        let end = 2 * window;
+        let pass = crate::plugin::placement::NVIDIA_PROMPT_PASS as usize;
+        assert!(end.is_multiple_of(pass) && end.is_multiple_of(table_block));
+        ring_prompted(&mut served, 0, end, 0);
+        assert_eq!(served.publish_prefix(&share_of(0, 7, end as u64, 5)), Ok(1));
+        let free = served.seats().free_blocks();
+        assert_eq!(
+            served.attach_prefix(&share_of(1, 7, end as u64, 5)),
+            Ok(end as u64)
+        );
+        assert_eq!(served.seats().held(1), end);
+        assert_eq!(
+            served.seats().free_blocks(),
+            free,
+            "the handle's blocks, none taken"
+        );
+        assert_eq!(
+            served.seats.image_blocks(1, end).expect("seat 1's blocks"),
+            served.seats.image_blocks(0, end).expect("seat 0's blocks")
+        );
+        for lane in &served.seats.lane_rows(1).expect("rows") {
+            assert_eq!(
+                served.engine.tables[lane.region], lane.row,
+                "lane {}",
+                lane.region
+            );
+        }
     }
 
     /// **A seat of ring lanes parks and unparks off the block grid** (group 16 over lanes): seat 0 prompted through two

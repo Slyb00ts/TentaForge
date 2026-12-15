@@ -3402,7 +3402,11 @@ pub(crate) fn unloaded_drafter(
 ///
 /// # Errors
 /// The written drafter's refusal ([`unloaded_drafter`], of kind `Unsupported`).
-fn uncatalogued_drafter(model_name: &str, written: bool, reason: &str) -> io::Result<()> {
+pub(crate) fn uncatalogued_drafter(
+    model_name: &str,
+    written: bool,
+    reason: &str,
+) -> io::Result<()> {
     unloaded_drafter(
         model_name,
         written,

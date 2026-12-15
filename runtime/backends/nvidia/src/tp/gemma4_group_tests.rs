@@ -105,25 +105,120 @@ fn every_closed_pair_is_cut_by_its_kinds() {
     for (shape, block) in gemma4_text_shapes().expect("the closed shapes") {
         let metadata = metadata_of(&block);
         let model = model_of(&metadata);
-        // E2B's one key head a kind and the 12B's full layers' one would be cached whole on both ranks: refused by name
-        // (the owner's rule: a tensor group's cache is never whole on a rank)
-        if matches!(shape.layers, 35 | 48) {
+        // E2B's one key head a kind and the 12B's full layers' one are cut in sequence slices (ADR-0049 amendment of
+        // 2026-12-12): each rank attends every query head over every key head of its slice, projects half of the query
+        // heads' output and holds half of every feed-forward; a group of four is still refused by name
+        // the 12B: its full layers sliced, its sliding layers key-head shares read in tiles of the sliced table: a rank
+        // attends half of the query heads on a sliding layer and every head on a full one, projects half, and lays its
+        // pool by the model's own rows, its sliding lanes tiled
+        if shape.layers == 48 {
+            let half = block.query_heads / 2;
             for rank in 0..2 {
-                let Err(error) = Gemma4RankCut::of(&model, &metadata, rank, 2) else {
-                    panic!(
-                        "{} layers: a pair's rank caching its key heads whole",
-                        shape.layers
+                let cut = Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a sliced rank");
+                let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
+                assert_eq!(
+                    own.query_heads, block.query_heads,
+                    "the 12B: every head of a full layer"
+                );
+                for (mine, whole) in own.layers.iter().zip(&block.layers) {
+                    let full = whole.attention == tenta_execution_artifact::GEMMA4_FULL_ATTENTION;
+                    assert_eq!(
+                        mine.kv_heads,
+                        if full {
+                            whole.kv_heads
+                        } else {
+                            whole.kv_heads / 2
+                        }
                     );
-                };
-                assert!(
-                    format!("{error:?}")
-                        .contains(tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED),
-                    "{} layers: {error:?}",
-                    shape.layers
+                    assert_eq!(mine.feed_forward * 2, whole.feed_forward);
+                }
+                let rank = u32::try_from(rank).expect("a rank");
+                assert_eq!(
+                    rank_slice(&model.shape, rank as usize, 2).expect("the slice"),
+                    Some(crate::dense::RankSlice {
+                        slice: rank,
+                        slices: 2,
+                        own_first: rank * half,
+                        own_heads: half,
+                        kinds: [false, true],
+                    }),
+                    "the 12B"
+                );
+            }
+            let tiled = super::tiled_lanes_of(&model, &shape, 2).expect("the tiled lanes");
+            let lanes = rank_lanes(&model, &metadata, 2).expect("the rank lanes");
+            assert_eq!(
+                lanes,
+                lanes_of(&shape).2,
+                "the 12B: a sliced rank's lanes are the model's"
+            );
+            assert_eq!(tiled.len(), lanes.lanes().len());
+            for (lane, tiled) in lanes.lanes().iter().zip(&tiled) {
+                assert_eq!(
+                    lane.window.is_some(),
+                    *tiled,
+                    "the 12B: its rings alone are tiled"
                 );
             }
             continue;
         }
+        if shape.layers == 35 {
+            let half = block.query_heads / 2;
+            for rank in 0..2 {
+                let cut = Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a sliced rank");
+                let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
+                assert_eq!(
+                    own.query_heads, block.query_heads,
+                    "{} layers",
+                    shape.layers
+                );
+                for (mine, whole) in own.layers.iter().zip(&block.layers) {
+                    assert_eq!(mine.kv_heads, whole.kv_heads);
+                    assert_eq!(mine.feed_forward * 2, whole.feed_forward);
+                }
+                let output = cut
+                    .metadata()
+                    .sources
+                    .iter()
+                    .find(|source| source.name == "blk.0.attn_output.weight")
+                    .expect("the output matrix");
+                assert_eq!(
+                    output.source_dimensions[0],
+                    u64::from(half * block.layers[0].head_width),
+                    "{} layers: the output's columns are the rank's own heads'",
+                    shape.layers
+                );
+                let rank = u32::try_from(rank).expect("a rank");
+                assert_eq!(
+                    rank_slice(&model.shape, rank as usize, 2).expect("the slice"),
+                    Some(crate::dense::RankSlice {
+                        slice: rank,
+                        slices: 2,
+                        own_first: rank * half,
+                        own_heads: half,
+                        kinds: [true, true],
+                    }),
+                    "{} layers",
+                    shape.layers
+                );
+            }
+            let Err(error) = rank_heads(&model.shape, 0, 4) else {
+                panic!("{} layers: a group of four cut in slices", shape.layers);
+            };
+            assert!(
+                format!("{error:?}")
+                    .contains(tenta_tensor_parallel::residency::SEQUENCE_SLICES_REFUSED),
+                "{} layers: {error:?}",
+                shape.layers
+            );
+            continue;
+        }
+        assert_eq!(
+            rank_slice(&model.shape, 0, 2).expect("no slice"),
+            None,
+            "{} layers",
+            shape.layers
+        );
         let cuts: Vec<Gemma4RankCut<'_>> = (0..2)
             .map(|rank| Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a pair's rank"))
             .collect();

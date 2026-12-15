@@ -617,21 +617,23 @@ pub(crate) const GEMMA4_SPREAD_ROWS_MOST: u32 = 1;
 /// and every layout outside the hand layout, runs one. A property of the model's heads alone, never of a row count, a
 /// batch or a caller, and either form answers every row the same bits
 /// (`a_pass_of_any_row_count_answers_each_row_its_own_bits` runs both). A row holds where two row groups are faster at
-/// both the 8K and the 32K end. Measured on the M5 Max, 2026-12-09, `gemma4_prompt_walk_speed` (diagnostic: a piece of
-/// 256 rows, the engine's, over one seat of 32,768 positions; the two forms alternated run by run, sustained; the median
-/// of three processes' best of six, ms at the 8K end and at the 32K end, one row group then two; both read the query's
-/// half copy):
-/// - E2B full, 8 over 1 of 512: 1.024 against 0.986, 4.237 against 4.044.
-/// - E4B full, 8 over 2 of 512: 1.098 against 1.036, 4.502 against 4.116.
-/// - 31B sliding, 32 over 16 of 256: 0.331 against 0.316, 0.330 against 0.316.
+/// both the 8K and the 32K end. Measured on the M5 Max, 2026-12-15, `gemma4_prompt_walk_speed` under the score loop's
+/// unroll of two (`GEMMA4_PROMPT_SCORE_UNROLL`; diagnostic: a piece of 256 rows, the engine's, over one seat of 32,768
+/// positions; the two forms alternated run by run, sustained; the median of three processes' best of six, ms at the 8K
+/// end and at the 32K end, one row group then two; both read the query's half copy):
+/// - E2B full, 8 over 1 of 512: 1.131 against 1.010, 4.652 against 4.035.
+/// - E4B full, 8 over 2 of 512: 1.165 against 1.026, 4.802 against 4.106.
+/// - 31B full, 32 over 4 of 512: 4.172 against 3.866, 17.701 against 15.844 (one row group lost nothing under the whole
+///   unroll, 4.317 against 4.334 and 17.992 against 18.101 on 2026-12-09; the unroll of two lets the second row group's
+///   loads overlap).
+/// - 31B sliding, 32 over 16 of 256: 0.309 against 0.306, 0.307 against 0.310: level within 1 % under the unroll of two,
+///   kept as 2026-12-09 measured it (0.331 against 0.316, 0.330 against 0.316).
 ///
-/// Left at one: E2B and E4B sliding, 8 over 1 and over 2 of 256 (0.051 against 0.051 to 0.052 at both ends, two
-/// slower by 1 to 3 % in five more processes); the 12B full, 16 over 1 of 512 (1.946 against 2.121, 8.611 against
-/// 8.969); the 12B sliding, 16 over 8 of 256 (0.160 against 0.170 and 0.171); the 31B full, 32 over 4 of 512 (4.317
-/// against 4.334, 17.992 against 18.101; the 32-row probe at passes of 512 had found it 14 % faster, the engine's
-/// pieces of 256 do not).
-pub(crate) const GEMMA4_PROMPT_TWO_ROW_GROUPS: [(u32, u32, u32); 3] =
-    [(8, 1, 512), (8, 2, 512), (32, 16, 256)];
+/// Left at one: E2B and E4B sliding, 8 over 1 and over 2 of 256 (0.048 to 0.049 against 0.049 to 0.050 at both ends);
+/// the 12B full, 16 over 1 of 512 (2.036 against 2.042, 8.177 against 8.314); the 12B sliding, 16 over 8 of 256 (0.157
+/// against 0.163, 0.156 against 0.164).
+pub(crate) const GEMMA4_PROMPT_TWO_ROW_GROUPS: [(u32, u32, u32); 4] =
+    [(8, 1, 512), (8, 2, 512), (32, 4, 512), (32, 16, 256)];
 
 /// **The row groups a threadgroup of Gemma 4's prompt walk runs for `shape`'s head layout**: two where
 /// [`GEMMA4_PROMPT_TWO_ROW_GROUPS`] lists it and the device takes the hand layout (`hand_layout`), else one.

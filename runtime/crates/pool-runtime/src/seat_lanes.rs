@@ -105,6 +105,68 @@ pub const fn ring_blocks(window: usize, rows: usize, block: usize) -> usize {
     (window.saturating_sub(1) + rows).div_ceil(block) + 1
 }
 
+/// **A table row's entries in `tiles` tiles a block** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): the
+/// group's table holds `16 · tiles` positions a block, and a lane cut by key heads holds every position of a block, so its
+/// programs read block `b`'s tile `k` at entry `tiles · b + k`, a pool row of the lane's width a position (its origin
+/// `tiles` times the table's). Entry `b` of `row` (little-endian `u32` words) becomes `tiles · b + k` for `k` below
+/// `tiles`, an unmapped entry (`u32::MAX`) unmapped in each. AMD's mirror and NVIDIA's step rows read this one rule.
+#[must_use]
+pub fn tiled_entries(row: &[u8], tiles: usize) -> Vec<u8> {
+    let tiles = tiles.max(1);
+    row.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|word| {
+            let entry = u32::from_le_bytes(*word);
+            (0..tiles).flat_map(move |tile| {
+                if entry == u32::MAX {
+                    u32::MAX
+                } else {
+                    entry
+                        .saturating_mul(tiles as u32)
+                        .saturating_add(tile as u32)
+                }
+                .to_le_bytes()
+            })
+        })
+        .collect()
+}
+
+/// **Which pool lanes are read through a tiled table** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): in
+/// a group whose table holds `16 · s` positions a block, a lane whose layers are cut by key heads (every position of a
+/// block on the card, `s` tiles of sixteen rows, [`tiled_entries`]); `sliced` holds one word a layer, whether the shared
+/// rule cuts it in sequence slices, and the answer is empty where no layer is sliced. AMD's and NVIDIA's ranks read this
+/// one rule.
+///
+/// # Errors
+///
+/// A lane whose layers are cut unlike one another.
+pub fn tiled_lanes(
+    sliced: &[bool],
+    rows: &crate::KvRows,
+    lanes: &crate::KvLanes,
+) -> Result<Vec<bool>, &'static str> {
+    if !sliced.iter().any(|sliced| *sliced) {
+        return Ok(Vec::new());
+    }
+    let mut tiled: Vec<Option<bool>> = vec![None; lanes.lanes().len()];
+    for (layer, sliced) in sliced.iter().enumerate() {
+        let Some((lane, _)) = rows.place(layer).and_then(|row| lanes.of_row(row.row)) else {
+            continue;
+        };
+        let keys = !sliced;
+        match tiled.get_mut(lane) {
+            Some(slot @ None) => *slot = Some(keys),
+            Some(Some(was)) if *was == keys => {}
+            _ => return Err("a Gemma 4 pool lane whose layers are cut unlike one another"),
+        }
+    }
+    Ok(tiled
+        .into_iter()
+        .map(|lane| lane.unwrap_or(false))
+        .collect())
+}
+
 /// **The positions a lane is promised for a seat that reaches `positions` from its head** (decision 5): a full lane
 /// (`ring` zero) its whole reach, a ring at most its bound of `ring` blocks. The one rule the device's promise
 /// ([`SeatLanes::reserve`]) and the host's figures ([`KvLanes::request_blocks`]) read.

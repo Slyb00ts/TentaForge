@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use crate::driver::{DeviceBuffer, PinnedBuffer, PinnedPageMaker};
-use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, EngineError};
+use crate::engine::EngineError;
 use crate::plugin::error::{NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
 use crate::plugin::pinned_pool::{Filled, PinnedPagePool, PinnedPageSource};
 use crate::plugin::placement::NVIDIA_PROMPT_PASS;
@@ -29,8 +29,6 @@ use tenta_device::plugin::repr::{PrefixHoldingRepr, PrefixShareRepr, SnapshotSto
 
 /// The most handles a workspace holds at once.
 const MAX_PREFIX_HANDLES: usize = 4096;
-/// Positions in one pool block.
-const BLOCK: u64 = CUDA_POOL_BLOCK_POSITIONS as u64;
 
 /// **A snapshot page in page-locked host memory, perhaps still being copied.** The copy was queued on the engine's
 /// stream (a tensor group's: on every rank's) when the page was published; `copy` completes it. Whoever reads the
@@ -690,9 +688,12 @@ impl PrefixShares {
             ));
         }
         let positions = share.positions;
+        // **the pool's own table block** (`NvidiaSeatPool::block`): a sequence-sliced pair's is `16 · s` positions
+        // (ADR-0049 amendment of 2026-12-15), so a prefix is counted in those blocks, never in sixteens
+        let block = seats.block() as u64;
         if self.held.len() >= MAX_PREFIX_HANDLES
             || positions == 0
-            || !positions.is_multiple_of(BLOCK)
+            || !positions.is_multiple_of(block)
             || !positions.is_multiple_of(NVIDIA_PROMPT_PASS)
         {
             return Ok(0);
@@ -736,7 +737,7 @@ impl PrefixShares {
         };
         let blocks = match seats.share(
             seat,
-            usize::try_from(positions / BLOCK).map_err(|_| NvidiaRefusal::TooLarge)?,
+            usize::try_from(positions / block).map_err(|_| NvidiaRefusal::TooLarge)?,
         ) {
             Ok(blocks) => blocks,
             Err(_) => {
@@ -778,6 +779,7 @@ impl PrefixShares {
         // alone: any whole number of its first blocks attaches (the host asks for the longest prefix of the handle a
         // prompt shares, on its chunk grid).
         let ringed = seats.lanes() > 1;
+        let block = seats.block() as u64;
         let Some(held) = self.held.get(&share.handle).filter(|held| {
             PrefixShareRepr::scope_admits(held.scope, held.owner, asking)
                 && (held.positions == share.positions
@@ -785,7 +787,7 @@ impl PrefixShares {
                         && held.page.is_empty()
                         && share.positions != 0
                         && share.positions < held.positions
-                        && share.positions.is_multiple_of(BLOCK)))
+                        && share.positions.is_multiple_of(block)))
         }) else {
             return Ok(0);
         };

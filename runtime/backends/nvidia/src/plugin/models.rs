@@ -1030,17 +1030,18 @@ fn mixes_of(metadata: &tenta_execution_artifact::ResidentMetadata) -> bool {
         .is_some_and(|block| block.per_layer_input == 0)
 }
 
+/// **A Gemma 4 group's rank lanes and the slices its table block holds** ([`engine_limits`]).
+type RankLanes<'a> = Option<(&'a tenta_pool_runtime::KvLanes, usize)>;
+
 fn engine_limits(
     workspace: &WorkspaceRecord,
     plan: SealPlan,
     shape: &crate::engine::EngineShape,
     profile: &str,
-    (tensor, card, rank_lanes): (
-        Option<&[Arc<Card>]>,
-        &Card,
-        Option<&tenta_pool_runtime::KvLanes>,
-    ),
+    (tensor, card, rank_lanes): (Option<&[Arc<Card>]>, &Card, RankLanes<'_>),
 ) -> NvidiaResult<(EngineLimits, Option<u64>, Option<usize>)> {
+    let slices = rank_lanes.map_or(1, |(_, slices)| slices.max(1));
+    let rank_lanes = rank_lanes.map(|(lanes, _)| lanes);
     let (mut limits, pool_budget, policy) = {
         let one_budget_pool = workspace.policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET;
         // the pool kind and the plan's accounting are one statement (ABI 50): a load of one without the other prices
@@ -1065,15 +1066,20 @@ fn engine_limits(
         (plan.kv_e4m3, workspace.lanes),
         profile,
     )?;
-    if let Some(lanes) = rank_lanes.filter(|_| {
-        matches!(
-            policy.pool_kind,
-            WorkspacePolicyRepr::POOL_POSITIONS | WorkspacePolicyRepr::POOL_WHOLE
-        )
-    }) {
-        let block = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS);
+    // **a group cut in `s` sequence slices counts its pool in table blocks of `16 · s` positions** (ADR-0049 amendment
+    // of 2026-12-12): positions the host named are asked in them, and a pool of bytes the host priced at `1/s` of a table
+    // block's rows a block of sixteen positions (`plugin::span`'s `cache_bytes_per_block`) holds `1/s` of the blocks
+    let named = matches!(
+        policy.pool_kind,
+        WorkspacePolicyRepr::POOL_POSITIONS | WorkspacePolicyRepr::POOL_WHOLE
+    );
+    if !(named && rank_lanes.is_some()) {
+        limits.pool_blocks /= slices;
+    }
+    if let Some(lanes) = rank_lanes.filter(|_| named) {
+        let block = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS) * slices as u64;
         let addressable = crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
-        let per_seat = limits.max_blocks as u64;
+        let per_seat = (limits.max_blocks as u64).div_ceil(slices as u64);
         let (regions, asked) = lane_pool_policy(
             &policy,
             lanes,
@@ -1809,10 +1815,11 @@ impl Models {
             mixes: mixes_of(&sealed.metadata),
         };
         let rank_lanes = match (&tensor, &dense_model, &sealed.metadata.gemma4) {
-            (Some(cards), Some(model), Some(_)) => Some(
+            (Some(cards), Some(model), Some(_)) => Some((
                 crate::tp::gemma4_group::rank_lanes(model, &sealed.metadata, cards.len())
                     .map_err(|error| NvidiaRefusal::NotComputed(error.0))?,
-            ),
+                tenta_tensor_parallel::residency::layered_slices(&model.shape, cards.len()),
+            )),
             _ => None,
         };
         let (limits, pool_budget, scratch_floor) = engine_limits(
@@ -1822,7 +1829,11 @@ impl Models {
             plan,
             &sealed.shape,
             sealed.profile.name,
-            (tensor.as_deref(), &card, rank_lanes.as_ref()),
+            (
+                tensor.as_deref(),
+                &card,
+                rank_lanes.as_ref().map(|(lanes, slices)| (lanes, *slices)),
+            ),
         )?;
         let engine = if streams {
             // the engine was cut at the first weights write and its weights placed as they arrived

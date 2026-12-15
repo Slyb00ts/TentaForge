@@ -791,7 +791,20 @@ pub fn gemma4_head_prep_f32(
     head: u32,
     owning: bool,
 ) -> Result<PtxKernel, EmitError> {
-    build_gemma4_head_prep(target, head, owning, (false, false))
+    build_gemma4_head_prep(target, head, owning, (false, false), false)
+}
+
+/// Builds `gemma4_head_prep_h{head}_f32_slc`: an owning layer's [`gemma4_head_prep_f32`] on a card of a layer cut in
+/// sequence slices (ADR-0049 amendment of 2026-12-12), its parameters followed by `slice_first` and `slice_shift`
+/// (`paged_flash_split::slice_words`). A row's key and value heads are written only where its position lies in the
+/// card's slice (`(position mod 2^shift) - slice_first` below 16), at the card's compact place: table entry
+/// `position >> shift`, slot `position mod 16`; a row of another slice writes nothing to the pools. The queries are
+/// every row's, as the plain build writes them.
+///
+/// # Errors
+/// As [`gemma4_head_prep_f32`].
+pub fn gemma4_head_prep_sliced_f32(target: Target, head: u32) -> Result<PtxKernel, EmitError> {
+    build_gemma4_head_prep(target, head, true, (false, false), true)
 }
 
 /// Builds `gemma4_head_prep_h{256,512}[_shared]_bf16`: [`gemma4_head_prep_f32`] reading BF16 query, key and value rows
@@ -804,7 +817,7 @@ pub fn gemma4_head_prep_bf16(
     head: u32,
     owning: bool,
 ) -> Result<PtxKernel, EmitError> {
-    build_gemma4_head_prep(target, head, owning, (true, false))
+    build_gemma4_head_prep(target, head, owning, (true, false), false)
 }
 
 /// Builds `gemma4_head_prep_h{256,512}_{f32,bf16}_fp8`: an owning layer's [`gemma4_head_prep_f32`] (or `_bf16`, by
@@ -826,7 +839,7 @@ pub fn gemma4_head_prep_fp8(
             "Gemma 4's E4M3 pool is written on sm_121a alone",
         ));
     }
-    build_gemma4_head_prep(target, head, true, (bf16_in, true))
+    build_gemma4_head_prep(target, head, true, (bf16_in, true), false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -835,15 +848,22 @@ fn build_gemma4_head_prep(
     head: u32,
     owning: bool,
     (bf16_in, codes): (bool, bool),
+    sliced: bool,
 ) -> Result<PtxKernel, EmitError> {
     if head != 256 && head != 512 {
         return Err(EmitError::BadOperand("a Gemma 4 head of 256 or 512 values"));
     }
+    if sliced && (!owning || codes) {
+        return Err(EmitError::BadOperand(
+            "a slice's head preparation is an owning layer's over a half pool",
+        ));
+    }
     let name = format!(
-        "gemma4_head_prep_h{head}{}_{}{}",
+        "gemma4_head_prep_h{head}{}_{}{}{}",
         if owning { "" } else { "_shared" },
         if bf16_in { "bf16" } else { "f32" },
-        if codes { "_fp8" } else { "" }
+        if codes { "_fp8" } else { "" },
+        if sliced { "_slc" } else { "" }
     );
     let element_bytes = if codes { 1 } else { 2 };
     let mut k = KernelBuilder::new(target, &name)?;
@@ -877,6 +897,10 @@ fn build_gemma4_head_prep(
         k.param(name, ArgKind::U32)?;
     }
     k.param("eps", ArgKind::F32)?;
+    if sliced {
+        k.param("slice_first", ArgKind::U32)?;
+        k.param("slice_shift", ArgKind::U32)?;
+    }
     let (q, kk, v) = (k.ld_param("q")?, k.ld_param("k")?, k.ld_param("v")?);
     let (q_gain, k_gain, angles) = (
         k.ld_param("q_gain")?,
@@ -896,6 +920,14 @@ fn build_gemma4_head_prep(
     let (is_query, is_key, turns, is_value) = (p[0], p[1], p[2], p[3]);
     let d = regs(&mut k, RegClass::B64, 4);
     let (src, gain, out, at) = (d[0], d[1], d[2], d[3]);
+    // a slice's card writes a key or value head only where its row's position lies in the slice (true elsewhere)
+    let writes = if sliced {
+        let writes = k.reg(RegClass::Pred);
+        k.line(format!("setp.eq.u32 {writes}, 0, 0;"));
+        Some(writes)
+    } else {
+        None
+    };
     let per_thread = (head / ROW_THREADS) as usize;
     let values = regs(&mut k, RegClass::F32, per_thread);
     let f = regs(&mut k, RegClass::F32, 4);
@@ -941,6 +973,21 @@ fn build_gemma4_head_prep(
         k.line(format!("@{is_query} bra.uni PLACED;"));
         k.line(format!("mad.wide.u32 {a}, {row}, 4, {positions};"));
         k.line(format!("ld.global.u32 {pos}, [{a}];"));
+        if let Some(writes) = writes {
+            // the card's slice holds `position mod 2^shift` from `slice_first` for 16 rows; its compact place is
+            // `16 (position >> shift) + position mod 16`
+            let (first_word, shift) = (k.ld_param("slice_first")?, k.ld_param("slice_shift")?);
+            let (low, high) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+            k.line(format!("shl.b32 {low}, 1, {shift};"));
+            k.line(format!("sub.u32 {low}, {low}, 1;"));
+            k.line(format!("and.b32 {low}, {pos}, {low};"));
+            k.line(format!("sub.u32 {low}, {low}, {first_word};"));
+            k.line(format!("setp.lt.u32 {writes}, {low}, 16;"));
+            k.line(format!("shr.u32 {high}, {pos}, {shift};"));
+            k.line(format!("shl.b32 {high}, {high}, 4;"));
+            k.line(format!("and.b32 {low}, {pos}, 15;"));
+            k.line(format!("or.b32 {pos}, {high}, {low};"));
+        }
         k.line(format!("mad.wide.u32 {a}, {row}, 4, {origins};"));
         k.line(format!("ld.global.u32 {origin}, [{a}];"));
         k.line(format!("shr.u32 {blk}, {pos}, 4;"));
@@ -1084,7 +1131,15 @@ fn build_gemma4_head_prep(
             }
             Some(place) => {
                 k.line(format!("mad.wide.u32 {out}, {element}, 2, {place};"));
-                k.line(format!("@!{is_query} st.global.b16 [{out}], {half};"));
+                if let Some(writes) = writes {
+                    // (a query block never reaches the place: `writes` keeps the pool's rows of another slice)
+                    let store = k.reg(RegClass::Pred);
+                    k.line(format!("not.pred {store}, {is_query};"));
+                    k.line(format!("and.pred {store}, {store}, {writes};"));
+                    k.line(format!("@{store} st.global.b16 [{out}], {half};"));
+                } else {
+                    k.line(format!("@!{is_query} st.global.b16 [{out}], {half};"));
+                }
             }
             None => {}
         }

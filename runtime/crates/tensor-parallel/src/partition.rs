@@ -1085,6 +1085,27 @@ pub const fn slice_positions(positions: usize, slice: usize, slices: usize) -> u
     }
 }
 
+/// **The row of the card's compacted cache position `position` takes in a group of `slices` sequence slices**
+/// (ADR-0049 amendment of 2026-12-12, decision 1): a table block holds `16 · slices` positions and each card its own
+/// sixteen rows of it, so the position's row is sixteen times its table block plus its place in its sixteen,
+/// `16 · (position / (16 · slices)) + position % 16`, on the card whose slice holds it ([`slice_owns`]). The one map AMD's
+/// row entries and NVIDIA's head preparation write a card's pool by. One slice: the position itself.
+#[must_use]
+pub const fn slice_compact_row(position: usize, slices: usize) -> usize {
+    if slices <= 1 {
+        return position;
+    }
+    position / (GRID_BLOCK_POSITIONS * slices) * GRID_BLOCK_POSITIONS
+        + position % GRID_BLOCK_POSITIONS
+}
+
+/// **Whether slice `slice` of `slices` holds position `position`**: its sixteen-position block is the slice's own
+/// ([`block_slice`]'s rule over the position's block). One slice holds every position.
+#[must_use]
+pub const fn slice_owns(position: usize, slice: usize, slices: usize) -> bool {
+    slices <= 1 || (position / GRID_BLOCK_POSITIONS) % slices == slice
+}
+
 /// **The words of one slice's record of a row and head** (ADR-0049 amendment of 2026-12-12, the sequence split): the
 /// head's `head_dim` unnormalized accumulator elements, the slice's running maximum, its total and two words of padding,
 /// all `f32`. Records lie `[head][row][record]`, head-major, in every slice alike, the layout the hybrid grid's
@@ -1387,6 +1408,31 @@ pub fn fp8_row_bytes(head_dim: usize) -> impl Fn(usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// **The position map and the reach agree** (ADR-0049 amendment of 2026-12-12): over every position of a few table
+    /// blocks, the slice that owns a position holds it at a row no other of its positions takes, its rows are a prefix
+    /// of its compact cache in position order (`slice_positions` of the position is its row), and every position is
+    /// owned by one slice. **Mutation.** Drop the `% 16` of `slice_compact_row`: two positions share a row.
+    #[test]
+    fn the_compact_rows_are_the_slices_reach() {
+        for slices in [1, 2, 4] {
+            for slice in 0..slices {
+                let mut rows = Vec::new();
+                for position in 0..16 * slices * 5 + 7 {
+                    let owners = (0..slices)
+                        .filter(|&other| super::slice_owns(position, other, slices))
+                        .count();
+                    assert_eq!(owners, 1, "position {position} of {slices}");
+                    if super::slice_owns(position, slice, slices) {
+                        let row = super::slice_compact_row(position, slices);
+                        assert_eq!(row, super::slice_positions(position, slice, slices));
+                        assert!(!rows.contains(&row), "row {row} twice");
+                        rows.push(row);
+                    }
+                }
+                assert!(rows.windows(2).all(|pair| pair[1] == pair[0] + 1));
+            }
+        }
+    }
 
     /// **A pair runs only equal halves; other group sizes are not judged here.**
     #[test]

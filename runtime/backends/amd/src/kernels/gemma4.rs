@@ -2501,8 +2501,7 @@ fn rank_cut_refused(refusal: tenta_tensor_parallel::residency::RankCutRefusal) -
 }
 
 /// **Which pool lanes are read through the tiled table** (ADR-0049 amendment of 2026-12-12, each kind by its own rule):
-/// in a group whose table holds `16 · s` positions a block, a lane whose layers are cut by key heads (every position of
-/// a block on the card, `s` tiles of sixteen rows); empty where no layer of `places` is sliced.
+/// the shared rule's ([`tenta_pool_runtime::tiled_lanes`]) over whether each of `places` is sliced.
 ///
 /// # Errors
 ///
@@ -2512,29 +2511,8 @@ pub(crate) fn gemma4_tiled_lanes(
     rows: &KvRows,
     lanes: &tenta_pool_runtime::KvLanes,
 ) -> io::Result<Vec<bool>> {
-    if !places.iter().any(AttentionPlace::sliced) {
-        return Ok(Vec::new());
-    }
-    let mut tiled: Vec<Option<bool>> = vec![None; lanes.lanes().len()];
-    for (layer, place) in places.iter().enumerate() {
-        let Some((lane, _)) = rows.place(layer).and_then(|row| lanes.of_row(row.row)) else {
-            continue;
-        };
-        let keys = !place.sliced();
-        match tiled.get_mut(lane) {
-            Some(slot @ None) => *slot = Some(keys),
-            Some(Some(was)) if *was == keys => {}
-            _ => {
-                return Err(invalid(
-                    "a Gemma 4 pool lane whose layers are cut unlike one another",
-                ));
-            }
-        }
-    }
-    Ok(tiled
-        .into_iter()
-        .map(|lane| lane.unwrap_or(false))
-        .collect())
+    let sliced: Vec<bool> = places.iter().map(AttentionPlace::sliced).collect();
+    tenta_pool_runtime::tiled_lanes(&sliced, rows, lanes).map_err(invalid)
 }
 
 /// **The slices most a sliced group's programs run** (the merge's sources, the slice program's shift).

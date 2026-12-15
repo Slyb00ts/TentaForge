@@ -9,7 +9,7 @@
 //              same however its passes of up to 1,536 rows are cut; every model's rows of a 2,560-token prompt and its
 //              pool's bytes the same under each prompt word of 1,024, 512 and 256; the word gather's share of a decode step; and a
 //              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row. A
-//              tensor group over two cards (the 31B; E2B's and the 12B's pairs are refused), under the BF16 and the f32 wire: rows alone
+//              tensor group over two cards (E2B and the 12B in sequence slices, the 31B), under the BF16 and the f32 wire: rows alone
 //              and in batches of 2 to 32, a prompt whole and in chunks, its own golden digests, greedy tokens beside
 //              one card's, and its logits under the f32 wire within one card's bound against the CPU oracle.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_step -- --ignored --test-threads=1
@@ -1894,12 +1894,11 @@ fn a_sampled_pick_on_the_card_is_the_draw_of_the_steps_row() {
     assert!(moved > 0, "the cap moved no capped draw's candidates");
 }
 
-/// **The models a pair's card tests run**: the 31B (key-head shares of both kinds). E2B (one key head a kind) and the 12B
-/// (its full layers' one key head) are cut in sequence slices by the shared rule, which NVIDIA's ranks run no program for,
-/// so their pair is refused by name (`residency::SEQUENCE_SLICES_REFUSED`; the owner's rule of 2026-12-11: a tensor
-/// group's cache is never whole on a rank), held by `tp::gemma4_group_tests::every_closed_pair_is_cut_by_its_kinds` and
-/// the placement's test in `plugin::span`.
-const PAIR_MODELS: [&str; 1] = [MODEL_31B];
+/// **The models a pair's card tests run**: E2B, cut in sequence slices on every layer by the shared rule (one key head a
+/// kind; ADR-0049 amendment of 2026-12-12: each rank attends every query head over its slice of a 32-position table block,
+/// its records folded over the slices), the 12B (its full layers sliced, its sliding layers key-head shares read in tiles
+/// of the sliced table, `tenta_pool_runtime::tiled_entries`), and the 31B (key-head shares of both kinds).
+const PAIR_MODELS: [&str; 3] = [MODEL, MODEL_12B, MODEL_31B];
 
 /// **The seats of a pair's test**: the widest decode batch it holds to its solo rows.
 const PAIR_SEATS: usize = 32;
@@ -2020,7 +2019,7 @@ fn pair_run(
 /// same last row and the same two decode steps after it; two seats' prompts of 40 in one pass: each seat's last row
 /// its bits alone.
 #[test]
-#[ignore = "two cards and the 31B file"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
     let cards = pair_cards();
     for model in present(&PAIR_MODELS) {
@@ -2447,7 +2446,7 @@ fn a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
 /// [`a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`]' runs on a tensor group under the BF16 wire, every rank
 /// stopping at the same layer.
 #[test]
-#[ignore = "two cards and the 31B file"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
     let cards = pair_cards();
     for model in present(&PAIR_MODELS) {
@@ -2469,7 +2468,7 @@ fn a_pairs_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
 /// next span's products), then in passes of each of [`PAIR_LONG_CUTS`]: the same last row and the same two decode steps
 /// after it, which read every row's keys and values of every layer the long pass wrote.
 #[test]
-#[ignore = "two cards and the 31B file"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_long_pass_answers_its_rows_bits_with_its_exchanges_beside_its_products() {
     let cards = pair_cards();
     for model in present(&PAIR_MODELS) {
@@ -2527,7 +2526,7 @@ fn a_pairs_long_pass_answers_its_rows_bits_with_its_exchanges_beside_its_product
 /// reverse order every other round, so a row's source is never its place), under the BF16 and the `f32` wire: every
 /// round's picks the same, the group answering a round only where both ranks picked alike.
 #[test]
-#[ignore = "two cards and the 31B file"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_chained_picks_are_its_unchained_picks() {
     const SEATS: u32 = 8;
     const ROUNDS: usize = 40;
@@ -2651,7 +2650,7 @@ fn a_pairs_chained_picks_are_its_unchained_picks() {
 /// card's**: the same request on the first card alone, the tokens agreeing before the first that differs reported, never
 /// gated.
 #[test]
-#[ignore = "two cards and the 31B file"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_solo_digests_match_the_golden() {
     let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
     for model in present(&PAIR_MODELS) {
@@ -2746,7 +2745,7 @@ fn a_pairs_solo_digests_match_the_golden() {
 /// top two lie within the drift (the oracle, the pair and one card may each pick another of its near tokens), so a row whose greedy token differs from the oracle's is printed with the oracle's gap and the gap's own
 /// change, never failed; a rank that read a layer's keys from another's place is far past the bound.
 #[test]
-#[ignore = "two cards and the 31B file"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_logits_answer_the_cpu_oracle_within_the_bound() {
     let tokens = prompt(51, 32);
     for model in present(&PAIR_MODELS) {

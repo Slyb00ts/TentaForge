@@ -19,7 +19,7 @@ use std::io;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use tenta_cache::capacity::{BlockTable, CacheGeometry, MappedRow};
-use tenta_pool_runtime::BlockOffset;
+use tenta_pool_runtime::{BlockOffset, tiled_entries};
 pub use tenta_schedule::dense::{LayerPlan, ProgramShape};
 use tenta_schedule::seat as seat_rules;
 
@@ -10284,29 +10284,6 @@ impl TiledTable {
     }
 }
 
-/// **A table row's entries in `tiles` tiles a block**: entry `b` becomes `tiles · b + k` for `k` below `tiles`, an
-/// unmapped entry (`u32::MAX`) unmapped in each.
-pub(crate) fn tiled_entries(row: &[u8], tiles: usize) -> Vec<u8> {
-    let tiles = tiles.max(1);
-    row.as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|word| {
-            let entry = u32::from_le_bytes(*word);
-            (0..tiles).flat_map(move |tile| {
-                if entry == u32::MAX {
-                    u32::MAX
-                } else {
-                    entry
-                        .saturating_mul(tiles as u32)
-                        .saturating_add(tile as u32)
-                }
-                .to_le_bytes()
-            })
-        })
-        .collect()
-}
-
 impl RowVa {
     /// The eight bytes a batched step's record carries.
     pub(crate) const fn to_le_bytes(self) -> [u8; 8] {
@@ -16606,65 +16583,5 @@ mod dense_room_tests {
                 && span.contains("crate::kernels::schedule::PromptPassesWritten"),
             "a chunk refused after a written one answers its refusal as one without effect"
         );
-    }
-}
-
-#[cfg(test)]
-mod tiled_table_tests {
-    use super::tiled_entries;
-    use tenta_pool_runtime::ring_blocks;
-
-    /// **A ring's bounds stay in table blocks, and a lane cut by key heads reads each of its positions at its tiled
-    /// entry** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): the table holds `16 · s` positions a
-    /// block, a ring drops and bounds whole table blocks, and a tiled lane's program reads position `p` of a row whose
-    /// first entry is ring origin `o` at entry `p / 16 − o · s` of the tiled row, the block `16 · s` positions named by
-    /// the table's entry `p / (16 · s) − o`, tile `(p / 16) mod s`. Every position a sliding window of 1,024 reads
-    /// behind a row the ring still holds lies on such an entry, and an unmapped entry stays unmapped in every tile.
-    ///
-    /// **Mutation caught:** a tiled entry that does not scale by `s` or does not add the tile, an origin not scaled by
-    /// `s`, or a ring counted in sixteen-position tiles where the table counts blocks of `16 · s`.
-    #[test]
-    fn a_tiled_lane_reads_every_window_position_at_its_ring_entry() {
-        let window = 1024;
-        for slices in [2_usize, 4] {
-            let block = 16 * slices;
-            for last in [window - 1, window, 3 * window + 7, 9 * window + block - 1] {
-                let first = (last + 1).saturating_sub(window);
-                let origin = first / block;
-                let held = last / block - origin + 1;
-                assert!(
-                    held <= ring_blocks(window, 1, block),
-                    "a ring of {slices} slices holds {held} table blocks past its bound"
-                );
-                // (the ring's row: its blocks from the origin, then one unmapped entry)
-                let row: Vec<u32> = (0..held as u32)
-                    .map(|index| 1000 + 7 * index)
-                    .chain([u32::MAX])
-                    .collect();
-                let raw: Vec<u8> = row.iter().flat_map(|entry| entry.to_le_bytes()).collect();
-                let tiled: Vec<u32> = tiled_entries(&raw, slices)
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|word| u32::from_le_bytes(*word))
-                    .collect();
-                assert_eq!(tiled.len(), row.len() * slices);
-                for position in first..=last {
-                    let at = position / 16 - origin * slices;
-                    let table = row[position / block - origin];
-                    assert_eq!(
-                        tiled[at],
-                        table * slices as u32 + ((position / 16) % slices) as u32,
-                        "position {position} of a ring at block {origin}, {slices} slices"
-                    );
-                }
-                assert!(
-                    tiled[held * slices..]
-                        .iter()
-                        .all(|entry| *entry == u32::MAX),
-                    "an unmapped entry mapped in a tile"
-                );
-            }
-        }
     }
 }

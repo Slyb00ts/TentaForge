@@ -151,6 +151,12 @@ impl NvidiaSeatPool {
         self.map_mut()
     }
 
+    /// **The positions a block of the pool's table holds**: the engine's sixteen, or a group cut in sequence slices'
+    /// `16 · s` (ADR-0049 amendment of 2026-12-12, each rank its own sixteen rows of a table block).
+    pub(crate) fn block(&self) -> usize {
+        self.map().geometry().block_positions()
+    }
+
     fn map_mut(&mut self) -> &mut BlockTable {
         match &mut self.pool.table {
             KvTable::Whole(table) => table,
@@ -167,7 +173,7 @@ impl NvidiaSeatPool {
         pool_blocks: usize,
         block_bytes: u64,
     ) -> NvidiaResult<Self> {
-        Self::cut(seats, window, pool_blocks, block_bytes, None)
+        Self::cut(seats, window, pool_blocks, block_bytes, (None, BLOCK))
     }
 
     /// **`seats` seats of `lanes`' lanes each** (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05, decisions 2 to
@@ -184,13 +190,20 @@ impl NvidiaSeatPool {
         pool_blocks: usize,
         block_bytes: u64,
         (lanes, widest): (Option<&KvLanes>, usize),
+        block: usize,
     ) -> NvidiaResult<Self> {
         let Some(lanes) = lanes.filter(|lanes| lanes.lanes().len() > 1) else {
-            return Self::new(seats, window, pool_blocks, block_bytes);
+            return Self::cut(seats, window, pool_blocks, block_bytes, (None, block));
         };
         let word = ring_word(lanes, widest, widest)?;
-        let seat_lanes = SeatLanes::of(lanes, BLOCK, seats, word).ok_or(NvidiaRefusal::TooLarge)?;
-        Self::cut(seats, window, pool_blocks, block_bytes, Some(seat_lanes))
+        let seat_lanes = SeatLanes::of(lanes, block, seats, word).ok_or(NvidiaRefusal::TooLarge)?;
+        Self::cut(
+            seats,
+            window,
+            pool_blocks,
+            block_bytes,
+            (Some(seat_lanes), block),
+        )
     }
 
     /// The pool of [`Self::new`] and [`Self::in_lanes`]: a region a seat, or a region a lane of a seat of `lanes`.
@@ -199,20 +212,20 @@ impl NvidiaSeatPool {
         window: usize,
         pool_blocks: usize,
         block_bytes: u64,
-        lanes: Option<SeatLanes>,
+        (lanes, block): (Option<SeatLanes>, usize),
     ) -> NvidiaResult<Self> {
-        if seats == 0 || pool_blocks == 0 {
+        if seats == 0 || pool_blocks == 0 || block == 0 {
             return Err(NvidiaRefusal::Empty);
         }
         let window = window
-            .div_ceil(BLOCK)
+            .div_ceil(block)
             .max(1)
-            .checked_mul(BLOCK)
+            .checked_mul(block)
             .ok_or(NvidiaRefusal::TooLarge)?;
         let regions = lanes.as_ref().map_or(seats, SeatLanes::regions);
         // One element a position: the table is asked for blocks and rows, never for element
         // offsets, which are the engine's (its pool is addressed by block id).
-        let geometry = CacheGeometry::new(window, regions, 1, BLOCK).map_err(refused)?;
+        let geometry = CacheGeometry::new(window, regions, 1, block).map_err(refused)?;
         let mut map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
         if let Some(lanes) = &lanes {
             lanes.hold_rings(&mut map).map_err(refused)?;
@@ -269,8 +282,8 @@ impl NvidiaSeatPool {
             ));
         }
         let word = ring_word(lanes, word_rows, widest)?;
-        let seat_lanes =
-            SeatLanes::of(lanes, BLOCK, self.seats(), word).ok_or(NvidiaRefusal::TooLarge)?;
+        let seat_lanes = SeatLanes::of(lanes, self.block(), self.seats(), word)
+            .ok_or(NvidiaRefusal::TooLarge)?;
         self.pool
             .lay_lanes(seat_lanes)
             .map_err(|_| NvidiaRefusal::TooLarge)
@@ -728,6 +741,7 @@ impl NvidiaSeatPool {
             limits.pool_blocks,
             pool_block_bytes_in(shape, kv_e4m3)?,
             lanes,
+            BLOCK,
         )
     }
 
@@ -807,7 +821,7 @@ impl NvidiaSeatPool {
             .map(|(seat, promise)| (*promise).max(self.held_blocks(seat)))
             .max()
             .unwrap_or(0)
-            * BLOCK
+            * self.block()
     }
 
     /// **The blocks promised and not yet held**, over every seat: what the pool may still map for the promises it made.
@@ -848,7 +862,9 @@ impl NvidiaSeatPool {
         positions: usize,
     ) -> NvidiaResult<Option<(usize, usize)>> {
         self.admit(seat)?;
-        let blocks = positions.div_ceil(BLOCK).min(self.window / BLOCK);
+        let blocks = positions
+            .div_ceil(self.block())
+            .min(self.window / self.block());
         // a pool backed in extents holds the live seats' keep tails by the shared rule (`SeatPool::store_promise_shortfall`,
         // asked by its model beside the budget it can still back)
         if let Some(rule) = self.store.filter(|_| !self.in_extents()) {
@@ -920,7 +936,7 @@ impl NvidiaSeatPool {
     /// blocks only prefix handles hold.
     fn unspillable(&self) -> usize {
         let frozen: usize = (0..self.pool.lanes.regions())
-            .map(|region| self.map().frozen_positions(region).unwrap_or(0) / BLOCK)
+            .map(|region| self.map().frozen_positions(region).unwrap_or(0) / self.block())
             .sum();
         frozen + self.map().cached_only_blocks()
     }
@@ -1001,7 +1017,7 @@ impl NvidiaSeatPool {
             if positions > self.window {
                 return Err(NvidiaRefusal::TooLarge);
             }
-            if positions.div_ceil(BLOCK) > self.map().held(seat).map_err(refused)? {
+            if positions.div_ceil(self.block()) > self.map().held(seat).map_err(refused)? {
                 growing.push((seat, positions));
             }
         }
@@ -1152,7 +1168,7 @@ impl NvidiaSeatPool {
         self.admit(seat)?;
         if self.lanes() == 1 {
             return Ok(positions
-                .div_ceil(BLOCK)
+                .div_ceil(self.block())
                 .saturating_sub(self.held_blocks(seat))
                 .saturating_sub(self.room_for(seat)?));
         }
@@ -1207,7 +1223,7 @@ impl NvidiaSeatPool {
         for &(seat, positions) in reaches {
             growth += if self.lanes() == 1 {
                 positions
-                    .div_ceil(BLOCK)
+                    .div_ceil(self.block())
                     .saturating_sub(self.map().held(seat).map_err(refused)?)
             } else {
                 seat_growth(self.map(), &self.pool.lanes, seat, positions)?
@@ -1228,7 +1244,7 @@ impl NvidiaSeatPool {
         if self.card_spills {
             return Ok(());
         }
-        let order = self.spill_classes(seat, self.held(seat) / BLOCK)?;
+        let order = self.spill_classes(seat, self.held(seat) / self.block())?;
         spill_for(trial, self.store, &order, seat, positions).map(drop)
     }
 
@@ -1329,8 +1345,8 @@ impl NvidiaSeatPool {
     }
 
     /// Blocks of one window.
-    pub(crate) const fn window_blocks(&self) -> usize {
-        self.window / BLOCK
+    pub(crate) fn window_blocks(&self) -> usize {
+        self.window / self.block()
     }
 
     /// What one pool block costs over every attention layer.
@@ -1350,7 +1366,7 @@ impl NvidiaSeatPool {
         let bytes = self.map().row_le_bytes(region).map_err(refused)?;
         Ok(crate::engine::pool_device::engine_row(
             &bytes,
-            self.window / BLOCK,
+            self.window / self.block(),
         ))
     }
 
@@ -1361,7 +1377,7 @@ impl NvidiaSeatPool {
     pub(crate) fn image_blocks(&mut self, seat: usize, end: usize) -> NvidiaResult<Vec<u32>> {
         self.admit(seat)?;
         if self.lanes() == 1 {
-            return self.blocks_of(seat, end.div_ceil(BLOCK));
+            return self.blocks_of(seat, end.div_ceil(self.block()));
         }
         let (table, lanes) = self.table_and_lanes();
         let (_, runs) = lanes.image_runs(table, seat, end, false).map_err(refused)?;
@@ -1384,7 +1400,7 @@ impl NvidiaSeatPool {
         if self.lanes() == 1 {
             let row = self.map_and_row(seat, end)?;
             let blocks = row
-                .get(..end.div_ceil(BLOCK))
+                .get(..end.div_ceil(self.block()))
                 .map(<[u32]>::to_vec)
                 .ok_or(NvidiaRefusal::TooLarge)?;
             return Ok((
@@ -1416,7 +1432,8 @@ impl NvidiaSeatPool {
         let room = self.pool.lanes.image_room(seat, end);
         let mut growth = 0usize;
         for &(region, positions) in &room {
-            growth += (positions / BLOCK).saturating_sub(self.map().held(region).map_err(refused)?);
+            growth += (positions / self.block())
+                .saturating_sub(self.map().held(region).map_err(refused)?);
         }
         let short = growth.saturating_sub(seat_room(self.map(), &self.pool.lanes, seat)?);
         if short > 0 {
@@ -1488,7 +1505,9 @@ impl NvidiaSeatPool {
         self.admit(seat)?;
         if self.lanes() > 1 {
             // (a lane's store slots are shared as its card blocks are: a ring pool's handles name them)
-            let positions = blocks.checked_mul(BLOCK).ok_or(NvidiaRefusal::TooLarge)?;
+            let positions = blocks
+                .checked_mul(self.block())
+                .ok_or(NvidiaRefusal::TooLarge)?;
             let (table, lanes) = self.table_and_lanes();
             return lanes.share_lanes(table, seat, positions).map_err(refused);
         }
@@ -1539,7 +1558,7 @@ impl NvidiaSeatPool {
                 "a mapping answered for another seat",
             ));
         }
-        self.set_held(seat, physical.len() * BLOCK);
+        self.set_held(seat, physical.len() * self.block());
         Ok(vec![LaneRow {
             region: seat,
             row: self.row_of(seat)?,
@@ -1861,7 +1880,7 @@ fn one_growth(
     seat: usize,
     positions: usize,
 ) -> Option<Result<(), usize>> {
-    let needed = positions.div_ceil(BLOCK);
+    let needed = positions.div_ceil(map.geometry().block_positions());
     if needed > map.blocks_per_region() {
         return None;
     }
@@ -1906,7 +1925,9 @@ fn lane_batch_counted(
         let mut seat_lanes = Vec::with_capacity(lanes.lanes());
         for (region, first) in lanes.lane_regions(seat) {
             let held = map.held(region).ok()?;
-            let needed = positions.saturating_sub(first).div_ceil(BLOCK);
+            let needed = positions
+                .saturating_sub(first)
+                .div_ceil(map.geometry().block_positions());
             if needed > map.blocks_per_region() {
                 return None;
             }
@@ -1972,7 +1993,7 @@ fn image_claim_counted(map: &BlockTable, room: &[(usize, usize)]) -> Option<Resu
     let mut lanes = Vec::with_capacity(room.len());
     for &(region, positions) in room {
         let held = map.held(region).ok()?;
-        let needed = positions.div_ceil(BLOCK);
+        let needed = positions.div_ceil(map.geometry().block_positions());
         if needed > map.blocks_per_region() {
             return None;
         }
@@ -2004,7 +2025,7 @@ fn seat_growth(
     for (region, first) in lanes.lane_regions(seat) {
         growth += positions
             .saturating_sub(first)
-            .div_ceil(BLOCK)
+            .div_ceil(map.geometry().block_positions())
             .saturating_sub(map.held(region).map_err(refused)?);
     }
     Ok(growth)
@@ -2058,7 +2079,7 @@ fn spill_for(
         return Ok(Vec::new());
     };
     let wanted = positions
-        .div_ceil(BLOCK)
+        .div_ceil(map.geometry().block_positions())
         .saturating_sub(map.held(seat).map_err(refused)?);
     let mut answers = Vec::new();
     for class in order {
@@ -2877,8 +2898,9 @@ pub(crate) mod tests {
         let (lanes, _, window) = e2b_lanes();
         let count = lanes.lanes().len();
         let seat_window = 4 * window;
-        let mut pool = NvidiaSeatPool::in_lanes(2, seat_window, blocks, 1, (Some(&lanes), 256))
-            .expect("a ring pool");
+        let mut pool =
+            NvidiaSeatPool::in_lanes(2, seat_window, blocks, 1, (Some(&lanes), 256), BLOCK)
+                .expect("a ring pool");
         pool.set_rewinds(true);
         pool.bind_word(&lanes, word, 256).expect("bound");
         assert_eq!(pool.reserve(0, promise).expect("asked"), None);
@@ -2934,7 +2956,7 @@ pub(crate) mod tests {
         for table in 0..3000 {
             let blocks = 60 + draw(601);
             let mut pool =
-                NvidiaSeatPool::in_lanes(seats, seat_window, blocks, 1, (Some(&lanes), 256))
+                NvidiaSeatPool::in_lanes(seats, seat_window, blocks, 1, (Some(&lanes), 256), BLOCK)
                     .expect("a ring pool");
             pool.set_rewinds(true);
             pool.bind_word(&lanes, word, 256).expect("bound");
@@ -3019,7 +3041,7 @@ pub(crate) mod tests {
         for table in 0..3000 {
             let blocks = 60 + draw(601);
             let mut pool =
-                NvidiaSeatPool::in_lanes(seats, seat_window, blocks, 1, (Some(&lanes), 256))
+                NvidiaSeatPool::in_lanes(seats, seat_window, blocks, 1, (Some(&lanes), 256), BLOCK)
                     .expect("a ring pool");
             pool.set_rewinds(true);
             pool.bind_word(&lanes, word, 256).expect("bound");
@@ -3084,8 +3106,9 @@ pub(crate) mod tests {
         let seat_window = 64 * window;
         let card = 2 * count * 2 * window / BLOCK + 64;
         let pool = || {
-            let mut pool = NvidiaSeatPool::in_lanes(2, seat_window, card, 1, (Some(&lanes), 256))
-                .expect("a ring pool");
+            let mut pool =
+                NvidiaSeatPool::in_lanes(2, seat_window, card, 1, (Some(&lanes), 256), BLOCK)
+                    .expect("a ring pool");
             pool.set_rewinds(true);
             pool.bind_word(&lanes, 256, 256).expect("bound");
             pool
@@ -3379,6 +3402,7 @@ pub(crate) mod tests {
             3 * count * 2 * window / BLOCK,
             1,
             (Some(&lanes), 256),
+            BLOCK,
         )
         .expect("a ring pool");
         let regions = |seat: usize| (seat * count..(seat + 1) * count).collect::<Vec<_>>();
@@ -3420,7 +3444,14 @@ pub(crate) mod tests {
         let (lanes, _, window) = e2b_lanes();
         let count = lanes.lanes().len();
         assert!(matches!(
-            NvidiaSeatPool::in_lanes(1, window, count * window / BLOCK, 1, (Some(&lanes), 8)),
+            NvidiaSeatPool::in_lanes(
+                1,
+                window,
+                count * window / BLOCK,
+                1,
+                (Some(&lanes), 8),
+                BLOCK
+            ),
             Err(NvidiaRefusal::NotComputed(_))
         ));
         let mut pool = NvidiaSeatPool::in_lanes(
@@ -3429,6 +3460,7 @@ pub(crate) mod tests {
             2 * count * window / BLOCK,
             1,
             (Some(&lanes), 256),
+            BLOCK,
         )
         .expect("a ring pool");
         for word in [tenta_pool_runtime::RING_CHAIN - 1, 257] {
@@ -3467,7 +3499,8 @@ pub(crate) mod tests {
         .expect("the rows")
         .one_lane();
         for kv in [None, Some(&one)] {
-            let mut pool = NvidiaSeatPool::in_lanes(2, 60, 5, 1024, (kv, 256)).expect("a pool");
+            let mut pool =
+                NvidiaSeatPool::in_lanes(2, 60, 5, 1024, (kv, 256), BLOCK).expect("a pool");
             let mut twin = NvidiaSeatPool::new(2, 60, 5, 1024).expect("a pool");
             assert_eq!(pool.lanes(), 1);
             let rows = pool.map_and_rows(1, 20).expect("two blocks");

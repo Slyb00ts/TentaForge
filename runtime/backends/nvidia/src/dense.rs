@@ -1041,6 +1041,9 @@ pub(crate) struct DenseRankPlace {
     /// the rank gathers every rank's attended columns before the projection. `None` past a pair: the projection runs
     /// over the rank's own columns and its partial sum is all-reduced.
     pub whole_attention: Option<u32>,
+    /// **The rank's sequence slice** where the group's layers are cut in sequence slices (ADR-0049 amendment of
+    /// 2026-12-12, a pair of Gemma 4's 12B or E2B): `None` for a group cut by key heads.
+    pub slice: Option<RankSlice>,
     /// **The rank's index in its group**: rank zero's logits are the group's (every rank holds the whole residual stream
     /// and computes the logits, so each makes a chained step's picks on its own card), and a pair's rank `r` attends the
     /// columns `r * attention..` of the whole attended row.
@@ -1048,6 +1051,29 @@ pub(crate) struct DenseRankPlace {
     /// **Whether the rank caches every key head of the model's widest kind** (Gemma 4's query heads shared over a
     /// replicated key head, E2B's one key head a kind): the group's layout is then `whole`, as its placement answers.
     pub replicated_key_heads: bool,
+}
+
+/// **A rank's place in a group cut in sequence slices** (ADR-0049 amendment of 2026-12-12): its slice of `slices` (a
+/// power of two, the pair's two), and the query heads whose output columns it projects once every slice's records of them
+/// are folded (`own_first..own_first + own_heads`). It attends every query head over its slice on a layer of a kind the
+/// shared rule slices; each kind is cut by its own rule, so a kind whose key heads the ranks divide (the 12B's sliding
+/// layers) attends its own query heads over its key-head share, read from the pool in tiles of the group's table block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RankSlice {
+    pub slice: u32,
+    pub slices: u32,
+    pub own_first: u32,
+    pub own_heads: u32,
+    /// Whether the sliding and the full layers (in that order) are cut in sequence slices; a kind that is not is cut by
+    /// key heads.
+    pub kinds: [bool; 2],
+}
+
+impl RankSlice {
+    /// Whether a layer of the kind `sliding` names is cut in sequence slices.
+    pub(crate) const fn slices_kind(&self, sliding: bool) -> bool {
+        self.kinds[if sliding { 0 } else { 1 }]
+    }
 }
 
 /// **A dense engine's place in a tensor group, built**: the exchange every layer meets at and the gathered rows' arrays.
@@ -2072,6 +2098,26 @@ impl DenseEngine {
         self.program.kv_lanes()
     }
 
+    /// **The positions a block of the engine's table holds**: sixteen, or `16 · s` on a rank of a Gemma 4 group cut in
+    /// sequence slices (ADR-0049 amendment of 2026-12-12), whose pool block holds the rank's sixteen rows of it.
+    #[must_use]
+    pub fn table_block_positions(&self) -> usize {
+        match &self.program {
+            DenseProgram::Gemma4(gemma) => gemma.table_block_positions(),
+            DenseProgram::Llama(_) => crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+        }
+    }
+
+    /// **The slices of the widest kind's cut** (`Gemma4Part::widest_slices`): one for any program but a sliced Gemma 4
+    /// rank's.
+    #[must_use]
+    pub fn widest_slices(&self) -> usize {
+        match &self.program {
+            DenseProgram::Gemma4(gemma) => gemma.widest_slices(),
+            DenseProgram::Llama(_) => 1,
+        }
+    }
+
     /// **The bytes one block takes in one pool** (a layer's keys or its values): the kernels' own block
     /// ([`Self::pool_block_bytes`]). It was the reservation over the block count, which a growable reservation rounded to
     /// its granule makes larger than the block wherever the block is no divisor of the granule (an E4M3 block of 17,408
@@ -3004,7 +3050,8 @@ impl DenseEngine {
                     .max()
                     .unwrap_or(0);
                 let stride = gemma.table_blocks(lane, &self.limits)? as usize;
-                if width > stride {
+                // a lane read in tiles takes `tiles` entries a table entry (`tenta_pool_runtime::tiled_entries`)
+                if width * gemma.lane_tile(lane) as usize > stride {
                     return Err(EngineError(format!(
                         "lane {lane}: a table row of {width} entries is wider than the lane's step table rows of \
                          {stride} entries"
@@ -3054,9 +3101,20 @@ impl DenseEngine {
                 let Some((width, stride)) = *ring_row else {
                     continue;
                 };
-                let narrow = runs.of_row_bytes((4 * width, 4 * stride));
+                let tiles = gemma.lane_tile(lane) as usize;
+                let narrow = runs.of_row_bytes((4 * width * tiles, 4 * stride));
                 narrow.build(&mut table, |row, bytes| {
                     let at = (rows[row].slot as usize * lanes + lane) * per;
+                    if tiles > 1 {
+                        // (ADR-0049 amendment of 2026-12-12: a lane cut by key heads in a sliced group reads block
+                        // `b`'s tile `k` at entry `tiles · b + k`)
+                        let mut raw = self.tables[at..at + 4 * width].to_vec();
+                        if let Some(cut) = self.kv.pool_table_cut(row) {
+                            cut.apply(&mut raw);
+                        }
+                        bytes.copy_from_slice(&tenta_pool_runtime::tiled_entries(&raw, tiles));
+                        return;
+                    }
                     bytes.copy_from_slice(&self.tables[at..at + 4 * width]);
                     if let Some(cut) = self.kv.pool_table_cut(row) {
                         cut.apply(bytes);
@@ -3067,12 +3125,14 @@ impl DenseEngine {
                     .map_err(fail)?;
             }
             for lane in 0..lanes {
+                // a lane read in tiles begins its row at `tiles` times the table's origin
+                let tiles = gemma.lane_tile(lane);
                 let origins = rows
                     .iter()
                     .map(|row| {
                         self.origins
                             .get(row.slot as usize * lanes + lane)
-                            .copied()
+                            .map(|origin| origin * tiles)
                             .ok_or_else(|| {
                                 EngineError(format!("seat {} is outside the limits", row.slot))
                             })
@@ -4205,6 +4265,7 @@ impl DenseEngine {
                             place: None,
                             select: None,
                             store: None,
+                            slice: None,
                         }
                         .pass(k_pool, v_pool, ring, None)?;
                     } else {

@@ -1106,7 +1106,8 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 /// row groups to one, and a digest of the output bits, so a walk's rewrite is held to its bits as it is timed (every
 /// form's digest the same).
 ///
-/// Each case runs on the kernel and on probe libraries that take a part of the walk away
+/// Each case runs on the kernel, on the walk's score loop at the whole unroll it ran before 2026-12-15 (its digest the
+/// kernel's: the same ops in the same order), and on probe libraries that take a part of the walk away
 /// (`KernelSet::compile_probing`, `ATTENTION_PROBE_*`): what the walk costs without that part. The probes' answers are
 /// not attention, and a probe changes the code the compiler makes of the rest, so a part's cost is read only roughly.
 #[test]
@@ -1121,8 +1122,12 @@ fn gemma4_prompt_walk_speed() {
         ("12B", layout_12b(6), 0, 5),
         ("31B", layout_31b(6), 0, 5),
     ];
-    let probes: [(&str, Option<&str>); 10] = [
+    let probes: [(&str, Option<&str>); 11] = [
         ("kernel", None),
+        (
+            "the whole unroll",
+            Some("#define GEMMA4_PROMPT_SCORE_UNROLL 64\n"),
+        ),
         (
             "no score ops",
             Some("#define ATTENTION_PROBE_NO_SCORE_OPS 1\n"),
@@ -1163,6 +1168,9 @@ fn gemma4_prompt_walk_speed() {
         ),
     ];
     let forms = row_forms(&opened);
+    // the kernel's digest of each case, which every form and the whole unroll must answer
+    let mut kernel_digests: std::collections::HashMap<(&str, &str), u64> =
+        std::collections::HashMap::new();
     for (name, (shape, rows), sliding_layer, full_layer) in layouts {
         let full = reading(&shape, &rows, full_layer);
         let sliding = reading(&shape, &rows, sliding_layer);
@@ -1235,11 +1243,13 @@ fn gemma4_prompt_walk_speed() {
                     })
                     .sum();
                 let flops = 4.0 * layer.heads as f64 * layer.head as f64 * seen;
+                let mut digests = Vec::new();
                 for (at, &row_groups) in forms.iter().enumerate() {
                     let bits = read_f32s(&outputs[at]);
                     let digest = bits.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
                         (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
                     });
+                    digests.push(digest);
                     println!(
                         "PROMPTWALK [{probe}] {name} {}/{}x{} {label} rows={}: {:.3} ms, {:.1} TFLOPS, ratio {:.3}, digest {digest:016x}",
                         layer.heads,
@@ -1250,6 +1260,26 @@ fn gemma4_prompt_walk_speed() {
                         flops / best[at] / 1e12,
                         best[at] / best[0]
                     );
+                }
+                // the kernel and the whole unroll answer attention: every row form the same bits, and the whole unroll the kernel's
+                // (the other probes' answers are not attention, and "no barriers" races)
+                match probe {
+                    "kernel" | "the whole unroll" => {
+                        assert!(
+                            digests.iter().all(|digest| *digest == digests[0]),
+                            "{probe} {name} {label}: the row forms' digests differ"
+                        );
+                        if probe == "kernel" {
+                            kernel_digests.insert((name, label), digests[0]);
+                        } else {
+                            assert_eq!(
+                                Some(&digests[0]),
+                                kernel_digests.get(&(name, label)),
+                                "{name} {label}: the whole unroll's digest is not the kernel's"
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1402,7 +1432,9 @@ fn decode_rows_in_parts(
 /// **Gemma 4's attention in parts answers the whole span's bits** (ADR-0069 B3, the stream window's road): the prompt
 /// walk over the parts of [`PART_CUTS`] with a carry between them, and the decode partials of each part into one buffer
 /// before the one combine, each give every row of every run the bits of the one resident dispatch, on a sliding layer
-/// (a part wholly below a row's window carries it unchanged) and a full layer, E2B's layout.
+/// (a part wholly below a row's window carries it unchanged) and a full layer, E2B's layout, and on the 31B's full layer
+/// (32 query heads over 4 of 512, whose walk runs two row groups a threadgroup; [`prompt_rows_in_parts`] runs both
+/// forms).
 ///
 /// Each part reads through a table whose blocks outside the part are a block of NaN keys and values, as the stream
 /// window maps only the blocks it holds: a part that reads or writes past its own chunks answers NaN.
@@ -1414,9 +1446,10 @@ fn decode_rows_in_parts(
 #[ignore = "opens the Metal device"]
 fn the_gemma4_attention_in_parts_answers_the_whole_spans_bits() {
     let opened = &open!();
-    let (shape, rows) = layout(35, 15, 1);
-    for layer in [0_usize, 4, 19] {
-        let reading = reading(&shape, &rows, layer);
+    let e2b = layout(35, 15, 1);
+    let big = layout_31b(6);
+    for ((shape, rows), layer) in [(&e2b, 0_usize), (&e2b, 4), (&e2b, 19), (&big, 5)] {
+        let reading = reading(shape, rows, layer);
         // one block more than the seats hold: the poison block, NaN keys and values
         let mut pool = Pool::new(
             rows.row_elements(),

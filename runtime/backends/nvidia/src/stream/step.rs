@@ -1819,6 +1819,7 @@ impl NvidiaStreamEngine {
                 }
                 None => self.kv.read_in_place(at),
             },
+            slice: None,
         }
         .pass(&qsa.k_pool, &qsa.v_pool, None, None)?;
         Ok(())

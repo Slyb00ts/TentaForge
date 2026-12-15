@@ -65,7 +65,7 @@ use crate::emitter::kernels::{
     k_slices, kquant_gemm, mxfp4_gemm, mxfp4_quantize, paged_flash_decode, paged_flash_split,
     q4_0_gemm, q8_gemm,
 };
-use crate::engine::pass_attention::{PassAttention, QuantisedRows, WindowedPlace};
+use crate::engine::pass_attention::{PassAttention, QuantisedRows, SliceAttention, WindowedPlace};
 use crate::engine::{
     BlockScaledKernel, CUDA_POOL_BLOCK_POSITIONS, DECODE_UNROLLS, EngineError, EngineLimits,
     FlashDecode, block_scaled_kernel, block_scaled_launch, e, f, fail, flash_decode_allocation,
@@ -190,8 +190,17 @@ struct Gemma4Layer {
     /// and origins.
     lane: usize,
     slot: usize,
-    /// Its producer's offset in elements in the row (its own where it owns its keys and values).
+    /// Its producer's offset in elements in the row (its own where it owns its keys and values), in its tiles' rows
+    /// (the place's offset over [`Self::tiles`]).
     offset: u32,
+    /// **The tiles of the group's table block its lane is read in** (ADR-0049 amendment of 2026-12-12, each kind by its
+    /// own rule): one, or `s` for a layer a rank of a group cut in `s` sequence slices holds by key heads (the 12B's
+    /// sliding layers), whose rows are `1/s` of the pool's pitch, `s` of them a pool row
+    /// (`tenta_pool_runtime::tiled_entries`).
+    tiles: u32,
+    /// Whether the layer is cut in sequence slices: it attends every query head over its slice and its records are folded
+    /// over the slices.
+    sliced: bool,
     feed_forward: u32,
     query: Gemma4Matrix,
     /// An owning layer's key and value matrices and its key norm; no value matrix where its values are read from its
@@ -266,6 +275,9 @@ struct Gemma4Kernels {
     /// The split attention of the sliding layers (the windowed builds) and of the full layers.
     sliding: FlashDecode,
     full: FlashDecode,
+    /// **A sliced rank's fold of its slices' records by head width** (`paged_flash_split::paged_flash_fold_slices_f32`,
+    /// ADR-0049 amendment of 2026-12-12); empty off a group cut in sequence slices.
+    fold: BTreeMap<u32, Function>,
 }
 
 /// **The block-scaled MXFP4 products** the mixed engine's MXFP4 matrices run (`engine::block_scaled_kernel` picks one a
@@ -537,12 +549,78 @@ pub(super) struct Gemma4Part {
     lane_buffers: Vec<Gemma4LaneBuffers>,
     /// **The lanes the pool is laid out by** ([`KvRows::lanes`]): what the seat pool cuts a seat's regions by.
     kv_lanes: KvLanes,
+    /// **The tiles of the table block each lane is read in** ([`Gemma4Layer::tiles`]), one a lane; its step table rows
+    /// hold that many entries a table entry ([`lane_table_blocks`]).
+    lane_tiles: Vec<u32>,
     /// **Gemma 4's DFlash drafter** where one is attached ([`DenseEngine::attach_gemma4_drafter`]): the pass captures the
     /// layers it reads and the engine appends each pass's rows behind it.
     drafter: Option<Box<Gemma4Drafter>>,
+    /// **A rank's slice and its record arrays** where the group is cut in sequence slices (ADR-0049 amendment of
+    /// 2026-12-12); `None` on one card and on a group cut by key heads.
+    slice: Option<Gemma4SliceRecords>,
+}
+
+/// **A sliced rank's record arrays** ([`slice_buffer_sizes`]): each layer's attention leaves every (row, head)'s record of
+/// the rank's slice, its own heads' in `own` (`[row][own_heads][record]`) and the others' in `peer`; the pair's gather by
+/// columns lays both ranks' `peer` rows side by side in `whole` (rank `r`'s at `r` times a `peer` row), and the fold
+/// reads the rank's own heads of each slice in slice order.
+struct Gemma4SliceRecords {
+    rank: super::RankSlice,
+    own: DeviceBuffer,
+    peer: DeviceBuffer,
+    whole: DeviceBuffer,
+}
+
+/// **The bytes of a sliced rank's record arrays for `rows` rows** ([`Gemma4SliceRecords`]: `own`, `peer`, `whole`), a
+/// record the widest head's (`paged_flash_split::slice_record_floats`), the query heads `widths`' over `slices` ranks;
+/// what the build allocates and the working set prices beside [`buffer_sizes`].
+fn slice_buffer_sizes(widths: &Gemma4Widths, slices: u32, rows: usize) -> [u64; 3] {
+    let record = 4 * u64::from(paged_flash_split::slice_record_floats(widths.widest()));
+    let own = u64::from(widths.query_heads / slices.max(1));
+    let peer = u64::from(widths.query_heads).saturating_sub(own);
+    let rows = rows as u64;
+    [
+        rows * own * record,
+        rows * peer * record,
+        rows * peer * record * u64::from(slices),
+    ]
 }
 
 impl Gemma4Part {
+    /// **The positions a block of the engine's table holds**: sixteen, `16 · s` on a rank cut in sequence slices.
+    pub(super) fn table_block_positions(&self) -> usize {
+        self.slice
+            .as_ref()
+            .map_or(1, |slice| slice.rank.slices as usize)
+            * CUDA_POOL_BLOCK_POSITIONS as usize
+    }
+
+    /// **The slices of the widest kind's cut** (ADR-0049 amendment of 2026-12-12, each kind by its own rule): `s` where
+    /// the layer of the most key/value elements in the model's rows is cut in sequence slices (E2B's full layers), one
+    /// where it is cut by key heads (the 12B's sliding layers) or on one card; the layout a group answers, as its
+    /// placement (`plugin::span`'s `gemma4_tensor_placement`) and AMD's ranks answer it.
+    pub(super) fn widest_slices(&self) -> usize {
+        let Some(records) = &self.slice else {
+            return 1;
+        };
+        self.layers
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, layer)| {
+                (
+                    layer.kv_heads * layer.tiles.max(1) * layer.head,
+                    std::cmp::Reverse(*index),
+                )
+            })
+            .map_or(1, |(_, layer)| {
+                if layer.sliced {
+                    records.rank.slices as usize
+                } else {
+                    1
+                }
+            })
+    }
+
     /// **A pool element's bytes**: 1 where the pool holds E4M3 codes ([`Gemma4Kernels::codes`]), else 2.
     pub(super) const fn element_bytes(&self) -> usize {
         if self.kernels.codes { 1 } else { 2 }
@@ -588,9 +666,14 @@ impl Gemma4Part {
     /// # Errors
     /// A lane past the pool's lanes, or a stride past 32 bits.
     pub(super) fn table_blocks(&self, lane: usize, limits: &EngineLimits) -> R<u32> {
-        let blocks = lane_table_blocks(&self.kv_lanes, lane, limits)
+        let blocks = lane_table_blocks(&self.kv_lanes, lane, limits, self.lane_tile(lane))
             .ok_or_else(|| EngineError(format!("lane {lane} is past the pool's lanes")))?;
         u32::try_from(blocks).map_err(fail)
+    }
+
+    /// **The tiles of the table block lane `lane` is read in** ([`Gemma4Layer::tiles`]): one past the lanes.
+    pub(super) fn lane_tile(&self, lane: usize) -> u32 {
+        self.lane_tiles.get(lane).copied().unwrap_or(1)
     }
 
     /// **The tables and origins a step's rows are written into**, lane 0's table `table` (the engine's own,
@@ -2807,6 +2890,25 @@ impl DenseEngine {
                     .into(),
             ));
         }
+        // **a rank cut in sequence slices** (ADR-0049 amendment of 2026-12-12): a pair's, each rank half of every layer's
+        // query heads to project
+        let slice = place.as_ref().and_then(|place| place.slice);
+        if let Some(rank) = slice {
+            let heads = metadata
+                .gemma4
+                .as_ref()
+                .map_or(0, |block| block.query_heads);
+            if rank.slices != 2
+                || rank.slice >= rank.slices
+                || rank.own_heads * rank.slices != heads
+                || rank.own_first + rank.own_heads > heads
+            {
+                return Err(EngineError(format!(
+                    "a Gemma 4 rank cut in sequence slices is one of a pair projecting half of the {heads} query heads, \
+                     not {rank:?}"
+                )));
+            }
+        }
         let weights_held = held::Held::open(card, held::HeldKind::Weights);
         let steps_held = held::Held::open(card, held::HeldKind::Steps);
         let t = target_of(card)?;
@@ -2830,10 +2932,54 @@ impl DenseEngine {
         let (vocabulary, per_layer) = (block.vocabulary, block.per_layer_input);
         let size = |value: u32| value as usize;
         let count = block.layers.len();
-        let rows =
-            KvRows::of(&metadata.shape).ok_or("the Gemma 4 shape states no key/value rows")?;
+        // a rank cut in sequence slices lays its pool by the model's own rows (`layered_pool_shape`, AMD's): a kind cut by
+        // key heads holds `s` shares a row, its rank's read in tiles of the group's table block
+        let pool_shape = match slice {
+            Some(rank) => {
+                let mut whole = block.clone();
+                for layer in &mut whole.layers {
+                    if !rank.slices_kind(layer.attention != GEMMA4_FULL_ATTENTION) {
+                        layer.kv_heads *= rank.slices;
+                    }
+                }
+                whole
+                    .model_shape()
+                    .map_err(|error| EngineError(format!("a sliced rank's pool shape: {error}")))?
+            }
+            None => metadata.shape,
+        };
+        let rows = KvRows::of(&pool_shape).ok_or("the Gemma 4 shape states no key/value rows")?;
         let lanes = rows.lanes();
         let lane_slots = layer_lanes(&rows, &lanes, count)?;
+        // the lanes a sliced rank reads in tiles (`tenta_pool_runtime::tiled_lanes`, the rule AMD's ranks read)
+        let lane_tiles: Vec<u32> = match slice {
+            Some(rank) => {
+                let sliced: Vec<bool> = block
+                    .layers
+                    .iter()
+                    .map(|layer| rank.slices_kind(layer.attention != GEMMA4_FULL_ATTENTION))
+                    .collect();
+                let tiled = tenta_pool_runtime::tiled_lanes(&sliced, &rows, &lanes)
+                    .map_err(|why| EngineError(why.into()))?;
+                (0..lanes.lanes().len())
+                    .map(|lane| {
+                        if tiled.get(lane).copied().unwrap_or(false) {
+                            rank.slices
+                        } else {
+                            1
+                        }
+                    })
+                    .collect()
+            }
+            None => vec![1; lanes.lanes().len()],
+        };
+        if let Some(lane) = (0..lanes.lanes().len())
+            .find(|&lane| lane_tiles[lane] > 1 && lanes.lanes()[lane].window.is_none())
+        {
+            return Err(EngineError(format!(
+                "lane {lane}: a lane cut by key heads in a group cut in sequence slices is read in tiles only as a ring"
+            )));
+        }
         let pitch = u32::try_from(rows.row_elements()).map_err(fail)?;
         // a block is placed in 64 bits ([`GEMMA4_BLOCK_OFFSET`]): its bytes, `16 * pitch` halves, are one 32-bit word, and
         // the pool's blocks are the table's
@@ -2886,10 +3032,23 @@ impl DenseEngine {
             let name = |suffix: &str| format!("blk.{index}.{suffix}");
             let (head, kv_heads) = (row.head_width, row.kv_heads);
             let sliding = row.attention != GEMMA4_FULL_ATTENTION;
+            let tiles = lane_tiles[lane];
+            let sliced = slice.is_some_and(|rank| rank.slices_kind(sliding));
             let place = rows
                 .place(index)
-                .filter(|place| place.width == size(kv_heads * head))
+                .filter(|place| place.width == size(kv_heads * head * tiles))
                 .ok_or("a Gemma 4 layer has no place of its width in the pool's rows")?;
+            // a tiled layer's rows are `1/tiles` of the pitch, its place's offset in them
+            if !place.offset.is_multiple_of(size(tiles))
+                || !(pitch / tiles).is_multiple_of(KV_ALIGN_ELEMENTS)
+                || !(place.offset / size(tiles)).is_multiple_of(KV_ALIGN_ELEMENTS as usize)
+            {
+                return Err(EngineError(format!(
+                    "layer {index}: its place at element {} of a pitch of {pitch} is no whole \
+                     {KV_ALIGN_ELEMENTS}-element piece in {tiles} tiles",
+                    place.offset
+                )));
+            }
             if !place.offset.is_multiple_of(KV_ALIGN_ELEMENTS as usize) {
                 return Err(EngineError(format!(
                     "layer {index}: its place begins at element {}, not at a whole {KV_ALIGN_ELEMENTS}-element piece",
@@ -2917,7 +3076,14 @@ impl DenseEngine {
                 )));
             }
             let owns = size(row.producer) == index;
-            let (queries, keys) = (size(query_heads * head), size(kv_heads * head));
+            // a sliced rank's layer cut by key heads attends its own query heads; a sliced layer every head
+            let attending = match slice {
+                Some(rank) if !sliced => rank.own_heads,
+                _ => query_heads,
+            };
+            let (queries, keys) = (size(attending * head), size(kv_heads * head));
+            // a sliced rank projects its own query heads' columns of the output (`ShardModel::split_runs`)
+            let projected = size(slice.map_or(query_heads, |rank| rank.own_heads) * head);
             let (hidden_columns, feed_forward) = (size(hidden), size(row.feed_forward));
             let key_value = if owns {
                 Some((
@@ -2950,7 +3116,9 @@ impl DenseEngine {
                 kv_heads,
                 lane,
                 slot,
-                offset: u32::try_from(place.offset).map_err(fail)?,
+                offset: u32::try_from(place.offset / size(tiles)).map_err(fail)?,
+                tiles,
+                sliced,
                 feed_forward: row.feed_forward,
                 query: image.matrix(
                     card,
@@ -2971,7 +3139,7 @@ impl DenseEngine {
                     &mut fill,
                     &name("attn_output.weight"),
                     hidden_columns,
-                    queries,
+                    projected,
                 )?,
                 gate: image.matrix(
                     card,
@@ -3185,6 +3353,7 @@ impl DenseEngine {
                 head_copy.is_some(),
                 bf16_activations && place.is_none(),
                 codes,
+                slice.map_or([false, false], |rank| rank.kinds),
             ),
             (sliding_width, full_width),
             hidden,
@@ -3199,7 +3368,7 @@ impl DenseEngine {
             .unwrap_or(0);
         let widths = Gemma4Widths::of(block).ok_or("the Gemma 4 block's widths")?;
         let stride = |lane: usize| {
-            lane_table_blocks(&lanes, lane, &limits)
+            lane_table_blocks(&lanes, lane, &limits, lane_tiles[lane])
                 .ok_or_else(|| EngineError(format!("lane {lane} is past the pool's lanes")))
         };
         // **the pass scratch's tails** (the coordinator's design of 2026-12-08): every buffer whose bytes follow the rows
@@ -3225,6 +3394,26 @@ impl DenseEngine {
                 )
             })
             .collect::<R<Vec<_>>>()?;
+        let slice = slice
+            .map(|rank| -> R<Gemma4SliceRecords> {
+                let (low, high) = (
+                    slice_buffer_sizes(&widths, rank.slices, floor.max_rows),
+                    slice_buffer_sizes(&widths, rank.slices, limits.max_rows),
+                );
+                let mut each = low
+                    .iter()
+                    .zip(&high)
+                    .map(|(low, bytes)| tails.zeros(card, *low, *bytes));
+                let mut next =
+                    || -> R<DeviceBuffer> { each.next().ok_or("a record array past the sizes")? };
+                Ok(Gemma4SliceRecords {
+                    rank,
+                    own: next()?,
+                    peer: next()?,
+                    whole: next()?,
+                })
+            })
+            .transpose()?;
         let shape = DenseShape {
             layers: lanes.width(),
             hidden,
@@ -3264,7 +3453,9 @@ impl DenseEngine {
             buffers,
             lane_buffers,
             kv_lanes: lanes.clone(),
+            lane_tiles: lane_tiles.clone(),
             drafter: None,
+            slice,
             shape,
         };
         let block_bytes = size(pitch) * CUDA_POOL_BLOCK_POSITIONS as usize * part.element_bytes();
@@ -3329,7 +3520,9 @@ impl DenseEngine {
                 )?;
                 // a pair's prompt passes run their exchanges beside their products where the activations are `Q8`
                 // blocks of whole rows (`Span`)
-                if rank.exchange.borrow().ranks() == 2 && activation_blocks == ActivationBlocks::Q8
+                if rank.exchange.borrow().ranks() == 2
+                    && activation_blocks == ActivationBlocks::Q8
+                    && part.slice.is_none()
                 {
                     rank.overlap = Some(super::ExchangeOverlap::on(card)?);
                 }
@@ -3712,6 +3905,69 @@ impl DenseEngine {
         }
     }
 
+    /// **A sliced rank's fold of a layer's attention** (ADR-0049 amendment of 2026-12-12) over `m` rows of heads of
+    /// `head`: the pair's gather by columns of each rank's records of the other's heads, then the fold of the rank's own
+    /// heads' records of both slices in slice order (`paged_flash_split::paged_flash_fold_slices_f32`) into its attended
+    /// rows (`[m][own_heads · head]` of the attention buffer), the bits of the shared rule's
+    /// `partition::combine_slice_records` over the base-2 maxima.
+    fn gemma4_fold_slices(
+        &self,
+        gemma: &Gemma4Part,
+        records: &Gemma4SliceRecords,
+        head: u32,
+        m: u32,
+    ) -> R<()> {
+        let group = self
+            .group
+            .as_ref()
+            .ok_or("a layer cut in sequence slices off a tensor group")?;
+        let words = paged_flash_split::slice_record_floats(head);
+        let own_heads = records.rank.own_heads;
+        let peer_heads = gemma.query_heads - own_heads;
+        let peer_bytes = peer_heads * words * 4;
+        group.exchange.borrow_mut().gather_columns(
+            &[crate::engine::ColumnField {
+                own: &records.peer,
+                whole: &records.whole,
+                bytes: peer_bytes,
+            }],
+            m,
+            Some(&self.stream),
+        )?;
+        // the other rank's records of this rank's heads: its block of each gathered row
+        let other = 1 - group.rank.min(1);
+        let theirs = view_from(&records.whole, other * peer_bytes as usize)?;
+        let own = view_from(&records.own, 0)?;
+        let (own_pitch, whole_pitch) = (own_heads * words, 2 * peer_heads * words);
+        let ((first, first_pitch), (second, second_pitch)) = if records.rank.slice == 0 {
+            ((&own, own_pitch), (&theirs, whole_pitch))
+        } else {
+            ((&theirs, whole_pitch), (&own, own_pitch))
+        };
+        let fold = gemma
+            .kernels
+            .fold
+            .get(&head)
+            .ok_or("a fold of slices the program did not load")?;
+        let config = paged_flash_split::paged_flash_combine_launch_config(m, own_heads, head)
+            .ok_or("the fold of slices' launch")?;
+        fold.launch(
+            config.grid,
+            config.block,
+            0,
+            &[
+                Arg::View(first),
+                Arg::View(second),
+                Arg::Ptr(&gemma.buffers.attention),
+                Arg::U32(first_pitch),
+                Arg::U32(second_pitch),
+                Arg::U32(own_heads),
+            ],
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
     /// **Layer `index` of Gemma 4's forward pass** over `rows`, whose attention norm's quantised rows the step's codes
     /// hold; leaves the next layer's (or the output norm's) there.
     #[allow(clippy::too_many_lines)]
@@ -3719,7 +3975,14 @@ impl DenseEngine {
         let (k, b, stream) = (&gemma.kernels, &gemma.buffers, &self.stream);
         let layer = &gemma.layers[index];
         let (m, hidden, eps) = (rows.m, gemma.shape.hidden, gemma.epsilon);
-        let (q_heads, head, kv_heads) = (gemma.query_heads, layer.head, layer.kv_heads);
+        let (head, kv_heads) = (layer.head, layer.kv_heads);
+        // a sliced rank's layer cut by key heads attends its own query heads (ADR-0049 amendment of 2026-12-12, each kind
+        // by its own rule), read in tiles of `1/tiles` of the pitch
+        let q_heads = match &gemma.slice {
+            Some(records) if !layer.sliced => records.rank.own_heads,
+            _ => gemma.query_heads,
+        };
+        let pitch = gemma.pitch / layer.tiles.max(1);
         let width = gemma.layers.len() as u32 * gemma.per_layer;
         let table_blocks = gemma.table_blocks(layer.lane, &self.limits)?;
         gemma.product(&layer.query, &b.query, Span::whole(m), stream)?;
@@ -3763,34 +4026,49 @@ impl DenseEngine {
             view(k_pool, at, k_pool.len() - at)?,
             view(v_pool, at, v_pool.len() - at)?,
         );
-        let (head_stride, slot_stride) = (head, gemma.pitch);
+        let (head_stride, slot_stride) = (head, pitch);
+        // a sliced layer's forms read its slice's two words ([`paged_flash_split::slice_words`])
+        let words = gemma
+            .slice
+            .as_ref()
+            .filter(|_| layer.sliced)
+            .map(|records| {
+                paged_flash_split::slice_words(records.rank.slice, records.rank.slices)
+                    .ok_or("a slice of no power of two")
+            })
+            .transpose()?;
+        let mut prep_args = vec![
+            Arg::Ptr(&b.query),
+            Arg::Ptr(&b.key),
+            Arg::Ptr(values),
+            Arg::Ptr(&layer.query_norm),
+            Arg::Ptr(key_norm),
+            Arg::Ptr(angles),
+            Arg::Ptr(&b.query_half),
+            Arg::View(&keys),
+            Arg::View(&values_pool),
+            Arg::Ptr(table),
+            Arg::Ptr(rows.positions),
+            Arg::Ptr(origins),
+            Arg::U32(q_heads),
+            Arg::U32(kv_heads),
+            Arg::U32(pitch),
+            Arg::U32(head_stride),
+            Arg::U32(slot_stride),
+            Arg::U32(table_blocks),
+            f(eps),
+        ];
+        // (an owning layer's sliced build writes its slice's rows alone, at their compact places)
+        if let (Some((first, shift)), true) = (words, owns) {
+            prep_args.extend([Arg::U32(first), Arg::U32(shift)]);
+        }
         launch(
             k.head_prep
                 .get(&(head, owns))
                 .ok_or("a head preparation the program did not load")?,
             gemma4_kernels::head_prep_launch_config(m, q_heads, kv_heads, owns, head)
                 .ok_or("the head preparation's launch")?,
-            &[
-                Arg::Ptr(&b.query),
-                Arg::Ptr(&b.key),
-                Arg::Ptr(values),
-                Arg::Ptr(&layer.query_norm),
-                Arg::Ptr(key_norm),
-                Arg::Ptr(angles),
-                Arg::Ptr(&b.query_half),
-                Arg::View(&keys),
-                Arg::View(&values_pool),
-                Arg::Ptr(table),
-                Arg::Ptr(rows.positions),
-                Arg::Ptr(origins),
-                Arg::U32(q_heads),
-                Arg::U32(kv_heads),
-                Arg::U32(gemma.pitch),
-                Arg::U32(head_stride),
-                Arg::U32(slot_stride),
-                Arg::U32(table_blocks),
-                f(eps),
-            ],
+            &prep_args,
             stream,
         )?;
         // a staged pass's reads of this full layer's blocks past the card (`staged_reads`): its key heads, a store row's
@@ -3838,8 +4116,9 @@ impl DenseEngine {
             decode_grid: &self.decode_grid,
             launched_grid: &self.launched_grid,
             prompt_tiles: rows.per_seat > 1,
-            // the combine writes the output product's activations where it can (every combine of the pass or none)
-            quantized: Some(QuantisedRows::Blocks(
+            // the combine writes the output product's activations where it can (every combine of the pass or none); a
+            // sliced rank's combine leaves records, folded over the slices before any row exists
+            quantized: words.is_none().then_some(QuantisedRows::Blocks(
                 combine_blocks,
                 [combine_codes, &b.records],
             )),
@@ -3848,7 +4127,7 @@ impl DenseEngine {
             place: Some(WindowedPlace {
                 offset: layer.offset,
                 element_bytes: element_bytes as u32,
-                pitch: gemma.pitch,
+                pitch,
                 window: if layer.sliding { gemma.window } else { 0 },
                 origins: origins.address(),
                 // a full lane's blocks past the card are read where they lie in the host store (a ring never leaves
@@ -3861,6 +4140,18 @@ impl DenseEngine {
             select: None,
             store: None,
             runs: rows.runs,
+            slice: gemma
+                .slice
+                .as_ref()
+                .zip(words)
+                .map(|(records, words)| SliceAttention {
+                    slice: (records.rank.slice, records.rank.slices),
+                    words,
+                    own_first: records.rank.own_first,
+                    own_heads: records.rank.own_heads,
+                    own: &records.own,
+                    peer: &records.peer,
+                }),
         };
         let quantised = match rows.groups {
             None => attention.pass(k_pool, v_pool, None, staged.as_ref())?,
@@ -3906,6 +4197,17 @@ impl DenseEngine {
                         origins: place.origins + 4 * base as u64,
                         ..place
                     });
+                    // a sliced rank's records of the group's rows
+                    let record = 4 * paged_flash_split::slice_record_floats(head) as usize;
+                    let sliced = attention
+                        .slice
+                        .map(|slice| -> R<_> {
+                            Ok((
+                                rows_at(slice.own, slice.own_heads as usize * record)?,
+                                rows_at(slice.peer, (q_heads - slice.own_heads) as usize * record)?,
+                            ))
+                        })
+                        .transpose()?;
                     let one = PassAttention {
                         q: &query,
                         table: &group_table,
@@ -3915,9 +4217,15 @@ impl DenseEngine {
                         tokens_per: group.len,
                         pass_firsts: firsts,
                         prompt_tiles: group.len > 1,
-                        quantized: Some(QuantisedRows::Blocks(combine_blocks, [&codes, &records])),
+                        quantized: attention
+                            .quantized
+                            .map(|_| QuantisedRows::Blocks(combine_blocks, [&codes, &records])),
                         place,
                         runs: None,
+                        slice: attention
+                            .slice
+                            .zip(sliced.as_ref())
+                            .map(|(slice, (own, peer))| SliceAttention { own, peer, ..slice }),
                         ..attention
                     }
                     .pass(k_pool, v_pool, None, None)?;
@@ -3931,10 +4239,18 @@ impl DenseEngine {
         if k.bf16_attention && !quantised {
             return Err("a BF16 attention combine wrote f32 rows".into());
         }
+        // a sliced rank's records of every slice folded into its own heads' rows (ADR-0049 amendment of 2026-12-12)
+        let attended = match &gemma.slice {
+            Some(records) if layer.sliced => {
+                self.gemma4_fold_slices(gemma, records, head, m)?;
+                records.rank.own_heads * head
+            }
+            _ => q_heads * head,
+        };
         // an `f32` program's output product reads the attention's rows (in `BF16` where `bf16_attention` holds)
         let f32_rows = gemma.kernels.blocks == ActivationBlocks::F32;
         if !quantised && !f32_rows {
-            gemma.quantize(&b.attention, q_heads * head, m, stream)?;
+            gemma.quantize(&b.attention, attended, m, stream)?;
         }
         // a sandwich's arguments over the rows `span` handed to `run`
         let with_args = |span: Span,
@@ -4541,12 +4857,13 @@ impl Gemma4Kernels {
     #[allow(clippy::too_many_lines)]
     fn load(
         card: &Arc<Card>,
-        (layers, word_table, head_copy, ask_bf16_activations, codes): (
+        (layers, word_table, head_copy, ask_bf16_activations, codes, kinds): (
             &[Gemma4Layer],
             &WordTable,
             bool,
             bool,
             bool,
+            [bool; 2],
         ),
         (sliding_width, full_width): (u32, u32),
         hidden: u32,
@@ -4698,10 +5015,27 @@ impl Gemma4Kernels {
                 }
             }
         }
+        // a sliced rank writes its pools in half precision from `f32` rows (no E4M3 pool, no BF16 road on a rank), each
+        // kind by its own rule: a width of a sliced kind takes the slice forms
+        let sliced = kinds[0] || kinds[1];
+        if sliced && (kinds[0] != kinds[1]) && sliding_width == full_width {
+            return Err(EngineError(
+                "a rank whose two kinds, one sliced, share a head width".into(),
+            ));
+        }
+        let sliced_width =
+            |width: u32| (width == sliding_width && kinds[0]) || (width == full_width && kinds[1]);
+        if sliced && (codes || bf16_activations) {
+            return Err(EngineError(
+                "a rank cut in sequence slices writes a half pool from f32 rows".into(),
+            ));
+        }
         let mut head_prep = BTreeMap::new();
         for head in [sliding_width, full_width] {
             for owning in [false, true] {
-                let kernel = e(if codes && owning {
+                let kernel = e(if sliced_width(head) && owning {
+                    gemma4_kernels::gemma4_head_prep_sliced_f32(t, head)
+                } else if codes && owning {
                     gemma4_kernels::gemma4_head_prep_fp8(t, head, bf16_activations)
                 } else if bf16_activations {
                     gemma4_kernels::gemma4_head_prep_bf16(t, head, owning)
@@ -4772,6 +5106,7 @@ impl Gemma4Kernels {
                 .collect::<R<Vec<_>>>()?
         };
         let mut flash = |width: u32, windowed: bool| -> R<FlashDecode> {
+            let sliced = sliced_width(width);
             let (q_heads, kv_heads) = layers_heads(layers, width);
             let plan = flash_decode_plan(t, width, q_heads, kv_heads, limits)
                 .ok_or_else(|| unserved_attention(width, q_heads, kv_heads))?;
@@ -4786,7 +5121,23 @@ impl Gemma4Kernels {
                     plan.accumulate
                 )));
             }
-            let (decode, combine, tiles) = if codes {
+            let (decode, combine, tiles) = if windowed && sliced {
+                // a sliced rank's forms: every length counted in its own rows, each (row, head)'s splits left as a
+                // record of its slice
+                (
+                    paged_flash_decode::paged_flash_decode_split_windowed_sliced_f16(
+                        t,
+                        width,
+                        plan.accumulate,
+                    ),
+                    paged_flash_split::paged_flash_combine_records_f32(t, width, plan.accumulate),
+                    paged_flash_split::paged_flash_prompt_split_windowed_sliced_f16(
+                        t,
+                        width,
+                        plan.accumulate,
+                    ),
+                )
+            } else if codes {
                 (
                     paged_flash_decode::paged_flash_decode_split_windowed_fp8(t, width),
                     paged_flash_split::paged_flash_combine_windowed_f32(t, width, plan.accumulate),
@@ -4818,7 +5169,10 @@ impl Gemma4Kernels {
                 combine: load_kernel(card, e(combine)?, &mut keep)?,
                 combine_gated: None,
                 // the output product's activations written by the combine (`QuantisedRows::Blocks`), a windowed place's
-                combine_quantized: if windowed && attention_blocks != ActivationBlocks::F32 {
+                combine_quantized: if windowed
+                    && !sliced
+                    && attention_blocks != ActivationBlocks::F32
+                {
                     Some(load_kernel(
                         card,
                         e(paged_flash_split::paged_flash_combine_blocks_windowed_f32(
@@ -4835,6 +5189,7 @@ impl Gemma4Kernels {
                 prompt_tiles: Some(load_kernel(card, e(tiles)?, &mut keep)?),
                 // a verify run's rows a stack a block where the accumulation is `f32` (the stacked kernel's only build)
                 stacked: if windowed
+                    && !sliced
                     && plan.accumulate
                         == crate::emitter::kernels::paged_flash::AttentionAccumulate::F32
                 {
@@ -4862,6 +5217,19 @@ impl Gemma4Kernels {
         // the full layers are read at their places too (`KvRows`: the 12B's four a row), window 0
         let full = flash(full_width, true)?;
         let mut load = |kernel| load_kernel(card, e(kernel)?, &mut keep);
+        let mut fold = BTreeMap::new();
+        if sliced {
+            for width in [sliding_width, full_width]
+                .into_iter()
+                .filter(|width| sliced_width(*width))
+            {
+                if let std::collections::btree_map::Entry::Vacant(slot) = fold.entry(width) {
+                    slot.insert(load(paged_flash_split::paged_flash_fold_slices_f32(
+                        t, width,
+                    ))?);
+                }
+            }
+        }
         let mxfp4 = if blocks == ActivationBlocks::Mxfp4 {
             Some(Mxfp4Kernels {
                 decode: [
@@ -5090,6 +5458,7 @@ impl Gemma4Kernels {
             head,
             sliding,
             full,
+            fold,
             _modules: keep,
         })
     }
@@ -5284,17 +5653,27 @@ const fn lane_buffer_sizes(
 /// `max_blocks`, a windowed lane's ring bound for a word of `max_rows` rows ([`ring_blocks`]), at most `max_blocks`. A
 /// ring's row holds at most its bound for the seat pool's word `W`, which is never wider than the engine's widest pass
 /// (`tenta_pool_runtime::ring_word_rows`), so no row it promises is wider. The one definition the build, the working set,
-/// the cut's gathers, the layers' launches and the rows' upload read; `None` past the lanes.
+/// the cut's gathers, the layers' launches and the rows' upload read; `None` past the lanes. A lane read in `tiles` tiles of the group's table block ([`Gemma4Layer::tiles`]) takes `tiles` entries a
+/// table entry, its ring bounded in table blocks of `16 · tiles` positions.
 pub(super) fn lane_table_blocks(
     lanes: &KvLanes,
     lane: usize,
     limits: &EngineLimits,
+    tiles: u32,
 ) -> Option<usize> {
     let window = lanes.lanes().get(lane)?.window;
-    Some(window.map_or(limits.max_blocks, |window| {
-        ring_blocks(window, limits.max_rows, CUDA_POOL_BLOCK_POSITIONS as usize)
-            .min(limits.max_blocks)
-    }))
+    let tiles = tiles.max(1) as usize;
+    Some(
+        tiles
+            * window.map_or(limits.max_blocks, |window| {
+                ring_blocks(
+                    window,
+                    limits.max_rows,
+                    tiles * CUDA_POOL_BLOCK_POSITIONS as usize,
+                )
+                .min(limits.max_blocks)
+            }),
+    )
 }
 
 /// **The bytes of one angle table** ([`angle_table`]): a row of `head` values (a cosine and a sine of each of its pairs)
@@ -5324,11 +5703,18 @@ pub(crate) fn gemma4_step_buffer_sizes(
     block: &Gemma4Metadata,
     limits: &EngineLimits,
     target: Option<Target>,
-    rows: usize,
+    (rows, slices, tiled): (usize, u32, &[bool]),
 ) -> Option<Vec<u64>> {
     let widths = Gemma4Widths::of(block)?;
     let lanes = KvRows::of(shape)?.lanes();
-    let stride = |lane: usize| lane_table_blocks(&lanes, lane, limits);
+    let stride = |lane: usize| {
+        let tiles = if tiled.get(lane).copied().unwrap_or(false) {
+            slices
+        } else {
+            1
+        };
+        lane_table_blocks(&lanes, lane, limits, tiles)
+    };
     let at = EngineLimits {
         max_rows: rows,
         ..*limits
@@ -5336,6 +5722,9 @@ pub(crate) fn gemma4_step_buffer_sizes(
     let mut sizes = buffer_sizes(&widths, limits, target, stride(0)?, rows).to_vec();
     for lane in 1..lanes.lanes().len() {
         sizes.extend(lane_buffer_sizes(&at, stride(lane)?));
+    }
+    if slices > 1 {
+        sizes.extend(slice_buffer_sizes(&widths, slices, rows));
     }
     sizes.extend(DenseBuffers::sizes(&at, widths.vocabulary, stride(0)?));
     Some(sizes)
@@ -6140,7 +6529,7 @@ mod tests {
                 &block,
                 &limits,
                 Some(Target::Sm86),
-                limits.max_rows,
+                (limits.max_rows, 1, &[]),
             )
             .expect("the sizes");
             let stride = |lane: usize| {
@@ -6213,7 +6602,7 @@ mod tests {
         };
         let (mut rings, mut full) = (0, 0);
         for (lane, of_lane) in lanes.lanes().iter().enumerate() {
-            let stride = lane_table_blocks(&lanes, lane, &limits).expect("a lane's stride");
+            let stride = lane_table_blocks(&lanes, lane, &limits, 1).expect("a lane's stride");
             match of_lane.window {
                 Some(window) => {
                     assert_eq!(window, 1_024, "lane {lane}: the 12B's window");
@@ -6235,23 +6624,28 @@ mod tests {
             }
         }
         assert!(rings > 0 && full > 0, "the 12B has both kinds of lane");
-        assert!(lane_table_blocks(&lanes, 21, &limits).is_none());
+        assert!(lane_table_blocks(&lanes, 21, &limits, 1).is_none());
         let narrow = EngineLimits {
             max_blocks: 64,
             ..limits
         };
         for lane in 0..lanes.lanes().len() {
             assert_eq!(
-                lane_table_blocks(&lanes, lane, &narrow),
+                lane_table_blocks(&lanes, lane, &narrow, 1),
                 Some(64),
                 "lane {lane} at 64 blocks a row"
             );
         }
-        let scratch: u64 =
-            gemma4_step_buffer_sizes(&shape, &block, &limits, Some(Target::Sm86), limits.max_rows)
-                .expect("the sizes")
-                .iter()
-                .sum();
+        let scratch: u64 = gemma4_step_buffer_sizes(
+            &shape,
+            &block,
+            &limits,
+            Some(Target::Sm86),
+            (limits.max_rows, 1, &[]),
+        )
+        .expect("the sizes")
+        .iter()
+        .sum();
         // the same buffers with every lane's tables at `max_blocks`, as the build allocated them before the strides
         let widths = Gemma4Widths::of(&block).expect("the widths");
         let at_max_blocks: u64 = buffer_sizes(&widths, &limits, Some(Target::Sm86), 16_401, 1_024)
