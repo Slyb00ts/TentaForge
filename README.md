@@ -81,14 +81,14 @@ where several decode at once.
   1.19× (2K to 128K), eight clients 1.8×. RTX 4090: prompt 1.07× to 1.63× up to 8K; one client's decode 3 % behind, 8 and 32 clients 1.4× to
   2.2×. DGX Spark: prompt 1.19× to 1.30×; one client's decode 7 % behind, 8 and 32 clients level. Apple GPU: prompt
   1.05× to 1.17×.
-- **Gemma 4 E4B.** One R9700 against llama.cpp: prompt 1.3× to 2.3× (2K to 128K); one client's decode level at 8K and
-  up to 1.1× at 128K; eight clients 1.5× to 1.7×. RTX 4090: prompt 1.06× to 1.79×; decode 1.09× for one client, 1.9× to
+- **Gemma 4 E4B.** One R9700 against llama.cpp: prompt 1.3× to 2.3× (2K to 128K); one client's decode 1.04× at 2K and
+  1.08× at 128K, 1 to 4 % behind at 8K and 32K; eight 2K clients 1.4×. RTX 4090: prompt 1.06× to 1.79×; decode 1.09× for one client, 1.9× to
   2.9× for 8 and 32. Apple GPU: prompt 1.12× to 1.20×; decode 1.03× for one client, 1.1× to 2.5× for 8 and 32.
-- **Gemma 4 E2B.** One R9700 against llama.cpp: prompt 1.28× to 2.4× (2K to 128K); one client's decode level to 1.2×
-  from 2K to 128K; eight clients 2.2× to 2.6×. RTX 3090: prompt 1.14× to 2.38× (2K to the whole 131K window). RTX
+- **Gemma 4 E2B.** One R9700 against llama.cpp: prompt 1.23× to 2.8× (2K to 128K); one client's decode level at 2K and
+  1.02× at 128K, 3 to 4 % behind from 8K to 64K; eight 2K clients 2.1×. RTX 3090: prompt 1.14× to 2.38× (2K to the whole 131K window). RTX
   4090: prompt 1.03× to 2.21×; decode 1.23× for one client, 2.4× to 6× for 8 and 32. Apple GPU: prompt 1.24× to 1.35×.
-- **Qwen4-35B-A3B.** One R9700 against llama.cpp (Vulkan): prompt behind at 2K and 8K, level at 32K, 1.1× at 64K and
-  1.3× at 128K; one client's decode level or ahead; eight clients 1.8×. Its drafter decodes code 1.6× and arithmetic 2.6×
+- **Qwen4-35B-A3B.** One R9700 against llama.cpp (Vulkan): prompt 1.4× to 1.9× (2K to 128K); one client's decode level
+  from 32K, 2 to 3 % behind at 2K and 8K; eight clients 1.8×. Its drafter decodes code 1.6× and arithmetic 2.6×
   faster than without it. DGX Spark against llama.cpp (CUDA): prompt 1.09× to 1.19× (2K, 8K) and 1.03× at 120K; one
   client's decode 1.04×, 8 and 32 clients 1.24× to 1.39×. Apple GPU: the drafter decodes code 1.9× and arithmetic 3.1×
   faster than without it; a 128K prompt is behind oMLX's (45.5 s against 26.3 s).

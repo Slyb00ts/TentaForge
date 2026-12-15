@@ -375,8 +375,8 @@ struct Burst {
 /// (two chunks of 128) and three 360-byte prompts (three chunks each), all seated before the first turn, on a driver
 /// whose calls carry up to 512 rows (four chunks), that runs chunk runs, keeps a 250 ms decode gap, a 5 s hold, 1 ms a
 /// prompt token and cuts every budgeted pass, a packed one too, into three segments, its packed rule `burst_lead` as
-/// given.
-fn a_burst(burst_lead: bool) -> Burst {
+/// given (the longest head it leads, zero none).
+fn a_burst(burst_lead: usize) -> Burst {
     let scripts: Vec<Vec<u32>> = (0..4)
         .map(|seat| (0..6).map(|step| ((seat + step) % 2) as u32).collect())
         .collect();
@@ -464,7 +464,7 @@ fn a_burst(burst_lead: bool) -> Burst {
 /// slice handing on to the burst, or the gap kept while the led burst's prompts are unwritten: this fails.
 #[test]
 fn a_bursts_shortest_prompt_is_written_ahead_of_it() {
-    let before = a_burst(false);
+    let before = a_burst(0);
     assert!(before.runs.is_empty(), "{:?}", before.runs);
     assert_eq!(
         before.calls.first(),
@@ -472,7 +472,7 @@ fn a_bursts_shortest_prompt_is_written_ahead_of_it() {
         "{:?}",
         before.calls
     );
-    let now = a_burst(true);
+    let now = a_burst(512);
     assert_eq!(
         now.runs,
         vec![vec![(0, 0), (0, 128)]],
@@ -514,6 +514,30 @@ fn a_bursts_shortest_prompt_is_written_ahead_of_it() {
     assert_eq!(now.segments, 0, "a led burst's call was offered a cut");
 }
 
+/// **A burst's head is led by the row's length, not the call's** ([`tenta_schedule::planner::burst_lead`], AMD's row
+/// reaching any head: eight 2K clients on one R9700 carried prompts a little past its 2,048-row call and were never led,
+/// all eight answering at 3.09 s): under calls of 512 rows, a row shorter than the head's prompt (128 tokens against its
+/// two chunks) leads nothing and the burst packs exactly as with no row; a row past every call (`usize::MAX`) leads the
+/// head as one run, alone, exactly as a row of the call's rows does.
+///
+/// **Mutation.** `burst_lead` bounding the head by the call's rows, or ignoring the row's length: this fails.
+#[test]
+fn a_bursts_head_is_led_by_the_rows_length_not_the_calls() {
+    let short = a_burst(128);
+    assert!(short.runs.is_empty(), "{:?}", short.runs);
+    assert_eq!(short.calls, a_burst(0).calls);
+    let any = a_burst(usize::MAX);
+    let call = a_burst(512);
+    assert_eq!(
+        any.runs,
+        vec![vec![(0, 0), (0, 128)]],
+        "calls {:?}",
+        any.calls
+    );
+    assert_eq!(any.calls, call.calls);
+    assert_eq!(any.first_token_turn, call.first_token_turn);
+}
+
 /// A packed driver with the burst lead on: calls of `call_rows`, chunk runs, and the scripted executor `steps` (four
 /// seats, packing, running chunks); `gap` keeps a 250 ms decode gap on virtual time with every budgeted pass cut in three.
 fn lead_world(steps: ScriptedSteps, call_rows: usize, gap: bool) -> ConcurrentWorld {
@@ -537,7 +561,7 @@ fn lead_world(steps: ScriptedSteps, call_rows: usize, gap: bool) -> ConcurrentWo
             runs: 4,
             least: 32,
             seats: 4,
-            burst_lead: true,
+            burst_lead: call_rows,
         }),
         ..crate::concurrent::BackendRules::UNBATCHED
     });

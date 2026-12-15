@@ -2949,6 +2949,13 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
 /// (`evidence/TF-P02-140/amd-qwen4-drafted-packed-cut-20261211.md`).
 pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
 
+/// **The longest head AMD's mixed engine writes ahead of a burst** ([`tenta_serving::concurrent::PackedCut::burst_lead`]):
+/// any. A lone prompt's pass there runs no slower a token than a packed call's (Qwen4-35B-A3B on one R9700: one 64K
+/// prompt at 5,044 t/s, eight at once at about 3,900 t/s over the wall), so the head crossing first, alone, costs the
+/// burst nothing; a row of the call's 2,048 rows led no 2K client, whose prompt and template passed it
+/// (`evidence/TF-P02-140/raw/amd-scoreboard-20261215/qwen4-35b-a3b/`).
+pub(crate) const AMD_BURST_LEAD_TOKENS: usize = usize::MAX;
+
 /// **Whether `backend` cuts a packed prompt call's pass at its layers' ends for this model** (ABI 82, ADR-0013 amendment of
 /// 2026-12-11 on a packed call's cut; [`tenta_serving::concurrent::BackendRules::packed_cut`]): the Apple GPU's Stream
 /// program (a routed-stream model, Qwen4-35B-A3B), which walks a copy of every run's record through the segments of a
@@ -2967,7 +2974,11 @@ pub(crate) const AMD_PACKED_CUT_SEATS: usize = 2;
 /// 4,096-row word eight 1K clients seated at once filled both of the first two calls with eight chunks, so the first
 /// answered at 1.29 s against 0.70 s under 2,048 and the median 1.50 s
 /// (`evidence/TF-P02-140/apple-qwen4-omlx-series-20261214.md`); the head's prompt now crosses first, alone, and the seven
-/// pack as before. AMD's row leaves it off (its two-seat calls already carry its first seats to their first tokens).
+/// pack as before, a head the word holds ([`tenta_serving::concurrent::PackedCut::burst_lead`] is the word). **AMD's
+/// row leads a burst of any length** ([`AMD_BURST_LEAD_TOKENS`]): its two-seat calls carry its first seats to their first
+/// tokens only beside decoders, so eight 2K clients seated at once on one R9700, no decoder waiting, rode one call of
+/// every seat's chunks and all eight answered at 3.09 s where llama.cpp answered its first at 2.03 s (the scoreboard of
+/// 2026-12-15, `evidence/TF-P02-140/raw/amd-scoreboard-20261215/qwen4-35b-a3b/`); the head now crosses first, alone.
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -2982,7 +2993,8 @@ pub(crate) fn packed_cut(
                     runs,
                     least,
                     seats: runs,
-                    burst_lead: true,
+                    // the head the call's rows hold (the word)
+                    burst_lead: offered,
                 },
             )
         }
@@ -3001,7 +3013,7 @@ pub(crate) fn packed_cut(
                 runs,
                 least: 2,
                 seats: AMD_PACKED_CUT_SEATS.min(runs),
-                burst_lead: false,
+                burst_lead: AMD_BURST_LEAD_TOKENS,
             })
         }
         _ => {
@@ -8544,12 +8556,11 @@ mod pass_rules_tests {
     /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
     /// record walked) none; any other shape there none. On AMD a routed-stream shape states one run a whole 256-row
     /// chunk of its packed pass, of two tokens or more, no more than the pass holds words, and only where calls pack (its
-    /// shared drafter attached or not); a hybrid shape none. The Apple GPU's row leads a burst with its shortest
-    /// prompt, AMD's does not.
+    /// shared drafter attached or not); a hybrid shape none. Both rows lead a burst with its shortest prompt.
     ///
     /// **Mutation caught:** `packed_cut` stated for every Apple GPU shape, for AMD's hybrid shape, withheld from AMD
     /// with a drafter attached, stated on a load whose calls do not pack, stated on AMD's tensor group (whose packed calls
-    /// run whole), or past the records the cut walks or the words the pass holds.
+    /// run whole), past the records the cut walks or the words the pass holds, or AMD's row leading no burst.
     #[test]
     fn a_packed_call_is_cut_by_the_stream_programs_alone() {
         let shape = qwen38_27b();
@@ -8558,7 +8569,7 @@ mod pass_rules_tests {
             runs: 8,
             least: 2,
             seats: AMD_PACKED_CUT_SEATS,
-            burst_lead: false,
+            burst_lead: AMD_BURST_LEAD_TOKENS,
         });
         let packing = |call: usize| DeviceFigures {
             prefill_call_rows: call,
@@ -8594,7 +8605,7 @@ mod pass_rules_tests {
                     runs: 2,
                     least: 2,
                     seats: 2,
-                    burst_lead: false,
+                    burst_lead: AMD_BURST_LEAD_TOKENS,
                 })
             );
         }
@@ -8605,7 +8616,7 @@ mod pass_rules_tests {
                 runs: 4,
                 least: 32,
                 seats: 4,
-                burst_lead: true,
+                burst_lead: 2_048,
             });
             for (shape, words, cut) in [
                 (&shape, (512, 2_048), None),

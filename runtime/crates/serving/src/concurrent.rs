@@ -3868,7 +3868,6 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // any seat seated that has written a chunk, its prompt written or not: a burst is led once, at its start
             self.seated.iter().any(|seat| seat.flight.prompt_started()),
             head.flight.prefill_remaining(),
-            self.rules.prefill_call_rows,
             // the lead's own request goes on leading until its prompt is written (a run or a cut stopped it short)
             self.burst_leader == Some(head.flight.request()),
         )

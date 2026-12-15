@@ -903,7 +903,7 @@ fn packed_cut_beside(packed: bool, late: bool, line: usize) -> PackedCut {
             runs: 4,
             least: 32,
             seats: 4,
-            burst_lead: false,
+            burst_lead: 0,
         }),
         ..BackendRules::UNBATCHED
     });
