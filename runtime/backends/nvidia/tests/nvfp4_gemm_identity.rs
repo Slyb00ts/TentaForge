@@ -489,6 +489,16 @@ fn the_time_of_each_nvfp4_prompt_kernel() {
             Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 3).ok()),
         ),
         (
+            "pipelined 128:2:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 2, 2)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 2).ok()),
+        ),
+        (
+            "pipelined 128:2:1",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 2, 1)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 2).ok()),
+        ),
+        (
             "pipelined 128:4:2",
             load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 4, 2)),
             Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 4).ok()),
@@ -587,7 +597,7 @@ fn the_time_of_the_nvfp4_decode_tile() {
     const COPIES: usize = 300;
     let card = Driver::load().expect("the driver").open(0).expect("card 0");
     let t = Target::Sm121a;
-    let kernels: Vec<(u32, (Arc<LoadedModule>, Function))> = [1_u32, 4, 12]
+    let kernels: Vec<(u32, (Arc<LoadedModule>, Function))> = [1_u32, 4, 8, 12, 16]
         .iter()
         .map(|&u| (u, load(&card, g::nvfp4_w4a4_gemm_tile_major(t, u))))
         .collect();
@@ -598,7 +608,13 @@ fn the_time_of_the_nvfp4_decode_tile() {
         state ^= state << 17;
         state
     };
-    for (k, n) in [(5376_usize, 21_504_usize), (21_504, 5376)] {
+    // Gemma 4 31B's feed-forward, then Qwen3.8 27B's (its gate and up products as one, and its down product)
+    for (k, n) in [
+        (5376_usize, 21_504_usize),
+        (21_504, 5376),
+        (5120, 34_816),
+        (17_408, 5120),
+    ] {
         let w: Vec<u8> = (0..n * k / 2).map(|_| (next() >> 33) as u8).collect();
         // COPIES copies of the matrix (19.5 GB, past every cache), launched in turn, so each launch reads its weights from memory and not the L2
         let tiles = g::tile_major_repack(&w, n, k);

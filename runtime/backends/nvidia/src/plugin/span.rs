@@ -3777,6 +3777,29 @@ pub(crate) fn gemma4_tensor_placement(
     };
     // the lanes a sliced group's ranks read in tiles of its table block (the 12B's sliding lanes)
     let tiled = crate::tp::gemma4_group::tiled_lanes_of(&model, &honest, ranks).map_err(|e| e.0)?;
+    // **every rank's registered pieces, priced on every card**: a portable registration is mapped into every card of the
+    // process (`runtime_overhead::REGISTRATION_TABLES`), so each rank's card holds the page tables of all the group's
+    // pieces, not of its own alone (four ranks of the 31B held 8 MiB a card past their own pieces' tables, a start refused
+    // past its ceiling by 1.4 MB)
+    let mut registered = Vec::new();
+    for rank in 0..ranks {
+        let own =
+            crate::tp::gemma4_group::rank_block(&block, &model, rank, ranks).map_err(|e| e.0)?;
+        let own_shape = own.model_shape().map_err(|e| e.to_string())?;
+        let engine = placement::gemma4_engine_of(&own_shape, &own).map_err(|e| e.to_string())?;
+        registered.extend(
+            placement::gemma4_registered_pieces(
+                if slices > 1 { &honest } else { &own_shape },
+                &own,
+                &engine,
+                &limits,
+                None,
+            )
+            .ok_or_else(|| tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE.to_owned())?,
+        );
+    }
+    let group_tables =
+        super::runtime_overhead::registration_table_bytes(compute_capability, registered, 0);
     let mut answer = (0..ranks)
         .map(|rank| {
             let own = crate::tp::gemma4_group::rank_block(&block, &model, rank, ranks)
@@ -3804,6 +3827,13 @@ pub(crate) fn gemma4_tensor_placement(
                 &card_query,
             )
             .map_err(|e| e.to_string())?;
+            let parts = tenta_pool_runtime::WorkingParts {
+                tables: Some(group_tables)
+                    .filter(|bytes| *bytes > 0)
+                    .into_iter()
+                    .collect(),
+                ..parts
+            };
             let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge())
                 .map_err(|past| past.to_string())?;
             // and the rounding of the one allocation its pools are cut from (`dense::dense_pools`)

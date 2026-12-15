@@ -2139,6 +2139,29 @@ pub(crate) fn pass_scratch_floor(
     Ok((floor < max_rows).then_some(floor))
 }
 
+/// **The host pieces Gemma 4's program of `(honest, block)` registers with its card at `limits`**, one entry a
+/// registration: the engine's page-locked buffers (a table row a lane of `honest`'s lanes), the two angle tables the card
+/// reads in place, and the pieces of the host store `store` names. `None` for a block that names no sliding and full
+/// layers.
+pub(crate) fn gemma4_registered_pieces(
+    honest: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::Gemma4Metadata,
+    engine: &EngineShape,
+    limits: &EngineLimits,
+    store: Option<StreamedCut>,
+) -> Option<Vec<u64>> {
+    let lanes = tenta_pool_runtime::KvRows::of(honest).map_or(1, |rows| rows.lanes().lanes().len());
+    let angles = crate::dense::gemma4_angle_table_pieces(block, limits)?;
+    Some(
+        engine
+            .host_pinned_pieces(limits, lanes)
+            .into_iter()
+            .chain(angles)
+            .chain(host_held_pieces(engine, store, true))
+            .collect(),
+    )
+}
+
 /// **[`gemma4_working_parts`] at `limits`** for the program of `(honest, block)`, whose engine shape is `engine`: a tensor
 /// group's rank is priced at the limits of the whole model its load plans (`span::gemma4_tensor_placement`). With
 /// `scratch_floor` ([`pass_scratch_floor`]) the pass scratch is priced at the floor word: a buffer with a tail
@@ -2202,12 +2225,7 @@ pub(crate) fn gemma4_parts_at(
         .saturating_add(angles.iter().sum::<u64>())
         .saturating_add(host_held_bytes(engine, store));
     parts.tables.extend(registration_tables(
-        engine
-            .host_pinned_pieces(limits, lanes)
-            .into_iter()
-            .chain(angles)
-            .chain(host_held_pieces(engine, store, true))
-            .collect(),
+        gemma4_registered_pieces(honest, block, engine, limits, store).ok_or_else(unanswered)?,
         query.beside.as_ref().map(|beside| beside.plan.as_slice()),
         query.compute_capability,
     ));

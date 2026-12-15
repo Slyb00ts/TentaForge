@@ -1890,6 +1890,8 @@ impl NvidiaStreamEngine {
                 },
                 // the split launch reads records the engine does not hold: the one kernel, the same bits
                 split: None::<DeltaSplit>,
+                // the Stream engine's convolution keeps its own road
+                conv: None,
             },
             prep: load_kernel(card, e_(attention_prep::attention_prep_f16(t))?, &mut keep)?,
             // the QSA attention reads each row's selection (the indexer's mask), at every length: the same kernels for a row

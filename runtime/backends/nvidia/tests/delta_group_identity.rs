@@ -23,16 +23,18 @@ use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::attention::{f16_bits_to_f32, f32_to_f16_bits};
 use tenta_backend_nvidia::emitter::kernels::delta_group::{
-    DeltaGroupOutput, GroupHead, delta_group_chain_f32, delta_group_chain_launch_config,
-    delta_group_column_parts, delta_group_f32, delta_group_f32_diagnostic, delta_group_finish,
+    CONV_TAPS, DeltaGroupOutput, GroupHead, delta_group_chain_f32, delta_group_chain_launch_config,
+    delta_group_column_parts, delta_group_conv_f32, delta_group_conv_launch_config,
+    delta_group_conv_shared_bytes, delta_group_f32, delta_group_f32_diagnostic, delta_group_finish,
     delta_group_launch_config, delta_group_prepare, delta_group_products_f32,
     delta_group_products_launch_config, delta_group_record_bytes, delta_group_reference, round_f16,
     round_tf32,
 };
 use tenta_backend_nvidia::emitter::kernels::recurrence::{
-    OutputGate, StateFormat, delta_chain_launch_config, delta_finish_f32,
-    delta_finish_launch_config, delta_launch_config, delta_prepare_f32,
-    delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
+    OutputGate, StateFormat, conv_chunk_launch_config, conv_silu_chunk_f32,
+    delta_chain_launch_config, delta_finish_f32, delta_finish_launch_config, delta_launch_config,
+    delta_prepare_f32, delta_prepare_launch_config, delta_rule_chain_f32_in,
+    delta_rule_chunk_f32_in,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -1457,5 +1459,276 @@ fn delta_group_split_timing() {
                 );
             }
         }
+    }
+}
+
+/// The raw rows before the convolution, each seat's window of [`CONV_TAPS`] slots and the convolution's weights
+/// (`[channel][tap]`), of the 27B's magnitudes.
+struct ConvInputs {
+    mixed: Vec<f32>,
+    window: Vec<f32>,
+    weights: Vec<f32>,
+}
+
+fn conv_inputs(inp: &Inputs, seed: u64) -> ConvInputs {
+    let mut rng = Rng(seed);
+    let ch = inp.shape.channels();
+    let taps = CONV_TAPS as usize;
+    ConvInputs {
+        mixed: (0..inp.seats * inp.tokens * ch)
+            .map(|_| rng.unit(2.0))
+            .collect(),
+        window: (0..(inp.seats + 2) * taps * ch)
+            .map(|_| rng.unit(2.0))
+            .collect(),
+        weights: (0..ch * taps).map(|_| rng.unit(0.6)).collect(),
+    }
+}
+
+/// `conv_silu_chunk_f32` on the card over `rows` (each seat's `tokens` rows) and the window: today's convolution.
+fn conv_on_card(card: &Arc<Card>, inp: &Inputs, cv: &ConvInputs, rows: &[f32]) -> Vec<f32> {
+    let put = |b: Vec<u8>| {
+        let buffer = card.alloc(b.len().max(16)).unwrap();
+        buffer.write(&b).unwrap();
+        buffer
+    };
+    let mixed = put(f32_bytes(rows));
+    let window = put(f32_bytes(&cv.window));
+    let slots = put(inp.slots.iter().flat_map(|s| s.to_le_bytes()).collect());
+    let weights = put(f32_bytes(&cv.weights));
+    let out = card.alloc(rows.len() * 4).unwrap();
+    out.fill(0xff).unwrap();
+    let conv = load(card, &conv_silu_chunk_f32(target_of(card)).unwrap());
+    conv_launch(&conv, inp, [&mixed, &window, &slots, &weights, &out]);
+    card.synchronize().unwrap();
+    let mut bytes = vec![0u8; rows.len() * 4];
+    out.read(&mut bytes).unwrap();
+    f32s(&bytes)
+}
+
+/// `conv_silu_chunk_f32` over `[mixed, window, slots, weights, out]`.
+fn conv_launch(conv: &Function, inp: &Inputs, b: [&DeviceBuffer; 5]) {
+    let ch = inp.shape.channels() as u32;
+    let c = conv_chunk_launch_config(inp.seats as u32, inp.tokens as u32, ch).unwrap();
+    conv.launch(
+        c.grid,
+        c.block,
+        c.dynamic_shared_bytes,
+        &[
+            Arg::Ptr(b[0]),
+            Arg::Ptr(b[1]),
+            Arg::Ptr(b[2]),
+            Arg::Ptr(b[3]),
+            Arg::Ptr(b[4]),
+            Arg::U32(CONV_TAPS),
+            Arg::U32(ch),
+            Arg::U32(inp.seats as u32),
+            Arg::U32(inp.tokens as u32),
+        ],
+        None,
+    )
+    .unwrap();
+}
+
+/// The fused kernel over `rows` (the raw rows), `window` and `weights`, the rest of [`Loaded`]'s buffers.
+fn fused_launch(
+    kernel: &Function,
+    inp: &Inputs,
+    d: &Loaded,
+    rows: Arg<'_>,
+    [window, weights]: [&DeviceBuffer; 2],
+    from_window: bool,
+) {
+    let b = &d.buffers;
+    let c =
+        delta_group_conv_launch_config(inp.format, inp.seats as u32, inp.shape.vh as u32).unwrap();
+    kernel
+        .launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                rows,
+                Arg::Ptr(&b[1]),
+                Arg::Ptr(&b[2]),
+                Arg::Ptr(&b[3]),
+                Arg::Ptr(&b[4]),
+                Arg::Ptr(&b[5]),
+                Arg::Ptr(&b[6]),
+                Arg::Ptr(&b[7]),
+                Arg::Ptr(&b[8]),
+                Arg::Ptr(&d.out),
+                Arg::Ptr(window),
+                Arg::Ptr(weights),
+                Arg::U32(inp.shape.vh as u32),
+                Arg::U32(inp.shape.kh as u32),
+                Arg::U32(inp.seats as u32),
+                Arg::U32(inp.tokens as u32),
+                Arg::U32(inp.shape.coef as u32),
+                Arg::U32(u32::from(from_window)),
+                Arg::U32(EPS.to_bits()),
+                Arg::U32(scale().to_bits()),
+            ],
+            None,
+        )
+        .unwrap();
+}
+
+/// The fused kernel over `inp` (its `conv_out` unread) whose raw rows start `skip` rows into `mixed` (one seat: the
+/// rows before them are the halo of a launch that takes none from the window), the state written in place.
+fn fused_on_card(
+    card: &Arc<Card>,
+    kernel: &Function,
+    inp: &Inputs,
+    cv: &ConvInputs,
+    skip: usize,
+    from_window: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let d = upload(card, inp);
+    let put = |b: Vec<u8>| {
+        let buffer = card.alloc(b.len().max(16)).unwrap();
+        buffer.write(&b).unwrap();
+        buffer
+    };
+    let ch = inp.shape.channels();
+    let mixed = put(f32_bytes(&cv.mixed));
+    let rows = mixed
+        .view(skip * ch * 4, inp.seats * inp.tokens * ch * 4)
+        .unwrap();
+    let window = put(f32_bytes(&cv.window));
+    let weights = put(f32_bytes(&cv.weights));
+    fused_launch(
+        kernel,
+        inp,
+        &d,
+        Arg::View(&rows),
+        [&window, &weights],
+        from_window,
+    );
+    read_back(card, inp, &d)
+}
+
+/// **Lever C: the convolution fused into the group kernel answers today's two kernels bit for bit**: the outputs and
+/// the state of `delta_group_conv_f32` over the raw rows equal `conv_silu_chunk_f32` followed by `delta_group_f32`,
+/// for several seats and token counts on and off the 16-row grid (the window's halo), and for a prompt cut in two
+/// launches where the second takes its halo from the rows before it (`from_window = 0`); no spill, and its shared
+/// memory within the card's 99 KiB.
+#[test]
+#[ignore = "opens card 0"]
+fn the_fused_convolution_answers_the_two_kernels_bits() {
+    let card = open();
+    assert!(delta_group_conv_shared_bytes(StateFormat::F16) <= 99 * 1024);
+    let fused = load(
+        &card,
+        &delta_group_conv_f32(
+            target_of(&card),
+            W as u32,
+            StateFormat::F16,
+            OutputGate::Silu,
+        )
+        .unwrap(),
+    );
+    let group = group_kernel(&card, StateFormat::F16, 1, DeltaGroupOutput::Final);
+    for (seats, tokens, seed) in [(1, 16, 3), (3, 37, 5), (2, 64, 7), (4, 5, 11), (1, 200, 13)] {
+        let mut inp = inputs(ONE_CARD, StateFormat::F16, seats, tokens, seed);
+        let cv = conv_inputs(&inp, seed + 100);
+        let (out, state) = fused_on_card(&card, &fused, &inp, &cv, 0, true);
+        inp.conv_out = conv_on_card(&card, &inp, &cv, &cv.mixed);
+        let (want_out, want_state) = run(&card, &group, &inp);
+        assert_eq!(
+            bits(&out),
+            bits(&want_out),
+            "outputs, {seats} seats of {tokens}"
+        );
+        assert_eq!(
+            bits(&state),
+            bits(&want_state),
+            "state, {seats} seats of {tokens}"
+        );
+        eprintln!("{seats} seats of {tokens}: equal");
+    }
+    // one seat's prompt in two launches: the second's halo is the first's last rows
+    for (tokens, cut) in [(48, 16), (61, 21)] {
+        let whole = inputs(ONE_CARD, StateFormat::F16, 1, tokens, 17);
+        let cv = conv_inputs(&whole, 117);
+        let first = whole.cut(0, cut, &whole.state);
+        let (out_a, state_a) = fused_on_card(&card, &fused, &first, &cv, 0, true);
+        let second = whole.cut(cut, tokens, &state_a);
+        let (out_b, state_b) = fused_on_card(&card, &fused, &second, &cv, cut, false);
+        let mut want = whole.clone();
+        want.conv_out = conv_on_card(&card, &whole, &cv, &cv.mixed);
+        let want_first = want.cut(0, cut, &want.state);
+        let (want_a, want_state_a) = run(&card, &group, &want_first);
+        let want_second = want.cut(cut, tokens, &want_state_a);
+        let (want_b, want_state_b) = run(&card, &group, &want_second);
+        assert_eq!(
+            bits(&out_a),
+            bits(&want_a),
+            "first launch's outputs, cut at {cut}"
+        );
+        assert_eq!(
+            bits(&out_b),
+            bits(&want_b),
+            "second launch's outputs, cut at {cut}"
+        );
+        assert_eq!(bits(&state_b), bits(&want_state_b), "state, cut at {cut}");
+        eprintln!("{tokens} tokens cut at {cut}: equal");
+    }
+}
+
+/// **Lever C's time**: the fused kernel against `conv_silu_chunk_f32` followed by `delta_group_f32`, one card's 48
+/// heads, one seat (the window's commit, after either, is the same launch).
+#[test]
+#[ignore = "opens card 0"]
+fn the_fused_convolution_timing() {
+    let card = open();
+    let fused = load(
+        &card,
+        &delta_group_conv_f32(
+            target_of(&card),
+            W as u32,
+            StateFormat::F16,
+            OutputGate::Silu,
+        )
+        .unwrap(),
+    );
+    let conv = load(&card, &conv_silu_chunk_f32(target_of(&card)).unwrap());
+    let group = group_kernel(&card, StateFormat::F16, 1, DeltaGroupOutput::Final);
+    let put = |b: Vec<u8>| {
+        let buffer = card.alloc(b.len().max(16)).unwrap();
+        buffer.write(&b).unwrap();
+        buffer
+    };
+    for tokens in [1024usize, 2048, 8192] {
+        let inp = inputs(ONE_CARD, StateFormat::F16, 1, tokens, 41);
+        let cv = conv_inputs(&inp, 141);
+        let d = upload(&card, &inp);
+        let (mixed, window, weights) = (
+            put(f32_bytes(&cv.mixed)),
+            put(f32_bytes(&cv.window)),
+            put(f32_bytes(&cv.weights)),
+        );
+        let (two, two_lo, two_hi) = time(&card, || {
+            conv_launch(
+                &conv,
+                &inp,
+                [&mixed, &window, &d.buffers[8], &weights, &d.buffers[0]],
+            );
+            launch(&group, &inp, &d);
+        });
+        let (one, one_lo, one_hi) = time(&card, || {
+            fused_launch(
+                &fused,
+                &inp,
+                &d,
+                Arg::Ptr(&mixed),
+                [&window, &weights],
+                true,
+            );
+        });
+        eprintln!(
+            "one seat, 48 heads, {tokens} tokens: conv + delta_group median {two:.1} us ({two_lo:.1}..{two_hi:.1}), fused median {one:.1} us ({one_lo:.1}..{one_hi:.1}): {:.2}x",
+            two / one
+        );
     }
 }

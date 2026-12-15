@@ -366,9 +366,138 @@ struct Stage {
     value_in_part: Reg,
 }
 
+/// The tokens of a group's raw rows under the fused convolution: the three inputs before the group's first token,
+/// then its sixteen.
+const RAW_ROWS: u32 = G + CONV_TAPS - 1;
+/// The taps of the convolution [`delta_group_conv_f32`] fuses (Qwen 3.5's and 3.8's `ssm_conv1d`).
+pub const CONV_TAPS: u32 = 4;
+/// The shared bytes of one array's raw rows under the fused convolution.
+const RAW_BYTES: u32 = RAW_ROWS * ROW_PITCH;
+
+/// The fused convolution's inputs a stage reads: the raw rows' place in shared memory (queries, keys, values, each
+/// [`RAW_BYTES`]), the seat's convolution window and its slot, and whether the three inputs before the launch's first
+/// row are the window's (`from_window` nonzero) or the rows before it in `mixed`.
+#[derive(Clone, Copy)]
+struct RawStage {
+    at: u32,
+}
+
 /// Emits the `cp.async` copies of the group starting at token `base` into the stage (zero-filled past `tokens`, and
-/// for the values outside the block's part) and commits them as one group.
-fn emit_stage(k: &mut KernelBuilder, lay: &Layout, st: &Stage, base: Reg, v_shift: Option<Reg>) {
+/// for the values outside the block's part) and commits them as one group. Under `raw` (the fused convolution) the
+/// queries, keys and values copied are the group's [`RAW_ROWS`] inputs `base - 3 .. base + 16` of `mixed`
+/// (`st.conv_out`), the three before a launch's first row from the window or from the rows before it.
+fn emit_stage(
+    k: &mut KernelBuilder,
+    lay: &Layout,
+    st: &Stage,
+    base: Reg,
+    v_shift: Option<Reg>,
+    raw: Option<RawStage>,
+) {
+    if let Some(raw) = raw {
+        emit_raw_rows(k, st, base, raw);
+    } else {
+        emit_conv_rows(k, lay, st, base, v_shift);
+    }
+    emit_coefficients(k, lay, st, base);
+}
+
+/// The fused convolution's raw rows of the group at `base`: copy `c = tid + 256 i` is array `c / 608`, row `c / 32 %
+/// 19` (input `base + row - 3`), chunk `c % 32` (16 bytes). An input before the launch's first row is the window's
+/// slot `4 + (base + row - 3)` where `from_window`, else the row of `mixed` that many rows before the launch's (a
+/// launch of one seat); an input past `tokens` is zero.
+fn emit_raw_rows(k: &mut KernelBuilder, st: &Stage, base: Reg, raw: RawStage) {
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let (c, arr, row, chunk, col, xi, idx, dst, bytes) =
+        (r(k), r(k), r(k), r(k), r(k), r(k), r(k), r(k), r(k));
+    let (inside, live, halo, windowed, is_k, is_v) = (
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    let (addr, waddr, wide) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    // the window, its slot and `from_window` are read here, at each group, for registers kept across the kernel spill
+    let (window, slots, from_window, wslot) =
+        (k.reg(RegClass::B64), k.reg(RegClass::B64), r(k), r(k));
+    k.line(format!("ld.param.u64 {window}, [window];"));
+    k.line(format!("ld.param.u64 {slots}, [slots];"));
+    k.line(format!("ld.param.u32 {from_window}, [from_window];"));
+    k.line(format!("mov.u32 {wslot}, %ctaid.y;"));
+    k.line(format!("mad.wide.u32 {slots}, {wslot}, 4, {slots};"));
+    k.line(format!("ld.global.u32 {wslot}, [{slots}];"));
+    let copies = 3 * RAW_ROWS * 32;
+    for i in 0..copies.div_ceil(DELTA_GROUP_THREADS) {
+        k.line(format!(
+            "add.u32 {c}, {}, {};",
+            st.tid,
+            DELTA_GROUP_THREADS * i
+        ));
+        k.line(format!("setp.lt.u32 {inside}, {c}, {copies};"));
+        k.line(format!("mov.pred {live}, {inside};"));
+        k.line(format!("div.u32 {arr}, {c}, {};", RAW_ROWS * 32));
+        k.line(format!("shr.u32 {row}, {c}, 5;"));
+        k.line(format!("rem.u32 {row}, {row}, {RAW_ROWS};"));
+        k.line(format!("and.b32 {chunk}, {c}, 31;"));
+        // the array's first channel: the queries at `q_off`, the keys `key_span` past them, the values at `v_off`
+        k.line(format!("setp.eq.u32 {is_k}, {arr}, 1;"));
+        k.line(format!("setp.ge.u32 {is_v}, {arr}, 2;"));
+        k.line(format!("mov.u32 {col}, {};", st.q_off));
+        k.line(format!("@{is_k} add.u32 {col}, {col}, {};", st.key_span));
+        k.line(format!("@{is_v} mov.u32 {col}, {};", st.v_off));
+        k.line(format!("shl.b32 {idx}, {chunk}, 2;"));
+        k.line(format!("add.u32 {col}, {col}, {idx};"));
+        // input `xi - 3` of the launch's seat
+        k.line(format!("add.u32 {xi}, {base}, {row};"));
+        k.line(format!("setp.lt.u32 {halo}, {xi}, {};", CONV_TAPS - 1));
+        k.line(format!("sub.u32 {idx}, {xi}, {};", CONV_TAPS - 1));
+        // past the seat's tokens: zero
+        k.line(format!("setp.lt.u32 {windowed}, {idx}, {};", st.tokens));
+        k.line(format!("or.pred {windowed}, {windowed}, {halo};"));
+        k.line(format!("and.pred {live}, {live}, {windowed};"));
+        // the row's element in `mixed`, signed (a halo row before a launch's first is a negative row)
+        k.line(format!("add.u32 {idx}, {idx}, {};", st.seat_row));
+        k.line(format!("mad.lo.u32 {idx}, {idx}, {}, {col};", st.channels));
+        k.line(format!("cvt.s64.s32 {wide}, {idx};"));
+        k.line(format!("shl.b64 {wide}, {wide}, 2;"));
+        k.line(format!("add.s64 {addr}, {}, {wide};", st.conv_out));
+        // a halo input from the window: slot `4 + xi - 3` of the seat's window, `((slot * 4 + tap) * channels + c)`
+        k.line(format!("setp.ne.u32 {windowed}, {from_window}, 0;"));
+        k.line(format!("and.pred {windowed}, {windowed}, {halo};"));
+        k.line(format!("mad.lo.u32 {idx}, {wslot}, {CONV_TAPS}, {xi};"));
+        k.line(format!("add.u32 {idx}, {idx}, 1;"));
+        k.line(format!("mad.lo.u32 {idx}, {idx}, {}, {col};", st.channels));
+        k.line(format!("mad.wide.u32 {waddr}, {idx}, 4, {window};"));
+        k.line(format!("selp.b64 {addr}, {waddr}, {addr}, {windowed};"));
+        k.line(format!("selp.b64 {addr}, {addr}, {}, {live};", st.conv_out));
+        k.line(format!("selp.b32 {bytes}, 16, 0, {live};"));
+        // shared: array `arr` at `raw.at + arr * RAW_BYTES`, row `row`, chunk `chunk`
+        k.line(format!("mul.lo.u32 {dst}, {arr}, {RAW_BYTES};"));
+        k.line(format!("mad.lo.u32 {dst}, {row}, {ROW_PITCH}, {dst};"));
+        k.line(format!("mad.lo.u32 {dst}, {chunk}, 16, {dst};"));
+        k.line(format!("add.u32 {dst}, {dst}, {};", st.sbase));
+        // a copy past the last is not issued (a copy of size zero still fills its sixteen bytes)
+        k.line(format!(
+            "@{inside} cp.async.cg.shared.global [{dst}+{}], [{addr}], 16, {bytes};",
+            raw.at
+        ));
+    }
+}
+
+/// The queries, keys and values of the group at `base` from `conv_out` (the road without the fused convolution).
+fn emit_conv_rows(
+    k: &mut KernelBuilder,
+    lay: &Layout,
+    st: &Stage,
+    base: Reg,
+    v_shift: Option<Reg>,
+) {
     let (tok, row, idx, dst) = (
         k.reg(RegClass::B32),
         k.reg(RegClass::B32),
@@ -414,7 +543,20 @@ fn emit_stage(k: &mut KernelBuilder, lay: &Layout, st: &Stage, base: Reg, v_shif
             "cp.async.cg.shared.global [{dst}+{at}], [{addr}], 16, {bytes};"
         ));
     }
-    // token tid % 16's raw alpha (threads below 16) or beta (16 to 31), four bytes each
+}
+
+/// Token `tid % 16`'s raw alpha (threads below 16) or beta (16 to 31) of the group at `base`, four bytes each, then
+/// the commit of the stage's copies as one group.
+fn emit_coefficients(k: &mut KernelBuilder, lay: &Layout, st: &Stage, base: Reg) {
+    let (row, idx, dst, bytes) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    let live = k.reg(RegClass::Pred);
+    let (addr, zero_src) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    k.line(format!("mov.b64 {zero_src}, {};", st.conv_out));
     let (coef, is_coef) = (k.reg(RegClass::B32), k.reg(RegClass::Pred));
     k.line(format!("setp.lt.u32 {is_coef}, {}, {};", st.tid, 2 * G));
     k.line(format!("and.b32 {coef}, {}, 15;", st.tid));
@@ -524,7 +666,64 @@ pub fn delta_group_f32(
     output: DeltaGroupOutput,
     gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
-    build(target, width, format, output, gate, 1, Road::Whole)
+    build(target, width, format, output, gate, 1, Road::Whole, false)
+}
+
+/// Builds `delta_group_conv_f32`: [`delta_group_f32`] over an f16 state writing the final outputs, **with the causal
+/// convolution and its SiLU fused in**: a group's stage copies the [`RAW_ROWS`] raw inputs of `mixed` its queries, keys
+/// and values need (the three before the launch's first row from the seat's window where `from_window` is nonzero, else
+/// the rows before it), and each group first forms its sixteen rows of each with `conv_silu_chunk_f32`'s instructions:
+/// the taps' products `x[t - 3 + tap] * weight[c][tap]` added in ascending `tap` from +0, `silu` of the sum (a row past
+/// `tokens` zero, as the stage's zero fill was), so every operand after it is the byte `conv_out` held and the outputs
+/// and the state are [`delta_group_f32`]'s bits over `conv_silu_chunk_f32`'s rows. The window is not written:
+/// `conv_window_commit_f32` runs after it, as after the convolution.
+///
+/// Parameters: [`delta_group_f32`]'s with `mixed` (the rows before the convolution, `[row][channels]`) in place of
+/// `conv_out`, then `window`, `weights` (`[channel][4]`) after `out`, and `from_window` after `coef_stride`. Launch:
+/// [`delta_group_conv_launch_config`].
+///
+/// # Errors
+/// As [`delta_group_f32`], and [`EmitError::BadOperand`] for an f32 state (its layout leaves no room for the raw rows).
+pub fn delta_group_conv_f32(
+    target: Target,
+    width: u32,
+    format: StateFormat,
+    gate: OutputGate,
+) -> Result<PtxKernel, EmitError> {
+    build(
+        target,
+        width,
+        format,
+        DeltaGroupOutput::Final,
+        gate,
+        1,
+        Road::Whole,
+        true,
+    )
+}
+
+/// The dynamic shared memory of a [`delta_group_conv_f32`] block: [`delta_group_f32`]'s and the three arrays' raw
+/// rows.
+#[must_use]
+pub const fn delta_group_conv_shared_bytes(format: StateFormat) -> u32 {
+    delta_group_shared_bytes(format) + 3 * RAW_BYTES
+}
+
+/// The launch of [`delta_group_conv_f32`] for `seats` seats of `value_heads` heads: [`delta_group_launch_config`]'s
+/// grid of one column part, with its shared memory.
+#[must_use]
+pub fn delta_group_conv_launch_config(
+    format: StateFormat,
+    seats: u32,
+    value_heads: u32,
+) -> Option<LaunchConfig> {
+    (format == StateFormat::F16)
+        .then(|| delta_group_launch_config(format, seats, value_heads, 1, DeltaGroupOutput::Final))
+        .flatten()
+        .map(|c| LaunchConfig {
+            dynamic_shared_bytes: delta_group_conv_shared_bytes(format),
+            ..c
+        })
 }
 
 /// **The state-free part of [`delta_group_f32`], one group a block**: steps A0 to A3 of the same kernel, in the same
@@ -548,6 +747,7 @@ pub fn delta_group_products_f32(
         OutputGate::Silu,
         1,
         Road::Products,
+        false,
     )
 }
 
@@ -566,7 +766,7 @@ pub fn delta_group_chain_f32(
     output: DeltaGroupOutput,
     gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
-    build(target, width, format, output, gate, 1, Road::Chain)
+    build(target, width, format, output, gate, 1, Road::Chain, false)
 }
 
 /// **Diagnostic:** [`delta_group_f32`] with its forward substitution run `solve_passes` times a group (0: `X = R`, the
@@ -597,10 +797,11 @@ pub fn delta_group_f32_diagnostic(
         gate,
         solve_passes,
         Road::Whole,
+        false,
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn build(
     target: Target,
     width: u32,
@@ -609,7 +810,15 @@ fn build(
     gate: OutputGate,
     solve_passes: u32,
     road: Road,
+    conv: bool,
 ) -> Result<PtxKernel, EmitError> {
+    if conv
+        && (format != StateFormat::F16 || road != Road::Whole || output != DeltaGroupOutput::Final)
+    {
+        return Err(EmitError::BadOperand(
+            "delta_group_conv_f32: an f16 state, the one kernel and the final outputs",
+        ));
+    }
     if width != GROUP_STATE_WIDTH {
         return Err(EmitError::BadOperand(
             "delta_group_f32: the state width must be 128",
@@ -646,6 +855,7 @@ fn build(
         }
     );
     let name = match road {
+        Road::Whole if conv => whole_name.replacen("delta_group_f32", "delta_group_conv_f32", 1),
         Road::Whole => whole_name,
         Road::Products => format!("delta_group_products_f32_w128{}", format.suffix()),
         Road::Chain => format!(
@@ -656,35 +866,45 @@ fn build(
     };
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([DELTA_GROUP_THREADS, 1, 1])?;
-    // one block an SM (its shared memory allows no second): without it ptxas holds the TF32 road to 128 registers for
-    // two blocks and spills
-    if tf32 && road != Road::Products {
+    // one block an SM (its shared memory allows no second): without it ptxas holds the TF32 road, and the fused
+    // convolution's, to 128 registers for two blocks and spills
+    if (tf32 || conv) && road != Road::Products {
         k.min_ctas(1);
     }
     k.shared(
         0,
         if road == Road::Products {
             delta_group_products_shared_bytes(format)
+        } else if conv {
+            delta_group_conv_shared_bytes(format)
         } else {
             lay.bytes
         },
     );
+    let rows_name = if conv { "mixed" } else { "conv_out" };
     for name in [
-        "conv_out", "z", "alpha", "beta", "dt_bias", "a", "norm", "state", "slots", "out",
+        rows_name, "z", "alpha", "beta", "dt_bias", "a", "norm", "state", "slots", "out",
     ] {
         k.param(name, ArgKind::Ptr)?;
     }
     if road != Road::Whole {
         k.param("products", ArgKind::Ptr)?;
     }
+    if conv {
+        k.param("window", ArgKind::Ptr)?;
+        k.param("weights", ArgKind::Ptr)?;
+    }
     for name in ["value_heads", "key_heads", "m", "tokens", "coef_stride"] {
         k.param(name, ArgKind::U32)?;
+    }
+    if conv {
+        k.param("from_window", ArgKind::U32)?;
     }
     for name in ["eps", "scale"] {
         k.param(name, ArgKind::F32)?;
     }
     let (conv_out, z, alpha, beta, dt_bias, a_in, norm, state, slots, out) = (
-        k.ld_param("conv_out")?,
+        k.ld_param(rows_name)?,
         k.ld_param("z")?,
         k.ld_param("alpha")?,
         k.ld_param("beta")?,
@@ -869,10 +1089,14 @@ fn build(
             record_bytes,
         )
     };
+    // the fused convolution's raw rows (its window, slot, weights and places are read where they are used: registers
+    // kept across the kernel for them spill)
+    let raw = conv.then_some(RawStage { at: lay.bytes });
+    let raw_stage = raw;
     match road {
         Road::Whole => {
             k.line(format!("mov.u32 {base}, 0;"));
-            emit_stage(&mut k, &lay, &stage, base, None);
+            emit_stage(&mut k, &lay, &stage, base, None, raw_stage);
         }
         Road::Products => {
             let seats = k.ld_param("m")?;
@@ -885,7 +1109,7 @@ fn build(
                 item,
                 (head, seat, group, kq, q_off, v_off, seat_row, base),
             );
-            emit_stage(&mut k, &lay, &stage, base, None);
+            emit_stage(&mut k, &lay, &stage, base, None, None);
         }
         Road::Chain => {
             k.line(format!("mov.u32 {base}, 0;"));
@@ -1125,6 +1349,69 @@ fn build(
     // the group's raw rows are in the stage
     k.line("cp.async.wait_all;");
     k.line("bar.sync 0;");
+    if let Some(stage_raw) = &raw {
+        // the fused convolution: the group's sixteen rows of each array from its raw rows, `conv_silu_chunk_f32`'s
+        // instructions, a row past `tokens` zero; then the stage holds what `conv_out`'s copies held
+        let (acc, v, term, neg) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k));
+        let (row, tok) = (r(&mut k), r(&mut k));
+        let live = p(&mut k);
+        let (c, rowoff, wad, weights) = (
+            r(&mut k),
+            r(&mut k),
+            k.reg(RegClass::B64),
+            k.reg(RegClass::B64),
+        );
+        let taps = quad(&mut k);
+        k.line(format!("ld.param.u64 {weights}, [weights];"));
+        k.line(format!("shr.u32 {row}, {tid}, 7;"));
+        k.line(format!("and.b32 {c}, {tid}, 127;"));
+        // this thread's first row and channel in a `[rows][128]` f32 array
+        k.line(format!("mul.lo.u32 {rowoff}, {row}, {ROW_PITCH};"));
+        k.line(format!("mad.lo.u32 {rowoff}, {c}, 4, {rowoff};"));
+        k.line(format!("add.u32 {rowoff}, {rowoff}, {sbase};"));
+        for arr in 0..3u32 {
+            // the array's channel: queries at `q_off`, keys `key_span` past them, values at `v_off`
+            match arr {
+                0 => k.line(format!("add.u32 {tok}, {q_off}, {c};")),
+                1 => {
+                    k.line(format!("add.u32 {tok}, {q_off}, {c};"));
+                    k.line(format!("add.u32 {tok}, {tok}, {key_span};"))
+                }
+                _ => k.line(format!("add.u32 {tok}, {v_off}, {c};")),
+            };
+            k.line(format!("mul.lo.u32 {tok}, {tok}, {CONV_TAPS};"));
+            k.line(format!("mad.wide.u32 {wad}, {tok}, 4, {weights};"));
+            for (tap, wt) in taps.iter().enumerate() {
+                k.line(format!("ld.global.nc.f32 {wt}, [{wad}+{}];", 4 * tap));
+            }
+            for ii in 0..G / 2 {
+                let raw_at = stage_raw.at + arr * RAW_BYTES + 2 * ii * ROW_PITCH;
+                k.line(format!("mov.b32 {acc}, 0f00000000;"));
+                for (tap, wt) in taps.iter().enumerate() {
+                    k.line(format!(
+                        "ld.shared.f32 {v}, [{rowoff}+{}];",
+                        raw_at + tap as u32 * ROW_PITCH
+                    ));
+                    k.line(format!("mul.rn.f32 {term}, {v}, {wt};"));
+                    k.line(format!("add.rn.f32 {acc}, {acc}, {term};"));
+                }
+                k.line(format!("neg.f32 {neg}, {acc};"));
+                let e = emit_exp(&mut k, neg);
+                k.line(format!("add.rn.f32 {e}, {e}, 0f3F800000;"));
+                k.line(format!("div.rn.f32 {e}, 0f3F800000, {e};"));
+                k.line(format!("mul.rn.f32 {acc}, {acc}, {e};"));
+                k.line(format!("add.u32 {tok}, {base}, {row};"));
+                k.line(format!("add.u32 {tok}, {tok}, {};", 2 * ii));
+                k.line(format!("setp.lt.u32 {live}, {tok}, {tokens};"));
+                k.line(format!("selp.f32 {acc}, {acc}, 0f00000000, {live};"));
+                k.line(format!(
+                    "st.shared.f32 [{rowoff}+{}], {acc};",
+                    lay.stage_q + arr * G * ROW_PITCH + 2 * ii * ROW_PITCH
+                ));
+            }
+        }
+        k.line("bar.sync 0;");
+    }
     if road == Road::Products {
         k.line(format!("add.u32 {solve_v}, {solve_v_first}, {v_shift};"));
         k.line(format!("mad.wide.u32 {ad}, {head}, 4, {dt_bias};"));
@@ -1269,7 +1556,7 @@ fn build(
                 "sub.u32 {next_v_shift}, {}, {v_shift};",
                 lay.bytes - lay.stage_v
             ));
-            emit_stage(&mut k, &lay, &next, next_base, Some(next_v_shift));
+            emit_stage(&mut k, &lay, &next, next_base, Some(next_v_shift), None);
             k.label("no_next_item")?;
         }
 
@@ -1613,7 +1900,7 @@ fn build(
     k.line(format!("add.u32 {base_next}, {base}, {G};"));
     match road {
         // the next group's raw rows, copied while this group's chain runs (the stage is read no more in this group)
-        Road::Whole => emit_stage(&mut k, &lay, &stage, base_next, None),
+        Road::Whole => emit_stage(&mut k, &lay, &stage, base_next, None, raw_stage),
         // the record, whole: the arrays from `qb` on, then the tail with `b_15`
         Road::Products => {
             let at = record_of(&mut k, group);
@@ -2253,6 +2540,22 @@ pub const fn delta_group_split(target: Target, format: StateFormat, value_heads:
         (target, format, value_heads),
         (Target::Sm86 | Target::Sm89, StateFormat::F32, 12 | 24)
     )
+}
+
+/// **Where the convolution is fused into the prompt rule** ([`delta_group_conv_f32`] in place of `conv_silu_chunk_f32`
+/// and [`delta_group_f32`]): a constant table keyed by the target, the stored format and the value heads a rank holds,
+/// on the one kernel's road (one column part, no split). The fused kernel answers the two kernels bit for bit
+/// (`delta_group_identity`'s `the_fused_convolution_answers_the_two_kernels_bits`), so an entry is a speed choice alone.
+///
+/// - sm_121a (the GB10, measured 2026-12-15, `the_fused_convolution_timing`, one seat, 48 heads, f16 state): the fused
+///   kernel 502.9 us against 738.8 for the two at 1,024 rows, 992.5 against 1,501.1 at 2,048, 3,965.6 against 6,359.6
+///   at 8,192: the convolution's output is never written and read back.
+/// - sm_86 and sm_89 are unmeasured and keep the two kernels.
+#[must_use]
+pub const fn delta_group_conv_fused(target: Target, format: StateFormat, value_heads: u32) -> bool {
+    matches!((target, format), (Target::Sm121a, StateFormat::F16))
+        && delta_group_column_parts(target, format, value_heads) == 1
+        && !delta_group_split(target, format, value_heads)
 }
 
 /// `x` rounded to f16 and back (to nearest even, overflow to infinity), as `cvt.rn.f16.f32` rounds.

@@ -1033,9 +1033,10 @@ const fn tiled_stage_bytes(shape: S8Shape, product: Product) -> u32 {
 }
 
 /// Builds `fp8_gemm_tiled_wide`: [`fp8_gemm_tiled_stages`] over a block of 128 weight rows by
-/// [`FP8_WIDE_TOKENS`] tokens (each warp's sixteen rows by every token of the block), so each weight tile is read
-/// once for 128 tokens instead of 64. Every output element is the same chain of `mma` over the row's steps in
-/// ascending order and the same `(xs * ws) * acc`: the same bits. Launch: [`fp8_wide_launch_config`].
+/// [`FP8_WIDE_TOKENS`] tokens, so each weight tile is read once for 128 tokens instead of 64; its eight warps are laid
+/// out four by two (32 rows by 64 tokens a warp, activation fragments by `ldmatrix`, [`fp8_wide_consumer`]). Every
+/// output element is the same chain of `mma` over the row's steps in ascending order and the same `(xs * ws) * acc`:
+/// the same bits. Launch: [`fp8_wide_launch_config`].
 ///
 /// # Errors
 /// Only a builder error, or [`EmitError::BadOperand`] for a tile of more tokens than two activation pieces a thread
@@ -1338,6 +1339,34 @@ fn q8_tiled(
         k.line(format!("add.u32 {issued}, {issued}, 1;"));
     }
 
+    if fp8 && tokens == FP8_WIDE_TOKENS {
+        return fp8_wide_consumer(
+            k,
+            WideRing {
+                stages,
+                stage_bytes,
+                a_bytes,
+                chunks,
+                issued,
+                more,
+                sbase,
+                tid,
+                wid,
+                g,
+                t,
+                row_base,
+                tok_base,
+                n,
+                n_less,
+                m,
+                w_scale,
+                x_scale,
+                out,
+            },
+            |k: &mut KernelBuilder, stage| issue(k, stage, dst),
+        );
+    }
+
     // Accumulators and fragments.
     let tiles = tokens / 8;
     let acc: Vec<[crate::emitter::Reg; 4]> = (0..tiles)
@@ -1591,6 +1620,228 @@ fn q8_tiled(
             k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
             k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
             k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The registers of [`q8_tiled`]'s prologue that [`fp8_wide_consumer`] goes on from: the ring's shape and state, the
+/// thread's coordinates, the block's tile origin and the product's parameters.
+struct WideRing {
+    stages: u32,
+    stage_bytes: u32,
+    a_bytes: u32,
+    chunks: crate::emitter::Reg,
+    issued: crate::emitter::Reg,
+    more: crate::emitter::Reg,
+    sbase: crate::emitter::Reg,
+    tid: crate::emitter::Reg,
+    wid: crate::emitter::Reg,
+    g: crate::emitter::Reg,
+    t: crate::emitter::Reg,
+    row_base: crate::emitter::Reg,
+    tok_base: crate::emitter::Reg,
+    n: crate::emitter::Reg,
+    n_less: crate::emitter::Reg,
+    m: crate::emitter::Reg,
+    w_scale: crate::emitter::Reg,
+    x_scale: crate::emitter::Reg,
+    out: crate::emitter::Reg,
+}
+
+/// The consumer of `fp8_gemm_tiled_wide` (a block of 128 weight rows by [`FP8_WIDE_TOKENS`] tokens, eight warps):
+/// **the warps are laid out four by two**, a warp's tile 32 rows (two row tiles of the tile-major weights) by 64 tokens
+/// (eight token tiles), and **a warp reads its activation fragments with `ldmatrix.x4`** (two token tiles' `b0`, `b1`
+/// a load: the rows of a tile are tokens at [`TILED_ROW_BYTES`] apart, a fragment four codes of one token). A warp
+/// reads half the block's activation tile where the one-row-tile layout read all of it, in a quarter of the loads.
+/// Every output element is the same chain as before: `mma.m16n8k32 e4m3` over the row's 32-wide steps in ascending
+/// order in one accumulator from `+0`, then `(xs * ws) * acc`; so the same bits.
+fn fp8_wide_consumer(
+    mut k: KernelBuilder,
+    ring: WideRing,
+    issue: impl Fn(&mut KernelBuilder, crate::emitter::Reg),
+) -> Result<PtxKernel, EmitError> {
+    let WideRing {
+        stages,
+        stage_bytes,
+        a_bytes,
+        chunks,
+        issued,
+        more,
+        sbase,
+        tid,
+        wid,
+        g,
+        t,
+        row_base,
+        tok_base,
+        n,
+        n_less,
+        m,
+        w_scale,
+        x_scale,
+        out,
+    } = ring;
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let (wr, wc, lane, tmp, tmp2) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("and.b32 {wr}, {wid}, 3;"));
+    k.line(format!("shr.u32 {wc}, {wid}, 2;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    // acc[mt * 8 + j]: row tile mt (of two), token tile j (of eight)
+    let acc: Vec<[crate::emitter::Reg; 4]> = (0..16)
+        .map(|_| [f(&mut k), f(&mut k), f(&mut k), f(&mut k)])
+        .collect();
+    for reg in acc.iter().flatten() {
+        k.line(format!("mov.b32 {reg}, 0f00000000;"));
+    }
+    let a: [[crate::emitter::Reg; 4]; 2] =
+        [(); 2].map(|()| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)]);
+    let b: [[crate::emitter::Reg; 4]; 4] =
+        [(); 4].map(|()| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)]);
+    // A: the warp's two row tiles are runs 4 wr .. 4 wr + 3 of 512 bytes (two steps a tile); a lane reads its 16
+    // bytes of each run.
+    let (fa, fb) = (r(&mut k), r(&mut k));
+    k.line(format!("shl.b32 {fa}, {lane}, 4;"));
+    k.line(format!("mad.lo.u32 {fa}, {wr}, 2048, {fa};"));
+    k.line(format!("add.u32 {fa}, {fa}, {sbase};"));
+    // B: lanes 0-7 address the first eight tokens' codes 0-15 of a step, 8-15 their codes 16-31, 16-23 and 24-31 the
+    // next eight tokens' the same; `ldmatrix.x4` hands a lane `b0`, `b1` of both token tiles.
+    k.line(format!("and.b32 {tmp}, {lane}, 7;"));
+    k.line(format!("shr.u32 {tmp2}, {lane}, 4;"));
+    k.line(format!("and.b32 {tmp2}, {tmp2}, 1;"));
+    k.line(format!("mad.lo.u32 {tmp}, {tmp2}, 8, {tmp};"));
+    k.line(format!("mad.lo.u32 {tmp}, {wc}, 64, {tmp};"));
+    k.line(format!(
+        "mad.lo.u32 {fb}, {tmp}, {TILED_ROW_BYTES}, {a_bytes};"
+    ));
+    k.line(format!("shr.u32 {tmp2}, {lane}, 3;"));
+    k.line(format!("and.b32 {tmp2}, {tmp2}, 1;"));
+    k.line(format!("shl.b32 {tmp2}, {tmp2}, 4;"));
+    k.line(format!("add.u32 {fb}, {fb}, {tmp2};"));
+    k.line(format!("add.u32 {fb}, {fb}, {sbase};"));
+    let (read_off, write_off, cnt) = (r(&mut k), r(&mut k), r(&mut k));
+    let ring_bytes = stages * stage_bytes;
+    k.line(format!("mov.u32 {read_off}, 0;"));
+    k.line(format!(
+        "mov.u32 {write_off}, {};",
+        (stages - 1) * stage_bytes
+    ));
+    k.line(format!("mov.u32 {cnt}, 0;"));
+    let (wrap, again) = (pr(&mut k), pr(&mut k));
+    k.label("LOOP")?;
+    k.line(format!("cp.async.wait_group {};", stages - 2));
+    k.line("bar.sync 0;");
+    k.line(format!("setp.lt.u32 {more}, {issued}, {chunks};"));
+    k.line(format!("@!{more} bra SKIPL;"));
+    issue(&mut k, write_off);
+    k.line("bra DONEL;");
+    k.label("SKIPL")?;
+    k.line("cp.async.commit_group;");
+    k.label("DONEL")?;
+    k.line(format!("add.u32 {issued}, {issued}, 1;"));
+    for u in 0..2u32 {
+        k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
+        for (mt, frag) in a.iter().enumerate() {
+            k.line(format!(
+                "ld.shared.v4.u32 {{{},{},{},{}}}, [{tmp}+{}];",
+                frag[0],
+                frag[1],
+                frag[2],
+                frag[3],
+                1024 * mt as u32 + 512 * u
+            ));
+        }
+        k.line(format!("add.u32 {tmp2}, {fb}, {read_off};"));
+        for (jj, frag) in b.iter().enumerate() {
+            k.line(format!(
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{tmp2}+{}];",
+                frag[0],
+                frag[1],
+                frag[2],
+                frag[3],
+                jj as u32 * 16 * TILED_ROW_BYTES + 32 * u
+            ));
+        }
+        for (mt, frag) in a.iter().enumerate() {
+            for (jj, pair) in b.iter().enumerate() {
+                k.mma_e4m3_m16n8k32(acc[mt * 8 + 2 * jj], *frag, [pair[0], pair[1]])?;
+                k.mma_e4m3_m16n8k32(acc[mt * 8 + 2 * jj + 1], *frag, [pair[2], pair[3]])?;
+            }
+        }
+    }
+    k.line(format!("add.u32 {read_off}, {read_off}, {stage_bytes};"));
+    k.line(format!("setp.eq.u32 {wrap}, {read_off}, {ring_bytes};"));
+    k.line(format!("@{wrap} mov.u32 {read_off}, 0;"));
+    k.line(format!("add.u32 {write_off}, {write_off}, {stage_bytes};"));
+    k.line(format!("setp.eq.u32 {wrap}, {write_off}, {ring_bytes};"));
+    k.line(format!("@{wrap} mov.u32 {write_off}, 0;"));
+    k.line(format!("add.u32 {cnt}, {cnt}, 1;"));
+    k.line(format!("setp.lt.u32 {again}, {cnt}, {chunks};"));
+    k.line(format!("@{again} bra LOOP;"));
+
+    // out[token][row]: (xs * ws) * acc
+    let (row0, row1, tok, tok0, tok1, idx, m_less) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (okr0, okr1, okt0, okt1, ok) = (pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k));
+    let addr = k.reg(RegClass::B64);
+    let (wr0, wr1, xt0, xt1, fd) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k), f(&mut k));
+    k.line(format!("sub.u32 {m_less}, {m}, 1;"));
+    k.line(format!("add.u32 {tok}, {t}, {t};"));
+    k.line(format!("mad.lo.u32 {tok}, {wc}, 64, {tok};"));
+    k.line(format!("add.u32 {tok}, {tok}, {tok_base};"));
+    for mt in 0..2u32 {
+        k.line(format!("mad.lo.u32 {row0}, {wr}, 32, {row_base};"));
+        k.line(format!("add.u32 {row0}, {row0}, {};", 16 * mt));
+        k.line(format!("add.u32 {row0}, {row0}, {g};"));
+        k.line(format!("add.u32 {row1}, {row0}, 8;"));
+        k.line(format!("setp.lt.u32 {okr0}, {row0}, {n};"));
+        k.line(format!("setp.lt.u32 {okr1}, {row1}, {n};"));
+        for (reg, row) in [(wr0, row0), (wr1, row1)] {
+            k.line(format!("min.u32 {tmp2}, {row}, {n_less};"));
+            k.line(format!("mad.wide.u32 {addr}, {tmp2}, 4, {w_scale};"));
+            k.line(format!("ld.global.nc.f32 {reg}, [{addr}];"));
+        }
+        for j in 0..8u32 {
+            let c = acc[mt as usize * 8 + j as usize];
+            k.line(format!("add.u32 {tok0}, {tok}, {};", 8 * j));
+            k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
+            k.line(format!("setp.lt.u32 {okt0}, {tok0}, {m};"));
+            k.line(format!("setp.lt.u32 {okt1}, {tok1}, {m};"));
+            for (reg, token) in [(xt0, tok0), (xt1, tok1)] {
+                k.line(format!("min.u32 {tmp2}, {token}, {m_less};"));
+                k.line(format!("mad.wide.u32 {addr}, {tmp2}, 4, {x_scale};"));
+                k.line(format!("ld.global.nc.f32 {reg}, [{addr}];"));
+            }
+            for (value, xt, w) in [
+                (c[0], xt0, wr0),
+                (c[1], xt1, wr0),
+                (c[2], xt0, wr1),
+                (c[3], xt1, wr1),
+            ] {
+                k.line(format!("mul.rn.f32 {fd}, {xt}, {w};"));
+                k.line(format!("mul.rn.f32 {value}, {value}, {fd};"));
+            }
+            for (value, token, row, okr, okt) in [
+                (c[0], tok0, row0, okr0, okt0),
+                (c[1], tok1, row0, okr0, okt1),
+                (c[2], tok0, row1, okr1, okt0),
+                (c[3], tok1, row1, okr1, okt1),
+            ] {
+                k.line(format!("and.pred {ok}, {okr}, {okt};"));
+                k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
+                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+                k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+            }
         }
     }
     k.line("ret;");

@@ -727,6 +727,10 @@ pub(crate) struct DeltaGroup {
     /// The split launch, where [`delta_group::delta_group_split`] names it for the target, the format and the rank's
     /// heads.
     pub(crate) split: Option<DeltaSplit>,
+    /// The convolution fused into the one kernel ([`delta_group::delta_group_conv_f32`]), where
+    /// [`delta_group::delta_group_conv_fused`] names it and the model's convolution has its four taps: a prompt chunk's
+    /// rule reads the raw rows and the window, and the window is written after it ([`launch_delta_group_conv`]).
+    pub(crate) conv: Option<Function>,
 }
 
 /// **The split prompt launch**: [`delta_group::delta_group_products_f32`] writes every group's record into the step
@@ -754,9 +758,9 @@ struct Kernels {
     q8_tiled_stages: u32,
     /// The FP8 product's activation quantiser and its tiled product (loaded where the card has the E4M3 matrix unit).
     fp8: Option<(Function, Function)>,
-    /// The FP8 product's 128-token tile ([`q8_gemm::fp8_gemm_tiled_wide`], three stages), for the passes
-    /// [`fp8_wide_for`] names: loaded on sm_121a, where it was measured.
-    fp8_wide: Option<Function>,
+    /// The FP8 product's 128-token tiles ([`q8_gemm::fp8_gemm_tiled_wide`], [`FP8_WIDE_STAGES`]), for the passes
+    /// [`fp8_wide_for`] names: loaded on sm_121a, where they were measured.
+    fp8_wide: Option<[Function; 2]>,
     /// The norm (with a residual add before it, second) and the E4M3 activation quantiser as one kernel, loaded with [`Self::fp8`].
     rms_fp8: Option<[Function; 2]>,
     /// [`Self::rms_fp8`] with the normed row written in BF16 too, for a mixer whose products read E4M3 codes and, a
@@ -949,7 +953,9 @@ pub(crate) const fn block_scaled_kernel(k: u32, m: u32, mxfp4: bool) -> BlockSca
         BlockScaledKernel::Tiled
     } else {
         let steps = k / 64;
-        BlockScaledKernel::Decode(if steps.is_multiple_of(DECODE_UNROLLS[2]) {
+        BlockScaledKernel::Decode(if steps.is_multiple_of(DECODE_UNROLLS[3]) {
+            3
+        } else if steps.is_multiple_of(DECODE_UNROLLS[2]) {
             2
         } else if steps.is_multiple_of(DECODE_UNROLLS[1]) {
             1
@@ -961,8 +967,10 @@ pub(crate) const fn block_scaled_kernel(k: u32, m: u32, mxfp4: bool) -> BlockSca
 
 /// The k-steps a group of the block-scaled decode products the engines load (`mxfp4_gemm::nvfp4_w4a4_gemm_tile_major`
 /// and its MXFP4 twin), the largest that divides `k / 64` taken: the same bits at every unroll, twelve read the GB10's
-/// memory 4 to 6 % faster than four at Gemma 4 31B's feed-forward shapes.
-pub(crate) const DECODE_UNROLLS: [u32; 3] = [1, 4, 12];
+/// memory 4 to 6 % faster than four at Gemma 4 31B's feed-forward shapes, sixteen 4 to 6 % faster than four at
+/// Qwen3.8 27B's (whose 80 and 272 steps twelve does not divide; one row, NVFP4: `K 5120 N 34816` 446.0 against
+/// 475.4 us, `K 17408 N 5120` 236.1 against 246.3, `the_time_of_the_nvfp4_decode_tile`, 2026-12-15).
+pub(crate) const DECODE_UNROLLS: [u32; 4] = [1, 4, 12, 16];
 
 /// **The launch of `kernel`** over `n` rows of `k` by `m` tokens, `nvfp4` for the NVFP4 products' shared memory.
 ///
@@ -997,30 +1005,37 @@ pub(crate) fn block_scaled_launch(
 /// ([`mxfp4_gemm::nvfp4_w4a4_gemm_pipelined`]): the 128-token tile with three stages and two row tiles a warp.
 pub(crate) const NVFP4_PIPELINED: (u32, u32, u32) = (128, 3, 2);
 
-/// **Whether the FP8 product takes its 128-token tile for a pass of `m` tokens over `k` into `n` columns**: a function
-/// of the pass's row count and the product's shape alone. Both tiles give a row the same bits
-/// (`tests/fp8_gemm_identity.rs`), so the choice moves time only. A tail is `m mod 128`.
+/// The stages of the FP8 product's 128-token tile the engine loads ([`q8_gemm::fp8_gemm_tiled_wide`]): two (two
+/// blocks a multiprocessor) and three, chosen by [`fp8_wide_for`].
+pub(crate) const FP8_WIDE_STAGES: [u32; 2] = [2, 3];
+
+/// **Which of the FP8 product's 128-token tiles a pass of `m` tokens over `k` into `n` columns takes**, an index into
+/// [`FP8_WIDE_STAGES`], or `None` for the 64-token tile: a function of the pass's row count and the product's shape
+/// alone. Every tile gives a row the same bits (`tests/fp8_gemm_identity.rs`), so the choice moves time only. A tail is
+/// `m mod 128`.
 ///
-/// | product | the 128-token tile |
-/// |---|---|
-/// | `n` at most 1,024 (`attn_k`, `attn_v`) | from 385 to 768 rows |
-/// | `k` at most 5,120, `n` past 1,024 | from 512 rows on whole tiles, and from 384 rows a tail past 64 |
-/// | `k` past 5,120 (`ssm_out`, `attn_output`, the down product) | from 768 rows on whole tiles or a tail past 64 |
+/// | product | two stages | three stages |
+/// |---|---|---|
+/// | `n` at most 1,024 (`attn_k`, `attn_v`) | from 385 rows | - |
+/// | `n` past 1,024 | from 768 rows on whole tiles or a tail past 64 | `k` at most 6,144: from 462 rows to 767 on whole tiles or a tail past 64 |
 ///
-/// Every other pass keeps the 64-token tile. Measured on the GB10 (`fp8_gemm_probe`, a hundred launches, twice, the
-/// percent the wide tile is ahead): `k` 5,120 into 6,144 at 1,024 rows +8/+11, 768 +15/+16, 640 +11/+9, 512
-/// +13/+11, 462 +15/+8, against 576 (a tail of 64) +3/+5 and 256 -8/-10; into 10,240 at 576 -4/-6; `k` 6,144 into
-/// 5,120 at 1,024 +10/+10, 768 +13/+13, 640 -1/+3, 576 -6/-6; `k` 17,408 at 1,024 +5/+7, 768 +6/+11, under it -14
-/// to -2; `n` 1,024 from 385 to 768 rows +16 to +27, at 1,024 -6/-6 and at 384 and under -21 to -32 (the blocks a
-/// wave on 48 multiprocessors: 8 column tiles).
-const fn fp8_wide_for(k: u32, n: u32, m: u32) -> bool {
+/// Every other pass keeps the 64-token tile. Measured on the GB10 (`fp8_gemm_probe`, a hundred launches, the percent
+/// the 128-token tile, its warps four by two, is ahead of the 64-token one): two stages at 1,024 rows +20 (`k`
+/// 5,120 into 6,144), +21 (into 10,240), +14 (`k` 6,144 into 5,120), +18 (into 12,288), +21 (into 17,408), +17 (`k`
+/// 17,408), at 768 +11 to +19; `n` 1,024 from 385 to 768 rows +21 to +32, at 1,024 +14; three stages at 462, 512 and
+/// 640 rows +7 to +18 with `k` at most 6,144 (`k` 17,408 -1 to +3), at 576 (a tail of 64) -4 to +6, at 256 to 448 -8 to
+/// +6.
+const fn fp8_wide_for(k: u32, n: u32, m: u32) -> Option<usize> {
     let tail = m % 128;
+    let whole = tail == 0 || tail > 64;
     if n <= 1024 {
-        m >= 385 && m <= 768
-    } else if k <= 5120 {
-        (m >= 512 && tail == 0) || (m >= 384 && tail > 64)
+        if m >= 385 { Some(0) } else { None }
+    } else if m >= 768 && whole {
+        Some(0)
+    } else if k <= 6144 && m >= 462 && m < 768 && whole {
+        Some(1)
     } else {
-        m >= 768 && (tail == 0 || tail > 64)
+        None
     }
 }
 
@@ -1077,7 +1092,7 @@ enum Gemm {
     /// the one with one and the one with four k-steps in flight) and, past eight tokens, the shared-memory tiled
     /// product. Every kernel gives the same bits.
     BlockScaled {
-        decode: [Function; 3],
+        decode: [Function; DECODE_UNROLLS.len()],
         tiled: Function,
         /// The tiled product with four stages of dynamic shared memory, from 129 tokens.
         tiled_deep: Function,
@@ -3180,11 +3195,18 @@ impl Engine {
             },
             q8_tiled_stages,
             fp8_wide: if t == Target::Sm121a {
-                Some(load_kernel(
-                    card,
-                    e(q8_gemm::fp8_gemm_tiled_wide(t, q8_gemm::FP8_TILED_STAGES))?,
-                    &mut keep,
-                )?)
+                Some([
+                    load_kernel(
+                        card,
+                        e(q8_gemm::fp8_gemm_tiled_wide(t, FP8_WIDE_STAGES[0]))?,
+                        &mut keep,
+                    )?,
+                    load_kernel(
+                        card,
+                        e(q8_gemm::fp8_gemm_tiled_wide(t, FP8_WIDE_STAGES[1]))?,
+                        &mut keep,
+                    )?,
+                ])
             } else {
                 None
             },
@@ -3606,6 +3628,25 @@ impl Engine {
                                 )?,
                                 multiprocessors: card.info().multiprocessors,
                             })
+                        } else {
+                            None
+                        },
+                        conv: if delta_group::delta_group_conv_fused(
+                            t,
+                            state_format,
+                            shape.value_heads,
+                        ) && shape.taps == delta_group::CONV_TAPS
+                        {
+                            Some(load_kernel(
+                                card,
+                                e(delta_group::delta_group_conv_f32(
+                                    t,
+                                    shape.width,
+                                    state_format,
+                                    recurrence::OutputGate::Silu,
+                                ))?,
+                                &mut keep,
+                            )?)
                         } else {
                             None
                         },
@@ -7622,10 +7663,10 @@ impl Engine {
             }
             if w.kind == WeightKind::Fp8 {
                 let (_, plain) = kernels.fp8.as_ref().ok_or("no FP8 matrix unit")?;
-                let (gemm, g) = match kernels.fp8_wide.as_ref() {
-                    Some(wide) if fp8_wide_for(w.k, w.n, m) => (
-                        wide,
-                        q8_gemm::fp8_wide_launch_config(w.k, w.n, m, q8_gemm::FP8_TILED_STAGES)
+                let (gemm, g) = match (kernels.fp8_wide.as_ref(), fp8_wide_for(w.k, w.n, m)) {
+                    (Some(wide), Some(i)) => (
+                        &wide[i],
+                        q8_gemm::fp8_wide_launch_config(w.k, w.n, m, FP8_WIDE_STAGES[i])
                             .ok_or("fp8 gemm launch")?,
                     ),
                     _ => (
@@ -8771,7 +8812,18 @@ impl Engine {
                             )?;
                         }
                     } else {
-                        if tokens_per >= mixed_run_chunk_min() {
+                        // a chunk on the group road where the table fuses the convolution into the rule: the rule
+                        // reads the raw rows and the window, and the window is written after it
+                        let fused_conv = kernels
+                            .delta_group
+                            .as_ref()
+                            .and_then(|group| group.conv.as_ref())
+                            .filter(|_| {
+                                kernels.delta_chunk.is_none()
+                                    && tokens_per >= mixed_run_chunk_min()
+                                    && taps == delta_group::CONV_TAPS
+                            });
+                        if fused_conv.is_none() && tokens_per >= mixed_run_chunk_min() {
                             // a chunk: parallel over its tokens, then the window write
                             let c = recurrence::conv_chunk_launch_config(
                                 seat_count, tokens_per, channels,
@@ -8812,7 +8864,7 @@ impl Engine {
                                 ],
                                 Some(stream),
                             )?;
-                        } else {
+                        } else if tokens_per < mixed_run_chunk_min() {
                             let c = recurrence::conv_launch_config(seat_count, channels)
                                 .ok_or("conv launch")?;
                             kernels.conv.launch(
@@ -8864,6 +8916,7 @@ impl Engine {
                                 },
                                 tokens_per,
                                 INTERIOR_GRID,
+                                fused_conv.map(|kernel| (kernel, mixed, window, conv)),
                                 stream,
                                 |rows| {
                                     // the boundary `rows` into the pass: the state the segment left, and the window
@@ -8905,6 +8958,28 @@ impl Engine {
                                 },
                             )?;
                             captured = true;
+                        } else if let Some(kernel) = fused_conv {
+                            launch_delta_group_conv(
+                                kernel,
+                                shape,
+                                &DeltaChunkInputs {
+                                    conv_out: Arg::Ptr(&mixed),
+                                    z: Arg::Ptr(&z),
+                                    alpha: Arg::Ptr(&alpha),
+                                    beta: Arg::Ptr(&beta),
+                                    dt_bias: Arg::Ptr(dt_bias),
+                                    a: Arg::Ptr(a),
+                                    norm: Arg::Ptr(norm),
+                                    state: Arg::Ptr(state),
+                                    slots: Arg::Ptr(&slots_d),
+                                    attended: Arg::Ptr(&attended),
+                                    records: None,
+                                },
+                                (Arg::Ptr(window), Arg::Ptr(conv), true),
+                                seat_count,
+                                tokens_per,
+                                stream,
+                            )?;
                         } else if tokens_per > 1 || *prompt_class {
                             // a prompt pass, one row a seat included: the prompt rule
                             launch_delta_chunk(
@@ -8952,6 +9027,27 @@ impl Engine {
                                     Arg::U32(coefficient_rows(shape)),
                                     f(eps),
                                     f(1.0 / (width as f32).sqrt()),
+                                ],
+                                Some(stream),
+                            )?;
+                        }
+                        if fused_conv.is_some() {
+                            // the window the chunk leaves, once the rule has read the one before it
+                            let w =
+                                recurrence::conv_commit_launch_config(seat_count, taps, channels)
+                                    .ok_or("conv launch")?;
+                            kernels.conv_commit.launch(
+                                w.grid,
+                                w.block,
+                                0,
+                                &[
+                                    Arg::Ptr(&mixed),
+                                    Arg::Ptr(window),
+                                    Arg::Ptr(&slots_d),
+                                    Arg::U32(taps),
+                                    Arg::U32(channels),
+                                    Arg::U32(seat_count),
+                                    Arg::U32(tokens_per),
                                 ],
                                 Some(stream),
                             )?;
@@ -10141,6 +10237,63 @@ pub(crate) fn launch_delta_group(
     Ok(())
 }
 
+/// **The prompt rule with its convolution fused** ([`DeltaGroup::conv`]): [`launch_delta_group`]'s one kernel over the
+/// raw rows in `io.conv_out` (the inputs before the convolution, `mixed`), with `(window, weights, from_window)`: the
+/// three inputs before a seat's first row are its window's where `from_window`, else the rows before the launch's in
+/// `mixed` (a later launch of one seat's segments). The window is not written: the caller commits it after.
+fn launch_delta_group_conv(
+    kernel: &Function,
+    shape: &EngineShape,
+    io: &DeltaChunkInputs<'_>,
+    (window, weights, from_window): (Arg<'_>, Arg<'_>, bool),
+    seats: u32,
+    tokens: u32,
+    stream: &Stream,
+) -> R<()> {
+    let EngineShape {
+        eps,
+        width,
+        key_heads,
+        value_heads,
+        ..
+    } = *shape;
+    let d = delta_group::delta_group_conv_launch_config(
+        recurrence::StateFormat::F16,
+        seats,
+        value_heads,
+    )
+    .ok_or("delta group launch")?;
+    kernel.launch(
+        d.grid,
+        d.block,
+        d.dynamic_shared_bytes,
+        &[
+            io.conv_out,
+            io.z,
+            io.alpha,
+            io.beta,
+            io.dt_bias,
+            io.a,
+            io.norm,
+            io.state,
+            io.slots,
+            io.attended,
+            window,
+            weights,
+            Arg::U32(value_heads),
+            Arg::U32(key_heads),
+            Arg::U32(seats),
+            Arg::U32(tokens),
+            Arg::U32(coefficient_rows(shape)),
+            Arg::U32(u32::from(from_window)),
+            f(eps),
+            f(1.0 / (width as f32).sqrt()),
+        ],
+        Some(stream),
+    )?;
+    Ok(())
+}
+
 /// The prompt recurrence of `seats` seats of `tokens` rows each: the group form ([`launch_delta_group`]), or under the
 /// diagnostic [`Engine::set_prompt_delta_chain`] today's kernels, as the one-token kernel would run it row by row (the
 /// parts that do not depend on the state, `conv_out` and `alpha`/`beta` replaced in place; the state's chain; the
@@ -10278,13 +10431,17 @@ struct DeltaRows<'a> {
 /// launches). Under the group form `segment` is a multiple of 16 (`INTERIOR_GRID`), so every launch starts on a group
 /// origin, and the state between launches is the stored state the kernel rounds at every group's end anyway: the
 /// launches give the one launch's bits. `between(rows)` is called after the launch that ends `rows` rows into the pass, for each but the last:
-/// the state in the seat then is the state at that boundary.
+/// the state in the seat then is the state at that boundary. Under `fused` (the convolution's kernel, the raw rows, the
+/// window and the weights) each launch reads its raw rows and the first takes its halo from the window, every later one
+/// from the rows before it: the window is not written here.
+#[allow(clippy::too_many_arguments)]
 fn launch_delta_segments(
     kernels: &Kernels,
     shape: &EngineShape,
     io: &DeltaRows<'_>,
     tokens: u32,
     segment: u32,
+    fused: Option<(&Function, &DeviceBuffer, &DeviceBuffer, &DeviceBuffer)>,
     stream: &Stream,
     mut between: impl FnMut(u32) -> R<()>,
 ) -> R<()> {
@@ -10320,29 +10477,49 @@ fn launch_delta_segments(
             let mut first = 0;
             while first < tokens {
                 let [conv_out, z, alpha, beta, attended] = rows_at(first)?;
-                launch_delta_group(
-                    kernels
-                        .delta_group
-                        .as_ref()
-                        .ok_or("a prompt delta rule: no group kernel and no chain")?,
-                    shape,
-                    &DeltaChunkInputs {
-                        conv_out: Arg::View(&conv_out),
-                        z: Arg::View(&z),
-                        alpha: Arg::View(&alpha),
-                        beta: Arg::View(&beta),
-                        dt_bias: Arg::Ptr(io.dt_bias),
-                        a: Arg::Ptr(io.a),
-                        norm: Arg::Ptr(io.norm),
-                        state: Arg::Ptr(io.state),
-                        slots: Arg::Ptr(io.slots),
-                        attended: Arg::View(&attended),
-                        records: io.records,
-                    },
-                    1,
-                    segment.min(tokens - first),
-                    stream,
-                )?;
+                let count = segment.min(tokens - first);
+                // the fused convolution reads the segment's raw rows
+                let raw = fused
+                    .map(|(_, mixed, _, _)| {
+                        rows_of(mixed, channels, first as usize, count as usize)
+                    })
+                    .transpose()?;
+                let inputs = DeltaChunkInputs {
+                    conv_out: Arg::View(raw.as_ref().unwrap_or(&conv_out)),
+                    z: Arg::View(&z),
+                    alpha: Arg::View(&alpha),
+                    beta: Arg::View(&beta),
+                    dt_bias: Arg::Ptr(io.dt_bias),
+                    a: Arg::Ptr(io.a),
+                    norm: Arg::Ptr(io.norm),
+                    state: Arg::Ptr(io.state),
+                    slots: Arg::Ptr(io.slots),
+                    attended: Arg::View(&attended),
+                    records: io.records,
+                };
+                if let Some((kernel, _, window, weights)) = fused {
+                    launch_delta_group_conv(
+                        kernel,
+                        shape,
+                        &inputs,
+                        (Arg::Ptr(window), Arg::Ptr(weights), first == 0),
+                        1,
+                        count,
+                        stream,
+                    )?;
+                } else {
+                    launch_delta_group(
+                        kernels
+                            .delta_group
+                            .as_ref()
+                            .ok_or("a prompt delta rule: no group kernel and no chain")?,
+                        shape,
+                        &inputs,
+                        1,
+                        count,
+                        stream,
+                    )?;
+                }
                 first += segment;
                 if first < tokens {
                     between(first)?;
@@ -11515,27 +11692,30 @@ mod tests {
         }
     }
 
-    /// **The FP8 product's tile choice is the table of [`fp8_wide_for`]'s doc**, at its edges for the three kinds of
+    /// **The FP8 product's tile choice is the table of [`fp8_wide_for`]'s doc**, at its edges for the four kinds of
     /// product.
     #[test]
     fn the_fp8_wide_tile_is_chosen_by_its_table() {
-        // (rows, attn_k, attn_gate, ssm_out)
-        for (m, narrow, short, long) in [
-            (256, false, false, false),
-            (384, false, false, false),
-            (385, true, false, false),
-            (448, true, false, false),
-            (462, true, true, false),
-            (512, true, true, false),
-            (576, true, false, false),
-            (640, true, true, false),
-            (768, true, true, true),
-            (769, false, false, false),
-            (1024, false, true, true),
+        // (rows, attn_k, attn_gate, ssm_out, the down product): None the 64-token tile, else the stages' index
+        let (two, three) = (Some(0), Some(1));
+        for (m, narrow, short, long, down) in [
+            (256, None, None, None, None),
+            (384, None, None, None, None),
+            (385, two, None, None, None),
+            (448, two, None, None, None),
+            (462, two, three, three, None),
+            (512, two, three, three, None),
+            (576, two, None, None, None),
+            (640, two, three, three, None),
+            (767, two, three, three, None),
+            (768, two, two, two, two),
+            (769, two, None, None, None),
+            (1024, two, two, two, two),
         ] {
             assert_eq!(fp8_wide_for(5120, 1024, m), narrow, "{m} rows, attn_k");
             assert_eq!(fp8_wide_for(5120, 6144, m), short, "{m} rows, attn_gate");
             assert_eq!(fp8_wide_for(6144, 5120, m), long, "{m} rows, ssm_out");
+            assert_eq!(fp8_wide_for(17408, 5120, m), down, "{m} rows, down");
         }
     }
 

@@ -132,17 +132,39 @@ pub const GEMMA_GLOBAL_NAMES: [(&str, &str); 8] = [
 /// The prefixes a Gemma 4 release names its text model's tensors under: MLX's and Hugging Face's.
 const GEMMA4_TEXT_PREFIXES: [&str; 2] = ["language_model.model.", "model.language_model."];
 
-/// The prefixes of the towers a Gemma 4 release carries beside its text model, set aside.
-const GEMMA4_TOWER_PREFIXES: [&str; 8] = [
+/// The prefixes of the towers a Gemma 4 release carries beside its text model, set aside: the vision and audio towers,
+/// and the unified release's patch embedder (`Gemma4UnifiedForConditionalGeneration`, Gemma 4 12B).
+const GEMMA4_TOWER_PREFIXES: [&str; 10] = [
     "vision_tower.",
     "embed_vision.",
     "audio_tower.",
     "embed_audio.",
+    "vision_embedder.",
     "model.vision_tower.",
     "model.embed_vision.",
     "model.audio_tower.",
     "model.embed_audio.",
+    "model.vision_embedder.",
 ];
+
+/// **The text models a Gemma 4 release declares** (`text_config.model_type`): `gemma4_text`, and the unified release's
+/// `gemma4_unified_text` (Gemma 4 12B, `Gemma4UnifiedForConditionalGeneration`), whose text configuration holds the
+/// same keys and whose text model the same tensor names; the wrapper differs only by its towers
+/// ([`GEMMA4_TOWER_PREFIXES`]). The shape is read from the keys and every tensor name checked against it, as for any
+/// release (ADR-0070).
+const GEMMA4_TEXT_MODEL_TYPES: [&str; 2] = ["gemma4_text", "gemma4_unified_text"];
+
+/// **Whether `model_type` (a release's `text_config.model_type`) is a Gemma 4 text model** ([`GEMMA4_TEXT_MODEL_TYPES`]).
+fn gemma4_text_model(model_type: &str) -> bool {
+    GEMMA4_TEXT_MODEL_TYPES.contains(&model_type)
+}
+
+/// **Whether a Gemma 4 release's tensor `name` is a tower's**, set aside beside the text model ([`GEMMA4_TOWER_PREFIXES`]).
+fn gemma4_tower(name: &str) -> bool {
+    GEMMA4_TOWER_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
 
 /// The tokens `llama.cpp`'s Gemma 4 vocabulary marks user-defined so a chat parser always sees them rendered.
 const GEMMA4_VISIBLE_TOKENS: [&str; 7] = [
@@ -1418,14 +1440,15 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
     };
     let model_type = text_of(text, "model_type").unwrap_or_default();
     match model_type {
-        "gemma4_text" => {}
+        gemma4 if gemma4_text_model(gemma4) => {}
         qwen4::TEXT_MODEL_TYPE => {
             return qwen4::release_parts(directory, config_bytes, config, text);
         }
         _ => {
             return Err(refused(format!(
                 "config.json's text model is `{model_type}`; a release directory is read for Gemma 4 \
-                 (`gemma4_text`) and Qwen4 MoE (`{}`)",
+                 (`{}`) and Qwen4 MoE (`{}`)",
+                GEMMA4_TEXT_MODEL_TYPES.join("`, `"),
                 qwen4::TEXT_MODEL_TYPE
             )));
         }
@@ -1500,10 +1523,7 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
             }
         }
         for tensor in &tensors {
-            if GEMMA4_TOWER_PREFIXES
-                .iter()
-                .any(|prefix| tensor.name.starts_with(prefix))
-            {
+            if gemma4_tower(&tensor.name) {
                 towers += 1;
                 continue;
             }
@@ -2074,6 +2094,41 @@ fn hash_tensors(
 mod qwen4;
 #[path = "release_tiktoken.rs"]
 mod tiktoken;
+
+#[cfg(test)]
+mod gemma4_door_tests {
+    use super::*;
+
+    /// **The unified Gemma 4 release is read as Gemma 4** (`Gemma4UnifiedForConditionalGeneration`, Gemma 4 12B at
+    /// `google/gemma-4-12b-it` 43c9d014): its text model `gemma4_unified_text` is admitted beside `gemma4_text`, and its
+    /// patch embedder and audio and vision projections (the release's own names) are towers set aside, while its text
+    /// tensors are not; any other text model is not Gemma 4.
+    ///
+    /// **Mutation caught.** `gemma4_unified_text` left out of the types; the `model.vision_embedder.` prefix left out.
+    #[test]
+    fn the_unified_release_is_read_as_gemma4() {
+        assert!(gemma4_text_model("gemma4_text"));
+        assert!(gemma4_text_model("gemma4_unified_text"));
+        for other in ["gemma4", "gemma4_unified", "qwen3_5_text", ""] {
+            assert!(!gemma4_text_model(other), "{other}");
+        }
+        for tower in [
+            "model.vision_embedder.patch_dense.weight",
+            "model.vision_embedder.patch_ln1.bias",
+            "model.embed_audio.embedding_projection.weight",
+            "model.embed_vision.embedding_projection.weight",
+            "model.vision_tower.encoder.layers.0.mlp.up_proj.linear.weight",
+        ] {
+            assert!(gemma4_tower(tower), "{tower}");
+        }
+        for text in [
+            "model.language_model.layers.0.self_attn.k_proj.weight",
+            "model.language_model.embed_tokens.weight",
+        ] {
+            assert!(!gemma4_tower(text), "{text}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod quark_tests {
