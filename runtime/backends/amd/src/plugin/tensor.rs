@@ -1711,6 +1711,14 @@ impl LoadedModel {
         if let Some(short) = lacks {
             return Err(AmdPluginRefusal::PoolRoomShort(short));
         }
+        // (a parked seat catches up on every rank first, each over its own taps: `ScheduleEngine::shared_drafter_catch_up`)
+        for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            let engine = mixed(engine).map_err(failed)?;
+            let position = engine.folded_positions(Seat::admitted(seat));
+            engine
+                .shared_drafter_catch_up(seat, position)
+                .map_err(failed)?;
+        }
         let lead = mixed(&mut self.engine).map_err(failed)?;
         let position = lead.folded_positions(Seat::admitted(seat));
         let requests = [(seat, position, last_token)];

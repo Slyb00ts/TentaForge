@@ -351,6 +351,96 @@ pub const fn chained_step_lets_go(
     !rewinds && !beside_cut && (!asked_once || seats > 1)
 }
 
+/// **The rows a drafter's parked lane holds** ([`ParkedLane`], 2026-12-15): a held seat past its idle passes keeps its
+/// context and its taps for this many positions, so a late probe (`tenta_serving`'s lone gate, at 64 and 128 positions
+/// after its last draft, the idle passes inside them) finds its context caught up. Past them the context is let go, as
+/// before.
+pub const PARKED_ROWS: usize = 128;
+
+/// **The rows a pass-fed drafter's capture holds** for passes of `rows` rows: a pass's capture, a cut pass's (ABI 80),
+/// and the parked lane's [`PARKED_ROWS`] ([`ParkedLane`]).
+#[must_use]
+pub const fn pass_capture_rows(rows: usize) -> usize {
+    2 * rows + PARKED_ROWS
+}
+
+/// **A drafter's parked lane** (2026-12-15, the lone gate's late probe): one seat past [`DRAFTER_IDLE_PASSES`] that a
+/// lone one-row pass carries keeps its drafter context where it stood and its taps in the lane, appended nothing, for at
+/// most [`PARKED_ROWS`] positions; a draft asked of it first appends the parked rows in one append ([`Self::catch_up`]),
+/// so its context is a seat's fed throughout, bit for bit, and drafts as that seat would. Its cost a parked step is the
+/// tap copies alone (the R9700 pair's Qwen4-35B-A3B held step 7.93 against 7.90 ms at 32K, a catch-up of 1,024 rows
+/// within its noise), where keeping the context fed costs the append every step and letting it go loses it for the rest
+/// of the request. One seat parks at a time; any other seat past its idle passes, a pass of several seats or past the
+/// lane's rows lets its context go as before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParkedLane {
+    /// The parked seat and the position its context stands at (the lane's first row), `None` where no seat parks.
+    parked: Option<(usize, usize)>,
+}
+
+impl ParkedLane {
+    /// **The lane row a pass of `seat`'s row at `position` writes**, its context standing at `held`, asking nothing
+    /// (`lone`: the pass carries this one row alone): a seat starts parking where its context stands at the row's
+    /// position, a parked seat continues at its next row, and `None` where it does not park (the lane another seat's, a
+    /// pass of several rows, a gap, or past [`PARKED_ROWS`]: its context goes). Asks nothing of the lane: a plan built
+    /// ahead and dropped moves nothing, and the row is a function of the position ([`Self::park`] records it).
+    #[must_use]
+    pub fn row_of(
+        &self,
+        seat: usize,
+        position: usize,
+        held: Option<usize>,
+        lone: bool,
+    ) -> Option<usize> {
+        if !lone {
+            return None;
+        }
+        match self.parked {
+            None => (held == Some(position)).then_some(0),
+            Some((parked, first)) if parked == seat => {
+                position.checked_sub(first).filter(|row| *row < PARKED_ROWS)
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// **`seat` parks its row at `position`** ([`Self::row_of`] answered a row): the lane is its, from the position its
+    /// context stands at.
+    pub fn park(&mut self, seat: usize, position: usize) {
+        if self.parked.is_none_or(|(parked, _)| parked != seat) {
+            self.parked = Some((seat, position));
+        }
+    }
+
+    /// **Whether `seat` parks**.
+    #[must_use]
+    pub fn holds(&self, seat: usize) -> bool {
+        self.parked.is_some_and(|(parked, _)| parked == seat)
+    }
+
+    /// **A draft of `seat` at `position`**: the run to append before it, `(first, rows)` with the parked rows in the
+    /// lane's first `rows` rows, where `seat` parks and its rows reach `position`; the lane is free after it. `None`
+    /// where `seat` does not park, or its rows do not reach `position` (the lane let go, and the draft finds its context
+    /// where it stood).
+    pub fn catch_up(&mut self, seat: usize, position: usize) -> Option<(usize, usize)> {
+        let (parked, first) = self.parked?;
+        if parked != seat {
+            return None;
+        }
+        self.parked = None;
+        let rows = position.checked_sub(first)?;
+        (rows <= PARKED_ROWS).then_some((first, rows))
+    }
+
+    /// **`seat` lets its context go** (a release, a new context from position zero, a fed run that the lane would leave
+    /// behind): the lane is free where it was `seat`'s.
+    pub fn release(&mut self, seat: usize) {
+        if self.holds(seat) {
+            self.parked = None;
+        }
+    }
+}
+
 /// **Whether a drafter shape is one the shared plan is cut for**: every layer a sliding layer of radius
 /// [`DRAFT_RADIUS`] or a full layer with no mask, grouped heads of 128, a draft block of two to [`DRAFT_BLOCK`] rows and a
 /// width of whole 256-column steps. Its heads, block and taps are read from it.
@@ -3733,5 +3823,49 @@ mod tests {
         let plan = contexts.plan_draft(&[(2, 20, 9)], 3, &mut write);
         assert_eq!(plan.answers, vec![vec![6, 7, 8]]);
         assert!(plan.drafting.is_empty());
+    }
+
+    /// **One seat parks, from where its context stands, for at most [`PARKED_ROWS`] rows, and a draft takes its rows
+    /// once** (2026-12-15): a lone pass of a seat whose context stands at the row's position starts the lane, its later
+    /// rows continue it at their positions, and a draft answers the run to append and frees the lane. Another seat, a
+    /// pass of several rows, a gap or a row past the lane parks nothing; a release frees it.
+    ///
+    /// **Mutation caught:** a lane started behind its context (a gap appended as rows), a second seat parked over the
+    /// first, a row past [`PARKED_ROWS`] kept, or a catch-up answered twice.
+    #[test]
+    fn one_seat_parks_its_rows_and_a_draft_takes_them_once() {
+        let mut lane = ParkedLane::default();
+        // a context standing behind the row's position never starts the lane, nor a pass of several rows
+        assert_eq!(lane.row_of(3, 40_000, Some(39_999), true), None);
+        assert_eq!(lane.row_of(3, 40_000, Some(40_000), false), None);
+        assert_eq!(lane.row_of(3, 40_000, Some(40_000), true), Some(0));
+        lane.park(3, 40_000);
+        // its later rows at their positions, the context standing where it parked
+        for row in 1..PARKED_ROWS {
+            let position = 40_000 + row;
+            assert_eq!(lane.row_of(3, position, Some(40_000), true), Some(row));
+            lane.park(3, position);
+        }
+        assert_eq!(
+            lane.row_of(3, 40_000 + PARKED_ROWS, Some(40_000), true),
+            None
+        );
+        // another seat parks nothing while the lane is held
+        assert_eq!(lane.row_of(5, 1_000, Some(1_000), true), None);
+        // a draft takes the run once
+        assert_eq!(lane.catch_up(5, 1_000), None);
+        assert_eq!(lane.catch_up(3, 40_064), Some((40_000, 64)));
+        assert_eq!(lane.catch_up(3, 40_064), None);
+        assert!(!lane.holds(3));
+        // past the lane's rows a draft finds no run
+        lane.park(3, 50_000);
+        assert_eq!(lane.catch_up(3, 50_000 + PARKED_ROWS + 1), None);
+        // a release frees the lane for another seat
+        lane.park(3, 60_000);
+        lane.release(5);
+        assert!(lane.holds(3));
+        lane.release(3);
+        assert_eq!(lane.row_of(5, 1_000, Some(1_000), true), Some(0));
+        assert_eq!(pass_capture_rows(1_024), 2 * 1_024 + PARKED_ROWS);
     }
 }

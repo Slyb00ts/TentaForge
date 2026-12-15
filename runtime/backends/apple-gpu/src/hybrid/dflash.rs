@@ -1290,6 +1290,22 @@ pub(crate) trait DflashDrive: DrafterHost {
     /// ([`Self::dflash_flush`]). A run that rewrites positions a planned run writes, starts its
     /// context again, or slides a ring a planned run writes runs after them.
     fn dflash_follow_stashed(&mut self, device: &MetalDevice, runs: &[DflashRun], at: usize) {
+        self.dflash_follow_stashed_waiting(device, runs, at, true);
+    }
+
+    /// [`Self::dflash_follow_stashed`], **running the planned follows only where `may_wait`**: a chained round's follow
+    /// is planned behind passes the host has not collected, some of which wait on the device for rows the host stages only
+    /// once it collects the round before, so a flush there (which waits for its own command buffer) would wait for itself.
+    /// Without `may_wait` a run that would have to flush first leaves its seat's context unknown (it drafts nothing until
+    /// it starts again), and the stash is never run; [`Self::dflash_chain_follows_unwaited`] keeps a chained round to
+    /// what plans with no flush.
+    fn dflash_follow_stashed_waiting(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[DflashRun],
+        at: usize,
+        may_wait: bool,
+    ) {
         let seats: Vec<usize> = runs.iter().map(|run| run.seat).collect();
         self.dflash_make_rings_for(device, &seats);
         let conflict = self.dflash_slot().as_ref().is_some_and(|state| {
@@ -1308,6 +1324,16 @@ pub(crate) trait DflashDrive: DrafterHost {
                     })
             })
         });
+        if conflict && !may_wait {
+            if let Some(state) = self.dflash_slot_mut().as_mut() {
+                for run in runs {
+                    if let Some(held) = state.held.get_mut(run.seat) {
+                        *held = None;
+                    }
+                }
+            }
+            return;
+        }
         if conflict {
             self.dflash_flush(device);
         }
@@ -1334,9 +1360,38 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
             return;
         }
-        if state.pending.rows + DRAFTER_STASH_PASS_ROWS > DFLASH_STASH_ROWS {
+        if may_wait && state.pending.rows + DRAFTER_STASH_PASS_ROWS > DFLASH_STASH_ROWS {
             self.dflash_flush(device);
         }
+    }
+
+    /// **Whether a chained round of steps `(seat, position)` plans its DFlash follows with no wait** (2026-12-15): its taps
+    /// go to the stash ([`Self::dflash_stash_at`]: no more than [`DRAFTER_STASH_PASS_ROWS`] rows, the stash there or cut
+    /// now), each seat's run continues its planned follows within its ring, and the stash keeps a short pass's rows free
+    /// after it, so no follow is run before the next pass that may wait for it. Any other drafter, or none, answers yes.
+    fn dflash_chain_follows_unwaited(&self, steps: &[(usize, usize)]) -> bool {
+        let Some(state) = self.dflash_slot().as_ref() else {
+            return true;
+        };
+        let rows = steps.len();
+        !state.stash_off
+            && rows <= DRAFTER_STASH_PASS_ROWS
+            && (state.stash.is_some() || state.pending.rows == 0)
+            && state.pending.rows + rows + DRAFTER_STASH_PASS_ROWS <= DFLASH_STASH_ROWS
+            && steps.iter().all(|&(seat, position)| {
+                state
+                    .pending
+                    .end
+                    .get(seat)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|end| {
+                        end == position
+                            && state.base.get(seat).is_none_or(|base| {
+                                (position + 1).saturating_sub(*base) <= state.ring
+                            })
+                    })
+            })
     }
 
     /// **The stash row a pass of `count` rows captures into**, or `None` when it captures into a
@@ -2810,6 +2865,44 @@ impl HybridEngine {
         self.dflash
             .as_ref()
             .is_none_or(|state| runs.any(|(seat, first)| state.feeds(seat, first)))
+    }
+
+    /// **Lets the attached DFlash drafter's context follow a chained round just enqueued** (2026-12-15), `runs` as
+    /// [`Self::follow_drafter`]'s: the seats' feed notes move, and a round whose taps went to the stash has its follows
+    /// planned with no wait ([`Self::dflash_follow_stashed_waiting`]), run with the passes planned beside them once the
+    /// host flushes outside a chain. A round that captured anywhere else (never, past [`Self::dflash_chain_follows_unwaited`])
+    /// leaves its seats' contexts unknown.
+    pub(super) fn follow_drafter_chained(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[(usize, usize, usize, usize)],
+    ) {
+        if self.dflash.is_none() {
+            return;
+        }
+        self.dflash_note_pass(runs);
+        let follow: Vec<DflashRun> = runs
+            .iter()
+            .map(|&(seat, first, count, row)| DflashRun {
+                seat,
+                first,
+                count,
+                row,
+            })
+            .collect();
+        match self.capture_stash.take() {
+            Some(at) => self.dflash_follow_stashed_waiting(device, &follow, at, false),
+            None if self.capture.is_some() => {
+                if let Some(state) = self.dflash_slot_mut().as_mut() {
+                    for run in &follow {
+                        if let Some(held) = state.held.get_mut(run.seat) {
+                            *held = None;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// **Lets the attached drafter's context follow a pass that just ran** (a DFlash or a DSpine

@@ -2896,6 +2896,12 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **Whether a lone request held plain probes again late** (`BackendRules::late_probes`, read by
+    /// [`ExecutorFlowRuntime::speculating`]): only where the attached drafter keeps a held seat's rows for it.
+    fn late_probes(&self) -> bool {
+        false
+    }
+
     /// **Whether `slot`'s device state stands past what its request knows**: a chained greedy step
     /// of a seat that cannot rewind is in flight or adopted and not yet taken (ABI 44 group 41).
     /// Such a seat is described as resident at the step too when the step is its request's last
@@ -3675,6 +3681,8 @@ pub struct AdapterModelStepExecutor {
     /// The plain rounds the first probe waits before any verify round beside other requests was measured
     /// ([`ModelStepExecutor::set_pass_rules`], `BackendRules::first_probe_after`), `None` the ordinary wait.
     first_probe_after: Option<usize>,
+    /// Whether a lone request held plain probes late ([`ModelStepExecutor::set_pass_rules`], `BackendRules::late_probes`).
+    late_probes: bool,
     /// Whether a verify round over several seats was ever dispatched (the gate then has had a price).
     verified_beside_others: bool,
     /// The card's verify round cost model for that drafter, the verify part of its stated row
@@ -4283,6 +4291,7 @@ impl AdapterModelStepExecutor {
             drafter_verify_rows: Vec::new(),
             draft_break_even: None,
             first_probe_after: None,
+            late_probes: false,
             verified_beside_others: false,
             drafter_verify_cost: None,
             mixed_feeds_drafter: false,
@@ -10564,6 +10573,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.drafter_verify_cost = rules.pass_cost.and_then(|row| row.verify);
         self.draft_break_even = rules.draft_break_even;
         self.first_probe_after = rules.first_probe_after;
+        self.late_probes = rules.late_probes;
     }
 
     /// **[`VERIFY_ROUND_CALLS`] where the backend verifies** (TF-P02-026, 128 clients): a verify
@@ -10592,6 +10602,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn draft_break_even(&self) -> Option<DraftBreakEven> {
         self.draft_break_even.filter(|_| self.drafter_attached)
+    }
+
+    fn late_probes(&self) -> bool {
+        self.late_probes && self.drafter_attached
     }
 
     fn verify_round_calls(&self) -> usize {
@@ -18428,7 +18442,13 @@ impl ExecutorBackend {
                             .tally
                             .lone
                             .try_borrow_mut()
-                            .is_ok_and(|mut lone| lone.acceptance_probe(position, own_plain));
+                            .is_ok_and(|mut lone| {
+                                lone.acceptance_probe(
+                                    position,
+                                    own_plain,
+                                    crate::lone_gate::lone_long(prompt.saturating_add(position)),
+                                )
+                            });
                         speculation
                             .tally
                             .lone_acceptance_held
@@ -18566,11 +18586,14 @@ impl ExecutorBackend {
             if alone {
                 let held = speculation.tally.lone_acceptance_held.get()
                     && speculation.tally.prompts_waiting.get() == 0
-                    && speculation
-                        .tally
-                        .lone
-                        .try_borrow()
-                        .is_ok_and(|lone| !lone.acceptance_probe_ahead(position));
+                    && speculation.tally.lone.try_borrow().is_ok_and(|lone| {
+                        !lone.acceptance_probe_ahead(
+                            position,
+                            crate::lone_gate::lone_long(
+                                self.prompt_tokens.saturating_add(position),
+                            ),
+                        )
+                    });
                 if !held && !self.lone_unchain(&speculation.tally) {
                     break 'draft Vec::new();
                 }
@@ -18933,6 +18956,13 @@ impl ExecutorBackend {
             .executor
             .try_borrow()
             .is_ok_and(|executor| executor.seats_rewind());
+        // (the backend's late-probe row read at every ask, as the drafter it names is attached: the pass rules may be
+        // set after the runtime was told to speculate)
+        let late = self
+            .executor
+            .try_borrow()
+            .ok()
+            .map(|executor| executor.late_probes());
         let sample =
             self.executor
                 .try_borrow()
@@ -18977,12 +19007,18 @@ impl ExecutorBackend {
         if let Some(sample) = sample {
             lone.note(sample);
         }
+        if let Some(late) = late {
+            lone.set_late_probes(late);
+        }
         let plain = lone.plain_now(length, rewinds);
         if gate_trace() {
             let (verify, plain_seconds, floor, held) = lone.trace();
+            let (late_on, fed_ratio, reprobes, late_reprobes, acceptance_probes) =
+                lone.late_trace();
             eprintln!(
                 "tenta lone_gate slot={:?} length={length} plain={plain} verify_token_ms={:.2} plain_ms={:.2} \
-                 floor={floor:?} held={held}",
+                 floor={floor:?} held={held} late={late_on} fed_ratio={fed_ratio:?} reprobes={reprobes} \
+                 late_reprobes={late_reprobes} acceptance_probes={acceptance_probes}",
                 self.slot,
                 verify * 1e3,
                 plain_seconds * 1e3,
@@ -25699,20 +25735,22 @@ impl ExecutorFlowRuntime {
     /// Turns prompt-lookup speculation on or off. Off by default; see [`Self::speculation`].
     #[must_use]
     pub fn speculating(mut self, speculating: bool) -> Self {
-        let (calls, lanes, whole_block, verify_rows, verify_cost, break_even, call_rows) = self
-            .executor
-            .try_borrow()
-            .map_or((1, None, 0, Vec::new(), None, None, 0), |executor| {
-                (
-                    executor.verify_round_calls(),
-                    executor.verify_lanes(),
-                    executor.whole_block_drafter(),
-                    executor.drafter_verify_rows(),
-                    executor.drafter_verify_cost(),
-                    executor.draft_break_even(),
-                    executor.verify_call_rows(),
-                )
-            });
+        let (calls, lanes, whole_block, verify_rows, verify_cost, break_even, call_rows, late) =
+            self.executor.try_borrow().map_or(
+                (1, None, 0, Vec::new(), None, None, 0, false),
+                |executor| {
+                    (
+                        executor.verify_round_calls(),
+                        executor.verify_lanes(),
+                        executor.whole_block_drafter(),
+                        executor.drafter_verify_rows(),
+                        executor.drafter_verify_cost(),
+                        executor.draft_break_even(),
+                        executor.verify_call_rows(),
+                        executor.late_probes(),
+                    )
+                },
+            );
         self.speculation = speculating.then(|| {
             let tally = SpeculationTally::default();
             tally.widest.set(self.widest_verify_pass);
@@ -25723,6 +25761,7 @@ impl ExecutorFlowRuntime {
             tally.calls.set(calls);
             tally.lanes.set(lanes);
             tally.break_even.set(break_even);
+            tally.lone.borrow_mut().set_late_probes(late);
             Rc::new(tally)
         });
         self

@@ -1185,6 +1185,12 @@ pub struct BackendRules {
     /// probe that verified nothing backs off as every probe does. `None` where no row is measured: the probe waits as
     /// before.
     pub first_probe_after: Option<usize>,
+    /// **Whether a lone request held plain probes again late** (`tenta_serving`'s `lone_gate::LONE_LATE_WAITS`,
+    /// 2026-12-15): set only where the backend's drafter keeps a held seat's rows behind its context past its idle
+    /// passes and catches them up before a draft (AMD's mixed engine for a routed-stream model,
+    /// `tenta_pool_runtime::draft_contexts::ParkedLane`). `false` elsewhere: a drafter that lets a held seat's context go
+    /// at its idle passes answers a late probe empty, and the probe asked again at every position spends nothing.
+    pub late_probes: bool,
 }
 
 /// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
@@ -1326,6 +1332,7 @@ impl BackendRules {
         packed_cut: None,
         draft_break_even: None,
         first_probe_after: None,
+        late_probes: false,
     };
 }
 

@@ -2740,8 +2740,22 @@ pub(crate) fn compose_pass_rules(
         .filter(|_| prefill_call_rows > 0),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
+        late_probes: late_probes(backend, facts.shape),
     };
     (rules, line)
+}
+
+/// **Whether a lone request held plain probes again late** ([`tenta_serving::concurrent::BackendRules::late_probes`]):
+/// AMD's mixed engine for a routed-stream model (Qwen4-35B-A3B), whose shared DFlash 2 drafter parks a held seat's rows
+/// and catches them up before a draft (`tenta_pool_runtime::draft_contexts::ParkedLane`; the pair's 128K answer 136.5
+/// to 138.1 t/s against 119.4 with the drafter off, `evidence/TF-P02-140/amd-qwen4-parked-drafter-20261215.md`).
+/// Nowhere else: the Apple GPU's hybrid engine and NVIDIA's Stream engine let a held seat's context go at its idle
+/// passes, so a late probe would draft from none.
+pub(crate) const fn late_probes(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    matches!(backend, Backend::Amd) && shape.stream.stream_present == 1
 }
 
 /// **The rows a lone prompt's chunk run fills before the hold may stop it**
@@ -8513,6 +8527,18 @@ mod pass_rules_tests {
         assert_eq!(AMD_ROUTED_STREAM_RUN_WORD, 4 * 256);
     }
 
+    /// **A lone request probes late only where its drafter parks a held seat's rows**: AMD's routed-stream model, no
+    /// other shape there and no other backend (the Apple GPU's hybrid engine and NVIDIA's Stream engine let a held
+    /// seat's context go at its idle passes; the review of 1f6c40054, its Medium 4).
+    ///
+    /// **Mutation caught:** late probes stated for every AMD shape, or for any backend.
+    #[test]
+    fn only_a_drafter_that_parks_probes_late() {
+        assert!(late_probes(Backend::Amd, &qwen4_35b_a3b()));
+        assert!(!late_probes(Backend::Amd, &qwen38_27b()));
+        assert!(!late_probes(Backend::Cpu, &qwen4_35b_a3b()));
+    }
+
     /// **A packed prompt call is cut by the stream programs alone, within the records their cut walks** (ABI 82,
     /// ADR-0013 amendment of 2026-12-11 on a packed call's cut): a routed-stream shape on the Apple GPU under a wide word
     /// of 2,048 rows over 512-row passes states four runs of at least the prompt product's floor; with no wide word (one
@@ -8978,6 +9004,7 @@ mod pass_rules_tests {
                 draft_break_even: None,
                 run_word: 0,
                 first_probe_after: None,
+                late_probes: false,
             }
         );
         assert_eq!(

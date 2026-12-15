@@ -5793,7 +5793,7 @@ impl StatePageTake {
 }
 
 mod routed;
-mod shared_drafter;
+pub(crate) mod shared_drafter;
 mod sparse_index;
 pub(crate) mod stream_layer;
 

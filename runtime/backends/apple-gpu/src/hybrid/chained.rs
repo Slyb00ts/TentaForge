@@ -27,6 +27,7 @@ use super::HybridEngine;
 use super::stream::PassAnswered;
 use crate::device::MetalDevice;
 use crate::engine::{ArenaView, BehindWait, ChainPass, ChainRound, PassOutcome};
+use crate::hybrid::DflashDrive as _;
 use crate::kernels::CHAIN_SOURCE_GIVEN;
 use crate::platform::Pick;
 use crate::refusal::{AppleHandleKind, AppleRefusal, AppleResult};
@@ -46,19 +47,35 @@ pub(crate) struct StreamRound<'a> {
 
 impl HybridEngine {
     /// **Why this engine cannot take a chained round of steps reaching `reaches` now**, or `None`: an engine with no
-    /// Stream program, a drafter, an MTP head or a feature dump attached (each follows a pass on the host), weights or a
+    /// Stream program, an MTP head, a DSpine drafter or a feature dump attached (each follows a pass on the host), a DFlash drafter
+    /// whose follows of the round would have to run first, weights or a
     /// seat streamed, a pool with a store below the device, a pool of rings, and a pool that would have to back more
     /// blocks (the host runs that round unchained, and the next one chains).
     pub(crate) fn chain_refusal(&self, reaches: &[(usize, usize)]) -> Option<&'static str> {
         if self.program.is_none() {
             return Some("this model takes no chained step");
         }
-        if self.mtp.is_some()
-            || self.dflash.is_some()
-            || self.dspine.is_some()
-            || self.dump.is_some()
-        {
+        if self.mtp.is_some() || self.dspine.is_some() || self.dump.is_some() {
             return Some("a model with a drafter or a feature dump attached takes no chained step");
+        }
+        // **A DFlash drafter takes the chain** (2026-12-15): a round none of whose seats feeds it (each let go by the
+        // shared idle rule) captures no tap, and a round that feeds it captures into its stash and has its follows planned
+        // after the enqueue (`follow_drafter_chained`), run with the stash outside a chain; a round whose follows would have
+        // to run first, which waits on the device behind rounds the host has not collected, runs unchained
+        if self.dflash.is_some()
+            && self.dflash_pass_feeds(
+                reaches
+                    .iter()
+                    .map(|&(seat, reach)| (seat, reach.saturating_sub(1))),
+            )
+            && !self.dflash_chain_follows_unwaited(
+                &reaches
+                    .iter()
+                    .map(|&(seat, reach)| (seat, reach.saturating_sub(1)))
+                    .collect::<Vec<_>>(),
+            )
+        {
+            return Some("a round whose drafter follows would run first takes no chained step");
         }
         if self.stream.is_some() || self.stream_window.is_some() {
             return Some("a model whose weights or blocks stream takes no chained step");
@@ -204,13 +221,22 @@ impl HybridEngine {
             &picked,
             Some(chain),
         ) {
-            Ok((PassOutcome::Chained(flight), _)) => Ok(ChainPass {
-                behind,
-                flight,
-                lane,
-                rows: steps.len(),
-                started,
-            }),
+            Ok((PassOutcome::Chained(flight), _)) => {
+                // the DFlash drafter follows the round from its stash, planned now and run outside a chain
+                let followed: Vec<(usize, usize, usize, usize)> = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &(seat, position, _, _))| (seat, position, 1, row))
+                    .collect();
+                self.follow_drafter_chained(device, &followed);
+                Ok(ChainPass {
+                    behind,
+                    flight,
+                    lane,
+                    rows: steps.len(),
+                    started,
+                })
+            }
             Ok((PassOutcome::Answered(_), _)) => Err(AppleRefusal::NotComputed(
                 "a chained round answered on the host".to_owned(),
             )),

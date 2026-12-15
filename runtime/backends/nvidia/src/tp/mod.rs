@@ -4474,6 +4474,8 @@ mod tests {
     }
 
     /// The engines a spill test steps: one card's (its pool the one-budget maps) or a tensor group's.
+    // a test engine held once: its variants size apart is no cost
+    #[allow(clippy::large_enum_variant)]
     enum SpillRunner {
         Card(Box<Engine>),
         Group(TensorGroup<Engine>),
@@ -4706,6 +4708,8 @@ mod tests {
     }
 
     /// The whole model on `cards` at `limits`: a tensor group of them, or one card's engine.
+    // a test engine held once: its variants size apart is no cost
+    #[allow(clippy::large_enum_variant)]
     enum Runner {
         Group(TensorGroup<Engine>),
         Card(Box<Engine>),

@@ -315,8 +315,9 @@ impl DeviceBuffers {
                 2 * CAPTURE_ROWS
                     + (crate::kernels::whisper_runner::CHAIN_LANES - 1) * CHAINED_CAPTURE_ROWS,
             ),
-            // a pass's capture and a cut pass's, which the passes between its segments leave alone
-            Feed::Passes(rows) => (rows, 2 * rows),
+            // a pass's capture and a cut pass's, which the passes between its segments leave alone, then the parked
+            // lane's rows (`draft_contexts::ParkedLane`)
+            Feed::Passes(rows) => (rows, draft_contexts::pass_capture_rows(rows)),
         };
         let shared = DrafterBuffers::of(shape, append_rows, capture_rows);
         let logits = match feed {
@@ -402,6 +403,9 @@ pub(crate) struct Gemma4Drafter {
     /// **A mixed engine's pass append planned and not yet run** ([`Self::pass_append`]): its seats' contexts move only
     /// once the pass ran ([`Self::settle_pass_append`]), never at the plan, which the target may still refuse.
     pass_appended: Vec<draft_contexts::ContextAppend>,
+    /// **The parked lane** (`draft_contexts::ParkedLane`, a pass-fed drafter's): one seat past its idle passes keeps
+    /// its context and its taps in the capture's last [`draft_contexts::PARKED_ROWS`] rows until a draft catches it up.
+    parked: draft_contexts::ParkedLane,
     /// **Counts every move of a seat's context other than an append** (a release, a cut, a let-go, an attach, an image
     /// adopted, an extent unmapped): a plan kept with an append in it (`ScheduleEngine::prebuild_chained`) names the
     /// rows its seat's context stood at, so it is submitted only where this has not moved since
@@ -494,7 +498,7 @@ impl Gemma4Drafter {
                 CAPTURE_ROWS,
                 buffers.shared.capture / (shape.target_layers.len() * shape.model_dim * 4),
             ),
-            Feed::Passes(rows) => (rows, 2 * rows),
+            Feed::Passes(rows) => (rows, draft_contexts::pass_capture_rows(rows)),
         };
         let shared = draft_contexts::shared_drafter_bytes(
             shape,
@@ -710,6 +714,7 @@ impl Gemma4Drafter {
             capture: device(context, sizes.capture)?,
             second_capture: false,
             pass_appended: Vec::new(),
+            parked: draft_contexts::ParkedLane::default(),
             context_generation: 0,
             in_flight: None,
             accumulated: device(context, sizes.accumulated)?,
@@ -803,6 +808,7 @@ impl Gemma4Drafter {
     /// **The pool's memory given back at the detach**: every extent unmapped and the ledger drawn on no more.
     fn give_back_contexts(&mut self) {
         self.context_moved();
+        self.parked = draft_contexts::ParkedLane::default();
         let _ = self.contexts.shrink_to(0);
         let rings: Vec<usize> = (0..self.group_slots(true)).collect();
         let _ = self.contexts.ring_given_back(&rings);
@@ -897,6 +903,7 @@ impl Gemma4Drafter {
     fn unmap_extents(&mut self, extents: std::ops::Range<usize>, ring: bool) {
         if !extents.is_empty() {
             self.context_moved();
+            self.parked = draft_contexts::ParkedLane::default();
         }
         let card = self.card.clone();
         if ring && let Some(arena) = self.ring_arena.as_mut() {
@@ -1369,6 +1376,7 @@ impl Gemma4Drafter {
             .is_some_and(|held| held > positions)
         {
             self.context_moved();
+            self.parked.release(seat);
         }
         self.contexts.keep(seat, positions);
     }
@@ -1382,7 +1390,112 @@ impl Gemma4Drafter {
     /// **A seat let go** (its release, or an image imported into it): the shared bookkeeping's.
     pub(crate) fn release(&mut self, seat: usize) {
         self.context_moved();
+        self.parked.release(seat);
         self.contexts.release(seat);
+    }
+
+    /// **Where the parked lane's tap `index` begins** (a pass-fed drafter's capture past its two lanes).
+    fn parked_slot(&self, index: usize) -> Option<u64> {
+        let Feed::Passes(rows) = self.feed else {
+            return None;
+        };
+        let row = self.shape.model_dim * 4;
+        let taps = self.shape.target_layers.len();
+        Some(
+            self.capture.va()
+                + ((2 * taps * rows + index * draft_contexts::PARKED_ROWS) * row) as u64,
+        )
+    }
+
+    /// **The parked lane's row a pass of `seat`'s one row at `position` writes** (`lone`: the pass carries that row
+    /// alone), `None` where it does not park (`draft_contexts::ParkedLane::row_of`; a drafter Gemma's waves feed parks
+    /// nothing).
+    pub(crate) fn parked_row_of(&self, seat: usize, position: usize, lone: bool) -> Option<usize> {
+        matches!(self.feed, Feed::Passes(_))
+            .then(|| self.parked.row_of(seat, position, self.held(seat), lone))
+            .flatten()
+    }
+
+    /// **`seat` parks its row at `position`** ([`Self::parked_row_of`] answered a row).
+    pub(crate) fn park(&mut self, seat: usize, position: usize) {
+        self.parked.park(seat, position);
+    }
+
+    /// **Whether `seat` parks**.
+    pub(crate) fn parks(&self, seat: usize) -> bool {
+        self.parked.holds(seat)
+    }
+
+    /// **The copies that park row `row` of lane `lane`'s capture into the lane's row `parked`**: `(to, from, bytes)` a
+    /// tap.
+    pub(crate) fn park_copies(
+        &self,
+        lane: usize,
+        row: usize,
+        parked: usize,
+    ) -> Vec<(u64, u64, usize)> {
+        let bytes = self.shape.model_dim * 4;
+        (0..self.shape.target_layers.len())
+            .filter_map(|index| {
+                let to = self.parked_slot(index)?;
+                Some((
+                    to + (parked * bytes) as u64,
+                    self.capture_slot(index, lane).0 + (row * bytes) as u64,
+                    bytes,
+                ))
+            })
+            .collect()
+    }
+
+    /// **A parked seat's catch-up before a draft at `position`** (`draft_contexts::ParkedLane::catch_up`): the copies
+    /// that bring its parked rows into lane zero's capture (`(to, from, bytes)` a tap), then one append of them, the
+    /// append a pass of those rows would have queued, and the plan's runs to settle once it ran. `None` where the seat
+    /// does not park or nothing was parked; the lane is free after it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn catch_up_plan(
+        &mut self,
+        seat: usize,
+        position: usize,
+    ) -> io::Result<
+        Option<(
+            Vec<(u64, u64, usize)>,
+            Vec<Dispatch>,
+            Vec<draft_contexts::ContextAppend>,
+        )>,
+    > {
+        let parked = self.parked.holds(seat);
+        let Some((first, rows)) = self.parked.catch_up(seat, position) else {
+            // (its rows do not reach the draft's position: the context stands behind it and goes)
+            if parked {
+                self.release(seat);
+            }
+            return Ok(None);
+        };
+        if rows == 0 {
+            return Ok(None);
+        }
+        let bytes = rows * self.shape.model_dim * 4;
+        let copies: Vec<(u64, u64, usize)> = (0..self.shape.target_layers.len())
+            .filter_map(|index| {
+                Some((
+                    self.capture_slot(index, 0).0,
+                    self.parked_slot(index)?,
+                    bytes,
+                ))
+            })
+            .collect();
+        Ok(self
+            .append_plan(&[(seat, first, rows, 0)], 0)?
+            .map(|(plan, planned)| (copies, plan, planned)))
+    }
+
+    /// **The proposal rows' logits of the last draft**, `rows` rows of the vocabulary's `f32` each, as the head wrote
+    /// them (a card test compares a parked seat's with a fed seat's, bit for bit).
+    #[cfg(test)]
+    pub(crate) fn proposal_logits(&self, rows: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; rows * self.shape.vocabulary as usize * 4];
+        self.logits.read(0, &mut bytes)?;
+        Ok(bytes)
     }
 
     /// **The count of moves of a seat's context other than an append** (`context_generation`): a kept plan carrying an
@@ -1392,6 +1505,11 @@ impl Gemma4Drafter {
     }
 
     /// A seat's context moved other than by an append: every kept plan's append is stale.
+    ///
+    /// The parked lane is cleared by the seat whose context moved alone (`draft_contexts::ParkedLane::release`, at
+    /// [`Self::release`], [`Self::keep`], [`Self::attach`], [`Self::adopt_image`], a context let go past the line and a run
+    /// from position zero), or whole where every context goes (the extents given back): another seat's release never
+    /// takes the parked seat's taps (the review of 1f6c40054, its Medium 1).
     fn context_moved(&mut self) {
         self.context_generation = self.context_generation.wrapping_add(1);
     }
@@ -1420,6 +1538,9 @@ impl Gemma4Drafter {
                 .collect();
             if !old.is_empty() {
                 self.context_moved();
+            }
+            for &seat in &old {
+                self.parked.release(seat);
             }
             self.contexts.let_go(&old);
         }
@@ -1531,6 +1652,7 @@ impl Gemma4Drafter {
     pub(crate) fn attach(&mut self, seat: usize, handle: u64, positions: usize) {
         self.settle();
         self.context_moved();
+        self.parked.release(seat);
         if self.contexts.keeps_window(handle) {
             self.back_blocks(0, self.contexts.window_blocks(handle));
         }
@@ -1609,6 +1731,7 @@ impl Gemma4Drafter {
     ) -> Option<DraftContextImage> {
         self.settle();
         self.context_moved();
+        self.parked.release(seat);
         let wanted = self.contexts.blocks_for([(seat, positions + BLOCK, false)]);
         self.back_blocks(wanted, RING_BLOCKS);
         let Self {
@@ -1740,6 +1863,7 @@ impl Gemma4Drafter {
         // a run from position zero starts its seat's context at this step
         for &(seat, first, ..) in runs {
             if first == 0 {
+                self.parked.release(seat);
                 if self.born.len() <= seat {
                     self.born.resize(seat + 1, 0);
                 }

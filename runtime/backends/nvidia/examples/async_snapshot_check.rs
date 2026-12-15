@@ -24,6 +24,8 @@ mod real {
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     /// The engine under test: one card's, or a tensor group's.
+    // a test engine held once: its variants size apart is no cost
+    #[allow(clippy::large_enum_variant)]
     enum SnapshotEngine {
         One(Box<Engine>),
         Group(TensorGroup<Engine>),

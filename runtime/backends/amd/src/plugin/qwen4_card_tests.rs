@@ -85,6 +85,25 @@ fn load_on(
     load_pooled(plan, None, context, questions, pair)
 }
 
+/// The one byte budget `P` a drafted load takes: the shared DFlash 2 drafter's rings are records of it, so a card whose
+/// pool is cut at its size takes no such drafter (the review of `cbf15f7a4`).
+const DRAFTED_POOL: u64 = 2 << 30;
+
+/// [`load_on`] under the one byte budget [`DRAFTED_POOL`], as `tenta serve` loads a model its shared drafter attaches to.
+fn load_drafted(context: u64, questions: &[&str], pair: bool) -> Option<Loaded> {
+    let plan = vec![PrecisionRoleRepr::request(
+        precision_role::POOL_ACCOUNTING,
+        PrecisionRoleRepr::REQUIRED,
+        PrecisionRoleRepr::NATIVE,
+        [1, 0, 0, 0],
+    )];
+    let pool = Some((
+        tenta_device::plugin::repr::WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        DRAFTED_POOL,
+    ));
+    load_pooled(Some(plan), pool, context, questions, pair)
+}
+
 /// [`load_on`], the workspace's pool kind and bytes `pool` where given (`POOL_ONE_BUDGET` and `P`).
 fn load_pooled(
     plan: Option<Vec<PrecisionRoleRepr>>,
@@ -1460,7 +1479,13 @@ fn packed_cut_bits(drafted: bool) {
         eprintln!("SKIPPED: {} is absent", dir.display());
         return;
     }
-    let Some(mut loaded) = load(None, 4_096) else {
+    // (a drafted load under the one budget: the shared drafter's rings are records of it)
+    let loaded = if drafted {
+        load_drafted(4_096, &QUESTIONS, false)
+    } else {
+        load(None, 4_096)
+    };
+    let Some(mut loaded) = loaded else {
         return;
     };
     if drafted {
@@ -2162,7 +2187,7 @@ fn shared_drafter_bits(pair: bool) {
         eprintln!("SKIPPED: {} is absent", dir.display());
         return;
     }
-    let Some(mut loaded) = load_on(None, 4_096, &DRAFT_QUESTIONS, pair) else {
+    let Some(mut loaded) = load_drafted(4_096, &DRAFT_QUESTIONS, pair) else {
         return;
     };
     let target = loaded.host.seat(&loaded.text, 0);
@@ -2315,6 +2340,155 @@ fn shared_drafter_bits(pair: bool) {
     executor::reset();
 }
 
+/// Plain steps a seat takes without an ask before it drafts again on the parked road: past the drafter's idle passes, so
+/// the rows after them are parked, within its parked rows.
+const PARKED_STEPS: usize = 64;
+const _: () = assert!(
+    PARKED_STEPS > tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize
+        && PARKED_STEPS
+            < tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize
+                + tenta_pool_runtime::draft_contexts::PARKED_ROWS
+);
+/// Drafts compared after the parked road's catch-up, each before a fed step.
+const AFTER_CATCH_UP: usize = 3;
+/// **The parked test's prompt length**: its parked rows (positions `PARKED_PROMPT + 33` to `PARKED_PROMPT + 63`) cross
+/// the drafter rings' wrap at [`RING_POSITIONS`], so the catch-up writes both ends of a ring.
+const PARKED_PROMPT: usize = RING_POSITIONS - 48;
+/// The positions a drafter ring holds before it wraps (`tenta_pool_runtime::draft_contexts::RING_BLOCKS` blocks).
+const RING_POSITIONS: usize = tenta_pool_runtime::draft_contexts::RING_BLOCKS
+    * tenta_pool_runtime::draft_contexts::DRAFT_BLOCK;
+const _: () = assert!(
+    PARKED_PROMPT + tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize + 1
+        < RING_POSITIONS
+        && PARKED_PROMPT + PARKED_STEPS > RING_POSITIONS
+);
+
+/// **A seat held plain past the drafter's idle passes keeps its rows parked, and the draft that catches them up reads
+/// the context of a seat fed throughout, bit for bit** (`tenta_pool_runtime::draft_contexts::ParkedLane`, the lone gate's
+/// late probes; the review of 1f6c40054, its Medium 5).
+///
+/// A prompt of [`PARKED_PROMPT`] tokens is prefilled alone and drafted before each of [`PARKED_STEPS`] +
+/// [`AFTER_CATCH_UP`] plain one-row steps (the reference: fed throughout), every draft's proposal logits kept (the
+/// head's `f32` rows over the whole vocabulary, `LAST_DRAFT_LOGITS`). Then it is prefilled again, drafted once, and
+/// stepped [`PARKED_STEPS`] plain steps with no ask: the drafter feeds it for its idle passes, then parks each step's taps,
+/// the parked rows crossing the rings' wrap at [`RING_POSITIONS`]. The next draft catches them up first
+/// (`PARKED_CATCH_UPS` counts it once, so the test cannot pass on a road that never parked), and its logits must be the
+/// reference's at that position, bit for bit, and so must the drafts' of [`AFTER_CATCH_UP`] fed steps after it; every
+/// proposal and step token the reference's.
+///
+/// **Mutation caught:** the parked rows appended at the wrong positions or ring rows (the logits after the catch-up
+/// differ, though the winning tokens may not), the context released at the idle passes as before (the draft is empty), or
+/// a catch-up that leaves the lane holding its rows (a later draft appends them twice).
+#[test]
+#[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_parked_drafter_rows_catch_up_to_a_fed_seats_draft() {
+    use crate::kernels::schedule::shared_drafter::{LAST_DRAFT_LOGITS, PARKED_CATCH_UPS};
+    use std::sync::atomic::Ordering;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let dir = std::path::PathBuf::from(tenta_test_models::path(
+        "drafter-cache/radixark-qwen4-35b-a3b-dflash2",
+    ));
+    if !dir.join("model.safetensors").exists() {
+        eprintln!("SKIPPED: {} is absent", dir.display());
+        return;
+    }
+    let Some(mut loaded) = load_drafted(4_096, &DRAFT_QUESTIONS, false) else {
+        return;
+    };
+    let target = loaded.host.seat(&loaded.text, 0);
+    let (drafter, _) =
+        executor::load_shared_dflash_for_a_test(&target, &dir, SEATS, 4_096).expect("the drafter");
+    executor::backend()
+        .attach_drafter(&target, &drafter)
+        .expect("the drafter attached");
+    let slot = DRAFT_SEATS[0];
+    // a prompt whose parked rows cross the rings' wrap: the questions' tokens over and over
+    let prompt: Vec<u32> = (0..)
+        .flat_map(|at| loaded.prompts[at % loaded.prompts.len()].clone())
+        .take(PARKED_PROMPT)
+        .collect();
+    loaded.prompts[slot] = prompt.clone();
+    let logits = || LAST_DRAFT_LOGITS.lock().expect("the logits' lock").clone();
+    let steps = PARKED_STEPS + AFTER_CATCH_UP;
+    // the reference: a draft before every plain step, fed throughout
+    let row = loaded.prompts_packed(&[slot]).remove(0);
+    let mut tokens = vec![argmax(&row)];
+    let mut drafts = Vec::new();
+    let mut reference = Vec::new();
+    for step in 0..=steps {
+        drafts.push(loaded.draft(slot, tokens[step]));
+        reference.push(logits());
+        if step < steps {
+            let rows = loaded.steps(&[(slot, tokens[step], (prompt.len() + step) as u64)]);
+            tokens.push(argmax(&rows[0]));
+        }
+    }
+    assert!(
+        !drafts[PARKED_STEPS].is_empty() && !reference[PARKED_STEPS].is_empty(),
+        "the reference's draft after the parked steps is empty"
+    );
+    // the parked road: one draft, then plain steps with no ask past the idle passes
+    let row = loaded.prompts_packed(&[slot]).remove(0);
+    let mut parked = vec![argmax(&row)];
+    assert_eq!(
+        loaded.draft(slot, parked[0]),
+        drafts[0],
+        "the first draft is not the reference's"
+    );
+    assert!(
+        logits() == reference[0],
+        "the first draft's logits are not the reference's"
+    );
+    let caught_before = PARKED_CATCH_UPS.load(Ordering::Relaxed);
+    for step in 0..=steps {
+        if step >= PARKED_STEPS {
+            assert_eq!(
+                loaded.draft(slot, parked[step]),
+                drafts[step],
+                "the draft at step {step} (after the catch-up) is not the reference's"
+            );
+            let differing = logits()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(reference[step].as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                differing, 0,
+                "the draft at step {step} (after the catch-up) reads other logits than the fed seat's"
+            );
+        }
+        if step < steps {
+            let rows = loaded.steps(&[(slot, parked[step], (prompt.len() + step) as u64)]);
+            parked.push(argmax(&rows[0]));
+        }
+    }
+    assert_eq!(
+        parked, tokens,
+        "the parked road's tokens are not the reference's"
+    );
+    let caught = PARKED_CATCH_UPS.load(Ordering::Relaxed) - caught_before;
+    assert_eq!(
+        caught, 1,
+        "the parked rows were caught up {caught} times: the test never took the road it holds, or took it twice"
+    );
+    eprintln!(
+        "parked: a {}-token prompt, {PARKED_STEPS} steps unasked across the rings' wrap at {RING_POSITIONS}, caught up \
+         once, drafts after it {:?}, their logits the fed seat's bit for bit ({} bytes a draft)",
+        prompt.len(),
+        drafts[PARKED_STEPS..]
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        reference[PARKED_STEPS].len()
+    );
+    drop(loaded);
+    executor::reset();
+}
+
 mod prefix;
 
 /// Plain steps before a seat's draft is compared on the chained road (fewer than the drafter's idle limit).
@@ -2347,7 +2521,7 @@ fn qwen4_shared_drafter_keeps_up_with_chained_steps_planned_ahead() {
         eprintln!("SKIPPED: {} is absent", dir.display());
         return;
     }
-    let Some(mut loaded) = load_asking(None, 4_096, &DRAFT_QUESTIONS) else {
+    let Some(mut loaded) = load_drafted(4_096, &DRAFT_QUESTIONS, false) else {
         return;
     };
     let target = loaded.host.seat(&loaded.text, 0);

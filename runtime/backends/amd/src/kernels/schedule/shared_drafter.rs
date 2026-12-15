@@ -25,12 +25,23 @@
 
 use std::io;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{
     Pass, ScheduleEngine, copy_dispatch, drafter_runs, embedding_gather, gemm, refused, tensor,
 };
 use crate::kernels::gemma4::dflash::Gemma4Drafter;
 use crate::kernels::product::pass_width_admitted;
 use crate::kernels::program::Dispatch;
+
+/// **Catch-ups of a parked seat submitted** ([`ScheduleEngine::shared_drafter_catch_up`]): a card test reads it, so it
+/// cannot pass on a road that never parked.
+pub(crate) static PARKED_CATCH_UPS: AtomicU64 = AtomicU64::new(0);
+
+/// **The last one-seat draft's proposal logits** ([`ScheduleEngine::shared_draft`], its drafter block's rows): a card
+/// test compares a parked seat's with a fed seat's, bit for bit.
+#[cfg(test)]
+pub(crate) static LAST_DRAFT_LOGITS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
 impl ScheduleEngine {
     /// **Why the shared drafter `drafter` cannot attach to this engine now**, `None` where it can: a routed stream whole
@@ -251,18 +262,43 @@ impl ScheduleEngine {
             .into_iter()
             .map(|run| (run.seat, run.first, run.length, run.row))
             .partition(|&(seat, first, ..)| feeding && self.shared_drafter_feeds(seat, first));
+        // (a lone seat past its idle passes parks its row instead, `draft_contexts::ParkedLane`)
+        let parking = if cut {
+            None
+        } else {
+            self.shared_drafter_parks_pass(pass, real)
+        };
         let Some(drafter) = self.shared_drafter.as_deref_mut() else {
             return Vec::new();
         };
         // (an append planned for a pass that never ran moves nothing)
         drafter.settle_pass_append(false);
-        for (seat, ..) in unfed {
-            if drafter.held(seat).is_some() {
+        let mut parked = Vec::new();
+        for (seat, _, _, row) in unfed {
+            if let Some((_, position, lane_row)) = parking.filter(|parking| parking.0 == seat) {
+                drafter.park(seat, position);
+                parked.extend(
+                    drafter
+                        .park_copies(0, row, lane_row)
+                        .into_iter()
+                        .map(|(to, from, bytes)| copy_dispatch(to, from, bytes, true)),
+                );
+                continue;
+            }
+            // (a parked seat's row past its lane is let go once the pass has run, `Self::shared_drafter_note_pass`, never
+            // here: a plan built ahead may be dropped for a draft, which catches the lane up)
+            if drafter.held(seat).is_some() && !drafter.parks(seat) {
+                drafter.release(seat);
+            }
+        }
+        // (a parked seat fed again without its catch-up would continue a context standing behind it: it goes)
+        for &(seat, ..) in &runs {
+            if drafter.parks(seat) {
                 drafter.release(seat);
             }
         }
         if runs.is_empty() {
-            return Vec::new();
+            return parked;
         }
         // (no tap was copied for a pass past the capture: its seats' contexts cannot continue)
         if !drafter.captures_pass(real) {
@@ -272,15 +308,94 @@ impl ScheduleEngine {
             return Vec::new();
         }
         match drafter.pass_append(&runs, cut) {
-            Ok(plan) => plan,
+            Ok(mut plan) => {
+                plan.extend(parked);
+                plan
+            }
             Err(error) => {
                 eprintln!("tenta-backend-amd shared_drafter_append_failed {error}");
                 for (seat, ..) in runs {
                     drafter.release(seat);
                 }
-                Vec::new()
+                parked
             }
         }
+    }
+
+    /// **The lone row a pass of `real` rows parks** (`draft_contexts::ParkedLane`): `(seat, position, lane row)` where the
+    /// pass carries one row of a seat that drafts but no longer feeds (past its idle passes, or let go by a chained
+    /// step), and the lane takes it; `None` otherwise. Such a pass copies its taps (the parked step's whole cost: 7.93
+    /// against 7.90 ms a held step on the R9700 pair at 32K) and appends nothing.
+    fn shared_drafter_parks_pass(
+        &self,
+        pass: Pass<'_>,
+        real: usize,
+    ) -> Option<(usize, usize, usize)> {
+        if real != 1 {
+            return None;
+        }
+        let (seat, position) = (pass.seat(0), pass.position(0));
+        if !self.seat_drafts(seat) || self.shared_drafter_feeds(seat, position) {
+            return None;
+        }
+        let row = self
+            .shared_drafter
+            .as_deref()?
+            .parked_row_of(seat, position, true)?;
+        Some((seat, position, row))
+    }
+
+    /// **A parked seat catches up before its draft at `position`** (`draft_contexts::ParkedLane::catch_up`): its parked
+    /// rows are copied into the capture and appended in one append on this card's queue, so its context stands at
+    /// `position` as a seat fed throughout would, bit for bit, and the draft queued behind it reads it. Nothing where the
+    /// seat does not park. A catch-up that cannot be planned or submitted lets the seat's context go, and its draft is
+    /// the empty answer.
+    ///
+    /// # Errors
+    /// None: a failed catch-up is the seat's context let go.
+    pub(crate) fn shared_drafter_catch_up(
+        &mut self,
+        seat: usize,
+        position: usize,
+    ) -> io::Result<()> {
+        let Some(drafter) = self.shared_drafter.as_deref_mut() else {
+            return Ok(());
+        };
+        let planned = match drafter.catch_up_plan(seat, position) {
+            Ok(Some(planned)) => planned,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                eprintln!("tenta-backend-amd shared_drafter_catch_up_failed {error}");
+                drafter.release(seat);
+                return Ok(());
+            }
+        };
+        let (copies, append, appends) = planned;
+        let mut plan: Vec<Dispatch> = copies
+            .into_iter()
+            .map(|(to, from, bytes)| copy_dispatch(to, from, bytes, true))
+            .collect();
+        plan.extend(append);
+        let submitted = self.runner.submit(&plan);
+        let Some(drafter) = self.shared_drafter.as_deref_mut() else {
+            return Ok(());
+        };
+        match submitted {
+            Ok(_) => {
+                drafter.settle_appends(&appends, true);
+                PARKED_CATCH_UPS.fetch_add(1, Ordering::Relaxed);
+                // (its context stands current: its idle passes count from zero, so the pass after the draft feeds it
+                // and parks nothing more; the ask is noted only once that pass ran)
+                if let Some(note) = self.asked.get_mut(seat) {
+                    note.2 = 0;
+                }
+            }
+            Err(error) => {
+                eprintln!("tenta-backend-amd shared_drafter_catch_up_failed {error}");
+                drafter.release(seat);
+            }
+        }
+        Ok(())
     }
 
     /// **Whether `seat`'s run from `first` feeds the shared drafter** (the shared idle rule,
@@ -305,7 +420,8 @@ impl ScheduleEngine {
     /// A pass none of whose seats feeds copies no tap and appends nothing, so it runs as a pass with no drafter.
     pub(super) fn shared_drafter_feeds_pass(&self, pass: Pass<'_>, real: usize) -> bool {
         self.shared_drafter.is_some()
-            && (0..real).any(|row| self.shared_drafter_feeds(pass.seat(row), pass.position(row)))
+            && ((0..real).any(|row| self.shared_drafter_feeds(pass.seat(row), pass.position(row)))
+                || self.shared_drafter_parks_pass(pass, real).is_some())
     }
 
     /// **A pass of `real` rows ran on the card**: each of its seats' idle passes counted (`draft_contexts::after_pass`,
@@ -315,6 +431,19 @@ impl ScheduleEngine {
     /// and fed the drafter every step to its end (Qwen4-35B-A3B's prose held at zero drafts, 9.7 ms a token against 8.8).
     pub(super) fn shared_drafter_note_pass(&mut self, pass: Pass<'_>, real: usize) {
         let prompt = pass.is_prompt() && !(real == 1 && pass.is_sequence());
+        // **a parked seat whose row this pass did not park lets its context go, now that the pass ran** (past the lane's
+        // rows, or beside other rows): its lane no longer reaches the position its context would continue from
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            for run in drafter_runs(pass, real) {
+                if drafter.parks(run.seat)
+                    && drafter
+                        .parked_row_of(run.seat, run.first, real == 1)
+                        .is_none()
+                {
+                    drafter.release(run.seat);
+                }
+            }
+        }
         for run in drafter_runs(pass, real) {
             // (a context that begins here has asked nothing yet)
             if run.first == 0
@@ -631,6 +760,8 @@ impl ScheduleEngine {
         anchor: u32,
         want: usize,
     ) -> io::Result<Vec<u32>> {
+        // (a parked seat catches up first: the draft reads its context at `position`)
+        self.shared_drafter_catch_up(seat, position)?;
         let mut drafter = self
             .shared_drafter
             .take()
@@ -639,6 +770,16 @@ impl ScheduleEngine {
             drafter.draft_with(&[(seat, position, anchor)], want, |drafter, chunk, want| {
                 self.shared_draft_pass(drafter, chunk, want)
             });
+        #[cfg(test)]
+        if drafted
+            .as_ref()
+            .is_ok_and(|answers| answers.iter().any(|answer| !answer.is_empty()))
+        {
+            let rows = drafter.shape().block_size;
+            if let Ok(bytes) = drafter.proposal_logits(rows) {
+                *LAST_DRAFT_LOGITS.lock().expect("the logits' lock") = bytes;
+            }
+        }
         self.shared_drafter = Some(drafter);
         Ok(drafted?.into_iter().next().unwrap_or_default())
     }

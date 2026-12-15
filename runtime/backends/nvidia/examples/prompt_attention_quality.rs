@@ -24,6 +24,8 @@ mod real {
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
+    // a test engine held once: its variants size apart is no cost
+    #[allow(clippy::large_enum_variant)]
     enum Runner {
         Group(TensorGroup<Engine>),
         Hybrid(Box<Engine>),

@@ -4692,6 +4692,162 @@ fn diagnostic_qwen4_35b_a3b_dflash_teacher_forced() {
     }
 }
 
+/// **A seat fed to the DFlash drafter takes chained rounds, and its drafter follows them as it follows plain steps**
+/// (2026-12-15, `HybridEngine::follow_drafter_chained`): one seat of 800 code tokens, the drafter attached before its
+/// prompt, steps [`CHAINED_ROUNDS`] greedy steps plain on one engine and as chained rounds on another (the rounds behind
+/// reading their tokens on the device and waiting for their side rows, staged behind them once the round before is
+/// collected); the picks are equal, and the draft of fifteen asked after the last step is the same on both, so the
+/// context the chained rounds' stash follows built is the plain steps' bit for bit. Mutations: no follow after a
+/// chained enqueue (the draft runs from a context that stands where the prompt left it), or the chain refused while
+/// the seat feeds (the first enqueue fails), fail it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_chained_rounds_feed_the_drafter -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release and its DFlash drafter"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_chained_rounds_feed_the_drafter() {
+    use crate::hybrid::DflashDrive as _;
+    const DRAFTED: usize = 15;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+    )
+    .expect("the entry");
+    let drafter = std::path::PathBuf::from(tenta_test_models::path(&format!(
+        "drafter-cache/{}",
+        entry.id
+    )));
+    if !directory.is_dir() || !drafter.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: the release or its drafter is not under the test-models directory\n"
+        );
+        return;
+    }
+    let image = tenta_serving::dflash::load_pinned(entry, &drafter, 8).expect("the drafter");
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let prompt = &code[..800];
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let start = |device: &MetalDevice| {
+        let mut engine = verify_engine(device, &landed, &arena, 1, Some(4_096));
+        engine
+            .attach_dflash_image(
+                device,
+                crate::hybrid::DflashImage::Bytes(&image.bytes),
+                &image.shape,
+            )
+            .expect("the drafter attached");
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + CHAINED_ROUNDS + 64)
+            .expect("the promise");
+        write_prompt(
+            device,
+            &arena,
+            &mut engine,
+            &mut side,
+            seat,
+            &prompt[..prompt.len() - 1],
+        );
+        (engine, side, seat)
+    };
+    let held0 = prompt.len() - 1;
+    let token0 = prompt[prompt.len() - 1];
+    // the plain road
+    let (mut engine, mut side, seat) = start(device);
+    let mut plain = Vec::new();
+    let mut token = token0;
+    for round in 0..CHAINED_ROUNDS {
+        let histories = staged(&mut side, &mut engine, &[key(seat, token, held0 + round)]);
+        let answer = engine
+            .step_batch(
+                device,
+                &arena,
+                &[(seat, held0 + round, token)],
+                &[Pick::Greedy],
+            )
+            .expect("a plain step");
+        side.commit(histories);
+        plain.push(record_words(&answer.picks[0]));
+        token = answer.picks[0].token;
+    }
+    let plain_draft = engine
+        .dflash_draft_one(device, &arena, seat, token, DRAFTED)
+        .expect("a draft after plain steps");
+    drop(engine);
+    // the chained road
+    let (mut engine, mut side, seat) = start(device);
+    let mut chained = Vec::new();
+    let histories = staged(&mut side, &mut engine, &[key(seat, token0, held0)]);
+    let mut live = engine
+        .enqueue_chained(device, &arena, &[(seat, held0, token0, None)], 0)
+        .expect("a fed seat's first chained round");
+    side.commit(histories);
+    for round in 1..=CHAINED_ROUNDS {
+        let next = (round < CHAINED_ROUNDS).then(|| {
+            engine
+                .enqueue_chained(
+                    device,
+                    &arena,
+                    &[(seat, held0 + round, 0, Some(0))],
+                    round % 2,
+                )
+                .expect("a fed seat's round behind")
+        });
+        let (records, _) = engine.complete_chained(live).expect("a round");
+        chained.push(records[0]);
+        let Some(next) = next else {
+            break;
+        };
+        let keys = [Some(key(seat, records[0][0], held0 + round))];
+        let staged_rows = side
+            .stage(&[key(seat, records[0][0], held0 + round)])
+            .expect("the side rows");
+        engine
+            .stage_side_rows_behind(next.lane(), &keys, &staged_rows.rows)
+            .expect("the rows behind");
+        next.release_behind();
+        side.commit(staged_rows.histories);
+        live = next;
+    }
+    engine.chains_completed();
+    let chained_draft = engine
+        .dflash_draft_one(
+            device,
+            &arena,
+            seat,
+            chained[CHAINED_ROUNDS - 1][0],
+            DRAFTED,
+        )
+        .expect("a draft after chained rounds");
+    assert_eq!(
+        chained, plain,
+        "the chained rounds answer the plain steps' picks"
+    );
+    assert!(!plain_draft.is_empty(), "the plain road drafts");
+    assert_eq!(
+        chained_draft, plain_draft,
+        "the drafter followed the chained rounds as it followed the plain steps"
+    );
+    eprintln!(
+        "{CHAINED_ROUNDS} rounds equal; draft {:?}",
+        tokenizer.decode(&plain_draft)
+    );
+}
+
 /// The decode rounds of [`qwen4_35b_a3b_chained_rounds_are_the_plain_steps`].
 const CHAINED_ROUNDS: usize = 12;
 

@@ -606,7 +606,7 @@ fn the_qwen4_drafter_accepts_apples_taps() {
             .read("language_model.lm_head.weight", &[vocabulary, D])
             .expect("the head"),
     };
-    for name in ["prose1024", "1024"] {
+    for name in ["prose1024", "1024", "prose1024think", "1024think"] {
         let path = tenta_test_models::path(&format!("qwen4-35b-a3b/dflash2-taps-apple-{name}.bin"));
         if !Path::new(path).is_file() {
             println!("no dump {path}");
