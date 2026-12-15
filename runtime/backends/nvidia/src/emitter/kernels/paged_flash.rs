@@ -232,12 +232,36 @@ impl CodePiece {
         keys: bool,
     ) {
         let [w0, w1] = self.words;
-        let [lo, hi] = self.pair;
         k.line(format!("mov.b32 {w0}, 0;"));
         k.line(format!("mov.b32 {w1}, 0;"));
         k.line(format!(
             "@{inside} ld.global.nc.v2.u32 {{{w0}, {w1}}}, [{src}];"
         ));
+        self.widen_words(k, dst, keys);
+    }
+
+    /// Copies the eight codes at global `src` (where `inside`, else zeros) into the 8-byte shared slot `slot`
+    /// asynchronously (`cp.async`, a group of the caller's): the prompt tile's copies, widened by [`Self::widen_staged`]
+    /// once they land, so a tile's loads overlap the arithmetic as the half-precision copies do.
+    pub(super) fn stage(&self, k: &mut KernelBuilder, (slot, src, inside): (Reg, Reg, Reg)) {
+        let size = self.words[0];
+        k.line(format!("selp.b32 {size}, 8, 0, {inside};"));
+        k.line(format!(
+            "cp.async.ca.shared.global [{slot}], [{src}], 8, {size};"
+        ));
+    }
+
+    /// Widens the eight codes a [`Self::stage`] landed at shared `slot` into the eight halves at shared `dst`, as
+    /// [`Self::emit`] widens them (a zero-filled slot widens to zeros, the bits of its zero fill).
+    pub(super) fn widen_staged(&self, k: &mut KernelBuilder, (dst, slot): (Reg, Reg), keys: bool) {
+        let [w0, w1] = self.words;
+        k.line(format!("ld.shared.v2.u32 {{{w0}, {w1}}}, [{slot}];"));
+        self.widen_words(k, dst, keys);
+    }
+
+    fn widen_words(&self, k: &mut KernelBuilder, dst: Reg, keys: bool) {
+        let [w0, w1] = self.words;
+        let [lo, hi] = self.pair;
         for (i, word) in [w0, w1].into_iter().enumerate() {
             k.line(format!("mov.b32 {{{lo}, {hi}}}, {word};"));
             for (j, codes) in [lo, hi].into_iter().enumerate() {

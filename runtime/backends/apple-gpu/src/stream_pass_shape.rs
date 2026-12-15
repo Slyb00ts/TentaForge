@@ -194,6 +194,13 @@ impl StreamRows {
         self.rows
     }
 
+    /// **Whether the indexer's prep writes the rings itself** (`QsaPrepParams::ring_inside`): every run of the pass is
+    /// one row, so no row's prep reads a ring slot another row of the pass writes. A pass of longer runs keeps the ring
+    /// launch after its prep.
+    pub(crate) fn rings_in_prep(&self) -> bool {
+        self.runs.iter().all(|run| run.rows == 1)
+    }
+
     /// The seats' runs, in pass order.
     pub(crate) fn runs(&self) -> &[StreamSeatRun] {
         &self.runs
@@ -417,13 +424,14 @@ impl QsaShape {
         self.mask_stride as usize
     }
 
-    /// `QsaPrepParams`.
+    /// `QsaPrepParams` (the rings written by the prep where [`StreamRows::rings_in_prep`]).
     pub(crate) fn prep_words(&self, rows: &StreamRows) -> Vec<u8> {
         words(&[
             rows.rows() as u32,
             self.projected_stride,
             self.epsilon.to_bits(),
             self.ring_stride,
+            u32::from(rows.rings_in_prep()),
         ])
     }
 
@@ -471,6 +479,10 @@ pub(crate) struct MaskedAttentionShape {
     kv_heads: u32,
     width: u32,
     mask_stride: u32,
+    /// The output gate's values between two (row, head), zero where the pass writes its outputs ungated.
+    gate_stride: u32,
+    /// Every row walks every block it attends, its mask unread ([`Self::every_block`]).
+    every_block: bool,
 }
 
 impl MaskedAttentionShape {
@@ -507,7 +519,53 @@ impl MaskedAttentionShape {
             kv_heads: narrow(k, kv_heads, "key heads")?,
             width: narrow(k, width, "a head")?,
             mask_stride: narrow(k, mask_stride, "a mask row")?,
+            gate_stride: 0,
+            every_block: false,
         })
+    }
+
+    /// **The same attention over every block each row attends**, its mask unread: what the selection's mask gives a
+    /// row that selects nothing (`tenta_schedule::qsa::selects`: every block it sees), so a pass none of whose rows
+    /// selects runs no selection. The same walk, bit for bit.
+    #[must_use]
+    pub(crate) const fn every_block(self) -> Self {
+        Self {
+            every_block: true,
+            ..self
+        }
+    }
+
+    /// **The same attention writing each output gated** as `sigmoid_gate_f32` gates it (the same bits): the gate of
+    /// (row, head)'s column `c` at value `(row · query_heads + head) · gate_stride + c` of the gate binding.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] for a stride under a head's width.
+    pub(crate) fn gated(self, gate_stride: usize) -> Result<Self, MetalError> {
+        if gate_stride < self.width as usize {
+            return Err(refused(
+                Self::KERNEL,
+                format!(
+                    "a gate stride of {gate_stride}, under a head of {}",
+                    self.width
+                ),
+            ));
+        }
+        Ok(Self {
+            gate_stride: narrow(Self::KERNEL, gate_stride, "a gate stride")?,
+            ..self
+        })
+    }
+
+    /// Bytes the gate binding of `rows` rows holds at least: none where ungated.
+    pub(crate) const fn gate_bytes(&self, rows: usize) -> usize {
+        if self.gate_stride == 0 || rows == 0 {
+            0
+        } else {
+            ((rows * self.query_heads as usize - 1) * self.gate_stride as usize
+                + self.width as usize)
+                * 4
+        }
     }
 
     pub(crate) const fn query_heads(&self) -> usize {
@@ -577,6 +635,8 @@ impl MaskedAttentionShape {
             self.width,
             scale.to_bits(),
             self.mask_stride,
+            self.gate_stride,
+            u32::from(self.every_block),
         ])
     }
 }
@@ -805,7 +865,7 @@ mod tests {
         assert_eq!(shape.score_groups(&rows, QSA_SCORE_ROWS), [3, 1, 1]);
         assert_eq!(shape.score_groups(&rows, 1), [3, 3, 1]);
         assert_eq!(shape.score_rows(&rows), 1);
-        assert_eq!(shape.prep_words(&rows).len(), 16);
+        assert_eq!(shape.prep_words(&rows).len(), 20);
         assert_eq!(shape.select_words(&rows).len(), 12);
         for refused in [
             QsaShape::new(QSA_PROJECTED - 1, 1e-6, QSA_RING_VALUES, 1, 1),
@@ -826,7 +886,7 @@ mod tests {
         assert!(attention.hold(&rows).is_ok());
         let past = StreamRows::new(&[run(384, 1, 0, 0)]).expect("a run");
         assert!(attention.hold(&past).is_err());
-        assert_eq!(attention.words(&rows).len(), 24);
+        assert_eq!(attention.words(&rows).len(), 32);
         for refused in [
             MaskedAttentionShape::new(16, 2, 512, 3),
             MaskedAttentionShape::new(15, 2, 256, 3),

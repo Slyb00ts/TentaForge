@@ -10017,6 +10017,12 @@ impl MixedWeights for StreamCut {
                 tenta_schedule::stream::StreamLanded::Vector { offset, values } => {
                     self.cut.write_vectors(offset, &values)?;
                 }
+                tenta_schedule::stream::StreamLanded::Kept { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a router kept as stored: the route programs read an f32 router (StreamRouter::Widened)",
+                    ));
+                }
             }
         }
         Ok(())
@@ -12710,6 +12716,13 @@ impl PendingLoad {
                             tenta_schedule::stream::StreamLanded::Vector { offset, values } => cut
                                 .write_vectors(*offset, values)
                                 .map_err(|error| load_refusal(&error)),
+                            tenta_schedule::stream::StreamLanded::Kept { .. } => {
+                                Err(load_refusal(&io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "a router kept as stored: the route programs read an f32 router \
+                                     (StreamRouter::Widened)",
+                                )))
+                            }
                         });
                     }
                 }

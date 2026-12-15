@@ -1047,7 +1047,8 @@ impl MetalDevice {
 thread_local! {
     /// **An ablation (a diagnostic of the tests alone)**: a batch on this thread encodes no dispatch whose kernel's name
     /// begins with one of these, so a step's device time with a family left out says what the family costs in place, beside its
-    /// neighbours, where `--diagnostics apple-profile` isolates each dispatch. Its rows are wrong; only the time is read.
+    /// neighbours, where `--diagnostics apple-profile` isolates each dispatch. Its rows are wrong; only the time is read. An
+    /// ordered dispatch left out still puts its barrier, so the unordered group after it keeps its order.
     pub(crate) static ABLATED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1087,6 +1088,8 @@ impl<'s> MetalBatch<'s> {
             )
         });
         if ablated(&dispatch) {
+            // the group after it keeps the order the dispatch's own barrier gave it
+            self.batch.barrier();
             return Ok(());
         }
         let encoded = dispatch.encode()?;

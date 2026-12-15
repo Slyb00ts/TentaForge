@@ -1093,6 +1093,8 @@ struct MppKernels {
     nax_expert_down_prompt: ByHeader,
     /// The bf16 activation road's router logits (`nax_route_logits_bf16`, [`KernelSet::route_logits_prompt_bf16`]).
     nax_route_logits_bf16: MetalPipeline,
+    /// The same over a router the release stores as `bf16` (`nax_route_logits_bf16_bf16r`).
+    nax_route_logits_bf16_bf16r: MetalPipeline,
     /// The bf16 activation road's down product, its outputs bf16 (`nax_expert_down_affine_prompt_bf16_out_*`).
     nax_expert_down_prompt_bf16_out: ByHeader,
     simd_expert_gate_up_prompt: ByHeader,
@@ -1687,6 +1689,7 @@ impl KernelSet {
                         "nax_expert_down_affine_prompt_bf16",
                     )?,
                     nax_route_logits_bf16: pipeline("nax_route_logits_bf16")?,
+                    nax_route_logits_bf16_bf16r: pipeline("nax_route_logits_bf16_bf16r")?,
                     nax_expert_down_prompt_bf16_out: by_header(
                         &tenta_execution_artifact::AFFINE_BITS,
                         "nax_expert_down_affine_prompt_bf16_out",
@@ -4930,8 +4933,8 @@ impl KernelSet {
 
     /// **A prompt chunk's router logits on the bf16 activation road** (`nax_route_logits_bf16`, series item (d)): each
     /// row's `experts + 1` `f32` logits (the experts', then the shared expert's gate logit) from its bf16 block input,
-    /// the experts' on the matrix units against the router rounded to bf16 (a release's bf16 router, promoted to `f32`
-    /// and back exactly), one accumulator over K in increasing order a logit; the shared gate's in `f32` over the row
+    /// the experts' on the matrix units against the router rounded to bf16 (a release's bf16 router read as stored where
+    /// [`crate::stream_shape::RoutedShape::router_bf16`], the same values), one accumulator over K in increasing order a logit; the shared gate's in `f32` over the row
     /// widened. A row's logits are its own in any pass.
     ///
     /// # Errors
@@ -4968,8 +4971,13 @@ impl KernelSet {
         })?;
         let mut params = shape.route_words();
         params.extend_from_slice(&rows.to_le_bytes());
+        let pipeline = if shape.router_bf16() {
+            &mpp.nax_route_logits_bf16_bf16r
+        } else {
+            &mpp.nax_route_logits_bf16
+        };
         Ok(MetalDispatch::checked(
-            &mpp.nax_route_logits_bf16,
+            pipeline,
             vec![
                 input.bind(),
                 router.bind(),
@@ -4982,11 +4990,7 @@ impl KernelSet {
                 shape.rows().div_ceil(crate::stream_shape::ROUTER_NAX_TILE),
                 1,
             ],
-            [
-                fixed_threads(&mpp.nax_route_logits_bf16, 4 * SIMD_WIDTH)?,
-                1,
-                1,
-            ],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 

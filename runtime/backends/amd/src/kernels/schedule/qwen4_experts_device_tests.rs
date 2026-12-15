@@ -110,6 +110,7 @@ fn qwen4_one_row_experts_answer_the_gather_roads_bits() {
     ];
     let layer = RoutedLayer {
         router: 0,
+        router_bf16: false,
         experts: EXPERTS,
         top_k: TOP_K,
         width: WIDTH,

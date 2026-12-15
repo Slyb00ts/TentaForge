@@ -401,6 +401,17 @@ kernel void stream_mix_read_bf16(device const float *up [[buffer(0)]],
 // ---------------------------------------------------------------------------------------------
 
 constant uint ROUTE_THREADS = 256;
+
+// **A router's four values as one load of its own element alignment** (a view of the vector arena keeps four bytes,
+// `VIEW_ALIGNMENT`: an `f32` router may begin at a word 2 mod 4, so no load here asks the 16 bytes of a `float4` or the 8 of
+// a `bfloat4`): `packed_float4` for an `f32` router, `packed_bfloat4` for a release's `bf16` one, widened exactly.
+template <typename W> struct route_quad;
+template <> struct route_quad<float> {
+    typedef packed_float4 type;
+};
+template <> struct route_quad<bfloat> {
+    typedef packed_bfloat4 type;
+};
 constant uint ROUTE_MOST_EXPERTS = 512;
 constant uint ROUTE_MOST_TOP_K = 16;
 
@@ -440,43 +451,60 @@ inline uint route_rank_key(float value) {
 // in ascending order from +0, then `simd_sum`. `logits` holds `experts + 1` a row. A lane loads eight of its terms
 // before it adds them (the same products and sums in the same order): the router is read cold once a step, and a lane
 // that waits on each load before the next is latency-bound.
-kernel void stream_route_logits_f32(device const float *input [[buffer(0)]],
-                                    device const float *router [[buffer(1)]],
+// One logit of a row: lane l sums x[j] * w[j] over j = l, l + 32, ... from +0, `w` of `T` widened as it is read.
+template <typename T>
+inline float stream_route_logit(device const float *x, device const T *w, uint hidden, uint lane) {
+    #pragma clang fp contract(off)
+    float partial = 0.0f;
+    uint j = lane;
+    for (; j + 7 * 32 < hidden; j += 8 * 32) {
+        float xs[8];
+        float ws[8];
+        for (uint k = 0; k < 8; ++k) {
+            xs[k] = x[j + 32 * k];
+            ws[k] = float(w[j + 32 * k]);
+        }
+        for (uint k = 0; k < 8; ++k) {
+            partial += xs[k] * ws[k];
+        }
+    }
+    for (; j < hidden; j += 32) {
+        partial += x[j] * float(w[j]);
+    }
+    return simd_sum(partial);
+}
+
+template <typename W>
+kernel void stream_route_logits_t(device const float *input [[buffer(0)]],
+                                    device const W *router [[buffer(1)]],
                                     device const float *shared_gate [[buffer(2)]],
                                     device float *logits [[buffer(3)]],
                                     constant RouteParams &params [[buffer(4)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    #pragma clang fp contract(off)
     uint experts = params.experts;
     uint e = group.x * (ROUTE_THREADS / 32) + simd_group;
     if (e > experts) {
         return;
     }
     device const float *x = input + ulong(group.y) * params.hidden;
-    device const float *w = e < experts ? router + ulong(e) * params.hidden : shared_gate;
-    float partial = 0.0f;
-    uint j = lane;
-    for (; j + 7 * 32 < params.hidden; j += 8 * 32) {
-        float xs[8];
-        float ws[8];
-        for (uint k = 0; k < 8; ++k) {
-            xs[k] = x[j + 32 * k];
-            ws[k] = w[j + 32 * k];
-        }
-        for (uint k = 0; k < 8; ++k) {
-            partial += xs[k] * ws[k];
-        }
-    }
-    for (; j < params.hidden; j += 32) {
-        partial += x[j] * w[j];
-    }
-    float total = simd_sum(partial);
+    const float total = e < experts ? stream_route_logit(x, router + ulong(e) * params.hidden, params.hidden, lane)
+                                    : stream_route_logit(x, shared_gate, params.hidden, lane);
     if (lane == 0) {
         logits[ulong(group.y) * (experts + 1) + e] = total;
     }
 }
+
+// The router read as the release stores it (`f32`, or `bf16` widened exactly as it is read: the same terms).
+#define ROUTE_LOGITS_INSTANCE(NAME, W)                                                                \
+    template [[host_name(NAME)]] kernel void stream_route_logits_t<W>(                               \
+        device const float *input [[buffer(0)]], device const W *router [[buffer(1)]],               \
+        device const float *shared_gate [[buffer(2)]], device float *logits [[buffer(3)]],           \
+        constant RouteParams &params [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],    \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+ROUTE_LOGITS_INSTANCE("stream_route_logits_f32", float)
+ROUTE_LOGITS_INSTANCE("stream_route_logits_bf16r", bfloat)
 
 // **A prompt chunk's router logits on the matrix units** (the delta rule: a prompt token's bits are its own; owner's
 // approval through the coordinator, 2026-12-10). A threadgroup of four SIMD groups answers 32 rows by 32 logits (the
@@ -487,9 +515,9 @@ kernel void stream_route_logits_f32(device const float *input [[buffer(0)]],
 constant uint ROUTE_TILE = 32;
 constant uint ROUTE_TILE_THREADS = 128;
 
-template <typename I>
+template <typename I, typename W>
 kernel void stream_route_logits_prompt_t(device const I *input [[buffer(0)]],
-                                           device const float *router [[buffer(1)]],
+                                           device const W *router [[buffer(1)]],
                                            device const float *shared_gate [[buffer(2)]],
                                            device float *logits [[buffer(3)]],
                                            constant RouteParams &params [[buffer(4)]],
@@ -509,9 +537,8 @@ kernel void stream_route_logits_prompt_t(device const I *input [[buffer(0)]],
     const uint row = first_row + line;
     const uint logit = first_logit + line;
     device const I *x_row = row < rows ? input + ulong(row) * hidden : nullptr;
-    device const float *w_row = logit < params.experts ? router + ulong(logit) * hidden
-                                : logit == params.experts ? shared_gate
-                                                          : nullptr;
+    device const W *w_row = logit < params.experts ? router + ulong(logit) * hidden : nullptr;
+    device const float *gate_row = logit == params.experts ? shared_gate : nullptr;
     simdgroup_float8x8 acc[ROUTE_TILE / 8];
     for (uint c = 0; c < ROUTE_TILE / 8; ++c) {
         acc[c] = simdgroup_float8x8(0.0f);
@@ -523,9 +550,13 @@ kernel void stream_route_logits_prompt_t(device const I *input [[buffer(0)]],
         *(threadgroup float4 *)(x_tile + line * ROUTE_TILE + part + 4) =
             x_row != nullptr ? float4(*(device const vec<I, 4> *)(x_row + k + part + 4)) : zero;
         *(threadgroup float4 *)(w_tile + line * ROUTE_TILE + part) =
-            w_row != nullptr ? *(device const float4 *)(w_row + k + part) : zero;
+            w_row != nullptr      ? float4(*(device const typename route_quad<W>::type *)(w_row + k + part))
+            : gate_row != nullptr ? float4(*(device const packed_float4 *)(gate_row + k + part))
+                                  : zero;
         *(threadgroup float4 *)(w_tile + line * ROUTE_TILE + part + 4) =
-            w_row != nullptr ? *(device const float4 *)(w_row + k + part + 4) : zero;
+            w_row != nullptr      ? float4(*(device const typename route_quad<W>::type *)(w_row + k + part + 4))
+            : gate_row != nullptr ? float4(*(device const packed_float4 *)(gate_row + k + part + 4))
+                                  : zero;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < ROUTE_TILE; kk += 8) {
             simdgroup_float8x8 a;
@@ -551,14 +582,15 @@ kernel void stream_route_logits_prompt_t(device const I *input [[buffer(0)]],
     }
 }
 
-#define ROUTE_LOGITS_PROMPT_INSTANCE(NAME, I)                                                        \
-    template [[host_name(NAME)]] kernel void stream_route_logits_prompt_t<I>(                        \
-        device const I *input [[buffer(0)]], device const float *router [[buffer(1)]],               \
+#define ROUTE_LOGITS_PROMPT_INSTANCE(NAME, I, W)                                                     \
+    template [[host_name(NAME)]] kernel void stream_route_logits_prompt_t<I, W>(                     \
+        device const I *input [[buffer(0)]], device const W *router [[buffer(1)]],                   \
         device const float *shared_gate [[buffer(2)]], device float *logits [[buffer(3)]],           \
         constant RouteParams &params [[buffer(4)]], constant uint &rows [[buffer(5)]],               \
         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],      \
         uint simd_group [[simdgroup_index_in_threadgroup]]);
-ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_f32", float)
+ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_f32", float, float)
+ROUTE_LOGITS_PROMPT_INSTANCE("stream_route_logits_prompt_bf16r", float, bfloat)
 
 // **One row's route** (threadgroup a row, 256 threads) from its logits (`stream_route_logits_f32`):
 // - the largest logit `mx` (a NaN is never larger; exact in any order);
@@ -2557,24 +2589,10 @@ inline void lone_qmv_lanes(device const uchar *a, device const uchar *b, uint fi
     }
 }
 
-kernel void stream_lone_route_logits_f32(device const float *input [[buffer(0)]],
-                                         device const float *router [[buffer(1)]],
-                                         device const float *shared_gate [[buffer(2)]],
-                                         device float *logits [[buffer(3)]],
-                                         constant RouteParams &params [[buffer(4)]],
-                                         uint group [[threadgroup_position_in_grid]],
-                                         uint lane [[thread_index_in_simdgroup]],
-                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
+// One logit of a lone row: lane l's `fma` chain over the columns 128 i + 4 l + t, `w` a row of `T` widened as it is read.
+template <typename T>
+inline float stream_lone_logit(device const packed_float4 *x, device const T *w, uint blocks) {
     #pragma clang fp contract(off)
-    const uint experts = params.experts;
-    const uint e = group * LONE_LOGIT_GROUPS + simd_group;
-    if (e > experts) {
-        return;
-    }
-    device const packed_float4 *x = (device const packed_float4 *)input + lane;
-    device const packed_float4 *w =
-        (device const packed_float4 *)(e < experts ? router + ulong(e) * params.hidden : shared_gate) + lane;
-    const uint blocks = params.hidden / 128;
     float acc = 0.0f;
     uint i = 0;
     // four blocks' loads issued before their terms are added (the same terms in the same order)
@@ -2600,11 +2618,43 @@ kernel void stream_lone_route_logits_f32(device const float *input [[buffer(0)]]
         acc = fma(wv.z, xv.z, acc);
         acc = fma(wv.w, xv.w, acc);
     }
-    acc = lone_lanes_met(acc);
+    return lone_lanes_met(acc);
+}
+
+template <typename W>
+kernel void stream_lone_route_logits_t(device const float *input [[buffer(0)]],
+                                         device const W *router [[buffer(1)]],
+                                         device const float *shared_gate [[buffer(2)]],
+                                         device float *logits [[buffer(3)]],
+                                         constant RouteParams &params [[buffer(4)]],
+                                         uint group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    const uint experts = params.experts;
+    const uint e = group * LONE_LOGIT_GROUPS + simd_group;
+    if (e > experts) {
+        return;
+    }
+    device const packed_float4 *x = (device const packed_float4 *)input + lane;
+    const uint blocks = params.hidden / 128;
+    // a SIMD group reads one row: an expert's of the router as stored, or the shared expert's gate (`f32`)
+    const float acc = e < experts
+        ? stream_lone_logit(x, (device const typename route_quad<W>::type *)(router + ulong(e) * params.hidden) + lane, blocks)
+        : stream_lone_logit(x, (device const packed_float4 *)shared_gate + lane, blocks);
     if (lane == 0) {
         logits[e] = acc;
     }
 }
+
+// The router read as the release stores it (`f32`, or `bf16` widened exactly as it is read: the same terms).
+#define LONE_ROUTE_LOGITS_INSTANCE(NAME, W)                                                           \
+    template [[host_name(NAME)]] kernel void stream_lone_route_logits_t<W>(                          \
+        device const float *input [[buffer(0)]], device const W *router [[buffer(1)]],               \
+        device const float *shared_gate [[buffer(2)]], device float *logits [[buffer(3)]],           \
+        constant RouteParams &params [[buffer(4)]], uint group [[threadgroup_position_in_grid]],     \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+LONE_ROUTE_LOGITS_INSTANCE("stream_lone_route_logits_f32", float)
+LONE_ROUTE_LOGITS_INSTANCE("stream_lone_route_logits_bf16r", bfloat)
 
 template <uint BITS, uint GROUP, uint SBITS, uint SGROUP>
 kernel void stream_lone_route_gate_up_affine_t(device const float *row_logits [[buffer(0)]],
@@ -2863,7 +2913,8 @@ inline StreamRow stream_row(device const uint *rows, uint row) {
 //   of the block's first position and stored in half: the block key of block `b` is slot `b % 4` of pool block
 //   `table[p / 16]` of the index lane (`half[pool blocks][4][128]`).
 // - `stream_qsa_ring_f32`: the raw keys of the rows in a seat's open block at the pass's end, into its ring
-//   (`f32[records][ring_stride]`, slot `q % 4`), after the prep (which reads the ring the pass found).
+//   (`f32[records][ring_stride]`, slot `q % 4`), after the prep (which reads the ring the pass found); where every run
+//   of the pass is one row the prep writes them itself (`ring_inside`) and no ring launch runs.
 // - `stream_qsa_scores_f32`: `tenta_schedule::qsa::score` bit for bit, every complete block of every row: four fused
 //   multiply-add chains over the 128 elements ascending from +0 (the key's half widened exactly), then `max(d, 0)`
 //   added in head order from +0; unscaled, as AMD's (a positive scale moves no rank but by rounding). Eight rows of a
@@ -2895,6 +2946,10 @@ struct QsaPrepParams {
     float epsilon;
     // Values between two records' rings.
     uint ring_stride;
+    // nonzero (every run of the pass one row): each row whose block stays open writes its raw key into its ring here,
+    // what `stream_qsa_ring_f32` writes after the prep (a one-row run's prep reads its ring only where its row closes the
+    // block, and such a row writes none)
+    uint ring_inside;
 };
 
 // The sum of every thread's `partial` over the prep's 128 threads: each SIMD group's `simd_sum`, the four added in
@@ -2961,7 +3016,7 @@ struct StreamPlaces {
 template <typename P>
 inline void qsa_prep_row(device const P *projected, device const uint *rows, device const float *turns,
                          device const float *query_gain, device const float *key_gain,
-                         device const float *ring_record, device const uint *table, device float *queries,
+                         device float *ring_record, device const uint *table, device float *queries,
                          device half *index_keys, constant QsaPrepParams &params, StreamRow r, uint row, uint t,
                          uint lane, uint simd_group, threadgroup float *sums, threadgroup float *slab) {
     #pragma clang fp contract(off)
@@ -2972,6 +3027,9 @@ inline void qsa_prep_row(device const P *projected, device const uint *rows, dev
         queries[(ulong(row) * QSA_HEADS + h) * QSA_WIDTH + t] = qsa_rotate(n, t, angles, slab);
     }
     if ((r.position + 1) % QSA_BLOCK != 0) {
+        if (params.ring_inside != 0u) {
+            ring_record[(r.position % QSA_BLOCK) * QSA_WIDTH + t] = float(input[QSA_HEADS * QSA_WIDTH + t]);
+        }
         return;
     }
     uint block_first = r.position + 1 - QSA_BLOCK;
@@ -2999,7 +3057,7 @@ kernel void stream_qsa_prep_t(device const P *projected [[buffer(0)]],
                                 device const float *turns [[buffer(2)]],
                                 device const float *query_gain [[buffer(3)]],
                                 device const float *key_gain [[buffer(4)]],
-                                device const float *ring [[buffer(5)]],
+                                device float *ring [[buffer(5)]],
                                 device const uint *table [[buffer(6)]],
                                 device float *queries [[buffer(7)]],
                                 device half *index_keys [[buffer(8)]],
@@ -3035,7 +3093,7 @@ kernel void stream_qsa_prep_seats_f32(device const float *projected [[buffer(0)]
     threadgroup float slab[QSA_WIDTH];
     StreamRow r = stream_row(rows, row);
     qsa_prep_row<float>(projected, rows, turns, query_gain, key_gain,
-                        (device const float *)places.at[r.record], table, queries, index_keys, params, r, row, t,
+                        (device float *)places.at[r.record], table, queries, index_keys, params, r, row, t,
                         lane, simd_group, sums, slab);
 }
 
@@ -3043,7 +3101,7 @@ kernel void stream_qsa_prep_seats_f32(device const float *projected [[buffer(0)]
     template [[host_name(NAME)]] kernel void stream_qsa_prep_t<P>(                                   \
         device const P *projected [[buffer(0)]], device const uint *rows [[buffer(1)]],              \
         device const float *turns [[buffer(2)]], device const float *query_gain [[buffer(3)]],       \
-        device const float *key_gain [[buffer(4)]], device const float *ring [[buffer(5)]],          \
+        device const float *key_gain [[buffer(4)]], device float *ring [[buffer(5)]],                \
         device const uint *table [[buffer(6)]], device float *queries [[buffer(7)]],                 \
         device half *index_keys [[buffer(8)]], constant QsaPrepParams &params [[buffer(9)]],         \
         uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],           \
@@ -3442,8 +3500,8 @@ kernel void stream_qsa_select_u32(device const float *scores [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
-// The attention over the selected blocks (the oracle's `attend`, before the output gate, which `sigmoid_gate_f32` of
-// the kernel set multiplies after): a (query head, row) is walked by `S` threadgroups of 32 SIMD groups each; SIMD group
+// The attention over the selected blocks (the oracle's `attend`; the output gate `sigmoid_gate_f32`'s, applied to each
+// output as it is written where the pass names the gate (`masked_gated`), else by that kernel after): a (query head, row) is walked by `S` threadgroups of 32 SIMD groups each; SIMD group
 // `g` of split `z` walks the blocks `g + 32 k`, `k` of `z, z + S, ...`, up to the row's open block whose bit of the row's
 // mask is set, each block's positions up to the row's own in ascending order, with a running maximum and sum. Lane `l`
 // reads mask word `k` of the 32 next of the split's, and the ballot of their bits `g` names the blocks the SIMD group
@@ -3483,7 +3541,24 @@ struct MaskedAttentionParams {
     uint width;
     float scale;
     uint mask_stride;
+    // nonzero: the output gate's values between two (row, head) of `gate` (the query product's rows past each head's
+    // query), and each output written gated; zero: written ungated
+    uint gate_stride;
+    // nonzero: no row of the pass selects (`tenta_schedule::qsa::selects`), so every row walks every block it attends,
+    // what the selection's mask of every block it sees gives, and the mask is not read
+    uint every_block;
 };
+
+// **An output as the output gate leaves it** (`sigmoid_gate_f32`'s expression, `v * (1 / (1 + exp(-g)))`, on the value
+// it would read back: the same bits), or as it stands where the pass is not gated here.
+inline float masked_gated(float value, device const float *gate, constant MaskedAttentionParams &params, uint row,
+                          uint head, uint column) {
+    if (params.gate_stride == 0u) {
+        return value;
+    }
+    const float g = gate[(ulong(row) * params.query_heads + head) * params.gate_stride + column];
+    return value * (1.0f / (1.0f + exp(-g)));
+}
 
 kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
                                         device const half *keys [[buffer(1)]],
@@ -3494,6 +3569,7 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
                                         device const uint *mask [[buffer(6)]],
                                         constant MaskedAttentionParams &params [[buffer(7)]],
                                         device float *partials [[buffer(8)]],
+                                        device const float *gate [[buffer(9)]],
                                         uint3 group [[threadgroup_position_in_grid]],
                                         uint lane [[thread_index_in_simdgroup]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -3531,7 +3607,8 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
     uint split_words = mask_words > split ? (mask_words - split + splits - 1) / splits : 0u;
     for (uint chunk = 0; chunk < split_words; chunk += 32) {
         uint word = split + (chunk + lane) * splits;
-        bool selected = chunk + lane < split_words && ((row_mask[word] >> simd_group) & 1u) != 0u;
+        bool selected = chunk + lane < split_words
+            && (params.every_block != 0u || ((row_mask[word] >> simd_group) & 1u) != 0u);
         uint chosen = uint(static_cast<simd_vote::vote_t>(simd_ballot(selected)));
         while (chosen != 0u) {
             uint k = split + (chunk + ctz(chosen)) * splits;
@@ -3637,7 +3714,7 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
         uint column = simd_group * per_lane + e;
         if (lane == 0 && column < width) {
             if (whole) {
-                destination[column] = sum / total;
+                destination[column] = masked_gated(sum / total, gate, params, row, head, column);
             } else {
                 destination[2 + column] = sum;
             }
@@ -3652,6 +3729,7 @@ kernel void stream_masked_combine_f32(device const float *partials [[buffer(0)]]
                                       device float *output [[buffer(1)]],
                                       device const uint *rows [[buffer(2)]],
                                       constant MaskedAttentionParams &params [[buffer(3)]],
+                                      device const float *gate [[buffer(4)]],
                                       uint2 group [[threadgroup_position_in_grid]],
                                       uint column [[thread_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
@@ -3679,7 +3757,8 @@ kernel void stream_masked_combine_f32(device const float *partials [[buffer(0)]]
         float term = p[2 + column] * factor;
         sum = sum + term;
     }
-    output[(ulong(row) * params.query_heads + head) * width + column] = sum / total;
+    output[(ulong(row) * params.query_heads + head) * width + column] =
+        masked_gated(sum / total, gate, params, row, head, column);
 }
 
 // ---------------------------------------------------------------------------------------------

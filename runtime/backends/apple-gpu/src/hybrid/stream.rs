@@ -597,9 +597,21 @@ struct RunInfo {
 /// **Whether a run's index scores are read**: `stream_qsa_select_u32` reads a row's scores only where the row selects
 /// among its blocks (`tenta_schedule::qsa::selects`: more complete blocks than the budget); a row at or before
 /// `DENSE_LAST_POSITION` attends every block without them. A run's last row is its furthest, so a run none of whose rows
-/// selects is given no scores launch (every other launch and word kept).
+/// selects is given no scores launch (every other launch and word kept), and a pass of several runs launches them where
+/// any run is scored. `a_pass_left_unscored_where_no_row_selects_keeps_every_mask` holds the rule across the boundary.
+pub(crate) fn index_scored_rows(first: usize, count: usize) -> bool {
+    count > 0 && tenta_schedule::qsa::selects(first + count - 1)
+}
+
+/// **Whether a pass's index scores are launched**: where any of its runs (`(first, count)` each) is scored
+/// ([`index_scored_rows`]). The one predicate of a pass, the several-seat road's and its test's.
+pub(crate) fn index_scored_pass(runs: impl IntoIterator<Item = (usize, usize)>) -> bool {
+    runs.into_iter()
+        .any(|(first, count)| index_scored_rows(first, count))
+}
+
 fn index_scored(info: &RunInfo) -> bool {
-    tenta_schedule::qsa::selects(info.first + info.count - 1)
+    index_scored_rows(info.first, info.count)
 }
 
 fn words_of(values: &[u32]) -> Vec<u8> {
@@ -3343,6 +3355,29 @@ impl HybridEngine {
                             (slot(INDEX), slot(INDEX_QUERIES), slot(SCORES), slot(MASK));
                         let (rows_slot, turns_slot, partials_slot) =
                             (slot(RUN_ROWS), slot(TURNS), slot(PARTIALS));
+                        // **The output gate inside the attention's writes** (`MaskedAttentionShape::gated`): where the
+                        // gate is `sigmoid_gate_f32` (no bf16 road, no half copy for the output product, not a prompt
+                        // chunk, not a tail left unrun), each output is written gated by the attention or its combine,
+                        // the gate's expression on the same value, and the gate's launch goes. The gates are the query
+                        // product's rows past each head's query: (row, head)'s at `(row · heads + head) · 2 · head_dim
+                        // + head_dim`.
+                        let gate_inside = !prompt_pass
+                            && !bf16
+                            && !tail
+                            && !this.product_reads_half(lone, output_plane, hidden, rows);
+                        let gate_stride = 2 * head_dim;
+                        let gated = |attention: MaskedAttentionShape| {
+                            if gate_inside {
+                                attention.gated(gate_stride)
+                            } else {
+                                Ok(attention)
+                            }
+                        };
+                        let (gate_slot, gate_first) = if gate_inside {
+                            (projection, head_dim * 4)
+                        } else {
+                            (query, 0)
+                        };
                         let (query_gain, key_gain) = (index.query_norm, index.key_norm);
                         // a verify's projected index rows, whose raw keys a shorter commit's ring replays from
                         save_rows!(
@@ -3356,12 +3391,22 @@ impl HybridEngine {
                             let rings: Vec<usize> = (0..infos.len())
                                 .map(|run| place_slot(run, ring))
                                 .collect::<AppleResult<_>>()?;
-                            let attention = MaskedAttentionShape::new(
+                            // **No selection where no row selects**: the attention walks every block each row
+                            // attends, what the selection's mask gives it there (`MaskedAttentionShape::every_block`)
+                            let selects = index_scored_pass(
+                                infos.iter().map(|info| (info.first, info.count)),
+                            );
+                            let attention = gated(MaskedAttentionShape::new(
                                 heads,
                                 kv_heads,
                                 head_dim,
                                 qsa.mask_stride(),
-                            )?;
+                            )?)?;
+                            let attention = if selects {
+                                attention
+                            } else {
+                                attention.every_block()
+                            };
                             let rows_view = (n * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
                             let projected = (0, n * QSA_PROJECTED * 4);
                             let turns_view = (0, n * QSA_TURNS * 4);
@@ -3369,6 +3414,11 @@ impl HybridEngine {
                             let scores = (0, n * qsa.score_stride() * 4);
                             let mask = (0, n * qsa.mask_stride() * 4);
                             let main = (0, n * attended_width * 4);
+                            let gate_view = if gate_inside {
+                                (gate_first, attention.gate_bytes(n))
+                            } else {
+                                main
+                            };
                             let parts = (0, attention.partial_bytes(n));
                             let run_rows = seat_rows.clone();
                             let prep_rings = rings.clone();
@@ -3398,22 +3448,25 @@ impl HybridEngine {
                                     lane,
                                 )
                             })?;
-                            let run_rows = seat_rows.clone();
-                            batch.encode(move |set| {
-                                let ([rows_buffer, projected_buffer], [], rings) =
-                                    set.slots_and_places([rows_slot, index_slot], [], &rings)?;
-                                sk.qsa_ring_seats(
-                                    qsa,
-                                    &run_rows,
-                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                    MetalView::new(projected_buffer, projected.0, projected.1)?,
-                                    rings,
-                                )
-                            })?;
+                            // every run one row: the prep wrote the rings (`StreamRows::rings_in_prep`)
+                            if !seat_rows.rings_in_prep() {
+                                let run_rows = seat_rows.clone();
+                                batch.encode(move |set| {
+                                    let ([rows_buffer, projected_buffer], [], rings) =
+                                        set.slots_and_places([rows_slot, index_slot], [], &rings)?;
+                                    sk.qsa_ring_seats(
+                                        qsa,
+                                        &run_rows,
+                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                        MetalView::new(projected_buffer, projected.0, projected.1)?,
+                                        rings,
+                                    )
+                                })?;
+                            }
                             // (item 6) the lanes and the rings written, the tail's rows attend nothing
                             if !tail {
-                                // the scores only where a row selects (`index_scored`)
-                                if infos.iter().any(index_scored) {
+                                // the scores and the selection only where a row selects (`index_scored_pass`)
+                                if selects {
                                     let run_rows = seat_rows.clone();
                                     batch.encode(move |set| {
                                         let ([rows_buffer, queries, lane], [scores_buffer]) = set
@@ -3435,26 +3488,33 @@ impl HybridEngine {
                                             MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
                                         )
                                     })?;
+                                    let run_rows = seat_rows.clone();
+                                    batch.encode(move |set| {
+                                        let ([rows_buffer, scores_buffer], [mask_buffer]) =
+                                            set.slots([rows_slot, scores_slot], [mask_slot])?;
+                                        sk.qsa_select(
+                                            qsa,
+                                            &run_rows,
+                                            MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                            MetalView::new(scores_buffer, scores.0, scores.1)?,
+                                            MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
+                                        )
+                                    })?;
                                 }
                                 let run_rows = seat_rows.clone();
                                 batch.encode(move |set| {
-                                    let ([rows_buffer, scores_buffer], [mask_buffer]) =
-                                        set.slots([rows_slot, scores_slot], [mask_slot])?;
-                                    sk.qsa_select(
-                                        qsa,
-                                        &run_rows,
-                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                        MetalView::new(scores_buffer, scores.0, scores.1)?,
-                                        MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
-                                    )
-                                })?;
-                                let run_rows = seat_rows.clone();
-                                batch.encode(move |set| {
                                     let (
-                                        [rows_buffer, query_buffer, keys, values, mask_buffer],
+                                        [
+                                            rows_buffer,
+                                            query_buffer,
+                                            keys,
+                                            values,
+                                            mask_buffer,
+                                            gate_buffer,
+                                        ],
                                         [output, partials],
                                     ) = set.slots(
-                                        [rows_slot, query, keys, values, mask_slot],
+                                        [rows_slot, query, keys, values, mask_slot, gate_slot],
                                         [attended, partials_slot],
                                     )?;
                                     sk.masked_attention(
@@ -3469,18 +3529,20 @@ impl HybridEngine {
                                             MetalViewMut::new(output, main.0, main.1)?,
                                             MetalViewMut::new(partials, parts.0, parts.1)?,
                                         ),
+                                        MetalView::new(gate_buffer, gate_view.0, gate_view.1)?,
                                     )
                                 })?;
                                 let run_rows = seat_rows.clone();
                                 batch.encode(move |set| {
-                                    let ([rows_buffer, partials], [output]) =
-                                        set.slots([rows_slot, partials_slot], [attended])?;
+                                    let ([rows_buffer, partials, gate_buffer], [output]) = set
+                                        .slots([rows_slot, partials_slot, gate_slot], [attended])?;
                                     sk.masked_combine(
                                         attention,
                                         &run_rows,
                                         MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
                                         MetalView::new(partials, parts.0, parts.1)?,
                                         MetalViewMut::new(output, main.0, main.1)?,
+                                        MetalView::new(gate_buffer, gate_view.0, gate_view.1)?,
                                     )
                                 })?;
                             }
@@ -3495,12 +3557,20 @@ impl HybridEngine {
                                 let table = tables[run];
                                 let ring_slot = place_slot(run, ring)?;
                                 let qsa = info.qsa;
-                                let attention = MaskedAttentionShape::new(
+                                // **No selection where no row selects** (not a prompt chunk, whose attention reads
+                                // the mask): every block each row attends (`MaskedAttentionShape::every_block`)
+                                let selects = prompt_pass || index_scored(info);
+                                let attention = gated(MaskedAttentionShape::new(
                                     heads,
                                     kv_heads,
                                     head_dim,
                                     qsa.mask_stride(),
-                                )?;
+                                )?)?;
+                                let attention = if selects {
+                                    attention
+                                } else {
+                                    attention.every_block()
+                                };
                                 let n = info.count;
                                 let rows_view =
                                     (info.offset * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
@@ -3518,14 +3588,23 @@ impl HybridEngine {
                                 let mask = (info.mask_at, n * qsa.mask_stride() * 4);
                                 let main =
                                     (info.offset * attended_width * 4, n * attended_width * 4);
+                                let gate_view = if gate_inside {
+                                    (
+                                        info.offset * 2 * attended_width * 4 + gate_first,
+                                        attention.gate_bytes(n),
+                                    )
+                                } else {
+                                    main
+                                };
                                 let run_rows = info.rows.clone();
+                                let rings_in_prep = info.rows.rings_in_prep();
                                 batch.encode_beside(beside, move |set| {
                                     let (
-                                        [rows_buffer, projected_buffer, turns, ring],
-                                        [queries, lane],
+                                        [rows_buffer, projected_buffer, turns],
+                                        [queries, lane, ring],
                                     ) = set.slots(
-                                        [rows_slot, index_slot, turns_slot, ring_slot],
-                                        [queries_slot, lane],
+                                        [rows_slot, index_slot, turns_slot],
+                                        [queries_slot, lane, ring_slot],
                                     )?;
                                     let (rows_buffer, projected_buffer, turns, gains, queries) = (
                                         MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
@@ -3568,25 +3647,38 @@ impl HybridEngine {
                                         lane,
                                     )
                                 })?;
+                                // a run of one row: the prep wrote its ring (`StreamRows::rings_in_prep`)
                                 let run_rows = info.rows.clone();
-                                batch.encode(move |set| {
-                                    let ([rows_buffer, projected_buffer], [ring]) =
-                                        set.slots([rows_slot, index_slot], [ring_slot])?;
-                                    let (rows_buffer, projected_buffer) = (
-                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                        MetalView::new(projected_buffer, projected.0, projected.1)?,
-                                    );
-                                    if bf16 {
-                                        return sk.qsa_ring_bf16(
+                                if !rings_in_prep {
+                                    batch.encode(move |set| {
+                                        let ([rows_buffer, projected_buffer], [ring]) =
+                                            set.slots([rows_slot, index_slot], [ring_slot])?;
+                                        let (rows_buffer, projected_buffer) = (
+                                            MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                            MetalView::new(
+                                                projected_buffer,
+                                                projected.0,
+                                                projected.1,
+                                            )?,
+                                        );
+                                        if bf16 {
+                                            return sk.qsa_ring_bf16(
+                                                qsa,
+                                                &run_rows,
+                                                rows_buffer,
+                                                projected_buffer,
+                                                ring,
+                                            );
+                                        }
+                                        sk.qsa_ring(
                                             qsa,
                                             &run_rows,
                                             rows_buffer,
                                             projected_buffer,
                                             ring,
-                                        );
-                                    }
-                                    sk.qsa_ring(qsa, &run_rows, rows_buffer, projected_buffer, ring)
-                                })?;
+                                        )
+                                    })?;
+                                }
                                 // (item 6) the lane and the ring written, the tail's rows attend nothing
                                 if tail {
                                     continue;
@@ -3594,7 +3686,9 @@ impl HybridEngine {
                                 // the scores only where the run's last row selects (`index_scored`)
                                 if index_scored(info) {
                                     let run_rows = info.rows.clone();
-                                    batch.encode_beside(beside, move |set| {
+                                    // beside the ring launch, after the prep's barrier; where the prep wrote the ring,
+                                    // ordered behind the prep itself
+                                    batch.encode_beside(beside && !rings_in_prep, move |set| {
                                         let ([rows_buffer, queries, lane], [scores_buffer]) = set
                                             .slots(
                                             [rows_slot, queries_slot, lane],
@@ -3615,18 +3709,20 @@ impl HybridEngine {
                                         )
                                     })?;
                                 }
-                                let run_rows = info.rows.clone();
-                                batch.encode(move |set| {
-                                    let ([rows_buffer, scores_buffer], [mask_buffer]) =
-                                        set.slots([rows_slot, scores_slot], [mask_slot])?;
-                                    sk.qsa_select(
-                                        qsa,
-                                        &run_rows,
-                                        MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
-                                        MetalView::new(scores_buffer, scores.0, scores.1)?,
-                                        MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
-                                    )
-                                })?;
+                                if selects {
+                                    let run_rows = info.rows.clone();
+                                    batch.encode(move |set| {
+                                        let ([rows_buffer, scores_buffer], [mask_buffer]) =
+                                            set.slots([rows_slot, scores_slot], [mask_slot])?;
+                                        sk.qsa_select(
+                                            qsa,
+                                            &run_rows,
+                                            MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                            MetalView::new(scores_buffer, scores.0, scores.1)?,
+                                            MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
+                                        )
+                                    })?;
+                                }
                                 // **A prompt chunk's rows** (the delta rule) attend on the matrix units over the blocks
                                 // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
                                 // in a decode row's own order
@@ -3703,10 +3799,17 @@ impl HybridEngine {
                                 );
                                 batch.encode(move |set| {
                                     let (
-                                        [rows_buffer, query_buffer, keys, values, mask_buffer],
+                                        [
+                                            rows_buffer,
+                                            query_buffer,
+                                            keys,
+                                            values,
+                                            mask_buffer,
+                                            gate_buffer,
+                                        ],
                                         [output, partials],
                                     ) = set.slots(
-                                        [rows_slot, query, keys, values, mask_slot],
+                                        [rows_slot, query, keys, values, mask_slot, gate_slot],
                                         [attended, partials_slot],
                                     )?;
                                     sk.masked_attention(
@@ -3721,18 +3824,20 @@ impl HybridEngine {
                                             MetalViewMut::new(output, main.0, main.1)?,
                                             MetalViewMut::new(partials, parts.0, parts.1)?,
                                         ),
+                                        MetalView::new(gate_buffer, gate_view.0, gate_view.1)?,
                                     )
                                 })?;
                                 let run_rows = info.rows.clone();
                                 batch.encode(move |set| {
-                                    let ([rows_buffer, partials], [output]) =
-                                        set.slots([rows_slot, partials_slot], [attended])?;
+                                    let ([rows_buffer, partials, gate_buffer], [output]) = set
+                                        .slots([rows_slot, partials_slot, gate_slot], [attended])?;
                                     sk.masked_combine(
                                         attention,
                                         &run_rows,
                                         MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
                                         MetalView::new(partials, parts.0, parts.1)?,
                                         MetalViewMut::new(output, main.0, main.1)?,
+                                        MetalView::new(gate_buffer, gate_view.0, gate_view.1)?,
                                     )
                                 })?;
                             }
@@ -3771,7 +3876,7 @@ impl HybridEngine {
                                 kernels.sigmoid_gate_f16(attention_gate, gates, values, half)
                             })?;
                             this.half_given.set(true);
-                        } else {
+                        } else if !gate_inside {
                             batch.encode(move |set| {
                                 let ([projection], [values]) =
                                     set.slots([projection], [attended])?;
@@ -3837,6 +3942,10 @@ impl HybridEngine {
                 );
                 let (activated, outputs) = (slot(ACTIVATED), slot(OUTPUTS));
                 let (router, shared_gate) = (routed.router, stream_layer.shared_gate);
+                // the router as the release stores it: a bf16 router two values a word, each route kernel widening it
+                // exactly as it reads it
+                let routed_shape = routed_shape.with_router_bf16(routed.router_bf16);
+                let router_words = routed_shape.router_bytes() / 4;
                 let route_logits = slot(ROUTE_LOGITS);
                 let [shared_gate_plane, shared_up_plane, shared_down_plane] = stream_layer.shared;
                 let (sgate, sup, sact, shared) = (
@@ -3885,7 +3994,7 @@ impl HybridEngine {
                         sk.lone_route_logits(
                             routed_shape,
                             input,
-                            vector_view(vectors, router, experts * hidden)?,
+                            vector_view(vectors, router, router_words)?,
                             vector_view(vectors, shared_gate, hidden)?,
                             logits,
                         )
@@ -3982,7 +4091,7 @@ impl HybridEngine {
                         return kernels.route_logits_prompt_bf16(
                             routed_shape,
                             input,
-                            vector_view(vectors, router, experts * hidden)?,
+                            vector_view(vectors, router, router_words)?,
                             vector_view(vectors, shared_gate, hidden)?,
                             logits,
                         );
@@ -3991,7 +4100,7 @@ impl HybridEngine {
                         routed_shape,
                         prompt_pass,
                         input,
-                        vector_view(vectors, router, experts * hidden)?,
+                        vector_view(vectors, router, router_words)?,
                         vector_view(vectors, shared_gate, hidden)?,
                         logits,
                     )

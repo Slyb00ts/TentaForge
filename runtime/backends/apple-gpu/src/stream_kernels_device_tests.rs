@@ -1226,6 +1226,145 @@ fn the_prompt_router_logits_answer_the_oracle_and_a_row_its_own_bits() {
     assert_eq!(bits(&cut), bits(&batch), "the rows cut at 37 and 263");
 }
 
+/// **A router the release stores as bf16 is read widened exactly**: every road's router logits over the release's bf16
+/// router as stored (two values a word, [`RoutedShape::with_router_bf16`]) are the bits of the same road over that router
+/// widened to `f32`, the router the program held before; so the oracles and goldens that hold the `f32` router hold this
+/// one. The roads: a lone decode row's (`stream_lone_route_logits`), a decode pass's of five rows, a prompt chunk's tile
+/// of 70 rows and the bf16 activation road's matrix units of 70 rows.
+/// - Both routers lie in one shared arena (as the program's vector arena holds them) at a byte 4 mod 16 (the `f32` one
+///   at a word 1 mod 4): a view keeps four bytes alone (`VIEW_ALIGNMENT`), so no road's load may ask more, and each
+///   reads its router as `route_quad`'s or `naxr_quad`'s packed vectors. Each road's logits there are its logits over a
+///   fresh, aligned buffer. The M5 Max reads even a `float4` at such an address right (the aligned type in
+///   `route_quad<float>` passes here), so this holds the arena road's values; the packed types are what keep the
+///   alignment the language asks on any device.
+/// - The router holds raw bf16 NaN, +Inf and -Inf among its values (four experts' rows): each logit is the widened
+///   road's (a NaN where it has a NaN, an infinity of its sign where it has one, else its bits), and so is each row's
+///   route (its experts, weights and gate) read from them.
+///
+/// Mutation: scale the terms `stream_lone_logit` reads from a bf16 row (`* (sizeof(T) == 8 ? 1.0001f : 1.0f)`): the lone
+/// road answers other bits and this fails.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn a_bf16_router_as_stored_answers_the_widened_routers_bits_on_every_road() {
+    use crate::device::MetalView;
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream_kernels = compile(&opened);
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let (hidden, experts, top_k) = (2048_usize, 256_usize, 8_usize);
+    let mut numbers = Numbers(0x5eed_0b17);
+    // the release's raw bf16 words: finite values, then a NaN, infinities of either sign and a row with both
+    let mut stored_words: Vec<u16> = numbers
+        .values(experts * hidden, 0.05)
+        .iter()
+        .map(|v| (v.to_bits() >> 16) as u16)
+        .collect();
+    for (expert, column, word) in [
+        (3_usize, 5_usize, 0x7fc1_u16),
+        (7, 100, 0x7f80),
+        (11, 200, 0xff80),
+        (13, 17, 0x7f80),
+        (13, 1_900, 0xff80),
+        (200, 2_047, 0xffc0),
+    ] {
+        stored_words[expert * hidden + column] = word;
+    }
+    let router: Vec<f32> = stored_words
+        .iter()
+        .map(|w| f32::from_bits(u32::from(*w) << 16))
+        .collect();
+    let stored_bytes: Vec<u8> = stored_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let shared_gate = numbers.values(hidden, 0.05);
+    let input = numbers.values(70 * hidden, 1.0);
+    let (widened, stored, gate) = (
+        upload(device, &bytes(&router)),
+        upload(device, &stored_bytes),
+        upload(device, &bytes(&shared_gate)),
+    );
+    // one arena: four bytes, the widened router, four bytes past a whole 16, then the stored router
+    let (widened_at, widened_len) = (4_usize, router.len() * 4);
+    let stored_at = (widened_at + widened_len).next_multiple_of(16) + 4;
+    let mut arena_bytes = vec![0x5a_u8; stored_at + stored_bytes.len() + 16];
+    arena_bytes[widened_at..widened_at + widened_len].copy_from_slice(&bytes(&router));
+    arena_bytes[stored_at..stored_at + stored_bytes.len()].copy_from_slice(&stored_bytes);
+    let arena = upload(device, &arena_bytes);
+    let same = |a: &[f32], b: &[f32], what: &str| {
+        for (at, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!(
+                (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits(),
+                "{what}: value {at}: {x} against {y}"
+            );
+        }
+    };
+    for (road, rows, bf16_input) in [
+        ("lone", 1_usize, false),
+        ("decode", 5, false),
+        ("prompt", 70, false),
+        ("matrix", 70, true),
+    ] {
+        let x = &input[..rows * hidden];
+        let x = upload(device, &if bf16_input { bf16_copy(x) } else { bytes(x) });
+        // (logits, ids, weights, gates) of the road over one router
+        let route_of = |as_stored: bool,
+                        in_arena: bool|
+         -> (Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>) {
+            let shape = RoutedShape::new(rows, hidden, experts, top_k, 512)
+                .expect("a router")
+                .with_router_bf16(as_stored);
+            let router = match (as_stored, in_arena) {
+                (false, false) => MetalView::new(&widened, 0, widened_len),
+                (true, false) => MetalView::new(&stored, 0, stored_bytes.len()),
+                (false, true) => MetalView::new(&arena, widened_at, widened_len),
+                (true, true) => MetalView::new(&arena, stored_at, stored_bytes.len()),
+            }
+            .expect("a view");
+            let mut logits = zeroed(device, shape.logits_bytes());
+            let dispatch = match road {
+                "lone" => stream_kernels.lone_route_logits(shape, &x, router, &gate, &mut logits),
+                "decode" => {
+                    stream_kernels.route_logits(shape, false, &x, router, &gate, &mut logits)
+                }
+                "prompt" => {
+                    stream_kernels.route_logits(shape, true, &x, router, &gate, &mut logits)
+                }
+                _ => kernels.route_logits_prompt_bf16(shape, &x, router, &gate, &mut logits),
+            };
+            device.run(&[dispatch.expect("the logits")]).expect("ran");
+            let (mut ids, mut weights, mut gates) = (
+                zeroed(device, shape.slot_bytes()),
+                zeroed(device, shape.slot_bytes()),
+                zeroed(device, shape.gate_bytes()),
+            );
+            device
+                .run(&[stream_kernels
+                    .route(shape, &logits, &mut ids, &mut weights, &mut gates)
+                    .expect("the route")])
+                .expect("ran");
+            (
+                floats(&logits, rows * (experts + 1)),
+                words(&ids, shape.slots()),
+                floats(&weights, shape.slots()),
+                floats(&gates, shape.gate_bytes() / 4),
+            )
+        };
+        let want = route_of(false, false);
+        assert!(
+            want.0.iter().any(|v| v.is_nan()) && want.0.iter().any(|v| v.is_infinite()),
+            "the {road} road's fixture reaches a NaN and an infinity"
+        );
+        for (as_stored, in_arena) in [(true, false), (false, true), (true, true)] {
+            let what = format!("the {road} road, stored {as_stored}, in the arena {in_arena}");
+            let got = route_of(as_stored, in_arena);
+            same(&got.0, &want.0, &format!("{what}: logits"));
+            assert_eq!(got.1, want.1, "{what}: experts");
+            same(&got.2, &want.2, &format!("{what}: weights"));
+            same(&got.3, &want.3, &format!("{what}: gates"));
+        }
+    }
+}
+
 /// **The bf16 road's prompt router on the matrix units** (`nax_route_logits_bf16`, series item (d)): the block input's
 /// bf16 rows against the release's bf16 router rows (exact as `f32`), each logit one `f32` accumulator over the 16-wide
 /// products in increasing k, the shared expert's gate logit its row's `f32` sum. Against the `f64` oracle of the same bf16
@@ -5351,8 +5490,12 @@ fn prompt_expert_tile_heights_speed() {
 /// address) write the queries, the index lane and the rings `stream_qsa_prep_f32` and `stream_qsa_ring_f32` of each run
 /// write; and the Gated DeltaNet's prework and delta rule over every run (`gdn_prework_seats_f32`,
 /// `gated_delta_w128_*_parts_seats`, each window and state its own buffer) write the rows, windows and states
-/// `gdn_prework_f32` and `gated_delta_w128_*_parts` of each run write, on a half state and a `f32` one.
-/// Mutation: the seats prep reading its ring at record zero of every place fails it.
+/// `gdn_prework_f32` and `gated_delta_w128_*_parts` of each run write, on a half state and a `f32` one. Where every
+/// run is one row the preps write the rings themselves and no ring launch runs (`StreamRows::rings_in_prep`, as the
+/// engine runs them); the rings they leave are the ring launch's alone over the rings the pass found. A mixed pass, a
+/// one-row seat beside a run over positions 2 to 4, keeps the ring launch (its key/value append and indexer only).
+/// Mutations: the seats prep reading its ring at record zero of every place fails it; so does a prep that writes no
+/// ring where `ring_inside` asks it, and `rings_in_prep` asking any run where it asks every run.
 #[test]
 #[ignore = "runs on the Metal device"]
 #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
@@ -5378,10 +5521,39 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
     let (pool, kv, entries) = (16_usize, 512_usize, 16_usize);
     let theta = 1.0e7_f32;
     let epsilon = 1e-6_f32;
-    for (runs, per_run) in [(2_usize, 1_usize), (3, 1), (3, 2), (8, 1), (128, 1)] {
-        let count = runs * per_run;
-        // run `r` at its own position (some rows closing their block of four, some not), its table row `r * entries`
-        let firsts: Vec<usize> = (0..runs).map(|r| 61 + 5 * r % 150).collect();
+    for sizes in [
+        vec![1_usize; 2],
+        vec![1; 3],
+        vec![2; 3],
+        vec![1; 8],
+        vec![1; 128],
+        vec![1, 3],
+    ] {
+        let runs = sizes.len();
+        let count: usize = sizes.iter().sum();
+        let starts: Vec<usize> = sizes
+            .iter()
+            .scan(0, |at, &rows| {
+                let first = *at;
+                *at += rows;
+                Some(first)
+            })
+            .collect();
+        let per_run = sizes[0];
+        let uniform = sizes.iter().all(|&rows| rows == per_run);
+        let label = if uniform {
+            format!("{runs} runs of {per_run}")
+        } else {
+            format!("runs of {sizes:?}")
+        };
+        // run `r` at its own position (some rows closing their block of four, some not), its table row `r * entries`;
+        // the mixed pass a one-row seat beside a run over positions 2 to 4, which closes its block at 3 and opens the
+        // next at 4 (the slot of position 0, which the closing row reads)
+        let firsts: Vec<usize> = if uniform {
+            (0..runs).map(|r| 61 + 5 * r % 150).collect()
+        } else {
+            vec![61, 2]
+        };
         let pool_blocks = runs * entries;
         let mut table = vec![0_u32; pool_blocks];
         for r in 0..runs {
@@ -5394,7 +5566,7 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
         let seat_runs: Vec<StreamSeatRun> = (0..runs)
             .map(|r| StreamSeatRun {
                 first_position: firsts[r] as u32,
-                rows: per_run as u32,
+                rows: sizes[r] as u32,
                 record: r as u32,
                 table: (r * entries) as u32,
             })
@@ -5420,9 +5592,9 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
         let (mut apart_keys, mut apart_values) =
             (zeroed(device, cache_bytes), zeroed(device, cache_bytes));
         for r in 0..runs {
-            let append =
-                PagedAppendShape::new(paging, firsts[r] as u32, per_run as u32).expect("an append");
-            let (at, length) = (r * per_run * kv * 4, per_run * kv * 4);
+            let append = PagedAppendShape::new(paging, firsts[r] as u32, sizes[r] as u32)
+                .expect("an append");
+            let (at, length) = (starts[r] * kv * 4, sizes[r] * kv * 4);
             for (source, cache, plane) in [
                 (&keys, &mut apart_keys, KvPlane::Key),
                 (&values, &mut apart_values, KvPlane::Value),
@@ -5457,7 +5629,7 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
         assert!(
             apart_keys.as_bytes() == together_keys.as_bytes()
                 && apart_values.as_bytes() == together_values.as_bytes(),
-            "{runs} runs of {per_run}: the cache in one launch"
+            "{label}: the cache in one launch"
         );
         // ---- the indexer's prep and ring ----
         let projected = numbers.values(count * QSA_PROJECTED, 1.0);
@@ -5498,10 +5670,12 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
             let rows_buffer = upload(device, &rows.bytes());
             let input = upload(
                 device,
-                &bytes(&projected[r * per_run * QSA_PROJECTED..(r + 1) * per_run * QSA_PROJECTED]),
+                &bytes(
+                    &projected[starts[r] * QSA_PROJECTED..(starts[r] + sizes[r]) * QSA_PROJECTED],
+                ),
             );
             let turns = upload(device, &bytes(&qsa_turns(rows, theta)));
-            let mut queries = zeroed(device, per_run * query_values * 4);
+            let mut queries = zeroed(device, sizes[r] * query_values * 4);
             device
                 .run(&[stream
                     .qsa_prep(
@@ -5511,21 +5685,23 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
                         &input,
                         &turns,
                         [&gains[0], &gains[1]],
-                        &apart_rings[r],
+                        &mut apart_rings[r],
                         MetalView::new(&table, row_of(r).0, row_of(r).1).expect("a row"),
                         &mut queries,
                         &mut apart_lane,
                     )
                     .expect("a prep")])
                 .expect("ran");
-            device
-                .run(&[stream
-                    .qsa_ring(qsa, rows, &rows_buffer, &input, &mut apart_rings[r])
-                    .expect("a ring")])
-                .expect("ran");
+            if !rows.rings_in_prep() {
+                device
+                    .run(&[stream
+                        .qsa_ring(qsa, rows, &rows_buffer, &input, &mut apart_rings[r])
+                        .expect("a ring")])
+                    .expect("ran");
+            }
             apart_queries.as_bytes_mut()
-                [r * per_run * query_values * 4..(r + 1) * per_run * query_values * 4]
-                .copy_from_slice(&queries.as_bytes()[..per_run * query_values * 4]);
+                [starts[r] * query_values * 4..(starts[r] + sizes[r]) * query_values * 4]
+                .copy_from_slice(&queries.as_bytes()[..sizes[r] * query_values * 4]);
         }
         let qsa = QsaShape::for_rows(&seat_rows, QSA_PROJECTED, epsilon).expect("a shape");
         let input = upload(device, &bytes(&projected));
@@ -5550,6 +5726,29 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
                 )
                 .expect("the prep in one launch")])
             .expect("ran");
+        // as the engine runs it: a pass of one-row runs has its rings written by the prep, a pass with a longer run
+        // keeps the ring launch
+        assert_eq!(
+            seat_rows.rings_in_prep(),
+            sizes.iter().all(|&rows| rows == 1),
+            "{label}: the rings' road"
+        );
+        if !seat_rows.rings_in_prep() {
+            device
+                .run(&[stream
+                    .qsa_ring_seats(
+                        qsa,
+                        &seat_rows,
+                        &seat_rows_buffer,
+                        &input,
+                        together_rings.iter_mut().collect(),
+                    )
+                    .expect("the rings in one launch")])
+                .expect("ran");
+        }
+        // the rings the ring launch alone writes over the rings the pass found: what the prep writes where it writes them
+        let mut ring_launch: Vec<MetalBuffer> =
+            rings.iter().map(|ring| upload(device, ring)).collect();
         device
             .run(&[stream
                 .qsa_ring_seats(
@@ -5557,25 +5756,34 @@ fn the_seats_forms_are_each_runs_own_launch_bit_for_bit() {
                     &seat_rows,
                     &seat_rows_buffer,
                     &input,
-                    together_rings.iter_mut().collect(),
+                    ring_launch.iter_mut().collect(),
                 )
-                .expect("the rings in one launch")])
+                .expect("the rings alone")])
             .expect("ran");
+        for r in 0..runs {
+            assert!(
+                ring_launch[r].as_bytes() == together_rings[r].as_bytes(),
+                "{label}: run {r}'s ring against the ring launch's"
+            );
+        }
         assert!(
             apart_queries.as_bytes() == together_queries.as_bytes(),
-            "{runs} runs of {per_run}: the queries in one launch"
+            "{label}: the queries in one launch"
         );
         assert!(
             apart_lane.as_bytes() == together_lane.as_bytes(),
-            "{runs} runs of {per_run}: the index lane in one launch"
+            "{label}: the index lane in one launch"
         );
         for r in 0..runs {
             assert!(
                 apart_rings[r].as_bytes() == together_rings[r].as_bytes(),
-                "{runs} runs of {per_run}: run {r}'s ring in one launch"
+                "{label}: run {r}'s ring in one launch"
             );
         }
-        // ---- the Gated DeltaNet's prework and delta rule ----
+        // ---- the Gated DeltaNet's prework and delta rule (its seats forms take runs of one length) ----
+        if !uniform {
+            continue;
+        }
         let (key_heads, value_heads, width, taps) = (2_usize, 4_usize, 128_usize, 4_u32);
         let channels = (2 * key_heads + value_heads) * width;
         let prework = PreworkShape::new(

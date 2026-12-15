@@ -43,6 +43,12 @@ const _: () = assert!(PAGED_FLASH_SPLIT_POSITIONS.is_multiple_of(64));
 
 /// Positions in a pool block.
 const FLASH_BLOCK_POSITIONS: u32 = 16;
+/// The Q fragments the prompt tile's cold path (a ragged tile whose values hold one that is not finite) keeps in local
+/// memory while it runs, by the accumulators' width (half, `f32`): the registers its per-row products take beside the
+/// plain tile's. Measured by `ptxas -v` on the head widths of 256 and 512: half accumulators on sm_86 spill nothing from
+/// eight, `f32` accumulators on sm_121a spill least at two to four (12 bytes at 256, less than the tile held before the
+/// cold path, 24 to 44).
+const PV_STASHED_FRAGMENTS: [usize; 2] = [8, 4];
 
 /// Floats (4-byte words) of the workspace one record of heads of `head_dim` takes under `accumulate`: the maximum, the
 /// sum and two spare words, then the output's columns as [`RecordColumns::of`] the accumulation stores them.
@@ -94,9 +100,15 @@ const SPLIT_EXCHANGE_BYTES: u32 = 8 * 32 * 8 * 4;
 /// then the 8 KiB through which a warp pair exchanges its halves of the scores (72 KiB, past the 48 KiB a static array
 /// may take); zero below, where the tiles are a static array.
 #[must_use]
-pub(crate) const fn split_ring_bytes(head_dim: u32) -> u32 {
+pub(crate) const fn split_ring_bytes(head_dim: u32, element_bytes: u32) -> u32 {
     if head_dim == PAGED_FLASH_WIDE_HEAD {
-        4 * key_tile(head_dim) * head_dim * 2 + SPLIT_EXCHANGE_BYTES
+        // a pool of codes (a byte an element) stages a key tile's and a value tile's codes past the exchange
+        let staging = if element_bytes == 1 {
+            key_tile(head_dim) * head_dim * 2
+        } else {
+            0
+        };
+        4 * key_tile(head_dim) * head_dim * 2 + SPLIT_EXCHANGE_BYTES + staging
     } else {
         0
     }
@@ -125,6 +137,14 @@ pub struct PromptSplitLaunch {
 }
 
 impl PromptSplitLaunch {
+    /// This launch reading a pool of `element_bytes` an element: a pool of codes (one byte) stages its tiles' codes past
+    /// the ring at heads of 512 ([`split_ring_bytes`]), so its dynamic shared memory is the codes build's.
+    #[must_use]
+    pub fn over_elements(mut self, head_dim: u32, element_bytes: u32) -> Self {
+        self.config.dynamic_shared_bytes = split_ring_bytes(head_dim, element_bytes);
+        self
+    }
+
     /// This launch over `heads` heads and `tiles` tiles (its grid's first two extents) on a card of `multiprocessors`
     /// SMs, its walkers [`paged_flash_split_walkers`]'s for them.
     #[must_use]
@@ -251,7 +271,7 @@ pub fn paged_flash_split_launch_config(
                 span.count.div_ceil(walk),
             ],
             block: [paged_flash_split_threads(head_dim), 1, 1],
-            dynamic_shared_bytes: split_ring_bytes(head_dim),
+            dynamic_shared_bytes: split_ring_bytes(head_dim, 2),
         },
         walk,
         walkers: span.count.div_ceil(walk),
@@ -1312,12 +1332,29 @@ fn paged_flash_split_built(
     } else {
         blocks[1]
     });
+    // a pool of codes: the staging of a tile's key and value codes (half a tile's halves each) past the tiles, and past
+    // the ring's exchange
+    let staging_at = if ring {
+        4 * tile_bytes + SPLIT_EXCHANGE_BYTES
+    } else {
+        2 * tile_bytes
+    };
     if ring {
-        debug_assert_eq!(4 * tile_bytes + SPLIT_EXCHANGE_BYTES, split_ring_bytes(d));
-        k.shared(0, split_ring_bytes(d));
+        debug_assert_eq!(
+            4 * tile_bytes + SPLIT_EXCHANGE_BYTES + if codes { tile_bytes } else { 0 },
+            split_ring_bytes(d, element_bytes)
+        );
+        k.shared(0, split_ring_bytes(d, element_bytes));
     } else if selected {
         // the key and value tiles, then the union of the rows' selections over the split
         k.shared(2 * tile_bytes + 4 * SELECTION_UNION_WORDS, 0);
+    } else if codes {
+        if 3 * tile_bytes > 48 * 1024 {
+            return Err(EmitError::BadOperand(
+                "a pool of codes stages its tiles past the 48 KiB a static array may take at this head width",
+            ));
+        }
+        k.shared(3 * tile_bytes, 0);
     } else {
         k.shared(2 * tile_bytes, 0);
     }
@@ -1595,38 +1632,6 @@ fn paged_flash_split_built(
         Some((low0, low1, lowest))
     } else {
         None
-    };
-    // the warp's rows: its first local row, its first row's length and its last row's first visible position (the
-    // tiles its rows see differently)
-    let warp_rows = {
-        let (lbase, first_len, at, short) = (r(&mut k), r(&mut k), rd(&mut k), p(&mut k));
-        k.line(format!("sub.u32 {lbase}, {lr0}, {g};"));
-        k.line(format!("sub.u32 {tmp2}, {valid}, 1;"));
-        k.line(format!("min.u32 {tmp}, {lbase}, {tmp2};"));
-        k.line(format!("add.u32 {tmp}, {tmp}, {base_row};"));
-        k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {lens};"));
-        k.line(format!("ld.global.u32 {first_len}, [{at}];"));
-        let last_low = if windowed {
-            let (window, last_low) = (k.ld_param("window")?, r(&mut k));
-            k.line(format!(
-                "add.u32 {tmp}, {lbase}, {};",
-                if folded { 7 } else { 15 }
-            ));
-            k.line(format!("min.u32 {tmp}, {tmp}, {tmp2};"));
-            k.line(format!("add.u32 {tmp}, {tmp}, {base_row};"));
-            k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {lens};"));
-            k.line(format!("ld.global.u32 {tmp}, [{at}];"));
-            k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
-            k.line(format!(
-                "setp.gt.and.u32 {short}, {tmp}, {window}, {short};"
-            ));
-            k.line(format!("sub.u32 {tmp}, {tmp}, {window};"));
-            k.line(format!("selp.b32 {last_low}, {tmp}, 0, {short};"));
-            Some(last_low)
-        } else {
-            None
-        };
-        (lbase, first_len, last_low)
     };
 
     // Q fragments: the f32 rows rounded to half, or (a windowed build, Gemma 4's) the half rows the head preparation
@@ -2084,7 +2089,12 @@ fn paged_flash_split_built(
                 k.line(format!("add.u32 {dst}, {dst}, {tile_bytes};"));
             }
             if let Some(widen) = code_piece {
-                widen.emit(k, (dst, src_k, inside), !values);
+                // the piece's slot: half its place in the stage's tiles, past the tiles
+                k.line(format!("sub.u32 {tmp2}, {dst}, {stage};"));
+                k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
+                k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
+                k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
+                widen.stage(k, (tmp2, src_k, inside));
             } else {
                 k.line(format!(
                     "cp.async.cg.shared.global [{dst}], [{src_k}], 16, {size};"
@@ -2182,12 +2192,16 @@ fn paged_flash_split_built(
                     ));
                 }
                 if let Some(widen) = code_piece {
+                    // the piece's slot: half its place in the stage, past the ring and its exchange
                     k.line(format!(
                         "add.u32 {tmp}, {}, {};",
-                        if j % 2 == 0 { dst } else { piece },
+                        if j % 2 == 0 { even } else { odd },
                         keys * pitch + past
                     ));
-                    widen.emit(k, (tmp, if j > 0 { src_v } else { src_k }, inside), !values);
+                    k.line(format!("shr.u32 {tmp}, {tmp}, 1;"));
+                    k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
+                    k.line(format!("add.u32 {tmp}, {tmp}, {staging_at};"));
+                    widen.stage(k, (tmp, if j > 0 { src_v } else { src_k }, inside));
                     continue;
                 }
                 k.line(format!(
@@ -2219,6 +2233,52 @@ fn paged_flash_split_built(
             copy_f16(k, tile, values, blocks, stage, bits);
         }
     };
+    // A pool of codes widens what its copies staged, each thread its own pieces (so no meeting stands between its wait and
+    // its widening): the keys or values of the stage at `stage`, in the places the half copies fill.
+    let widen_tile = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+        let Some(widen) = code_piece else {
+            return;
+        };
+        for j in 0..per_thread {
+            k.line(format!("add.u32 {piece}, {tid}, {};", threads * j));
+            emit_piece_split(k, key, part, piece, parts);
+            k.line(format!("mul.lo.u32 {dst}, {key}, {pitch};"));
+            if swizzled {
+                k.line(format!("and.b32 {tmp2}, {key}, 7;"));
+                k.line(format!("xor.b32 {tmp2}, {tmp2}, {part};"));
+                k.line(format!("mad.lo.u32 {dst}, {tmp2}, 16, {dst};"));
+            } else {
+                k.line(format!("mad.lo.u32 {dst}, {part}, 16, {dst};"));
+            }
+            if values {
+                k.line(format!("add.u32 {dst}, {dst}, {tile_bytes};"));
+            }
+            k.line(format!("shr.u32 {tmp2}, {dst}, 1;"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
+            k.line(format!("add.u32 {dst}, {dst}, {stage};"));
+            widen.widen_staged(k, (dst, tmp2), !values);
+        }
+    };
+    let widen_ring = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+        let (Some(widen), Some((_, even, odd, _))) = (code_piece, ring_thread) else {
+            return;
+        };
+        let past = if values { tile_bytes } else { 0 };
+        let keys_a_step = threads / parts;
+        for j in 0..per_thread {
+            k.line(format!(
+                "add.u32 {tmp2}, {}, {};",
+                if j % 2 == 0 { even } else { odd },
+                keys_a_step * j * pitch + past
+            ));
+            k.line(format!("add.u32 {dst}, {tmp2}, {stage};"));
+            k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
+            widen.widen_staged(k, (dst, tmp2), !values);
+        }
+    };
     let cur_bits = selection.as_ref().map(|sel| sel.cur);
     let next_bits = selection.as_ref().map(|sel| sel.next);
     // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
@@ -2230,6 +2290,14 @@ fn paged_flash_split_built(
             load_blocks(&mut k, ts, &cur);
         }
         copy(&mut k, ts, false, &cur, sbase, cur_bits);
+        if codes && ring {
+            // the first keys widened at once: the next tile's keys stage into the same slots before the loop
+            k.line("cp.async.wait_group 0;");
+            widen_ring(&mut k, false, sbase);
+        } else if codes {
+            // a pool of codes stages a tile's keys and values together, a tile ahead
+            copy(&mut k, ts, true, &cur, sbase, cur_bits);
+        }
     }
     let next_ts = r(&mut k);
     // the ring's stages (the one read, the one filled), the warp pair's barrier (1 to 4, 64 threads) and the tile whose
@@ -2330,6 +2398,11 @@ fn paged_flash_split_built(
         // the one block-wide meeting of a tile: every copy of this tile has landed, and every warp has finished the
         // tile before it, so the stage it read (and the exchange it wrote) may be written again
         k.line("cp.async.wait_group 0;");
+        if let (true, Some((read, fill, ..))) = (codes, ring_regs) {
+            // the copies landed: this tile's values (into the stage read) and the next tile's keys (the stage filled)
+            widen_ring(&mut k, true, read);
+            widen_ring(&mut k, false, fill);
+        }
         k.line("bar.sync 0;");
     } else {
         // under a selection the next tile is the next one a row of the block attends a position of
@@ -2342,9 +2415,17 @@ fn paged_flash_split_built(
         if hoisted {
             load_blocks(&mut k, next_ts, &nxt);
         }
-        copy(&mut k, ts, true, &cur, sbase, cur_bits);
-        // the tile's keys are in (its values may still be on their way)
-        k.line("cp.async.wait_group 1;");
+        if codes {
+            // a pool of codes: the tile's keys and values, staged a tile ago, widened into their tiles (free since the
+            // last tile's meeting)
+            k.line("cp.async.wait_group 0;");
+            widen_tile(&mut k, false, sbase);
+            widen_tile(&mut k, true, sbase);
+        } else {
+            copy(&mut k, ts, true, &cur, sbase, cur_bits);
+            // the tile's keys are in (its values may still be on their way)
+            k.line("cp.async.wait_group 1;");
+        }
         k.line("bar.sync 0;");
     }
     // ---- S = Q K^T ----
@@ -2479,6 +2560,17 @@ fn paged_flash_split_built(
             sbase,
             next_bits,
         );
+        if codes {
+            // a pool of codes stages the next tile's values beside its keys (this tile's were widened at its start)
+            copy(
+                &mut k,
+                next_ts,
+                true,
+                if hoisted { &nxt } else { &cur },
+                sbase,
+                next_bits,
+            );
+        }
     }
     // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
     {
@@ -2642,16 +2734,17 @@ fn paged_flash_split_built(
             frag[3], hi[3], hi[2]
         ));
     }
-    if !e4m3 && !ring {
+    if !e4m3 && !ring && !codes {
         // the tile's values are in (the next keys may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
     }
-    // under `f32` accumulators the next tile's scores are formed here, beside this tile's value products: the two share
-    // no register, so their products interleave
-    if let Some((_, fill, ..)) = ring_regs.filter(|_| pipelined && !half) {
-        scores(&mut k, fill, &[], &s_next)?;
-    }
+    // under `f32` accumulators the next tile's scores are formed beside this tile's value products: the two share no
+    // register, so their products interleave. They are emitted in each road of the products below, so the plain tile's
+    // scores and products stay one block (a branch between them would part them)
+    let next_scores = ring_regs
+        .filter(|_| pipelined && !half)
+        .map(|(_, fill, ..)| fill);
     // ---- O += P V ----
     {
         // the ring's value tile follows the key tile of the stage read: its distance rides on each load's offset
@@ -2717,7 +2810,7 @@ fn paged_flash_split_built(
         // zero, as a block of that row alone zero-fills it) and kept only in that row's accumulators; a row that sees no
         // position of the tile adds zero products, so its accumulators are what they were. Every other tile is the one
         // product.
-        let (lbase, first_len, last_low) = warp_rows;
+        let lbase = r(&mut k);
         let (ragged, bad, any, inside, more_rows, short, sel0, sel1) = (
             p(&mut k),
             p(&mut k),
@@ -2742,14 +2835,37 @@ fn paged_flash_split_built(
         let at = rd(&mut k);
         let tq = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
         let tq16 = [r(&mut k), r(&mut k)];
+        // the test reads only what every tile holds (each lane's two rows' lengths and first visible positions, the
+        // warp's rows between them): nothing of it stays live past the tile
         k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
-        k.line(format!("setp.gt.u32 {ragged}, {tmp}, {first_len};"));
-        if let Some(last_low) = last_low {
-            k.line(format!(
-                "setp.lt.or.u32 {ragged}, {ts}, {last_low}, {ragged};"
-            ));
+        k.line(format!("setp.gt.u32 {ragged}, {tmp}, {len0};"));
+        k.line(format!("setp.gt.or.u32 {ragged}, {tmp}, {len1}, {ragged};"));
+        if let Some((low0, low1, _)) = lows {
+            k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low0}, {ragged};"));
+            k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low1}, {ragged};"));
         }
+        k.line(format!(
+            "vote.sync.any.pred {ragged}, {ragged}, 0xffffffff;"
+        ));
         k.line(format!("@!{ragged} bra PV_PLAIN;"));
+        if let Some(fill) = next_scores {
+            scores(&mut k, fill, &[], &s_next)?;
+        }
+        // the cold path's registers: Q fragments it does not read wait in the thread's local memory until it ends, so
+        // the plain tile's register budget is the kernel's (ptxas holds the tile under its 255 registers, no spill)
+        let stashed = afr.len().min(PV_STASHED_FRAGMENTS[usize::from(!half)]);
+        k.line(format!(".local .align 16 .b8 pv_stash[{}];", stashed * 16));
+        let stash = |k: &mut KernelBuilder, load: bool| {
+            for (i, f) in afr.iter().take(stashed).enumerate() {
+                let regs = format!("{{{},{},{},{}}}", f[0], f[1], f[2], f[3]);
+                if load {
+                    k.line(format!("ld.local.v4.b32 {regs}, [pv_stash+{}];", i * 16));
+                } else {
+                    k.line(format!("st.local.v4.b32 [pv_stash+{}], {regs};", i * 16));
+                }
+            }
+        };
+        stash(&mut k, false);
         k.line(format!("setp.ne.u32 {bad}, 0, 0;"));
         for kk in 0..pfr.len() {
             for ndp in 0..columns / 16 {
@@ -2764,7 +2880,14 @@ fn paged_flash_split_built(
             }
         }
         k.line(format!("vote.sync.any.pred {any}, {bad}, 0xffffffff;"));
-        k.line(format!("@!{any} bra PV_PLAIN;"));
+        k.line(format!("@{any} bra PV_ROWS;"));
+        stash(&mut k, true);
+        plain(&mut k)?;
+        k.line("bra PV_DONE;");
+        k.label("PV_ROWS")?;
+        k.line(format!("mov.u32 {lbase}, %laneid;"));
+        k.line(format!("shr.u32 {lbase}, {lbase}, 2;"));
+        k.line(format!("sub.u32 {lbase}, {lr0}, {lbase};"));
         k.line(format!("mov.u32 {pass}, 0;"));
         k.label("PV_ROW")?;
         k.line(format!("add.u32 {pass}, {pass}, {lbase};"));
@@ -2834,8 +2957,12 @@ fn paged_flash_split_built(
             if folded { 8 } else { 16 }
         ));
         k.line(format!("@{more_rows} bra PV_ROW;"));
+        stash(&mut k, true);
         k.line("bra PV_DONE;");
         k.label("PV_PLAIN")?;
+        if let Some(fill) = next_scores {
+            scores(&mut k, fill, &[], &s_next)?;
+        }
         plain(&mut k)?;
         k.label("PV_DONE")?;
     }
@@ -4533,15 +4660,17 @@ mod tests {
     /// kernels its card tests and goldens were measured on. A change to one of those kernels changes a digest and is
     /// measured before the digests move: the per-row value product of a tile holding a value that is not finite beside a
     /// row that leaves it out (2026-12-15, `a_nan_value_a_row_leaves_out_reaches_no_row_that_leaves_it_out`; a tile of
-    /// finite values runs the one product it ran, the goldens unchanged) moved them last.
+    /// finite values runs the one product it ran, the goldens unchanged) moved them, and its test moved into the tile with
+    /// its registers off the plain tile's and the ring's next scores in each road (the same day, the goldens unchanged)
+    /// moved them last.
     #[test]
     fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
         assert_eq!(
             [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
             [
-                "f9474584419bfff7ffea91bcd67b905944678b9df96f0d8b1c97570175f57574",
-                "f9474584419bfff7ffea91bcd67b905944678b9df96f0d8b1c97570175f57574",
-                "0b4ac27bae997411395f2440cebfbe8d40f70c1f3c75e3d2f760adf97e8a40dd",
+                "546fac8cee768cb36c20905a26f67c3a8f9fec0fbe7aa41e7fc7a87d2e4f7622",
+                "546fac8cee768cb36c20905a26f67c3a8f9fec0fbe7aa41e7fc7a87d2e4f7622",
+                "0b161346b55fecb3563180567b41befa0d86f3670e97fe771defab285f4a473c",
             ]
             .map(str::to_owned)
         );
@@ -6631,7 +6760,8 @@ mod flash_order {
                     let most = layout.splits_a_block.unwrap_or(prompt_walk(t, head_dim));
                     let launch =
                         paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, span, most)
-                            .unwrap();
+                            .unwrap()
+                            .over_elements(head_dim, if codes { 1 } else { 2 });
                     // the run's launches of tiles (first tile, tiles, first row, rows): the run, or a tile apiece
                     let (parts, group) = if layout.walk == Walk::Apart {
                         let parts = (first_tile..first_tile + count)
@@ -6673,6 +6803,7 @@ mod flash_order {
                                         m, per_seat, q_heads, head_dim, *span, most,
                                     )
                                     .unwrap()
+                                    .over_elements(head_dim, if codes { 1 } else { 2 })
                                 } else {
                                     launch
                                 };

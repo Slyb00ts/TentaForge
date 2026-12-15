@@ -5979,10 +5979,21 @@ struct RouterParams {
 };
 
 constant uint NAXR_BM = 64;
+
+// A router's four values as one load of its own element alignment (a vector arena's view keeps four bytes): `f32` or a
+// release's `bf16`.
+template <typename W> struct naxr_quad;
+template <> struct naxr_quad<float> {
+    typedef packed_float4 type;
+};
+template <> struct naxr_quad<bfloat> {
+    typedef packed_bfloat4 type;
+};
 constant uint NAXR_BN = 64;
 
-kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
-                                  device const float *router [[buffer(1)]],
+template <typename W>
+kernel void nax_route_logits_t(device const bfloat *input [[buffer(0)]],
+                                  device const W *router [[buffer(1)]],
                                   device const float *shared_gate [[buffer(2)]],
                                   device float *logits [[buffer(3)]],
                                   constant RouterParams &params [[buffer(4)]],
@@ -6036,16 +6047,16 @@ kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
     const int tile_tokens = min(int(NAXR_BM), rows - first_token);
     const bool busy = sm < tile_tokens;
     // thread t stages router row t / 2's 32 values from 32 (t % 2) of each stage
-    device const float *w_row = router + ulong(first_expert + int(thread_index / 2)) * ulong(hidden) + 32 * (thread_index % 2);
+    device const W *w_row = router + ulong(first_expert + int(thread_index / 2)) * ulong(hidden) + 32 * (thread_index % 2);
     threadgroup bfloat *own = staged + (thread_index / 2) * NAXA_LD + 32 * (thread_index % 2);
-    float4 held[8];
+    typename naxr_quad<W>::type held[8];
     _Pragma("clang loop unroll(full)")
     for (int v = 0; v < 8; ++v) {
-        held[v] = *(device const float4 *)(w_row + 4 * v);
+        held[v] = *(device const typename naxr_quad<W>::type *)(w_row + 4 * v);
     }
     _Pragma("clang loop unroll(full)")
     for (int v = 0; v < 8; ++v) {
-        *(threadgroup vec<bfloat, 4> *)(own + 4 * v) = vec<bfloat, 4>(held[v]);
+        *(threadgroup vec<bfloat, 4> *)(own + 4 * v) = vec<bfloat, 4>(float4(held[v]));
     }
 #if MATRIX_HAND_LAYOUT
     const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
@@ -6071,7 +6082,7 @@ kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
         if (more) {
             _Pragma("clang loop unroll(full)")
             for (int v = 0; v < 8; ++v) {
-                held[v] = *(device const float4 *)(w_row + k + 64 + 4 * v);
+                held[v] = *(device const typename naxr_quad<W>::type *)(w_row + k + 64 + 4 * v);
             }
         }
         if (busy) {
@@ -6130,7 +6141,7 @@ kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
             threadgroup bfloat *next = own + ((stage + 1) & 1) * NAXA_TILE;
             _Pragma("clang loop unroll(full)")
             for (int v = 0; v < 8; ++v) {
-                *(threadgroup vec<bfloat, 4> *)(next + 4 * v) = vec<bfloat, 4>(held[v]);
+                *(threadgroup vec<bfloat, 4> *)(next + 4 * v) = vec<bfloat, 4>(float4(held[v]));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6168,6 +6179,18 @@ kernel void nax_route_logits_bf16(device const bfloat *input [[buffer(0)]],
     }
 #endif
 }
+
+// The router read as the release stores it: `f32` rounded to bf16 as it stages, or the release's `bf16` as stored (the
+// same staged values: a release's bf16 widened to `f32` rounds back to itself).
+#define NAX_ROUTE_LOGITS_INSTANCE(NAME, W)                                                                   \
+    template [[host_name(NAME)]] kernel void nax_route_logits_t<W>(                                        \
+        device const bfloat *input [[buffer(0)]], device const W *router [[buffer(1)]],                    \
+        device const float *shared_gate [[buffer(2)]], device float *logits [[buffer(3)]],                 \
+        constant RouterParams &params [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],          \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]], \
+        uint lane [[thread_index_in_simdgroup]]);
+NAX_ROUTE_LOGITS_INSTANCE("nax_route_logits_bf16", float)
+NAX_ROUTE_LOGITS_INSTANCE("nax_route_logits_bf16_bf16r", bfloat)
 
 // **The exact road of the expert prompt tiles** (`--prompt-precision exact`): the same tiles in the same schedule
 // (`naxe_run`), every operand `f32`: the slot's `f32` row, the weight `fma(code, scale, bias)` in `f32`, products on the

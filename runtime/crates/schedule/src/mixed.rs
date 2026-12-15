@@ -102,8 +102,10 @@ pub struct Layer {
 /// the router record its route program reads (ADR-0066 §1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoutedLayer {
-    /// The router's `experts · hidden` `f32` values in the vector arena, expert after expert.
+    /// The router's `experts · hidden` values in the vector arena from this word, expert after expert: `f32`, or a
+    /// release's `BF16` as stored, two a word, where [`Self::router_bf16`] (`tenta_schedule::stream::StreamRouter`).
     pub router: u64,
+    pub router_bf16: bool,
     pub experts: usize,
     pub top_k: usize,
     /// One expert's width (the gate and up planes' rows, the down plane's columns).
@@ -860,6 +862,7 @@ pub fn routed_plan(
             gemma: None,
             routed: Some(RoutedLayer {
                 router,
+                router_bf16: false,
                 experts,
                 top_k,
                 width,

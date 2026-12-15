@@ -93,6 +93,8 @@ pub fn stream_plan(metadata: &ResidentMetadata) -> io::Result<MixedPlan> {
         &[tenta_execution_artifact::StreamForm::LlamaCpp],
         // the mixed engine's affine products read `f32` pairs
         tenta_schedule::stream::StreamAffineHeaders::Widened,
+        // the route programs read an `f32` router
+        tenta_schedule::stream::StreamRouter::Widened,
     )
 }
 

@@ -787,6 +787,12 @@ impl PassAttention<'_> {
                             },
                             most,
                         )
+                        .map(|launch| {
+                            launch.over_elements(
+                                head_dim,
+                                self.place.map_or(2, |place| place.element_bytes),
+                            )
+                        })
                         .ok_or("paged flash split launch")
                     };
                     // a part of a seat past the ring: every head's records of the part's splits into the

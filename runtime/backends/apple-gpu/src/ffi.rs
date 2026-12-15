@@ -1379,6 +1379,17 @@ mod metal {
     }
 
     impl MtlBatch {
+        /// **A buffer barrier alone**: every dispatch encoded after it starts only once every earlier one has finished
+        /// and its writes are visible (what [`Self::encode`] with `barrier` puts before its dispatch).
+        pub(crate) fn barrier(&mut self) {
+            if self.concurrent {
+                // SAFETY: `memoryBarrierWithScope:` takes one `NSUInteger`, MTLBarrierScopeBuffers (1).
+                unsafe {
+                    send::<_, ()>(self.encoder.raw(), c"memoryBarrierWithScope:", (1_usize,));
+                }
+            }
+        }
+
         /// Encodes one dispatch. With `barrier` it starts only once every earlier dispatch has
         /// finished and its writes are visible; without, it may run beside the dispatches encoded
         /// since the last barrier, and must read and write nothing they write.

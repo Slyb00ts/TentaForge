@@ -19,7 +19,7 @@ use tenta_backend_nvidia::{
         paged_flash_split::{
             paged_flash_combine_f32, paged_flash_combine_windowed_f32,
             paged_flash_prompt_split_e4m3, paged_flash_prompt_split_f16,
-            paged_flash_prompt_split_windowed_f16,
+            paged_flash_prompt_split_windowed_f16, paged_flash_prompt_split_windowed_fp8,
         },
     },
     kernel::Target,
@@ -68,6 +68,8 @@ fn main() {
         for d in [64_u32, 80, 96, 112, 128, 144, 160, 192, 224, 256, 512] {
             kernels.push(paged_flash_prompt_split_f16(target, d, accumulate));
             kernels.push(paged_flash_prompt_split_windowed_f16(target, d, accumulate));
+            // the plain E4M3 pool's windowed tile (sm_121a, `f32` accumulators; refused elsewhere)
+            kernels.push(paged_flash_prompt_split_windowed_fp8(target, d));
             kernels.push(paged_flash_decode_split_f16(target, d, accumulate));
             kernels.push(paged_flash_decode_split_windowed_f16(target, d, accumulate));
             kernels.push(paged_flash_combine_f32(target, d, accumulate));

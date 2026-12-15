@@ -740,6 +740,9 @@ fn assert_holds(arena: &[u8], program: &StreamProgramPlan, reference: &[StreamLa
                     .flat_map(|value| value.to_le_bytes())
                     .collect(),
             ),
+            StreamLanded::Kept { offset, bytes } => {
+                (program.vectors_at() + offset * 4, bytes.clone())
+            }
         };
         let at = usize::try_from(at).expect("small");
         assert_eq!(&arena[at..at + bytes.len()], &bytes[..], "at {at}");

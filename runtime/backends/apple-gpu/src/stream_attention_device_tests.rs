@@ -120,7 +120,8 @@ struct IndexAnswer {
 }
 
 /// One pass of the indexer over `runs` (`projected` their rows of the index product, in pass order): the prep, the
-/// rings, and with `select` the scores and the selection.
+/// rings (by the prep itself where every run is one row, `StreamRows::rings_in_prep`, as the engine runs them), and with
+/// `select` the scores and the selection.
 fn index_pass(
     opened: &Opened,
     kernels: &StreamKernels,
@@ -158,24 +159,27 @@ fn index_pass(
                 &projected_buffer,
                 &turns,
                 [&query_gain, &key_gain],
-                &state.ring,
+                &mut state.ring,
                 &state.table,
                 &mut queries,
                 &mut state.lane,
             )
             .expect("a prep")])
         .expect("ran");
-    device
-        .run(&[kernels
-            .qsa_ring(
-                shape,
-                &rows,
-                &rows_buffer,
-                &projected_buffer,
-                &mut state.ring,
-            )
-            .expect("the rings")])
-        .expect("ran");
+    // as the engine runs it: a pass of one-row runs has its rings written by the prep
+    if !rows.rings_in_prep() {
+        device
+            .run(&[kernels
+                .qsa_ring(
+                    shape,
+                    &rows,
+                    &rows_buffer,
+                    &projected_buffer,
+                    &mut state.ring,
+                )
+                .expect("the rings")])
+            .expect("ran");
+    }
     let query_answer = floats(&queries, query_values);
     if !select {
         return IndexAnswer {
@@ -460,6 +464,145 @@ fn the_scores_are_the_same_bits_a_row_or_eight_a_threadgroup() {
     }
 }
 
+/// **A pass left unscored where no row selects keeps every mask** (the engine's own rule: the several-seat road's
+/// `crate::hybrid::stream::index_scored_pass` over each run's `index_scored_rows`): passes of one row at 2,049 to 2,052, two seats side by side across 2,050 and 2,051, and runs of
+/// several rows ending at 2,050 and at 2,051. Each pass's scores are launched only where the rule says (else the score rows
+/// hold a poison of NaN), then selected; every mask is the one a pass with its scores always launched writes, and every
+/// row's mask is the same alone and in any pass (a row's queries are a function of its seat and position). The rule
+/// leaves the scores out exactly of the passes whose rows all stand at or before `qsa::DENSE_LAST_POSITION`.
+///
+/// **Mutations.** Let the rule read the run's first row instead of its last: the run from 2,040 to 2,051, whose last row
+/// selects, is left unscored, and this fails. Let the pass's predicate ask every run (`all`) instead of any: the pass of
+/// seats at 2,050 and 2,051 is left unscored, and this fails.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn a_pass_left_unscored_where_no_row_selects_keeps_every_mask() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let kernels = compile(&opened);
+    let mut numbers = Numbers(0x5eed_0412);
+    let last = 2_052_usize;
+    let per_seat = (last + 1).div_ceil(POOL);
+    let pool_blocks = 2 * per_seat;
+    let seat_tables = [0_usize, per_seat];
+    let table: Vec<u32> = (0..pool_blocks)
+        .map(|i| (i * 7 % pool_blocks) as u32)
+        .collect();
+    let lane_halves: Vec<u16> = (0..pool_blocks * QSA_LANE_BLOCK_BYTES / 2)
+        .map(|_| half_of(((numbers.next() % 1025) as f32 - 512.0) / 256.0))
+        .collect();
+    let lane = upload(
+        device,
+        &lane_halves
+            .iter()
+            .flat_map(|half| half.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    let table_buffer = upload(device, &word_bytes(&table));
+    let score_stride = qsa::visible_blocks(last).next_multiple_of(32);
+    let mask_stride = qsa::mask_words(qsa::attended_blocks(last));
+    let shape = QsaShape::new(
+        QSA_PROJECTED,
+        fixture().epsilon,
+        QSA_RING_VALUES,
+        score_stride,
+        mask_stride,
+    )
+    .expect("strides");
+    let row_values = qsa::INDEX_HEADS * qsa::INDEX_WIDTH;
+    let query_of = |seat: usize, position: usize| -> Vec<f32> {
+        Numbers(0x5eed_0413 ^ ((seat as u64) << 32) ^ position as u64).values(row_values, 1.0)
+    };
+    let passes: [&[(usize, usize, usize)]; 9] = [
+        &[(0, 2_049, 1)],
+        &[(0, 2_050, 1)],
+        &[(1, 2_051, 1)],
+        &[(1, 2_052, 1)],
+        &[(0, 2_050, 1), (1, 2_051, 1)],
+        &[(0, 2_049, 2), (1, 2_048, 3)],
+        &[(0, 2_040, 11)],
+        &[(0, 2_040, 12)],
+        &[(1, 2_051, 2), (0, 2_049, 1)],
+    ];
+    let mut seen: std::collections::HashMap<(usize, usize), Vec<u32>> =
+        std::collections::HashMap::new();
+    for pass in passes {
+        let runs: Vec<StreamSeatRun> = pass
+            .iter()
+            .map(|&(seat, first, rows)| run(first, rows, seat as u32, seat_tables[seat] as u32))
+            .collect();
+        let rows = StreamRows::new(&runs).expect("a pass");
+        let count = rows.rows();
+        let rows_buffer = upload(device, &rows.bytes());
+        let queries: Vec<f32> = pass
+            .iter()
+            .flat_map(|&(seat, first, length)| {
+                (first..first + length).flat_map(move |position| query_of(seat, position))
+            })
+            .collect();
+        let query_buffer = upload(device, &bytes(&queries));
+        // the several-seat road's own predicate over the pass's runs
+        let scored = crate::hybrid::stream::index_scored_pass(
+            pass.iter().map(|&(_, first, length)| (first, length)),
+        );
+        let selects = pass
+            .iter()
+            .any(|&(_, first, length)| (first..first + length).any(qsa::selects));
+        assert_eq!(scored, selects, "{pass:?}: the rule against the rows");
+        let masked = |launch: bool| -> Vec<u32> {
+            let mut scores = upload(device, &vec![0xff_u8; count * score_stride * 4]);
+            if launch {
+                device
+                    .run(&[kernels
+                        .qsa_scores(
+                            shape,
+                            &rows,
+                            &rows_buffer,
+                            &query_buffer,
+                            &lane,
+                            &table_buffer,
+                            &mut scores,
+                        )
+                        .expect("the scores")])
+                    .expect("ran");
+            }
+            let mut mask = zeroed(device, count * mask_stride * 4);
+            device
+                .run(&[kernels
+                    .qsa_select(shape, &rows, &rows_buffer, &scores, &mut mask)
+                    .expect("a selection")])
+                .expect("ran");
+            words(&mask, count * mask_stride)
+        };
+        let (ruled, always) = (masked(scored), masked(true));
+        let mut row = 0;
+        for &(seat, first, length) in pass {
+            for position in first..first + length {
+                let used = qsa::mask_words(qsa::attended_blocks(position));
+                let mask = ruled[row * mask_stride..row * mask_stride + used].to_vec();
+                assert_eq!(
+                    mask,
+                    always[row * mask_stride..row * mask_stride + used],
+                    "{pass:?}: seat {seat}'s row at {position} against its scores always launched"
+                );
+                if let Some(before) = seen.get(&(seat, position)) {
+                    assert_eq!(
+                        &mask, before,
+                        "{pass:?}: seat {seat}'s row at {position} alone and in a pass"
+                    );
+                }
+                seen.insert((seat, position), mask);
+                row += 1;
+            }
+        }
+    }
+    assert!(!crate::hybrid::stream::index_scored_rows(2_040, 11));
+    assert!(crate::hybrid::stream::index_scored_rows(2_040, 12));
+}
+
 /// **Two seats in one batch**: every block key within half precision of the shared host reference and every query
 /// within a bound of it; every score the shared definition's bits over the device's own queries and keys, every mask the
 /// shared rule's; and every row stepped alone (a pass of one row, its block's earlier keys read from the ring) answers
@@ -665,14 +808,18 @@ fn half_of(value: f32) -> u16 {
     sign | ((exponent as u16) << 10) | (mantissa >> 13) as u16
 }
 
-/// `stream_masked_attention_f16` then `stream_masked_combine_f32` over `rows`, into `output`.
+/// `stream_masked_attention_f16` then `stream_masked_combine_f32` over `rows`, into `output`; each output gated by
+/// `gate`'s values where the shape is gated (`MaskedAttentionShape::gated`), the query bound in its place otherwise.
 fn masked_attention(
     device: &MetalDevice,
     stream_kernels: &StreamKernels,
     (shape, passed, rows_buffer): (MaskedAttentionShape, &StreamRows, &MetalBuffer),
     (query, cache, table, mask): (&MetalBuffer, [&MetalBuffer; 2], &MetalBuffer, &MetalBuffer),
     output: &mut MetalBuffer,
+    gate: Option<MetalView<'_>>,
 ) {
+    let gate =
+        gate.unwrap_or_else(|| MetalView::new(query, 0, query.byte_len()).expect("the query"));
     let mut partials = zeroed(device, shape.partial_bytes(passed.rows()).max(4));
     device
         .run(&[stream_kernels
@@ -685,19 +832,28 @@ fn masked_attention(
                 table,
                 mask,
                 (&mut *output, &mut partials),
+                gate,
             )
             .expect("an attention")])
         .expect("ran");
     device
         .run(&[stream_kernels
-            .masked_combine(shape, passed, rows_buffer, &partials, output)
+            .masked_combine(shape, passed, rows_buffer, &partials, output, gate)
             .expect("a combine")])
         .expect("ran");
 }
 
 /// **The attention over a row's selected blocks** (then the kernel set's `sigmoid_gate_f32`) against the oracle's
 /// `attend` over the positions of the same blocks, for rows of two seats under random masks and one every-ones mask
-/// (the dense attention); and every row alone its bits in the batch.
+/// (the dense attention), and a row at position zero; and every row alone its bits in the batch. The same attention
+/// gated inside its writes (`MaskedAttentionShape::gated`: the second seat's rows written by the attention in one split,
+/// the first seat's by the combine of eight) answers the gate launch's bits in every pass, its gates read as the engine
+/// lays them out (each head's gate beside its query, at twice the head width, from the plane's second half-row), NaN
+/// gates among them. The walk of every attended block with its mask unread (`MaskedAttentionShape::every_block`, the
+/// pass none of whose rows selects) answers the walk under a mask of every block a row attends; and on passes at
+/// position zero, at 2,050 and across 2,050/2,051 the engine's rule (`index_scored_pass`, the mask the selection
+/// writes) answers the masked walk. Mutations: let `masked_gated` add where it multiplies, let `every_block` skip the
+/// row's open block, or let the rule leave every pass unselected, and this fails.
 #[test]
 #[ignore = "runs on the Metal device"]
 fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
@@ -754,11 +910,31 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
     let shape =
         MaskedAttentionShape::new(heads, config.kv_heads, width, mask_stride).expect("a shape");
     // ten rows of each seat at its end, the first under an every-ones mask
-    let rows: Vec<(usize, usize)> = (0..2)
+    // and a last row, the second seat's first position, run alone
+    let mut rows: Vec<(usize, usize)> = (0..2)
         .flat_map(|seat| (lengths[seat] - 10..lengths[seat]).map(move |position| (seat, position)))
         .collect();
+    let batch_rows = rows.len();
+    rows.push((1, 0));
     let queries = numbers.values(rows.len() * row_values, 1.0);
-    let gates = numbers.values(rows.len() * row_values, 3.0);
+    // the gates as the engine lays them out: each head's query and gate side by side, the gate the second half
+    let plane_values = 2 * row_values;
+    let plane = numbers.values(rows.len() * plane_values, 3.0);
+    let gate_at = |row: usize, value: usize| {
+        row * plane_values + (value / width) * 2 * width + width + value % width
+    };
+    let gates: Vec<f32> = (0..rows.len() * row_values)
+        .map(|index| plane[gate_at(index / row_values, index % row_values)])
+        .collect();
+    let mut salted = plane.clone();
+    for (row, value) in [
+        (0, 0),
+        (3, width + 5),
+        (12, row_values - 1),
+        (batch_rows, 7),
+    ] {
+        salted[gate_at(row, value)] = f32::NAN;
+    }
     let mut masks = vec![0_u32; rows.len() * mask_stride];
     for (row, &(_, position)) in rows.iter().enumerate() {
         let attended = qsa::attended_blocks(position);
@@ -769,47 +945,148 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
             }
         }
     }
-    let attend = |runs: &[StreamSeatRun], span: std::ops::Range<usize>| -> Vec<f32> {
-        let passed = StreamRows::new(runs).expect("a pass");
-        let count = span.len();
-        let rows_buffer = upload(device, &passed.bytes());
-        let query = upload(
-            device,
-            &bytes(&queries[span.start * row_values..span.end * row_values]),
-        );
-        let gate = upload(
-            device,
-            &bytes(&gates[span.start * row_values..span.end * row_values]),
-        );
-        let mask = upload(
-            device,
-            &word_bytes(&masks[span.start * mask_stride..span.end * mask_stride]),
-        );
-        let mut output = zeroed(device, count * row_values * 4);
-        masked_attention(
-            device,
-            &stream_kernels,
-            (shape, &passed, &rows_buffer),
-            (&query, [&keys, &values], &table_buffer, &mask),
-            &mut output,
-        );
-        let gate_shape =
-            GateShape::new(count as u32, row_values as u32, row_values as u32).expect("a gate");
-        device
-            .run(&[opened
-                .kernels
-                .sigmoid_gate_f32(gate_shape, &gate, &mut output)
-                .expect("a gate")])
-            .expect("ran");
-        floats(&output, count * row_values)
-    };
-    let batch = attend(
-        &[
-            run(lengths[0] - 10, 10, 0, tables[0] as u32),
-            run(lengths[1] - 10, 10, 1, tables[1] as u32),
-        ],
-        0..rows.len(),
+    let attend =
+        |runs: &[StreamSeatRun], span: std::ops::Range<usize>, plane: &[f32]| -> Vec<f32> {
+            let passed = StreamRows::new(runs).expect("a pass");
+            let count = span.len();
+            let rows_buffer = upload(device, &passed.bytes());
+            let query = upload(
+                device,
+                &bytes(&queries[span.start * row_values..span.end * row_values]),
+            );
+            let gate = upload(
+                device,
+                &bytes(&plane[span.start * plane_values..span.end * plane_values]),
+            );
+            let gated_shape = shape.gated(2 * width).expect("a gated shape");
+            let gate_view =
+                MetalView::new(&gate, width * 4, gated_shape.gate_bytes(count)).expect("the gates");
+            let mask = upload(
+                device,
+                &word_bytes(&masks[span.start * mask_stride..span.end * mask_stride]),
+            );
+            let mut output = zeroed(device, count * row_values * 4);
+            masked_attention(
+                device,
+                &stream_kernels,
+                (shape, &passed, &rows_buffer),
+                (&query, [&keys, &values], &table_buffer, &mask),
+                &mut output,
+                None,
+            );
+            let mut gated = zeroed(device, count * row_values * 4);
+            masked_attention(
+                device,
+                &stream_kernels,
+                (gated_shape, &passed, &rows_buffer),
+                (&query, [&keys, &values], &table_buffer, &mask),
+                &mut gated,
+                Some(gate_view),
+            );
+            let gate_shape =
+                GateShape::new((count * heads) as u32, width as u32, (2 * width) as u32)
+                    .expect("a gate");
+            device
+                .run(&[opened
+                    .kernels
+                    .sigmoid_gate_f32(gate_shape, gate_view, &mut output)
+                    .expect("a gate")])
+                .expect("ran");
+            let output = floats(&output, count * row_values);
+            assert_eq!(
+                bits(&floats(&gated, count * row_values)),
+                bits(&output),
+                "the attention gated inside its writes over rows {span:?}"
+            );
+            output
+        };
+    let both = [
+        run(lengths[0] - 10, 10, 0, tables[0] as u32),
+        run(lengths[1] - 10, 10, 1, tables[1] as u32),
+    ];
+    let zero = [run(0, 1, 1, tables[1] as u32)];
+    let batch = [
+        attend(&both, 0..batch_rows, &plane),
+        attend(&zero, batch_rows..rows.len(), &plane),
+    ]
+    .concat();
+    // NaN gates: the gated writes answer the gate launch's bits there too
+    attend(&both, 0..batch_rows, &salted);
+    attend(&zero, batch_rows..rows.len(), &salted);
+    // the walk of every attended block with its mask unread (`every_block`, a mask of zeros bound) is the walk under a
+    // mask of every block a row attends (what the selection writes a row that selects nothing), bit for bit, in eight
+    // splits and in one
+    let query = upload(device, &bytes(&queries[..batch_rows * row_values]));
+    let mut every = vec![0_u32; batch_rows * mask_stride];
+    for (row, &(_, position)) in rows[..batch_rows].iter().enumerate() {
+        for block in 0..qsa::attended_blocks(position) {
+            every[row * mask_stride + block / 32] |= 1 << (block % 32);
+        }
+    }
+    let walk =
+        |runs: &[StreamSeatRun], query: &MetalBuffer, shape: MaskedAttentionShape, mask: &[u32]| {
+            let passed = StreamRows::new(runs).expect("a pass");
+            let rows_buffer = upload(device, &passed.bytes());
+            let mask = upload(device, &word_bytes(mask));
+            let mut output = zeroed(device, passed.rows() * row_values * 4);
+            masked_attention(
+                device,
+                &stream_kernels,
+                (shape, &passed, &rows_buffer),
+                (query, [&keys, &values], &table_buffer, &mask),
+                &mut output,
+                None,
+            );
+            bits(&floats(&output, passed.rows() * row_values))
+        };
+    assert_eq!(
+        walk(
+            &both,
+            &query,
+            shape.every_block(),
+            &vec![0_u32; batch_rows * mask_stride]
+        ),
+        walk(&both, &query, shape, &every),
+        "every attended block, its mask unread"
     );
+    // the engine's rule on passes at position zero, at 2,050 and across 2,050/2,051: a pass that selects reads the
+    // masks the selection writes (every block a row attends where it selects nothing, a part of them past 2,050), one
+    // that does not walks every block with its mask unread; either answers the masked walk
+    for (seat, first, count, selects) in [
+        (1_usize, 0_usize, 1_usize, false),
+        (0, 2_050, 1, false),
+        (0, 2_049, 3, true),
+    ] {
+        let runs = [run(first, count, seat as u32, tables[seat] as u32)];
+        assert_eq!(
+            crate::hybrid::stream::index_scored_pass([(first, count)]),
+            selects,
+            "the rule over {count} rows from {first}"
+        );
+        let query = upload(device, &bytes(&numbers.values(count * row_values, 1.0)));
+        let mut written = vec![0_u32; count * mask_stride];
+        for row in 0..count {
+            let position = first + row;
+            let attended = qsa::attended_blocks(position);
+            for block in 0..attended {
+                let set =
+                    !qsa::selects(position) || block + 1 == attended || numbers.next() & 1 == 1;
+                if set {
+                    written[row * mask_stride + block / 32] |= 1 << (block % 32);
+                }
+            }
+        }
+        let (served, bound) = if selects {
+            (shape, written.clone())
+        } else {
+            (shape.every_block(), vec![0_u32; count * mask_stride])
+        };
+        assert_eq!(
+            walk(&runs, &query, served, &bound),
+            walk(&runs, &query, shape, &written),
+            "{count} rows from {first} under the engine's rule"
+        );
+    }
     for (row, &(seat, position)) in rows.iter().enumerate() {
         let mask = &masks[row * mask_stride..(row + 1) * mask_stride];
         let selected: Vec<usize> = (0..=position)
@@ -832,6 +1109,7 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
         let alone = attend(
             &[run(position, 1, seat as u32, tables[seat] as u32)],
             row..row + 1,
+            &plane,
         );
         assert_eq!(
             bits(&alone),
@@ -1042,6 +1320,7 @@ fn selected_prompt_attention_case(
             (shape, &passed, &rows_buffer),
             (&query, [&keys, &values], &table_buffer, &mask),
             &mut output,
+            None,
         );
         gated(&mut output, 0..prompt)
     };
@@ -1445,6 +1724,7 @@ fn the_masked_attention_rate_after_32k() {
                         &table_buffer,
                         &mask_buffer,
                         (output, part),
+                        &query,
                     )
                     .expect("an attention")
             })
@@ -1467,7 +1747,7 @@ fn the_masked_attention_rate_after_32k() {
             .zip(partials.iter())
             .map(|(output, part)| {
                 stream_kernels
-                    .masked_combine(shape, &passed, &rows_buffer, part, output)
+                    .masked_combine(shape, &passed, &rows_buffer, part, output, &query)
                     .expect("a combine")
             })
             .collect();

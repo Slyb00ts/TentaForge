@@ -350,6 +350,9 @@ pub(crate) struct RoutedShape {
     experts: u32,
     top_k: u32,
     width: u32,
+    /// The router is the release's `bf16` as stored, two values a word ([`tenta_schedule::mixed::RoutedLayer::router_bf16`]),
+    /// read widened exactly; `f32` otherwise.
+    router_bf16: bool,
 }
 
 impl RoutedShape {
@@ -397,7 +400,22 @@ impl RoutedShape {
             experts: narrow(k, experts, "experts")?,
             top_k: narrow(k, top_k, "top k")?,
             width: narrow(k, width, "width")?,
+            router_bf16: false,
         })
+    }
+
+    /// The same block, its router `bf16` as the release stores it where `bf16` (else `f32`).
+    #[must_use]
+    pub(crate) const fn with_router_bf16(self, bf16: bool) -> Self {
+        Self {
+            router_bf16: bf16,
+            ..self
+        }
+    }
+
+    /// Whether the router is read as `bf16` ([`Self::with_router_bf16`]).
+    pub(crate) const fn router_bf16(self) -> bool {
+        self.router_bf16
     }
 
     pub(crate) const fn rows(self) -> usize {
@@ -459,9 +477,9 @@ impl RoutedShape {
         ]
     }
 
-    /// Bytes of the router (`experts · hidden` values).
+    /// Bytes of the router (`experts · hidden` values, two bytes a value where [`Self::router_bf16`], else four).
     pub(crate) const fn router_bytes(self) -> usize {
-        self.experts() * self.hidden() * 4
+        self.experts() * self.hidden() * if self.router_bf16 { 2 } else { 4 }
     }
 
     /// Bytes of a slot-wide word list (ids, weights, the order and each slot's position).

@@ -7,7 +7,7 @@
 //              recipes, or its place in the vector arena as the value a kernel reads, a merged pair cut into the planes
 //              the mixed layer names and a split pair joined where the engine reads one plane, and the stream's gated
 //              residual reads, the shared expert and the n-gram layer beside them.
-// Example: let plan = stream_plan(&metadata, &recipes, kernel_block_bytes, &[StreamForm::LlamaCpp], StreamAffineHeaders::Widened)?;
+// Example: let plan = stream_plan(&metadata, &recipes, kernel_block_bytes, &[StreamForm::LlamaCpp], StreamAffineHeaders::Widened, StreamRouter::Widened)?;
 // =============================================================================
 
 //! **The file's bytes arrive as the metadata places them** (row-major, as stored) and an engine whose products read
@@ -55,6 +55,10 @@ fn invalid(message: String) -> io::Error {
 pub enum StreamTarget {
     /// The weights arena, at the record's `destination_offset`, in its layout.
     Arena,
+    /// **The vector arena from word `offset` (an index of 4-byte values), the source's bytes as stored**: a release's
+    /// `BF16` router under [`StreamRouter::AsStored`], two values a word (the first in the low half), the last word's
+    /// high half zero where the values are odd.
+    Kept { offset: u64 },
     /// The vector arena, as `f32` values from `offset` (an index of values): the source's rows of `width` values in
     /// `encoding`, each value as `read` turns it into what a kernel reads.
     Vector {
@@ -73,6 +77,17 @@ pub enum StreamAffineHeaders {
     /// Each pair in the release's own width (the native-format rule): a `BF16` or `F16` release's pairs as stored,
     /// an `F32` release's as `f32`; at a group of 128 every pair `f32` (a half header there would take the `f32` one's
     /// eight bytes once its codes are aligned).
+    AsStored,
+}
+
+/// **The width a release's router lands in**: the engine's, as its route kernels read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamRouter {
+    /// Every value widened to `f32` exactly (the vector arena's default).
+    Widened,
+    /// A `BF16` router as stored (the native-format rule, [`StreamTarget::Kept`]; its layer's
+    /// [`RoutedLayer::router_bf16`]), every other router widened: the kernels widen each value exactly, so the logits
+    /// keep their bits and the router's bytes halve.
     AsStored,
 }
 
@@ -191,8 +206,11 @@ struct Placer<'a> {
     recipes: &'a [ResidentFormatRecipe],
     kernel_stride: fn(Kind) -> usize,
     headers: StreamAffineHeaders,
+    router: StreamRouter,
     arena: u64,
     vectors: u64,
+    /// The values [`stream_vector_values`] counts that a router kept as stored does not take a word of.
+    kept: u64,
     destinations: Vec<StreamDestination>,
 }
 
@@ -253,6 +271,38 @@ impl<'a> Placer<'a> {
             encoding: affine.parameter,
             resident: None,
         })
+    }
+
+    /// **A router's place**: under [`StreamRouter::AsStored`] a `BF16` router as stored, its values two a word of the
+    /// vector arena (`true`), else [`Self::vector`]'s (`false`).
+    fn router(&mut self, tensor: &StreamTensor) -> io::Result<(u64, bool)> {
+        let resolved = self.resolve(tensor)?;
+        let kept = self.router == StreamRouter::AsStored
+            && resolved.affine.is_none()
+            && resolved.source.source_encoding == STREAM_GGUF_BF16
+            && tensor.convention.read_under(self.form) == StreamVectorRead::AsStored;
+        if !kept {
+            return Ok((self.vector(tensor)?, false));
+        }
+        let values = tensor.values();
+        if resolved.source.source_byte_length != 2 * values {
+            return Err(invalid(format!(
+                "{}: {} bytes are not {values} BF16 values",
+                tensor.name, resolved.source.source_byte_length
+            )));
+        }
+        let words = values.div_ceil(2);
+        let offset = self.vectors;
+        self.vectors += words;
+        self.kept += values - words;
+        self.destinations.push(StreamDestination {
+            source: resolved.index,
+            bytes: (0, resolved.source.source_byte_length),
+            parameters: None,
+            target: StreamTarget::Kept { offset },
+            record: resolved.source.clone(),
+        });
+        Ok((offset, true))
     }
 
     /// A vector's place: its values in the vector arena, as a kernel reads them.
@@ -554,7 +604,9 @@ impl<'a> Placer<'a> {
 /// its mixer's vectors (a GDN layer's convolution, `A`, time-step bias and norm; a QSA layer's query and key norms and
 /// its indexer's two), its router and shared gate, then the n-gram layer's convolution and three norms and the final
 /// mixer's norm — the vectors [`stream_plan`] places, in its order. A cut is sized by it before any file is read, and
-/// [`stream_plan`] refuses a plan whose arena it does not describe.
+/// [`stream_plan`] refuses a plan whose arena it does not describe. A router kept as stored ([`StreamRouter::AsStored`])
+/// takes half its values' words of it, so this is the arena's size under [`StreamRouter::Widened`] and its bound
+/// otherwise.
 #[must_use]
 pub fn stream_vector_values(tensors: &StreamTensors) -> u64 {
     let layers: u64 = tensors
@@ -599,7 +651,7 @@ fn in_prediction_block(name: &str, layers: usize) -> bool {
 /// **The mixed plan of a routed-stream member kept as stored**: the shared tensor list, in the form the stream block
 /// records (llama.cpp's where the metadata carries no block), placed by the engine's `recipes` (one a source encoding,
 /// or an MLX affine setting, the engine keeps a matrix in) at its `kernel_stride`, an MLX affine plane's pairs in
-/// `headers`' width.
+/// `headers`' width and a router in `router`'s.
 ///
 /// # Errors
 ///
@@ -613,6 +665,7 @@ pub fn stream_plan(
     kernel_stride: fn(Kind) -> usize,
     reads: &[StreamForm],
     headers: StreamAffineHeaders,
+    router: StreamRouter,
 ) -> io::Result<MixedPlan> {
     if metadata.schedule_class != STREAM_SCHEDULE_CLASS {
         return Err(invalid(format!(
@@ -645,8 +698,10 @@ pub fn stream_plan(
         recipes,
         kernel_stride,
         headers,
+        router,
         arena: 0,
         vectors: 0,
+        kept: 0,
         destinations: Vec::new(),
     };
     let mut layers = Vec::with_capacity(f.layers);
@@ -711,7 +766,7 @@ pub fn stream_plan(
         }
         let ffn = placer.read(&named.ffn)?;
         let r = &named.routed;
-        let router = placer.vector(&r.router)?;
+        let (router, router_bf16) = placer.router(&r.router)?;
         let shared_gate = placer.vector(&r.shared_gate)?;
         let (gate, up) = match &r.gate_up {
             StreamGateUp::Split { gate, up } => {
@@ -736,6 +791,7 @@ pub fn stream_plan(
         layer.ffn_down = down;
         layer.routed = Some(RoutedLayer {
             router,
+            router_bf16,
             experts: usize::try_from(f.experts)
                 .map_err(|_| invalid("experts past a usize".to_owned()))?,
             top_k: usize::try_from(f.top_k)
@@ -810,10 +866,11 @@ pub fn stream_plan(
             length: source.destination_length,
         })
         .collect();
-    if placer.vectors != stream_vector_values(&tensors) {
+    if placer.vectors + placer.kept != stream_vector_values(&tensors) {
         return Err(invalid(format!(
-            "the plan's vector arena holds {} values and the tensor list's {}",
+            "the plan's vector arena holds {} values ({} more kept two a word) and the tensor list's {}",
             placer.vectors,
+            placer.kept,
             stream_vector_values(&tensors)
         )));
     }
@@ -855,8 +912,19 @@ pub fn stream_plan(
 /// What one landed destination answers: its bytes re-laid for the weights arena, or its values for the vector arena.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamLanded {
-    Arena { offset: u64, bytes: Vec<u8> },
-    Vector { offset: u64, values: Vec<f32> },
+    Arena {
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    Vector {
+        offset: u64,
+        values: Vec<f32>,
+    },
+    /// [`StreamTarget::Kept`]'s bytes, whole words, written at word `offset` of the vector arena as they are.
+    Kept {
+        offset: u64,
+        bytes: Vec<u8>,
+    },
 }
 
 /// One part a write may cover: its first byte and length in the host's arena, its destination (`None` for a source set
@@ -1046,6 +1114,11 @@ fn relay(destination: &StreamDestination, parts: &[Vec<u8>]) -> io::Result<Strea
             .ok_or_else(|| invalid(format!("{} landed without its parts", record.name)))
     };
     match destination.target {
+        StreamTarget::Kept { offset } => {
+            let mut bytes = part(0)?.to_vec();
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            Ok(StreamLanded::Kept { offset, bytes })
+        }
         StreamTarget::Arena => {
             let length = usize::try_from(record.destination_length)
                 .map_err(|_| invalid("a destination past a usize".to_owned()))?;
@@ -1182,7 +1255,29 @@ mod tests {
                 assert_eq!(offset, 7);
                 values
             }
-            StreamLanded::Arena { .. } => panic!("a vector"),
+            other => panic!("a vector, not {other:?}"),
+        }
+    }
+
+    /// **A router kept as stored lands its own bytes in whole words** (`StreamTarget::Kept`): three `BF16` values as
+    /// stored, the last word's high half zero.
+    #[test]
+    fn a_kept_router_lands_its_own_bytes_in_whole_words() {
+        let destination = StreamDestination {
+            source: 0,
+            bytes: (0, 6),
+            parameters: None,
+            target: StreamTarget::Kept { offset: 9 },
+            record: record("blk.0.ffn_gate_inp.weight", STREAM_GGUF_BF16),
+        };
+        let stored = vec![0x80_u8, 0x3f, 0x00, 0xc0, 0x49, 0x40];
+        match relay(&destination, std::slice::from_ref(&stored)).expect("relaid") {
+            StreamLanded::Kept { offset, bytes } => {
+                assert_eq!(offset, 9);
+                assert_eq!(&bytes[..6], &stored[..]);
+                assert_eq!(&bytes[6..], &[0, 0]);
+            }
+            other => panic!("kept bytes, not {other:?}"),
         }
     }
 

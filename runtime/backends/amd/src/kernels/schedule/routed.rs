@@ -920,6 +920,7 @@ mod tests {
         };
         let layer = RoutedLayer {
             router: 0,
+            router_bf16: false,
             experts: 64,
             top_k: 8,
             width: 1_024,

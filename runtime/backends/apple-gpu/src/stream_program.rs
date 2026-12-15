@@ -254,6 +254,8 @@ pub(crate) fn stream_program_plan(metadata: &ResidentMetadata) -> AppleResult<St
         // the native-format rule: an MLX affine plane keeps its pairs in the release's own width, each kernel widening
         // them exactly as it reads them
         tenta_schedule::stream::StreamAffineHeaders::AsStored,
+        // the native-format rule again: a release's bf16 router stays bf16, the route kernels widening it as they read it
+        tenta_schedule::stream::StreamRouter::AsStored,
     )
     .map_err(|error| refused(error.to_string()))?;
     let parts = plan
@@ -532,6 +534,18 @@ impl<A: ArenaBuffer> StreamWeights<A> {
                         .iter()
                         .flat_map(|value| value.to_le_bytes())
                         .collect();
+                    (self.vectors_at + offset * 4, bytes)
+                }
+                StreamLanded::Kept { offset, bytes } => {
+                    if offset
+                        .checked_add((bytes.len() as u64).div_ceil(4))
+                        .is_none_or(|end| end > self.vector_values)
+                    {
+                        return Err(refused(format!(
+                            "a router kept as stored at word {offset} lies past the program's {} words",
+                            self.vector_values
+                        )));
+                    }
                     (self.vectors_at + offset * 4, bytes)
                 }
             };

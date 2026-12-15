@@ -74,8 +74,12 @@ pub(crate) struct StreamKernels {
     mix_read_bf16: MetalPipeline,
     mix_read_f16: MetalPipeline,
     route_logits: MetalPipeline,
+    /// [`Self::route_logits`] over a router the release stores as `bf16`.
+    route_logits_bf16r: MetalPipeline,
     /// A prompt chunk's router logits on the matrix units (the delta rule).
     route_logits_prompt: MetalPipeline,
+    /// The prompt's router logits over a router the release stores as `bf16`.
+    route_logits_prompt_bf16r: MetalPipeline,
     route: MetalPipeline,
     order: MetalPipeline,
     /// Each block's expert counts for a slot order of several blocks.
@@ -135,6 +139,8 @@ pub(crate) struct StreamKernels {
     /// shared down products with the combine; the last two one a pair of [`LONE_ROUTED_PAIRS`] in its order, built for
     /// the routed planes' header (`None` where the first cannot run its [`LONE_ROUTED_THREADS`]).
     lone_route_logits: MetalPipeline,
+    /// [`Self::lone_route_logits`] over a router the release stores as `bf16`.
+    lone_route_logits_bf16r: MetalPipeline,
     attn_prep: MetalPipeline,
     lone_route_gate_up: ByHeader,
     lone_down_combine: ByHeader,
@@ -593,7 +599,9 @@ impl StreamKernels {
             mix_read_bf16: pipeline("stream_mix_read_bf16")?,
             mix_read_f16: pipeline("stream_mix_read_f16")?,
             route_logits: pipeline("stream_route_logits_f32")?,
+            route_logits_bf16r: pipeline("stream_route_logits_bf16r")?,
             route_logits_prompt: pipeline("stream_route_logits_prompt_f32")?,
+            route_logits_prompt_bf16r: pipeline("stream_route_logits_prompt_bf16r")?,
             route: pipeline("stream_route_f32")?,
             order: pipeline("stream_route_order")?,
             order_count: pipeline("stream_route_order_count")?,
@@ -625,6 +633,7 @@ impl StreamKernels {
             route_gate_up_one_row,
             down_combine_one_row,
             lone_route_logits: pipeline("stream_lone_route_logits_f32")?,
+            lone_route_logits_bf16r: pipeline("stream_lone_route_logits_bf16r")?,
             attn_prep: pipeline("stream_attn_prep_one_row_f32")?,
             lone_route_gate_up,
             lone_down_combine,
@@ -1774,7 +1783,7 @@ impl StreamKernels {
         projected: impl KernelInput<'a>,
         turns: impl KernelInput<'a>,
         [query_gain, key_gain]: [impl KernelInput<'a>; 2],
-        ring: impl KernelInput<'a>,
+        ring: impl KernelOutput<'a>,
         table: impl KernelInput<'a>,
         queries: impl KernelOutput<'a>,
         index_keys: impl KernelOutput<'a>,
@@ -2210,7 +2219,8 @@ impl StreamKernels {
         ))
     }
 
-    /// **Every row's router logits**: each expert's, then the shared expert's gate logit, `experts + 1` a row. `prompt`
+    /// **Every row's router logits**: each expert's, then the shared expert's gate logit, `experts + 1` a row, the router
+    /// `f32` or the release's `bf16` widened exactly as it is read ([`RoutedShape::router_bf16`], the same terms). `prompt`
     /// is a prompt chunk's pass (the delta rule): its logits run on the matrix units in the tile's order
     /// (`stream_route_logits_prompt_f32`), every other pass's in a decode row's own order.
     ///
@@ -2241,9 +2251,14 @@ impl StreamKernels {
                     ),
                 });
             }
-            let threads = fixed_threads(&self.route_logits_prompt, ROUTE_TILE_THREADS)?;
+            let pipeline = if shape.router_bf16() {
+                &self.route_logits_prompt_bf16r
+            } else {
+                &self.route_logits_prompt
+            };
+            let threads = fixed_threads(pipeline, ROUTE_TILE_THREADS)?;
             return Ok(MetalDispatch::checked(
-                &self.route_logits_prompt,
+                pipeline,
                 vec![
                     input.bind(),
                     router.bind(),
@@ -2262,9 +2277,14 @@ impl StreamKernels {
                 [threads, 1, 1],
             ));
         }
-        let threads = fixed_threads(&self.route_logits, ROUTE_THREADS)?;
+        let pipeline = if shape.router_bf16() {
+            &self.route_logits_bf16r
+        } else {
+            &self.route_logits
+        };
+        let threads = fixed_threads(pipeline, ROUTE_THREADS)?;
         Ok(MetalDispatch::checked(
-            &self.route_logits,
+            pipeline,
             vec![
                 input.bind(),
                 router.bind(),
@@ -2860,9 +2880,14 @@ impl StreamKernels {
         at_least("router", router.byte_len(), shape.router_bytes())?;
         at_least("shared_gate", shared_gate.byte_len(), shape.hidden() * 4)?;
         at_least("logits", logits.byte_len(), shape.logits_bytes())?;
-        let threads = fixed_threads(&self.lone_route_logits, LONE_LOGIT_GROUPS * SIMD_WIDTH)?;
+        let pipeline = if shape.router_bf16() {
+            &self.lone_route_logits_bf16r
+        } else {
+            &self.lone_route_logits
+        };
+        let threads = fixed_threads(pipeline, LONE_LOGIT_GROUPS * SIMD_WIDTH)?;
         Ok(MetalDispatch::checked(
-            &self.lone_route_logits,
+            pipeline,
             vec![
                 input.bind(),
                 router.bind(),
@@ -3122,7 +3147,8 @@ impl StreamKernels {
     }
 
     /// **The indexer's prep**: every row's four query heads normed and turned at its position into `queries`, and the
-    /// key of every block a row closes pooled from the pass's raw keys and its seat's ring into the index lane.
+    /// key of every block a row closes pooled from the pass's raw keys and its seat's ring into the index lane. Where every
+    /// run is one row ([`StreamRows::rings_in_prep`]) it writes the rings too, and [`Self::qsa_ring`] is not run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qsa_prep<'a>(
         &'a self,
@@ -3132,7 +3158,7 @@ impl StreamKernels {
         projected: impl KernelInput<'a>,
         turns: impl KernelInput<'a>,
         gains: [impl KernelInput<'a>; 2],
-        ring: impl KernelInput<'a>,
+        ring: impl KernelOutput<'a>,
         table: impl KernelInput<'a>,
         queries: impl KernelOutput<'a>,
         index_keys: impl KernelOutput<'a>,
@@ -3328,8 +3354,10 @@ impl StreamKernels {
         ))
     }
 
-    /// **The attention over each row's selected blocks** (ungated) from the paged half cache: a row whose walk is long
-    /// writes its splits' parts to `partials`, and [`Self::masked_combine`] then writes its output.
+    /// **The attention over each row's selected blocks** from the paged half cache: a row whose walk is long writes its
+    /// splits' parts to `partials`, and [`Self::masked_combine`] then writes its output. Each output is written gated
+    /// where the shape is [`MaskedAttentionShape::gated`] (`gate` the gate's values), else ungated (`gate` unread, any
+    /// binding).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn masked_attention<'a>(
         &'a self,
@@ -3341,6 +3369,7 @@ impl StreamKernels {
         table: impl KernelInput<'a>,
         mask: impl KernelInput<'a>,
         (output, partials): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+        gate: impl KernelInput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let k = "stream_masked_attention_f16";
         held_rows(k, rows, rows_buffer.host_bytes())?;
@@ -3351,6 +3380,7 @@ impl StreamKernels {
         at_least("mask", mask.byte_len(), count * shape.mask_stride() * 4)?;
         at_least("output", output.byte_len(), count * shape.row_values() * 4)?;
         at_least("partials", partials.byte_len(), shape.partial_bytes(count))?;
+        at_least("gate", gate.byte_len(), shape.gate_bytes(count))?;
         let pool_blocks = keys.byte_len().min(values.byte_len()) / shape.pool_block_bytes();
         rows.hold_table(k, table.host_bytes(), pool_blocks)?;
         let threads = fixed_threads(&self.masked_attention, MASKED_ATTENTION_THREADS)?;
@@ -3366,6 +3396,7 @@ impl StreamKernels {
                 mask.bind(),
                 MetalBinding::Inline(shape.words(rows)),
                 partials.bind(),
+                gate.bind(),
             ],
             [shape.query_heads(), count, shape.most_splits()],
             [threads, 1, 1],
@@ -3381,11 +3412,13 @@ impl StreamKernels {
         rows_buffer: impl KernelInput<'a>,
         partials: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
+        gate: impl KernelInput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let k = "stream_masked_combine_f32";
         held_rows(k, rows, rows_buffer.host_bytes())?;
         let count = rows.rows();
         at_least("partials", partials.byte_len(), shape.partial_bytes(count))?;
+        at_least("gate", gate.byte_len(), shape.gate_bytes(count))?;
         at_least("output", output.byte_len(), count * shape.row_values() * 4)?;
         let threads = fixed_threads(&self.masked_combine, MASKED_COMBINE_THREADS)?;
         Ok(MetalDispatch::checked(
@@ -3395,6 +3428,7 @@ impl StreamKernels {
                 output.bind(),
                 rows_buffer.bind(),
                 MetalBinding::Inline(shape.words(rows)),
+                gate.bind(),
             ],
             [shape.query_heads(), count, 1],
             [threads, 1, 1],

@@ -810,14 +810,14 @@ impl Backend {
     /// **Whether a release's own FP8 cache declaration is this backend's default cache** (ADR-0050 amendment of
     /// 2026-12-15; `kv_cache_scheme` / `kv_cache_quant_algo`, [`tenta_serving::ModelClass::release_cache_fp8`]): asked as
     /// a preferred plan entry where nothing is written, which a load whose card does not build the release's cache answers
-    /// with the half-precision one. NVIDIA's (Gemma 4's pool of codes on one sm_121a card); AMD and the Apple GPU read a
-    /// class's own declaration instead, and adopt the release's when their roads do (`evidence/PERF-EXCHANGE`).
+    /// with the half-precision one. **No backend takes it today** (owner, 2026-12-15, prefill first): NVIDIA's prompt pass over Gemma 4's pool of codes on sm_121a measured its lone TTFT 1.7 % (8K) to 8.6 %
+    /// (122K) behind the half-precision cache's on one binary
+    /// (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fp8-cache-20261215.md`), so a release's default is the half-precision
+    /// cache and `--kv-cache fp8` the operator's word. A backend whose prompt pass over the codes holds 1 % of the half
+    /// cache's at 8K to 122K answers true; AMD and the Apple GPU read a class's own declaration instead.
     pub(crate) const fn takes_a_releases_declared_cache(self) -> bool {
-        match self {
-            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-            Self::Nvidia => true,
-            _ => false,
-        }
+        let _ = self;
+        false
     }
 
     /// Whether `--precision fp8` means the FP8 (E4M3) key/value cache alone on this backend: the NVIDIA backend

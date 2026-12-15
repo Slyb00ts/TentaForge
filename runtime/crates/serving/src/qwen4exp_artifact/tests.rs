@@ -335,6 +335,7 @@ fn a_small_release_produces_checkpoint_form_metadata() {
         release_stride,
         &[StreamForm::LlamaCpp],
         tenta_schedule::stream::StreamAffineHeaders::Widened,
+        tenta_schedule::stream::StreamRouter::Widened,
     )
     .expect_err("the checkpoint form refused");
     assert!(refusal.to_string().contains("do not read"), "{refusal}");
@@ -423,9 +424,32 @@ fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
             tenta_execution_artifact::StreamForm::Checkpoint,
         ],
         tenta_schedule::stream::StreamAffineHeaders::Widened,
+        // the release's BF16 routers as stored, two values a word (the Apple GPU's road)
+        tenta_schedule::stream::StreamRouter::AsStored,
     )
     .expect("the plan");
     let parts = plan.stream.as_ref().expect("the stream parts");
+    let kept: Vec<&str> = parts
+        .destinations
+        .iter()
+        .filter(|destination| matches!(destination.target, StreamTarget::Kept { .. }))
+        .map(|destination| destination.record.name.as_str())
+        .collect();
+    assert_eq!(
+        kept.len(),
+        parts.figures.layers,
+        "one router kept a layer: {kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .all(|name| name.ends_with("ffn_gate_inp.weight")),
+        "{kept:?}"
+    );
+    assert!(
+        plan.layers
+            .iter()
+            .all(|layer| layer.routed.is_some_and(|routed| routed.router_bf16))
+    );
     assert_eq!(parts.form, StreamForm::Checkpoint);
     for aside in &parts.aside {
         let name = &metadata.sources[*aside as usize].name;
@@ -443,7 +467,10 @@ fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
     let mut landing = StreamLanding::new(parts, metadata).expect("the landing");
     let mut names = BTreeMap::new();
     for destination in &parts.destinations {
-        let vector = matches!(destination.target, StreamTarget::Vector { .. });
+        let vector = matches!(
+            destination.target,
+            StreamTarget::Vector { .. } | StreamTarget::Kept { .. }
+        );
         if !vector && destination.record.name != "blk.3.attn_q.weight" {
             continue;
         }
@@ -456,6 +483,7 @@ fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
             files
                 .read_exact_at(&mut bytes, record.source_byte_offset + first)
                 .expect("the release's bytes");
+            let stored = bytes.clone();
             for landed in landing
                 .land(record.destination_offset + first, &bytes)
                 .expect("landed")
@@ -493,6 +521,15 @@ fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
                         }
                     }
                     StreamLanded::Arena { bytes, .. } => assert!(!bytes.is_empty()),
+                    // a router kept as stored lands its own bytes
+                    StreamLanded::Kept { bytes, .. } => {
+                        assert_eq!(
+                            &bytes[..stored.len()],
+                            &stored[..],
+                            "{}",
+                            destination.record.name
+                        );
+                    }
                 }
             }
         }
