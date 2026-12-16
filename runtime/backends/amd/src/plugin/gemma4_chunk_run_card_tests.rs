@@ -3,7 +3,8 @@
 // Description: Gemma 4's prompt chunk run on the card (ABI 72 group 48, ADR-0013 amendment of 2026-12-08): a lone
 // prompt's whole words joined into one wide pass answer the bits of the same prompt run a word a call, its last row and
 // the decode steps after it: both 31B files on the FP8 prompt, on one card and on a tensor pair, and the 12B's BF16
-// release on the exact products (2026-12-16).
+// release on the exact products (2026-12-16), on one card in wide waves and on its pair, cut in sequence slices, in
+// words.
 // Example: cargo test --release -p tenta-backend-amd --lib plugin::gemma4_chunk_run_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -37,7 +38,9 @@ fn argmax(row: &[f32]) -> u32 {
 /// wide wave of two words, then a word and the part), seat 1 the same prompt a word a `prefill_rows` call; the last
 /// rows and [`STEPS`] greedy steps after them are the same bits. Where `tensor`, the model is a tensor pair over cards 0
 /// and 1, every rank running the wide wave (its exchange slots hold it). Where `fp8`, the plan names the FP8 prompt.
-fn joined_words_answer_a_word_a_call(name: &str, tensor: bool, fp8: bool) {
+/// Where `wide`, the joined run took a wide wave (a layer zero ran past one word's rows,
+/// [`crate::kernels::gemma4::WIDE_WAVES_RUN`]); otherwise it ran none (a group cut in sequence slices).
+fn joined_words_answer_a_word_a_call(name: &str, tensor: bool, fp8: bool, wide: bool) {
     let file = std::path::PathBuf::from(tenta_test_models::path(name));
     if !file.exists() {
         eprintln!("SKIPPED: {} is absent", file.display());
@@ -94,6 +97,9 @@ fn joined_words_answer_a_word_a_call(name: &str, tensor: bool, fp8: bool) {
         .expect("the prompt a word a call");
     let mut joined = vec![0.0_f32; vocabulary];
     let mut completed = 0_u64;
+    let waves =
+        || crate::kernels::gemma4::WIDE_WAVES_RUN.load(std::sync::atomic::Ordering::Relaxed);
+    let before = waves();
     {
         let seat = host.seat(&text, 0);
         host.adapter
@@ -111,6 +117,16 @@ fn joined_words_answer_a_word_a_call(name: &str, tensor: bool, fp8: bool) {
         chunks.len() as u64,
         "{name}: every chunk written"
     );
+    // (one wide wave on one card; on a pair each rank's layer zero counts it)
+    let ran = waves() - before;
+    if wide {
+        assert!(ran >= 1, "{name}: the run took no wide wave");
+    } else {
+        assert_eq!(
+            ran, 0,
+            "{name}: a wide wave on a group cut in sequence slices"
+        );
+    }
     assert!(
         joined.iter().all(|value| value.is_finite()),
         "{name}: a row of numbers"
@@ -136,28 +152,28 @@ fn joined_words_answer_a_word_a_call(name: &str, tensor: bool, fp8: bool) {
 #[test]
 #[ignore = "opens /dev/kfd and needs gemma-4-31B_q4_0-it.gguf"]
 fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_q4_0() {
-    joined_words_answer_a_word_a_call("bench/gemma-4-31B_q4_0-it.gguf", false, true);
+    joined_words_answer_a_word_a_call("bench/gemma-4-31B_q4_0-it.gguf", false, true, true);
 }
 
 /// **AMD's MXFP4 release**: its products run the MXFP4 W4A8 tile.
 #[test]
 #[ignore = "opens /dev/kfd and needs hf/gemma-4-31B-it-MXFP4"]
 fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_mxfp4() {
-    joined_words_answer_a_word_a_call("hf/gemma-4-31B-it-MXFP4", false, true);
+    joined_words_answer_a_word_a_call("hf/gemma-4-31B-it-MXFP4", false, true, true);
 }
 
 /// **The `Q4_0` file on a tensor pair** (2026-12-08): each rank's wide wave answers its words' bits.
 #[test]
 #[ignore = "opens /dev/kfd on two cards and needs gemma-4-31B_q4_0-it.gguf"]
 fn a_pairs_wide_waves_rows_are_its_pieces_rows_bit_for_bit_q4_0() {
-    joined_words_answer_a_word_a_call("bench/gemma-4-31B_q4_0-it.gguf", true, true);
+    joined_words_answer_a_word_a_call("bench/gemma-4-31B_q4_0-it.gguf", true, true, true);
 }
 
 /// **The MXFP4 release on a tensor pair**.
 #[test]
 #[ignore = "opens /dev/kfd on two cards and needs hf/gemma-4-31B-it-MXFP4"]
 fn a_pairs_wide_waves_rows_are_its_pieces_rows_bit_for_bit_mxfp4() {
-    joined_words_answer_a_word_a_call("hf/gemma-4-31B-it-MXFP4", true, true);
+    joined_words_answer_a_word_a_call("hf/gemma-4-31B-it-MXFP4", true, true, true);
 }
 
 /// **Google's 12B `BF16` release on the exact products** (2026-12-16): its layers narrowed to the `F16` half copy, a lone
@@ -165,5 +181,15 @@ fn a_pairs_wide_waves_rows_are_its_pieces_rows_bit_for_bit_mxfp4() {
 #[test]
 #[ignore = "opens /dev/kfd and needs hf-new/google__gemma-4-12b-it"]
 fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_bf16() {
-    joined_words_answer_a_word_a_call("hf-new/google__gemma-4-12b-it", false, false);
+    joined_words_answer_a_word_a_call("hf-new/google__gemma-4-12b-it", false, false, true);
+}
+
+/// **The 12B's `BF16` release on a tensor pair** (Astra's High on the series of 2026-12-16): its full layers are cut in
+/// sequence slices, whose attention runs one piece of at most a word's rows, so its lone prompt runs no wide wave (one
+/// predicate at the engine, the placement and the seat lanes, `gemma4_wide_prompt`) and its joined words answer a word a
+/// call's bits, never a lost device.
+#[test]
+#[ignore = "opens /dev/kfd on two cards and needs hf-new/google__gemma-4-12b-it"]
+fn a_sliced_pairs_joined_words_run_no_wide_wave_bf16() {
+    joined_words_answer_a_word_a_call("hf-new/google__gemma-4-12b-it", true, false, false);
 }

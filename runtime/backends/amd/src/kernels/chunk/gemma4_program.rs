@@ -404,19 +404,19 @@ impl NativePrefillEngine {
             tenta_pool_runtime::SeatLanes::of(&lanes, table_block, sequences, word_rows)
                 .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
         // **a lone prompt's wide waves** (2026-12-08): a whole card's or a pair's rank's wide prompt (the FP8 prompt, or
-        // the layers narrowed from `BF16`, 2026-12-16) runs two of the host's words in one pass, its seat's rings promised for them only for that run (`SeatLanes::word_of_run`)
-        let wide_prompt = fp8_prompt
-            || crate::kernels::gemma4::gemma4_narrowed_layers(
-                metadata
-                    .sources
-                    .iter()
-                    .filter(|source| source.destination_span == 0)
-                    .map(|source| (source.name.as_str(), source.destination_encoding)),
-            );
-        seat_lanes.widen(crate::kernels::gemma4::gemma4_wave_rows(
-            wide_prompt,
-            share.as_ref().map_or(1, |share| share.ranks),
-        ));
+        // the layers narrowed from `BF16`, 2026-12-16; never a group cut in sequence slices) runs two of the host's words in one pass, its seat's rings promised for them only for that run (`SeatLanes::word_of_run`)
+        let ranks = share.as_ref().map_or(1, |share| share.ranks);
+        let wide_prompt = crate::kernels::gemma4::gemma4_wide_prompt(
+            fp8_prompt,
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == 0)
+                .map(|source| (source.name.as_str(), source.destination_encoding)),
+            &metadata.shape,
+            ranks,
+        );
+        seat_lanes.widen(crate::kernels::gemma4::gemma4_wave_rows(wide_prompt, ranks));
         if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
             // (a seat the card could hold whole is promised from it alone, a seat past it the store for its full

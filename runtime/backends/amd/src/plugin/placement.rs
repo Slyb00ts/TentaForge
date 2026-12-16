@@ -1071,15 +1071,18 @@ fn gemma4_tensor_placement(
             Fp8Plane::Split(256)
         }
     };
-    // (a lone prompt runs wide waves under the FP8 prompt or over layers narrowed from `BF16`)
-    let wide_prompt = fp8_prompt
-        || crate::kernels::gemma4::gemma4_narrowed_layers(
-            manifest
-                .tensors
-                .iter()
-                .filter(|tensor| tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS)
-                .map(|tensor| (tensor.name.as_str(), tensor.encoding)),
-        );
+    // (a lone prompt runs wide waves under the FP8 prompt or over layers narrowed from `BF16`, never on a group cut in
+    // sequence slices)
+    let wide_prompt = crate::kernels::gemma4::gemma4_wide_prompt(
+        fp8_prompt,
+        manifest
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS)
+            .map(|tensor| (tensor.name.as_str(), tensor.encoding)),
+        &shape,
+        ranks,
+    );
     let mut answer = Vec::with_capacity(ranks);
     let mut widest_slices = 1;
     // **a group cut in sequence slices** (ADR-0049 amendment of 2026-12-12, the uniform cut): each card caches its key-head
