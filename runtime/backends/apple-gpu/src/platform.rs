@@ -2959,6 +2959,15 @@ mod imp {
             }
         }
 
+        /// **Whether the engine's prompt and decode rows take different orders** (the dense engine's Gemma 4 affine
+        /// planes, ADR-0050 amendment of 2026-12-15); every other engine `false`.
+        pub(crate) fn orders_rows_by_kind(&self) -> bool {
+            match self {
+                Self::Dense(engine) => engine.orders_rows_by_kind(),
+                _ => false,
+            }
+        }
+
         /// **The cut budget of the prompt word about to run** (ABI 80), `None` after it: the hybrid engine's Stream program
         /// and the dense engine's Gemma 4 program may stop a lone prompt pass at a layer's end; every other engine runs its
         /// passes whole.
@@ -4463,6 +4472,10 @@ mod imp {
         }
 
         pub(crate) fn set_prompt_rows(&mut self, _prompt: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn orders_rows_by_kind(&self) -> bool {
             match *self {}
         }
 

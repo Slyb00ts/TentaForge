@@ -388,6 +388,7 @@ fn setup_scripted<S: StepCommitStore>(
         cache: PrefixCache::new(),
         prefill_chunk_tokens: 2,
         prefill_end_cut: None,
+        prefill_tail_cut: None,
         slots: SlotRegistry::new(4, 32).expect("a registry"),
         slot: RequestSlotId::new(0),
         accepted: accepted(prompt, parameters),

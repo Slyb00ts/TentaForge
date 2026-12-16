@@ -312,3 +312,152 @@ fn the_wide_fp8_tile_against_the_plain_one() {
         }
     }
 }
+
+/// **The tensor-map FP8 tile against the wide one** (printed): `fp8_gemm_tiled_wide_tma` (a producer warp, bulk weight
+/// copies and a swizzled tensor-map activation tile) at two and three stages of 128 codes against `fp8_gemm_tiled_wide` at the
+/// engine's stage counts, the same operands; every output byte compared to the wide tile's, then each timed over a
+/// hundred launches after five, at the release's FP8 shapes and the prompt pass's row counts.
+#[test]
+#[ignore = "opens card 0; a measurement"]
+fn the_tensor_map_fp8_tile_against_the_wide_one() {
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let wides: Vec<(u32, (Arc<LoadedModule>, Function))> = [2_u32, 3]
+        .into_iter()
+        .map(|stages| (stages, load(&card, q8_gemm::fp8_gemm_tiled_wide(t, stages))))
+        .collect();
+    let mapped: Vec<(u32, (Arc<LoadedModule>, Function))> = [2_u32, 3]
+        .into_iter()
+        .map(|stages| {
+            (
+                stages,
+                load(&card, q8_gemm::fp8_gemm_tiled_wide_tma(t, stages)),
+            )
+        })
+        .collect();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let most = 1024_usize;
+    for (k, n) in [
+        (5120_usize, 6144_usize),
+        (5120, 10240),
+        (6144, 5120),
+        (5120, 1024),
+        (17408, 5120),
+        (1024, 208),
+    ] {
+        let mut codes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| match i % 1009 {
+                    0 => 0x7f,
+                    2 | 3 => 0x7e,
+                    5..=40 => 0,
+                    _ => (next() >> 33) as u8 & 0xbf,
+                })
+                .collect()
+        };
+        let w = codes(n * k);
+        let wd = upload(&card, &q8_gemm::q8_tile_major_repack(&w, n, k));
+        let scales = |len: usize, value: f32| -> Vec<u8> {
+            (0..len)
+                .flat_map(|i| (value * (1.0 + i as f32 * 0.001)).to_le_bytes())
+                .collect()
+        };
+        let ws = upload(&card, &scales(n, 0.0123));
+        let xd = upload(&card, &codes(most * k));
+        let xs = upload(&card, &scales(most, 0.37));
+        let map = card
+            .encode_tensor_map_2d(&xd, k as u64, most as u64, k as u64, 128, 128, 3)
+            .expect("the activation map");
+        let xm = upload(&card, &map);
+        let out = card.alloc(most * n * 4).expect("out");
+        let run = |function: &Function,
+                   config: &tenta_backend_nvidia::kernel::LaunchConfig,
+                   x: &DeviceBuffer,
+                   m: u32| {
+            function
+                .launch(
+                    config.grid,
+                    config.block,
+                    config.dynamic_shared_bytes,
+                    &[
+                        Arg::Ptr(&wd),
+                        Arg::Ptr(&ws),
+                        Arg::Ptr(x),
+                        Arg::Ptr(&xs),
+                        Arg::Ptr(&out),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(m),
+                    ],
+                    None,
+                )
+                .expect("launch");
+        };
+        let answer = |function: &Function,
+                      config: &tenta_backend_nvidia::kernel::LaunchConfig,
+                      x: &DeviceBuffer,
+                      m: u32| {
+            out.fill(0xee).expect("fill");
+            run(function, config, x, m);
+            card.synchronize().expect("wait");
+            let mut host = vec![0_u8; m as usize * n * 4];
+            out.read(&mut host).expect("read");
+            host
+        };
+        let time = |function: &Function,
+                    config: &tenta_backend_nvidia::kernel::LaunchConfig,
+                    x: &DeviceBuffer,
+                    m: u32| {
+            for _ in 0..5 {
+                run(function, config, x, m);
+            }
+            card.synchronize().expect("wait");
+            let started = Instant::now();
+            for _ in 0..100 {
+                run(function, config, x, m);
+            }
+            card.synchronize().expect("wait");
+            started.elapsed().as_secs_f64() * 1e6 / 100.0
+        };
+        for m in [1_u32, 65, 256, 385, 462, 512, 768, 1000, 1024] {
+            let mut line = format!("K {k:5} N {n:5} M {m:4}:");
+            let mut reference: Option<Vec<u8>> = None;
+            let mut best_wide = f64::MAX;
+            for (stages, (_, wide)) in &wides {
+                let config = q8_gemm::fp8_wide_launch_config(k as u32, n as u32, m, *stages)
+                    .expect("the wide launch");
+                let got = answer(wide, &config, &xd, m);
+                let differing = reference
+                    .as_ref()
+                    .map_or(0, |r| got.iter().zip(r).filter(|(a, b)| a != b).count());
+                reference.get_or_insert(got);
+                let us = time(wide, &config, &xd, m);
+                best_wide = best_wide.min(us);
+                line += &format!(" wide x{stages} {us:7.1} us ({differing} differing) |");
+            }
+            let reference = reference.expect("a reference");
+            for (stages, (_, tma)) in &mapped {
+                let config = q8_gemm::fp8_wide_tma_launch_config(k as u32, n as u32, m, *stages)
+                    .expect("the tensor-map launch");
+                let differing = answer(tma, &config, &xm, m)
+                    .iter()
+                    .zip(&reference)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                let us = time(tma, &config, &xm, m);
+                line += &format!(
+                    " map x{stages} {us:7.1} us ({:+5.1} %, {differing} differing, {} regs) |",
+                    (best_wide / us - 1.0) * 100.0,
+                    tma.attributes().expect("attributes").registers
+                );
+            }
+            eprintln!("{line}");
+        }
+    }
+}

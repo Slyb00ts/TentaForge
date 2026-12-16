@@ -2551,6 +2551,7 @@ impl AppleBackend {
         // `TFS2` payload and steps its own model; an unbound one sends `TFS1` and steps the one
         // resident model's first seat. The other framing is refused either way, so a step never
         // runs on a seat nobody named.
+        let seat_framing_unbound = seat.is_none();
         let (model, seat) = match (self.model_bindings.get(&raw).copied(), seat) {
             (None, None) => (the_one_resident(&self.models, device)?, 0),
             (Some((model, workspace)), Some(seat)) => {
@@ -2571,11 +2572,23 @@ impl AppleBackend {
                 ));
             }
         };
-        self.engines
+        let record = self
+            .engines
             .get(&model)
-            .ok_or(AppleRefusal::NoEngine("the model has no Metal engine"))?
-            .engine
-            .admit_generation()?;
+            .ok_or(AppleRefusal::NoEngine("the model has no Metal engine"))?;
+        record.engine.admit_generation()?;
+        // **An execute word names no kind** (`TFS1` and `TFS2` carry no prompt mark): a model-bound executor sends its prompt
+        // chunks through group 31 and `execute` carries its decode steps only, so a bound word is a decode step; an
+        // unbound one carries a prompt's chunks and its decode steps alike. A model whose prompt and decode rows take
+        // different orders (Gemma 4's affine planes, ADR-0050 amendment of 2026-12-15) is refused that framing by name,
+        // never given a prompt chunk's rows in decode arithmetic.
+        if seat_framing_unbound && record.engine.orders_rows_by_kind() {
+            return Err(AppleRefusal::NotComputed(
+                "an unbound execute word on a model whose prompt and decode rows take different orders (Gemma 4's \
+                 affine planes): its prompt chunks cross group 31 on an executable bound to the model"
+                    .to_owned(),
+            ));
+        }
         // a seat a group 44 move holds or an enqueued group 35 step names is `BUSY`, as for every other stepping word
         self.admit_unmoved(model, seat)?;
         if async_words::seat_in_flight(model, seat) {

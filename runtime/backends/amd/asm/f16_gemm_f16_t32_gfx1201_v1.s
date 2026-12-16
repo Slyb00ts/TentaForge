@@ -29,9 +29,6 @@
         s_lshl_b32 s27, 1, s25
         s_add_i32 s27, s27, -1
         s_mul_i32 s20, s10, 8192
-        // 2^16 and 2^-16
-        s_mov_b32 s22, 0x47800000
-        s_mov_b32 s23, 0x37800000
         v_and_b32 v132, 7, v2
         v_mul_u32_u24 v130, 16, v132
         v_add_u32 v130, s17, v130

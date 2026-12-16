@@ -31,10 +31,10 @@ use tenta_backend_nvidia::emitter::kernels::delta_group::{
     round_tf32,
 };
 use tenta_backend_nvidia::emitter::kernels::recurrence::{
-    OutputGate, StateFormat, conv_chunk_launch_config, conv_silu_chunk_f32,
-    delta_chain_launch_config, delta_finish_f32, delta_finish_launch_config, delta_launch_config,
-    delta_prepare_f32, delta_prepare_launch_config, delta_rule_chain_f32_in,
-    delta_rule_chunk_f32_in,
+    OutputGate, StateFormat, conv_chunk_launch_config, conv_commit_launch_config,
+    conv_silu_chunk_f32, conv_window_commit_f32, delta_chain_launch_config, delta_finish_f32,
+    delta_finish_launch_config, delta_launch_config, delta_prepare_f32,
+    delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -1540,8 +1540,13 @@ fn fused_launch(
     from_window: bool,
 ) {
     let b = &d.buffers;
-    let c =
-        delta_group_conv_launch_config(inp.format, inp.seats as u32, inp.shape.vh as u32).unwrap();
+    let c = delta_group_conv_launch_config(
+        inp.format,
+        inp.seats as u32,
+        inp.tokens as u32,
+        inp.shape.vh as u32,
+    )
+    .unwrap();
     kernel
         .launch(
             c.grid,
@@ -1673,6 +1678,139 @@ fn the_fused_convolution_answers_the_two_kernels_bits() {
         );
         assert_eq!(bits(&state_b), bits(&want_state_b), "state, cut at {cut}");
         eprintln!("{tokens} tokens cut at {cut}: equal");
+    }
+}
+
+/// Tokens `from..to` of each of `seats` seats' rows of `width` in `rows` (seat-major, `tokens` rows a seat).
+fn rows_between(
+    rows: &[f32],
+    (seats, tokens, width): (usize, usize, usize),
+    (from, to): (usize, usize),
+) -> Vec<f32> {
+    (0..seats)
+        .flat_map(|s| {
+            rows[(s * tokens + from) * width..(s * tokens + to) * width]
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+/// `conv_window_commit_f32` over `[mixed, window, slots]`: each seat's window takes its chunk's last four inputs.
+fn commit_launch(commit: &Function, inp: &Inputs, b: [&DeviceBuffer; 3]) {
+    let ch = inp.shape.channels() as u32;
+    let c = conv_commit_launch_config(inp.seats as u32, CONV_TAPS, ch).unwrap();
+    commit
+        .launch(
+            c.grid,
+            c.block,
+            0,
+            &[
+                Arg::Ptr(b[0]),
+                Arg::Ptr(b[1]),
+                Arg::Ptr(b[2]),
+                Arg::U32(CONV_TAPS),
+                Arg::U32(ch),
+                Arg::U32(inp.seats as u32),
+                Arg::U32(inp.tokens as u32),
+            ],
+            None,
+        )
+        .unwrap();
+}
+
+/// **The fused convolution reads the window its commit leaves**: consecutive chunks of a prompt, each the fused kernel
+/// reading its halo from the window (`from_window`) and then `conv_window_commit_f32` writing the chunk's last inputs
+/// into it, answer today's road (the convolution over the window, the commit, the rule) bit for bit, outputs, state
+/// and the window after each chunk, over a zero window and a populated one, on seats scattered over the slots (a
+/// chunk of five, one on the 16-row grid, one off it).
+#[test]
+#[ignore = "opens card 0"]
+fn the_fused_convolution_reads_the_window_it_commits() {
+    let card = open();
+    let t = target_of(&card);
+    let fused = load(
+        &card,
+        &delta_group_conv_f32(t, W as u32, StateFormat::F16, OutputGate::Silu).unwrap(),
+    );
+    let conv = load(&card, &conv_silu_chunk_f32(t).unwrap());
+    let commit = load(&card, &conv_window_commit_f32(t).unwrap());
+    let group = group_kernel(&card, StateFormat::F16, 1, DeltaGroupOutput::Final);
+    let put = |b: Vec<u8>| {
+        let buffer = card.alloc(b.len().max(16)).unwrap();
+        buffer.write(&b).unwrap();
+        buffer
+    };
+    let read = |buffer: &DeviceBuffer, len: usize| {
+        let mut bytes = vec![0u8; len * 4];
+        buffer.read(&mut bytes).unwrap();
+        f32s(&bytes)
+    };
+    for populated in [false, true] {
+        for (seats, chunks, seed) in [
+            (3usize, [21usize, 37], 23u64),
+            (4, [16, 16], 29),
+            (2, [5, 64], 31),
+        ] {
+            let total = chunks[0] + chunks[1];
+            let whole = inputs(ONE_CARD, StateFormat::F16, seats, total, seed);
+            assert!(
+                whole.slots.iter().any(|&s| s as usize >= seats),
+                "the seats are scattered"
+            );
+            let cv = conv_inputs(&whole, seed + 100);
+            let ch = whole.shape.channels();
+            let start = if populated {
+                cv.window.clone()
+            } else {
+                vec![0.0; cv.window.len()]
+            };
+            let (fused_window, conv_window) = (put(f32_bytes(&start)), put(f32_bytes(&start)));
+            let weights = put(f32_bytes(&cv.weights));
+            let (mut state, mut want_state) = (whole.state.clone(), whole.state.clone());
+            let mut from = 0;
+            for tokens in chunks {
+                let span = (from, from + tokens);
+                let raw = rows_between(&cv.mixed, (seats, total, ch), span);
+                let mixed = put(f32_bytes(&raw));
+                // the fused road: the rule reads the window, then the commit writes the chunk's last inputs into it
+                let inp = whole.cut(span.0, span.1, &state);
+                let d = upload(&card, &inp);
+                fused_launch(
+                    &fused,
+                    &inp,
+                    &d,
+                    Arg::Ptr(&mixed),
+                    [&fused_window, &weights],
+                    true,
+                );
+                commit_launch(&commit, &inp, [&mixed, &fused_window, &d.buffers[8]]);
+                let (out, next) = read_back(&card, &inp, &d);
+                // today's road: the convolution over the window, its commit, then the rule
+                let mut want = whole.cut(span.0, span.1, &want_state);
+                let slots = put(want.slots.iter().flat_map(|s| s.to_le_bytes()).collect());
+                let conv_out = card.alloc(raw.len() * 4).unwrap();
+                conv_launch(
+                    &conv,
+                    &want,
+                    [&mixed, &conv_window, &slots, &weights, &conv_out],
+                );
+                commit_launch(&commit, &want, [&mixed, &conv_window, &slots]);
+                card.synchronize().unwrap();
+                want.conv_out = read(&conv_out, raw.len());
+                let (want_out, want_next) = run(&card, &group, &want);
+                let at = format!("{seats} seats, chunk {span:?}, populated window {populated}");
+                assert_eq!(bits(&out), bits(&want_out), "outputs, {at}");
+                assert_eq!(bits(&next), bits(&want_next), "state, {at}");
+                assert_eq!(
+                    bits(&read(&fused_window, start.len())),
+                    bits(&read(&conv_window, start.len())),
+                    "window, {at}"
+                );
+                (state, want_state, from) = (next, want_next, span.1);
+            }
+            eprintln!("{seats} seats, chunks {chunks:?}, populated window {populated}: equal");
+        }
     }
 }
 

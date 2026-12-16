@@ -17471,3 +17471,499 @@ fn qwen4_chained_rounds_behind_their_side_rows_hold_every_other_word() {
     drop(stepping);
     executor::reset();
 }
+
+/// **Gemma 4 31B's MLX rows take their kind's order, whatever word, pass or cut they land in** (ADR-0050 amendment of
+/// 2026-12-15, the Apple dense engine's affine prompt order by row kind): a prompt row takes the one-chain prompt
+/// product and a decode or verify row the decode tile, so through the plugin's words on three seats:
+/// - **the cuts**: a 512-token prompt in one chunk, in chunks of 64, of 20 and of one row answers the same last row and the
+///   same four greedy continuations after it;
+/// - **a mixed word**: the prompt beside another seat's marked decode row in one `prefill_rows` word answers the prompt's
+///   row as alone, and the decode row as that seat's decode alone;
+/// - **a prefix hit**: a seat that attaches another's published first 256 positions and prefills the other 256 answers
+///   the cold prompt's row and continuations;
+/// - **a verify** (T=0 speculation): five drafted tokens verified at once answer the rows of five steps of them, and a
+///   commit of none leaves the seat where it stood.
+///
+/// **Mutation.** Send a marked prompt chunk of under 32 rows to the decode tile (the count rule), or a decode row to the
+/// one-chain product: the one-row cut, the mixed word or the verify answers other bits, and this fails.
+fn gemma4_31b_release_rows_take_their_kinds_order(release: &str) {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let directory = PathBuf::from(tenta_test_models::path(release));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: no {release} at {}\n",
+            directory.display()
+        );
+        return;
+    }
+    const PROMPT: usize = 512;
+    const CONTINUATIONS: usize = 4;
+    let mut stepping = Stepping::open_seated(
+        &directory,
+        Seating::Bound {
+            seats: 3,
+            pool_positions: 3 * 1024,
+        },
+    );
+    let prompt: Vec<u32> = (0..PROMPT as u32)
+        .map(|index| 1_000 + (index * 37 + 11) % 30_000)
+        .collect();
+    let mut intent = 40_000_u64;
+    let mut next_intent = || {
+        intent += 1;
+        intent
+    };
+    // `slot`'s prompt from `from` in chunks of `width`, a word a chunk (the last deciding): its row
+    let prefill = |stepping: &mut Stepping, slot: u32, from: usize, width: usize| -> Vec<u8> {
+        let mut row = Vec::new();
+        for first in (from..PROMPT).step_by(width) {
+            let end = (first + width).min(PROMPT);
+            let chunk = (
+                slot,
+                end == PROMPT,
+                first as u64,
+                prompt[first..end].to_vec(),
+            );
+            let mut rows = match stepping.prefill_rows_ending(&[chunk], &[Some(PROMPT as u64)]) {
+                Ok(rows) => rows,
+                Err(error) => panic!(
+                    "the chunk from {first}: {error:?}, {:?}",
+                    stepping.adapter.refusal_reason(stepping.device)
+                ),
+            };
+            if end == PROMPT {
+                row = rows.remove(0);
+            }
+        }
+        row
+    };
+    // `count` greedy decode steps of `slot` from `at`, each fed the pick of the row before, from `token`
+    let decodes = |stepping: &mut Stepping,
+                   slot: u32,
+                   at: usize,
+                   mut token: u32,
+                   count: usize,
+                   intent: &mut dyn FnMut() -> u64|
+     -> (Vec<Vec<u8>>, Vec<u32>) {
+        let mut rows = Vec::new();
+        let mut fed = Vec::new();
+        for step in 0..count {
+            fed.push(token);
+            let (event, next, row) = stepping
+                .seat_row(slot, (at + step) as u64, &[token], intent())
+                .expect("a decode step");
+            stepping
+                .adapter
+                .wait_event(event, u64::MAX)
+                .expect("waited");
+            rows.push(row);
+            token = next;
+        }
+        (rows, fed)
+    };
+    let argmax = |row: &[u8]| -> u32 {
+        let mut best = (0_u32, f32::NEG_INFINITY);
+        for (index, word) in row.as_chunks::<4>().0.iter().enumerate() {
+            let value = f32::from_le_bytes(*word);
+            if value > best.1 {
+                best = (index as u32, value);
+            }
+        }
+        best.0
+    };
+    let finite = |row: &[u8]| {
+        row.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|word| f32::from_le_bytes(*word).is_finite())
+    };
+
+    // **cold**, seat 0: the prompt in one chunk and its continuations
+    let cold = prefill(&mut stepping, 0, 0, PROMPT);
+    assert!(finite(&cold), "the cold prompt row is not finite");
+    let (cold_decodes, fed) = decodes(
+        &mut stepping,
+        0,
+        PROMPT,
+        argmax(&cold),
+        CONTINUATIONS,
+        &mut next_intent,
+    );
+
+    // **the verify** of five drafted tokens on seat 0, against five steps of them
+    let drafted: Vec<u32> = (0..5).map(|index| 2_000 + 97 * index).collect();
+    let held = PROMPT + CONTINUATIONS;
+    let verified = stepping
+        .verify(&[(0, held as u64, drafted.clone())])
+        .expect("the verify");
+    stepping.commit(&[(0, 0)]).expect("a commit of none");
+    for (index, &token) in drafted.iter().enumerate() {
+        let (event, _, row) = stepping
+            .seat_row(0, (held + index) as u64, &[token], next_intent())
+            .expect("a step of a drafted token");
+        stepping
+            .adapter
+            .wait_event(event, u64::MAX)
+            .expect("waited");
+        assert!(
+            row == verified[index],
+            "verify row {index} is not the step's"
+        );
+    }
+
+    // **the cuts**, seat 1: chunks of 64, 20 and one row
+    for width in [64_usize, 20, 1] {
+        stepping
+            .adapter
+            .truncate_seat(&stepping.seat(1), 0)
+            .expect("seat 1 emptied");
+        let row = prefill(&mut stepping, 1, 0, width);
+        assert!(row == cold, "the prompt in chunks of {width}: its row");
+        let (rows, _) = decodes(
+            &mut stepping,
+            1,
+            PROMPT,
+            fed[0],
+            CONTINUATIONS,
+            &mut next_intent,
+        );
+        assert!(
+            rows == cold_decodes,
+            "the prompt in chunks of {width}: its continuations"
+        );
+    }
+
+    // **a mixed word**: seat 2's decode row alone, then beside seat 1's prompt in one word
+    let short = &prompt[..100];
+    let short_row = |stepping: &mut Stepping| {
+        stepping
+            .adapter
+            .truncate_seat(&stepping.seat(2), 0)
+            .expect("seat 2 emptied");
+        stepping
+            .prefill_rows(&[(2, true, 0, short.to_vec())])
+            .expect("seat 2's prompt")
+            .remove(0)
+    };
+    let token = argmax(&short_row(&mut stepping));
+    let (alone, _) = decodes(&mut stepping, 2, 100, token, 1, &mut next_intent);
+    short_row(&mut stepping);
+    stepping
+        .adapter
+        .truncate_seat(&stepping.seat(1), 0)
+        .expect("seat 1 emptied");
+    let mixed = stepping
+        .prefill_rows_marked(
+            &[(1, true, 0, prompt.clone()), (2, true, 100, vec![token])],
+            &[],
+            &[false, true],
+        )
+        .expect("the mixed word");
+    assert!(mixed[0] == cold, "the prompt's row beside a decode row");
+    assert!(
+        mixed[1] == alone[0],
+        "the decode row beside a prompt is not its row alone"
+    );
+
+    // **a prefix hit**: seat 0's first 256 positions published, seat 1 attaches them and prefills the rest
+    const SHARED: usize = 256;
+    let owner = (31, 7);
+    stepping
+        .adapter
+        .truncate_seat(&stepping.seat(0), 0)
+        .expect("seat 0 emptied");
+    stepping
+        .prefill_rows(&[(0, false, 0, prompt[..SHARED].to_vec())])
+        .expect("the shared part");
+    let share = stepping.share(0, 7, SHARED as u64, PrefixShareRepr::SCOPE_CONTEXT, owner);
+    assert_eq!(
+        stepping.adapter.publish_prefix(&share).expect("published"),
+        1
+    );
+    stepping
+        .adapter
+        .truncate_seat(&stepping.seat(1), 0)
+        .expect("seat 1 emptied");
+    let attach = stepping.share(1, 7, SHARED as u64, PrefixShareRepr::SCOPE_CONTEXT, owner);
+    assert_eq!(
+        stepping.adapter.attach_prefix(&attach).expect("attached"),
+        SHARED as u64
+    );
+    let row = prefill(&mut stepping, 1, SHARED, PROMPT);
+    assert!(row == cold, "the prompt's row after a hit");
+    let (rows, _) = decodes(
+        &mut stepping,
+        1,
+        PROMPT,
+        fed[0],
+        CONTINUATIONS,
+        &mut next_intent,
+    );
+    assert!(rows == cold_decodes, "the continuations after a hit");
+
+    // **a prompt one past the hit's grid** (the review of 282d5a52b): 257 tokens whole, then 256 and a one-token chunk,
+    // then the published 256 attached and the one token left; the one-token chunk is a prompt token every time
+    const PAST: usize = SHARED + 1;
+    let chunk_of = |first: usize, end: usize| {
+        (
+            2_u32,
+            end == PAST,
+            first as u64,
+            prompt[first..end].to_vec(),
+        )
+    };
+    let empty_two = |stepping: &mut Stepping| {
+        stepping
+            .adapter
+            .truncate_seat(&stepping.seat(2), 0)
+            .expect("seat 2 emptied");
+    };
+    empty_two(&mut stepping);
+    let whole = stepping
+        .prefill_rows_ending(&[chunk_of(0, PAST)], &[Some(PAST as u64)])
+        .expect("257 whole")
+        .remove(0);
+    assert!(finite(&whole), "the 257-token row is not finite");
+    empty_two(&mut stepping);
+    stepping
+        .prefill_rows_ending(&[chunk_of(0, SHARED)], &[Some(PAST as u64)])
+        .expect("the first 256");
+    let split = stepping
+        .prefill_rows_ending(&[chunk_of(SHARED, PAST)], &[Some(PAST as u64)])
+        .expect("the 257th alone")
+        .remove(0);
+    assert!(split == whole, "257 tokens as 256 and one: the last row");
+    empty_two(&mut stepping);
+    let attach = stepping.share(2, 7, SHARED as u64, PrefixShareRepr::SCOPE_CONTEXT, owner);
+    assert_eq!(
+        stepping.adapter.attach_prefix(&attach).expect("attached"),
+        SHARED as u64
+    );
+    let after_hit = stepping
+        .prefill_rows_ending(&[chunk_of(SHARED, PAST)], &[Some(PAST as u64)])
+        .expect("the one token past the hit")
+        .remove(0);
+    assert!(
+        after_hit == whole,
+        "a 256-token hit and one token left: the last row"
+    );
+
+    // **the execute framing on its own**: a bound word names no kind and is a decode step (`execute` carries a bound
+    // executor's decode steps only), so twenty tokens in one word are the rows of twenty one-token words
+    const SHORT: usize = 20;
+    empty_two(&mut stepping);
+    let (event, _, one_word) = stepping
+        .seat_row(2, 0, &prompt[..SHORT], next_intent())
+        .expect("twenty tokens in one execute word");
+    stepping
+        .adapter
+        .wait_event(event, u64::MAX)
+        .expect("waited");
+    empty_two(&mut stepping);
+    let mut last = Vec::new();
+    for (position, &token) in prompt[..SHORT].iter().enumerate() {
+        let (event, _, row) = stepping
+            .seat_row(2, position as u64, &[token], next_intent())
+            .expect("a one-token execute word");
+        stepping
+            .adapter
+            .wait_event(event, u64::MAX)
+            .expect("waited");
+        last = row;
+    }
+    assert!(
+        one_word == last,
+        "twenty tokens in one execute word are not twenty one-token words"
+    );
+    drop(stepping);
+    executor::reset();
+
+    // **an unbound word** (`TFS1`) carries a prompt's chunks and its decode steps alike, so it is refused by name
+    let mut unbound = Stepping::open_seated(&directory, Seating::One);
+    for tokens in [&prompt[..SHORT], &prompt[..1]] {
+        assert!(
+            unbound.step_row(0, tokens, next_intent()).is_err(),
+            "an unbound execute word of {} tokens answered",
+            tokens.len()
+        );
+        let reason = unbound
+            .adapter
+            .refusal_reason(unbound.device)
+            .expect("a refusal reason");
+        let detail =
+            String::from_utf8_lossy(&reason.detail[..reason.detail_len as usize]).into_owned();
+        assert!(
+            detail.contains("group 31"),
+            "the refusal does not name its road: {detail}"
+        );
+    }
+    println!(
+        "{release}: a prompt row and its continuations alike in one chunk, in chunks of 64, 20 and 1, beside a decode \
+         row and after a hit; 257 tokens whole, as 256 and one, and after a 256-token hit alike; twenty tokens in one \
+         execute word the rows of twenty; an unbound execute word refused; the verify's rows the steps'; continuations \
+         {fed:?}"
+    );
+    executor::reset();
+}
+
+/// **A short execute word is a decode step on the hybrid engine whatever its prompt plan** (the review of 282d5a52b,
+/// High 2): an execute word names no kind, so twenty tokens in one `TFS1` word under the W8A8 plan take the decode
+/// road, as they do with no plan, and never the int8 prompt product (Qwen3.5 0.8B, GGUF).
+///
+/// **Mutation.** Mark an execute word of several tokens a prompt chunk's: the planned word takes the int8 product and
+/// its row differs from the unplanned one, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn qwen35_08b_a_short_execute_word_takes_the_decode_road_under_w8a8() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = qwen35("Qwen3.5-0.8B-Q4_K_M.gguf");
+    let tokens: Vec<u32> = (0..20).map(|index| 1 + (index * 13) % 5000).collect();
+    let plan = [PrecisionRoleRepr::request(
+        tenta_device::plugin::repr::precision_role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::REQUIRED,
+        tenta_core_types::encoding_code::PLAN_INT8,
+        [0; 4],
+    )];
+    let mut rows = Vec::new();
+    for planned in [false, true] {
+        executor::reset();
+        let mut stepping = if planned {
+            Stepping::open_seated_planned(&path, Seating::One, &plan)
+        } else {
+            Stepping::open_seated(&path, Seating::One)
+        };
+        let (event, _, row) = stepping.step_row(0, &tokens, 7).expect("the word");
+        stepping
+            .adapter
+            .wait_event(event, u64::MAX)
+            .expect("waited");
+        rows.push(row);
+    }
+    executor::reset();
+    assert!(
+        rows[0] == rows[1],
+        "a twenty-token execute word's row moved under the W8A8 plan"
+    );
+}
+
+/// **A short execute word is a decode step on the Stream program** (the review of 282d5a52b, High 2): under the bf16
+/// prompt plan, twenty tokens of Qwen4-35B-A3B in one `TFS2` word answer the row of the same twenty in one-token words, so
+/// the word is not a prompt chunk's pass (the matrix units and the bf16 activation road), whose rows differ.
+///
+/// **Mutation.** Mark an execute word of several tokens a prompt chunk's: its pass runs the prompt road and its row
+/// differs from the one-token words', and this fails.
+#[test]
+#[ignore = "opens the Metal device and loads the Qwen4-35B-A3B MLX release"]
+fn qwen4_a_short_execute_word_is_its_one_token_words() {
+    use tenta_device::plugin::repr::SideRowKey;
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let directory = PathBuf::from(tenta_test_models::path("mlx/Qwen4-35B-A3B-oQ4e-mtp"));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: no Qwen4-35B-A3B release at {}\n",
+            directory.display()
+        );
+        return;
+    }
+    let tokens: Vec<u32> = (0..20).map(|index| 1_000 + (index * 37) % 30_000).collect();
+    let plan = [PrecisionRoleRepr::request(
+        tenta_device::plugin::repr::precision_role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::REQUIRED,
+        tenta_core_types::encoding_code::PLAN_BF16,
+        [0; 4],
+    )];
+    let (document, files) = tenta_model_formats::read_release(&directory).expect("the release");
+    struct Files(std::sync::Arc<tenta_model_formats::ReleaseFiles>);
+    impl tenta_ngram::PositionalRead for Files {
+        fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+            self.0.read_exact_at(into, at)
+        }
+    }
+    let mut stepping = Stepping::open_seated_planned(
+        &directory,
+        Seating::Windowed {
+            seats: 1,
+            pool_positions: 2048,
+            window: 2048,
+        },
+        &plan,
+    );
+    let workspace = stepping.seat(0);
+    let files = std::sync::Arc::new(files);
+    let key = |position: usize| SideRowKey {
+        slot: 0,
+        token: tokens[position],
+        position: position as u64,
+    };
+    let mut rows = Vec::new();
+    for one_word in [true, false] {
+        stepping
+            .adapter
+            .truncate_seat(&workspace, 0)
+            .expect("the seat emptied");
+        let mut side = tenta_serving::side_rows::side_rows_of_document(
+            &document,
+            Files(std::sync::Arc::clone(&files)),
+        )
+        .expect("the side rows");
+        let words: Vec<std::ops::Range<usize>> = if one_word {
+            std::iter::once(0..tokens.len()).collect()
+        } else {
+            (0..tokens.len())
+                .map(|position| position..position + 1)
+                .collect()
+        };
+        let mut last = Vec::new();
+        for (index, word) in words.into_iter().enumerate() {
+            let keys: Vec<SideRowKey> = word.clone().map(key).collect();
+            let staged = side.stage(&keys).expect("the word's side rows");
+            stepping
+                .adapter
+                .stage_side_rows(&workspace, &staged.rows)
+                .expect("staged");
+            let (event, _, row) = stepping
+                .seat_row(
+                    0,
+                    word.start as u64,
+                    &tokens[word],
+                    100 + index as u64 + if one_word { 0 } else { 1_000 },
+                )
+                .expect("the word");
+            stepping
+                .adapter
+                .wait_event(event, u64::MAX)
+                .expect("waited");
+            side.commit(staged.histories);
+            last = row;
+        }
+        rows.push(last);
+    }
+    drop(stepping);
+    executor::reset();
+    assert!(
+        rows[0] == rows[1],
+        "twenty Qwen4 tokens in one execute word are not twenty one-token words"
+    );
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 18 GB Gemma 4 31B MLX 4-bit release through the plugin's words"]
+fn gemma4_31b_4bit_release_rows_take_their_kinds_order() {
+    gemma4_31b_release_rows_take_their_kinds_order("mlx/gemma-4-31b-it-4bit");
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 33 GB Gemma 4 31B MLX 8-bit release through the plugin's words"]
+fn gemma4_31b_8bit_release_rows_take_their_kinds_order() {
+    gemma4_31b_release_rows_take_their_kinds_order("mlx/gemma-4-31b-it-8bit");
+}

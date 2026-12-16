@@ -3749,7 +3749,7 @@ impl MxQuantizeHalfKernelIr {
 impl Bf16GemmF16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 136,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3779,7 +3779,7 @@ impl F16GemmF16KernelIr {
 impl Bf16GemmF16T1KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 64,
-        kernarg_bytes: 184,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3794,7 +3794,7 @@ impl Bf16GemmF16T1KernelIr {
 impl Bf16GemmF16T16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 136,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3824,7 +3824,7 @@ impl F16GemmF16T16KernelIr {
 impl Bf16GemmF16T32KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 136,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {

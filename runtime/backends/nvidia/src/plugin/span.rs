@@ -1448,7 +1448,21 @@ impl NvidiaResidentEngine {
                         .rank_shape(rank)
                         .map_err(|error| refused(error.0))
                 },
-                group.engine.loaded_weight_bytes(),
+                // a hybrid rank's weights as its card holds them (less the embedding it keeps in host memory), the
+                // figure its placement answers
+                &group
+                    .engine
+                    .rank_shape(0)
+                    .map(|shape| crate::tp::host_kept_embedding(&shape))
+                    .map(|kept| {
+                        group
+                            .engine
+                            .loaded_weight_bytes()
+                            .iter()
+                            .map(|bytes| bytes.saturating_sub(kept))
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|error| refused(error.0))?,
             ),
             // a dense rank's weights as its card holds them, the figure its placement answers
             Self::DenseGroup(group) => group.rank_ledger(
@@ -3494,7 +3508,7 @@ pub(crate) fn tensor_placement_with(
     }
     let whole: EngineShape = placement::engine_shape(shape).map_err(|e| e.to_string())?;
     let shapes = crate::tp::rank_shapes(&whole, ranks).map_err(|e| e.0)?;
-    let weights = crate::tp::rank_weight_bytes(&whole, ranks).map_err(|e| e.0)?;
+    let weights = crate::tp::rank_weights_on_card(&whole, ranks).map_err(|e| e.0)?;
     // the rows the load of the whole model takes on the loading device's card (`plan_workspace`), from the same function
     let rows = placement::packed_prompt_rows(
         &whole,
@@ -3517,6 +3531,20 @@ pub(crate) fn tensor_placement_with(
         max_blocks: limits.max_blocks + 1,
         ..limits
     };
+    // **every rank's registered pieces, priced on every card** (a portable registration is mapped into every card of the
+    // process): each rank's page-locked buffers and the embedding it keeps in host memory (the 27B's 2.5 GB a rank, four
+    // ranks 31 MB of page tables a card the group priced nowhere)
+    let kept = crate::tp::host_kept_embedding(&whole);
+    let registered: Vec<u64> = shapes
+        .iter()
+        .flat_map(|rank| {
+            rank.host_pinned_pieces(&limits, 1)
+                .into_iter()
+                .chain(Some(kept).filter(|bytes| *bytes > 0))
+        })
+        .collect();
+    let group_tables =
+        super::runtime_overhead::registration_table_bytes(compute_capability, registered, 0);
     // Each rank is answered its own working set, priced by the shared model; the key-split prompt attention's workspace
     // is one more allocation of its pass scratch: the half-probability attention is the default of a rank.
     let working = shapes
@@ -3535,6 +3563,10 @@ pub(crate) fn tensor_placement_with(
             parts.pass_scratch.extend(
                 Some(rank.split_workspace_bytes(&loaded) as u64).filter(|bytes| *bytes > 0),
             );
+            parts.tables = Some(group_tables)
+                .filter(|bytes| *bytes > 0)
+                .into_iter()
+                .collect();
             tenta_pool_runtime::price(&parts, placement::nvidia_charge())
                 .map_err(|past| past.to_string())
         })
@@ -3674,6 +3706,38 @@ pub(crate) fn dense_tensor_placement(
 pub(crate) const SLICED_PAIR_DRAFTS_NOTHING: &str =
     "a Gemma 4 pair cut in sequence slices drafts nothing yet: serve it with --drafter off";
 
+/// **Every page-locked piece a Gemma 4 group's ranks register** (each rank's [`placement::gemma4_registered_pieces`] and
+/// its two stop records, `dense::DenseRank`'s `records`): a portable registration is mapped into every card of the
+/// process, so each card's page tables are priced over all of them.
+pub(crate) fn gemma4_group_registered(
+    honest: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::Gemma4Metadata,
+    model: &tenta_tensor_parallel::residency::ShardModel,
+    limits: &crate::engine::EngineLimits,
+    (slices, ranks): (usize, usize),
+) -> Result<Vec<u64>, String> {
+    let mut registered = Vec::new();
+    for rank in 0..ranks {
+        let own =
+            crate::tp::gemma4_group::rank_block(block, model, rank, ranks).map_err(|e| e.0)?;
+        let own_shape = own.model_shape().map_err(|e| e.to_string())?;
+        let engine = placement::gemma4_engine_of(&own_shape, &own).map_err(|e| e.to_string())?;
+        registered.extend(
+            placement::gemma4_registered_pieces(
+                if slices > 1 { honest } else { &own_shape },
+                &own,
+                &engine,
+                limits,
+                None,
+            )
+            .ok_or_else(|| tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE.to_owned())?,
+        );
+        // and the rank's two page-locked stop records (`dense::DenseRank`'s `records`)
+        registered.extend([crate::tp::STOP_RECORD_BYTES as u64; 2]);
+    }
+    Ok(registered)
+}
+
 /// **What every rank of a Gemma 4 model's group of `query.ranks` holds** (`get_tensor_placement` of a Gemma 4 shape), by
 /// the residency rule's layered cut of the model's `manifest` (`crate::tp::gemma4_group`, the figures the group's seal
 /// holds its ranks to): each rank's share of the widest kind's key heads, its pool block over its own rows (its bytes a
@@ -3781,23 +3845,7 @@ pub(crate) fn gemma4_tensor_placement(
     // process (`runtime_overhead::REGISTRATION_TABLES`), so each rank's card holds the page tables of all the group's
     // pieces, not of its own alone (four ranks of the 31B held 8 MiB a card past their own pieces' tables, a start refused
     // past its ceiling by 1.4 MB)
-    let mut registered = Vec::new();
-    for rank in 0..ranks {
-        let own =
-            crate::tp::gemma4_group::rank_block(&block, &model, rank, ranks).map_err(|e| e.0)?;
-        let own_shape = own.model_shape().map_err(|e| e.to_string())?;
-        let engine = placement::gemma4_engine_of(&own_shape, &own).map_err(|e| e.to_string())?;
-        registered.extend(
-            placement::gemma4_registered_pieces(
-                if slices > 1 { &honest } else { &own_shape },
-                &own,
-                &engine,
-                &limits,
-                None,
-            )
-            .ok_or_else(|| tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE.to_owned())?,
-        );
-    }
+    let registered = gemma4_group_registered(&honest, &block, &model, &limits, (slices, ranks))?;
     let group_tables =
         super::runtime_overhead::registration_table_bytes(compute_capability, registered, 0);
     let mut answer = (0..ranks)
@@ -5211,6 +5259,85 @@ mod tests {
                         wire.kv_heads / 2
                     }
                 );
+            }
+        }
+    }
+
+    /// **A Gemma 4 group prices on every card the page tables of every rank's registered pieces, stop records too**
+    /// (Astra's review of 59a61a3d0): for 2 and 4 ranks of the E4B and the 31B, the group's pieces hold each rank's two
+    /// 20-byte stop records, and the table bytes are the sm_86 rule computed here from its own figures (each piece rounded
+    /// up to 2 MiB and 512 KiB more, a 224 MiB lead, one 2 MiB page a whole GiB); at the boundary of the 31B's pair the
+    /// four stop records take the map past its first GiB.
+    ///
+    /// **Mutation caught:** a rank's stop records left out (the boundary's page, and their count).
+    #[test]
+    fn a_gemma4_groups_tables_count_every_ranks_pieces() {
+        use crate::tp::gemma4_group::tests::model_of;
+        const MIB: u64 = 1 << 20;
+        let expected = |pieces: &[u64]| -> u64 {
+            let mapped: u64 = pieces
+                .iter()
+                .filter(|bytes| **bytes > 0)
+                .map(|bytes| bytes.div_ceil(2 * MIB) * 2 * MIB + 512 * 1024)
+                .sum();
+            (mapped + 224 * MIB) / (1024 * MIB) * 2 * MIB
+        };
+        for (honest, block) in
+            tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            if matches!(honest.layers, 35 | 48) {
+                continue;
+            }
+            let metadata = crate::tp::gemma4_group::tests::metadata_of(&block);
+            let model = model_of(&metadata);
+            let whole = placement::gemma4_engine_of(&honest, &block).expect("the engine shape");
+            for (ranks, seats, positions) in
+                [(2, 4, 4096), (4, 4, 4096), (2, 8, 32_768), (4, 8, 32_768)]
+            {
+                // (E4B's key heads do not divide over four cards)
+                if ranks == 4 && honest.layers == 42 {
+                    continue;
+                }
+                let limits = placement::working_limits(
+                    &whole,
+                    (seats, positions, 2048),
+                    None,
+                    None,
+                    Some((8, 6)),
+                )
+                .expect("the limits");
+                let pieces = gemma4_group_registered(&honest, &block, &model, &limits, (1, ranks))
+                    .expect("the group's pieces");
+                let stops = pieces
+                    .iter()
+                    .filter(|bytes| **bytes == crate::tp::STOP_RECORD_BYTES as u64)
+                    .count();
+                assert_eq!(stops, 2 * ranks, "{} layers, {ranks} ranks", honest.layers);
+                let tables = crate::plugin::runtime_overhead::registration_table_bytes(
+                    Some((8, 6)),
+                    pieces.iter().copied(),
+                    0,
+                );
+                assert_eq!(
+                    tables,
+                    expected(&pieces),
+                    "{} layers, {ranks} ranks at {positions}",
+                    honest.layers
+                );
+                // the boundary: a pair at 32,768 positions maps 1,017 MiB with the lead before its four stop records
+                // (no page), 1,027 MiB with them (one page a card)
+                if (ranks, positions) == (2, 32_768) {
+                    let without: Vec<u64> = pieces
+                        .iter()
+                        .copied()
+                        .filter(|bytes| *bytes != crate::tp::STOP_RECORD_BYTES as u64)
+                        .collect();
+                    assert_eq!(expected(&without), 0, "{} layers", honest.layers);
+                    assert_eq!(tables, 2 * MIB, "{} layers", honest.layers);
+                }
+                if ranks == 4 {
+                    assert!(tables >= 2 * MIB, "four ranks of the 31B map past a GiB");
+                }
             }
         }
     }

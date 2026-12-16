@@ -74,8 +74,12 @@ fn the_pipelined_fp4_and_tiled_fp8_products_are_the_frozen_ptx() {
         ),
         ("fp8 tiled wide 2", hash(q8_gemm::fp8_gemm_tiled_wide(t, 2))),
         ("fp8 tiled wide 3", hash(q8_gemm::fp8_gemm_tiled_wide(t, 3))),
+        (
+            "fp8 tensor-map 3",
+            hash(q8_gemm::fp8_gemm_tiled_wide_tma(t, 3)),
+        ),
     ];
-    let frozen: [(&str, u64); 12] = [
+    let frozen: [(&str, u64); 13] = [
         ("mxfp4 pipelined 128:3:2:2", 0xaa84_87a8_eb38_1f95),
         ("mxfp4 pipelined 128:3:2:1", 0x7c06_0672_9f0f_2e79),
         ("mxfp4 pipelined 64:3:4:2", 0x267b_9b5e_e040_2c9e),
@@ -88,8 +92,12 @@ fn the_pipelined_fp4_and_tiled_fp8_products_are_the_frozen_ptx() {
         ("nvfp4 pipelined 128:3:2", 0x1f0a_a880_c8a1_11f5),
         ("nvfp4 pipelined silu 128:3", 0x17aa_3200_934b_3468),
         ("fp8 tiled stages 3", 0xb3fa_e6a7_79dd_3181),
-        ("fp8 tiled wide 2", 0x4712_b2a3_d015_d3de),
-        ("fp8 tiled wide 3", 0xb71d_01ae_3798_9084),
+        // moved by the epilogue's move into `emit_fp8_wide_epilogue`, shared with the tensor-map tile: its registers are
+        // numbered after the main loop's; every tile the same bytes (`fp8_gemm_identity`)
+        ("fp8 tiled wide 2", 0x7626_e6b7_546f_3ffd),
+        ("fp8 tiled wide 3", 0xcdcc_054b_2c8a_c81b),
+        // moved by the producer's acquire of the map and the consumers' fence before each release (the review of 4308833c7)
+        ("fp8 tensor-map 3", 0xd4de_5709_88ac_9e0e),
     ];
     let moved: Vec<String> = got
         .iter()

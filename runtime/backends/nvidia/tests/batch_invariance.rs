@@ -1797,6 +1797,153 @@ fn hybrid_tensor_group_prompts_cut_in_passes_of_256_or_wide_give_the_same_bytes(
     }
 }
 
+/// **A hybrid prompt balanced at its tail answers its bits under every cut on the 256 grid, and from a seat restored at
+/// every grid point** (ADR-0055 amendment of 2026-12-15, the proof `tenta`'s `backend::tail_balance` row rests on): the
+/// hybrid engine over Qwen 3.8 27B MXFP4 W4A4 and Q4_K_M, eight layers, one card (the NVFP4 + FP8 release loads only
+/// through the producer; its product kernels are held to one answer at every tile by `nvfp4_gemm_identity` and
+/// `fp8_gemm_identity`, and its recurrence, convolution and attention are these). A 2,086-token prompt is run cold in the balanced passes 1,024, 512 and 550 (the tail
+/// cut at 1,536, `tenta_schedule::planner::balanced_tail_cut` under the row's floor 240 and grid 256): its last prompt row,
+/// two decode rows and whole state are the reference. The same prompt run on the pinned grid (1,024, 1,024, 38), and on
+/// that grid with one more cut at each 256 point, answers the same. Then, for every 256 point `p` up to 2,048 (the chunk
+/// point the balance drops among them), a seat is run cold in the balanced passes to the pass that reaches `p`, its page
+/// at `p` read (a pass's end, or the boundary its staging kept inside the pass), written into an empty seat that shares
+/// the first `p / 16` cache blocks, and continued from `p` as the flow cuts a hit there: it answers the reference.
+///
+/// **Mutation.** Run the balanced tail's second pass from a position off the delta rule's groups, or read the staging of
+/// another boundary: the restored seat differs from the reference.
+#[test]
+#[ignore = "opens card 0 and reads the Qwen 3.8 27B MXFP4 and Q4_K_M files"]
+fn a_hybrid_prompt_balanced_at_its_tail_answers_every_grid_cut_and_restore_alike() {
+    let mxfp4 = std::env::var("TENTA_QWEN_MXFP4").unwrap_or_else(|_| qwen_mxfp4_file().to_owned());
+    let q4k = std::env::var("TENTA_QWEN_Q4K").unwrap_or_else(|_| qwen_q4k_file().to_owned());
+    for path in [mxfp4, q4k] {
+        balanced_tail_cuts_agree(&path);
+        eprintln!("{path}: every cut and restore answers the balanced run");
+    }
+}
+
+/// [`a_hybrid_prompt_balanced_at_its_tail_answers_every_grid_cut_and_restore_alike`] over one model file.
+fn balanced_tail_cuts_agree(path: &str) {
+    const TOTAL: usize = 2086;
+    const DECODES: usize = 2;
+    const GRID: usize = 256;
+    const CHUNK: usize = 1024;
+    const CUT: usize = 1536;
+    let Some(mut file) = open_model(path) else {
+        return;
+    };
+    let seats = 4;
+    let limits = limits_of(seats, TOTAL + DECODES + 32, CHUNK);
+    let mut engine = Engine::from_gguf(&open_card(), &mut file, limits, Some(LAYERS)).unwrap();
+    assert!(engine.interior_snapshots(), "the engine keeps no staging");
+    let text = tokens(2086, TOTAL + DECODES, 240_000);
+    let table = |slot: usize| -> Vec<u32> {
+        (0..limits.max_blocks)
+            .map(|b| (slot * limits.max_blocks + b) as u32)
+            .collect()
+    };
+    let hash = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    let rows_of = |slot: usize, first: usize, width: usize| -> Vec<StepRow> {
+        (first..first + width)
+            .map(|p| step_row(slot, text[p], p))
+            .collect()
+    };
+    // the passes of a run from `from` to each of `ends`, the last pass's last row's logits kept
+    let run = |engine: &mut Engine, slot: usize, from: usize, ends: &[usize]| -> u64 {
+        let mut first = from;
+        let mut last = 0;
+        for &end in ends {
+            let width = end - first;
+            engine
+                .step_prompt(&rows_of(slot, first, width), width, false)
+                .unwrap();
+            last = fingerprint(&engine.logits(width - 1).unwrap());
+            first = end;
+        }
+        last
+    };
+    let finish = |engine: &mut Engine, slot: usize, last: u64| -> [u64; 4] {
+        let mut answer = [last, 0, 0, 0];
+        for step in 0..DECODES {
+            let p = TOTAL + step;
+            engine.step(&[step_row(slot, text[p], p)], 1).unwrap();
+            answer[1 + step] = fingerprint(&engine.logits(0).unwrap());
+        }
+        answer[3] = hash(&engine.snapshot_slot(slot).unwrap());
+        answer
+    };
+    let fresh = |engine: &mut Engine, slot: usize| {
+        engine.set_table_row(slot, &table(slot)).unwrap();
+        engine.reset_slot(slot).unwrap();
+    };
+    // the flow's cuts of a run from `from` under the tail cut: the chunk point 2,048 is dropped
+    let balanced = |from: usize| -> Vec<usize> {
+        [CHUNK, CUT, TOTAL]
+            .into_iter()
+            .filter(|end| *end > from)
+            .collect()
+    };
+    fresh(&mut engine, 0);
+    let last = run(&mut engine, 0, 0, &balanced(0));
+    let reference = finish(&mut engine, 0, last);
+
+    // the pinned grid, and the pinned grid with one more cut at every grid point
+    let mut cuts: Vec<Vec<usize>> = vec![vec![CHUNK, 2 * CHUNK, TOTAL]];
+    for point in (GRID..TOTAL).step_by(GRID) {
+        let mut ends = vec![CHUNK, 2 * CHUNK, TOTAL, point];
+        ends.sort_unstable();
+        ends.dedup();
+        cuts.push(ends);
+    }
+    for ends in &cuts {
+        fresh(&mut engine, 1);
+        let last = run(&mut engine, 1, 0, ends);
+        assert_eq!(
+            finish(&mut engine, 1, last),
+            reference,
+            "the prompt cut at {ends:?} differs from its balanced run"
+        );
+    }
+
+    // a seat restored at every grid point, continued as the flow cuts a hit there
+    for point in (GRID..=2 * CHUNK).step_by(GRID) {
+        fresh(&mut engine, 3);
+        let mut first = 0;
+        let page = loop {
+            let end = balanced(first)[0];
+            let width = end - first;
+            engine
+                .step_prompt(&rows_of(3, first, width), width, false)
+                .unwrap();
+            if end == point {
+                break engine.snapshot_slot(3).unwrap();
+            }
+            if end > point {
+                let rows = (point - first) as u32;
+                assert_eq!(engine.interior_rows(3, point as u64), Some(rows));
+                break engine.snapshot_interior(3, rows).unwrap();
+            }
+            first = end;
+        };
+        let shared = point / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let mut row = table(2);
+        row[..shared].copy_from_slice(&table(3)[..shared]);
+        engine.set_table_row(2, &row).unwrap();
+        engine.reset_slot(2).unwrap();
+        engine.restore_slot(2, &page).unwrap();
+        let last = run(&mut engine, 2, point, &balanced(point));
+        assert_eq!(
+            finish(&mut engine, 2, last),
+            reference,
+            "a seat restored at {point} differs from the balanced cold run"
+        );
+    }
+}
+
 /// **The snapshots a tensor group keeps inside a wide prompt pass are the pages of cold prefix runs, and a prefix restored from one
 /// continues to the cold run's bytes.** One 1,024-row pass of seat 0 on a group of the cards `TENTA_GROUP_CARDS` (Qwen 3.8 27B
 /// MXFP4, eight layers) leaves the recurrent state and window at 256, 512 and 768 rows in the ranks' staging; each page (every

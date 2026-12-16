@@ -418,6 +418,25 @@ fn digest(row: &[f32]) -> u64 {
         })
 }
 
+/// **`engine.step_from` as a prompt chunk**: marked a prompt's rows for its passes alone, as the served word marks a chunk
+/// not marked a decode row (the order by row kind of Gemma 4's affine planes, ADR-0050 amendment of 2026-12-15).
+#[allow(clippy::too_many_arguments)]
+fn prompt_from(
+    engine: &mut DenseEngine,
+    device: &MetalDevice,
+    arena: &ArenaView<'_>,
+    seat: usize,
+    first: usize,
+    tokens: &[u32],
+    chunk: usize,
+    pick: Pick,
+) -> crate::refusal::AppleResult<crate::engine::PassAnswers> {
+    engine.set_prompt_rows(true);
+    let answers = engine.step_from(device, arena, seat, first, tokens, chunk, pick);
+    engine.set_prompt_rows(false);
+    answers
+}
+
 /// **`seat` stepped through `prompt` from position 0 in passes of `chunk` and `decodes` decode steps**: the prompt's last
 /// row and one row a decode step, each decode token the greedy pick of the row before it, or `forced`'s where given.
 #[allow(clippy::too_many_arguments)]
@@ -432,8 +451,7 @@ fn run(
     forced: Option<&[u32]>,
 ) -> (Vec<Vec<f32>>, Vec<u32>) {
     let mut rows = vec![
-        engine
-            .step_from(device, arena, seat, 0, prompt, chunk, Pick::Logits)
+        prompt_from(engine, device, arena, seat, 0, prompt, chunk, Pick::Logits)
             .expect("the prompt")
             .rows,
     ];
@@ -936,17 +954,17 @@ fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     );
     for (seat, tokens) in prompts.iter().enumerate().skip(1) {
         let before = tokens.len() - BATCHED;
-        engine
-            .step_from(
-                device,
-                &arena,
-                seat,
-                0,
-                &tokens[..before],
-                PASS,
-                Pick::Nothing,
-            )
-            .expect("a seat's prompt before the batch");
+        prompt_from(
+            &mut engine,
+            device,
+            &arena,
+            seat,
+            0,
+            &tokens[..before],
+            PASS,
+            Pick::Nothing,
+        )
+        .expect("a seat's prompt before the batch");
     }
     let runs: Vec<(usize, usize, &[u32])> = (0..SEATS)
         .map(|seat| {
@@ -955,9 +973,10 @@ fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
         })
         .collect();
     let vocabulary = image.vocabulary();
-    let batched = engine
-        .gemma4_runs(device, &arena, &runs, &[Pick::Logits; SEATS])
-        .expect("the batched prompt");
+    engine.set_prompt_rows(true);
+    let batched = engine.gemma4_runs(device, &arena, &runs, &[Pick::Logits; SEATS]);
+    engine.set_prompt_rows(false);
+    let batched = batched.expect("the batched prompt");
     assert_eq!(batched.rows.len(), SEATS * vocabulary);
     assert_eq!(
         bits(&batched.rows[..vocabulary]),
@@ -986,8 +1005,7 @@ fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     let long = prompt(41, LONG_PROMPT);
     let next = 1_234_u32;
     let whole_and_after = |engine: &mut DenseEngine, chunk: usize| {
-        let last = engine
-            .step_from(device, &arena, 1, 0, &long, chunk, Pick::Logits)
+        let last = prompt_from(engine, device, &arena, 1, 0, &long, chunk, Pick::Logits)
             .expect("the prompt")
             .rows;
         let after = engine
@@ -1086,17 +1104,17 @@ fn rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {
             while first < tokens.len() {
                 let width = widths[pass.min(widths.len() - 1)].min(tokens.len() - first);
                 let last = first + width == tokens.len();
-                let answers = engine
-                    .step_from(
-                        device,
-                        &arena,
-                        0,
-                        first,
-                        &tokens[first..first + width],
-                        width,
-                        if last { Pick::Logits } else { Pick::Nothing },
-                    )
-                    .expect("a pass");
+                let answers = prompt_from(
+                    &mut engine,
+                    device,
+                    &arena,
+                    0,
+                    first,
+                    &tokens[first..first + width],
+                    width,
+                    if last { Pick::Logits } else { Pick::Nothing },
+                )
+                .expect("a pass");
                 if last {
                     rows.push(bits(&answers.rows));
                 }
@@ -1131,10 +1149,18 @@ fn rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {
                 "{length} tokens: the prompt would not take the pipelined road"
             );
             let mut rows = vec![bits(
-                &engine
-                    .step_from(device, &arena, 0, 0, &tokens, chunk, Pick::Logits)
-                    .expect("the prompt in one call")
-                    .rows,
+                &prompt_from(
+                    &mut engine,
+                    device,
+                    &arena,
+                    0,
+                    0,
+                    &tokens,
+                    chunk,
+                    Pick::Logits,
+                )
+                .expect("the prompt in one call")
+                .rows,
             )];
             for &token in &decodes {
                 rows.push(bits(

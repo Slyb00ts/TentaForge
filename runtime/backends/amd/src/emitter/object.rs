@@ -2227,13 +2227,13 @@ fn gemma4_soft_cap_spec() -> ModuleSpec {
     }
 }
 
-/// The interleave of a `Q4_0` plane: VGPRs up to `v39`, five granules of eight.
+/// The interleave of a `Q4_0` plane, and the measure of a `BF16` one: VGPRs up to `v133`, seventeen granules of eight.
 fn gemma4_interleave_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-interleave-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::Interleave.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0004,
+        compute_pgm_rsrc1: 0xe00f_0010,
         source_bytes: Gemma4Kernel::Interleave.source_ir(),
         program: gemma4_interleave_program().to_vec(),
     }

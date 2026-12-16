@@ -1056,6 +1056,332 @@ pub fn fp8_gemm_tiled_wide(target: Target, stages: u32) -> Result<PtxKernel, Emi
     )
 }
 
+/// The bytes of one stage of [`fp8_gemm_tiled_wide_tma`]'s ring, 128 codes of `k`: the weight tile (eight row tiles'
+/// 2,048 bytes, two of [`fp8_gemm_tiled_wide`]'s chunks each) then the activation tile (128 tokens of 128 codes, the
+/// tensor map's 128-byte swizzle).
+pub const FP8_TMA_STAGE_BYTES: u32 = 2 * 16384;
+/// The weight tile's bytes inside a stage.
+const FP8_TMA_W_BYTES: u32 = 16384;
+/// The threads of [`fp8_gemm_tiled_wide_tma`]: eight consumer warps and one producer warp.
+const FP8_TMA_THREADS: u32 = 288;
+
+/// The dynamic shared bytes of [`fp8_gemm_tiled_wide_tma`] with `stages` stages: the alignment of its ring to 1,024
+/// bytes, the barriers' 1,024, then the ring.
+#[must_use]
+pub const fn fp8_wide_tma_shared_bytes(stages: u32) -> u32 {
+    2048 + stages * FP8_TMA_STAGE_BYTES
+}
+
+/// The bytes of a tensor map (`CUtensorMap`), as the engine uploads one and the producer acquires it.
+pub const FP8_TENSOR_MAP_BYTES: usize = 128;
+
+/// Builds `fp8_gemm_tiled_wide_tma`: [`fp8_gemm_tiled_wide`]'s tile (128 weight rows by 128 tokens, eight warps four by
+/// two, the same fragments and the same `mma` chain, so the same bits) **fed by a producer warp**: its first lane issues
+/// a stage of 128 codes as eight bulk copies of the weight tile's row tiles (2,048 bytes each) and one
+/// `cp.async.bulk.tensor` of the activation tile over the tensor map `x_map` (the codes as `[m][k]` bytes, boxes of 128
+/// bytes by 128 rows, the 128-byte swizzle), each
+/// stage's arrival counted by its `full` barrier and its release by the eight consumer warps on its `empty` one. The
+/// consumers read the activation fragments by `ldmatrix` at the swizzled chunk (`chunk ^ (token & 7)`), so no two
+/// lanes of a phase share a bank. Two proxy fences hold the ring: the producer acquires the map through the tensor-map
+/// proxy before its first copy, and every consumer lane fences its generic reads of a stage against the async proxy
+/// before the warp releases it. Parameters: `w_codes`, `w_scale`, `x_map` (a device copy of the 128-byte map),
+/// `x_scale`, `out`, `k`, `n`, `m`. Launch: [`fp8_wide_tma_launch_config`].
+///
+/// # Errors
+/// A builder error, or [`EmitError::BadOperand`] off sm_121a or for a ring of other than two or three stages.
+#[allow(clippy::too_many_lines)]
+pub fn fp8_gemm_tiled_wide_tma(target: Target, stages: u32) -> Result<PtxKernel, EmitError> {
+    if target != Target::Sm121a {
+        return Err(EmitError::BadOperand(
+            "the tensor-map FP8 tile is sm_121a's",
+        ));
+    }
+    if !(2..=3).contains(&stages) {
+        return Err(EmitError::BadOperand(
+            "a tensor-map FP8 ring of two or three stages",
+        ));
+    }
+    let mut k = KernelBuilder::new(target, "fp8_gemm_tiled_wide_tma")?;
+    k.exact_block([FP8_TMA_THREADS, 1, 1])?;
+    k.min_ctas(1);
+    k.shared(0, fp8_wide_tma_shared_bytes(stages));
+    for name in ["w_codes", "w_scale", "x_map", "x_scale", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "n", "m"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (w_data, w_scale) = (k.ld_param("w_codes")?, k.ld_param("w_scale")?);
+    let (x_map, x_scale, out) = (
+        k.ld_param("x_map")?,
+        k.ld_param("x_scale")?,
+        k.ld_param("out")?,
+    );
+    let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let (stop, p) = (pr(&mut k), pr(&mut k));
+    let (chunks, n_less) = (r(&mut k), r(&mut k));
+    k.line(format!("setp.eq.u32 {stop}, {m}, 0;"));
+    k.line(format!("@{stop} ret;"));
+    k.line(format!("shr.u32 {chunks}, {kk}, 7;"));
+    k.line(format!("setp.eq.u32 {stop}, {chunks}, 0;"));
+    k.line(format!("@{stop} ret;"));
+    k.line(format!("sub.u32 {n_less}, {n}, 1;"));
+    let (tid, wid, lane, g, t, row_base, tok_base) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {g}, {tid}, 2;"));
+    k.line(format!("and.b32 {g}, {g}, 7;"));
+    k.line(format!("and.b32 {t}, {tid}, 3;"));
+    // token tiles vary fastest across the grid, as the wide tile's
+    k.line(format!("mov.u32 {row_base}, %ctaid.y;"));
+    k.line(format!("shl.b32 {row_base}, {row_base}, 7;"));
+    k.line(format!("mov.u32 {tok_base}, %ctaid.x;"));
+    k.line(format!("shl.b32 {tok_base}, {tok_base}, 7;"));
+    // the barriers at a 1,024-byte boundary: full[s] at +8 s, empty[s] at +64 + 8 s; the ring 1,024 bytes on
+    let (bars, ring) = (r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {bars}, smem;"));
+    k.line(format!("add.u32 {bars}, {bars}, 1023;"));
+    k.line(format!("and.b32 {bars}, {bars}, -1024;"));
+    k.line(format!("add.u32 {ring}, {bars}, 1024;"));
+    k.line(format!("setp.eq.u32 {p}, {tid}, 0;"));
+    for s in 0..stages {
+        k.line(format!(
+            "@{p} mbarrier.init.shared::cta.b64 [{bars}+{}], 1;",
+            8 * s
+        ));
+        k.line(format!(
+            "@{p} mbarrier.init.shared::cta.b64 [{bars}+{}], 8;",
+            64 + 8 * s
+        ));
+    }
+    k.line("fence.mbarrier_init.release.cluster;");
+    k.line("fence.proxy.async.shared::cta;");
+    k.line("bar.sync 0;");
+    k.line(format!("setp.eq.u32 {p}, {wid}, 8;"));
+    k.line(format!("@{p} bra PRODUCER;"));
+
+    // ---- the consumers: fp8_gemm_tiled_wide's warp tile over the ring
+    let (wr, wc, tmp, tmp2) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("and.b32 {wr}, {wid}, 3;"));
+    k.line(format!("shr.u32 {wc}, {wid}, 2;"));
+    let acc: Vec<[crate::emitter::Reg; 4]> = (0..16)
+        .map(|_| [f(&mut k), f(&mut k), f(&mut k), f(&mut k)])
+        .collect();
+    for reg in acc.iter().flatten() {
+        k.line(format!("mov.b32 {reg}, 0f00000000;"));
+    }
+    let a: [[crate::emitter::Reg; 4]; 2] =
+        [(); 2].map(|()| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)]);
+    let b: [[crate::emitter::Reg; 4]; 4] =
+        [(); 4].map(|()| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)]);
+    // A: the warp's two row tiles are row tiles 2 wr and 2 wr + 1 of 2,048 bytes (two chunks of two runs of 512); a
+    // lane reads its 16 bytes of each run
+    let fa = r(&mut k);
+    k.line(format!("shl.b32 {fa}, {lane}, 4;"));
+    k.line(format!("mad.lo.u32 {fa}, {wr}, 4096, {fa};"));
+    k.line(format!("add.u32 {fa}, {fa}, {ring};"));
+    // B: lane l addresses token `wc * 64 + (l & 7) + 8 (l >> 4 & 1)` (128 bytes a token), chunk `4 h + (l >> 3 & 1) +
+    // 2 u` of its codes (half h of the stage, step u), stored at chunk `^ (token & 7)` (the 128-byte swizzle; the
+    // token's bits past the third are multiples of 8, so `token & 7` is `l & 7`)
+    let fb: [crate::emitter::Reg; 4] = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    let (row, sw, chunk) = (r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("and.b32 {row}, {lane}, 7;"));
+    k.line(format!("shr.u32 {tmp}, {lane}, 4;"));
+    k.line(format!("and.b32 {tmp}, {tmp}, 1;"));
+    k.line(format!("mad.lo.u32 {row}, {tmp}, 8, {row};"));
+    k.line(format!("mad.lo.u32 {row}, {wc}, 64, {row};"));
+    k.line(format!("and.b32 {sw}, {lane}, 7;"));
+    for (hu, reg) in fb.iter().enumerate() {
+        k.line(format!("shr.u32 {chunk}, {lane}, 3;"));
+        k.line(format!("and.b32 {chunk}, {chunk}, 1;"));
+        k.line(format!(
+            "add.u32 {chunk}, {chunk}, {};",
+            4 * (hu / 2) + 2 * (hu % 2)
+        ));
+        k.line(format!("xor.b32 {chunk}, {chunk}, {sw};"));
+        k.line(format!("shl.b32 {chunk}, {chunk}, 4;"));
+        k.line(format!("mad.lo.u32 {reg}, {row}, 128, {chunk};"));
+        k.line(format!("add.u32 {reg}, {reg}, {FP8_TMA_W_BYTES};"));
+        k.line(format!("add.u32 {reg}, {reg}, {ring};"));
+    }
+    let (cnt, si, ph, off, bar) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (wrap, again) = (pr(&mut k), pr(&mut k));
+    for reg in [cnt, si, ph, off] {
+        k.line(format!("mov.u32 {reg}, 0;"));
+    }
+    k.label("CLOOP")?;
+    k.line(format!("shl.b32 {bar}, {si}, 3;"));
+    k.line(format!("add.u32 {bar}, {bar}, {bars};"));
+    k.label("CWAIT")?;
+    k.line(format!(
+        "mbarrier.try_wait.parity.shared::cta.b64 {p}, [{bar}], {ph};"
+    ));
+    k.line(format!("@!{p} bra CWAIT;"));
+    for hu in 0..4u32 {
+        let (h, u) = (hu / 2, hu % 2);
+        k.line(format!("add.u32 {tmp}, {fa}, {off};"));
+        for (mt, frag) in a.iter().enumerate() {
+            k.line(format!(
+                "ld.shared.v4.u32 {{{},{},{},{}}}, [{tmp}+{}];",
+                frag[0],
+                frag[1],
+                frag[2],
+                frag[3],
+                2048 * mt as u32 + 1024 * h + 512 * u
+            ));
+        }
+        k.line(format!("add.u32 {tmp2}, {}, {off};", fb[hu as usize]));
+        for (jj, frag) in b.iter().enumerate() {
+            k.line(format!(
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{tmp2}+{}];",
+                frag[0],
+                frag[1],
+                frag[2],
+                frag[3],
+                jj as u32 * 16 * 128
+            ));
+        }
+        for (mt, frag) in a.iter().enumerate() {
+            for (jj, pair) in b.iter().enumerate() {
+                k.mma_e4m3_m16n8k32(acc[mt * 8 + 2 * jj], *frag, [pair[0], pair[1]])?;
+                k.mma_e4m3_m16n8k32(acc[mt * 8 + 2 * jj + 1], *frag, [pair[2], pair[3]])?;
+            }
+        }
+    }
+    // the stage's fragments are in registers: each lane orders its reads of the stage (the generic proxy) before the
+    // async proxy's refill of it that the release lets the producer issue, then the warp gives the stage back
+    k.line("fence.proxy.async.shared::cta;");
+    k.line("bar.warp.sync 0xffffffff;");
+    k.line(format!("setp.eq.u32 {p}, {lane}, 0;"));
+    k.line(format!(
+        "@{p} mbarrier.arrive.shared::cta.b64 _, [{bar}+64];"
+    ));
+    k.line(format!("add.u32 {si}, {si}, 1;"));
+    k.line(format!("add.u32 {off}, {off}, {FP8_TMA_STAGE_BYTES};"));
+    k.line(format!("setp.eq.u32 {wrap}, {si}, {stages};"));
+    k.line(format!("@{wrap} mov.u32 {si}, 0;"));
+    k.line(format!("@{wrap} mov.u32 {off}, 0;"));
+    k.line(format!("@{wrap} xor.b32 {ph}, {ph}, 1;"));
+    k.line(format!("add.u32 {cnt}, {cnt}, 1;"));
+    k.line(format!("setp.lt.u32 {again}, {cnt}, {chunks};"));
+    k.line(format!("@{again} bra CLOOP;"));
+    k.line("bra EPILOGUE;");
+
+    // ---- the producer: warp 8's first lane issues every stage
+    k.label("PRODUCER")?;
+    k.line(format!("setp.ne.u32 {p}, {lane}, 0;"));
+    k.line(format!("@{p} ret;"));
+    // the map was written by a copy from the host (the generic proxy): the tensor-map proxy acquires it at system scope
+    // before its first read, so a map written again into the same bytes (a reload's) is never read stale
+    k.line(format!(
+        "fence.proxy.tensormap::generic.acquire.sys [{x_map}], {FP8_TENSOR_MAP_BYTES};"
+    ));
+    // row tile q of the block (q < 8) is weight tile `min(row_base / 16 + q, n / 16 - 1)`: its stage s (two chunks of
+    // 64 codes) at `(tile * 4 stages + 4 s) * 512`
+    let (steps_total, tiles_less) = (r(&mut k), r(&mut k));
+    k.line(format!("shl.b32 {steps_total}, {chunks}, 2;"));
+    k.line(format!("shr.u32 {tiles_less}, {n}, 4;"));
+    k.line(format!("sub.u32 {tiles_less}, {tiles_less}, 1;"));
+    let src: Vec<crate::emitter::Reg> = (0..8).map(|_| rd(&mut k)).collect();
+    for (q, reg) in src.iter().enumerate() {
+        k.line(format!("shr.u32 {tmp}, {row_base}, 4;"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {q};"));
+        k.line(format!("min.u32 {tmp}, {tmp}, {tiles_less};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {steps_total};"));
+        k.line(format!("mad.wide.u32 {reg}, {tmp}, 512, {w_data};"));
+    }
+    let (pc, psi, pph, dst, x) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    for reg in [pc, psi, pph] {
+        k.line(format!("mov.u32 {reg}, 0;"));
+    }
+    k.label("PLOOP")?;
+    k.line(format!("setp.ge.u32 {p}, {pc}, {chunks};"));
+    k.line(format!("@{p} ret;"));
+    k.line(format!("shl.b32 {bar}, {psi}, 3;"));
+    k.line(format!("add.u32 {bar}, {bar}, {bars};"));
+    // a stage's second use and later wait for its release by the use before (parity of that release)
+    k.line(format!("setp.lt.u32 {p}, {pc}, {stages};"));
+    k.line(format!("@{p} bra PISSUE;"));
+    k.label("PWAIT")?;
+    k.line(format!(
+        "mbarrier.try_wait.parity.shared::cta.b64 {p}, [{bar}+64], {pph};"
+    ));
+    k.line(format!("@!{p} bra PWAIT;"));
+    k.label("PISSUE")?;
+    k.line(format!(
+        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [{bar}], {FP8_TMA_STAGE_BYTES};"
+    ));
+    k.line(format!("mul.lo.u32 {dst}, {psi}, {FP8_TMA_STAGE_BYTES};"));
+    k.line(format!("add.u32 {dst}, {dst}, {ring};"));
+    for (q, reg) in src.iter().enumerate() {
+        k.line(format!(
+            "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [{dst}+{}], [{reg}], 2048, [{bar}];",
+            2048 * q
+        ));
+        k.line(format!("add.u64 {reg}, {reg}, 2048;"));
+    }
+    k.line(format!("add.u32 {dst}, {dst}, {FP8_TMA_W_BYTES};"));
+    k.line(format!("shl.b32 {x}, {pc}, 7;"));
+    k.line(format!(
+        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [{dst}], [{x_map}, {{{x}, {tok_base}}}], [{bar}];"
+    ));
+    k.line(format!("add.u32 {pc}, {pc}, 1;"));
+    k.line(format!("add.u32 {psi}, {psi}, 1;"));
+    k.line(format!("setp.eq.u32 {wrap}, {psi}, {stages};"));
+    k.line(format!("@{wrap} mov.u32 {psi}, 0;"));
+    // the release a stage waits for from its third use on is the next phase's
+    k.line(format!("setp.gt.u32 {p}, {pc}, {stages};"));
+    k.line(format!("and.pred {p}, {p}, {wrap};"));
+    k.line(format!("@{p} xor.b32 {pph}, {pph}, 1;"));
+    k.line("bra PLOOP;");
+
+    k.label("EPILOGUE")?;
+    emit_fp8_wide_epilogue(
+        k,
+        &acc,
+        WideOut {
+            wr,
+            wc,
+            t,
+            g,
+            row_base,
+            tok_base,
+            n,
+            n_less,
+            m,
+            w_scale,
+            x_scale,
+            out,
+        },
+    )
+}
+
+/// The launch of [`fp8_gemm_tiled_wide_tma`] with `stages` stages for `n` rows of `k` elements and `m` tokens.
+#[must_use]
+pub fn fp8_wide_tma_launch_config(k: u32, n: u32, m: u32, stages: u32) -> Option<LaunchConfig> {
+    if !k.is_multiple_of(128) {
+        return None;
+    }
+    tiled_tokens_launch_config(k, n, m, FP8_WIDE_TOKENS).map(|config| LaunchConfig {
+        block: [FP8_TMA_THREADS, 1, 1],
+        dynamic_shared_bytes: fp8_wide_tma_shared_bytes(stages),
+        ..config
+    })
+}
+
 /// The launch of [`fp8_gemm_tiled_wide`] with `stages` stages for `n` rows of `k` elements and `m` tokens.
 #[must_use]
 pub fn fp8_wide_launch_config(k: u32, n: u32, m: u32, stages: u32) -> Option<LaunchConfig> {
@@ -1782,6 +2108,68 @@ fn fp8_wide_consumer(
     k.line(format!("setp.lt.u32 {again}, {cnt}, {chunks};"));
     k.line(format!("@{again} bra LOOP;"));
 
+    emit_fp8_wide_epilogue(
+        k,
+        &acc,
+        WideOut {
+            wr,
+            wc,
+            t,
+            g,
+            row_base,
+            tok_base,
+            n,
+            n_less,
+            m,
+            w_scale,
+            x_scale,
+            out,
+        },
+    )
+}
+
+/// The thread's place in the wide tile's outputs and the product's operands, which [`emit_fp8_wide_epilogue`] reads.
+#[derive(Clone, Copy)]
+struct WideOut {
+    wr: crate::emitter::Reg,
+    wc: crate::emitter::Reg,
+    t: crate::emitter::Reg,
+    g: crate::emitter::Reg,
+    row_base: crate::emitter::Reg,
+    tok_base: crate::emitter::Reg,
+    n: crate::emitter::Reg,
+    n_less: crate::emitter::Reg,
+    m: crate::emitter::Reg,
+    w_scale: crate::emitter::Reg,
+    x_scale: crate::emitter::Reg,
+    out: crate::emitter::Reg,
+}
+
+/// **The wide tile's outputs** (both FP8 128-token tiles): `out[token][row] = (xs * ws) * acc` for the warp's two row
+/// tiles by eight token tiles, a row or token past the product's not stored.
+fn emit_fp8_wide_epilogue(
+    mut k: KernelBuilder,
+    acc: &[[crate::emitter::Reg; 4]],
+    at: WideOut,
+) -> Result<PtxKernel, EmitError> {
+    let WideOut {
+        wr,
+        wc,
+        t,
+        g,
+        row_base,
+        tok_base,
+        n,
+        n_less,
+        m,
+        w_scale,
+        x_scale,
+        out,
+    } = at;
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let tmp2 = r(&mut k);
     // out[token][row]: (xs * ws) * acc
     let (row0, row1, tok, tok0, tok1, idx, m_less) = (
         r(&mut k),
@@ -2156,6 +2544,63 @@ pub fn embedding_gather_affine_f32(target: Target) -> Result<PtxKernel, EmitErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The tensor-map tile's proxy fences stand where its ring needs them** (the review of `4308833c7`): the producer
+    /// acquires the map once, after its other lanes leave and before its loop's first tensor copy; and every release of
+    /// a stage's `empty` barrier is preceded by `fence.proxy.async.shared::cta` with no read of shared memory between
+    /// that fence and the release, after the stage's last read.
+    ///
+    /// **Mutation.** Drop either fence, or emit the consumer's after its `bar.warp.sync`'s release: this fails.
+    #[test]
+    fn the_tensor_map_tile_fences_its_proxies() {
+        for stages in [2, 3] {
+            let kernel = fp8_gemm_tiled_wide_tma(Target::Sm121a, stages).unwrap();
+            let lines: Vec<&str> = kernel.image.text().lines().map(str::trim).collect();
+            let at = |label: &str| {
+                lines
+                    .iter()
+                    .position(|line| *line == label)
+                    .unwrap_or_else(|| panic!("no {label}"))
+            };
+            let (producer, ploop) = (at("PRODUCER:"), at("PLOOP:"));
+            let acquires: Vec<usize> = (0..lines.len())
+                .filter(|i| lines[*i].starts_with("fence.proxy.tensormap::generic.acquire.sys"))
+                .collect();
+            assert_eq!(acquires.len(), 1, "{stages} stages: one acquire of the map");
+            assert!(
+                producer < acquires[0] && acquires[0] < ploop,
+                "{stages} stages: the acquire stands between the producer's entry and its loop"
+            );
+            let first_tensor_copy = (0..lines.len())
+                .find(|i| lines[*i].starts_with("cp.async.bulk.tensor"))
+                .expect("a tensor copy");
+            assert!(acquires[0] < first_tensor_copy);
+            let releases: Vec<usize> = (0..lines.len())
+                .filter(|i| {
+                    lines[*i].contains("mbarrier.arrive.shared::cta.b64 _,")
+                        && lines[*i].contains("+64]")
+                })
+                .collect();
+            assert!(!releases.is_empty(), "{stages} stages: no release");
+            let reads_shared = |line: &str| {
+                line.starts_with("ldmatrix") || (line.starts_with("ld.") && line.contains("shared"))
+            };
+            for release in releases {
+                let fence = lines[..release]
+                    .iter()
+                    .rposition(|line| *line == "fence.proxy.async.shared::cta;")
+                    .expect("a fence before the release");
+                let last_read = lines[..release]
+                    .iter()
+                    .rposition(|line| reads_shared(line))
+                    .expect("a read of the stage");
+                assert!(
+                    last_read < fence,
+                    "{stages} stages: a read of the stage stands after the fence of the release at line {release}"
+                );
+            }
+        }
+    }
 
     /// The decode product builds on every target with its ten parameters, and its launch takes a warp a tile, up to
     /// eight rows and a split on a tile's edge.

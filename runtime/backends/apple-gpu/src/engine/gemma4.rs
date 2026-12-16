@@ -312,6 +312,12 @@ impl Sources<'_> {
 }
 
 impl Gemma4Program {
+    /// **The kind of the layers' query planes** (every Gemma 4 release keeps one encoding for its layers' products): the
+    /// plane [`DenseEngine::orders_rows_by_kind`] reads.
+    pub(super) fn query_kind(&self) -> Option<Kind> {
+        self.layers.first().map(|layer| layer.query.kind)
+    }
+
     /// **The program of the Gemma 4 text image `metadata`** over its constants span, and the output norm the engine
     /// holds. The vectors are uploaded in `crate::placement::gemma4_vectors`'s order, the output norm last.
     ///

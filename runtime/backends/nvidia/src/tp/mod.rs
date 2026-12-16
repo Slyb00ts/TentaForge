@@ -2001,6 +2001,35 @@ pub(crate) fn rank_weight_bytes(shape: &EngineShape, ranks: usize) -> R<Vec<u64>
         .collect()
 }
 
+/// **The BF16 embedding each rank of a hybrid group keeps in host memory** where the host asked for it
+/// ([`crate::engine::host_embedding_requested`]): every rank reads the whole table, so each keeps its own (the 27B's
+/// 2,542,796,800 B a rank); zero where it was not asked or for a dense shape.
+pub(crate) fn host_kept_embedding(shape: &EngineShape) -> u64 {
+    if crate::engine::host_embedding_requested() {
+        crate::engine::host_embedding_offer(
+            u64::from(shape.vocabulary),
+            u64::from(shape.hidden),
+            !shape.is_dense(),
+        )
+    } else {
+        0
+    }
+}
+
+/// **The weight bytes each rank of a group of `ranks` holds on its card**: [`rank_weight_bytes`] less the embedding it
+/// keeps in host memory ([`host_kept_embedding`]), the figure its placement answers and its ledger holds (the load reads
+/// [`rank_weight_bytes`] of its source either way).
+///
+/// # Errors
+/// As [`rank_weight_bytes`].
+pub(crate) fn rank_weights_on_card(shape: &EngineShape, ranks: usize) -> R<Vec<u64>> {
+    let kept = host_kept_embedding(shape);
+    Ok(rank_weight_bytes(shape, ranks)?
+        .into_iter()
+        .map(|bytes| bytes.saturating_sub(kept))
+        .collect())
+}
+
 /// The device bytes one rank holds for the exchange of a group of `ranks` stepping at `limits`: its areas, and what the
 /// rank's decode graphs hold past one card's (a rank's graph budget of the exchange's further nodes, against one
 /// card's: `EngineShape::recorded_graph_bytes`; the rest is in the rank's working set).

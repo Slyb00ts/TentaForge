@@ -5225,6 +5225,23 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/kernels/rerank.rs",
             constant: "RERANK_CANDIDATE_SHIFT_ARGUMENT",
         },
+        // The BF16 products' widening word (2026-12-15): where the host writes `2^k`'s bits.
+        HostConstant {
+            generated: kernels::gemm_bf16::SCALE_ARGUMENT as u64,
+            host: "backends/amd/src/kernels/product.rs",
+            constant: "BF16_SCALE_ARGUMENT",
+        },
+        // Gemma 4's interleave program's measuring mode (2026-12-16): its mode word and the BF16 step it reads.
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_MEASURE),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_MEASURE",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_MEASURE_STEP_BYTES),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_MEASURE_STEP_BYTES",
+        },
         // The stream read's fold in the one-row `Q8_0` and BF16 products (`gemm_q8::stream_fold`): where it reads its
         // word and which operation each code names.
         HostConstant {

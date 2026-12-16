@@ -132,7 +132,7 @@ impl fmt::Display for CommitStep {
 
 /// **How a request's prompt is cut into prefill chunks**, pinned in its record at open so a recovery cuts it as the run
 /// before the restart did: the prefix the run reused from the cache, the chunk size and the one end cut
-/// (`FlowSetup::prefill_end_cut`). The prompt commits of a chain are positions under this geometry and no other.
+/// (`FlowSetup::prefill_end_cut`) and the tail cut (`FlowSetup::prefill_tail_cut`). The prompt commits of a chain are positions under this geometry and no other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptGeometry {
     /// The prompt tokens the run took from the prefix cache before its first chunk.
@@ -141,6 +141,8 @@ pub struct PromptGeometry {
     pub chunk_tokens: usize,
     /// The one more cut of the prompt, at this absolute position, or `None`.
     pub end_cut: Option<usize>,
+    /// The prompt's tail cut (`FlowSetup::prefill_tail_cut`), or `None`.
+    pub tail_cut: Option<usize>,
 }
 
 /// What a request record holds.
@@ -1864,7 +1866,11 @@ impl<S: BlockStore> StepCommitStore for WalStepCommitStore<S> {
 ///
 /// Version 6 (2026-11-21) keeps each request's prompt geometry in the request index ([`PromptGeometry`]): a reader of
 /// version 5 would recover a request under the reopened flow's geometry, so it refuses the medium by its version.
-pub const WAL_SCHEMA_VERSION: u32 = 6;
+///
+/// Version 7 (2026-12-15) adds the prompt geometry's tail cut (`FlowSetup::prefill_tail_cut`, ADR-0055 amendment of
+/// that date): a reader of version 6 would read the tail's tag as the next record's, so it refuses the medium by its
+/// version.
+pub const WAL_SCHEMA_VERSION: u32 = 7;
 
 const REQUEST_INDEX: &str = "requests";
 
@@ -2020,6 +2026,13 @@ fn encode_request_index_body(
                         writer.u64(cut as u64);
                     }
                 }
+                match geometry.tail_cut {
+                    None => writer.text("no-tail-cut"),
+                    Some(cut) => {
+                        writer.text("tail-cut");
+                        writer.u64(cut as u64);
+                    }
+                }
             }
         }
         record.acknowledged.write_canonical(&mut writer);
@@ -2147,10 +2160,21 @@ fn decode_request_index_body(bytes: &[u8], schema_version: u32) -> StepCommitRes
                         });
                     }
                 };
+                let tail_cut = match reader.text()?.as_str() {
+                    "no-tail-cut" => None,
+                    "tail-cut" => Some(index_usize(reader.u64()?)?),
+                    other => {
+                        return Err(StepCommitRefusal::UnknownVariant {
+                            subject: VariantSubject::RecordKind,
+                            code: other.len() as u32,
+                        });
+                    }
+                };
                 Some(PromptGeometry {
                     reusable_prefix,
                     chunk_tokens,
                     end_cut,
+                    tail_cut,
                 })
             }
             other => {

@@ -2741,6 +2741,7 @@ pub(crate) fn compose_pass_rules(
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
         late_probes: late_probes(backend, facts.shape),
+        tail_balance: tail_balance(backend, &facts, compute_capability),
     };
     (rules, line)
 }
@@ -3050,6 +3051,39 @@ pub(crate) const fn decode_gap(backend: Backend) -> Option<std::time::Duration> 
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => Some(std::time::Duration::from_millis(125)),
     }
+}
+
+/// **How a lone prompt's short last chunk is balanced, by backend and engine**
+/// ([`tenta_serving::concurrent::BackendRules::tail_balance`], ADR-0055 amendment of 2026-12-15). One row, measured:
+/// NVIDIA's hybrid engine on one GB10 (sm_121a), no routed stream, whose 1,024-row prompt pass costs 0.37 ms a row and
+/// whose pass of 1 to 40 rows costs about 0.09 s, the weights' read: 243 rows, written 240 (Qwen3.8 27B NVFP4 over
+/// HTTP, a 2,086-token prompt's first token 0.87 s where 2,041 to 2,046 answer 0.77 s;
+/// `evidence/TF-P02-104/gb10-qwen38-27b-nvfp4-prompt-levers-20261215.md`, section 7). Its rows hold the same bits under
+/// any cut on the 256-position grid, a seat restored at any grid point included (the card test
+/// `a_hybrid_prompt_balanced_at_its_tail_answers_every_grid_cut_and_restore_alike`). Every other backend and engine:
+/// none until its own lone-tail sweep and cut test (the 3090, AMD and the Apple GPU owe them,
+/// `evidence/PERF-EXCHANGE/README.md`).
+pub(crate) fn tail_balance(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<tenta_serving::concurrent::TailBalance> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    let nvidia = matches!(backend, Backend::Nvidia);
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    let nvidia = {
+        let _ = backend;
+        false
+    };
+    (nvidia
+        && !facts.seats_rewind
+        && facts.cards == 1
+        && facts.shape.stream.stream_present == 0
+        && compute_capability == Some((12, 1)))
+    .then_some(tenta_serving::concurrent::TailBalance {
+        floor_rows: 240,
+        grid: 256,
+    })
 }
 
 /// **The pass cost row [`compose_pass_rules`] hands the planner** (the coordinator's ruling after S6-1d: one source, no
@@ -9027,6 +9061,7 @@ mod pass_rules_tests {
                 run_word: 0,
                 first_probe_after: None,
                 late_probes: false,
+                tail_balance: None,
             }
         );
         assert_eq!(

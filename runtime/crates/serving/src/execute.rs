@@ -2192,6 +2192,12 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **How this executor's lone prompt balances its short last chunk** (`BackendRules::tail_balance`, read by
+    /// [`ModelStepExecutor::set_pass_rules`]), or `None`: the default, and every engine that states no row.
+    fn tail_balance(&self) -> Option<crate::concurrent::TailBalance> {
+        None
+    }
+
     /// **Whether this executor's prefix handles attach only at their own end** (ADR-0053 decision 4; ABI 73, ADR-0013
     /// amendment of 2026-12-05 on handles at their own end): one rule, two sources. A model whose seats cannot rewind
     /// with a snapshot store (group 29), and a model whose seats rewind on a device declaring `prefix-at-own-end` whose
@@ -3694,6 +3700,8 @@ pub struct AdapterModelStepExecutor {
     first_probe_after: Option<usize>,
     /// Whether a lone request held plain probes late ([`ModelStepExecutor::set_pass_rules`], `BackendRules::late_probes`).
     late_probes: bool,
+    /// How a prompt's short last chunk is balanced ([`ModelStepExecutor::set_pass_rules`], `BackendRules::tail_balance`).
+    tail_balance: Option<crate::concurrent::TailBalance>,
     /// Whether a verify round over several seats was ever dispatched (the gate then has had a price).
     verified_beside_others: bool,
     /// The card's verify round cost model for that drafter, the verify part of its stated row
@@ -4303,6 +4311,7 @@ impl AdapterModelStepExecutor {
             draft_break_even: None,
             first_probe_after: None,
             late_probes: false,
+            tail_balance: None,
             verified_beside_others: false,
             drafter_verify_cost: None,
             mixed_feeds_drafter: false,
@@ -10608,6 +10617,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.draft_break_even = rules.draft_break_even;
         self.first_probe_after = rules.first_probe_after;
         self.late_probes = rules.late_probes;
+        self.tail_balance = rules.tail_balance;
     }
 
     /// **[`VERIFY_ROUND_CALLS`] where the backend verifies** (TF-P02-026, 128 clients): a verify
@@ -11213,6 +11223,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn snapshot_store(&self) -> Option<crate::prefix_cache::SnapshotStore> {
         self.snapshot_store
+    }
+
+    fn tail_balance(&self) -> Option<crate::concurrent::TailBalance> {
+        self.tail_balance
     }
 
     fn attaches_at_own_end(&self) -> bool {
@@ -26268,6 +26282,20 @@ impl ExecutorFlowRuntime {
     /// **Whether a seat can be cut back to any shorter prefix and resumed from there**: its model's seats rewind and
     /// stand anywhere they hold ([`ModelStepExecutor::seats_stand_only_at_their_end`]), and `false` when it cannot be
     /// asked. The rule a warm seat's reuse is cut by.
+    fn tail_balance_of(&self, chunk: usize) -> Option<crate::concurrent::TailBalance> {
+        let executor = self.executor.try_borrow().ok()?;
+        let rule = executor.tail_balance()?;
+        let rewinds_anywhere = executor.seats_rewind() && !executor.seats_stand_only_at_their_end();
+        let in_pass_on_the_grid = executor.snapshot_store().is_some_and(|store| {
+            store.in_pass && store.grid > 0 && rule.grid.is_multiple_of(store.grid)
+        });
+        // with no live cache nothing attaches or publishes, so the cut has no publication to keep
+        let cached = self.cache_live();
+        (chunk.is_multiple_of(rule.grid.max(1))
+            && (!cached || rewinds_anywhere || in_pass_on_the_grid))
+            .then_some(rule)
+    }
+
     fn seats_cut_anywhere(&self) -> bool {
         self.executor.try_borrow().is_ok_and(|executor| {
             executor.seats_rewind() && !executor.seats_stand_only_at_their_end()
@@ -27810,6 +27838,21 @@ impl ExecutorFlowRuntime {
                 && self.end_point_is_wanted(asking, prompt_tokens, point, grid))
             .then_some(point)
         });
+        // **A short last chunk is balanced against the one before it** (ADR-0055 amendment of 2026-12-15,
+        // `tenta_schedule::planner::balanced_tail_cut`): where the engine states a row, the prompt's last two chunks
+        // are cut once at their middle on the row's grid instead of at the chunk point between them, a function of the
+        // prompt's length alone. Never with the end cut (the second setter's check the comment above asks for: the end
+        // cut wins, it is set only for a standing store, and this only with no live cache, for a seat that rewinds
+        // anywhere or a store that snapshots inside a pass on the row's grid, so the chunk point it drops is still
+        // published from inside the pass that runs across it, and a hit there answers as cold by the row's proof). A hit
+        // at or past the cut keeps it: the flow then runs the tail whole (`chunk_end_cut`'s tail arm), as the row's proof
+        // continues a seat restored there.
+        let tail_cut = self
+            .tail_balance_of(chunk)
+            .filter(|_| end_cut.is_none())
+            .and_then(|rule| {
+                tenta_schedule::planner::balanced_tail_cut(prompt_tokens.len(), chunk, rule)
+            });
         let publishing = match (standing, end_cut) {
             (_, Some(point)) => point,
             (Some(_), None) => on_chunk,
@@ -28046,6 +28089,7 @@ impl ExecutorFlowRuntime {
             cache,
             prefill_chunk_tokens: plan.prefill_chunk_tokens.max(1),
             prefill_end_cut: end_cut,
+            prefill_tail_cut: tail_cut,
             slots: self.registry()?,
             slot: plan.slot,
             accepted: plan.accepted,

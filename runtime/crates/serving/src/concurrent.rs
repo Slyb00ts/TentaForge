@@ -313,6 +313,7 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 /// one of a backend's [`BackendRules`].
 pub use tenta_schedule::planner::{
     BackendRules, CUT_PROMPT_PAST, DRAFTER_VERIFY_TABLE, DraftBreakEven, MixedRounds, PackedCut,
+    TailBalance,
 };
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).

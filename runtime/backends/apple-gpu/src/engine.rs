@@ -819,14 +819,12 @@ impl DenseEngine {
         if int8 || !self.matrix_decode {
             return false;
         }
-        if self.kernels.nax_decode_serves(format, columns)
-            && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
-        {
+        if self.kernels.nax_decode_serves(format, columns) && self.takes_decode_tile(format, rows) {
             // a lone decode row's product reads the floats, whatever its tile would read
             return !self.kernels.nax_decode_reads_f32(format)
                 && !self.lone_row(format, columns, rows);
         }
-        self.kernels.mpp_gemm_serves(format, rows, columns)
+        self.prompt_product_serves(format, rows, columns)
     }
 
     /// **Encodes `output = input · planeᵀ`** with the plane read from the arena held in memory, or
@@ -875,7 +873,7 @@ impl DenseEngine {
                 let columns = narrow(plane.columns, "plane columns")?;
                 if self.matrix_decode
                     && self.kernels.nax_decode_serves(format, columns)
-                    && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
+                    && self.takes_decode_tile(format, rows)
                 {
                     let shape = GemvShape::new(format, narrow(plane.rows, "plane rows")?, columns)?
                         .with_group_shift(plane.group_shift)?;
@@ -935,7 +933,7 @@ impl DenseEngine {
                 }
                 // **A prefill chunk on the matrix units** reads a half copy of its input, made first
                 // (and shared by the products of a group).
-                if self.matrix_decode && self.kernels.mpp_gemm_serves(format, rows, columns) {
+                if self.matrix_decode && self.prompt_product_serves(format, rows, columns) {
                     let mut ordered = convert;
                     if !self.half_ready.get() {
                         floats_read("conversion")?;
@@ -952,12 +950,12 @@ impl DenseEngine {
                     if ordered {
                         batch.encode(move |set| {
                             let ([copy], [output]) = set.slots([half], [output])?;
-                            self.kernels.gemm_mpp_f16(shape, weights, copy, output)
+                            self.prompt_product(shape, weights, copy, output)
                         })?;
                     } else {
                         batch.encode_unordered(move |set| {
                             let ([copy], [output]) = set.slots([half], [output])?;
-                            self.kernels.gemm_mpp_f16(shape, weights, copy, output)
+                            self.prompt_product(shape, weights, copy, output)
                         })?;
                     }
                     return Ok(());
@@ -982,10 +980,10 @@ impl DenseEngine {
                 let plane_rows = narrow(plane.rows, "plane rows")?;
                 let decode = self.matrix_decode
                     && self.kernels.nax_decode_serves(format, columns)
-                    && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS);
+                    && self.takes_decode_tile(format, rows);
                 let prefill = !decode
                     && self.matrix_decode
-                    && self.kernels.mpp_gemm_serves(format, rows, columns);
+                    && self.prompt_product_serves(format, rows, columns);
                 // the decode tile that reads the float activations, as a layer held in memory takes it
                 let lone = decode && self.lone_row(format, columns, rows);
                 if decode && (lone || self.kernels.nax_decode_reads_f32(format)) {
@@ -1041,7 +1039,7 @@ impl DenseEngine {
                                         output,
                                     )
                                 } else {
-                                    self.kernels.gemm_mpp_f16(
+                                    self.prompt_product(
                                         GemmShape::new(format, rows, plane_rows, columns)?
                                             .with_group_shift(plane.group_shift)?,
                                         weights,
@@ -1086,6 +1084,68 @@ impl DenseEngine {
     /// Sets [`Self::lone_decode_row`] from the load's plan.
     pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
         self.lone_decode_row = on;
+    }
+
+    /// **Whether a prompt row and a decode row of this engine take different orders** ([`Self::affine_order_by_kind`] over
+    /// its layers' planes): the execute word, which names no kind, refuses an unbound step of such a model.
+    pub(crate) fn orders_rows_by_kind(&self) -> bool {
+        match &self.program {
+            EngineProgram::Gemma4(program) => program
+                .query_kind()
+                .and_then(|kind| format_of(kind).ok())
+                .is_some_and(|format| self.affine_order_by_kind(format)),
+            EngineProgram::Dense(_) => false,
+        }
+    }
+
+    /// **Whether Gemma 4's affine plane of `format` takes its order by the rows' kind** (ADR-0050 amendment of
+    /// 2026-12-15): a prompt chunk's rows ([`Self::prompt_rows`], the delta rule's mark) the one-chain prompt product
+    /// ([`KernelSet::gemm_affine_prompt_chain`]) at any row count, every other row (a decode step, a verify, a batch of
+    /// seats) the decode tile in the matrix's table split, at any row count; so a row's bits are a function of its kind
+    /// alone, never of the pass, the batch or the call it lands in. Every other program and format keeps one order for
+    /// both kinds and the count rule.
+    fn affine_order_by_kind(&self, format: BlockFormat) -> bool {
+        matches!(self.program, EngineProgram::Gemma4(_))
+            && self.kernels.affine_prompt_chain_serves(format)
+    }
+
+    /// **Whether a product of `rows` over a `format` plane takes the decode tile** rather than the prompt product:
+    /// by kind where [`Self::affine_order_by_kind`] holds, else a verify, a batch of seats or a pass under
+    /// [`crate::kernels::MPP_MIN_TOKENS`] rows (one order for both, so the count chooses only the speed).
+    fn takes_decode_tile(&self, format: BlockFormat, rows: u32) -> bool {
+        if self.affine_order_by_kind(format) {
+            return !self.prompt_rows;
+        }
+        self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS
+    }
+
+    /// **Whether the prompt product computes `rows` over a `format` plane of `columns`**: at any row count where
+    /// [`Self::affine_order_by_kind`] holds (a prompt row takes it however few rows its pass has: the head's one row,
+    /// a hit's short tail), else from [`crate::kernels::MPP_MIN_TOKENS`] rows ([`KernelSet::mpp_gemm_serves`]).
+    fn prompt_product_serves(&self, format: BlockFormat, rows: u32, columns: u32) -> bool {
+        let rows = if self.affine_order_by_kind(format) {
+            rows.max(crate::kernels::MPP_MIN_TOKENS)
+        } else {
+            rows
+        };
+        self.kernels.mpp_gemm_serves(format, rows, columns)
+    }
+
+    /// **The prompt product of `shape`**: the one chain where [`Self::affine_order_by_kind`] holds, else the matrix's
+    /// own order ([`KernelSet::gemm_mpp_f16`]).
+    fn prompt_product<'a>(
+        &'a self,
+        shape: GemmShape,
+        weights: impl crate::device::KernelInput<'a>,
+        input: impl crate::device::KernelInput<'a>,
+        output: impl crate::device::KernelOutput<'a>,
+    ) -> Result<crate::device::MetalDispatch<'a>, crate::error::MetalError> {
+        if self.affine_order_by_kind(shape.matrix().format()) {
+            self.kernels
+                .gemm_affine_prompt_chain(shape, weights, input, output)
+        } else {
+            self.kernels.gemm_mpp_f16(shape, weights, input, output)
+        }
     }
 
     /// **Whether a product of `rows` over a `format` plane of `columns` is a lone decode row's** ([`Self::lone_decode_row`]).

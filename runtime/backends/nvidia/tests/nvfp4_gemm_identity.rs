@@ -96,6 +96,15 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
             }),
         ),
         (
+            "decode x16",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major(t, 16)),
+            Box::new(move |k, n, m| {
+                (k / 64)
+                    .is_multiple_of(16)
+                    .then(|| ok(g::launch_config(k, n, m)))?
+            }),
+        ),
+        (
             "tiled",
             load(&card, g::nvfp4_w4a4_gemm_tiled(t)),
             Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
@@ -137,6 +146,9 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
         (5376, 21_504),
         (21_504, 5376),
         (1024, 208),
+        (768, 208),
+        (1280, 208),
+        (2048, 208),
     ] {
         // codes: random nibbles, with runs of the saturated code (7 and its negative, 0xf)
         let mut codes = |len: usize| -> Vec<u8> {
@@ -305,6 +317,11 @@ fn every_bf16_output_nvfp4_product_answers_a_row_the_same_bytes() {
             unrolled(12),
         ),
         (
+            "decode x16",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major_bf16(t, 16)),
+            unrolled(16),
+        ),
+        (
             "tiled",
             load(&card, g::nvfp4_w4a4_gemm_tiled_bf16(t)),
             Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
@@ -335,7 +352,14 @@ fn every_bf16_output_nvfp4_product_answers_a_row_the_same_bytes() {
     let most = *BF16_ROW_COUNTS.last().expect("a row count");
     let scale2 = 0.012_3_f32;
     let mut compared = 0_usize;
-    for (k, n) in [(21_504_usize, 5376_usize), (1024, 208)] {
+    for (k, n) in [
+        (21_504_usize, 5376_usize),
+        (5120, 17_408),
+        (1024, 208),
+        (768, 208),
+        (1280, 208),
+        (2048, 208),
+    ] {
         let mut codes = |len: usize| -> Vec<u8> {
             (0..len)
                 .map(|i| match (i / 97) % 11 {

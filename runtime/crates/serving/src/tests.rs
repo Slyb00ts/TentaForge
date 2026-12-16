@@ -3244,6 +3244,8 @@ struct ScriptedSteps {
     snapshot_in_pass: bool,
     /// The store promises exact cuts on its grid (`SnapshotStore::cut_exact`); no real backend does yet.
     snapshot_cut_exact: bool,
+    /// The engine's tail balance (`BackendRules::tail_balance`), `None` unless a test sets one.
+    tail_balance: Option<crate::concurrent::TailBalance>,
     /// **Its handles attach only at their own end with no store** (ABI 73, a ring's handles): what the plugin executor
     /// answers for a device declaring `prefix-at-own-end` and a model whose layers name a window.
     at_own_end: bool,
@@ -3620,6 +3622,7 @@ impl ScriptedSteps {
             snapshot_grid: PREFILL_CHUNK,
             snapshot_in_pass: false,
             snapshot_cut_exact: false,
+            tail_balance: None,
             at_own_end: false,
             ends_only: false,
             refuse_drops: 0,
@@ -3947,6 +3950,12 @@ impl ScriptedSteps {
     fn snapshotting(mut self, pages: usize) -> Self {
         self.shares = true;
         self.snapshot_pages = Some(pages);
+        self
+    }
+
+    /// The executor balances a short last chunk by `rule` (`ModelStepExecutor::tail_balance`).
+    fn balancing_tails(mut self, rule: crate::concurrent::TailBalance) -> Self {
+        self.tail_balance = Some(rule);
         self
     }
 
@@ -4803,6 +4812,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn draft_break_even(&self) -> Option<crate::concurrent::DraftBreakEven> {
         self.break_even.filter(|_| self.drafter.is_some())
+    }
+
+    fn tail_balance(&self) -> Option<crate::concurrent::TailBalance> {
+        self.tail_balance
     }
 
     fn stands_ahead(&self, slot: tenta_executor::slot::RequestSlotId) -> bool {
@@ -32578,6 +32591,143 @@ fn in_pass_steps(seats: usize) -> ScriptedSteps {
         .snapshotting(4)
         .snapshots_in_a_pass()
         .on_snapshot_grid(PREFILL_CHUNK / 2)
+}
+
+/// **A prompt whose last chunk is short is cut once at its tail's middle, the chunk point it drops is published from
+/// inside the pass that runs across it, and a turn attached there answers as cold** (ADR-0055 amendment of 2026-12-15):
+/// seats that cannot rewind on the in-pass grid of 64 under the 128-token chunk, a tail balance of floor 48 on that grid,
+/// and a first turn of 276 prompt tokens (its last chunk 20). Its chunks are 128, 64 and 84 where they were 128, 128 and
+/// 20; with its next turn noted as waiting, the point 256 the balance dropped is published from inside the 84-row pass;
+/// the next turn attaches there and commits what a cold run of it commits.
+///
+/// **Mutations.** Drop the tail cut at the open: the chunks are 128, 128 and 20. Let the tail cut's chunk stop at the
+/// grid point (`chunk_end_cut`'s tail arm): four chunks. Publish only at chunk ends: the next turn attaches 192.
+#[test]
+fn a_short_tail_is_balanced_and_the_point_it_drops_is_published_from_inside_its_pass() {
+    let rule = crate::concurrent::TailBalance {
+        floor_rows: 48,
+        grid: PREFILL_CHUNK / 2,
+    };
+    let overhead = prompt_tokens_of(&session_turn("a")).len() - 1;
+    let total = 2 * PREFILL_CHUNK + 20;
+    let body = "a".repeat(total - overhead);
+    let first = session_turn(&body);
+    let next = session_turn(&format!(
+        "{body} and the second turn, long enough to pass the next grid point"
+    ));
+    let next_tokens = prompt_tokens_of(&next);
+    let world_of = || {
+        session_world(
+            in_pass_steps(1).balancing_tails(rule),
+            0,
+            crate::prefix_tiers::TierBudgets::memory(1 << 20),
+        )
+    };
+    let mut world = world_of();
+    world
+        .runtime
+        .note_prompt_arrival(fixture_identity(), &next_tokens);
+    let turn = run_one(&mut world, &first).expect("the first turn");
+    assert_eq!(turn.prompt_tokens(), total);
+    let cut = PREFILL_CHUNK + PREFILL_CHUNK / 2;
+    let chunks: Vec<(u64, usize)> = world
+        .steps
+        .borrow()
+        .prefilled
+        .iter()
+        .map(|(from, rows, _)| (*from, *rows))
+        .collect();
+    assert_eq!(
+        chunks,
+        vec![
+            (0, PREFILL_CHUNK),
+            (PREFILL_CHUNK as u64, cut - PREFILL_CHUNK),
+            (cut as u64, total - cut),
+        ],
+        "the prompt's tail was not balanced"
+    );
+    let published: Vec<usize> = share_words(&world, "publish")
+        .iter()
+        .map(|(_, _, positions)| *positions)
+        .collect();
+    assert!(
+        published.contains(&(2 * PREFILL_CHUNK)),
+        "the dropped chunk point was not published from inside its pass: {published:?}"
+    );
+    let back = run_one(&mut world, &next).expect("the second turn");
+    assert_eq!(back.reused_prefix_tokens(), 2 * PREFILL_CHUNK);
+    // a cold run of the next turn, its seat's script at the same point (an unrelated request answered first)
+    let mut cold = world_of();
+    run_one(&mut cold, &unrelated_generation()).expect("the unrelated request");
+    let alone = run_one(&mut cold, &next).expect("the second turn, cold");
+    assert_eq!(alone.reused_prefix_tokens(), 0);
+    assert_eq!(back.committed_tokens(), alone.committed_tokens());
+}
+
+/// **A turn attached at its own balanced cut runs its tail whole, and answers as cold** (the review of `457113110`, its
+/// Medium): the rule of [`a_short_tail_is_balanced_and_the_point_it_drops_is_published_from_inside_its_pass`], a first
+/// turn of 276 prompt tokens with the second noted as waiting, then the second of the same length sharing its
+/// first turn's tokens past 192 and not to 256. The second attaches 192, the cut its own length gives, and runs the rest
+/// in one pass of 84 rows, as the card test continues a seat restored there; its tokens are a cold run's.
+///
+/// **Mutation.** Drop the tail cut where the hit reaches it (the filter `cut > reusable` at the open): the second turn
+/// runs 64 and 20 rows.
+#[test]
+fn a_turn_attached_at_its_balanced_cut_runs_its_tail_whole() {
+    let rule = crate::concurrent::TailBalance {
+        floor_rows: 48,
+        grid: PREFILL_CHUNK / 2,
+    };
+    let overhead = prompt_tokens_of(&session_turn("a")).len() - 1;
+    let total = 2 * PREFILL_CHUNK + 20;
+    let cut = PREFILL_CHUNK + PREFILL_CHUNK / 2;
+    let first = session_turn(&"a".repeat(total - overhead));
+    let shared = cut + 32 - overhead;
+    let second = session_turn(&format!(
+        "{}{}",
+        "a".repeat(shared),
+        "b".repeat(total - overhead - shared)
+    ));
+    let (first_tokens, second_tokens) = (prompt_tokens_of(&first), prompt_tokens_of(&second));
+    assert_eq!(second_tokens.len(), total);
+    let common = first_tokens
+        .iter()
+        .zip(&second_tokens)
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(
+        (cut..2 * PREFILL_CHUNK).contains(&common),
+        "the turns share {common} tokens"
+    );
+    let world_of = || {
+        session_world(
+            in_pass_steps(1).balancing_tails(rule),
+            0,
+            crate::prefix_tiers::TierBudgets::memory(1 << 20),
+        )
+    };
+    let mut world = world_of();
+    world
+        .runtime
+        .note_prompt_arrival(fixture_identity(), &second_tokens);
+    run_one(&mut world, &first).expect("the first turn");
+    let before = world.steps.borrow().prefilled.len();
+    let back = run_one(&mut world, &second).expect("the second turn");
+    assert_eq!(back.reused_prefix_tokens(), cut);
+    let chunks: Vec<(u64, usize)> = world.steps.borrow().prefilled[before..]
+        .iter()
+        .map(|(from, rows, _)| (*from, *rows))
+        .collect();
+    assert_eq!(
+        chunks,
+        vec![(cut as u64, total - cut)],
+        "the hit at the cut did not run its tail whole"
+    );
+    let mut cold = world_of();
+    run_one(&mut cold, &unrelated_generation()).expect("the unrelated request");
+    let alone = run_one(&mut cold, &second).expect("the second turn, cold");
+    assert_eq!(alone.reused_prefix_tokens(), 0);
+    assert_eq!(back.committed_tokens(), alone.committed_tokens());
 }
 
 /// A first turn of exactly 192 prompt tokens (three points of the 64 grid, off the 128 seat-image grid) and its

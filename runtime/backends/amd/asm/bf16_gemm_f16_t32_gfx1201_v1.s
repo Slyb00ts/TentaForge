@@ -12,6 +12,8 @@
         s_load_dwordx2 s[34:35], s[0:1], 0x70
         s_load_dword s33, s[0:1], 0x6c
         s_load_dwordx2 s[38:39], s[0:1], 0x80
+        // the widening's scale, 2^k's bits (zero for 2^16)
+        s_load_dword s22, s[0:1], 0xb8
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
@@ -34,9 +36,10 @@
         s_lshl_b32 s27, 1, s25
         s_add_i32 s27, s27, -1
         s_mul_i32 s20, s10, 8192
-        // 2^16 and 2^-16
-        s_mov_b32 s22, 0x47800000
-        s_mov_b32 s23, 0x37800000
+        // 2^k (2^16 where the word is zero) and 2^-k
+        s_cmp_eq_u32 s22, 0
+        s_cselect_b32 s22, 0x47800000, s22
+        s_sub_u32 s23, 0x7f000000, s22
         v_and_b32 v132, 7, v2
         v_mul_u32_u24 v130, 16, v132
         v_add_u32 v130, s17, v130
@@ -124,7 +127,7 @@
         global_load_dwordx4 v[104:107], v127, s[8:9] offset:3584
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v8
         v_and_b32 v137, 0xffff0000, v8
         v_mul_f32 v136, s22, v136
@@ -147,7 +150,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v12
         v_and_b32 v137, 0xffff0000, v12
         v_mul_f32 v136, s22, v136
@@ -170,7 +173,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[52:55], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[56:59], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v16
         v_and_b32 v137, 0xffff0000, v16
         v_mul_f32 v136, s22, v136
@@ -193,7 +196,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[60:63], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[64:67], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v20
         v_and_b32 v137, 0xffff0000, v20
         v_mul_f32 v136, s22, v136
@@ -216,7 +219,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[68:71], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[72:75], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v24
         v_and_b32 v137, 0xffff0000, v24
         v_mul_f32 v136, s22, v136
@@ -239,7 +242,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v28
         v_and_b32 v137, 0xffff0000, v28
         v_mul_f32 v136, s22, v136
@@ -262,7 +265,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[84:87], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[88:91], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v32
         v_and_b32 v137, 0xffff0000, v32
         v_mul_f32 v136, s22, v136
@@ -285,7 +288,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[92:95], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[96:99], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v36
         v_and_b32 v137, 0xffff0000, v36
         v_mul_f32 v136, s22, v136
@@ -335,7 +338,7 @@
         global_load_dwordx4 v[100:103], v128, s[8:9] offset:3584
         global_load_dwordx4 v[104:107], v129, s[8:9] offset:3584
         s_wait_loadcnt 0x0
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v8
         v_and_b32 v137, 0xffff0000, v8
         v_mul_f32 v136, s22, v136
@@ -358,7 +361,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v12
         v_and_b32 v137, 0xffff0000, v12
         v_mul_f32 v136, s22, v136
@@ -381,7 +384,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[52:55], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[56:59], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v16
         v_and_b32 v137, 0xffff0000, v16
         v_mul_f32 v136, s22, v136
@@ -404,7 +407,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[60:63], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[64:67], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v20
         v_and_b32 v137, 0xffff0000, v20
         v_mul_f32 v136, s22, v136
@@ -427,7 +430,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[68:71], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[72:75], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v24
         v_and_b32 v137, 0xffff0000, v24
         v_mul_f32 v136, s22, v136
@@ -450,7 +453,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v28
         v_and_b32 v137, 0xffff0000, v28
         v_mul_f32 v136, s22, v136
@@ -473,7 +476,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[84:87], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[88:91], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v32
         v_and_b32 v137, 0xffff0000, v32
         v_mul_f32 v136, s22, v136
@@ -496,7 +499,7 @@
         v_cvt_pk_rtz_f16_f32 v43, v136, v137
         v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[92:95], v[108:115]
         v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[96:99], v[116:123]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        // each dword two BF16 values: widened, times 2^k, narrowed to a half pair
         v_lshlrev_b32 v136, 16, v36
         v_and_b32 v137, 0xffff0000, v36
         v_mul_f32 v136, s22, v136
@@ -528,7 +531,7 @@
         s_add_u32 s21, s21, 1
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
-        // the 2^16 the weights carried, taken back
+        // the 2^k the weights carried, taken back
         v_mul_f32 v108, s23, v108
         v_mul_f32 v109, s23, v109
         v_mul_f32 v110, s23, v110

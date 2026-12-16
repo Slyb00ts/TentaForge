@@ -33,6 +33,11 @@ const THIRTY_ONE: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 /// planes of 4 bits at group 64 with `BF16` scales and biases, its token table too (the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11).
 const THIRTY_ONE_4BIT: &str = "mlx/gemma-4-31b-it-4bit";
 
+/// Google's 12B release in `BF16` (a directory, `gemma4_unified_text`) under the test-models directory: the 12B's shape,
+/// every matrix and the tied word table `BF16` as released, read by the `BF16` products in the resident layout under the
+/// engine's `2^8` widening (`GEMMA4_BF16_WIDEN`).
+const TWELVE_BF16: &str = "hf-new/google__gemma-4-12b-it";
+
 /// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes copied from the file as stored.
 pub(crate) struct Image {
@@ -104,9 +109,10 @@ impl Image {
         }
     }
 
-    /// **The image of an MLX release directory**: its resident metadata through the release door, each affine matrix
-    /// written into its resident steps from its codes and sidecars (`write_affine_resident`, exact, as the load writes
-    /// it), every other source copied as stored.
+    /// **The image of a release directory** (MLX or `BF16`): its resident metadata through the release door, each affine
+    /// matrix written into its resident steps from its codes and sidecars (`write_affine_resident`, exact, as the load
+    /// writes it), every other source written into its destination layout (`write_resident_tensor`: a `BF16` matrix's
+    /// interleaved steps, a vector copied as stored).
     fn read_release(model: &str) -> Self {
         use tenta_execution_artifact::{AffineScaleEncoding, AffineSource, write_affine_resident};
         let path = std::path::Path::new(tenta_test_models::path(model));
@@ -179,7 +185,8 @@ impl Image {
                 )
                 .expect("the affine steps");
             } else {
-                destination.copy_from_slice(&codes);
+                tenta_execution_artifact::write_resident_tensor(source, &codes, destination)
+                    .expect("the source's resident bytes");
             }
         }
         Self {
@@ -712,7 +719,7 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
         .collect();
     cases.push(("tokens", tokens(530, 3), tokens(4, 5)));
     // past the 12B's and the 31B's sliding window of 1,024
-    if model == TWELVE || model == THIRTY_ONE {
+    if model == TWELVE || model == TWELVE_BF16 || model == THIRTY_ONE {
         cases.push(("tokens", tokens(1100, 3), tokens(2, 5)));
     }
     // the oracle's own greedy answer to the question, four tokens
@@ -871,6 +878,40 @@ fn the_mlx_releases_logits_answer_the_gfx1201_golden() {
 #[ignore = "opens /dev/kfd and reads the 31B's 4-bit MLX release"]
 fn an_mlx_releases_seat_rows_are_the_same_bits_alone_and_in_a_batch() {
     seat_rows_alone_and_in_a_batch(&card(), THIRTY_ONE_4BIT);
+}
+
+/// **The 12B's `BF16` release answers the CPU oracle within its tolerance**:
+/// [`the_engine_answers_the_cpu_oracle_within_its_tolerance`] on the release's image (2026-12-15). The oracle reads the
+/// `BF16` planes widened exactly (`gemma4_engine::bf16_product`); the engine's products are the `BF16` tiles over
+/// half-precision activations, each weight times `2^8` narrowed to half (exact for every value of the release, whose
+/// largest is 4.125), the sums times `2^-8`.
+#[test]
+#[ignore = "opens /dev/kfd and reads the 12B's BF16 release"]
+fn the_bf16_release_answers_the_cpu_oracle_within_its_tolerance() {
+    engine_answers_the_oracle(&card(), TWELVE_BF16);
+}
+
+/// **The 12B's `BF16` release's gfx1201 golden**: [`the_engines_logits_answer_the_gfx1201_golden`]'s two cases on the
+/// release; frozen from card 0 (an R9700, gfx1201) on 2026-12-15 from finite rows, its rows held to the oracle's bound
+/// by [`the_bf16_release_answers_the_cpu_oracle_within_its_tolerance`].
+#[test]
+#[ignore = "opens /dev/kfd and reads the 12B's BF16 release"]
+fn the_bf16_releases_logits_answer_the_gfx1201_golden() {
+    const GOLDEN: [(&str, u64); 2] = [
+        ("capital-of-france", 0x014d_2b6c_599a_42e8),
+        ("tokens-530", 0x699b_f9ee_5d56_455f),
+    ];
+    let moved = golden_moved(&card(), TWELVE_BF16, GOLDEN);
+    assert_eq!(moved, 0, "a golden digest moved");
+}
+
+/// **A seat's rows over the 12B's `BF16` release are the same bits alone, in a batch, in chunks and past the skip**:
+/// [`a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip`] on the release: every width's `BF16`
+/// tile, a single row a sixteen-token tile's column.
+#[test]
+#[ignore = "opens /dev/kfd and reads the 12B's BF16 release"]
+fn a_bf16_releases_seat_rows_are_the_same_bits_alone_and_in_a_batch() {
+    seat_rows_alone_and_in_a_batch(&card(), TWELVE_BF16);
 }
 
 /// **The 31B's deep golden** (2026-12-08, the deep walk of `gemma4_walk_rule`): the digest of every logits row's bits, each

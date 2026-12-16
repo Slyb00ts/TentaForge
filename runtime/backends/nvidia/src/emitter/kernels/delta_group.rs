@@ -461,10 +461,15 @@ fn emit_raw_rows(k: &mut KernelBuilder, st: &Stage, base: Reg, raw: RawStage) {
         k.line(format!("setp.lt.u32 {windowed}, {idx}, {};", st.tokens));
         k.line(format!("or.pred {windowed}, {windowed}, {halo};"));
         k.line(format!("and.pred {live}, {live}, {windowed};"));
-        // the row's element in `mixed`, signed (a halo row before a launch's first is a negative row)
+        // the row's element in `mixed` in 64 bits: the row signed (a halo row before a launch's first is a negative
+        // row, a launch's rows below 2^31), widened before its product with the channels, so an element past 2^31 is
+        // not wrapped into a negative offset
         k.line(format!("add.u32 {idx}, {idx}, {};", st.seat_row));
-        k.line(format!("mad.lo.u32 {idx}, {idx}, {}, {col};", st.channels));
         k.line(format!("cvt.s64.s32 {wide}, {idx};"));
+        k.line(format!("cvt.u64.u32 {waddr}, {};", st.channels));
+        k.line(format!("mul.lo.s64 {wide}, {wide}, {waddr};"));
+        k.line(format!("cvt.u64.u32 {waddr}, {col};"));
+        k.line(format!("add.s64 {wide}, {wide}, {waddr};"));
         k.line(format!("shl.b64 {wide}, {wide}, 2;"));
         k.line(format!("add.s64 {addr}, {}, {wide};", st.conv_out));
         // a halo input from the window: slot `4 + xi - 3` of the seat's window, `((slot * 4 + tap) * channels + c)`
@@ -472,8 +477,11 @@ fn emit_raw_rows(k: &mut KernelBuilder, st: &Stage, base: Reg, raw: RawStage) {
         k.line(format!("and.pred {windowed}, {windowed}, {halo};"));
         k.line(format!("mad.lo.u32 {idx}, {wslot}, {CONV_TAPS}, {xi};"));
         k.line(format!("add.u32 {idx}, {idx}, 1;"));
-        k.line(format!("mad.lo.u32 {idx}, {idx}, {}, {col};", st.channels));
-        k.line(format!("mad.wide.u32 {waddr}, {idx}, 4, {window};"));
+        k.line(format!("mul.wide.u32 {waddr}, {idx}, {};", st.channels));
+        k.line(format!("cvt.u64.u32 {wide}, {col};"));
+        k.line(format!("add.u64 {waddr}, {waddr}, {wide};"));
+        k.line(format!("shl.b64 {waddr}, {waddr}, 2;"));
+        k.line(format!("add.u64 {waddr}, {waddr}, {window};"));
         k.line(format!("selp.b64 {addr}, {waddr}, {addr}, {windowed};"));
         k.line(format!("selp.b64 {addr}, {addr}, {}, {live};", st.conv_out));
         k.line(format!("selp.b32 {bytes}, 16, 0, {live};"));
@@ -505,7 +513,11 @@ fn emit_conv_rows(
         k.reg(RegClass::B32),
     );
     let (bytes, live) = (k.reg(RegClass::B32), k.reg(RegClass::Pred));
-    let (addr, zero_src) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let (addr, zero_src, col) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
     k.line(format!("mov.b64 {zero_src}, {};", st.conv_out));
     // copy i of this thread: array i / 2 (queries, keys, values), token wid + 8 (i % 2), chunk lane (16 bytes)
     for i in 0..6u32 {
@@ -521,16 +533,17 @@ fn emit_conv_rows(
             k.line(format!("and.pred {live}, {live}, {};", st.value_in_part));
         }
         k.line(format!("add.u32 {row}, {row}, {};", st.seat_row));
-        k.line(format!(
-            "mad.lo.u32 {idx}, {row}, {}, {array};",
-            st.channels
-        ));
+        // the column in 32 bits, the row's element in 64 (an element past 2^32 is not wrapped)
+        k.line(format!("shl.b32 {idx}, {}, 2;", st.lane));
+        k.line(format!("add.u32 {idx}, {idx}, {array};"));
         if i / 2 == 1 {
             k.line(format!("add.u32 {idx}, {idx}, {};", st.key_span));
         }
-        k.line(format!("shl.b32 {dst}, {}, 2;", st.lane));
-        k.line(format!("add.u32 {idx}, {idx}, {dst};"));
-        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {};", st.conv_out));
+        k.line(format!("mul.wide.u32 {addr}, {row}, {};", st.channels));
+        k.line(format!("cvt.u64.u32 {col}, {idx};"));
+        k.line(format!("add.u64 {addr}, {addr}, {col};"));
+        k.line(format!("shl.b64 {addr}, {addr}, 2;"));
+        k.line(format!("add.u64 {addr}, {addr}, {};", st.conv_out));
         k.line(format!("selp.b64 {addr}, {addr}, {zero_src}, {live};"));
         k.line(format!("selp.b32 {bytes}, 16, 0, {live};"));
         k.line(format!("shl.b32 {dst}, {tok}, 9;"));
@@ -548,8 +561,7 @@ fn emit_conv_rows(
 /// Token `tid % 16`'s raw alpha (threads below 16) or beta (16 to 31) of the group at `base`, four bytes each, then
 /// the commit of the stage's copies as one group.
 fn emit_coefficients(k: &mut KernelBuilder, lay: &Layout, st: &Stage, base: Reg) {
-    let (row, idx, dst, bytes) = (
-        k.reg(RegClass::B32),
+    let (row, dst, bytes) = (
         k.reg(RegClass::B32),
         k.reg(RegClass::B32),
         k.reg(RegClass::B32),
@@ -563,14 +575,19 @@ fn emit_coefficients(k: &mut KernelBuilder, lay: &Layout, st: &Stage, base: Reg)
     k.line(format!("add.u32 {row}, {coef}, {base};"));
     k.line(format!("setp.lt.u32 {live}, {row}, {};", st.tokens));
     k.line(format!("add.u32 {row}, {row}, {};", st.seat_row));
-    k.line(format!(
-        "mad.lo.u32 {idx}, {row}, {}, {};",
-        st.coef_stride, st.head
-    ));
-    let (src_a, src_b) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let (src_a, src_b, el) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
     let is_beta = k.reg(RegClass::Pred);
-    k.line(format!("mad.wide.u32 {src_a}, {idx}, 4, {};", st.alpha));
-    k.line(format!("mad.wide.u32 {src_b}, {idx}, 4, {};", st.beta));
+    // the row's coefficient in 64 bits
+    k.line(format!("mul.wide.u32 {el}, {row}, {};", st.coef_stride));
+    k.line(format!("cvt.u64.u32 {src_a}, {};", st.head));
+    k.line(format!("add.u64 {el}, {el}, {src_a};"));
+    k.line(format!("shl.b64 {el}, {el}, 2;"));
+    k.line(format!("add.u64 {src_a}, {el}, {};", st.alpha));
+    k.line(format!("add.u64 {src_b}, {el}, {};", st.beta));
     k.line(format!("setp.ge.u32 {is_beta}, {}, {G};", st.tid));
     k.line(format!("selp.b64 {addr}, {src_b}, {src_a}, {is_beta};"));
     k.line(format!("selp.b64 {addr}, {addr}, {zero_src}, {live};"));
@@ -712,12 +729,16 @@ pub const fn delta_group_conv_shared_bytes(format: StateFormat) -> u32 {
 /// The launch of [`delta_group_conv_f32`] for `seats` seats of `value_heads` heads: [`delta_group_launch_config`]'s
 /// grid of one column part, with its shared memory.
 #[must_use]
+///
+/// `None` past 2^31 rows (`seats * tokens`): the kernel's row is a signed 32-bit word (a halo row before a launch's
+/// first is negative), widened to 64 bits before any product with the channels.
 pub fn delta_group_conv_launch_config(
     format: StateFormat,
     seats: u32,
+    tokens: u32,
     value_heads: u32,
 ) -> Option<LaunchConfig> {
-    (format == StateFormat::F16)
+    (format == StateFormat::F16 && u64::from(seats) * u64::from(tokens) <= i32::MAX as u64)
         .then(|| delta_group_launch_config(format, seats, value_heads, 1, DeltaGroupOutput::Final))
         .flatten()
         .map(|c| LaunchConfig {
@@ -1283,16 +1304,24 @@ fn build(
     }
     let skip = p(&mut k);
     let live = p(&mut k);
-    // the row index of token tok0 + j of the group at `base`, value `lane` (z and out share it)
-    let emit_row_index = |k: &mut KernelBuilder, j: u32, idx: Reg, live_j: Reg| {
-        k.line(format!("add.u32 {idx}, {tok0}, {j};"));
-        k.line(format!("add.u32 {idx}, {idx}, {base};"));
-        k.line(format!("setp.lt.u32 {live_j}, {idx}, {tokens};"));
-        k.line(format!("add.u32 {idx}, {idx}, {seat_row};"));
-        k.line(format!("mad.lo.u32 {idx}, {idx}, {vh}, {head};"));
+    let row_wide = rd(&mut k);
+    // the byte offset (64 bits) of token tok0 + j of the group at `base`, value `lane` (z and out share it): the row
+    // in 32 bits, its element `(row * vh + head) * 128 + lane` in 64, so an element past 2^32 is not wrapped
+    let emit_row_index = |k: &mut KernelBuilder, j: u32, (row, at): (Reg, Reg), live_j: Reg| {
+        k.line(format!("add.u32 {row}, {tok0}, {j};"));
+        k.line(format!("add.u32 {row}, {row}, {base};"));
+        k.line(format!("setp.lt.u32 {live_j}, {row}, {tokens};"));
+        k.line(format!("add.u32 {row}, {row}, {seat_row};"));
+        k.line(format!("mul.wide.u32 {at}, {row}, {vh};"));
+        k.line(format!("cvt.u64.u32 {row_wide}, {head};"));
+        k.line(format!("add.u64 {at}, {at}, {row_wide};"));
         k.line(format!(
-            "mad.lo.u32 {idx}, {idx}, {GROUP_STATE_WIDTH}, {lane};"
+            "shl.b64 {at}, {at}, {};",
+            GROUP_STATE_WIDTH.trailing_zeros()
         ));
+        k.line(format!("cvt.u64.u32 {row_wide}, {lane};"));
+        k.line(format!("add.u64 {at}, {at}, {row_wide};"));
+        k.line(format!("shl.b64 {at}, {at}, 2;"));
     };
     let zv: [[Reg; 4]; 2] = [quad(&mut k), quad(&mut k)];
 
@@ -1335,11 +1364,11 @@ fn build(
     };
     // the gates of this thread's two output rows, loaded now and read after the chain
     if finish {
-        let (idx, live_j) = (r(&mut k), p(&mut k));
+        let (idx, live_j) = ((r(&mut k), rd(&mut k)), p(&mut k));
         let zw = rd(&mut k);
         for (j, regs) in zv.iter().enumerate() {
             emit_row_index(&mut k, j as u32, idx, live_j);
-            k.line(format!("mad.wide.u32 {zw}, {idx}, 4, {z};"));
+            k.line(format!("add.u64 {zw}, {}, {z};", idx.1));
             for (i, zr) in regs.iter().enumerate() {
                 k.line(format!("mov.b32 {zr}, 0f00000000;"));
                 k.line(format!("@{live_j} ld.global.f32 {zr}, [{zw}+{}];", 128 * i));
@@ -2002,12 +2031,12 @@ fn build(
 
     // ---- the outputs: warp w writes tokens 2w, 2w + 1 whole (the norm and gate first) ----
     {
-        let (idx, live_j) = (r(&mut k), p(&mut k));
+        let (idx, live_j) = ((r(&mut k), rd(&mut k)), p(&mut k));
         let wide = rd(&mut k);
         let o = quad(&mut k);
         for (j, z4) in zv.iter().enumerate() {
             emit_row_index(&mut k, j as u32, idx, live_j);
-            k.line(format!("mad.wide.u32 {wide}, {idx}, 4, {out};"));
+            k.line(format!("add.u64 {wide}, {}, {out};", idx.1));
             for (i, ov) in o.iter().enumerate() {
                 k.line(format!(
                     "ld.shared.f32 {ov}, [{out_at}+{}];",
@@ -2796,6 +2825,38 @@ pub fn delta_group_finish(
 
 #[cfg(test)]
 mod tests {
+    /// **The fused convolution's raw rows are addressed in 64 bits** (the review of 6ee6a6f71): the row, signed (a
+    /// halo row before a launch's first is negative), is widened before its product with the channels, so a valid
+    /// element past 2^31 (two seats of 131,072 rows of 10,240 channels: seat 1, row 78,643, channel 2,048 is element
+    /// 2^31) is not wrapped into an offset 8 GiB before `mixed`: every sign extension of the kernel feeds a 64-bit
+    /// product with the channels. The launch refuses rows past 2^31.
+    #[test]
+    fn the_fused_convolutions_rows_are_addressed_in_64_bits() {
+        let kernel =
+            delta_group_conv_f32(Target::Sm121a, 128, StateFormat::F16, OutputGate::Silu).unwrap();
+        let ptx = kernel.image.text();
+        let lines: Vec<&str> = ptx.lines().map(str::trim).collect();
+        let signed: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].starts_with("cvt.s64.s32"))
+            .collect();
+        assert!(!signed.is_empty(), "the raw rows' signed row");
+        for i in signed {
+            let wide = lines[i]["cvt.s64.s32 ".len()..]
+                .split(',')
+                .next()
+                .unwrap()
+                .trim();
+            assert!(
+                lines[i + 1].starts_with("cvt.u64.u32")
+                    && lines[i + 2].starts_with(&format!("mul.lo.s64 {wide}, {wide},")),
+                "the signed row {wide} is multiplied in 64 bits: {:?}",
+                &lines[i..i + 3]
+            );
+        }
+        assert!(delta_group_conv_launch_config(StateFormat::F16, 2, 131_072, 48).is_some());
+        assert!(delta_group_conv_launch_config(StateFormat::F16, 1, 1 << 31, 48).is_none());
+    }
+
     use super::*;
 
     #[test]

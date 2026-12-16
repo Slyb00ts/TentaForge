@@ -455,6 +455,7 @@ fn setup_over<S: StepCommitStore>(store: S, prompt: &[u32]) -> FlowSetup<S, Stub
         cache: PrefixCache::new(),
         prefill_chunk_tokens: 2,
         prefill_end_cut: None,
+        prefill_tail_cut: None,
         slots: registry(),
         slot: slot(),
         accepted: accepted(prompt),
@@ -1092,6 +1093,7 @@ fn every_row_the_flow_read_is_handed_back_to_the_backend() {
         cache: plain.cache,
         prefill_chunk_tokens: plain.prefill_chunk_tokens,
         prefill_end_cut: plain.prefill_end_cut,
+        prefill_tail_cut: plain.prefill_tail_cut,
         slots: plain.slots,
         slot: plain.slot,
         accepted: plain.accepted,
@@ -3210,6 +3212,7 @@ fn a_recovered_request_is_cut_by_its_pinned_prompt_geometry() {
         reusable_prefix: 0,
         chunk_tokens: 2,
         end_cut: None,
+        tail_cut: None,
     };
     assert_eq!(
         first
@@ -3270,6 +3273,70 @@ fn a_recovered_request_is_cut_by_its_pinned_prompt_geometry() {
             .map(|geometry| geometry.chunk_tokens),
         Some(4)
     );
+}
+
+/// **A request cut by a balanced tail recovers by its pinned cut, before it and at it** (the review of `457113110`):
+/// ten prompt tokens in chunks of four with the tail cut at six run as 4, 2 and 4. Stopped after one chunk (just before
+/// the cut) or two (at it), the restart reopens with chunks of two and no tail cut; the pinned geometry wins, so it
+/// resumes at four or six with two chunks or one left, and its whole prompt is three prompt commits.
+///
+/// **Mutation.** Pin the geometry without the tail cut (`tail_cut: None` in the open's `today`): the restart after one
+/// chunk resumes with chunks of two and writes four prompt commits.
+#[test]
+fn a_recovered_request_keeps_its_balanced_tail_before_and_at_the_cut() {
+    let request = RequestId::new(REQUEST).expect("a request");
+    let prompt = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
+    for (committed, at, chunks_left) in [(1, 4, 2), (2, 6, 1)] {
+        let mut first = RequestFlow::open(FlowSetup {
+            prefill_chunk_tokens: 4,
+            prefill_tail_cut: Some(6),
+            ..setup_over(wal(RecordingStore::new()), &prompt)
+        })
+        .expect("an opened flow");
+        first.choose_plan(&[PlanEpoch::initial()]).expect("a plan");
+        first.prefill_chunks(committed).expect("the chunks");
+        assert_eq!(first.prefill_remaining(), prompt.len() - at);
+        assert_eq!(
+            first
+                .store()
+                .request_record(request)
+                .expect("a record")
+                .prompt_geometry()
+                .and_then(|geometry| geometry.tail_cut),
+            Some(6),
+            "the open pins the tail cut"
+        );
+
+        let mut resumed = RequestFlow::open(FlowSetup {
+            prefill_chunk_tokens: 2,
+            ..setup_over(reopened(first.store()), &prompt)
+        })
+        .expect("a reopened flow");
+        resumed
+            .choose_plan(&[PlanEpoch::initial()])
+            .expect("a plan");
+        resumed.recover().expect("a resume point");
+        assert_eq!(resumed.prefill_chunk_tokens(), 4, "the pinned chunk size");
+        assert_eq!(
+            resumed.prefill_remaining(),
+            prompt.len() - at,
+            "{committed} chunks: the resume starts where the committed chunks ended"
+        );
+        assert_eq!(resumed.prefill_chunks_remaining(), chunks_left);
+        resumed.prefill().expect("the rest of the prefill");
+        assert_eq!(resumed.prefill_remaining(), 0);
+        let prompt_commits = resumed
+            .store()
+            .chain_workloads(request)
+            .expect("the chain")
+            .iter()
+            .filter(|kind| **kind == crate::StatefulWorkloadKind::PrefillChunk)
+            .count();
+        assert_eq!(
+            prompt_commits, 3,
+            "{committed} chunks: the prompt is 4, 2 and 4"
+        );
+    }
 }
 
 /// The continuation is one list, not two that agree.
@@ -5365,9 +5432,10 @@ fn a_sixty_four_step_flow_writes_the_same_records_in_the_same_order() {
     assert_eq!(
         // re-pinned 2026-11-20: the 64th token is the stub's byte `c5` alone, which the stream now ends as U+FFFD
         // in the text (the owner's decision of that date) where it was held as an unfinished byte; re-pinned
-        // 2026-11-21: the request index carries the prompt geometry the flow pins at open (WAL schema version 6)
+        // 2026-11-21: the request index carries the prompt geometry the flow pins at open (WAL schema version 6);
+        // re-pinned 2026-12-15: the geometry carries the tail cut (WAL schema version 7)
         first,
-        "bbb81b831a2e5ac82e1f00cb0b20f3fb966b79d36ed51ee28049e6692da0ac75",
+        "79603319c03aad4b05b052db1a69a195024e62ac4ceda43ac4d1b878ed7e2324",
         "the records of a 64-step flow changed (the digest is printed to re-pin it on purpose)"
     );
 }

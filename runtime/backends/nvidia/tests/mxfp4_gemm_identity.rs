@@ -96,6 +96,15 @@ fn every_mxfp4_product_kernel_answers_a_row_the_same_bytes() {
             }),
         ),
         (
+            "decode x16",
+            load(&card, g::mxfp4_w4a4_gemm_tile_major(t, 16)),
+            Box::new(move |k, n, m| {
+                (k / 64)
+                    .is_multiple_of(16)
+                    .then(|| ok(g::launch_config(k, n, m)))?
+            }),
+        ),
+        (
             "tiled",
             load(&card, g::mxfp4_w4a4_gemm_tiled(t)),
             Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
@@ -145,6 +154,9 @@ fn every_mxfp4_product_kernel_answers_a_row_the_same_bytes() {
         (21_504, 5376),
         (16_384, 5376),
         (1024, 208),
+        (768, 208),
+        (1280, 208),
+        (2048, 208),
     ] {
         // codes: random nibbles, with runs of the saturated code (7 and its negative, 0xf)
         let mut codes = |len: usize| -> Vec<u8> {

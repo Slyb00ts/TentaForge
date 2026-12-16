@@ -1203,6 +1203,47 @@ pub struct BackendRules {
     /// `tenta_pool_runtime::draft_contexts::ParkedLane`). `false` elsewhere: a drafter that lets a held seat's context go
     /// at its idle passes answers a late probe empty, and the probe asked again at every position spends nothing.
     pub late_probes: bool,
+    /// **How a lone prompt's short last chunk is balanced against the chunk before it** ([`TailBalance`],
+    /// [`balanced_tail_cut`]; ADR-0055 amendment of 2026-12-15): set by the composition root only for an engine whose
+    /// prompt pass below [`TailBalance::floor_rows`] rows was measured bound by the weights' read and whose rows were held
+    /// to the same bits under any cut on [`TailBalance::grid`] by a permanent card test; `None` elsewhere, where a prompt
+    /// is cut on the pinned grid alone, as before.
+    pub tail_balance: Option<TailBalance>,
+}
+
+/// **An engine's row for balancing a prompt's tail** (ADR-0055 amendment of 2026-12-15): a prompt pass of fewer than
+/// `floor_rows` rows costs about what one of `floor_rows` does (it reads every weight once, and its rows are too few
+/// to hide it), so a prompt whose last chunk is that short runs its last two chunks as two passes of about half their
+/// rows each, cut on `grid` ([`balanced_tail_cut`]). Same number of passes, none past the chunk, none under the floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailBalance {
+    /// The rows under which a prompt pass costs what a pass of this many does.
+    pub floor_rows: usize,
+    /// The positions the cut is a multiple of: the grid on which the engine's rows answer the same bits however a
+    /// prompt is cut, and on which a recurrent seat is snapshotted inside a pass.
+    pub grid: usize,
+}
+
+/// **Where a prompt of `total` tokens cut in chunks of `chunk` is cut once more under `rule`**, or `None`: where its
+/// last chunk is short (`0 < total % chunk < floor_rows`, and the prompt is longer than one chunk), the last two chunks
+/// `[total - total % chunk - chunk, total)` are cut at their middle rounded down to the grid, kept only where both halves
+/// hold at least `floor_rows` rows and the second no more than one chunk. A function of the prompt's length and the row
+/// alone, so every run of one prompt cuts it alike. The grid point between the two chunks stops being a cut; the cut
+/// lies on the grid and off the chunk grid.
+#[must_use]
+pub fn balanced_tail_cut(total: usize, chunk: usize, rule: TailBalance) -> Option<usize> {
+    let TailBalance { floor_rows, grid } = rule;
+    if chunk == 0 || grid == 0 || !chunk.is_multiple_of(grid) || total <= chunk {
+        return None;
+    }
+    let short = total % chunk;
+    if short == 0 || short >= floor_rows {
+        return None;
+    }
+    let from = total - short - chunk;
+    let cut = from + (chunk + short) / 2 / grid * grid;
+    (cut > from && cut - from >= floor_rows && total - cut >= floor_rows && total - cut <= chunk)
+        .then_some(cut)
 }
 
 /// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
@@ -1345,6 +1386,7 @@ impl BackendRules {
         draft_break_even: None,
         first_probe_after: None,
         late_probes: false,
+        tail_balance: None,
     };
 }
 
@@ -1736,6 +1778,39 @@ pub fn plan_verify<S: Copy>(
 
 #[cfg(test)]
 mod tests {
+    /// **A short last chunk is balanced against the one before it, on the grid, and nothing else is** (ADR-0055
+    /// amendment of 2026-12-15): over the chunk of 1,024, the grid of 256 and the floor of 240, every prompt length
+    /// whose last chunk is 1 to 239 rows (and is longer than one chunk) is cut once in its last two chunks, on the grid,
+    /// off the chunk grid, both halves at the floor or more and the second one chunk at most; every other length is not.
+    ///
+    /// **Mutations.** Round the middle up: a half past the chunk. Skip the floor's check of the halves: a half under it.
+    #[test]
+    fn a_short_tail_is_cut_once_at_its_middle_on_the_grid() {
+        use super::{TailBalance, balanced_tail_cut};
+        let rule = TailBalance {
+            floor_rows: 240,
+            grid: 256,
+        };
+        let chunk = 1024;
+        assert_eq!(balanced_tail_cut(2086, chunk, rule), Some(1536));
+        assert_eq!(balanced_tail_cut(2048, chunk, rule), None);
+        assert_eq!(balanced_tail_cut(2300, chunk, rule), None);
+        assert_eq!(balanced_tail_cut(1000, chunk, rule), None);
+        for total in 1..(6 * chunk) {
+            let short = total % chunk;
+            match balanced_tail_cut(total, chunk, rule) {
+                Some(cut) => {
+                    let from = total - short - chunk;
+                    assert!(short > 0 && short < 240 && total > chunk, "{total}");
+                    assert!(cut > from && cut < total - short, "{total}: {cut}");
+                    assert!(cut.is_multiple_of(256) && !cut.is_multiple_of(chunk));
+                    assert!(cut - from >= 240 && total - cut >= 240 && total - cut <= chunk);
+                }
+                None => assert!(short == 0 || short >= 240 || total <= chunk, "{total}"),
+            }
+        }
+    }
+
     use super::{
         BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, Chunk, ChunkReady, Declined, DraftReady,
         DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS, PassCost,
@@ -3473,6 +3548,31 @@ mod tests {
         // a head part-written alone still leads (its own chunks start nothing); another seat's chunk or decode ends it
         assert!(super::burst_lead(on, 8, false, 1_024));
         assert!(!super::burst_lead(on, 8, true, 1_024));
+    }
+
+    /// **A led burst rides whole up to its row and not a token past it** ([`super::led_burst_rides_whole`], AMD's
+    /// 16,384): a rest at the row rides, one token past it keeps the gap; no packed cut rides nothing, and a row of
+    /// `usize::MAX` (the Apple GPU's) holds any rest.
+    ///
+    /// **Mutation caught.** `<` for `<=` fails the exact row; `>=` or a dropped bound fails the token past it.
+    #[test]
+    fn a_led_burst_rides_whole_to_its_row_and_not_a_token_past() {
+        let amd = Some(super::PackedCut {
+            runs: 8,
+            least: 32,
+            seats: 8,
+            burst_lead: usize::MAX,
+            led_whole: 16_384,
+        });
+        assert!(super::led_burst_rides_whole(amd, 0));
+        assert!(super::led_burst_rides_whole(amd, 16_384));
+        assert!(!super::led_burst_rides_whole(amd, 16_385));
+        assert!(!super::led_burst_rides_whole(None, 0));
+        let apple = amd.map(|cut| super::PackedCut {
+            led_whole: usize::MAX,
+            ..cut
+        });
+        assert!(super::led_burst_rides_whole(apple, usize::MAX));
     }
 
     #[test]

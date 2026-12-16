@@ -761,6 +761,10 @@ struct Kernels {
     /// The FP8 product's 128-token tiles ([`q8_gemm::fp8_gemm_tiled_wide`], [`FP8_WIDE_STAGES`]), for the passes
     /// [`fp8_wide_for`] names: loaded on sm_121a, where they were measured.
     fp8_wide: Option<[Function; 2]>,
+    /// The FP8 product's 128-token tile fed by a producer warp over a tensor map of the activation codes, 128 codes of
+    /// `k` a stage ([`q8_gemm::fp8_gemm_tiled_wide_tma`], [`FP8_MAP_STAGES`]): it takes every pass [`fp8_wide_for`]
+    /// gives a 128-token tile whose `k` has a map ([`Buffers::f8c_maps`]); loaded on sm_121a, where it was measured.
+    fp8_wide_map: Option<Function>,
     /// The norm (with a residual add before it, second) and the E4M3 activation quantiser as one kernel, loaded with [`Self::fp8`].
     rms_fp8: Option<[Function; 2]>,
     /// [`Self::rms_fp8`] with the normed row written in BF16 too, for a mixer whose products read E4M3 codes and, a
@@ -1008,6 +1012,14 @@ pub(crate) const NVFP4_PIPELINED: (u32, u32, u32) = (128, 3, 2);
 /// The stages of the FP8 product's 128-token tile the engine loads ([`q8_gemm::fp8_gemm_tiled_wide`]): two (two
 /// blocks a multiprocessor) and three, chosen by [`fp8_wide_for`].
 pub(crate) const FP8_WIDE_STAGES: [u32; 2] = [2, 3];
+
+/// **The stages of the FP8 product's tensor-map tile** ([`q8_gemm::fp8_gemm_tiled_wide_tma`], 128 codes of `k` a stage,
+/// 32 KB): three. It takes every pass [`fp8_wide_for`] gives a 128-token tile, the same bits
+/// (`tests/fp8_gemm_identity.rs`). Measured on the GB10 against the better of the copy-fed tile's two and three stages
+/// (`fp8_gemm_probe`, a hundred launches): at 1,024 rows +12.4 % (`k` 5,120 into 6,144), +11.2 % (into 10,240), +10.5 %
+/// (`k` 6,144 into 5,120), +20.2 % (`k` 17,408), +6.0 % (`k` 5,120 into 1,024); from 385 to 768 rows +9.8 to +23.8 %.
+/// Two stages of 128 codes were level with the copy-fed tile, and a stage of 64 codes 4 to 17 % behind it.
+pub(crate) const FP8_MAP_STAGES: u32 = 3;
 
 /// **Which of the FP8 product's 128-token tiles a pass of `m` tokens over `k` into `n` columns takes**, an index into
 /// [`FP8_WIDE_STAGES`], or `None` for the 64-token tile: a function of the pass's row count and the product's shape
@@ -2745,6 +2757,11 @@ struct Buffers {
     q8s: DeviceBuffer,
     /// The FP8 products' quantised activations: E4M3 codes and one `f32` scale a token.
     f8c: DeviceBuffer,
+    /// **[`Self::f8c`] as tensor maps**, one a contraction the model's FP8 products may read (`k` a multiple of 128: the
+    /// hidden width, the attention's and the recurrence's inner widths, the feed-forward's), each a device copy of the
+    /// 128-byte map over `[rows][k]` codes in boxes of 128 codes by 128 rows with the 128-byte swizzle; empty off
+    /// sm_121a. A product whose `k` has none keeps the copy-fed tile.
+    f8c_maps: Vec<(u32, DeviceBuffer)>,
     f8s: DeviceBuffer,
     /// The K-quant products' quantised activations: `s8` codes, `f32` block scales and `s32` block sums.
     kqx: DeviceBuffer,
@@ -3207,6 +3224,15 @@ impl Engine {
                         &mut keep,
                     )?,
                 ])
+            } else {
+                None
+            },
+            fp8_wide_map: if t == Target::Sm121a {
+                Some(load_kernel(
+                    card,
+                    e(q8_gemm::fp8_gemm_tiled_wide_tma(t, FP8_MAP_STAGES))?,
+                    &mut keep,
+                )?)
             } else {
                 None
             },
@@ -3948,6 +3974,28 @@ impl Engine {
         let inner = (shape.value_heads * shape.width) as usize;
         let qd_n = (shape.q_heads * shape.head_dim) as usize;
         let kv_n = (shape.kv_heads * shape.head_dim) as usize;
+        let f8c = held::step_zeros(card, widest * rows)?;
+        let f8c_maps = if t == Target::Sm121a {
+            fp8_map_widths(&shape)
+                .into_iter()
+                .map(|k| -> R<(u32, DeviceBuffer)> {
+                    let map = card
+                        .encode_tensor_map_2d(
+                            &f8c,
+                            u64::from(k),
+                            rows as u64,
+                            u64::from(k),
+                            128,
+                            128,
+                            3,
+                        )
+                        .map_err(fail)?;
+                    Ok((k, held::step_upload(card, &map)?))
+                })
+                .collect::<R<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let buffers = Buffers {
             x: fbuf(hidden)?,
             h: fbuf(hidden)?,
@@ -3958,7 +4006,8 @@ impl Engine {
             qs: held::step_zeros(card, widest / 16 * rows)?,
             q8c: held::step_zeros(card, widest * rows)?,
             q8s: held::step_zeros(card, widest / 8 * rows)?,
-            f8c: held::step_zeros(card, widest * rows)?,
+            f8c,
+            f8c_maps,
             f8s: held::step_zeros(card, rows * 4)?,
             kqx: held::step_zeros(card, widest * rows)?,
             kqd: held::step_zeros(card, widest / 8 * rows)?,
@@ -7257,6 +7306,7 @@ impl Engine {
             q8c,
             q8s,
             f8c,
+            f8c_maps,
             f8s,
             kqx,
             kqd,
@@ -7662,6 +7712,38 @@ impl Engine {
                 return Ok(());
             }
             if w.kind == WeightKind::Fp8 {
+                // the tensor-map tile where the pass takes a 128-token tile and its `k` has a map
+                let mapped = kernels
+                    .fp8_wide_map
+                    .as_ref()
+                    .filter(|_| fp8_wide_for(w.k, w.n, m).is_some())
+                    .and_then(|kernel| {
+                        f8c_maps
+                            .iter()
+                            .find(|(k, _)| *k == w.k)
+                            .map(|(_, map)| (kernel, map))
+                    });
+                if let Some((kernel, map)) = mapped {
+                    let g = q8_gemm::fp8_wide_tma_launch_config(w.k, w.n, m, FP8_MAP_STAGES)
+                        .ok_or("fp8 gemm launch")?;
+                    kernel.launch(
+                        g.grid,
+                        g.block,
+                        g.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(&w.data),
+                            Arg::Ptr(&w.scale),
+                            Arg::Ptr(map),
+                            Arg::Ptr(&f8s),
+                            Arg::Ptr(out),
+                            Arg::U32(w.k),
+                            Arg::U32(w.n),
+                            Arg::U32(m),
+                        ],
+                        Some(cur.get()),
+                    )?;
+                    return Ok(());
+                }
                 let (_, plain) = kernels.fp8.as_ref().ok_or("no FP8 matrix unit")?;
                 let (gemm, g) = match (kernels.fp8_wide.as_ref(), fp8_wide_for(w.k, w.n, m)) {
                     (Some(wide), Some(i)) => (
@@ -10260,6 +10342,7 @@ fn launch_delta_group_conv(
     let d = delta_group::delta_group_conv_launch_config(
         recurrence::StateFormat::F16,
         seats,
+        tokens,
         value_heads,
     )
     .ok_or("delta group launch")?;
@@ -10642,6 +10725,23 @@ pub(crate) const fn coefficient_rows(shape: &EngineShape) -> u32 {
     shape.value_heads.next_multiple_of(16)
 }
 
+/// **The contractions the FP8 activation codes get a tensor map for** (`Buffers::f8c_maps`, sm_121a): every distinct
+/// product width that is a whole number of 128-code stages and no wider than the codes' buffer, one map each, uploaded
+/// as a step buffer and priced among them ([`EngineShape::step_buffer_sizes`]).
+fn fp8_map_widths(shape: &EngineShape) -> Vec<u32> {
+    let widest = widest_k(shape);
+    let mut widths = vec![
+        shape.hidden,
+        shape.q_heads * shape.head_dim,
+        shape.value_heads * shape.width,
+        shape.feed_forward,
+    ];
+    widths.retain(|k| *k > 0 && k.is_multiple_of(128) && *k <= widest);
+    widths.sort_unstable();
+    widths.dedup();
+    widths
+}
+
 /// The widest contraction of any product, which the quantised and decoded activations are sized for: the
 /// feed-forward on one card, the hidden width on a rank whose feed-forward share is narrower.
 const fn widest_k(shape: &EngineShape) -> u32 {
@@ -10881,6 +10981,13 @@ impl EngineShape {
         ];
         if target.is_none_or(|target| matches!(target, Target::Sm86 | Target::Sm89)) {
             sizes.extend([widest * rows, widest / 8 * rows]);
+        }
+        if target == Some(Target::Sm121a) {
+            sizes.extend(
+                fp8_map_widths(self)
+                    .iter()
+                    .map(|_| crate::emitter::kernels::q8_gemm::FP8_TENSOR_MAP_BYTES as u64),
+            );
         }
         let records = self.delta_records_bytes(limits, target, state_value_bytes);
         if records > 0 {

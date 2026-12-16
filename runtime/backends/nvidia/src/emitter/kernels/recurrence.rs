@@ -270,8 +270,7 @@ pub fn conv_silu_chunk_f32(target: Target) -> Result<PtxKernel, EmitError> {
     // this chunk's input `idx - kernel` of the seat
     k.line(format!("sub.u32 {idx}, {idx}, {kernel};"));
     k.line(format!("add.u32 {idx}, {idx}, {rowbase};"));
-    k.line(format!("mad.lo.u32 {idx}, {idx}, {channels}, {c};"));
-    k.line(format!("mad.wide.u32 {a}, {idx}, 4, {mixed};"));
+    emit_element(&mut k, a, (idx, channels, c), mixed);
     k.label("load_done")?;
     k.line(format!("ld.global.f32 {v}, [{a}];"));
     k.line(format!("mad.lo.u32 {idx}, {c}, {kernel}, {tap};"));
@@ -290,14 +289,24 @@ pub fn conv_silu_chunk_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("div.rn.f32 {e}, 0f3F800000, {e};"));
     k.line(format!("mul.rn.f32 {acc}, {acc}, {e};"));
     k.line(format!("add.u32 {idx}, {rowbase}, {t};"));
-    k.line(format!("mad.lo.u32 {idx}, {idx}, {channels}, {c};"));
-    k.line(format!("mad.wide.u32 {a}, {idx}, 4, {out};"));
+    emit_element(&mut k, a, (idx, channels, c), out);
     k.line(format!("st.global.f32 [{a}], {acc};"));
     k.line(format!("add.u32 {t}, {t}, 1;"));
     k.line(format!("setp.lt.u32 {more}, {t}, {t1};"));
     k.line(format!("@{more} bra tokens_loop;"));
     k.line("ret;");
     k.finish()
+}
+
+/// The address of f32 element `row * channels + c` of `base` into `a`, the product in 64 bits (a chunk's element past
+/// 2^32 is not wrapped).
+fn emit_element(k: &mut KernelBuilder, a: Reg, (row, channels, c): (Reg, Reg, Reg), base: Reg) {
+    let col = k.reg(RegClass::B64);
+    k.line(format!("mul.wide.u32 {a}, {row}, {channels};"));
+    k.line(format!("cvt.u64.u32 {col}, {c};"));
+    k.line(format!("add.u64 {a}, {a}, {col};"));
+    k.line(format!("shl.b64 {a}, {a}, 2;"));
+    k.line(format!("add.u64 {a}, {a}, {base};"));
 }
 
 /// Builds `conv_window_commit_f32`: after `conv_silu_chunk_f32` the window of each seat holds the chunk's last `kernel`
@@ -358,8 +367,7 @@ pub fn conv_window_commit_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("sub.u32 {idx}, {tokens}, {kernel};"));
     k.line(format!("add.u32 {idx}, {idx}, {tap};"));
     k.line(format!("mad.lo.u32 {idx}, {seat}, {tokens}, {idx};"));
-    k.line(format!("mad.lo.u32 {idx}, {idx}, {channels}, {c};"));
-    k.line(format!("mad.wide.u32 {a}, {idx}, 4, {mixed};"));
+    emit_element(&mut k, a, (idx, channels, c), mixed);
     k.line(format!("ld.global.f32 {v}, [{a}];"));
     k.line(format!("mad.wide.u32 {a}, {seat}, 4, {slots};"));
     k.line(format!("ld.global.u32 {slot}, [{a}];"));

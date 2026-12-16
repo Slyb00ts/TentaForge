@@ -336,7 +336,9 @@ const DELTA_LANE_COLUMNS: usize = 16;
 /// The virtual K groups of the matrix-unit product of a matrix: the SIMD groups of its decode tile
 /// (4 for a large matrix, more for a small one, one for an affine matrix of [`AFFINE_ONE_ACCUMULATOR`]), which the
 /// prompt product reproduces group by group. A property of the format and the matrix's shape alone, never of a row
-/// count, a batch or a caller, so every row of every pass sums in one order.
+/// count, a batch or a caller, so every row of every pass sums in one order. Gemma 4's affine prompt rows are the one
+/// exception, by kind: they take one chain ([`KernelSet::gemm_affine_prompt_chain`]) and its decode rows this split
+/// (ADR-0050 amendment of 2026-12-15).
 pub(crate) fn product_split(shape: GemvShape) -> usize {
     let format = shape.format();
     // an affine matrix is measured at its `f32`-header bytes, so the header width a release keeps its pairs in (the
@@ -6001,6 +6003,37 @@ impl KernelSet {
         self.gemm_mpp_f16_tiled(shape, self.token_tile_of(shape), weights, input, output)
     }
 
+    /// **The affine prompt product in one chain over K** (`nax_affine_gemm_one_*`, MLX's own order): the order a prompt
+    /// row of Gemma 4's affine planes takes at any row count, whatever the matrix's table split
+    /// ([`product_split`], which the decode tile keeps; ADR-0050 amendment of 2026-12-15, the order by row kind). One
+    /// accumulator folds no K groups' sums: Gemma 4 31B's 4-bit planes 57.0 against 61.3 TFLOPS at 512 rows (M5 Max,
+    /// diagnostic). Refused by name for a width with no one-chain pipeline ([`Self::affine_prompt_chain_serves`]).
+    pub(crate) fn gemm_affine_prompt_chain<'a>(
+        &'a self,
+        shape: GemmShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !self.affine_prompt_chain_serves(shape.matrix().format()) {
+            return Err(MetalError::InvalidShape {
+                kernel: "nax_affine_gemm_one",
+                reason: format!(
+                    "{:?} has no one-chain prompt product",
+                    shape.matrix().format()
+                ),
+            });
+        }
+        self.gemm_affine(shape, false, 1, weights, input, output)
+    }
+
+    /// Whether [`Self::gemm_affine_prompt_chain`] computes a plane of `format`: an affine width of
+    /// [`AFFINE_ONE_BITS`] on a device whose matrix-unit kernels compiled.
+    pub(crate) fn affine_prompt_chain_serves(&self, format: BlockFormat) -> bool {
+        self.mpp.is_some()
+            && matches!(format, BlockFormat::Affine(setting) if AFFINE_ONE_BITS.contains(&setting.bits()))
+    }
+
     /// The GPU cores the token tile is chosen for (`None`: unknown, or no matrix-unit kernels).
     #[cfg(test)]
     pub(crate) fn gpu_cores(&self) -> Option<u32> {
@@ -6037,7 +6070,8 @@ impl KernelSet {
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
         if matches!(matrix.format(), BlockFormat::Affine(_)) {
-            return self.gemm_affine(shape, false, weights, input, output);
+            let split = self.product_split_of(matrix);
+            return self.gemm_affine(shape, false, split, weights, input, output);
         }
         let steps = self.step_order(matrix.format());
         let tiles = match matrix.format() {
@@ -6106,10 +6140,13 @@ impl KernelSet {
     /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
     /// Under `bf16` the bf16 activation road's twin (`nax_affine_gemm_bf16_*`): the same walk over a bf16 operand, its
     /// weights dequantised to bf16 as MLX's (`fma(code, scale, bias)` rounded once), the `f32` sums written as bf16.
+    /// `split` is the order: the matrix's table split ([`Self::product_split_of`], the decode tile's), or one under
+    /// [`Self::gemm_affine_prompt_chain`].
     fn gemm_affine<'a>(
         &'a self,
         shape: GemmShape,
         bf16: bool,
+        split: usize,
         weights: impl KernelInput<'a>,
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
@@ -6121,7 +6158,6 @@ impl KernelSet {
         })?;
         let (setting, width, grouping) = affine_gemm_entry(matrix.format(), "nax_affine_gemm")?;
         let [bits, group, header] = affine_setting(matrix.format());
-        let split = self.product_split_of(matrix);
         let pipeline = if split == 1 {
             let one = AFFINE_ONE_BITS
                 .iter()
@@ -6178,7 +6214,7 @@ impl KernelSet {
                     matrix.group_shift(),
                     bits,
                     group,
-                    self.product_split_of(matrix) as u32,
+                    split as u32,
                     header,
                 ])),
             ],
@@ -6404,7 +6440,8 @@ impl KernelSet {
                 ),
             });
         }
-        self.gemm_affine(shape, true, weights, input, output)
+        let split = self.product_split_of(shape.matrix());
+        self.gemm_affine(shape, true, split, weights, input, output)
     }
 
     /// **The bf16 activation road's read** (`nax_affine_mix_read_bf16_*`): [`Self::gemm_affine_mix_read`] over the bf16

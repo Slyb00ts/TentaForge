@@ -486,12 +486,13 @@ const GEMMA4_TEXT: KindProducts = KindProducts {
 /// 2026-12-07): MXFP4 layer matrices (their activations quantized MX FP4 at run time, as the release declares), the
 /// word table and its tied head `BF16`, and `BF16` vectors; and a safetensors release's MLX affine matrices and word
 /// table (code words `I32` with their sidecars, the affine resident products and gather the dense engine reads;
-/// the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11).
+/// the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11); and a release's `BF16` matrices as
+/// released (Google's Gemma 4 12B), the dense engine's exact `BF16` products in the resident layout (2026-12-15).
 const GEMMA4_TEXT_AMD: KindProducts = KindProducts {
     kind: ResidentProfileKind::Gemma4Text,
     roles: &[
         (TensorRole::Embedding, &[Q6K, Bf16, I32]),
-        (TensorRole::Matrix, &[Q4_0, F16, Mxfp4, I32]),
+        (TensorRole::Matrix, &[Q4_0, F16, Mxfp4, I32, Bf16]),
         AFFINE_SIDECARS,
         (TensorRole::Vector, &[F32, Bf16]),
     ],

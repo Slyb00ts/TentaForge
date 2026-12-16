@@ -65,6 +65,10 @@ pub(crate) const GEMMA4_INTERLEAVE_GROUP_ROWS: usize = 32;
 pub(crate) const GEMMA4_INTERLEAVE_STEP_BYTES: usize = 144;
 /// Halfwords the interleave moves a run on its halfword road (kernel-forge's `INTERLEAVE_HALFWORD_RUN`).
 pub(crate) const GEMMA4_INTERLEAVE_HALFWORD_RUN: usize = 15;
+/// The interleave's mode word that measures a `BF16` plane (kernel-forge's `INTERLEAVE_MEASURE`).
+const GEMMA4_INTERLEAVE_MEASURE: u32 = 2;
+/// Bytes of the `BF16` step the measuring mode reads (kernel-forge's `INTERLEAVE_MEASURE_STEP_BYTES`).
+pub(crate) const GEMMA4_MEASURE_STEP_BYTES: usize = 512;
 /// The soft-cap's argument block: the row, the count and the cap's bits.
 const SOFT_CAP_KERNARG_BYTES: u16 = 16;
 /// The tiled attention's arguments: its seat records, the spread region ([`GEMMA4_SPREAD_REGION_BYTES`]) and its
@@ -1727,7 +1731,7 @@ pub(crate) struct InterleaveArguments {
     rows: u32,
     steps: u32,
     step_bytes: u32,
-    interleaved: bool,
+    mode: u32,
 }
 
 impl InterleaveArguments {
@@ -1776,8 +1780,50 @@ impl InterleaveArguments {
             rows: size(rows)?,
             steps: size(steps)?,
             step_bytes: size(step_bytes)?,
-            interleaved,
+            mode: u32::from(interleaved),
         })
+    }
+
+    /// **The measure of `rows` rows of `steps` `BF16` steps at `source`** (2026-12-16): nothing moves; the program stores
+    /// each lane's packed sixteen-bit maximum of `|bits|` over its steps at `out`'s dword `64 · r + lane`
+    /// ([`Self::measured_words`] of them).
+    ///
+    /// # Errors
+    /// No row or step, or a run past the program's offsets.
+    pub(crate) fn measure(
+        out: u64,
+        source: u64,
+        rows: u64,
+        steps: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if rows == 0 || steps == 0 {
+            return Err(Gemma4ArgumentError("a Gemma 4 measure of no row or step"));
+        }
+        let units = rows
+            .checked_mul(steps)
+            .filter(|units| *units < 1 << 24)
+            .ok_or(Gemma4ArgumentError("a Gemma 4 measure past 24-bit steps"))?;
+        below_offsets(
+            units * GEMMA4_MEASURE_STEP_BYTES as u64,
+            "a Gemma 4 measure past 32-bit offsets",
+        )?;
+        below_offsets(
+            rows * GEMMA4_INTERLEAVE_THREADS * 4,
+            "a Gemma 4 measure's words past 32-bit offsets",
+        )?;
+        Ok(Self {
+            destination: out,
+            source,
+            rows: size(rows)?,
+            steps: size(steps)?,
+            step_bytes: GEMMA4_MEASURE_STEP_BYTES as u32,
+            mode: GEMMA4_INTERLEAVE_MEASURE,
+        })
+    }
+
+    /// The dwords a measure stores: one a lane of every row's workgroup.
+    pub(crate) fn measured_words(&self) -> usize {
+        self.rows as usize * GEMMA4_INTERLEAVE_THREADS as usize
     }
 
     pub(crate) fn kernarg(&self) -> Vec<u8> {
@@ -1785,7 +1831,7 @@ impl InterleaveArguments {
         put_u64(&mut block, 0x00, self.destination);
         put_u64(&mut block, 0x08, self.source);
         put_u32(&mut block, 0x10, self.steps);
-        put_u32(&mut block, 0x14, u32::from(self.interleaved));
+        put_u32(&mut block, 0x14, self.mode);
         put_u32(&mut block, 0x18, self.step_bytes);
         block
     }

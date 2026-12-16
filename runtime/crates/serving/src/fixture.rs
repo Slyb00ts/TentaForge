@@ -651,6 +651,7 @@ impl FlowRuntime for FixtureRuntime {
             cache: tenta_request_runtime::intake::PrefixCache::new(),
             prefill_chunk_tokens: plan.prefill_chunk_tokens.max(1),
             prefill_end_cut: None,
+            prefill_tail_cut: None,
             slots: tenta_executor::slot::SlotRegistry::new(4, 4096).map_err(|_| {
                 ServingRefusal::PortNotInstalled {
                     port: "slot registry",

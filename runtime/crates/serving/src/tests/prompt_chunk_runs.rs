@@ -793,6 +793,26 @@ fn a_led_bursts_gap_stays_off_only_for_its_own_seats_calls() {
 /// cut under the zero row and this fails.
 #[test]
 fn a_led_bursts_calls_keep_the_gap_past_the_rows_rest() {
+    // the members' prompt tokens as seated
+    let rest = {
+        let mut world = lead_world_holding(
+            ScriptedSteps::new(Vec::new()).holding(four_scripts()),
+            128,
+            true,
+            0,
+        );
+        world.seat(&prompt_of(12)).expect("the head, seat 0");
+        for _ in 1..3 {
+            world.seat(&prompt_of(60)).expect("a member");
+        }
+        world
+            .serving
+            .seat_progress()
+            .iter()
+            .skip(1)
+            .map(|seat| seat.prompt_tokens as usize)
+            .sum::<usize>()
+    };
     let members_cut = |led_whole: usize| -> usize {
         let mut world = lead_world_holding(
             ScriptedSteps::new(Vec::new()).holding(four_scripts()),
@@ -829,9 +849,19 @@ fn a_led_bursts_calls_keep_the_gap_past_the_rows_rest() {
         0,
         "a member's call was cut under a row that holds any rest"
     );
+    let past = members_cut(0);
+    assert!(past > 0, "no member's call kept the gap past the row");
+    // the row at the members' whole rest holds it from the first call: no call is cut
+    assert_eq!(
+        members_cut(rest),
+        0,
+        "a call was cut under a row of the whole rest ({rest})"
+    );
+    // a row at half the rest is crossed as the members write: some calls are cut, and fewer than under a zero row
+    let crossed = members_cut(rest / 2);
     assert!(
-        members_cut(0) > 0,
-        "no member's call kept the gap past the row"
+        crossed > 0 && crossed < past,
+        "a row crossed mid-burst cut {crossed} calls of {past} (rest {rest})"
     );
 }
 

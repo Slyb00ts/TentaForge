@@ -42,7 +42,8 @@ use super::selection::{
 };
 use super::whisper_runner::{CHAIN_LANES, GROUP_WAVE_DISPATCHES, WhisperRunner};
 use crate::emitter::gemma4_program::{
-    Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
+    Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES,
+    GEMMA4_INTERLEAVE_THREADS, GEMMA4_MEASURE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
     TiledShape, attention_for_wave, decode_region_bytes, gemma4_row_entry, gemma4_slice_row_entry,
@@ -95,6 +96,14 @@ use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine};
 /// Rows one prompt wave carries, as the dense engine's `CHUNK_TOKENS` (a served chunk of 256 tokens is one wave); the
 /// host's pass ceiling of 128 rows bounds a step's seats, not this.
 pub(crate) const GEMMA4_WAVE_ROWS: usize = 256;
+
+/// **The widening of a Gemma 4 release's `BF16` planes where its layers are `BF16`** (Google's 12B, 2026-12-15): `2^8`'s
+/// single-precision bits ([`super::product::BF16_SCALE_ARGUMENT`]), every value under 256 exact down to a last
+/// significant bit of `2^-32`. The 12B's matrices reach 4.125 (its word table, the tied head) and hold 69 values past
+/// one in 13 planes, which the heads' `2^16` would narrow to 0.9995. An engine whose head alone is `BF16` keeps `2^16`
+/// (the Quark release's word table reaches 0.96875); [`bf16_widening`] chooses from every plane's measured magnitude and
+/// lowers the scale where a plane would leave half precision's range.
+pub(crate) const GEMMA4_BF16_WIDEN: u32 = 0x4380_0000;
 
 /// **Rows of a lone prompt's wide wave** (2026-12-08, `evidence/TF-P02-104/gemma4-31b-amd-wide-waves-20261208.md`): the
 /// FP8 prompt products of two whole 256-row pieces of one seat's prompt in one dispatch each, which reads each weight
@@ -307,6 +316,106 @@ fn interleave_planes(
     }
     runner.flush()?;
     Ok((count, bytes))
+}
+
+/// **The largest magnitude of each `BF16` plane of `planes`** (the review of `2c1b4f012`, 2026-12-16): its bits with the
+/// sign cleared, a magnitude's order (`0x7f80` and past an infinity or a NaN), `None` for a plane of another kind. The
+/// interleave program's measuring mode reads each plane on the card in runs of rows and stores every lane's packed
+/// maximum into host pages, which the host folds; a plane named twice is measured once.
+fn bf16_maxima(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    card: u64,
+    planes: &[Plane],
+) -> io::Result<Vec<Option<u16>>> {
+    /// Rows a run measures: its words fill 4 MiB of host pages.
+    const RUN_ROWS: usize = 16_384;
+    let mut maxima = vec![None; planes.len()];
+    if planes.iter().all(|plane| plane.kind != Kind::Bf16) {
+        return Ok(maxima);
+    }
+    let words = MemoryBuffer::allocate(
+        context,
+        (RUN_ROWS * GEMMA4_INTERLEAVE_THREADS as usize * 4) as u64,
+        MemoryKind::HostData,
+    )?;
+    let mut measured = std::collections::HashMap::new();
+    for (at, plane) in planes.iter().enumerate() {
+        if plane.kind != Kind::Bf16 {
+            continue;
+        }
+        if let Some(largest) = measured.get(&plane.offset) {
+            maxima[at] = Some(*largest);
+            continue;
+        }
+        let steps = plane.columns / 256;
+        let rows_a_run = RUN_ROWS.min(((1 << 24) - 1) / steps.max(1)).max(1);
+        let mut largest = 0_u16;
+        let mut first = 0;
+        while first < plane.rows {
+            let rows = rows_a_run.min(plane.rows - first);
+            let args = InterleaveArguments::measure(
+                words.va(),
+                card + plane.offset + (first * steps * GEMMA4_MEASURE_STEP_BYTES) as u64,
+                rows as u64,
+                steps as u64,
+            )
+            .map_err(argument)?;
+            runner.push(Gemma4Kernel::Interleave, args.workgroups(), &args.kernarg())?;
+            runner.flush()?;
+            let mut bytes = vec![0_u8; args.measured_words() * 4];
+            words.read(0, &mut bytes)?;
+            for word in bytes.as_chunks::<4>().0 {
+                let word = u32::from_le_bytes(*word);
+                largest = largest.max((word & 0xffff) as u16).max((word >> 16) as u16);
+            }
+            first += rows;
+        }
+        measured.insert(plane.offset, largest);
+        maxima[at] = Some(largest);
+    }
+    Ok(maxima)
+}
+
+/// **The widening a Gemma 4 engine's `BF16` products take** (the review of `2c1b4f012`, 2026-12-16), as the scale word
+/// ([`super::product::BF16_SCALE_ARGUMENT`]; zero `2^16`): `planes[0]` is the head (the word table), the rest every
+/// other plane the engine reads (the per-layer table and projection, each layer's matrices and its per-layer input
+/// gate and projection), `maxima` their [`bf16_maxima`]. The head's alone in `BF16` keeps `2^16` (AMD's Quark release,
+/// whose word table reaches 0.96875); any other plane in `BF16` takes [`GEMMA4_BF16_WIDEN`]'s `2^8`. A plane whose
+/// largest magnitude `m` leaves half precision's range at the scale (`m · 2^k ≥ 2^16`, where narrowing toward zero would
+/// saturate) lowers `k` until every plane fits; a plane that fits at no `k`, or holds an infinity or a NaN, is refused
+/// by `name`.
+fn bf16_widening(
+    planes: &[Plane],
+    maxima: &[Option<u16>],
+    name: impl Fn(usize) -> String,
+) -> io::Result<u32> {
+    let layers = planes.iter().skip(1).any(|plane| plane.kind == Kind::Bf16);
+    let mut k: i32 = if layers {
+        (GEMMA4_BF16_WIDEN >> 23) as i32 - 127
+    } else {
+        16
+    };
+    for (at, largest) in maxima.iter().enumerate() {
+        let Some(largest) = *largest else { continue };
+        if largest >= 0x7f80 {
+            return Err(refused(format!(
+                "`{}` holds an infinity or a NaN, which no BF16 product reads",
+                name(at)
+            )));
+        }
+        let magnitude = f32::from_bits(u32::from(largest) << 16);
+        while k >= 0 && magnitude * (k as f32).exp2() >= 65_536.0 {
+            k -= 1;
+        }
+        if k < 0 {
+            return Err(refused(format!(
+                "`{}` reaches {magnitude}, past half precision's range at every BF16 widening",
+                name(at)
+            )));
+        }
+    }
+    Ok(if k == 16 { 0 } else { ((127 + k) as u32) << 23 })
 }
 
 /// **Whether a served Gemma 4 pool's sliding layers are rings of their window** (ADR-0069 amendment of 2026-12-05):
@@ -1285,6 +1394,9 @@ pub(crate) struct Gemma4Engine {
     /// **The FP8 prompt products' buffers** (ADR-0016 amendment of 2026-12-07), `None` where the model's precision
     /// names the exact prompt.
     fp8_prompt: Option<Fp8Prompt>,
+    /// **The widening every `BF16` product of this engine writes** ([`GEMMA4_BF16_WIDEN`] where the layers are `BF16`),
+    /// zero (`2^16`) otherwise.
+    bf16_widen: u32,
     /// **The rows of the wave the scratch holds now** ([`gemma4_scratch_rows`], a wide wave's while its rows are mapped):
     /// a lone prompt's wide waves run only where it is [`GEMMA4_WIDE_WAVE_ROWS`].
     wave_rows: usize,
@@ -1968,6 +2080,8 @@ impl Sources<'_> {
         let (encoding, resident) = match (encoding, stored) {
             (Q4_0_SOURCE, MXFP4_RESIDENT) => (MXFP4_RESIDENT, true),
             (GEMMA4_Q6_K, BF16_RESIDENT) if name == "token_embd.weight" => (BF16_RESIDENT, true),
+            // a release's `BF16` layer matrix as released (Google's 12B): the resident `BF16` layout the producer wrote
+            (Q4_0_SOURCE | GEMMA4_F16 | GEMMA4_Q6_K, BF16_RESIDENT) => (BF16_RESIDENT, true),
             _ => (encoding, false),
         };
         let kind = match encoding {
@@ -3380,6 +3494,33 @@ impl Gemma4Engine {
             "tenta-backend-amd gemma4_interleaved planes={laid} bytes={laid_bytes} seconds={:.3}",
             began.elapsed().as_secs_f64()
         );
+        // **the `BF16` products' widening** from every plane's measured magnitude: the head's alone keeps `2^16`, any
+        // other plane in `BF16` takes `2^8`, and a plane past the scale's range lowers it, or is refused by name
+        let began = std::time::Instant::now();
+        let maxima = bf16_maxima(context, &mut runner, weights.card, &planes)?;
+        let bf16_widen = bf16_widening(&planes, &maxima, |at| {
+            metadata
+                .sources
+                .iter()
+                .find(|source| {
+                    source.destination_span == 0
+                        && (source.destination_offset
+                            ..source.destination_offset + source.destination_length)
+                            .contains(&planes[at].offset)
+                })
+                .map_or_else(
+                    || format!("the plane at {}", planes[at].offset),
+                    |source| source.name.clone(),
+                )
+        })?;
+        if maxima.iter().any(Option::is_some) {
+            eprintln!(
+                "tenta-backend-amd gemma4_bf16_widening scale_bits={bf16_widen:#010x} largest_bits={:#06x} planes={} seconds={:.3}",
+                maxima.iter().flatten().max().copied().unwrap_or(0),
+                maxima.iter().flatten().count(),
+                began.elapsed().as_secs_f64()
+            );
+        }
         // **the FP8 prompt products** where the model's precision names them, on a whole card and on a rank of a group
         // (ADR-0016 amendment of 2026-12-07, the group's note): a rank quantizes its products' tile a token under the
         // largest value of the inputs it holds (its share of the attention's and the feed-forward's for the output and
@@ -3480,6 +3621,7 @@ impl Gemma4Engine {
             frame: None,
             fold: None,
             fp8_prompt,
+            bf16_widen,
             wave_rows,
             wide_rows,
             idle_rows: None,
@@ -4890,11 +5032,22 @@ impl Gemma4Engine {
             accumulate: false,
             narrow_long: false,
         })?;
+        self.widen(&mut dispatch, dense.kind);
         self.runner
             .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
         self.state_next(&product, false);
         self.mirror_partial(&mut dispatch, out, rows);
         self.dense(&dispatch)
+    }
+
+    /// **A `BF16` product's widening** ([`Self::bf16_widen`]): its scale word where the engine writes one.
+    fn widen(&self, dispatch: &mut Dispatch, kind: Kind) {
+        if kind == Kind::Bf16 && self.bf16_widen != 0 {
+            dispatch.arguments.push((
+                super::product::BF16_SCALE_ARGUMENT,
+                u64::from(self.bf16_widen),
+            ));
+        }
     }
 
     /// **This rank's rows of the tied head** ([`HeadSplit`]): the product of the head's rows `split.rows` over the tile
@@ -4928,7 +5081,7 @@ impl Gemma4Engine {
         };
         let weights = self.plane_address(plane.offset) + start as u64;
         let out = split.own + (split.rows.start * 4) as u64;
-        let dispatch = match (rows == 1)
+        let mut dispatch = match (rows == 1)
             .then(|| q6_tile_column(share, weights, out, self.tile_at))
             .flatten()
         {
@@ -4948,6 +5101,7 @@ impl Gemma4Engine {
                 vocabulary,
             ),
         };
+        self.widen(&mut dispatch, share.kind);
         self.runner
             .name_next(|| format!("{:?}Share:{}x{}", plane.kind, share.rows, plane.columns));
         self.state_next(
@@ -6658,10 +6812,11 @@ mod refusal_tests {
 #[cfg(test)]
 pub(crate) mod rank_tests {
     use super::{
-        AttentionPlace, Gemma4Share, Kind, LaneRows, Plane, RANK_UNALIGNED_REFUSED, Sources,
-        gemma4_facts, gemma4_lanes, gemma4_rank_heads, gemma4_rank_places, gemma4_rank_shape,
-        gemma4_rank_window, gemma4_table_block, gemma4_tiled_lanes, held, held_columns,
-        kernel_block_bytes, layer_attention, layer_planes, layer_program, model_planes, rank_block,
+        AttentionPlace, GEMMA4_BF16_WIDEN, Gemma4Share, Kind, LaneRows, Plane,
+        RANK_UNALIGNED_REFUSED, Sources, bf16_widening, gemma4_facts, gemma4_lanes,
+        gemma4_rank_heads, gemma4_rank_places, gemma4_rank_shape, gemma4_rank_window,
+        gemma4_table_block, gemma4_tiled_lanes, held, held_columns, kernel_block_bytes,
+        layer_attention, layer_planes, layer_program, model_planes, rank_block,
     };
     use crate::kernels::chunk::KV_BLOCK_POSITIONS;
     use crate::kernels::tiers::StageWindow;
@@ -7246,6 +7401,76 @@ pub(crate) mod rank_tests {
                 (3, 1, 2)
             ]
         );
+    }
+
+    /// A plane of `kind` for [`bf16_widening`]: only its kind is read.
+    fn widened_plane(kind: Kind) -> Plane {
+        Plane {
+            offset: 0,
+            rows: 32,
+            columns: 256,
+            kind,
+            head: false,
+            resident: kind == Kind::Bf16,
+        }
+    }
+
+    /// **Every plane but the head chooses the `BF16` widening** (the review of `2c1b4f012`, 2026-12-16): a mixed file of
+    /// `Q4_0` layers and `Q6_K` tables whose one `BF16` plane is a layer's per-layer input gate, holding 2.0, takes
+    /// `2^8`; at the heads' `2^16` its 2.0 would narrow to 65,504 and read back as 0.9995.
+    ///
+    /// **Mutation caught:** the widening chosen from the query, output, gate, up and down planes alone (the reviewed
+    /// rule) answers zero here.
+    #[test]
+    fn a_bf16_input_gate_alone_takes_the_layers_widening() {
+        let planes = [
+            widened_plane(Kind::Q6),
+            widened_plane(Kind::Q40),
+            widened_plane(Kind::Q40),
+            widened_plane(Kind::Bf16),
+        ];
+        let maxima = [None, None, None, Some(0x4000)];
+        let widen = bf16_widening(&planes, &maxima, |at| format!("plane {at}")).expect("fits");
+        assert_eq!(widen, GEMMA4_BF16_WIDEN);
+        assert_eq!(f32::from_bits(widen), 256.0);
+    }
+
+    /// **The head alone keeps `2^16` where it fits, and a plane past a scale's range lowers it** (2026-12-16): the
+    /// Quark head's 0.96875 keeps zero (`2^16`); a head of 2.0 alone takes `2^14`; a layer plane of 300 among `BF16`
+    /// layers takes `2^7`; an infinity, or 70,000 (past half precision at every scale), is refused by its name.
+    ///
+    /// **Mutation caught:** a scale that is not lowered saturates the 300 (`2^8` answered); the refusal's name
+    /// dropped.
+    #[test]
+    fn a_planes_magnitude_lowers_the_widening_or_refuses_it_by_name() {
+        let head = [widened_plane(Kind::Bf16), widened_plane(Kind::Mxfp4)];
+        let name = |at: usize| format!("plane {at}");
+        assert_eq!(
+            bf16_widening(&head, &[Some(0x3f78), None], name).expect("fits"),
+            0
+        );
+        assert_eq!(
+            f32::from_bits(bf16_widening(&head, &[Some(0x4000), None], name).expect("fits")),
+            16_384.0
+        );
+        let layers = [widened_plane(Kind::Bf16), widened_plane(Kind::Bf16)];
+        // 300 is 0x4396 in BF16
+        assert_eq!(
+            f32::from_bits(
+                bf16_widening(&layers, &[Some(0x3f80), Some(0x4396)], name).expect("fits")
+            ),
+            128.0
+        );
+        let infinity =
+            bf16_widening(&layers, &[Some(0x3f80), Some(0x7f80)], name).expect_err("an infinity");
+        assert!(
+            infinity.to_string().contains("`plane 1` holds an infinity"),
+            "{infinity}"
+        );
+        // 70,000 is about 0x4789 in BF16
+        let past = bf16_widening(&layers, &[Some(0x4789), Some(0x3f80)], name)
+            .expect_err("past every scale");
+        assert!(past.to_string().contains("`plane 0` reaches"), "{past}");
     }
 
     /// **A rank's plane is read where its window packs it**: rows as one run, a share of columns as one plane of

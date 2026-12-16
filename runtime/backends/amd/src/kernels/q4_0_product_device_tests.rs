@@ -963,3 +963,165 @@ fn the_qwen4_index_projections_priced_one_row() {
     println!("qwen4_index_projection_pair us={:.2}", best * 1e6);
     drop(held);
 }
+
+/// Google's Gemma 4 12B `BF16` release's products: (name, output rows, input columns).
+const BF16_SHAPES: [(&str, usize, usize); 4] = [
+    ("12b sliding query, key and value", 8_192, 3_840),
+    ("12b output", 3_840, 4_096),
+    ("12b gate", 15_360, 3_840),
+    ("12b down", 3_840, 15_360),
+];
+
+/// **Every `BF16` tile answers a row's bits under Gemma 4's widening, alone and in every wider pass, within 2^-16 of
+/// the exact reference** (2026-12-15, a release's `BF16` layers): the 12B's planes in the resident layout
+/// (`relay_bf16_step`, rows in groups of 32), their values up to about 4 in magnitude (the release's reach 4.125), read
+/// under `GEMMA4_BF16_WIDEN` (`2^8`) at 16, 32, 64 and 128 through the product table (a single row is the sixteen-token
+/// tile's column: the single-token form reads the flat tile of a decode step, not Gemma's lane-major one), each pass's rows the bits of the wave's pass (256 tokens), and the three tiles forced over the wave answering
+/// the table's. The reference sums the release's own weights (exact under `2^8`) against the half activations in `f64`.
+///
+/// **Mutation caught.** No scale word (the heads' `2^16`) narrows every weight past one to 0.9995 and moves the products
+/// past the bound.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn every_bf16_tile_answers_a_rows_bits_under_gemma4s_widening() {
+    use super::product::BF16_SCALE_ARGUMENT;
+    use super::qwen::{
+        GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_MICRO_TOKENS_PER_TILE,
+        GEMM_NARROW_TOKENS_PER_TILE,
+    };
+    use tenta_execution_artifact::{BF16_STEP_BYTES, INTERLEAVE_ROWS, bf16_resident_offset};
+    const BOUND: f64 = 1.0 / (1 << 16) as f64;
+    const WAVE: usize = crate::kernels::gemma4::GEMMA4_WAVE_ROWS;
+    let widen = u64::from(crate::kernels::gemma4::GEMMA4_BF16_WIDEN);
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, rows, columns)) in BF16_SHAPES.into_iter().enumerate() {
+        let seed = 0x42_0000 + shape as u64;
+        // the release's values: about 2 · 10^-2, every 4,099th about 2 (a value past one in every plane)
+        let value = |row: usize, column: usize| -> u16 {
+            let index = row * columns + column;
+            let scale = if index.is_multiple_of(4_099) {
+                1.0
+            } else {
+                0.01
+            };
+            ((pseudo_random(seed, index) * scale).to_bits() >> 16) as u16
+        };
+        let steps = columns / 256;
+        let mut bytes = vec![0_u8; rows * steps * BF16_STEP_BYTES];
+        for row in 0..rows {
+            let (group, within) = (row / INTERLEAVE_ROWS, row % INTERLEAVE_ROWS);
+            for step in 0..steps {
+                let base = (group * steps * INTERLEAVE_ROWS + step * INTERLEAVE_ROWS + within)
+                    * BF16_STEP_BYTES;
+                for element in 0..256 {
+                    let at = base + bf16_resident_offset(element);
+                    bytes[at..at + 2]
+                        .copy_from_slice(&value(row, step * 256 + element).to_le_bytes());
+                }
+            }
+        }
+        let weights = upload(&runner, &bytes);
+        let mut plane =
+            Plane::row_major(0, rows, columns, Kind::Bf16, kernel_block_bytes(Kind::Bf16));
+        plane.group_shift = INTERLEAVE_ROWS.trailing_zeros();
+        let input: Vec<f32> = (0..WAVE * columns)
+            .map(|index| pseudo_random(seed ^ 0x33, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((WAVE * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, WAVE),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let widened = |mut pass: Dispatch| {
+            pass.arguments.push((BF16_SCALE_ARGUMENT, widen));
+            pass
+        };
+        let widest = runner
+            .allocate_device((WAVE * rows * 4) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[widened(dispatch(plane, &weights, &tile, &widest, WAVE))])
+            .expect("the widest pass runs");
+        let widest = widest.read_f32(0, WAVE * rows).expect("read");
+        let mut worst = 0.0_f64;
+        for token in (0..WAVE).step_by(11) {
+            for row in (0..rows).step_by(17) {
+                let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+                for column in 0..columns {
+                    let a = f64::from(tenta_quant::fp16_to_f32(half_bits(
+                        input[token * columns + column],
+                    )));
+                    let w = f64::from(f32::from_bits(u32::from(value(row, column)) << 16));
+                    sum += a * w;
+                    magnitude += (a * w).abs();
+                }
+                let got = f64::from(widest[token * rows + row]);
+                worst = worst.max((got - sum).abs() / magnitude);
+            }
+        }
+        let mut differing = 0_usize;
+        for tokens in [16_usize, 32, 64, 128] {
+            let output = runner
+                .allocate_device((WAVE * rows * 4) as u64)
+                .expect("a buffer");
+            let pass = widened(dispatch(plane, &weights, &tile, &output, tokens));
+            runner.submit(&[pass]).expect("the pass runs");
+            let got = output.read_f32(0, tokens * rows).expect("read");
+            let moved = got
+                .iter()
+                .zip(&widest)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!("bf16_product shape=\"{name}\" tokens={tokens} alone_against_wave={moved}");
+            differing += moved;
+        }
+        let mut tiles_differing = 0_usize;
+        for (program, tokens_per_tile) in [
+            (Program::Bf16GemmF16T16, GEMM_MICRO_TOKENS_PER_TILE),
+            (Program::Bf16GemmF16T32, GEMM_NARROW_TOKENS_PER_TILE),
+            (Program::Bf16GemmF16, GEMM_BF16_TOKENS_PER_TILE),
+        ] {
+            let output = runner
+                .allocate_device((WAVE * rows * 4) as u64)
+                .expect("a buffer");
+            let mut pass = dispatch(plane, &weights, &tile, &output, WAVE);
+            let token_tiles = WAVE / tokens_per_tile;
+            pass.program = program;
+            pass.workgroups = (rows / GEMM_BF16_ROWS_PER_GROUP * token_tiles) as u32;
+            pass.arguments = gemm_arguments(
+                output.va(),
+                weights.va(),
+                tile.va(),
+                rows,
+                columns,
+                token_tiles,
+                0,
+                false,
+                plane.group_shift,
+            );
+            runner.submit(&[widened(pass)]).expect("the pass runs");
+            let got = output.read_f32(0, WAVE * rows).expect("read");
+            let moved = got
+                .iter()
+                .zip(&widest)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!("bf16_product shape=\"{name}\" program={program:?} against_wave={moved}");
+            tiles_differing += moved;
+        }
+        println!(
+            "bf16_product shape=\"{name}\" rows={rows} columns={columns} worst_relative={worst:.3e} \
+             alone_against_batch={differing} tiles_against_the_table={tiles_differing}"
+        );
+        assert!(worst <= BOUND, "{name}: worst {worst:e}");
+        assert_eq!(differing, 0, "{name}");
+        assert_eq!(tiles_differing, 0, "{name}: a forced tile");
+    }
+}

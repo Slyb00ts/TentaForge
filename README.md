@@ -53,6 +53,7 @@ ONNX Runtime:
 | Gemma 4 31B, MXFP4 (`amd/gemma-4-31B-it-MXFP4`) | ✅ D | — (no FP4 unit) | — (no FP4 unit) | ✅ | — | — |
 | Gemma 4 31B, MLX 4-bit and 8-bit | ✅ (4-bit on one card, 8-bit on two) | — | — | ✅ | ✅ D | — |
 | Gemma 4 12B, QAT `Q4_0` GGUF | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
+| Gemma 4 12B, `BF16` as released (`google/gemma-4-12b-it`) | 🟡 | — | — | — | — | — |
 | Gemma 4 E4B, QAT `Q4_0` GGUF | ✅ | 🟡 | ✅ | 🟡 | ✅ | 🟡 |
 | Gemma 4 E2B, QAT `Q4_0` GGUF | ✅ | ✅ | ✅ | 🟡 | ✅ | 🟡 |
 | Qwen4-35B-A3B, `Q4_K_M` GGUF (MLX 4-bit on the Apple GPU) | ✅ D | — | — | ✅ D | ✅ D | — |

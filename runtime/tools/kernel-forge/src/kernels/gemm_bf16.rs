@@ -24,6 +24,13 @@
 //! `2^16`, and one whose last significant bit is below `2^-40` is truncated. The admitted head's
 //! largest magnitude has exponent −2, so only its 47 smallest values are inexact; the transcoder
 //! does not check another file's range.
+//!
+//! **The scale is the caller's word** ([`SCALE_ARGUMENT`], 2026-12-15): the single-precision bits of
+//! a power of two `2^k`, `0 ≤ k ≤ 16`, the weights multiplied by it and the accumulators by
+//! `2^-k`; zero is `2^16`, the head's, so a caller that writes no word keeps its bits. A plane
+//! whose values reach past one takes a smaller `k`: at `2^k` a value is exact for every `|w|` below
+//! `2^(16-k)` whose last significant bit is at least `2^-(24+k)` (Gemma 4's `BF16` release at `2^8`:
+//! its largest magnitude 4.125, every value of it exact but those under `2^-25`).
 
 use crate::asm::Source;
 
@@ -45,9 +52,13 @@ pub const BF16_STEP_BYTES: usize = 512;
 /// into this card's, so no copy pass carries it across. `super::gemm_mxfp4`'s words.
 pub const MIRROR_ARGUMENT: usize = super::gemm_mxfp4::MIRROR_ARGUMENT;
 pub const MIRROR_ROWS_ARGUMENT: usize = super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT;
-/// `2^16` and `2^-16` as single-precision bits: the widening and its undoing.
+/// `2^16` as single-precision bits: the widening a zero [`SCALE_ARGUMENT`] names.
 const WIDEN: u32 = 0x4780_0000;
-const NARROW: u32 = 0x3780_0000;
+/// `2^-k`'s bits are this less `2^k`'s, for a power of two: the exponent field `254 - (127 + k)`.
+const INVERSE: u32 = 0x7f00_0000;
+/// **Where the host writes the widening's scale** (2026-12-15): `2^k`'s single-precision bits, zero for `2^16`. Past
+/// every other word of the four forms (the single token's stream-read fold ends at `0xb8`).
+pub const SCALE_ARGUMENT: usize = 0xb8;
 
 /// **What the plane's two-byte values are, and so how a lane reads them.**
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,6 +165,8 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
             "s_load_dwordx2 s[38:39], s[0:1], {:#x}",
             super::gemm_q8::SLICE_ARGUMENT
         ));
+        out.comment("the widening's scale, 2^k's bits (zero for 2^16)");
+        out.line(&format!("s_load_dword s22, s[0:1], {SCALE_ARGUMENT:#x}"));
     }
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
@@ -184,9 +197,12 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     out.line("s_lshl_b32 s27, 1, s25");
     out.line("s_add_i32 s27, s27, -1");
     out.line(&format!("s_mul_i32 s20, s10, {}", 16 * 512));
-    out.comment("2^16 and 2^-16");
-    out.line(&format!("s_mov_b32 s22, {WIDEN:#010x}"));
-    out.line(&format!("s_mov_b32 s23, {NARROW:#010x}"));
+    if !f16 {
+        out.comment("2^k (2^16 where the word is zero) and 2^-k");
+        out.line("s_cmp_eq_u32 s22, 0");
+        out.line(&format!("s_cselect_b32 s22, {WIDEN:#010x}, s22"));
+        out.line(&format!("s_sub_u32 s23, {INVERSE:#010x}, s22"));
+    }
     out.line(&format!("v_and_b32 v{tmp}, {}, v2", ROW_GROUPS - 1));
     out.line(&format!(
         "v_mul_u32_u24 v{rowb}, {}, v{tmp}",
@@ -322,7 +338,7 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
             }
             if !f16 {
                 out.comment(
-                    "each dword two BF16 values: widened, times 2^16, narrowed to a half pair",
+                    "each dword two BF16 values: widened, times 2^k, narrowed to a half pair",
                 );
             }
             for index in (0..4).filter(|_| !f16) {
@@ -367,7 +383,7 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     out.line("s_cmp_lt_u32 s21, s10");
     out.line("s_cbranch_scc1 .Lsuperblock");
     if !f16 {
-        out.comment("the 2^16 the weights carried, taken back");
+        out.comment("the 2^k the weights carried, taken back");
     }
     for index in (0..8 * ROW_TILES * TOKEN_TILES).filter(|_| !f16) {
         out.line(&format!("v_mul_f32 v{0}, s23, v{0}", acc + index));
@@ -452,6 +468,33 @@ mod tests {
             let scaled = value * 65_536.0;
             let half = half_toward_zero(scaled);
             assert_eq!(f32::from(half) / 65_536.0, value, "{bits:#06x}");
+        }
+    }
+
+    /// **At `2^k` the widening is exact below `2^(16-k)`** down to a last significant bit of `2^-(24+k)`, and the
+    /// inverse the program takes is `2^-k`'s bits: Gemma 4's `2^8` over every BF16 value of that range.
+    #[test]
+    fn a_smaller_scale_is_exact_past_one() {
+        for k in [0_i32, 4, 8, 12, 16] {
+            let scale = 2f32.powi(k);
+            assert_eq!(
+                f32::from_bits(super::INVERSE - scale.to_bits()),
+                2f32.powi(-k),
+                "{k}"
+            );
+            for bits in 0..=u16::MAX {
+                let value = f32::from_bits(u32::from(bits) << 16);
+                let magnitude = value.abs();
+                if !(2f32.powi(-24 - k)..2f32.powi(16 - k)).contains(&magnitude) {
+                    continue;
+                }
+                let exponent = ((bits >> 7) & 0xff) as i32 - 127;
+                if exponent - 7 < -24 - k {
+                    continue;
+                }
+                let half = half_toward_zero(value * scale);
+                assert_eq!(f32::from(half) / scale, value, "k={k} {bits:#06x}");
+            }
         }
     }
 

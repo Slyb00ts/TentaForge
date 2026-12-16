@@ -1557,14 +1557,24 @@ pub const INTERLEAVE_STEP_BYTES: u32 = 144;
 /// which lie two-byte aligned): a step's bytes are a whole number of these runs.
 pub const INTERLEAVE_HALFWORD_RUN: u32 = 15;
 
+/// The interleave's mode word that measures a `BF16` plane's magnitudes instead of moving it ([`interleave`]).
+pub const INTERLEAVE_MEASURE: u32 = 2;
+
+/// Bytes of the `BF16` step the measuring mode reads: 256 values, moved in as thirty-two quads.
+pub const INTERLEAVE_MEASURE_STEP_BYTES: u32 = 512;
+
 /// **A plane's rows copied into the interleaved layout, or as they lie** (`gemma4-interleave`): one workgroup a row `r`,
 /// one lane a step `k` of it, the step's `B` bytes moved by loads and stores alone, so every bit is kept: a `Q4_0` step
 /// (`B` = 144) as nine sixteen-byte quads, any other (`B` a whole number of [`INTERLEAVE_HALFWORD_RUN`] halfwords, a
 /// `Q6_K` step's 210) as runs of halfwords. The source is row-major, step `k` of row `r` at `(r · S + k) · B`; the
-/// destination is the same where the mode word is zero, and otherwise the dense engine's interleaved layout, rows in
-/// groups of [`INTERLEAVE_GROUP_ROWS`] whose steps lie together: `((r / 32) · S · 32 + k · 32 + r mod 32) · B`. Kernel
-/// arguments: the destination (`0x00`), the source (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`), the step's
-/// bytes `B` (`0x18`). A plane's bytes are below 2^32, and its steps below 2^24.
+/// destination is the same where the mode word is zero, and the dense engine's interleaved layout where it is one, rows
+/// in groups of [`INTERLEAVE_GROUP_ROWS`] whose steps lie together: `((r / 32) · S · 32 + k · 32 + r mod 32) · B`.
+/// **Mode two measures a `BF16` plane** ([`INTERLEAVE_MEASURE`], a 512-byte step, 2026-12-16): nothing is moved; each
+/// lane takes the packed sixteen-bit maximum of `|bits|` (the sign cleared) over its steps' values, a magnitude's order,
+/// and stores the dword at the destination's `4 · (64 · r + lane)`, so the host reads a plane's largest magnitude (and
+/// any infinity or NaN, past `0x7f80`) without reading the plane. Kernel arguments: the destination (`0x00`), the source
+/// (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`), the step's bytes `B` (`0x18`). A plane's bytes are below
+/// 2^32, and its steps below 2^24.
 pub fn interleave() -> String {
     let mut out = Source::new(
         "gemma4_interleave_gfx1201_v1.s",
@@ -1583,8 +1593,8 @@ pub fn interleave() -> String {
     out.line("s_mul_i32 s11, s10, s8");
     out.line("s_mov_b32 s12, s11");
     out.line("s_mov_b32 s14, 1");
-    out.line("s_cmp_eq_u32 s9, 0");
-    out.line("s_cbranch_scc1 .Li_placed");
+    out.line("s_cmp_eq_u32 s9, 1");
+    out.line("s_cbranch_scc0 .Li_placed");
     out.line(&format!(
         "s_lshr_b32 s12, s10, {}",
         INTERLEAVE_GROUP_ROWS.ilog2()
@@ -1601,8 +1611,9 @@ pub fn interleave() -> String {
     out.line("s_add_u32 s12, s12, s13");
     out.line(&format!("s_mov_b32 s14, {INTERLEAVE_GROUP_ROWS}"));
     out.label(".Li_placed");
-    out.comment("v1 the lane's step");
+    out.comment("v1 the lane's step; v132 the measuring mode's packed maximum");
     out.line("v_mov_b32 v1, v0");
+    out.line("v_mov_b32 v132, 0");
     out.label(".Li_step");
     out.line("v_cmp_gt_u32 vcc_lo, s8, v1");
     out.line("s_and_saveexec_b32 s15, vcc_lo");
@@ -1613,6 +1624,8 @@ pub fn interleave() -> String {
     out.line("v_mul_u32_u24 v3, s14, v1");
     out.line("v_add_nc_u32 v3, s12, v3");
     out.line("v_mul_u32_u24 v3, s16, v3");
+    out.line(&format!("s_cmp_eq_u32 s9, {INTERLEAVE_MEASURE}"));
+    out.line("s_cbranch_scc1 .Li_measure");
     out.line(&format!("s_cmp_eq_u32 s16, {INTERLEAVE_STEP_BYTES}"));
     out.line("s_cbranch_scc0 .Li_halfwords");
     let quads = INTERLEAVE_STEP_BYTES / 16;
@@ -1667,11 +1680,40 @@ pub fn interleave() -> String {
     ));
     out.line("s_cmp_lt_u32 s17, s16");
     out.line("s_cbranch_scc1 .Li_run");
+    out.line("s_branch .Li_next");
+    out.comment("a BF16 step's magnitudes: thirty-two quads, every halfword's sign cleared, one packed maximum");
+    out.label(".Li_measure");
+    let quads = INTERLEAVE_MEASURE_STEP_BYTES / 16;
+    for quad in 0..quads {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v2, s[6:7] offset:{}",
+            4 + 4 * quad,
+            7 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("s_wait_loadcnt 0x0");
+    for word in 0..4 * quads {
+        out.line(&format!("v_and_b32 v{0}, 0x7fff7fff, v{0}", 4 + word));
+        out.line(&format!("v_pk_max_u16 v132, v132, v{}", 4 + word));
+    }
     out.label(".Li_next");
     out.line("s_mov_b32 exec_lo, s15");
     out.line(&format!("v_add_nc_u32 v1, {INTERLEAVE_THREADS}, v1"));
     out.line("s_branch .Li_step");
     out.label(".Li_end");
+    out.line(&format!("s_cmp_eq_u32 s9, {INTERLEAVE_MEASURE}"));
+    out.line("s_cbranch_scc0 .Li_done");
+    out.comment("every lane's maximum, at 4 (64 r + lane): the whole wave again");
+    out.line("s_mov_b32 exec_lo, s15");
+    out.line(&format!(
+        "s_lshl_b32 s13, s10, {}",
+        INTERLEAVE_THREADS.ilog2()
+    ));
+    out.line("v_add_nc_u32 v133, s13, v0");
+    out.line("v_lshlrev_b32 v133, 2, v133");
+    out.line("global_store_dword v133, v132, s[4:5]");
+    out.label(".Li_done");
     out.line("s_endpgm");
     out.finish()
 }

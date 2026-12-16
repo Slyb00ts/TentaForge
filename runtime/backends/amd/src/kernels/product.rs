@@ -627,6 +627,12 @@ pub fn pass_width_admitted(count: usize) -> std::io::Result<()> {
     ))
 }
 
+/// **Where a BF16 product reads its widening's scale** (`kernel-forge`'s `gemm_bf16::SCALE_ARGUMENT`, 2026-12-15): `2^k`'s
+/// single-precision bits, `0 <= k <= 16`, the weights times `2^k` narrowed to half precision and the sums times `2^-k`;
+/// zero (no word written) is `2^16`, the BF16 heads' (exact for every `|w|` below one). A plane whose values reach past
+/// one writes a smaller power: at `2^k` a value is exact below `2^(16-k)`.
+pub const BF16_SCALE_ARGUMENT: usize = 184;
+
 /// **Where a `Q8_0` or BF16 product reads the slices of its contraction** (`kernel-forge`'s `gemm_q8::SLICE_ARGUMENT`):
 /// the slices' count as a shift in the word's low half, the bytes between two slices' outputs in its high half.
 pub const SLICE_ARGUMENT: usize = 0x80;

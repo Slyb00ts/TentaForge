@@ -50,8 +50,8 @@ use crate::kv_arena::{KvRecord, KvRun, KvView, Reading, Side, Writing};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
-use tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_core_types::encoding_code::{BF16_RESIDENT, MLX_AFFINE_RESIDENT};
 use tenta_cpu_simd::{Isa, WorkerPool};
 use tenta_execution_artifact::{
     AffineResident, GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K,
@@ -71,12 +71,20 @@ fn invalid(reason: impl Into<String>) -> io::Error {
 const Q6_K_STEP_BYTES: usize = 210;
 
 /// **A matrix of the weights arena**, as the integer product (or the `F16` product) reads it: row-major, its rows whole
-/// 256-column steps of its encoding; or a matrix of an MLX release in the affine resident layout (`affine`), which only
-/// the exact product reads (the oracle's, [`affine_product`]).
+/// 256-column steps of its encoding; or a matrix a release stores in a resident layout (`resident`), which only the
+/// exact product reads (the oracle's, [`affine_product`] and [`bf16_product`]).
 #[derive(Clone, Copy, Debug)]
 struct Plane {
     geometry: PlaneGeometry,
-    affine: Option<AffineResident>,
+    resident: Option<Resident>,
+}
+
+/// **The resident layout a release's matrix is stored in**: an MLX release's affine steps, or a `BF16` release's
+/// interleaved steps (code 71, `tenta_execution_artifact::relay_bf16_step`'s order, rows in groups of 32).
+#[derive(Clone, Copy, Debug)]
+enum Resident {
+    Affine(AffineResident),
+    Bf16,
 }
 
 impl Plane {
@@ -103,18 +111,23 @@ impl Plane {
     }
 
     /// **Row `row` of a table as `f32`, each value times `scale`** (the word table's gather): a `Q6_K` row by
-    /// [`gathered_row`], an affine row as the resident layout reads it (`fma(s, q, b)`), then scaled.
+    /// [`gathered_row`], an affine row as the resident layout reads it (`fma(s, q, b)`), a `BF16` row widened exactly,
+    /// then scaled.
     fn gathered(&self, weights: &[u8], row: usize, scale: f32, out: &mut [f32]) -> io::Result<()> {
-        match self.affine {
+        match self.resident {
             None => {
                 gathered_row(self.row(weights, row)?, scale, out);
+                return Ok(());
             }
-            Some(layout) => {
+            Some(Resident::Affine(layout)) => {
                 decode_affine_row(layout, self.bytes(weights)?, row, self.columns(), out)?;
-                for value in out.iter_mut() {
-                    *value *= scale;
-                }
             }
+            Some(Resident::Bf16) => {
+                decode_bf16_row(self.bytes(weights)?, row, self.columns(), out)?;
+            }
+        }
+        for value in out.iter_mut() {
+            *value *= scale;
         }
         Ok(())
     }
@@ -245,7 +258,36 @@ impl Sources<'_> {
                     length: source.destination_length,
                     offset: source.destination_offset,
                 },
-                affine: Some(layout),
+                resident: Some(Resident::Affine(layout)),
+            });
+        }
+        // a `BF16` release's matrix as released (Google's Gemma 4 12B): the interleaved `BF16` steps the producer wrote
+        if source.destination_encoding == BF16_RESIDENT {
+            let step = tenta_execution_artifact::BF16_STEP_BYTES;
+            let length = rows * (columns / 256) * step;
+            if source.destination_span != 0
+                || source.destination_rows as usize != rows
+                || source.destination_columns as usize != columns
+                || source.destination_row_padding != 0
+                || !rows.is_multiple_of(tenta_execution_artifact::INTERLEAVE_ROWS)
+                || !columns.is_multiple_of(256)
+                || source.destination_length != length as u64
+            {
+                return Err(invalid(format!(
+                    "`{name}` is not {rows} rows of {columns} columns in the BF16 resident layout"
+                )));
+            }
+            return Ok(Plane {
+                geometry: PlaneGeometry {
+                    encoding: BF16_RESIDENT,
+                    rows,
+                    padding: 0,
+                    columns,
+                    block_bytes: step,
+                    length: source.destination_length,
+                    offset: source.destination_offset,
+                },
+                resident: Some(Resident::Bf16),
             });
         }
         let step_bytes = match encoding {
@@ -286,7 +328,7 @@ impl Sources<'_> {
                 length: source.destination_length,
                 offset: source.destination_offset,
             },
-            affine: None,
+            resident: None,
         })
     }
 
@@ -446,12 +488,59 @@ pub(crate) fn decode_affine_row(
     Ok(())
 }
 
+/// **Row `row` of a `BF16` resident plane as `f32`**, every value widened exactly: the steps of
+/// `tenta_execution_artifact::relay_bf16_step` (rows in groups of 32, a group's steps together, a step's 256 values at
+/// `bf16_resident_offset`).
+pub(crate) fn decode_bf16_row(
+    plane: &[u8],
+    row: usize,
+    columns: usize,
+    out: &mut [f32],
+) -> io::Result<()> {
+    use tenta_execution_artifact::{BF16_STEP_BYTES, INTERLEAVE_ROWS, bf16_resident_offset};
+    if out.len() != columns || !columns.is_multiple_of(256) {
+        return Err(invalid("a BF16 row's values are not its columns"));
+    }
+    let steps = columns / 256;
+    let (group, within) = (row / INTERLEAVE_ROWS, row % INTERLEAVE_ROWS);
+    for (step, values) in out.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+        let base =
+            (group * steps * INTERLEAVE_ROWS + step * INTERLEAVE_ROWS + within) * BF16_STEP_BYTES;
+        let source = plane
+            .get(base..base + BF16_STEP_BYTES)
+            .ok_or_else(|| invalid("a BF16 row lies outside its plane"))?;
+        for (element, value) in values.iter_mut().enumerate() {
+            let at = bf16_resident_offset(element);
+            *value =
+                f32::from_bits(u32::from(u16::from_le_bytes([source[at], source[at + 1]])) << 16);
+        }
+    }
+    Ok(())
+}
+
+/// **The exact product of a `BF16` resident plane** (the oracle's, a `BF16` release's): [`affine_product`]'s definition
+/// over each row widened exactly ([`decode_bf16_row`]). The declared half operands change no weight here: the device
+/// narrows a weight times `2^8` to half, exact for every value of the release (`GEMMA4_BF16_WIDEN`).
+pub(crate) fn bf16_product(
+    plane: &[u8],
+    rows: usize,
+    columns: usize,
+    input: &[f32],
+    tokens: usize,
+) -> io::Result<Vec<f32>> {
+    exact_rows_product(
+        |row, out| decode_bf16_row(plane, row, columns, out),
+        rows,
+        columns,
+        input,
+        tokens,
+    )
+}
+
 /// **The exact product of an MLX affine plane** (the oracle's, S5 of the release door): each row read as the resident
 /// layout reads it (`fma(s, q, b)` a value, `read_affine_resident_row`), multiplied against each token's activations in
-/// the definition of `dense_kernels`' exact product: sixteen lanes, column `k` into lane `k mod 16` in increasing order,
-/// `acc + w · x` a separate multiply and add each rounded once, the lanes summed in the fixed tree
-/// (`dense_kernels::reduce`). Rows are shared out over the host's threads; a row's bits are its own. Token-major,
-/// `out[t · rows + o]`. `half_weights` rounds each weight once to half first (the declared half operands).
+/// the definition of `dense_kernels`' exact product ([`exact_rows_product`]). `half_weights` rounds each weight once to
+/// half first (the declared half operands).
 pub(crate) fn affine_product(
     half_weights: bool,
     layout: AffineResident,
@@ -461,7 +550,37 @@ pub(crate) fn affine_product(
     input: &[f32],
     tokens: usize,
 ) -> io::Result<Vec<f32>> {
+    exact_rows_product(
+        |row, out| {
+            decode_affine_row(layout, plane, row, columns, out)?;
+            if half_weights {
+                for weight in out.iter_mut() {
+                    *weight = rounded_to_half(*weight);
+                }
+            }
+            Ok(())
+        },
+        rows,
+        columns,
+        input,
+        tokens,
+    )
+}
+
+/// **The exact product of a plane whose rows `decode` writes as `f32`**: each row against each token's activations in
+/// the definition of `dense_kernels`' exact product: sixteen lanes, column `k` into lane `k mod 16` in increasing order,
+/// `acc + w · x` a separate multiply and add each rounded once, the lanes summed in the fixed tree
+/// (`dense_kernels::reduce`). Rows are shared out over the host's threads; a row's bits are its own. Token-major,
+/// `out[t · rows + o]`.
+fn exact_rows_product(
+    decode: impl Fn(usize, &mut [f32]) -> io::Result<()> + Sync,
+    rows: usize,
+    columns: usize,
+    input: &[f32],
+    tokens: usize,
+) -> io::Result<Vec<f32>> {
     use crate::dense_kernels::{LANES, reduce};
+    let decode = &decode;
     if input.len() != tokens * columns || !columns.is_multiple_of(LANES) {
         return Err(invalid(
             "an affine product's activations are not its tokens' rows",
@@ -491,12 +610,7 @@ pub(crate) fn affine_product(
                         for (offset, decoded) in
                             weights.chunks_exact_mut(columns).take(held).enumerate()
                         {
-                            decode_affine_row(layout, plane, row + offset, columns, decoded)?;
-                            if half_weights {
-                                for weight in decoded.iter_mut() {
-                                    *weight = rounded_to_half(*weight);
-                                }
-                            }
+                            decode(row + offset, decoded)?;
                         }
                         let mut token = 0;
                         while token < tokens {
@@ -864,9 +978,9 @@ impl DenseProgram {
                 (table, tenta_execution_artifact::GEMMA4_TABLE_SOURCE),
                 (projection, "per_layer_model_proj.weight"),
             ] {
-                if plane.affine.is_some() {
+                if plane.resident.is_some() {
                     return Err(invalid(format!(
-                        "`{name}` is stored as MLX affine codes, which the CPU's Gemma 4 program does not read there"
+                        "`{name}` is stored in a resident layout (MLX affine or BF16), which the CPU's Gemma 4 program does not read there"
                     )));
                 }
             }
@@ -998,7 +1112,17 @@ impl Gemma4Body {
                 input
             };
             for (plane, out) in planes.iter().zip(outs.iter_mut()) {
-                if let Some(layout) = plane.affine {
+                if let Some(Resident::Bf16) = plane.resident {
+                    **out = bf16_product(
+                        plane.bytes(weights)?,
+                        plane.rows(),
+                        plane.columns(),
+                        input,
+                        count,
+                    )?;
+                    continue;
+                }
+                if let Some(Resident::Affine(layout)) = plane.resident {
                     // the declared half operands (the oracle's drift draws): the weight read as the device stages it,
                     // `half(fma(s, q, b))`, as the activations are once in half
                     #[cfg(feature = "drift-control")]
@@ -1046,9 +1170,9 @@ impl Gemma4Body {
             }
             return Ok(());
         }
-        if planes.iter().any(|plane| plane.affine.is_some()) {
+        if planes.iter().any(|plane| plane.resident.is_some()) {
             return Err(invalid(
-                "the CPU's integer Gemma 4 product reads no MLX affine plane (the exact product, the oracle's, does)",
+                "the CPU's integer Gemma 4 product reads no MLX affine or BF16 plane (the exact product, the oracle's, does)",
             ));
         }
         let columns = planes.first().map_or(0, |plane| plane.columns());

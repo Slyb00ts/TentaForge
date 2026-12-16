@@ -245,6 +245,12 @@ pub struct FlowSetup<S: StepCommitStore, B: FlowBackend> {
     /// the cuts of a prompt stay what recovery counts. A position on the pinned grid, at or before where a chunk
     /// starts, or at or past the prompt's end cuts nothing.
     pub prefill_end_cut: Option<usize>,
+    /// **The prompt's tail cut, at this absolute position**, or `None` (every request on an engine that states no tail
+    /// balance, `tenta_schedule::planner::TailBalance`): a prompt whose last chunk is short runs its last two chunks
+    /// cut once, here, instead of at the pinned grid point between them. The chunk that would run across it ends there,
+    /// and the next one runs from it across the grid point it replaces to the prompt's end. Pinned at open beside
+    /// [`Self::prefill_end_cut`], never set with it.
+    pub prefill_tail_cut: Option<usize>,
     /// The slot registry the request takes its `RequestSlotLease` from at step 9.
     ///
     /// `TF-P02-017` built it; this is where it is used. Step 9 reserves "memory, state, the slot
@@ -311,6 +317,8 @@ pub struct RequestFlow<S: StepCommitStore, B: FlowBackend> {
     prefill_chunk_tokens: usize,
     /// [`FlowSetup::prefill_end_cut`].
     prefill_end_cut: Option<usize>,
+    /// [`FlowSetup::prefill_tail_cut`].
+    prefill_tail_cut: Option<usize>,
     plan_epoch: PlanEpoch,
     binding_generation: BindingGeneration,
     anchor: StepCommitAnchor,
@@ -385,6 +393,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             cache,
             prefill_chunk_tokens,
             prefill_end_cut,
+            prefill_tail_cut,
             mut slots,
             slot,
             accepted,
@@ -467,6 +476,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             reusable_prefix,
             chunk_tokens: prefill_chunk_tokens,
             end_cut: prefill_end_cut,
+            tail_cut: prefill_tail_cut,
         };
         let geometry = {
             let record = store.request_record(request)?;
@@ -482,6 +492,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             reusable_prefix,
             chunk_tokens: prefill_chunk_tokens,
             end_cut: prefill_end_cut,
+            tail_cut: prefill_tail_cut,
         } = geometry;
         if prefill_chunk_tokens == 0 {
             return Err(StepCommitRefusal::GenerationParameterRefused {
@@ -566,6 +577,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             in_flight: 0,
             prefill_chunk_tokens,
             prefill_end_cut,
+            prefill_tail_cut,
             state,
             invariant,
             state_version: head
@@ -637,6 +649,14 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
     /// this to give other seats their decode turns between two chunks of a long prompt, so the
     /// prompt's own arithmetic is unchanged and a decode client is not held for a whole prefill.
     /// Answers how many chunks ran; zero once the prompt is written.
+    /// The flow's pinned cuts beside the grid ([`FlowCuts`]).
+    fn cuts(&self) -> FlowCuts {
+        FlowCuts {
+            end: self.prefill_end_cut,
+            tail: self.prefill_tail_cut,
+        }
+    }
+
     pub fn prefill_chunks(&mut self, most: usize) -> StepCommitResult<usize> {
         if self.cancelled {
             return Err(StepCommitRefusal::CancelledFlowPlansNoNewWork);
@@ -648,7 +668,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         while self.prefilled_through < total && chunks < most {
             self.recorder.enter(FlowStep::ChunkedPrefill)?;
             let from = self.prefilled_through;
-            let to = chunk_end_cut(from, chunk_tokens, total, self.prefill_end_cut);
+            let to = chunk_end_cut(from, chunk_tokens, total, self.cuts());
             // The attempt is journalled before the chunk reaches the device. Chapter 22 puts the
             // durable record ahead of the external call, so that an attempt with no record is
             // proof that the device was never asked.
@@ -728,7 +748,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             return None;
         }
         let from = self.prefilled_through;
-        let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.prefill_end_cut);
+        let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.cuts());
         self.backend.pending_prefill(from as u64, to as u64)
     }
 
@@ -746,7 +766,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         let total = self.accepted.tokens().len();
         let mut from = self.prefilled_through;
         while run.len() < most && from < total {
-            let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.prefill_end_cut);
+            let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.cuts());
             let Some(chunk) = self.backend.pending_prefill(from as u64, to as u64) else {
                 break;
             };
@@ -1798,7 +1818,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             chunks,
             self.prefill_chunk_tokens,
             self.accepted.tokens().len(),
-            self.prefill_end_cut,
+            self.cuts(),
         );
         let next_step = (chain.len() as u64).saturating_add(1);
         // **a request whose last commit is a flush is finished** (owner decision of 2026-11-20): nothing is
@@ -1968,7 +1988,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             self.prefilled_through,
             self.accepted.tokens().len(),
             self.prefill_chunk_tokens,
-            self.prefill_end_cut,
+            self.cuts(),
         )
     }
 
@@ -1983,7 +2003,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             self.reusable_prefix,
             self.accepted.tokens().len(),
             self.prefill_chunk_tokens,
-            self.prefill_end_cut,
+            self.cuts(),
         )
     }
 
@@ -2860,28 +2880,64 @@ pub(crate) fn chunk_end(from: usize, chunk: usize, total: usize) -> usize {
     (from - from % chunk + chunk).min(total)
 }
 
-/// **[`chunk_end`] with the flow's one end cut** ([`FlowSetup::prefill_end_cut`]): the chunk ends at `cut` where
-/// that lies strictly inside it, and is the pinned grid's otherwise. So every cut of a prompt is an absolute
-/// position: a multiple of `chunk`, the cut, or the prompt's end.
+/// **The flow's pinned cuts beside the grid**: the end cut ([`FlowSetup::prefill_end_cut`]) and the tail cut
+/// ([`FlowSetup::prefill_tail_cut`]); an `Option<usize>` is an end cut alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlowCuts {
+    pub(crate) end: Option<usize>,
+    pub(crate) tail: Option<usize>,
+}
+
+impl From<Option<usize>> for FlowCuts {
+    fn from(end: Option<usize>) -> Self {
+        Self { end, tail: None }
+    }
+}
+
+/// **[`chunk_end`] with the flow's cuts** ([`FlowCuts`]): the chunk ends at a cut that lies strictly inside it; a
+/// chunk starting at or past the tail cut, short of the grid point the tail cut replaces, runs across that point to the
+/// prompt's end (never past one chunk); otherwise the pinned grid's end. So every cut of a prompt is an absolute
+/// position: a multiple of `chunk`, a cut, or the prompt's end, and two runs of one prompt from different starts cut
+/// alike wherever both write.
 #[must_use]
-pub(crate) fn chunk_end_cut(from: usize, chunk: usize, total: usize, cut: Option<usize>) -> usize {
+pub(crate) fn chunk_end_cut(
+    from: usize,
+    chunk: usize,
+    total: usize,
+    cuts: impl Into<FlowCuts>,
+) -> usize {
+    let FlowCuts { end, tail } = cuts.into();
     let to = chunk_end(from, chunk, total);
-    match cut {
-        Some(cut) if from < cut && cut < to => cut,
+    if let Some(cut) = [end, tail]
+        .into_iter()
+        .flatten()
+        .find(|cut| from < *cut && *cut < to)
+    {
+        return cut;
+    }
+    match tail {
+        Some(cut) if from >= cut && to == cut - cut % chunk + chunk && total - from <= chunk => {
+            total
+        }
         _ => to,
     }
 }
 
-/// How many chunks cut `[from, total)` at the pinned grid and the flow's end cut.
+/// How many chunks cut `[from, total)` at the pinned grid and the flow's cuts.
 #[must_use]
 pub(crate) fn chunks_between_cut(
     from: usize,
     total: usize,
     chunk: usize,
-    cut: Option<usize>,
+    cuts: impl Into<FlowCuts>,
 ) -> usize {
-    let extra = cut.is_some_and(|cut| from < cut && cut < total && !cut.is_multiple_of(chunk));
-    chunks_between(from, total, chunk) + usize::from(extra)
+    let cuts = cuts.into();
+    let (mut at, mut chunks) = (from, 0);
+    while at < total {
+        at = chunk_end_cut(at, chunk, total, cuts);
+        chunks += 1;
+    }
+    chunks
 }
 
 /// Where a run that started at `from` stands after `chunks` chunks, cut as the flow cuts them.
@@ -2891,8 +2947,9 @@ pub(crate) fn position_after_chunks(
     chunks: usize,
     chunk: usize,
     total: usize,
-    cut: Option<usize>,
+    cuts: impl Into<FlowCuts>,
 ) -> usize {
+    let cut = cuts.into();
     let mut at = from.min(total);
     for _ in 0..chunks {
         if at >= total {
@@ -2903,7 +2960,8 @@ pub(crate) fn position_after_chunks(
     at
 }
 
-/// How many chunks cut `[from, total)` at the pinned grid.
+/// How many chunks cut `[from, total)` at the pinned grid (the tests' count of the grid alone).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn chunks_between(from: usize, total: usize, chunk: usize) -> usize {
     if from >= total {
@@ -2982,6 +3040,71 @@ mod chunk_cut_tests {
             chunks_between_cut(12, 100, 16, None),
             chunks_between(12, 100, 16)
         );
+    }
+
+    /// **A tail cut ends the chunk it lies in, and the chunk from it runs across the grid point it replaces to the
+    /// prompt's end, whatever the run's start** (ADR-0055 amendment of 2026-12-15): over every prompt whose last chunk
+    /// is short, the tail cut at the middle of its last two chunks on a quarter-chunk grid, and every start on that
+    /// grid, each chunk ends at the cut, on the chunk grid or at the prompt's end; the grid point the cut replaces is a
+    /// chunk end only for a run that starts there; no chunk passes one chunk; the counts and the resume points are the
+    /// chunks cut; and two starts of one prompt cut alike wherever both write.
+    ///
+    /// **Mutations.** Stop the tail's chunk at the grid point: the replaced point is an end from position zero. Count
+    /// the chunks by the grid alone: the count is one short or long.
+    #[test]
+    fn a_tail_cut_replaces_the_grid_point_between_the_last_two_chunks() {
+        use super::FlowCuts;
+        for chunk in [32_usize, 64, 128] {
+            let grid = chunk / 4;
+            for total in (chunk + 1)..(3 * chunk) {
+                let short = total % chunk;
+                if short == 0 || short >= grid {
+                    continue;
+                }
+                let from_tail = total - short - chunk;
+                let cut = from_tail + (chunk + short) / 2 / grid * grid;
+                let replaced = total - short;
+                let cuts = FlowCuts {
+                    end: None,
+                    tail: Some(cut),
+                };
+                let run = |start: usize| {
+                    let mut ends = Vec::new();
+                    let mut from = start;
+                    while from < total {
+                        let to = chunk_end_cut(from, chunk, total, cuts);
+                        assert!(
+                            to > from && to - from <= chunk,
+                            "{chunk} {total} {start}: {from}..{to}"
+                        );
+                        assert!(to.is_multiple_of(chunk) || to == cut || to == total);
+                        ends.push(to);
+                        from = to;
+                    }
+                    ends
+                };
+                let whole = run(0);
+                assert!(
+                    whole.contains(&cut) && !whole.contains(&replaced),
+                    "{whole:?}"
+                );
+                for start in (0..total).step_by(grid) {
+                    let ends = run(start);
+                    assert_eq!(chunks_between_cut(start, total, chunk, cuts), ends.len());
+                    for (ran, end) in ends.iter().enumerate() {
+                        assert_eq!(
+                            position_after_chunks(start, ran + 1, chunk, total, cuts),
+                            *end
+                        );
+                    }
+                    let shared: Vec<usize> =
+                        whole.iter().copied().filter(|end| *end > start).collect();
+                    if start != replaced {
+                        assert_eq!(shared, ends, "{chunk} {total}: two starts cut differently");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
