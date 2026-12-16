@@ -2881,9 +2881,8 @@ impl Program {
             Self::Bf16GemmF16T1 => 0,
             Self::Bf16GemmF16T16 => 0,
             Self::Bf16GemmF16T32 => 0,
-            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 | Self::F16GemmF16T128 => {
-                0
-            }
+            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 => 0,
+            Self::F16GemmF16T128 => crate::kernels::qwen::GEMM_F16_WIDE_GROUP_SEGMENT,
             Self::EmbedGatherBf16 => 0,
             Self::Mxfp4Fp8CostProbe => 0,
             Self::EmbedGatherQ8 => 0,

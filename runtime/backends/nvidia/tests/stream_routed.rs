@@ -319,6 +319,17 @@ fn group_on_card(
     experts: usize,
     groups: usize,
 ) -> Grouped {
+    group_on_card_from(card, map, ids, (m, experts, groups), 0)
+}
+
+/// [`group_on_card`] of a group's rank: its own experts `[first, first + experts)` alone.
+fn group_on_card_from(
+    card: &Arc<Card>,
+    map: &ModuleMap,
+    ids: &DeviceBuffer,
+    (m, experts, groups): (usize, usize, usize),
+    first: u32,
+) -> Grouped {
     let loaded = load(map, card, &stream_group(target()).unwrap());
     let slots = m * TOP_K;
     let out = Grouped {
@@ -344,6 +355,7 @@ fn group_on_card(
                 Arg::U32(TOP_K as u32),
                 Arg::U32(experts as u32),
                 Arg::U32(8 * groups as u32),
+                Arg::U32(first),
             ],
             None,
         )
@@ -646,6 +658,98 @@ fn the_route_and_the_group_are_the_schedules_bits() {
             check_group(&grouped, &host_ids, m, experts, groups);
         }
         eprintln!("group of host ids, m={m} experts {experts}: bit-exact");
+    }
+}
+
+/// **A rank's group orders its own experts alone, the boundary between two ranks' experts exact** (design A,
+/// `tp::stream_group`): the kernel's `first` word against an oracle written here from the definition, not from
+/// `routed_order`. Of 256 experts, rank 0 owns 0..128 and rank 1 128..256; rows that straddle 127 and 128 (eight experts
+/// ending at 127, crossing it, starting at 128, and the two ranks' ends 0 and 255) beside random rows. For each rank: each
+/// own expert `e` takes the slots whose id is `first + e`, in slot order, at its offset (the counts' running sum); every
+/// other slot's `slot_of` is `0xffffffff`; the work list cuts each own expert's run into tiles of `8 g` positions.
+///
+/// **Mutations caught** (reasoned, not run): `first` ignored (rank 1 reads ids 128.. as out of range and orders nothing,
+/// or ids below 128 as its own); a bound of `<=` (expert 128 counted on rank 0 at local 128, past its offsets); a slot of
+/// another rank's expert left unmarked (its `slot_of` stale).
+#[test]
+#[ignore = "opens card 0"]
+fn a_ranks_group_orders_its_own_experts_alone() {
+    const EXPERTS: usize = 256;
+    const OWN: usize = 128;
+    let (card, map) = open_card();
+    let mut rng = Rng(0xb0_0128);
+    for m in [4usize, 7, 129, 2048] {
+        let mut ids = random_ids(m, EXPERTS, &mut rng);
+        let straddling: [[u32; TOP_K]; 4] = [
+            [120, 121, 122, 123, 124, 125, 126, 127],
+            [124, 125, 126, 127, 128, 129, 130, 131],
+            [128, 129, 130, 131, 132, 133, 134, 135],
+            [0, 1, 2, 127, 128, 253, 254, 255],
+        ];
+        for (row, chosen) in straddling.iter().enumerate() {
+            ids[row * TOP_K..(row + 1) * TOP_K].copy_from_slice(chosen);
+        }
+        let on_card = upload(&card, &u32_bytes(&ids));
+        for (rank, first) in [(0usize, 0u32), (1, OWN as u32)] {
+            for groups in [1usize, 4] {
+                let tokens = 8 * groups as u32;
+                let grouped = group_on_card_from(&card, &map, &on_card, (m, OWN, groups), first);
+                card.synchronize().unwrap();
+                // the oracle: own experts' slots in slot order, every other slot unplaced
+                let mut runs: Vec<Vec<u32>> = vec![Vec::new(); OWN];
+                for (slot, &id) in ids.iter().enumerate() {
+                    if (first..first + OWN as u32).contains(&id) {
+                        runs[(id - first) as usize].push(slot as u32);
+                    }
+                }
+                let mut offsets = vec![0u32];
+                let mut order = Vec::new();
+                let mut slot_of = vec![0xffff_ffff_u32; ids.len()];
+                let mut work = Vec::new();
+                for (expert, run) in runs.iter().enumerate() {
+                    let start = order.len() as u32;
+                    for (at, &slot) in run.iter().enumerate() {
+                        slot_of[slot as usize] = start + at as u32;
+                    }
+                    order.extend(run);
+                    offsets.push(order.len() as u32);
+                    let mut done = 0u32;
+                    while done < run.len() as u32 {
+                        let count = (run.len() as u32 - done).min(tokens);
+                        work.extend([expert as u32, start + done, count, 0]);
+                        done += tokens;
+                    }
+                }
+                let what = format!("rank {rank} m={m} groups {groups}");
+                assert!(
+                    !order.is_empty() && order.len() < ids.len(),
+                    "{what}: both ranks own slots"
+                );
+                assert_eq!(
+                    read_words(&grouped.offsets, OWN + 1),
+                    offsets,
+                    "{what}: offsets"
+                );
+                assert_eq!(
+                    read_words(&grouped.order, order.len()),
+                    order,
+                    "{what}: order"
+                );
+                assert_eq!(
+                    read_words(&grouped.slot_of, ids.len()),
+                    slot_of,
+                    "{what}: slot_of"
+                );
+                let mut words = vec![(work.len() / 4) as u32, 0, 0, 0];
+                words.extend(work);
+                assert_eq!(
+                    read_words(&grouped.work, words.len()),
+                    words,
+                    "{what}: the work list"
+                );
+            }
+        }
+        eprintln!("m={m}: both ranks' groups match the oracle at the 127/128 boundary");
     }
 }
 

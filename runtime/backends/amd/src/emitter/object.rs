@@ -3683,7 +3683,7 @@ fn f16_gemm_f16_t128_spec() -> ModuleSpec {
         instruction_set_version: "gfx1201-f16-gemm-f16-t128-v1",
         kernel_abi_version: 1,
         kernarg_bytes: F16GemmF16T128KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0018,
+        compute_pgm_rsrc1: 0xe00c_001c,
         source_bytes: F16GemmF16T128KernelIr::V1.canonical_bytes(),
         program: f16_gemm_f16_t128_program().to_vec(),
     }

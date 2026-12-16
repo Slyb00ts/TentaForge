@@ -112,14 +112,27 @@ pub(crate) const GEMMA4_BF16_WIDEN: u32 = 0x4380_0000;
 /// are the same in a wide wave as in its own piece's (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`).
 pub(crate) const GEMMA4_WIDE_WAVE_ROWS: usize = 512;
 
+/// **Whether a Gemma 4 image's layer matrices are a release's `BF16`**, narrowed to their half copy at the load
+/// (`Sources::matrix`): `weights` the image's weight tensors, each its name and stored encoding. Such an engine's lone
+/// prompt runs the wide waves the FP8 prompt runs ([`gemma4_wave_rows`]), every product the exact one (the 128-token
+/// `F16` tile four times over a wave; the second series of 2026-12-16).
+pub(crate) fn gemma4_narrowed_layers<'a>(
+    weights: impl IntoIterator<Item = (&'a str, u32)>,
+) -> bool {
+    weights
+        .into_iter()
+        .any(|(name, encoding)| encoding == BF16_RESIDENT && name.starts_with("blk."))
+}
+
 /// **The rows a Gemma 4 engine's widest wave holds**, which its scratch is cut and priced for: a lone prompt's wide wave
-/// ([`GEMMA4_WIDE_WAVE_ROWS`]) on a whole card or a rank of a pair whose prompt runs the FP8 prompt products (a pair's
+/// ([`GEMMA4_WIDE_WAVE_ROWS`]) on a whole card or a rank of a pair whose prompt runs wide (`wide_prompt`: the FP8 prompt
+/// products, or the layers narrowed from `BF16`, [`gemma4_narrowed_layers`]; a pair's
 /// exchange slots hold the wide wave, [`gemma4_exchange_slot_bytes`]; 2026-12-08,
 /// `evidence/TF-P02-104/gemma4-31b-amd-pair-wide-waves-20261208.md`), [`GEMMA4_WAVE_ROWS`] otherwise (a rank of a group
 /// past a pair, and the exact prompt).
 #[must_use]
-pub(crate) const fn gemma4_wave_rows(fp8_prompt: bool, ranks: usize) -> usize {
-    if fp8_prompt && ranks <= 2 {
+pub(crate) const fn gemma4_wave_rows(wide_prompt: bool, ranks: usize) -> usize {
+    if wide_prompt && ranks <= 2 {
         GEMMA4_WIDE_WAVE_ROWS
     } else {
         GEMMA4_WAVE_ROWS
@@ -131,11 +144,11 @@ pub(crate) const fn gemma4_wave_rows(fp8_prompt: bool, ranks: usize) -> usize {
 /// pass scratch record of `P` while it runs ([`Gemma4Engine::map_wide`]); a rank of a pair holds its widest wave
 /// ([`gemma4_wave_rows`]) whole, its pool backed whole at the cut.
 #[must_use]
-pub(crate) const fn gemma4_scratch_rows(fp8_prompt: bool, ranks: usize) -> usize {
+pub(crate) const fn gemma4_scratch_rows(wide_prompt: bool, ranks: usize) -> usize {
     if ranks == 1 {
         GEMMA4_WAVE_ROWS
     } else {
-        gemma4_wave_rows(fp8_prompt, ranks)
+        gemma4_wave_rows(wide_prompt, ranks)
     }
 }
 
@@ -1189,7 +1202,7 @@ pub(crate) fn gemma4_working_set(
         &metadata.shape,
         constants,
         (seats, window),
-        (cwsr_size, gemma4_scratch_rows(fp8_prompt, 1)),
+        (cwsr_size, GEMMA4_WAVE_ROWS),
         &fp8,
         (
             gemma4_rank_spread_bytes(block, &metadata.shape, 0, 1)?,
@@ -3572,10 +3585,19 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
-        // (a whole card's FP8 prompt runs a lone prompt's wide waves on rows it maps as a record of `P`, its scratch
-        // holding the floor's; a pair's rank holds its wide wave whole)
-        let wave_rows = gemma4_scratch_rows(fp8_prompt, ranks);
-        let wide_rows = Some(gemma4_wave_rows(fp8_prompt, ranks)).filter(|rows| *rows > wave_rows);
+        // (a whole card's wide prompt, the FP8 prompt's or the layers' narrowed from `BF16`, runs a lone prompt's wide
+        // waves on rows it maps as a record of `P`, its scratch holding the floor's; a pair's rank holds its wide wave
+        // whole)
+        let wide_prompt = fp8_prompt
+            || gemma4_narrowed_layers(
+                metadata
+                    .sources
+                    .iter()
+                    .filter(|source| source.destination_span == 0)
+                    .map(|source| (source.name.as_str(), source.destination_encoding)),
+            );
+        let wave_rows = gemma4_scratch_rows(wide_prompt, ranks);
+        let wide_rows = Some(gemma4_wave_rows(wide_prompt, ranks)).filter(|rows| *rows > wave_rows);
         let scratch = Self::scratch(
             context,
             &figures,

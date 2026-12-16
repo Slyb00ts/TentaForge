@@ -548,8 +548,9 @@ impl NvidiaStreamEngine {
     /// in turn. Only the write before the n-gram layer (whose gate reads the stream) runs on its own.
     pub(super) fn launches(&self, s: &PassShape, head: bool) -> R<()> {
         let written = self.launch_layers(s, 0..self.layers.len())?;
-        // a span's stage before the last ends at its last layer's write: its stream is the next stage's input
-        self.launch_end(s, head && self.shape.last_stage(), written)
+        // a span's stage before the last ends at its last layer's write: its stream is the next stage's input (and a
+        // group's rank past zero, which runs no head)
+        self.launch_end(s, head && self.shape.holds_head(), written)
     }
 
     /// **The launches of `layers`** (each layer's n-gram layer, where it is the table's, its reads, its mixer and its
@@ -594,8 +595,11 @@ impl NvidiaStreamEngine {
                     self.qsa(qsa, s, qsa_at - 1)?
                 }
             };
+            // a group's rank: the mixer's partial output summed with the other ranks' (design A)
+            let y = self.reduced(y, s.m)?;
             self.read(&layer.ffn, s.m, true, Some(y))?;
-            written = Some(self.routed(&layer.routed, s.m)?);
+            let y = self.routed(&layer.routed, s.m)?;
+            written = Some(self.reduced(y, s.m)?);
         }
         Ok(written)
     }
@@ -1115,6 +1119,24 @@ impl NvidiaStreamEngine {
             Some(&self.stream),
         )?;
         Ok(())
+    }
+
+    /// **A block's output summed over a tensor group's ranks** (design A): the rank's partial (its own heads' output
+    /// columns, its own experts and shared rows) summed into `y` and all-reduced in place with every other rank's, before
+    /// the residual's write reads it; the output itself on one card.
+    ///
+    /// # Errors
+    /// A driver refusal, or the exchange's.
+    fn reduced<'a>(&'a self, y: Planes<'a>, m: u32) -> R<Planes<'a>> {
+        let mut exchange = self.exchange.borrow_mut();
+        let Some(exchange) = exchange.as_mut() else {
+            return Ok(y);
+        };
+        let b = &self.buffers;
+        let hidden = self.shape.engine.hidden;
+        self.sum_slices(y, Arg::Ptr(&b.y), hidden * m)?;
+        exchange.all_reduce(&b.y, hidden * m, Some(&self.stream))?;
+        Ok(Planes::whole(Arg::Ptr(&b.y), hidden, m))
     }
 
     /// **The gated residual's write on its own**: `R_b += y s_b`, `y` the block's output (its slices summed into `y`
@@ -2084,6 +2106,8 @@ impl NvidiaStreamEngine {
             self.shape.expert_width,
         );
         let refusal = |e: stream_routed::RoutedShapeRefusal| EngineError(format!("{e:?}"));
+        // the experts this engine orders: every one on one card, a group's rank its own whole experts (design A)
+        let (own_experts, first_expert) = self.shape.own_experts();
         // the router's logits over a tile of rows (a decode pass's over the narrow blocks, the same chains), then each
         // row's rule: one answer at every row count
         let (c, logits) = if m <= stream_routed::LOGIT_ROW_ROWS
@@ -2131,13 +2155,14 @@ impl NvidiaStreamEngine {
             Some(st),
         )?;
         let slots = m * top_k;
-        let (row_tiles, groups) = stream_routed::grouped_tiling(slots, experts);
+        let (row_tiles, groups) = stream_routed::grouped_tiling(slots, own_experts);
         let tiling = ROUTED_TILINGS
             .iter()
             .position(|t| *t == (row_tiles, groups))
             .ok_or("a routed tiling the engine did not load")?;
         let tokens = 8 * groups as u32;
-        let c = stream_routed::group_launch_config(m, experts, top_k, tokens).map_err(refusal)?;
+        let c =
+            stream_routed::group_launch_config(m, own_experts, top_k, tokens).map_err(refusal)?;
         self.kernels.group.launch(
             c.grid,
             c.block,
@@ -2150,8 +2175,9 @@ impl NvidiaStreamEngine {
                 Arg::Ptr(&b.work),
                 Arg::U32(m),
                 Arg::U32(top_k),
-                Arg::U32(experts),
+                Arg::U32(own_experts),
                 Arg::U32(tokens),
+                Arg::U32(first_expert),
             ],
             Some(st),
         )?;
@@ -2175,7 +2201,7 @@ impl NvidiaStreamEngine {
             hidden,
             2 * width,
             slots,
-            experts,
+            own_experts,
             row_tiles,
             groups,
         )
@@ -2219,9 +2245,15 @@ impl NvidiaStreamEngine {
             ],
             Some(st),
         )?;
-        let c =
-            stream_routed::grouped_launch_config(width, hidden, slots, experts, row_tiles, groups)
-                .map_err(refusal)?;
+        let c = stream_routed::grouped_launch_config(
+            width,
+            hidden,
+            slots,
+            own_experts,
+            row_tiles,
+            groups,
+        )
+        .map_err(refusal)?;
         self.kernels.down[tiling].launch(
             c.grid,
             c.block,

@@ -530,6 +530,9 @@ pub const GEMM_BF16_TOKENS_PER_TILE: usize = 64;
 /// **The token tile of the `F16` product's widest form** (2026-12-16): eight sixteen-token tiles a wave, the prompt
 /// of a Gemma 4 release narrowed from BF16 at the load. A column's sums are its own, in the same order, at every tile.
 pub const GEMM_F16_WIDE_TOKENS_PER_TILE: usize = 128;
+/// **The local memory of the `F16` product's 128-token tile** (kernel-forge's `gemm_f16_blocked::GROUP_SEGMENT`): a
+/// workgroup's staged slice, the weights' 128 rows at a 144-byte pitch and the activations' eight 2 KiB token-tile runs.
+pub const GEMM_F16_WIDE_GROUP_SEGMENT: u32 = 34816;
 pub const GEMM_BF16_BLOCK_BYTES: usize = 512;
 /// **Where an MXFP4 product reads the canonical pieces its rows' sums are cut into** (TF-P02-095
 /// S9, ADR-0049 slice S24-3), `kernel-forge`'s `gemm_mxfp4::SPLIT_ARGUMENT`; zero is a sum that is

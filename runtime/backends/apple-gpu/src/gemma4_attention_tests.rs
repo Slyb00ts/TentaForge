@@ -1099,7 +1099,7 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 /// **The prompt walk's speed at every served Gemma 4 head layout** (diagnostic, prints `PROMPTWALK`; never a gate): E2B
 /// (eight query heads over one key head), E4B (eight over two), the 12B (sixteen over eight sliding, over one full) and the
 /// 31B (thirty-two over sixteen sliding, over four full; its GGUF and MLX releases alike), one seat of 32,768 positions,
-/// a piece of 256 rows (the engine's `GEMMA4_PROMPT_ATTENTION_ROWS`) at the end of 2K, 8K, the middle and the end on the
+/// a piece of 512 rows (the engine's `GEMMA4_PROMPT_ATTENTION_ROWS`) at the end of 2K, 8K, the middle and the end on the
 /// full layer (width 512) and at the end of 8K and the end on the sliding layer (width 256). Each case runs at every row
 /// form of [`row_forms`], the forms alternated run by run (sustained: no rest), best of the second half of 12 runs a
 /// form, with the FLOPs of the scores and the values the causal rows read (`4 · heads · head · seen`), the ratio of two
@@ -1114,7 +1114,7 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 #[ignore = "a timing diagnostic"]
 fn gemma4_prompt_walk_speed() {
     const POSITIONS: usize = 32_768;
-    const PASS: usize = 256;
+    const PASS: usize = 512;
     let opened = open!();
     let layouts = [
         ("E2B", layout(5, 5, 1), 0_usize, 4_usize),

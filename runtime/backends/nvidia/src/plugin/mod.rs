@@ -103,6 +103,8 @@ mod stream_cut_card_tests;
 #[cfg(test)]
 mod stream_dflash_card_tests;
 #[cfg(test)]
+mod stream_group_card_tests;
+#[cfg(test)]
 mod stream_span_card_tests;
 #[cfg(test)]
 mod stream_store_card_tests;

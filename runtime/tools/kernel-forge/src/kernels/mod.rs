@@ -35,6 +35,7 @@ pub mod exchange_bf16;
 pub mod exchange_flags;
 pub mod fp8_channel;
 pub mod gemm_bf16;
+pub mod gemm_f16_blocked;
 pub mod gemm_mxfp4;
 pub mod gemm_mxfp4_streamed;
 pub mod gemm_nvfp4;

@@ -1116,8 +1116,9 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_bf16::write_f16(2),
             "f16_gemm_f16_t32_gfx1201_v1.s",
         ),
+        // (its operands staged through local memory, each column the unblocked tile's: the second series of 2026-12-16)
         "gemm-f16-t128" => (
-            kernels::gemm_bf16::write_f16(8),
+            kernels::gemm_f16_blocked::write(),
             "f16_gemm_f16_t128_gfx1201_v1.s",
         ),
         "gemm-f16-t16" => (
@@ -3746,6 +3747,12 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::attention_flash_wide::GEMMA4_PRODUCTS_DEEP_UNITS as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_PRODUCTS_DEEP_UNITS",
+        },
+        // **The `F16` product's 128-token tile's local memory**: its staged weights and activations.
+        HostConstant {
+            generated: kernels::gemm_f16_blocked::GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/qwen.rs",
+            constant: "GEMM_F16_WIDE_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_FULL_GROUP_SEGMENT as u64,

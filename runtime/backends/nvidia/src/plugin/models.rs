@@ -1746,6 +1746,9 @@ impl Models {
         let planned_bf16_activations = record.bf16_activations;
         let planned_bf16_activations_required = record.bf16_activations_required;
         let weights = session.arena_bytes();
+        // a routed stream group's ranks are held to the weights its placement priced from the manifest
+        let stream_tensors =
+            (tensor.is_some() && session.runs_stream()).then(|| session.manifest().tensors.clone());
         let card = record.card.clone();
         let workspace_raw = record.workspace;
         if session.is_drafter() {
@@ -1840,10 +1843,11 @@ impl Models {
                 rank_lanes.as_ref().map(|(lanes, slices)| (lanes, *slices)),
             ),
         )?;
-        // a span by layers verifies nothing (`stream::span`): it holds no verify lanes, and its effective plan answers
-        // `verify-lanes 0`, so the host speculates nothing on it
+        // a span by layers and the routed stream's tensor group verify nothing (`stream::span`, `tp::stream_group`): they
+        // hold no verify lanes, whether or not the plan named the role, and their effective plan answers `verify-lanes 0`,
+        // so the host speculates nothing on them
         let mut limits = limits;
-        if span.is_some() {
+        if span.is_some() || stream_tensors.is_some() {
             limits.verify_lanes = 0;
         }
         let engine = if let Some(stages) = &span {
@@ -1882,6 +1886,12 @@ impl Models {
                 },
             )?
         };
+        // each rank's weights on its card are what the placement priced for it, or the seal is refused by name
+        if let (crate::plugin::span::NvidiaResidentEngine::StreamGroup(group), Some(tensors)) =
+            (&engine, &stream_tensors)
+        {
+            crate::plugin::span::stream_group_holds_its_placement(group, &sealed, tensors)?;
+        }
         // the ledger names what the engine's weights hold on the card, not the manifest's rows (padded to its tile)
         let weights = match &engine {
             crate::plugin::span::NvidiaResidentEngine::Card(engine) => {
@@ -1899,6 +1909,12 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::Stream(engine) => {
                 engine.held_on_card_bytes().0
             }
+            // a group's weights are every rank's, as its rank ledgers answer them
+            crate::plugin::span::NvidiaResidentEngine::StreamGroup(group) => group
+                .stream_ranks()
+                .iter()
+                .map(|rank| rank.held_on_card_bytes().0)
+                .sum(),
             // a span's weights are every stage's, as its stage ledgers answer them
             crate::plugin::span::NvidiaResidentEngine::StreamSpan(span) => span
                 .stages()
@@ -2124,9 +2140,14 @@ impl Models {
         ranks: &[ModelDevice],
     ) -> NvidiaResult<()> {
         let record = self.load_record(device, load, context, GroupFunction::SpanTensor)?;
-        if record.state != LoadState::Loading || record.chunked || record.tensor.is_some() {
+        if record.state != LoadState::Loading
+            || record.chunked
+            || record.tensor.is_some()
+            || record.span.is_some()
+        {
             return Err(NvidiaRefusal::NotComputed(
-                "a span after the load's first chunk, or a second span".to_owned(),
+                "a span after the load's first chunk, a second span, or a tensor group beside a span by layers"
+                    .to_owned(),
             ));
         }
         let session = record
@@ -2135,7 +2156,16 @@ impl Models {
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
         // Gemma 4's program is the dense engine's: its group cuts its ranks by the same residency model of the manifest
         let dense = session.runs_dense() || session.runs_gemma4();
-        crate::plugin::span::admit_weights(session.has_k_quant_weights(), dense)?;
+        // the routed stream's group cuts its K-quant experts whole (design A): no K-quant row is split
+        crate::plugin::span::admit_weights(
+            session.has_k_quant_weights(),
+            dense || session.runs_stream(),
+        )?;
+        if session.runs_stream() && record.kv_host_store.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                placement::STREAM_SPREAD_NO_HOST_STORE.to_owned(),
+            ));
+        }
         let dense_model = dense.then(|| session.dense_shard_model()).transpose()?;
         let tensor = crate::plugin::span::admit_ranks(device, ranks)?;
         if record.bf16_activations_required {
@@ -2190,6 +2220,11 @@ impl Models {
             ));
         }
         let span = crate::plugin::span::admit_stages(device, stages)?;
+        if record.kv_host_store.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                placement::STREAM_SPREAD_NO_HOST_STORE.to_owned(),
+            ));
+        }
         if record.one_budget {
             return Err(NvidiaRefusal::NotComputed(
                 "a span by layers runs outside the one byte budget (a counted exception, as a tensor group)"
@@ -2289,7 +2324,10 @@ impl Models {
             .session
             .as_ref()
             .is_some_and(NvidiaModelLoad::runs_stream)
-            && let Some(why) = placement::stream_plan_refusal(plan)
+            && let Some(why) = placement::stream_plan_refusal(
+                plan,
+                record.tensor.is_some() || record.span.is_some(),
+            )
         {
             return Ok(Err(why.to_owned()));
         }

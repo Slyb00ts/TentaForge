@@ -145,15 +145,25 @@ pub(super) fn with_sealed_qwen4<T>(
     (positions, seats, host_store): (u64, u64, u64),
     body: impl FnOnce(&crate::plugin::models::SharedServed, &AdmittedModel, usize) -> T,
 ) -> Option<T> {
-    with_sealed_qwen4_on((positions, seats, host_store), &[], body)
+    with_sealed_qwen4_on((positions, seats, host_store), Spread::One, body)
 }
 
-/// [`with_sealed_qwen4`], or, where `span` names layer ends, **the model spanned by layers** (group 23) over cards 0, 1, ...
-/// of the process (one a stage, the last end the model's layer count), outside the one budget: a pool of every seat's
-/// whole window (`POOL_POSITIONS`), as a span start's.
+/// **How a test's model is laid over the process's cards**: on card 0, spanned by layers (each stage's layer end), or as
+/// a tensor group of so many ranks.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Spread<'a> {
+    One,
+    Layers(&'a [u32]),
+    Tensor(usize),
+}
+
+/// [`with_sealed_qwen4`], or, where `spread` names layer ends, **the model spanned by layers** (group 23) over cards 0, 1, ...
+/// of the process (one a stage, the last end the model's layer count), or, where it names ranks, **the model as a tensor
+/// group** (group 25) over cards 0, 1, ... (one a rank); either outside the one budget: a pool of every seat's whole
+/// window (`POOL_POSITIONS`), as a span start's.
 pub(super) fn with_sealed_qwen4_on<T>(
     (positions, seats, host_store): (u64, u64, u64),
-    span: &[u32],
+    spread: Spread<'_>,
     body: impl FnOnce(&crate::plugin::models::SharedServed, &AdmittedModel, usize) -> T,
 ) -> Option<T> {
     let path = PathBuf::from(tenta_test_models::path(
@@ -187,21 +197,27 @@ pub(super) fn with_sealed_qwen4_on<T>(
     let device = adapter
         .open_device(backend, 1, SECURITY)
         .expect("card 0 opens");
-    let others: Vec<_> = (1..span.len() as u64)
+    let one = matches!(spread, Spread::One);
+    let cards = match spread {
+        Spread::One => 1,
+        Spread::Layers(ends) => ends.len(),
+        Spread::Tensor(ranks) => ranks,
+    };
+    let others: Vec<_> = (1..cards as u64)
         .map(|card| {
             adapter
                 .open_device(backend, card + 1, SECURITY)
                 .expect("a stage's card opens")
         })
         .collect();
-    let mut plan = if span.is_empty() {
+    let mut plan = if one {
         vec![Role::request(
             role::POOL_ACCOUNTING,
             Role::REQUIRED,
             Role::NATIVE,
             [1, 0, 0, 0],
         )]
-    } else {
+    } else if let Spread::Layers(_) = spread {
         // a span verifies nothing: no lanes
         vec![Role::request(
             role::VERIFY_LANES,
@@ -209,6 +225,9 @@ pub(super) fn with_sealed_qwen4_on<T>(
             Role::NATIVE,
             [0, 0, 0, 0],
         )]
+    } else {
+        // a group's load names no lanes: the seal holds none all the same (checked below)
+        Vec::new()
     };
     if host_store > 0 {
         plan.push(Role::request(
@@ -247,17 +266,13 @@ pub(super) fn with_sealed_qwen4_on<T>(
     };
     let policy = WorkspacePolicyRepr {
         struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
-        pool_kind: if span.is_empty() {
+        pool_kind: if one {
             WorkspacePolicyRepr::POOL_ONE_BUDGET
         } else {
             WorkspacePolicyRepr::POOL_POSITIONS
         },
         pool_reserved: 0,
-        pool_value: if span.is_empty() {
-            P
-        } else {
-            positions * seats
-        },
+        pool_value: if one { P } else { positions * seats },
         weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
         weights_on_card_value: 0,
         kv_in_host: 0,
@@ -278,7 +293,7 @@ pub(super) fn with_sealed_qwen4_on<T>(
             &mut reply,
         )
         .expect("begun");
-    if !span.is_empty() {
+    if let Spread::Layers(span) = spread {
         let stages: Vec<_> = std::iter::once(device)
             .chain(others.iter().copied())
             .zip(span)
@@ -288,10 +303,22 @@ pub(super) fn with_sealed_qwen4_on<T>(
             .span_model(pair.load, &context, &stages)
             .expect("the span");
     }
-    let mut answer = vec![Role::UNWRITTEN; plan.len()];
-    adapter
-        .set_precision_plan(pair.load, &context, &plan, &mut answer)
-        .expect("the plan");
+    if let Spread::Tensor(_) = spread {
+        let ranks: Vec<_> = std::iter::once(device)
+            .chain(others.iter().copied())
+            .map(tenta_device::plugin::repr::TensorRankRepr::new)
+            .collect();
+        adapter
+            .span_tensor(pair.load, &context, &ranks)
+            .expect("the group");
+    }
+    // a group's load is told no plan (a plan of no entry is no word)
+    if !plan.is_empty() {
+        let mut answer = vec![Role::UNWRITTEN; plan.len()];
+        adapter
+            .set_precision_plan(pair.load, &context, &plan, &mut answer)
+            .expect("the plan");
+    }
     produced
         .upload::<tenta_serving::ServingRefusal>(model, |chunk| {
             adapter
@@ -319,6 +346,19 @@ pub(super) fn with_sealed_qwen4_on<T>(
         slot: 0,
         reserved: 0,
     };
+    if let Spread::Tensor(_) = spread {
+        // the group holds no verify lanes though its plan named none, and its effective plan answers `verify-lanes 0`
+        let mut effective =
+            vec![Role::UNWRITTEN; tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES];
+        let count = adapter
+            .get_precision_plan(&seat, &mut effective)
+            .expect("the effective plan");
+        let lanes = effective[..usize::try_from(count).expect("a count")]
+            .iter()
+            .find(|entry| entry.role == role::VERIFY_LANES)
+            .expect("the verify-lanes entry");
+        assert_eq!(lanes.parameters[0], 0, "a group holds no verify lanes");
+    }
 
     // the bodies of the words, on the sealed model
     let served = {

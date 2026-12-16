@@ -1013,7 +1013,7 @@ pub(crate) fn plan_fields(answer: &[Role]) -> String {
 /// `9d0a645ff` and served cells on sm_86 and the GB10 that do not lose with the matrix unit's split,
 /// `evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`): a file one of them lists runs its convolutions on the matrix
 /// unit where nothing is written. Every other detection graph (a graph of no class or not measured) keeps the exact kernels; a
-/// speech graph takes [`SPEECH_OPERANDS`] instead. Keyed by the graph's class (ADR-0070 extended to `onnx-graph`), so every
+/// speech graph takes its row of [`SPEECH_OPERANDS`] instead. Keyed by the graph's class (ADR-0070 extended to `onnx-graph`), so every
 /// re-training of a measured export is planned as it.
 const SIXTEEN_BIT_CONV_CLASSES: &[GraphClass] = &[
     class("yolox"),
@@ -1082,10 +1082,9 @@ pub(crate) fn graph_plan(
     target: Option<&str>,
     options: &Options,
 ) -> Vec<Role> {
-    if speech {
-        speech_plan_of(SPEECH_OPERANDS, options)
-    } else {
-        graph_plan_of(class, target, options)
+    match speech_operands_of(class) {
+        Some(operands) if speech => speech_plan_of(operands, options),
+        _ => graph_plan_of(class, target, options),
     }
 }
 
@@ -1285,29 +1284,41 @@ pub(crate) enum SpeechOperands {
     OneTerm,
 }
 
-/// **A speech graph's default operands** (the owner's decision of 2026-12-01): 16-bit operands with `f32` sums once the
-/// sound-quality gate (the served audio against the `f32` road, ONNX Runtime's TF32 default the bar) held on the backends
-/// that compute them. The pairs since 2026-12-01: they hold the bar on the GB10 and on sm_86 and are the fastest word that does
-/// (one term fails it), with the matrix unit's split (`evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`). The
-/// pairs on the MatMuls too since 2026-12-04 (ADR-0050 amendment of 2026-12-04): on the GB10 their spectrogram p10 is 61.6 dB against
-/// the bar's 31.7, no clip's length moves, and Polish serves 3.4 % more at one client and 6.0 % more at eight than the pairs on the
-/// Convs alone (`evidence/TF-P02-104/gb10-speech-matmul-pairs-20261204.md`). The Apple GPU answers either with its exact kernels.
-/// Only the graphs of a class [`SPEECH_OPERAND_CLASSES`] lists take it ([`load_graph_at`](crate::load_graph_at)'s `speech`).
-/// `--precision exact` requires `f32` either way.
-const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::PairsOnBoth;
-
-/// **The speech graphs that take [`SPEECH_OPERANDS`], by class** (ADR-0070 extended to `onnx-graph`): Supertonic-3's vector
-/// estimator and vocoder. Its duration predictor and text encoder move a clip's length (the GB10's served gate, ADR-0050
-/// amendment of 2026-12-01), so they are planned as any other graph of no row, and every re-training of the bundle is planned
-/// as it.
-const SPEECH_OPERAND_CLASSES: &[GraphClass] = &[
-    class("supertonic-vector-estimator"),
-    class("supertonic-vocoder"),
+/// **A speech graph's default operands, by its class** (the owner's decision of 2026-12-01; ADR-0070 extended to
+/// `onnx-graph`): 16-bit operands with `f32` sums once the sound-quality gate (the served audio against the `f32` road, ONNX
+/// Runtime's TF32 default the bar) held on the backends that compute them.
+/// - **Supertonic-3's vector estimator takes the pairs** on its Convs and MatMuls ([`SpeechOperands::PairsOnBoth`], ADR-0050
+///   amendment of 2026-12-04): on the GB10 their spectrogram p10 is 61.6 dB against the bar's 31.7 and Polish serves 3.4 % more at
+///   one client and 6.0 % more at eight than the pairs on the Convs alone (`evidence/TF-P02-104/gb10-speech-matmul-pairs-20261204.md`).
+///   One term fails the bar there (sm_86: spectrogram p10 27.4 dB, waveform 16.8 against 22.5; its five flow steps compound the
+///   error).
+/// - **Its vocoder takes one term** ([`SpeechOperands::OneTerm`], ADR-0050 amendment of 2026-12-16): on sm_86 it clears the
+///   bar by 16.2 dB on the spectrogram's p10 (47.9) and 15.1 dB on the waveform's (37.6), and Polish serves 2.5 % more at eight
+///   clients than the pairs, level at one (`evidence/TF-P02-104/sm86-speech-oneterm-by-graph-20261216.md`).
+///
+/// Its duration predictor and text encoder move a clip's length (the GB10's served gate, ADR-0050 amendment of 2026-12-01), so
+/// they are no row: they are planned as any other graph of no row, and every re-training of the bundle is planned as it. The
+/// Apple GPU answers every word with its exact kernels. `--precision exact` requires `f32` on every row.
+const SPEECH_OPERANDS: &[(GraphClass, SpeechOperands)] = &[
+    (
+        class("supertonic-vector-estimator"),
+        SpeechOperands::PairsOnBoth,
+    ),
+    (class("supertonic-vocoder"), SpeechOperands::OneTerm),
 ];
 
-/// **Whether a graph of `class` takes the speech default** ([`SPEECH_OPERAND_CLASSES`]).
+/// **The speech operands a graph of `class` takes** ([`SPEECH_OPERANDS`]); `None` for a class of no row.
+fn speech_operands_of(class: Option<GraphClass>) -> Option<SpeechOperands> {
+    let class = class?;
+    SPEECH_OPERANDS
+        .iter()
+        .find(|(row, _)| *row == class)
+        .map(|&(_, operands)| operands)
+}
+
+/// **Whether a graph of `class` takes the speech default** (a row of [`SPEECH_OPERANDS`]).
 pub(crate) fn takes_speech_operands(class: Option<GraphClass>) -> bool {
-    class.is_some_and(|class| SPEECH_OPERAND_CLASSES.contains(&class))
+    speech_operands_of(class).is_some()
 }
 
 /// **The plan of a speech graph that takes the speech default**: `operands` as [`SpeechOperands`] names them, and `f32`
@@ -3393,7 +3404,7 @@ mod tests {
     }
 
     /// **Only the speech classes that take the speech default are planned 16-bit** (ADR-0070 extended to `onnx-graph`): Supertonic's
-    /// vector estimator and vocoder take [`SPEECH_OPERANDS`]; its duration predictor and text encoder, which move a clip's length,
+    /// vector estimator and vocoder take their rows of [`SPEECH_OPERANDS`]; its duration predictor and text encoder, which move a clip's length,
     /// never do, on any target, and are planned `f32` as a graph of no row; no class is taken by its file's name.
     ///
     /// **Mutation.** List the duration predictor or the text encoder among the speech classes, or take every speech graph: an
@@ -3420,6 +3431,37 @@ mod tests {
             }
         }
         assert!(!super::takes_speech_operands(None));
+    }
+
+    /// **The estimator plans the pairs and the vocoder one term** ([`super::SPEECH_OPERANDS`], the served gate of 2026-12-16):
+    /// each class's default plan is its row's word, and `--precision exact` requires `f32` on both.
+    ///
+    /// **Mutation.** Swap the two rows' words, or plan every speech graph by one word: an assertion below fails.
+    #[test]
+    fn the_estimator_takes_the_pairs_and_the_vocoder_one_term() {
+        let default = Options::default();
+        let exact = Options {
+            umbrella: Some(Umbrella::Exact),
+            ..Options::default()
+        };
+        for (family, operands) in [
+            ("supertonic-vector-estimator", SpeechOperands::PairsOnBoth),
+            ("supertonic-vocoder", SpeechOperands::OneTerm),
+        ] {
+            let class = Some(super::class(family));
+            assert_eq!(super::speech_operands_of(class), Some(operands), "{family}");
+            assert_eq!(
+                super::graph_plan(class, true, Some("sm86"), &default),
+                super::speech_plan_of(operands, &default),
+                "{family}"
+            );
+            assert!(
+                super::graph_plan(class, true, Some("sm86"), &exact)
+                    .iter()
+                    .all(|entry| entry.encoding == F32_ACTIVATION),
+                "{family} under --precision exact"
+            );
+        }
     }
 
     /// **A half-stored row's Conv is held to its class** (ADR-0070 extended to `onnx-graph`): PP-OCR detection runs 62 Convs, so
@@ -3455,13 +3497,13 @@ mod tests {
     }
 
     /// **A speech graph's plan** (ADR-0050 amendments of 2026-12-01 and 2026-12-04): each word's plan as [`SpeechOperands`] names
-    /// it, the default the pairs on the Convs and the MatMuls (`FP16` preferred, term count [`PAIRS_ON_BOTH`]), `f32` required
+    /// it, the estimator's default the pairs on the Convs and the MatMuls (`FP16` preferred, term count [`PAIRS_ON_BOTH`]), `f32` required
     /// under `--precision exact` either way; the file's detection profile is no argument of it.
     ///
     /// **Mutation.** Send the pair road's term count (`0`) for one term: the first assertion fails. Put the default back to
     /// `Exact`: the last assertion fails.
     #[test]
-    fn a_speech_graph_takes_the_pairs_on_both_by_default() {
+    fn the_estimator_takes_the_pairs_on_both_by_default() {
         let encodings = |plan: &[Role]| -> Vec<(u32, u32)> {
             plan.iter()
                 .map(|entry| (entry.requirement, entry.encoding))
@@ -3509,13 +3551,18 @@ mod tests {
                 vec![(Role::REQUIRED, F32_ACTIVATION); 2]
             );
         }
-        let voice = super::graph_plan(None, true, None, &default);
-        assert_eq!(voice.len(), 2);
-        for entry in &voice {
+        let estimator = super::graph_plan(
+            Some(super::class("supertonic-vector-estimator")),
+            true,
+            None,
+            &default,
+        );
+        assert_eq!(estimator.len(), 2);
+        for entry in &estimator {
             assert_eq!(
                 (entry.requirement, entry.encoding, entry.parameters),
                 (Role::PREFERRED, FP16, [super::PAIRS_ON_BOTH, 0, 0, 0]),
-                "a voice's default is the pairs on both"
+                "the estimator's default is the pairs on both"
             );
         }
     }
@@ -3657,7 +3704,7 @@ mod tests {
         let f32_stored = options(&[("--activation-storage", "f32")]).expect("f32");
         let unlisted = None;
         // a speech graph's plan is FP16: half reaches it
-        let voice = None;
+        let voice = Some(super::class("supertonic-vocoder"));
         let sent = super::graph_plan_sent(voice, true, NVIDIA_REALIZATION_ID, None, &half)
             .expect("nvidia")
             .expect("a plan");

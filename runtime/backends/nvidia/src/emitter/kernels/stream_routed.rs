@@ -1238,8 +1238,10 @@ pub fn group_launch_config(
 /// does, bit for bit (the module comment). Parameters `ids` (`[rows][top_k]` u32, each row's experts strictly
 /// ascending, as [`stream_route_rule`] writes them), `order` and `slot_of` (`[rows * top_k]` u32), `offsets`
 /// (`[experts + 1]` u32), `work` (the work list, [`work_list_bytes`] bytes, `work` 16-byte aligned), words `rows`,
-/// `top_k`, `experts`, `tokens` (the grouped product's token tile, `8 * groups`). An id at or above `experts` is
-/// left out (the host refuses it). The bitmap holds `ceil(rows / 32)` words an expert in dynamic shared memory, so one
+/// `top_k`, `experts`, `tokens` (the grouped product's token tile, `8 * groups`) and `first`: each id is read as
+/// `id - first` (wrapping), so a tensor group's rank orders its own experts `[first, first + experts)` alone (design A,
+/// whole experts a rank; zero on one card). An id outside them is left out, its `slot_of` written `0xffffffff`, which
+/// [`stream_combine`] skips. The bitmap holds `ceil(rows / 32)` words an expert in dynamic shared memory, so one
 /// kernel orders a decode pass of one row and a wide prompt pass of [`GROUP_MAX_ROWS`]; launch [`group_launch_config`].
 ///
 /// # Errors
@@ -1252,7 +1254,7 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     for name in ["ids", "order", "slot_of", "offsets", "work"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["rows", "top_k", "experts", "tokens"] {
+    for name in ["rows", "top_k", "experts", "tokens", "first"] {
         k.param(name, ArgKind::U32)?;
     }
     let (ids, order, slot_of) = (
@@ -1267,6 +1269,7 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("experts")?,
         k.ld_param("tokens")?,
     );
+    let first_expert = k.ld_param("first")?;
     let (tid, warp, lane, sbase, slots, s, e, row, sa, tmp, bit) = (
         r32(&mut k),
         r32(&mut k),
@@ -1322,6 +1325,7 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{done} bra MARKED;"));
     k.line(format!("mad.wide.u32 {a}, {s}, 4, {ids};"));
     k.line(format!("ld.global.u32 {e}, [{a}];"));
+    k.line(format!("sub.u32 {e}, {e}, {first_expert};"));
     k.line(format!("setp.lt.u32 {inside}, {e}, {experts};"));
     k.line(format!("div.u32 {row}, {s}, {top_k};"));
     k.line(format!("shr.u32 {tmp}, {row}, 5;"));
@@ -1466,7 +1470,11 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{done} bra PLACED;"));
     k.line(format!("mad.wide.u32 {a}, {s}, 4, {ids};"));
     k.line(format!("ld.global.u32 {e}, [{a}];"));
+    k.line(format!("sub.u32 {e}, {e}, {first_expert};"));
     k.line(format!("setp.lt.u32 {inside}, {e}, {experts};"));
+    // a slot of another rank's expert: no position of this rank's
+    k.line(format!("mad.wide.u32 {a}, {s}, 4, {slot_of};"));
+    k.line(format!("@!{inside} st.global.u32 [{a}], 0xffffffff;"));
     k.line(format!("@!{inside} bra PLACENEXT;"));
     k.line(format!("div.u32 {row}, {s}, {top_k};"));
     k.line(format!("shr.u32 {row_word}, {row}, 5;"));
@@ -1643,7 +1651,8 @@ pub fn combine_launch_config(
 /// rank]][c]) + shared[row][c] * sigmoid(gate_logits[row])`, each product and sum `.rn`, the sigmoid
 /// `sigmoid_mul_f32`'s. Parameters `o` (`[positions][hidden]` f32), `slot_of` (`[rows][top_k]` u32), `weights`
 /// (`[rows][top_k]` f32), `shared` (`[rows][hidden]` f32), `gate_logits` (`[rows]` f32), `out` (`[rows][hidden]`
-/// f32), words `hidden`, `top_k`, `slices` and `plane`: `shared` is the shared expert's down product as `slices` planes of
+/// f32), words `hidden`, `top_k`, `slices` and `plane`; a slot whose `slot_of` is `0xffffffff` (another rank's expert,
+/// [`stream_group`]) is skipped, so a tensor group's rank sums its own experts alone: `shared` is the shared expert's down product as `slices` planes of
 /// `plane` values (a decode product's slices, `[slices][rows][hidden]`), each value their ascending sum
 /// (`k_slices::sum_slices`' chain; one slice the output itself). Launch [`combine_launch_config`].
 ///
@@ -1699,6 +1708,8 @@ pub fn stream_combine(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("RANK")?;
     k.line(format!("mad.wide.u32 {a}, {entry}, 4, {slot_of};"));
     k.line(format!("ld.global.nc.u32 {position}, [{a}];"));
+    k.line(format!("setp.eq.u32 {past}, {position}, 0xffffffff;"));
+    k.line(format!("@{past} bra SKIPPED;"));
     k.line(format!("mad.wide.u32 {a}, {entry}, 4, {weights};"));
     k.line(format!("ld.global.nc.f32 {w}, [{a}];"));
     k.line(format!("mad.lo.u32 {tmp}, {position}, {hidden}, {c};"));
@@ -1706,6 +1717,7 @@ pub fn stream_combine(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.nc.f32 {value}, [{a}];"));
     k.line(format!("mul.rn.f32 {t}, {w}, {value};"));
     k.line(format!("add.rn.f32 {y}, {y}, {t};"));
+    k.label("SKIPPED")?;
     k.line(format!("add.u32 {entry}, {entry}, 1;"));
     k.line(format!("add.u32 {rank}, {rank}, 1;"));
     k.line(format!("setp.lt.u32 {more}, {rank}, {top_k};"));

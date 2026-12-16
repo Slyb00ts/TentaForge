@@ -1286,7 +1286,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-telemetry` — 18
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
-- `tenta-tensor-parallel` — 20 (19 from TF-P02-104, 2026-12-07, when NVIDIA's group of rank engines was named `TensorGroup`; 20 since TF-P02-140, 2026-12-12: `partition::SliceRecord`, the sequence split's combine record, which AMD's Gemma 4 adoption names next; 21 since the pair scaling series of 2026-12-12: `exchange::SplitEnd`, the one rule's answer, read through its fields where `exchange::split_end` is called; 20 since NVIDIA's sequence slices of 2026-12-15, whose ranks name `partition::AttentionPlace`)
+- `tenta-tensor-parallel` — 21 (19 from TF-P02-104, 2026-12-07, when NVIDIA's group of rank engines was named `TensorGroup`; 20 since TF-P02-140, 2026-12-12: `partition::SliceRecord`, the sequence split's combine record, which AMD's Gemma 4 adoption names next; 21 since the pair scaling series of 2026-12-12: `exchange::SplitEnd`, the one rule's answer, read through its fields where `exchange::split_end` is called; 20 since NVIDIA's sequence slices of 2026-12-15, whose ranks name `partition::AttentionPlace`; 21 since NVIDIA's routed stream group of 2026-12-16: `residency::StreamAttentionPlace`, a rank's key heads and sequence slice, read through its share's fields)
 - `tenta-tensor-processors` — 34
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57

@@ -9,7 +9,9 @@
 //          stream_span_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-use super::stream_chunk_run_card_tests::{chunks_of, keys_of, tokens, with_sealed_qwen4_on};
+use super::stream_chunk_run_card_tests::{
+    Spread, chunks_of, keys_of, tokens, with_sealed_qwen4_on,
+};
 use crate::plugin::serving::chunk_run::JOINED_PASSES;
 use std::sync::atomic::Ordering;
 use tenta_device::plugin::repr::{BatchedStepRepr, SideRowKey};
@@ -50,8 +52,10 @@ fn lengths() -> Vec<usize> {
 fn a_spans_wavefront_and_its_batches_answer_the_words_bits() {
     let lengths = lengths();
     let prompt: usize = lengths.iter().sum();
-    let Some((deciding, decoded, joined)) =
-        with_sealed_qwen4_on((POSITIONS, SEATS, 0), &SPAN, |served, model, vocabulary| {
+    let Some((deciding, decoded, joined)) = with_sealed_qwen4_on(
+        (POSITIONS, SEATS, 0),
+        Spread::Layers(&SPAN),
+        |served, model, vocabulary| {
             let mut side = tenta_serving::side_rows::side_rows_of(model, None)
                 .expect("the side rows")
                 .expect("a qwen4exp model reads side rows");
@@ -130,8 +134,8 @@ fn a_spans_wavefront_and_its_batches_answer_the_words_bits() {
                     Ok((deciding, decoded, joined))
                 })
                 .expect("the span serves")
-        })
-    else {
+        },
+    ) else {
         return;
     };
     assert_eq!(joined, 3, "one run of three wide passes over the span");

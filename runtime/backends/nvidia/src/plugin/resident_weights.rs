@@ -93,6 +93,37 @@ impl<'a, A: NvidiaArena> ResidentWeights<'a, A> {
         Ok(bytes)
     }
 
+    /// **A tensor group rank's piece of record `name`** ([`crate::stream::group::RankPiece::cut`]): only the runs the piece
+    /// holds are read, at their offsets inside the record; its rows and planes are the record's GGUF dimensions.
+    ///
+    /// # Errors
+    /// As [`Self::record_bytes`], or a record that is not whole rows, blocks or planes of the piece.
+    pub(crate) fn record_piece(
+        &self,
+        name: &str,
+        piece: &crate::stream::group::RankPiece,
+    ) -> R<Vec<u8>> {
+        let source = source_named(self.sources, name)
+            .ok_or_else(|| EngineError(format!("no resident tensor {name}")))?;
+        let at = self.placed(source)?;
+        let length = usize::try_from(source.destination_length)
+            .map_err(|_| EngineError(format!("{name}: a length past the address space")))?;
+        let d = &source.source_dimensions;
+        let dim = |i: usize| {
+            d.get(i)
+                .copied()
+                .map_or(Ok(1), usize::try_from)
+                .map_err(|_| EngineError(format!("{name}: a dimension past the address space")))
+        };
+        piece
+            .cut((length, dim(1)?, dim(2)?), &|offset, into| {
+                self.arena
+                    .read_at(at + offset as u64, into)
+                    .map_err(|refusal| EngineError(refusal.to_string()))
+            })
+            .map_err(|error| EngineError(format!("{name}: {}", error.0)))
+    }
+
     /// **The vector `name`'s values as `f32` bytes**: an `F32` record as it lies, a `BF16` record (encoding 1, a
     /// release's) widened exactly.
     ///

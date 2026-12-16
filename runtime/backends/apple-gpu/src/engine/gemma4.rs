@@ -567,13 +567,18 @@ impl Gemma4Program {
     }
 }
 
-/// **The most rows of one dispatch of Gemma 4's prompt walk** (2026-12-04, measured on the M5 Max,
-/// `evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`): a pass of 512 rows walks its attention in pieces of
-/// 256, one after another. One walk of 512 rows took 1,882 ms of device time over a 32K prompt where two of 256 took
-/// 1,250 (the full layers' keys and values read by twice the tiles at once), and pieces of 128 took 1,490. A piece is
-/// the attention a pass of its rows computes, each row walked to its own position, so no bit moves
+/// **The most rows of one dispatch of Gemma 4's prompt walk**: a pass of 512 rows walks its attention in one piece, within
+/// the device's bound for this kernel (`capability::PromptAttentionKernel::Gemma4Walk`). On 2026-12-04 one walk of 512
+/// rows took 1,882 ms of device time over a 32K prompt where two of 256 took 1,250
+/// (`evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`), and pieces of 256 were the rule. Under the score
+/// loop's unroll of two and the head layouts' row groups (`GEMMA4_PROMPT_TWO_ROW_GROUPS`) the walk of 512 is the faster on
+/// the M5 Max (2026-12-16, diagnostic, serial). The 31B's full layers: one piece of 512 against four of 128 (what the
+/// paged kernel's bound had cut them to) 60.9 against 68.0 ms at the 64K end. Pieces of 512 against 256 at each layout's
+/// row form: the 31B's sliding layers +15 to +16 %, the 12B's full layers +5 to +8 % and E2B's and E4B's sliding layers
+/// +10 to +14 %; E2B's and E4B's full layers are level (`evidence/TF-P02-104/apple-gemma4-prompt-by-kind-20261216.md`). A piece
+/// is the attention a pass of its rows computes, each row walked to its own position, so no bit moves
 /// (`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`).
-const GEMMA4_PROMPT_ATTENTION_ROWS: u32 = 256;
+const GEMMA4_PROMPT_ATTENTION_ROWS: u32 = 512;
 
 /// The Gemma 4 pass's role of the decode attention's partials.
 pub(crate) const PARTIALS_ROLE: usize = 13;
@@ -765,7 +770,9 @@ fn layer_attention(
     (verify, pieces): (bool, bool),
 ) -> AppleResult<(Vec<RunAttention>, usize)> {
     let row_bytes = query_heads as usize * width as usize * 4;
-    let bound = crate::capability::prompt_attention_bound();
+    let bound = crate::capability::prompt_attention_bound(
+        crate::capability::PromptAttentionKernel::Gemma4Walk,
+    );
     let mut out = Vec::with_capacity(spans.len());
     let mut partials_end = 0_usize;
     for (run, span) in spans.iter().enumerate() {

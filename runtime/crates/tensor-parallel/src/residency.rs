@@ -70,6 +70,13 @@ use std::ops::Range;
 /// Rows of one interleaved group (ADR-0016): the unit an interleaved plane's row runs are cut on.
 use tenta_execution_artifact::INTERLEAVE_ROWS as GROUP_ROWS;
 
+#[path = "residency_stream_group.rs"]
+mod stream_group;
+pub use stream_group::{
+    StreamAttentionPlace, StreamGroupShape, StreamGroupShare, stream_attention_places,
+    whole_expert_shares,
+};
+
 /// **What a card of a tensor-parallel pair holds for the exchange** beside its share of the model:
 /// two exchange buffers and a partial of a 256-row pass, the head's buffer of 64 whole logits rows (32 until TF-P02-101)
 /// of a vocabulary up to a quarter of a million, the handoff signals, with room to spare.

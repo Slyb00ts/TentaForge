@@ -496,14 +496,24 @@ pub(crate) const STREAM_NO_DISK_TIER: &str = "a qwen4-exp pool takes no key/valu
      (role 21): the stream engine runs no pass staged from the disk";
 
 /// **The entry of a precision plan the `Stream` engine does not take**: a key/value disk store (role 21),
-/// [`STREAM_NO_DISK_TIER`]; `None` for a plan it runs (a host store, role 19, among them).
+/// [`STREAM_NO_DISK_TIER`], and on a model `spread` over cards (a tensor group or a span by layers) a host store (role 19),
+/// [`STREAM_SPREAD_NO_HOST_STORE`]; `None` for a plan it runs (one card's host store among them).
 pub(crate) fn stream_plan_refusal(
     plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    spread: bool,
 ) -> Option<&'static str> {
-    crate::plugin::precision::kv_disk_store_of(plan)
-        .is_some()
-        .then_some(STREAM_NO_DISK_TIER)
+    if crate::plugin::precision::kv_disk_store_of(plan).is_some() {
+        return Some(STREAM_NO_DISK_TIER);
+    }
+    (spread && crate::plugin::precision::kv_host_store(plan).is_some())
+        .then_some(STREAM_SPREAD_NO_HOST_STORE)
 }
+
+/// **Why a `qwen4-exp` model spread over cards takes no host store** (role 19): its tensor group and its span by layers
+/// run outside the one byte budget (counted exceptions) and spill on no road, so a plan or a load that names one is refused
+/// by name, at the plan or at the spread word, whichever comes second.
+pub(crate) const STREAM_SPREAD_NO_HOST_STORE: &str = "a qwen4-exp model spread over cards (a tensor group or a span by \
+     layers) takes no key/value host store below its cards: its pools spill on no road";
 
 /// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_NO_PROJECTION_BUILD`] where its
 /// per-layer projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86,
@@ -2057,7 +2067,7 @@ fn stream_working_parts(
     if let Some(why) = query
         .beside
         .as_ref()
-        .and_then(|beside| stream_plan_refusal(&beside.plan))
+        .and_then(|beside| stream_plan_refusal(&beside.plan, false))
     {
         return Err(NvidiaRefusal::PlacementUnanswered(why));
     }
@@ -2147,7 +2157,7 @@ pub(crate) fn stream_stage_working_sets(
             "a span by layers runs only the qwen4-exp stream engine on this backend",
         ));
     }
-    if let Some(why) = stream_plan_refusal(plan) {
+    if let Some(why) = stream_plan_refusal(plan, true) {
         return Err(NvidiaRefusal::PlacementUnanswered(why));
     }
     let engine = engine_shape(shape)?;
@@ -4283,6 +4293,37 @@ mod tests {
                 super::super::runtime_overhead::runtime_overhead_bytes(Some((8, 6)))
             );
         }
+    }
+
+    /// **A spread `qwen4-exp` model takes no host store, one card does, and no road takes the disk tier**
+    /// ([`stream_plan_refusal`]): a plan naming a host store (role 19) is refused by [`STREAM_SPREAD_NO_HOST_STORE`] for a
+    /// tensor group or a span by layers and run on one card; a plan naming the disk tier (role 21) is refused by
+    /// [`STREAM_NO_DISK_TIER`] either way; a plan of neither is run.
+    ///
+    /// **Mutation.** Drop the spread test: the group's row answers no sentence and fails.
+    #[test]
+    fn a_spread_stream_refuses_a_host_store_by_name() {
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let store = [Role::request(
+            role::KV_HOST_STORE,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1 << 30, 0, 0, 0],
+        )];
+        let disk = [Role::request(
+            role::KV_DISK_STORE,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1 << 30, 0, 0, 0],
+        )];
+        assert_eq!(
+            stream_plan_refusal(&store, true),
+            Some(STREAM_SPREAD_NO_HOST_STORE)
+        );
+        assert_eq!(stream_plan_refusal(&store, false), None);
+        assert_eq!(stream_plan_refusal(&disk, true), Some(STREAM_NO_DISK_TIER));
+        assert_eq!(stream_plan_refusal(&disk, false), Some(STREAM_NO_DISK_TIER));
+        assert_eq!(stream_plan_refusal(&[], true), None);
     }
 
     /// **Every road Gemma 4's program does not take on this backend is refused by its sentence before anything moves**:

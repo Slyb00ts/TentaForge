@@ -1001,7 +1001,9 @@ pub(crate) fn encode_layer<'s>(
                 attention.tokens(),
                 attention.query_heads(),
                 attention.width(),
-                crate::capability::prompt_attention_bound(),
+                crate::capability::prompt_attention_bound(
+                    crate::capability::PromptAttentionKernel::Paged,
+                ),
             );
             let mut done = 0_u32;
             while done < attention.tokens() {

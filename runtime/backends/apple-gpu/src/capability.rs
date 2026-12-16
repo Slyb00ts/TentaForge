@@ -173,31 +173,65 @@ pub fn stream_read_rates() -> Option<(f64, f64)> {
     rates_of(OPENED_PROBE.load(Relaxed), OPENED_WORKING_SET.load(Relaxed))
 }
 
-/// **The bound on one dispatch of a prompt attention, by what the device answered at its open** (`(hand-mapped layout,
-/// ordered accumulation, the working set it recommends, query heads x 64-row groups x head width)`), as
-/// [`STREAM_READ_RATES`] is keyed: a dispatch past it is cut into pieces (`kv_stream::prompt_attention_pieces`), no row
-/// cuts none. **The figure is fitted, not derived** (`evidence/TF-P02-104/apple-prompt-attention-pieces-20261125.md`):
-/// on the M5 Max a 512-row pass's f16 attention at head width 256 ran 61 % slower for the 27B's 24 heads (192 groups)
-/// and not for the 4B's 16 (128 groups), and at width 128 the 11B's 256 groups ran whole fastest; 32,768 is where
-/// those three files fall on the right side. Its exact place between 128 and 192 groups at width 256 is not measured. It cuts every cache format's attention:
-/// the MXFP4's FP8 cache, measured not slower cut.
+/// **The prompt attention kernels a bound is stated for**: each is cut at its own row of [`PROMPT_ATTENTION_BOUNDS`],
+/// since a figure fitted on one kernel's walk says nothing of another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptAttentionKernel {
+    /// The paged prompt attention of the dense, hybrid and streamed passes (`attention_prefill_paged`).
+    Paged,
+    /// Gemma 4's own prompt walk (`gemma4_attention_prompt`).
+    Gemma4Walk,
+}
+
+/// **The bound on one dispatch of a prompt attention, by what the device answered at its open and by the kernel**
+/// (`(hand-mapped layout, ordered accumulation, the working set it recommends, kernel, query heads x 64-row groups x head
+/// width)`), as [`STREAM_READ_RATES`] is keyed: a dispatch past it is cut into pieces
+/// (`kv_stream::prompt_attention_pieces`), no row cuts none. **The figures are fitted, not derived.**
+///
+/// - [`PromptAttentionKernel::Paged`], 32,768 (`evidence/TF-P02-104/apple-prompt-attention-pieces-20261125.md`): on the
+///   M5 Max a 512-row pass's f16 attention at head width 256 ran 61 % slower for the 27B's 24 heads (192 groups) and not
+///   for the 4B's 16 (128 groups), and at width 128 the 11B's 256 groups ran whole fastest; 32,768 is where those three
+///   files fall on the right side. Its exact place between 128 and 192 groups at width 256 is not measured. It cuts every
+///   cache format's attention: the MXFP4's FP8 cache, measured not slower cut.
+/// - [`PromptAttentionKernel::Gemma4Walk`], 131,072: the 31B's full layers (32 heads of 512) walk a 512-row pass whole.
+///   Under the paged kernel's figure they walked pieces of 128 rows. On the M5 Max (2026-12-16, diagnostic, a 512-row
+///   pass of the full layer, two row groups, serial) one piece of 512 took 60.9 ms at the 64K end where four of 128 took
+///   68.0 (29.6 against 33.6 ms at the 32K end) (`evidence/TF-P02-104/apple-gemma4-prompt-by-kind-20261216.md`).
 #[cfg_attr(
     not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)
 )]
-const PROMPT_ATTENTION_BOUNDS: &[(bool, bool, u64, u32)] =
-    &[(true, false, 115_448_725_504, 32_768)];
+const PROMPT_ATTENTION_BOUNDS: &[(bool, bool, u64, PromptAttentionKernel, u32)] = &[
+    (
+        true,
+        false,
+        115_448_725_504,
+        PromptAttentionKernel::Paged,
+        32_768,
+    ),
+    (
+        true,
+        false,
+        115_448_725_504,
+        PromptAttentionKernel::Gemma4Walk,
+        131_072,
+    ),
+];
 
-/// **The bound the opened device states for one dispatch of a prompt attention** ([`PROMPT_ATTENTION_BOUNDS`]),
-/// `None` before a device is opened and for a device no row names (its dispatches are not cut).
+/// **The bound the opened device states for one dispatch of `kernel`'s prompt attention** ([`PROMPT_ATTENTION_BOUNDS`]),
+/// `None` before a device is opened and for a device or kernel no row names (its dispatches are not cut).
 #[cfg_attr(
     not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)
 )]
 #[must_use]
-pub(crate) fn prompt_attention_bound() -> Option<u32> {
+pub(crate) fn prompt_attention_bound(kernel: PromptAttentionKernel) -> Option<u32> {
     use std::sync::atomic::Ordering::Relaxed;
-    bound_of(OPENED_PROBE.load(Relaxed), OPENED_WORKING_SET.load(Relaxed))
+    bound_of(
+        OPENED_PROBE.load(Relaxed),
+        OPENED_WORKING_SET.load(Relaxed),
+        kernel,
+    )
 }
 
 /// The row of [`PROMPT_ATTENTION_BOUNDS`] the recorded answers name.
@@ -205,15 +239,17 @@ pub(crate) fn prompt_attention_bound() -> Option<u32> {
     not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)
 )]
-fn bound_of(probe: u8, working_set: u64) -> Option<u32> {
+fn bound_of(probe: u8, working_set: u64, kernel: PromptAttentionKernel) -> Option<u32> {
     if probe & 1 == 0 {
         return None;
     }
     let (hand_layout, ordered) = (probe & 2 != 0, probe & 4 != 0);
     PROMPT_ATTENTION_BOUNDS
         .iter()
-        .find(|row| row.0 == hand_layout && row.1 == ordered && row.2 == working_set)
-        .map(|row| row.3)
+        .find(|row| {
+            row.0 == hand_layout && row.1 == ordered && row.2 == working_set && row.3 == kernel
+        })
+        .map(|row| row.4)
 }
 
 /// The row of [`STREAM_READ_RATES`] the recorded answers name.
@@ -230,15 +266,20 @@ fn rates_of(probe: u8, working_set: u64) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod prompt_attention_bound_tests {
-    /// **A device's bound is found by what it answered at its open, and no device, another class or another memory
-    /// states one.** Mutation: answer the row for any opened device, any device of the class, or before one is opened.
+    use super::PromptAttentionKernel::{Gemma4Walk, Paged};
+
+    /// **A device's bound is found by what it answered at its open and by the kernel, and no device, another class or
+    /// another memory states one.** Mutation: answer the row for any opened device, any device of the class, before one
+    /// is opened, or one kernel's row for the other.
     #[test]
     fn only_the_measured_device_states_a_bound() {
-        assert_eq!(super::bound_of(0, 115_448_725_504), None);
-        assert_eq!(super::bound_of(1 | 2, 115_448_725_504), Some(32_768));
-        assert_eq!(super::bound_of(1 | 2 | 4, 115_448_725_504), None);
-        assert_eq!(super::bound_of(1, 115_448_725_504), None);
-        assert_eq!(super::bound_of(1 | 2, 34_359_738_368), None);
+        for (kernel, bound) in [(Paged, 32_768), (Gemma4Walk, 131_072)] {
+            assert_eq!(super::bound_of(0, 115_448_725_504, kernel), None);
+            assert_eq!(super::bound_of(1 | 2, 115_448_725_504, kernel), Some(bound));
+            assert_eq!(super::bound_of(1 | 2 | 4, 115_448_725_504, kernel), None);
+            assert_eq!(super::bound_of(1, 115_448_725_504, kernel), None);
+            assert_eq!(super::bound_of(1 | 2, 34_359_738_368, kernel), None);
+        }
     }
 }
 

@@ -1155,7 +1155,7 @@ pub(crate) fn execute_supertonic(
                 &donors,
                 &arguments.precision,
                 None,
-                // the speech default's operands go to the classes that take them (`precision::SPEECH_OPERAND_CLASSES`)
+                // the speech default's operands go to the classes that take them (`precision::SPEECH_OPERANDS`)
                 speech,
             ) {
                 Ok(served) => {

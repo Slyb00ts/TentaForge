@@ -38,6 +38,7 @@ pub(crate) mod chain;
 pub(crate) mod cut;
 pub(crate) mod dflash;
 mod graph;
+pub(crate) mod group;
 mod pool;
 mod serve;
 pub(crate) mod span;
@@ -115,6 +116,10 @@ pub(crate) struct StreamEngineShape {
     /// span by layers (group 23). Every count below (the pages, the pool's arenas, the weights) is the range's.
     pub(crate) stage_start: usize,
     pub(crate) stage_end: usize,
+    /// **The engine's place in a tensor group** (design A, `stream::group`): its whole experts and its sequence slice;
+    /// `None` on one card and on a span's stage. The heads above are the rank's own and `shared_width` its shared expert's
+    /// laid width.
+    pub(crate) group: Option<group::GroupPlace>,
 }
 
 impl StreamEngineShape {
@@ -235,6 +240,7 @@ impl StreamEngineShape {
             index_width: narrow(index_width)?,
             stage_start: 0,
             stage_end: engine.layers,
+            group: None,
         };
         shape.admit()?;
         Ok(shape)
@@ -341,6 +347,34 @@ impl StreamEngineShape {
             stage_end: layers.end,
             ..self
         })
+    }
+
+    /// **The shape of a group's rank**: the same model at `place`, its shared expert laid at `shared_laid` rows (the
+    /// heads are the rank's engine shape's, [`group::RankCut::engine_shape`]).
+    pub(crate) const fn in_group(self, place: group::GroupPlace, shared_laid: u32) -> Self {
+        Self {
+            group: Some(place),
+            shared_width: shared_laid,
+            ..self
+        }
+    }
+
+    /// **The experts this engine orders and their first**: every expert from zero on one card, a rank's own whole experts
+    /// in a group.
+    pub(crate) const fn own_experts(&self) -> (u32, u32) {
+        match self.group {
+            Some(place) => (place.own_experts, place.first_expert),
+            None => (self.experts, 0),
+        }
+    }
+
+    /// **Whether this engine runs the final mix and the head**: the last stage, and in a group rank zero alone.
+    pub(crate) const fn holds_head(&self) -> bool {
+        self.last_stage()
+            && match self.group {
+                Some(place) => place.rank == 0,
+                None => true,
+            }
     }
 
     /// The layers this engine runs.
@@ -1177,9 +1211,17 @@ struct Namer<'a> {
     card: &'a Arc<Card>,
     sources: &'a [ResidentMetadataSource],
     fill: &'a mut WeightFill,
+    /// **A group's rank's pieces** by tensor name (`stream::group`): a named tensor's destination is its piece's;
+    /// `None` on one card.
+    pieces: Option<&'a std::collections::HashMap<String, group::RankPiece>>,
 }
 
 impl Namer<'_> {
+    /// The piece of `name` this engine holds; `None` where it holds the tensor whole.
+    fn piece(&self, name: &str) -> Option<&group::RankPiece> {
+        self.pieces.and_then(|pieces| pieces.get(name))
+    }
+
     fn record(&self, name: &str, encodings: &[u32]) -> R<(u32, u32, u32)> {
         let record = source(self.sources, name)?;
         if !encodings.contains(&record.source_encoding) {
@@ -1195,12 +1237,21 @@ impl Namer<'_> {
         Ok(source(self.sources, name)?.source_encoding)
     }
 
-    /// A `Q8_0` matrix of `k` columns, its rows padded to whole tiles.
+    /// A `Q8_0` matrix of `k` columns, its rows padded to whole tiles (a rank's piece of it where it holds one: its
+    /// rows or columns, `k` and `n` the whole tensor's).
     fn q8(&mut self, name: &str, k: u32, n: u32) -> R<Q8> {
         let (kk, nn, outer) = self.record(name, &[Q8_0])?;
         if (kk, nn, outer) != (k, n, 1) || !k.is_multiple_of(256) {
             return Err(EngineError(format!(
                 "{name} is {nn} rows of {kk} ({outer} planes), not {n} rows of {k}"
+            )));
+        }
+        let (k, n) = self
+            .piece(name)
+            .map_or((k, n), |piece| (piece.columns(k), piece.rows(n)));
+        if !k.is_multiple_of(256) {
+            return Err(EngineError(format!(
+                "{name}: a rank's piece of {k} columns is no whole 256-element step"
             )));
         }
         let padded = n.next_multiple_of(16);
@@ -1232,6 +1283,7 @@ impl Namer<'_> {
                 "{name} is {nn} rows of {kk} ({outer} planes), not {n} rows of {k}"
             )));
         }
+        let n = self.piece(name).map_or(n, |piece| piece.rows(n));
         let padded = n.next_multiple_of(16);
         let w = held::packed_weight_of(self.card, padded as usize * k as usize * 2)?;
         w.fill(0).map_err(fail)?;
@@ -1264,6 +1316,9 @@ impl Namer<'_> {
                 u64::from(k) * u64::from(n) * u64::from(outer)
             )));
         }
+        let values = self
+            .piece(name)
+            .map_or(values, |piece| piece.values(values));
         let bytes = values as usize * 4;
         let buffer = held::packed_weight_of(self.card, bytes)?;
         self.fill
@@ -1293,7 +1348,9 @@ impl Namer<'_> {
         let (hidden, width, experts) = (shape.engine.hidden, shape.expert_width, shape.experts);
         let row = hidden as usize / 256 * 144;
         let chunk = width as usize * row;
-        let buffer = held::packed_weight_of(self.card, 2 * chunk * experts as usize)?;
+        // a rank's whole experts (`stream::group`): the planes it holds
+        let (held_experts, _) = shape.own_experts();
+        let buffer = held::packed_weight_of(self.card, 2 * chunk * held_experts as usize)?;
         match stacks {
             StreamGateUp::Merged(merged) => {
                 let dims = self.record(&merged.name, &[Q4_K])?;
@@ -1303,7 +1360,7 @@ impl Namer<'_> {
                 self.fill.name(
                     &merged.name,
                     &buffer,
-                    (0, 2 * chunk * experts as usize),
+                    (0, 2 * chunk * held_experts as usize),
                     (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
                 )?;
             }
@@ -1319,7 +1376,7 @@ impl Namer<'_> {
                     self.fill.name_strided(
                         name,
                         &buffer,
-                        (offset, chunk, 2 * chunk, experts as usize),
+                        (offset, chunk, 2 * chunk, held_experts as usize),
                         (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
                     )?;
                 }
@@ -1337,7 +1394,8 @@ impl Namer<'_> {
                 "{name} is {dims:?}, not {experts} experts of {hidden} rows of {width}"
             )));
         }
-        let bytes = hidden as usize * (width as usize / 256 * 144) * experts as usize;
+        let (held_experts, _) = shape.own_experts();
+        let bytes = hidden as usize * (width as usize / 256 * 144) * held_experts as usize;
         let buffer = held::packed_weight_of(self.card, bytes)?;
         self.fill.name(
             name,
@@ -1454,6 +1512,9 @@ pub struct NvidiaStreamEngine {
     /// one-memory card the copy is the CPU's, and the process faults).
     pub(crate) _packed_weights: Option<crate::driver::GrowableBuffer>,
     pub(crate) _small_steps: Option<crate::driver::GrowableBuffer>,
+    /// **A group's rank's exchange** (design A, `tp::stream_group`): each mixer's and each routed block's partial output
+    /// is all-reduced with the other ranks' before the residual's write; `None` on one card.
+    pub(crate) exchange: std::cell::RefCell<Option<Box<dyn crate::engine::Exchange>>>,
 }
 
 impl NvidiaStreamEngine {
@@ -1464,6 +1525,7 @@ impl NvidiaStreamEngine {
     /// # Errors
     /// A shape, a tensor or a state format this engine does not run (by name), or a driver refusal.
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut(
         card: &Arc<Card>,
         metadata: &ResidentMetadata,
@@ -1472,8 +1534,24 @@ impl NvidiaStreamEngine {
         state_format: recurrence::StateFormat,
         one_budget: bool,
         stage: Option<std::ops::Range<usize>>,
+        rank_cut: Option<&group::RankCut>,
     ) -> R<EngineCut<Self>> {
-        let shape = StreamEngineShape::of(engine, &metadata.shape)?;
+        // a group's rank (design A) runs its own heads, experts and shared rows, outside the one budget
+        let shape = match rank_cut {
+            Some(_) if one_budget => {
+                return Err(EngineError(
+                    "a tensor group's rank runs outside the one budget".into(),
+                ));
+            }
+            Some(_) if stage.is_some() => {
+                return Err(EngineError(
+                    "a tensor group's rank is no stage of a span".into(),
+                ));
+            }
+            Some(cut) => StreamEngineShape::of(&cut.engine_shape(engine), &metadata.shape)?
+                .in_group(cut.place, cut.share.shared_laid as u32),
+            None => StreamEngineShape::of(engine, &metadata.shape)?,
+        };
         // a span's stage (group 23) runs its range of the model's layers, under no one budget
         let shape = match stage {
             Some(layers) if one_budget => {
@@ -1552,14 +1630,19 @@ impl NvidiaStreamEngine {
             card,
             sources: &metadata.sources,
             fill: &mut fill,
+            pieces: rank_cut.map(|cut| &cut.pieces),
         };
         // the seats' pages and the verify shadows past them, one arena a part
         let pages = limits.pages() + limits.verify_lanes + cut::cut_pages(one_budget);
-        let channels = crate::engine::channels(&e);
-        let inner = e.value_heads * e.width;
+        // the whole model's figures a tensor is named by (a rank's piece of it is the namer's)
+        let channels = crate::engine::channels(engine);
+        let inner = engine.value_heads * engine.width;
         let coefficients = crate::engine::coefficient_rows(&e);
-        let qd = e.q_heads * e.head_dim;
-        let kv = e.kv_heads * e.head_dim;
+        let qd = engine.q_heads * engine.head_dim;
+        let kv = engine.kv_heads * engine.head_dim;
+        let whole_shared = rank_cut.map_or(shape.shared_width, |cut| {
+            cut.share.shared_rows.len() as u32 * cut.place.ranks
+        });
         let pool = pool_allocations(&shape, &limits);
         // under the one budget the key and value pools are reserved in extents whole granules in each, the indexer lanes
         // mapped whole (`pool::lane_arena`), and the pages' arenas for every page with nothing mapped
@@ -1646,11 +1729,11 @@ impl NvidiaStreamEngine {
                         beta_alpha: namer.bf16(
                             &merged(&t.beta_alpha)?.name,
                             hidden,
-                            2 * e.value_heads,
+                            2 * engine.value_heads,
                         )?,
                         conv: namer.vector(&t.conv.name, u64::from(e.taps * channels))?,
-                        a: namer.vector(&t.a.name, u64::from(e.value_heads))?,
-                        dt_bias: namer.vector(&t.dt_bias.name, u64::from(e.value_heads))?,
+                        a: namer.vector(&t.a.name, u64::from(engine.value_heads))?,
+                        dt_bias: namer.vector(&t.dt_bias.name, u64::from(engine.value_heads))?,
                         norm: namer.vector(&t.norm.name, u64::from(e.width))?,
                         out: namer.q8(&t.out.name, inner, hidden)?,
                         window: pool::page_arena(
@@ -1681,9 +1764,9 @@ impl NvidiaStreamEngine {
                 gate_up: namer.gate_up(&r.gate_up, &shape)?,
                 down: namer.down(&r.down.name, &shape)?,
                 shared: [
-                    namer.q8(&r.shared[0].name, hidden, shape.shared_width)?,
-                    namer.q8(&r.shared[1].name, hidden, shape.shared_width)?,
-                    namer.q8(&r.shared[2].name, shape.shared_width, hidden)?,
+                    namer.q8(&r.shared[0].name, hidden, whole_shared)?,
+                    namer.q8(&r.shared[1].name, hidden, whole_shared)?,
+                    namer.q8(&r.shared[2].name, whole_shared, hidden)?,
                 ],
             };
             layers.push(StreamLayer {
@@ -1726,7 +1809,7 @@ impl NvidiaStreamEngine {
             })
         };
         let m = &tensors.final_mix;
-        let (final_mix, head) = if shape.last_stage() {
+        let (final_mix, head) = if shape.holds_head() {
             (
                 Some(Residual {
                     norm: namer.vector(&m.norm.name, u64::from(stream_width))?,
@@ -1790,6 +1873,7 @@ impl NvidiaStreamEngine {
             card.stream_wait_gate().is_ok(),
         )?;
         let card = Arc::clone(card);
+        let group_rank = shape.group.is_some();
         Ok(EngineCut::new(fill, move |fill: &mut WeightFill| {
             let embedding = if shape.first_stage() {
                 fill.take_host("token_embd.weight")
@@ -1848,9 +1932,19 @@ impl NvidiaStreamEngine {
                 decode_grid: std::cell::Cell::new(0),
                 launched_grid: std::cell::Cell::new(0),
                 sampler,
-                graph_set: graph::decode_graph_set(graph::decode_graph_rows(&limits)),
-                graph_rows: graph::decode_graph_rows(&limits),
+                // (a group's rank records no graph: its exchange's words are written at each launch)
+                graph_set: graph::decode_graph_set(if group_rank {
+                    0
+                } else {
+                    graph::decode_graph_rows(&limits)
+                }),
+                graph_rows: if group_rank {
+                    0
+                } else {
+                    graph::decode_graph_rows(&limits)
+                },
                 verify_graphs: graph::verify_graph_set(),
+                exchange: std::cell::RefCell::new(None),
                 weights_held,
                 steps_held,
                 _class_accounts: class_accounts,

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: f16_gemm_f16_t128_gfx1201_v1.s
-// Description: gfx1201 F16 matrix product on half-precision WMMA over a row-major plane: each lane's eight values of a group are two byte permutes a dword pair into the activation tile's order.
+// Description: gfx1201 F16 matrix product at a 128-token tile, its operands staged through local memory: 128 rows by 128 tokens a workgroup, each wave 32 rows by 64 tokens, every column's WMMA chain the unblocked form's.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj f16_gemm_f16_t128_gfx1201_v1.s
 // =============================================================================
 
@@ -18,757 +18,532 @@
         v_lshrrev_b32 v2, 5, v0
         v_and_b32 v3, 15, v1
         v_lshrrev_b32 v4, 4, v1
+        // s15 the token block, s16 the row block, s17 its first row
         s_mov_b32 s14, ttmp9
         s_and_b32 s15, s14, s13
         s_lshr_b32 s16, s14, s12
         s_mul_i32 s17, s16, 128
-        s_lshl_b32 s19, s15, 7
-        // A shift of zero is row-major and anything else is a group stride with an offset
-        // inside it, exactly as for the other resident products.
+        // a row's place: a shift of zero is row-major, anything else a group stride with an offset inside it
         s_mul_i32 s18, s10, 512
         s_lshl_b32 s18, s18, s25
         s_lshl_b32 s26, 512, s25
         s_lshl_b32 s27, 1, s25
         s_add_i32 s27, s27, -1
+        // s20 a 16-token tile's activation bytes; s28 the slices of 64 values
         s_mul_i32 s20, s10, 8192
-        v_and_b32 v192, 7, v2
-        v_mul_u32_u24 v190, 16, v192
-        v_add_u32 v190, s17, v190
-        v_lshrrev_b32 v191, 3, v2
-        v_mul_u32_u24 v191, 128, v191
-        v_add_u32 v191, s19, v191
-        // this lane's half of every group: sixteen bytes a half
-        v_lshlrev_b32 v193, 4, v4
-        v_add_u32 v192, v190, v3
-        v_lshrrev_b32 v196, s25, v192
-        v_mul_lo_u32 v172, s18, v196
-        v_and_b32 v196, s27, v192
-        v_mul_u32_u24 v196, 512, v196
-        v_add_u32 v172, v196, v172
-        v_add_u32 v173, v193, v172
-        // The activation tile is stored lane-major: the sixteen bytes one lane reads for one
-        // matrix step sit at sixteen times the lane inside a five-hundred-and-twelve-byte
-        // tile, so one instruction fetches that whole tile rather than sixteen rows.
-        v_lshlrev_b32 v194, 4, v1
-        v_lshrrev_b32 v195, 4, v191
-        v_add_u32 v192, 0, v195
-        v_mul_lo_u32 v174, s20, v192
-        v_add_u32 v174, v194, v174
-        v_add_u32 v182, 0x1000, v174
-        v_add_u32 v192, 1, v195
-        v_mul_lo_u32 v175, s20, v192
-        v_add_u32 v175, v194, v175
-        v_add_u32 v183, 0x1000, v175
-        v_add_u32 v192, 2, v195
-        v_mul_lo_u32 v176, s20, v192
-        v_add_u32 v176, v194, v176
-        v_add_u32 v184, 0x1000, v176
-        v_add_u32 v192, 3, v195
-        v_mul_lo_u32 v177, s20, v192
-        v_add_u32 v177, v194, v177
-        v_add_u32 v185, 0x1000, v177
-        v_add_u32 v192, 4, v195
-        v_mul_lo_u32 v178, s20, v192
-        v_add_u32 v178, v194, v178
-        v_add_u32 v186, 0x1000, v178
-        v_add_u32 v192, 5, v195
-        v_mul_lo_u32 v179, s20, v192
-        v_add_u32 v179, v194, v179
-        v_add_u32 v187, 0x1000, v179
-        v_add_u32 v192, 6, v195
-        v_mul_lo_u32 v180, s20, v192
-        v_add_u32 v180, v194, v180
-        v_add_u32 v188, 0x1000, v180
-        v_add_u32 v192, 7, v195
-        v_mul_lo_u32 v181, s20, v192
-        v_add_u32 v181, v194, v181
-        v_add_u32 v189, 0x1000, v181
-        v_mov_b32 v108, 0
-        v_mov_b32 v109, 0
-        v_mov_b32 v110, 0
-        v_mov_b32 v111, 0
-        v_mov_b32 v112, 0
-        v_mov_b32 v113, 0
-        v_mov_b32 v114, 0
-        v_mov_b32 v115, 0
-        v_mov_b32 v116, 0
-        v_mov_b32 v117, 0
-        v_mov_b32 v118, 0
-        v_mov_b32 v119, 0
-        v_mov_b32 v120, 0
-        v_mov_b32 v121, 0
-        v_mov_b32 v122, 0
-        v_mov_b32 v123, 0
-        v_mov_b32 v124, 0
-        v_mov_b32 v125, 0
-        v_mov_b32 v126, 0
-        v_mov_b32 v127, 0
-        v_mov_b32 v128, 0
-        v_mov_b32 v129, 0
-        v_mov_b32 v130, 0
-        v_mov_b32 v131, 0
-        v_mov_b32 v132, 0
-        v_mov_b32 v133, 0
-        v_mov_b32 v134, 0
-        v_mov_b32 v135, 0
-        v_mov_b32 v136, 0
-        v_mov_b32 v137, 0
-        v_mov_b32 v138, 0
-        v_mov_b32 v139, 0
-        v_mov_b32 v140, 0
-        v_mov_b32 v141, 0
-        v_mov_b32 v142, 0
-        v_mov_b32 v143, 0
-        v_mov_b32 v144, 0
-        v_mov_b32 v145, 0
-        v_mov_b32 v146, 0
-        v_mov_b32 v147, 0
-        v_mov_b32 v148, 0
-        v_mov_b32 v149, 0
-        v_mov_b32 v150, 0
-        v_mov_b32 v151, 0
-        v_mov_b32 v152, 0
-        v_mov_b32 v153, 0
-        v_mov_b32 v154, 0
-        v_mov_b32 v155, 0
-        v_mov_b32 v156, 0
-        v_mov_b32 v157, 0
-        v_mov_b32 v158, 0
-        v_mov_b32 v159, 0
-        v_mov_b32 v160, 0
-        v_mov_b32 v161, 0
-        v_mov_b32 v162, 0
-        v_mov_b32 v163, 0
-        v_mov_b32 v164, 0
-        v_mov_b32 v165, 0
-        v_mov_b32 v166, 0
-        v_mov_b32 v167, 0
-        v_mov_b32 v168, 0
-        v_mov_b32 v169, 0
-        v_mov_b32 v170, 0
-        v_mov_b32 v171, 0
+        s_lshl_b32 s28, s10, 2
+        // the four weight chunks this thread stages: row t/8 + 32i, sixteen bytes (t%8) of the slice
+        v_lshrrev_b32 v226, 3, v0
+        v_and_b32 v227, 7, v0
+        v_lshlrev_b32 v227, 4, v227
+        v_add_u32 v228, 0, v226
+        v_mul_u32_u24 v216, 144, v228
+        v_add_u32 v216, v227, v216
+        v_add_u32 v228, s17, v228
+        v_lshrrev_b32 v229, s25, v228
+        v_mul_lo_u32 v208, s18, v229
+        v_and_b32 v228, s27, v228
+        v_mul_u32_u24 v228, 512, v228
+        v_add_u32 v208, v228, v208
+        v_add_u32 v208, v227, v208
+        v_add_u32 v228, 32, v226
+        v_mul_u32_u24 v217, 144, v228
+        v_add_u32 v217, v227, v217
+        v_add_u32 v228, s17, v228
+        v_lshrrev_b32 v229, s25, v228
+        v_mul_lo_u32 v209, s18, v229
+        v_and_b32 v228, s27, v228
+        v_mul_u32_u24 v228, 512, v228
+        v_add_u32 v209, v228, v209
+        v_add_u32 v209, v227, v209
+        v_add_u32 v228, 64, v226
+        v_mul_u32_u24 v218, 144, v228
+        v_add_u32 v218, v227, v218
+        v_add_u32 v228, s17, v228
+        v_lshrrev_b32 v229, s25, v228
+        v_mul_lo_u32 v210, s18, v229
+        v_and_b32 v228, s27, v228
+        v_mul_u32_u24 v228, 512, v228
+        v_add_u32 v210, v228, v210
+        v_add_u32 v210, v227, v210
+        v_add_u32 v228, 96, v226
+        v_mul_u32_u24 v219, 144, v228
+        v_add_u32 v219, v227, v219
+        v_add_u32 v228, s17, v228
+        v_lshrrev_b32 v229, s25, v228
+        v_mul_lo_u32 v211, s18, v229
+        v_and_b32 v228, s27, v228
+        v_mul_u32_u24 v228, 512, v228
+        v_add_u32 v211, v228, v211
+        v_add_u32 v211, v227, v211
+        // the four activation chunks: token tile t/128 + 2i of the block, sixteen bytes (t%128) of its run
+        v_and_b32 v226, 127, v0
+        v_lshlrev_b32 v226, 4, v226
+        v_lshrrev_b32 v227, 7, v0
+        s_lshl_b32 s29, s15, 3
+        v_add_u32 v228, 0, v227
+        v_lshlrev_b32 v220, 11, v228
+        v_add_u32 v220, v226, v220
+        v_add_u32 v220, 18432, v220
+        v_add_u32 v228, s29, v228
+        v_mul_lo_u32 v212, s20, v228
+        v_add_u32 v212, v226, v212
+        v_add_u32 v228, 2, v227
+        v_lshlrev_b32 v221, 11, v228
+        v_add_u32 v221, v226, v221
+        v_add_u32 v221, 18432, v221
+        v_add_u32 v228, s29, v228
+        v_mul_lo_u32 v213, s20, v228
+        v_add_u32 v213, v226, v213
+        v_add_u32 v228, 4, v227
+        v_lshlrev_b32 v222, 11, v228
+        v_add_u32 v222, v226, v222
+        v_add_u32 v222, 18432, v222
+        v_add_u32 v228, s29, v228
+        v_mul_lo_u32 v214, s20, v228
+        v_add_u32 v214, v226, v214
+        v_add_u32 v228, 6, v227
+        v_lshlrev_b32 v223, 11, v228
+        v_add_u32 v223, v226, v223
+        v_add_u32 v223, 18432, v223
+        v_add_u32 v228, s29, v228
+        v_mul_lo_u32 v215, s20, v228
+        v_add_u32 v215, v226, v215
+        // a wave's fragments: rows 32 (w % 4) + lane % 16 at its half's sixteen bytes; tokens 64 (w / 4)
+        v_and_b32 v226, 3, v2
+        v_lshlrev_b32 v226, 5, v226
+        v_add_u32 v226, v3, v226
+        v_mul_u32_u24 v224, 144, v226
+        v_lshlrev_b32 v227, 4, v4
+        v_add_u32 v224, v227, v224
+        v_lshrrev_b32 v226, 2, v2
+        v_lshlrev_b32 v225, 13, v226
+        v_lshlrev_b32 v227, 4, v1
+        v_add_u32 v225, v227, v225
+        v_add_u32 v225, 18432, v225
+        v_mov_b32 v8, 0
+        v_mov_b32 v9, 0
+        v_mov_b32 v10, 0
+        v_mov_b32 v11, 0
+        v_mov_b32 v12, 0
+        v_mov_b32 v13, 0
+        v_mov_b32 v14, 0
+        v_mov_b32 v15, 0
+        v_mov_b32 v16, 0
+        v_mov_b32 v17, 0
+        v_mov_b32 v18, 0
+        v_mov_b32 v19, 0
+        v_mov_b32 v20, 0
+        v_mov_b32 v21, 0
+        v_mov_b32 v22, 0
+        v_mov_b32 v23, 0
+        v_mov_b32 v24, 0
+        v_mov_b32 v25, 0
+        v_mov_b32 v26, 0
+        v_mov_b32 v27, 0
+        v_mov_b32 v28, 0
+        v_mov_b32 v29, 0
+        v_mov_b32 v30, 0
+        v_mov_b32 v31, 0
+        v_mov_b32 v32, 0
+        v_mov_b32 v33, 0
+        v_mov_b32 v34, 0
+        v_mov_b32 v35, 0
+        v_mov_b32 v36, 0
+        v_mov_b32 v37, 0
+        v_mov_b32 v38, 0
+        v_mov_b32 v39, 0
+        v_mov_b32 v40, 0
+        v_mov_b32 v41, 0
+        v_mov_b32 v42, 0
+        v_mov_b32 v43, 0
+        v_mov_b32 v44, 0
+        v_mov_b32 v45, 0
+        v_mov_b32 v46, 0
+        v_mov_b32 v47, 0
+        v_mov_b32 v48, 0
+        v_mov_b32 v49, 0
+        v_mov_b32 v50, 0
+        v_mov_b32 v51, 0
+        v_mov_b32 v52, 0
+        v_mov_b32 v53, 0
+        v_mov_b32 v54, 0
+        v_mov_b32 v55, 0
+        v_mov_b32 v56, 0
+        v_mov_b32 v57, 0
+        v_mov_b32 v58, 0
+        v_mov_b32 v59, 0
+        v_mov_b32 v60, 0
+        v_mov_b32 v61, 0
+        v_mov_b32 v62, 0
+        v_mov_b32 v63, 0
+        v_mov_b32 v64, 0
+        v_mov_b32 v65, 0
+        v_mov_b32 v66, 0
+        v_mov_b32 v67, 0
+        v_mov_b32 v68, 0
+        v_mov_b32 v69, 0
+        v_mov_b32 v70, 0
+        v_mov_b32 v71, 0
+        // the first slice's chunks into registers
         s_mov_b32 s21, 0
-.Lsuperblock:
-        // two half blocks of eight groups
-        global_load_dwordx4 v[8:11], v173, s[6:7] offset:0
-        global_load_dwordx4 v[12:15], v173, s[6:7] offset:32
-        global_load_dwordx4 v[16:19], v173, s[6:7] offset:64
-        global_load_dwordx4 v[20:23], v173, s[6:7] offset:96
-        global_load_dwordx4 v[24:27], v173, s[6:7] offset:128
-        global_load_dwordx4 v[28:31], v173, s[6:7] offset:160
-        global_load_dwordx4 v[32:35], v173, s[6:7] offset:192
-        global_load_dwordx4 v[36:39], v173, s[6:7] offset:224
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v174, s[8:9] offset:0
-        global_load_dwordx4 v[48:51], v175, s[8:9] offset:0
-        global_load_dwordx4 v[52:55], v176, s[8:9] offset:0
-        global_load_dwordx4 v[56:59], v177, s[8:9] offset:0
-        global_load_dwordx4 v[60:63], v178, s[8:9] offset:0
-        global_load_dwordx4 v[64:67], v179, s[8:9] offset:0
-        global_load_dwordx4 v[68:71], v180, s[8:9] offset:0
-        global_load_dwordx4 v[72:75], v181, s[8:9] offset:0
-        global_load_dwordx4 v[76:79], v174, s[8:9] offset:512
-        global_load_dwordx4 v[80:83], v175, s[8:9] offset:512
-        global_load_dwordx4 v[84:87], v176, s[8:9] offset:512
-        global_load_dwordx4 v[88:91], v177, s[8:9] offset:512
-        global_load_dwordx4 v[92:95], v178, s[8:9] offset:512
-        global_load_dwordx4 v[96:99], v179, s[8:9] offset:512
-        global_load_dwordx4 v[100:103], v180, s[8:9] offset:512
-        global_load_dwordx4 v[104:107], v181, s[8:9] offset:512
+        s_lshr_b32 s24, s21, 2
+        s_mul_i32 s24, s24, s26
+        s_and_b32 s29, s21, 3
+        s_lshl_b32 s29, s29, 7
+        s_add_u32 s24, s24, s29
+        s_add_u32 s40, s6, s24
+        s_addc_u32 s41, s7, 0
+        s_lshl_b32 s24, s21, 11
+        s_add_u32 s42, s8, s24
+        s_addc_u32 s43, s9, 0
+        global_load_dwordx4 v[176:179], v208, s[40:41]
+        global_load_dwordx4 v[180:183], v209, s[40:41]
+        global_load_dwordx4 v[184:187], v210, s[40:41]
+        global_load_dwordx4 v[188:191], v211, s[40:41]
+        global_load_dwordx4 v[192:195], v212, s[42:43]
+        global_load_dwordx4 v[196:199], v213, s[42:43]
+        global_load_dwordx4 v[200:203], v214, s[42:43]
+        global_load_dwordx4 v[204:207], v215, s[42:43]
+.Lslice:
+        // every wave has read the slice before: its chunks go into local memory
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v9, v8, 0x05040100
-        v_perm_b32 v41, v9, v8, 0x07060302
-        v_perm_b32 v42, v11, v10, 0x05040100
-        v_perm_b32 v43, v11, v10, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v13, v12, 0x05040100
-        v_perm_b32 v41, v13, v12, 0x07060302
-        v_perm_b32 v42, v15, v14, 0x05040100
-        v_perm_b32 v43, v15, v14, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v174, s[8:9] offset:1024
-        global_load_dwordx4 v[48:51], v175, s[8:9] offset:1024
-        global_load_dwordx4 v[52:55], v176, s[8:9] offset:1024
-        global_load_dwordx4 v[56:59], v177, s[8:9] offset:1024
-        global_load_dwordx4 v[60:63], v178, s[8:9] offset:1024
-        global_load_dwordx4 v[64:67], v179, s[8:9] offset:1024
-        global_load_dwordx4 v[68:71], v180, s[8:9] offset:1024
-        global_load_dwordx4 v[72:75], v181, s[8:9] offset:1024
-        global_load_dwordx4 v[76:79], v174, s[8:9] offset:1536
-        global_load_dwordx4 v[80:83], v175, s[8:9] offset:1536
-        global_load_dwordx4 v[84:87], v176, s[8:9] offset:1536
-        global_load_dwordx4 v[88:91], v177, s[8:9] offset:1536
-        global_load_dwordx4 v[92:95], v178, s[8:9] offset:1536
-        global_load_dwordx4 v[96:99], v179, s[8:9] offset:1536
-        global_load_dwordx4 v[100:103], v180, s[8:9] offset:1536
-        global_load_dwordx4 v[104:107], v181, s[8:9] offset:1536
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v17, v16, 0x05040100
-        v_perm_b32 v41, v17, v16, 0x07060302
-        v_perm_b32 v42, v19, v18, 0x05040100
-        v_perm_b32 v43, v19, v18, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v21, v20, 0x05040100
-        v_perm_b32 v41, v21, v20, 0x07060302
-        v_perm_b32 v42, v23, v22, 0x05040100
-        v_perm_b32 v43, v23, v22, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v174, s[8:9] offset:2048
-        global_load_dwordx4 v[48:51], v175, s[8:9] offset:2048
-        global_load_dwordx4 v[52:55], v176, s[8:9] offset:2048
-        global_load_dwordx4 v[56:59], v177, s[8:9] offset:2048
-        global_load_dwordx4 v[60:63], v178, s[8:9] offset:2048
-        global_load_dwordx4 v[64:67], v179, s[8:9] offset:2048
-        global_load_dwordx4 v[68:71], v180, s[8:9] offset:2048
-        global_load_dwordx4 v[72:75], v181, s[8:9] offset:2048
-        global_load_dwordx4 v[76:79], v174, s[8:9] offset:2560
-        global_load_dwordx4 v[80:83], v175, s[8:9] offset:2560
-        global_load_dwordx4 v[84:87], v176, s[8:9] offset:2560
-        global_load_dwordx4 v[88:91], v177, s[8:9] offset:2560
-        global_load_dwordx4 v[92:95], v178, s[8:9] offset:2560
-        global_load_dwordx4 v[96:99], v179, s[8:9] offset:2560
-        global_load_dwordx4 v[100:103], v180, s[8:9] offset:2560
-        global_load_dwordx4 v[104:107], v181, s[8:9] offset:2560
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v25, v24, 0x05040100
-        v_perm_b32 v41, v25, v24, 0x07060302
-        v_perm_b32 v42, v27, v26, 0x05040100
-        v_perm_b32 v43, v27, v26, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v29, v28, 0x05040100
-        v_perm_b32 v41, v29, v28, 0x07060302
-        v_perm_b32 v42, v31, v30, 0x05040100
-        v_perm_b32 v43, v31, v30, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v174, s[8:9] offset:3072
-        global_load_dwordx4 v[48:51], v175, s[8:9] offset:3072
-        global_load_dwordx4 v[52:55], v176, s[8:9] offset:3072
-        global_load_dwordx4 v[56:59], v177, s[8:9] offset:3072
-        global_load_dwordx4 v[60:63], v178, s[8:9] offset:3072
-        global_load_dwordx4 v[64:67], v179, s[8:9] offset:3072
-        global_load_dwordx4 v[68:71], v180, s[8:9] offset:3072
-        global_load_dwordx4 v[72:75], v181, s[8:9] offset:3072
-        global_load_dwordx4 v[76:79], v174, s[8:9] offset:3584
-        global_load_dwordx4 v[80:83], v175, s[8:9] offset:3584
-        global_load_dwordx4 v[84:87], v176, s[8:9] offset:3584
-        global_load_dwordx4 v[88:91], v177, s[8:9] offset:3584
-        global_load_dwordx4 v[92:95], v178, s[8:9] offset:3584
-        global_load_dwordx4 v[96:99], v179, s[8:9] offset:3584
-        global_load_dwordx4 v[100:103], v180, s[8:9] offset:3584
-        global_load_dwordx4 v[104:107], v181, s[8:9] offset:3584
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v33, v32, 0x05040100
-        v_perm_b32 v41, v33, v32, 0x07060302
-        v_perm_b32 v42, v35, v34, 0x05040100
-        v_perm_b32 v43, v35, v34, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v37, v36, 0x05040100
-        v_perm_b32 v41, v37, v36, 0x07060302
-        v_perm_b32 v42, v39, v38, 0x05040100
-        v_perm_b32 v43, v39, v38, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        global_load_dwordx4 v[8:11], v173, s[6:7] offset:256
-        global_load_dwordx4 v[12:15], v173, s[6:7] offset:288
-        global_load_dwordx4 v[16:19], v173, s[6:7] offset:320
-        global_load_dwordx4 v[20:23], v173, s[6:7] offset:352
-        global_load_dwordx4 v[24:27], v173, s[6:7] offset:384
-        global_load_dwordx4 v[28:31], v173, s[6:7] offset:416
-        global_load_dwordx4 v[32:35], v173, s[6:7] offset:448
-        global_load_dwordx4 v[36:39], v173, s[6:7] offset:480
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v182, s[8:9] offset:0
-        global_load_dwordx4 v[48:51], v183, s[8:9] offset:0
-        global_load_dwordx4 v[52:55], v184, s[8:9] offset:0
-        global_load_dwordx4 v[56:59], v185, s[8:9] offset:0
-        global_load_dwordx4 v[60:63], v186, s[8:9] offset:0
-        global_load_dwordx4 v[64:67], v187, s[8:9] offset:0
-        global_load_dwordx4 v[68:71], v188, s[8:9] offset:0
-        global_load_dwordx4 v[72:75], v189, s[8:9] offset:0
-        global_load_dwordx4 v[76:79], v182, s[8:9] offset:512
-        global_load_dwordx4 v[80:83], v183, s[8:9] offset:512
-        global_load_dwordx4 v[84:87], v184, s[8:9] offset:512
-        global_load_dwordx4 v[88:91], v185, s[8:9] offset:512
-        global_load_dwordx4 v[92:95], v186, s[8:9] offset:512
-        global_load_dwordx4 v[96:99], v187, s[8:9] offset:512
-        global_load_dwordx4 v[100:103], v188, s[8:9] offset:512
-        global_load_dwordx4 v[104:107], v189, s[8:9] offset:512
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v9, v8, 0x05040100
-        v_perm_b32 v41, v9, v8, 0x07060302
-        v_perm_b32 v42, v11, v10, 0x05040100
-        v_perm_b32 v43, v11, v10, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v13, v12, 0x05040100
-        v_perm_b32 v41, v13, v12, 0x07060302
-        v_perm_b32 v42, v15, v14, 0x05040100
-        v_perm_b32 v43, v15, v14, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v182, s[8:9] offset:1024
-        global_load_dwordx4 v[48:51], v183, s[8:9] offset:1024
-        global_load_dwordx4 v[52:55], v184, s[8:9] offset:1024
-        global_load_dwordx4 v[56:59], v185, s[8:9] offset:1024
-        global_load_dwordx4 v[60:63], v186, s[8:9] offset:1024
-        global_load_dwordx4 v[64:67], v187, s[8:9] offset:1024
-        global_load_dwordx4 v[68:71], v188, s[8:9] offset:1024
-        global_load_dwordx4 v[72:75], v189, s[8:9] offset:1024
-        global_load_dwordx4 v[76:79], v182, s[8:9] offset:1536
-        global_load_dwordx4 v[80:83], v183, s[8:9] offset:1536
-        global_load_dwordx4 v[84:87], v184, s[8:9] offset:1536
-        global_load_dwordx4 v[88:91], v185, s[8:9] offset:1536
-        global_load_dwordx4 v[92:95], v186, s[8:9] offset:1536
-        global_load_dwordx4 v[96:99], v187, s[8:9] offset:1536
-        global_load_dwordx4 v[100:103], v188, s[8:9] offset:1536
-        global_load_dwordx4 v[104:107], v189, s[8:9] offset:1536
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v17, v16, 0x05040100
-        v_perm_b32 v41, v17, v16, 0x07060302
-        v_perm_b32 v42, v19, v18, 0x05040100
-        v_perm_b32 v43, v19, v18, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v21, v20, 0x05040100
-        v_perm_b32 v41, v21, v20, 0x07060302
-        v_perm_b32 v42, v23, v22, 0x05040100
-        v_perm_b32 v43, v23, v22, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v182, s[8:9] offset:2048
-        global_load_dwordx4 v[48:51], v183, s[8:9] offset:2048
-        global_load_dwordx4 v[52:55], v184, s[8:9] offset:2048
-        global_load_dwordx4 v[56:59], v185, s[8:9] offset:2048
-        global_load_dwordx4 v[60:63], v186, s[8:9] offset:2048
-        global_load_dwordx4 v[64:67], v187, s[8:9] offset:2048
-        global_load_dwordx4 v[68:71], v188, s[8:9] offset:2048
-        global_load_dwordx4 v[72:75], v189, s[8:9] offset:2048
-        global_load_dwordx4 v[76:79], v182, s[8:9] offset:2560
-        global_load_dwordx4 v[80:83], v183, s[8:9] offset:2560
-        global_load_dwordx4 v[84:87], v184, s[8:9] offset:2560
-        global_load_dwordx4 v[88:91], v185, s[8:9] offset:2560
-        global_load_dwordx4 v[92:95], v186, s[8:9] offset:2560
-        global_load_dwordx4 v[96:99], v187, s[8:9] offset:2560
-        global_load_dwordx4 v[100:103], v188, s[8:9] offset:2560
-        global_load_dwordx4 v[104:107], v189, s[8:9] offset:2560
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v25, v24, 0x05040100
-        v_perm_b32 v41, v25, v24, 0x07060302
-        v_perm_b32 v42, v27, v26, 0x05040100
-        v_perm_b32 v43, v27, v26, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v29, v28, 0x05040100
-        v_perm_b32 v41, v29, v28, 0x07060302
-        v_perm_b32 v42, v31, v30, 0x05040100
-        v_perm_b32 v43, v31, v30, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v182, s[8:9] offset:3072
-        global_load_dwordx4 v[48:51], v183, s[8:9] offset:3072
-        global_load_dwordx4 v[52:55], v184, s[8:9] offset:3072
-        global_load_dwordx4 v[56:59], v185, s[8:9] offset:3072
-        global_load_dwordx4 v[60:63], v186, s[8:9] offset:3072
-        global_load_dwordx4 v[64:67], v187, s[8:9] offset:3072
-        global_load_dwordx4 v[68:71], v188, s[8:9] offset:3072
-        global_load_dwordx4 v[72:75], v189, s[8:9] offset:3072
-        global_load_dwordx4 v[76:79], v182, s[8:9] offset:3584
-        global_load_dwordx4 v[80:83], v183, s[8:9] offset:3584
-        global_load_dwordx4 v[84:87], v184, s[8:9] offset:3584
-        global_load_dwordx4 v[88:91], v185, s[8:9] offset:3584
-        global_load_dwordx4 v[92:95], v186, s[8:9] offset:3584
-        global_load_dwordx4 v[96:99], v187, s[8:9] offset:3584
-        global_load_dwordx4 v[100:103], v188, s[8:9] offset:3584
-        global_load_dwordx4 v[104:107], v189, s[8:9] offset:3584
-        s_wait_loadcnt 0x0
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v33, v32, 0x05040100
-        v_perm_b32 v41, v33, v32, 0x07060302
-        v_perm_b32 v42, v35, v34, 0x05040100
-        v_perm_b32 v43, v35, v34, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[44:47], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[48:51], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[52:55], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[56:59], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[60:63], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[64:67], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[68:71], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[72:75], v[164:171]
-        // the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)
-        v_perm_b32 v40, v37, v36, 0x05040100
-        v_perm_b32 v41, v37, v36, 0x07060302
-        v_perm_b32 v42, v39, v38, 0x05040100
-        v_perm_b32 v43, v39, v38, 0x07060302
-        v_wmma_f32_16x16x16_f16 v[108:115], v[40:43], v[76:79], v[108:115]
-        v_wmma_f32_16x16x16_f16 v[116:123], v[40:43], v[80:83], v[116:123]
-        v_wmma_f32_16x16x16_f16 v[124:131], v[40:43], v[84:87], v[124:131]
-        v_wmma_f32_16x16x16_f16 v[132:139], v[40:43], v[88:91], v[132:139]
-        v_wmma_f32_16x16x16_f16 v[140:147], v[40:43], v[92:95], v[140:147]
-        v_wmma_f32_16x16x16_f16 v[148:155], v[40:43], v[96:99], v[148:155]
-        v_wmma_f32_16x16x16_f16 v[156:163], v[40:43], v[100:103], v[156:163]
-        v_wmma_f32_16x16x16_f16 v[164:171], v[40:43], v[104:107], v[164:171]
-        v_add_u32 v172, s26, v172
-        v_add_u32 v173, s26, v173
-        v_add_u32 v174, 8192, v174
-        v_add_u32 v182, 8192, v182
-        v_add_u32 v175, 8192, v175
-        v_add_u32 v183, 8192, v183
-        v_add_u32 v176, 8192, v176
-        v_add_u32 v184, 8192, v184
-        v_add_u32 v177, 8192, v177
-        v_add_u32 v185, 8192, v185
-        v_add_u32 v178, 8192, v178
-        v_add_u32 v186, 8192, v186
-        v_add_u32 v179, 8192, v179
-        v_add_u32 v187, 8192, v187
-        v_add_u32 v180, 8192, v180
-        v_add_u32 v188, 8192, v188
-        v_add_u32 v181, 8192, v181
-        v_add_u32 v189, 8192, v189
+        s_barrier_signal -1
+        s_barrier_wait -1
+        ds_store_b128 v216, v[176:179]
+        ds_store_b128 v217, v[180:183]
+        ds_store_b128 v218, v[184:187]
+        ds_store_b128 v219, v[188:191]
+        ds_store_b128 v220, v[192:195]
+        ds_store_b128 v221, v[196:199]
+        ds_store_b128 v222, v[200:203]
+        ds_store_b128 v223, v[204:207]
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        // the next slice's chunks load while this one computes
         s_add_u32 s21, s21, 1
-        s_cmp_lt_u32 s21, s10
-        s_cbranch_scc1 .Lsuperblock
-        // a copy narrowed from BF16 at 2^k gives its 2^-k back, exactly as the BF16 form does; zero none
+        s_cmp_lt_u32 s21, s28
+        s_cbranch_scc0 .Lstaged
+        s_lshr_b32 s24, s21, 2
+        s_mul_i32 s24, s24, s26
+        s_and_b32 s29, s21, 3
+        s_lshl_b32 s29, s29, 7
+        s_add_u32 s24, s24, s29
+        s_add_u32 s40, s6, s24
+        s_addc_u32 s41, s7, 0
+        s_lshl_b32 s24, s21, 11
+        s_add_u32 s42, s8, s24
+        s_addc_u32 s43, s9, 0
+        global_load_dwordx4 v[176:179], v208, s[40:41]
+        global_load_dwordx4 v[180:183], v209, s[40:41]
+        global_load_dwordx4 v[184:187], v210, s[40:41]
+        global_load_dwordx4 v[188:191], v211, s[40:41]
+        global_load_dwordx4 v[192:195], v212, s[42:43]
+        global_load_dwordx4 v[196:199], v213, s[42:43]
+        global_load_dwordx4 v[200:203], v214, s[42:43]
+        global_load_dwordx4 v[204:207], v215, s[42:43]
+.Lstaged:
+        ds_load_b128 v[72:75], v224 offset:0
+        ds_load_b128 v[76:79], v224 offset:32
+        ds_load_b128 v[80:83], v224 offset:64
+        ds_load_b128 v[84:87], v224 offset:96
+        ds_load_b128 v[88:91], v224 offset:2304
+        ds_load_b128 v[92:95], v224 offset:2336
+        ds_load_b128 v[96:99], v224 offset:2368
+        ds_load_b128 v[100:103], v224 offset:2400
+        ds_load_b128 v[104:107], v225 offset:0
+        ds_load_b128 v[108:111], v225 offset:512
+        ds_load_b128 v[112:115], v225 offset:1024
+        ds_load_b128 v[116:119], v225 offset:1536
+        ds_load_b128 v[120:123], v225 offset:2048
+        ds_load_b128 v[124:127], v225 offset:2560
+        ds_load_b128 v[128:131], v225 offset:3072
+        ds_load_b128 v[132:135], v225 offset:3584
+        ds_load_b128 v[136:139], v225 offset:4096
+        ds_load_b128 v[140:143], v225 offset:4608
+        ds_load_b128 v[144:147], v225 offset:5120
+        ds_load_b128 v[148:151], v225 offset:5632
+        ds_load_b128 v[152:155], v225 offset:6144
+        ds_load_b128 v[156:159], v225 offset:6656
+        ds_load_b128 v[160:163], v225 offset:7168
+        ds_load_b128 v[164:167], v225 offset:7680
+        s_wait_dscnt 0x0
+        // a 16-value step: each row fragment in the tile's order (0, 2), (1, 3), (4, 6), (5, 7), then eight WMMAs
+        v_perm_b32 v168, v73, v72, 0x05040100
+        v_perm_b32 v169, v73, v72, 0x07060302
+        v_perm_b32 v170, v75, v74, 0x05040100
+        v_perm_b32 v171, v75, v74, 0x07060302
+        v_perm_b32 v172, v89, v88, 0x05040100
+        v_perm_b32 v173, v89, v88, 0x07060302
+        v_perm_b32 v174, v91, v90, 0x05040100
+        v_perm_b32 v175, v91, v90, 0x07060302
+        v_wmma_f32_16x16x16_f16 v[8:15], v[168:171], v[104:107], v[8:15]
+        v_wmma_f32_16x16x16_f16 v[16:23], v[168:171], v[120:123], v[16:23]
+        v_wmma_f32_16x16x16_f16 v[24:31], v[168:171], v[136:139], v[24:31]
+        v_wmma_f32_16x16x16_f16 v[32:39], v[168:171], v[152:155], v[32:39]
+        v_wmma_f32_16x16x16_f16 v[40:47], v[172:175], v[104:107], v[40:47]
+        v_wmma_f32_16x16x16_f16 v[48:55], v[172:175], v[120:123], v[48:55]
+        v_wmma_f32_16x16x16_f16 v[56:63], v[172:175], v[136:139], v[56:63]
+        v_wmma_f32_16x16x16_f16 v[64:71], v[172:175], v[152:155], v[64:71]
+        // a 16-value step: each row fragment in the tile's order (0, 2), (1, 3), (4, 6), (5, 7), then eight WMMAs
+        v_perm_b32 v168, v77, v76, 0x05040100
+        v_perm_b32 v169, v77, v76, 0x07060302
+        v_perm_b32 v170, v79, v78, 0x05040100
+        v_perm_b32 v171, v79, v78, 0x07060302
+        v_perm_b32 v172, v93, v92, 0x05040100
+        v_perm_b32 v173, v93, v92, 0x07060302
+        v_perm_b32 v174, v95, v94, 0x05040100
+        v_perm_b32 v175, v95, v94, 0x07060302
+        v_wmma_f32_16x16x16_f16 v[8:15], v[168:171], v[108:111], v[8:15]
+        v_wmma_f32_16x16x16_f16 v[16:23], v[168:171], v[124:127], v[16:23]
+        v_wmma_f32_16x16x16_f16 v[24:31], v[168:171], v[140:143], v[24:31]
+        v_wmma_f32_16x16x16_f16 v[32:39], v[168:171], v[156:159], v[32:39]
+        v_wmma_f32_16x16x16_f16 v[40:47], v[172:175], v[108:111], v[40:47]
+        v_wmma_f32_16x16x16_f16 v[48:55], v[172:175], v[124:127], v[48:55]
+        v_wmma_f32_16x16x16_f16 v[56:63], v[172:175], v[140:143], v[56:63]
+        v_wmma_f32_16x16x16_f16 v[64:71], v[172:175], v[156:159], v[64:71]
+        // a 16-value step: each row fragment in the tile's order (0, 2), (1, 3), (4, 6), (5, 7), then eight WMMAs
+        v_perm_b32 v168, v81, v80, 0x05040100
+        v_perm_b32 v169, v81, v80, 0x07060302
+        v_perm_b32 v170, v83, v82, 0x05040100
+        v_perm_b32 v171, v83, v82, 0x07060302
+        v_perm_b32 v172, v97, v96, 0x05040100
+        v_perm_b32 v173, v97, v96, 0x07060302
+        v_perm_b32 v174, v99, v98, 0x05040100
+        v_perm_b32 v175, v99, v98, 0x07060302
+        v_wmma_f32_16x16x16_f16 v[8:15], v[168:171], v[112:115], v[8:15]
+        v_wmma_f32_16x16x16_f16 v[16:23], v[168:171], v[128:131], v[16:23]
+        v_wmma_f32_16x16x16_f16 v[24:31], v[168:171], v[144:147], v[24:31]
+        v_wmma_f32_16x16x16_f16 v[32:39], v[168:171], v[160:163], v[32:39]
+        v_wmma_f32_16x16x16_f16 v[40:47], v[172:175], v[112:115], v[40:47]
+        v_wmma_f32_16x16x16_f16 v[48:55], v[172:175], v[128:131], v[48:55]
+        v_wmma_f32_16x16x16_f16 v[56:63], v[172:175], v[144:147], v[56:63]
+        v_wmma_f32_16x16x16_f16 v[64:71], v[172:175], v[160:163], v[64:71]
+        // a 16-value step: each row fragment in the tile's order (0, 2), (1, 3), (4, 6), (5, 7), then eight WMMAs
+        v_perm_b32 v168, v85, v84, 0x05040100
+        v_perm_b32 v169, v85, v84, 0x07060302
+        v_perm_b32 v170, v87, v86, 0x05040100
+        v_perm_b32 v171, v87, v86, 0x07060302
+        v_perm_b32 v172, v101, v100, 0x05040100
+        v_perm_b32 v173, v101, v100, 0x07060302
+        v_perm_b32 v174, v103, v102, 0x05040100
+        v_perm_b32 v175, v103, v102, 0x07060302
+        v_wmma_f32_16x16x16_f16 v[8:15], v[168:171], v[116:119], v[8:15]
+        v_wmma_f32_16x16x16_f16 v[16:23], v[168:171], v[132:135], v[16:23]
+        v_wmma_f32_16x16x16_f16 v[24:31], v[168:171], v[148:151], v[24:31]
+        v_wmma_f32_16x16x16_f16 v[32:39], v[168:171], v[164:167], v[32:39]
+        v_wmma_f32_16x16x16_f16 v[40:47], v[172:175], v[116:119], v[40:47]
+        v_wmma_f32_16x16x16_f16 v[48:55], v[172:175], v[132:135], v[48:55]
+        v_wmma_f32_16x16x16_f16 v[56:63], v[172:175], v[148:151], v[56:63]
+        v_wmma_f32_16x16x16_f16 v[64:71], v[172:175], v[164:167], v[64:71]
+        s_cmp_lt_u32 s21, s28
+        s_cbranch_scc1 .Lslice
+        // a copy narrowed from BF16 at 2^k gives its 2^-k back; zero none
         s_cmp_eq_u32 s22, 0
         s_cbranch_scc1 .Lunscaled
         s_sub_u32 s23, 0x7f000000, s22
-        v_mul_f32 v108, s23, v108
-        v_mul_f32 v109, s23, v109
-        v_mul_f32 v110, s23, v110
-        v_mul_f32 v111, s23, v111
-        v_mul_f32 v112, s23, v112
-        v_mul_f32 v113, s23, v113
-        v_mul_f32 v114, s23, v114
-        v_mul_f32 v115, s23, v115
-        v_mul_f32 v116, s23, v116
-        v_mul_f32 v117, s23, v117
-        v_mul_f32 v118, s23, v118
-        v_mul_f32 v119, s23, v119
-        v_mul_f32 v120, s23, v120
-        v_mul_f32 v121, s23, v121
-        v_mul_f32 v122, s23, v122
-        v_mul_f32 v123, s23, v123
-        v_mul_f32 v124, s23, v124
-        v_mul_f32 v125, s23, v125
-        v_mul_f32 v126, s23, v126
-        v_mul_f32 v127, s23, v127
-        v_mul_f32 v128, s23, v128
-        v_mul_f32 v129, s23, v129
-        v_mul_f32 v130, s23, v130
-        v_mul_f32 v131, s23, v131
-        v_mul_f32 v132, s23, v132
-        v_mul_f32 v133, s23, v133
-        v_mul_f32 v134, s23, v134
-        v_mul_f32 v135, s23, v135
-        v_mul_f32 v136, s23, v136
-        v_mul_f32 v137, s23, v137
-        v_mul_f32 v138, s23, v138
-        v_mul_f32 v139, s23, v139
-        v_mul_f32 v140, s23, v140
-        v_mul_f32 v141, s23, v141
-        v_mul_f32 v142, s23, v142
-        v_mul_f32 v143, s23, v143
-        v_mul_f32 v144, s23, v144
-        v_mul_f32 v145, s23, v145
-        v_mul_f32 v146, s23, v146
-        v_mul_f32 v147, s23, v147
-        v_mul_f32 v148, s23, v148
-        v_mul_f32 v149, s23, v149
-        v_mul_f32 v150, s23, v150
-        v_mul_f32 v151, s23, v151
-        v_mul_f32 v152, s23, v152
-        v_mul_f32 v153, s23, v153
-        v_mul_f32 v154, s23, v154
-        v_mul_f32 v155, s23, v155
-        v_mul_f32 v156, s23, v156
-        v_mul_f32 v157, s23, v157
-        v_mul_f32 v158, s23, v158
-        v_mul_f32 v159, s23, v159
-        v_mul_f32 v160, s23, v160
-        v_mul_f32 v161, s23, v161
-        v_mul_f32 v162, s23, v162
-        v_mul_f32 v163, s23, v163
-        v_mul_f32 v164, s23, v164
-        v_mul_f32 v165, s23, v165
-        v_mul_f32 v166, s23, v166
-        v_mul_f32 v167, s23, v167
-        v_mul_f32 v168, s23, v168
-        v_mul_f32 v169, s23, v169
-        v_mul_f32 v170, s23, v170
-        v_mul_f32 v171, s23, v171
+        v_mul_f32 v8, s23, v8
+        v_mul_f32 v9, s23, v9
+        v_mul_f32 v10, s23, v10
+        v_mul_f32 v11, s23, v11
+        v_mul_f32 v12, s23, v12
+        v_mul_f32 v13, s23, v13
+        v_mul_f32 v14, s23, v14
+        v_mul_f32 v15, s23, v15
+        v_mul_f32 v16, s23, v16
+        v_mul_f32 v17, s23, v17
+        v_mul_f32 v18, s23, v18
+        v_mul_f32 v19, s23, v19
+        v_mul_f32 v20, s23, v20
+        v_mul_f32 v21, s23, v21
+        v_mul_f32 v22, s23, v22
+        v_mul_f32 v23, s23, v23
+        v_mul_f32 v24, s23, v24
+        v_mul_f32 v25, s23, v25
+        v_mul_f32 v26, s23, v26
+        v_mul_f32 v27, s23, v27
+        v_mul_f32 v28, s23, v28
+        v_mul_f32 v29, s23, v29
+        v_mul_f32 v30, s23, v30
+        v_mul_f32 v31, s23, v31
+        v_mul_f32 v32, s23, v32
+        v_mul_f32 v33, s23, v33
+        v_mul_f32 v34, s23, v34
+        v_mul_f32 v35, s23, v35
+        v_mul_f32 v36, s23, v36
+        v_mul_f32 v37, s23, v37
+        v_mul_f32 v38, s23, v38
+        v_mul_f32 v39, s23, v39
+        v_mul_f32 v40, s23, v40
+        v_mul_f32 v41, s23, v41
+        v_mul_f32 v42, s23, v42
+        v_mul_f32 v43, s23, v43
+        v_mul_f32 v44, s23, v44
+        v_mul_f32 v45, s23, v45
+        v_mul_f32 v46, s23, v46
+        v_mul_f32 v47, s23, v47
+        v_mul_f32 v48, s23, v48
+        v_mul_f32 v49, s23, v49
+        v_mul_f32 v50, s23, v50
+        v_mul_f32 v51, s23, v51
+        v_mul_f32 v52, s23, v52
+        v_mul_f32 v53, s23, v53
+        v_mul_f32 v54, s23, v54
+        v_mul_f32 v55, s23, v55
+        v_mul_f32 v56, s23, v56
+        v_mul_f32 v57, s23, v57
+        v_mul_f32 v58, s23, v58
+        v_mul_f32 v59, s23, v59
+        v_mul_f32 v60, s23, v60
+        v_mul_f32 v61, s23, v61
+        v_mul_f32 v62, s23, v62
+        v_mul_f32 v63, s23, v63
+        v_mul_f32 v64, s23, v64
+        v_mul_f32 v65, s23, v65
+        v_mul_f32 v66, s23, v66
+        v_mul_f32 v67, s23, v67
+        v_mul_f32 v68, s23, v68
+        v_mul_f32 v69, s23, v69
+        v_mul_f32 v70, s23, v70
+        v_mul_f32 v71, s23, v71
 .Lunscaled:
-        // the result, token major
-        v_lshlrev_b32 v194, 3, v4
-        v_add_u32 v192, v191, v3
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[108:111], s[4:5]
-        global_store_dwordx4 v192, v[112:115], s[4:5] offset:16
+        // the result, token major: tile (i, j)'s rows 32 (w % 4) + 16 i + 8 (lane / 16), token 64 (w / 4) + 16 j + lane % 16
+        v_and_b32 v226, 3, v2
+        v_lshlrev_b32 v226, 5, v226
+        v_add_u32 v226, s17, v226
+        v_lshlrev_b32 v227, 3, v4
+        v_add_u32 v226, v227, v226
+        s_lshl_b32 s19, s15, 7
+        v_lshrrev_b32 v227, 2, v2
+        v_lshlrev_b32 v227, 6, v227
+        v_add_u32 v227, s19, v227
+        v_add_u32 v227, v3, v227
+        v_add_u32 v228, 0, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[8:11], s[4:5]
+        global_store_dwordx4 v229, v[12:15], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror0
-        v_add_u32 v193, v191, v3
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror00
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[108:111], s[34:35]
-        global_store_dwordx4 v192, v[112:115], s[34:35] offset:16
+        global_store_dwordx4 v229, v[8:11], s[34:35]
+        global_store_dwordx4 v229, v[12:15], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror0:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 16, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[116:119], s[4:5]
-        global_store_dwordx4 v192, v[120:123], s[4:5] offset:16
+.Lnomirror00:
+        v_add_u32 v228, 16, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[16:19], s[4:5]
+        global_store_dwordx4 v229, v[20:23], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror1
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 16, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror01
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[116:119], s[34:35]
-        global_store_dwordx4 v192, v[120:123], s[34:35] offset:16
+        global_store_dwordx4 v229, v[16:19], s[34:35]
+        global_store_dwordx4 v229, v[20:23], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror1:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 32, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[124:127], s[4:5]
-        global_store_dwordx4 v192, v[128:131], s[4:5] offset:16
+.Lnomirror01:
+        v_add_u32 v228, 32, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[24:27], s[4:5]
+        global_store_dwordx4 v229, v[28:31], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror2
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 32, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror02
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[124:127], s[34:35]
-        global_store_dwordx4 v192, v[128:131], s[34:35] offset:16
+        global_store_dwordx4 v229, v[24:27], s[34:35]
+        global_store_dwordx4 v229, v[28:31], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror2:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 48, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[132:135], s[4:5]
-        global_store_dwordx4 v192, v[136:139], s[4:5] offset:16
+.Lnomirror02:
+        v_add_u32 v228, 48, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[32:35], s[4:5]
+        global_store_dwordx4 v229, v[36:39], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror3
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 48, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror03
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[132:135], s[34:35]
-        global_store_dwordx4 v192, v[136:139], s[34:35] offset:16
+        global_store_dwordx4 v229, v[32:35], s[34:35]
+        global_store_dwordx4 v229, v[36:39], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror3:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 64, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[140:143], s[4:5]
-        global_store_dwordx4 v192, v[144:147], s[4:5] offset:16
+.Lnomirror03:
+        v_add_u32 v228, 0, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_add_u32 v229, 16, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[40:43], s[4:5]
+        global_store_dwordx4 v229, v[44:47], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror4
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 64, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror10
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[140:143], s[34:35]
-        global_store_dwordx4 v192, v[144:147], s[34:35] offset:16
+        global_store_dwordx4 v229, v[40:43], s[34:35]
+        global_store_dwordx4 v229, v[44:47], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror4:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 80, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[148:151], s[4:5]
-        global_store_dwordx4 v192, v[152:155], s[4:5] offset:16
+.Lnomirror10:
+        v_add_u32 v228, 16, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_add_u32 v229, 16, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[48:51], s[4:5]
+        global_store_dwordx4 v229, v[52:55], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror5
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 80, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror11
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[148:151], s[34:35]
-        global_store_dwordx4 v192, v[152:155], s[34:35] offset:16
+        global_store_dwordx4 v229, v[48:51], s[34:35]
+        global_store_dwordx4 v229, v[52:55], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror5:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 96, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[156:159], s[4:5]
-        global_store_dwordx4 v192, v[160:163], s[4:5] offset:16
+.Lnomirror11:
+        v_add_u32 v228, 32, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_add_u32 v229, 16, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[56:59], s[4:5]
+        global_store_dwordx4 v229, v[60:63], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror6
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 96, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror12
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[156:159], s[34:35]
-        global_store_dwordx4 v192, v[160:163], s[34:35] offset:16
+        global_store_dwordx4 v229, v[56:59], s[34:35]
+        global_store_dwordx4 v229, v[60:63], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror6:
-        v_add_u32 v192, v191, v3
-        v_add_u32 v192, 112, v192
-        v_mul_lo_u32 v192, s11, v192
-        v_add_u32 v193, v190, v194
-        v_add_u32 v192, v193, v192
-        v_lshlrev_b32 v192, 2, v192
-        global_store_dwordx4 v192, v[164:167], s[4:5]
-        global_store_dwordx4 v192, v[168:171], s[4:5] offset:16
+.Lnomirror12:
+        v_add_u32 v228, 48, v227
+        v_mul_lo_u32 v229, s11, v228
+        v_add_u32 v229, v226, v229
+        v_add_u32 v229, 16, v229
+        v_lshlrev_b32 v229, 2, v229
+        global_store_dwordx4 v229, v[64:67], s[4:5]
+        global_store_dwordx4 v229, v[68:71], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
-        s_cbranch_scc1 .Lnomirror7
-        v_add_u32 v193, v191, v3
-        v_add_u32 v193, 112, v193
-        v_cmp_gt_u32 vcc_lo, s33, v193
+        s_cbranch_scc1 .Lnomirror13
+        v_cmp_gt_u32 vcc_lo, s33, v228
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v192, v[164:167], s[34:35]
-        global_store_dwordx4 v192, v[168:171], s[34:35] offset:16
+        global_store_dwordx4 v229, v[64:67], s[34:35]
+        global_store_dwordx4 v229, v[68:71], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
-.Lnomirror7:
+.Lnomirror13:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_endpgm
