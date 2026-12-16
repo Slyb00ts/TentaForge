@@ -2180,7 +2180,7 @@ mod tests {
     }
 
     /// **An extent is whole granules counting the whole blocks that fit in it** ([`pool_extent`]): the f16 32 KiB blocks
-    /// keep today's 8 MiB and 256 blocks; Bielik's E4M3 blocks (16,896 bytes) count 372 in 6 MiB, the 27B's (16,640) 378,
+    /// keep today's 8 MiB and 256 blocks; Bielik's and the 27B's E4M3 blocks (16,384 bytes of codes) 256 in 4 MiB,
     /// three key heads of 128 (12,288) 341 in 4 MiB, a block past a granule `TRIM_BLOCKS`. For those sizes and two odd ones,
     /// over pools that end on and off an extent: the device's count is the rule's; a reservation holds every extent the
     /// manager can back and the scratch block; the last block of `limit(n)` ends inside `n` extents' bytes, for every `n`;
@@ -2199,12 +2199,12 @@ mod tests {
         );
         assert_eq!(
             pool_extent(e4m3(8, 128), GRANULE),
-            (6 << 20, 372),
+            (4 << 20, 256),
             "Bielik's E4M3"
         );
         assert_eq!(
             pool_extent(e4m3(4, 256), GRANULE),
-            (6 << 20, 378),
+            (4 << 20, 256),
             "the 27B's E4M3"
         );
         assert_eq!(

@@ -6785,6 +6785,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::F32SampledPick
         | Program::F32SpeculativePick
         | Program::ChainIds
+        | Program::F32MaskWords
         | Program::PrefillHalf
         | Program::SiluHalf
         | Program::HeadNormRotary
@@ -6805,6 +6806,10 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionFlashGemma4DflashFullSeats
         | Program::AttentionFlashGemma4DflashRankSlidingSeats
         | Program::AttentionFlashGemma4DflashRankFullSeats
+        | Program::AttentionFlashGemma4Dflash12bSlidingSeats
+        | Program::AttentionFlashGemma4Dflash12bFullSeats
+        | Program::AttentionFlashGemma4Dflash12bRankSlidingSeats
+        | Program::AttentionFlashGemma4Dflash12bRankFullSeats
         | Program::AttentionFlashDspineSeatsH8
         | Program::AttentionFlashQwen4DflashSlidingSeats
         | Program::AttentionFlashQwen4DflashRankSlidingSeats

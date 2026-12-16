@@ -61,7 +61,7 @@ use super::{
     KvAppendBatchedKernelIr, KvAppendFp8H128KernelIr, KvAppendFp8H128Keys1KernelIr,
     KvAppendFp8H128Keys2KernelIr, KvAppendFp8H128Keys3KernelIr, KvAppendFp8H128Keys4KernelIr,
     KvAppendFp8R256KernelIr, KvAppendFp8R512KernelIr, KvAppendFp8R1024KernelIr, KvAppendKernelIr,
-    KvPackInt4KernelIr, KvPackNvfp4KernelIr, L2RowKernelIr, MlxAffineKernelIr,
+    KvPackInt4KernelIr, KvPackNvfp4KernelIr, L2RowKernelIr, MaskWordsKernelIr, MlxAffineKernelIr,
     MlxAffineQ4W4a8T256KernelIr, MoeCombineKernelIr, MoeGatherHalfKernelIr, MoeGroupE256KernelIr,
     MoeGroupKernelIr, MoeRouteE256SharedKernelIr, MoeRouteKernelIr, MoeRoutePartialsE256KernelIr,
     MxActivationFp8KernelIr, MxActivationFp8MaximumKernelIr, MxQuantizeHalfKernelIr,
@@ -116,7 +116,11 @@ use super::{
     attention_flash_fp8_program, attention_flash_gemma4_dflash_full_seats_program,
     attention_flash_gemma4_dflash_rank_full_seats_program,
     attention_flash_gemma4_dflash_rank_sliding_seats_program,
-    attention_flash_gemma4_dflash_sliding_seats_program, attention_flash_h4_program,
+    attention_flash_gemma4_dflash_sliding_seats_program,
+    attention_flash_gemma4_dflash12b_full_seats_program,
+    attention_flash_gemma4_dflash12b_rank_full_seats_program,
+    attention_flash_gemma4_dflash12b_rank_sliding_seats_program,
+    attention_flash_gemma4_dflash12b_sliding_seats_program, attention_flash_h4_program,
     attention_flash_h8_program, attention_flash_h12_program, attention_flash_h16_program,
     attention_flash_h64x32_bidirectional_program, attention_flash_h128_program,
     attention_flash_h128x32_h8_program, attention_flash_h128x32_h16_program,
@@ -162,34 +166,34 @@ use super::{
     kv_append_fp8_h128_keys3_program, kv_append_fp8_h128_keys4_program, kv_append_fp8_h128_program,
     kv_append_fp8_r256_program, kv_append_fp8_r512_program, kv_append_fp8_r1024_program,
     kv_append_program, kv_pack_int4_program, kv_pack_nvfp4_program, l2_row_program,
-    mlx_affine_gather_program, mlx_affine_q2_gemm_f16_program, mlx_affine_q2_gemm_f16_t1_program,
-    mlx_affine_q2_gemm_f16_t16_program, mlx_affine_q2_gemm_f16_t32_program,
-    mlx_affine_q3_gemm_f16_program, mlx_affine_q3_gemm_f16_t1_program,
-    mlx_affine_q3_gemm_f16_t16_program, mlx_affine_q3_gemm_f16_t32_program,
-    mlx_affine_q4_gemm_f16_program, mlx_affine_q4_gemm_f16_t1_program,
-    mlx_affine_q4_gemm_f16_t1c_program, mlx_affine_q4_gemm_f16_t16_program,
-    mlx_affine_q4_gemm_f16_t32_program, mlx_affine_q4_w4a8_t256_program,
-    mlx_affine_q5_gemm_f16_program, mlx_affine_q5_gemm_f16_t1_program,
-    mlx_affine_q5_gemm_f16_t16_program, mlx_affine_q5_gemm_f16_t32_program,
-    mlx_affine_q6_gemm_f16_program, mlx_affine_q6_gemm_f16_t1_program,
-    mlx_affine_q6_gemm_f16_t16_program, mlx_affine_q6_gemm_f16_t32_program,
-    mlx_affine_q8_gemm_f16_program, mlx_affine_q8_gemm_f16_t1_program,
-    mlx_affine_q8_gemm_f16_t1c_program, mlx_affine_q8_gemm_f16_t16_program,
-    mlx_affine_q8_gemm_f16_t32_program, moe_combine_program, moe_gather_half_program,
-    moe_group_e256_program, moe_group_program, moe_route_e256_shared_program,
-    moe_route_partials_e256_program, moe_route_program, mx_activation_fp8_maximum_program,
-    mx_activation_fp8_program, mx_quantize_half_program, mxfp4_fp8_cost_probe_program,
-    mxfp4_gemm_f16_program, mxfp4_gemm_f16_t1_program, mxfp4_gemm_f16_t16_glu_program,
-    mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program, mxfp4_gemm_f16_t48_program,
-    mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
-    mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
-    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nucleus_sampling_program,
-    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
-    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, prefill_half_mx_program,
-    prefill_half_program, prefill_quantize_program, proof_program, q4_0_gemm_f16_program,
-    q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program,
-    q4_0_gemm_f16_t128_program, q4_0_w4a8_t256_program, q4_decode_program,
-    q4_gemm_f16_experts_glu_t1_program, q4_gemm_f16_experts_program,
+    mask_words_program, mlx_affine_gather_program, mlx_affine_q2_gemm_f16_program,
+    mlx_affine_q2_gemm_f16_t1_program, mlx_affine_q2_gemm_f16_t16_program,
+    mlx_affine_q2_gemm_f16_t32_program, mlx_affine_q3_gemm_f16_program,
+    mlx_affine_q3_gemm_f16_t1_program, mlx_affine_q3_gemm_f16_t16_program,
+    mlx_affine_q3_gemm_f16_t32_program, mlx_affine_q4_gemm_f16_program,
+    mlx_affine_q4_gemm_f16_t1_program, mlx_affine_q4_gemm_f16_t1c_program,
+    mlx_affine_q4_gemm_f16_t16_program, mlx_affine_q4_gemm_f16_t32_program,
+    mlx_affine_q4_w4a8_t256_program, mlx_affine_q5_gemm_f16_program,
+    mlx_affine_q5_gemm_f16_t1_program, mlx_affine_q5_gemm_f16_t16_program,
+    mlx_affine_q5_gemm_f16_t32_program, mlx_affine_q6_gemm_f16_program,
+    mlx_affine_q6_gemm_f16_t1_program, mlx_affine_q6_gemm_f16_t16_program,
+    mlx_affine_q6_gemm_f16_t32_program, mlx_affine_q8_gemm_f16_program,
+    mlx_affine_q8_gemm_f16_t1_program, mlx_affine_q8_gemm_f16_t1c_program,
+    mlx_affine_q8_gemm_f16_t16_program, mlx_affine_q8_gemm_f16_t32_program, moe_combine_program,
+    moe_gather_half_program, moe_group_e256_program, moe_group_program,
+    moe_route_e256_shared_program, moe_route_partials_e256_program, moe_route_program,
+    mx_activation_fp8_maximum_program, mx_activation_fp8_program, mx_quantize_half_program,
+    mxfp4_fp8_cost_probe_program, mxfp4_gemm_f16_program, mxfp4_gemm_f16_t1_program,
+    mxfp4_gemm_f16_t16_glu_program, mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program,
+    mxfp4_gemm_f16_t48_program, mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program,
+    mxfp4_gemm_f16_t256_glu_program, mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program,
+    mxfp4_w4a8_r64_t16_program, mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program,
+    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
+    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
+    prefill_half_mx_program, prefill_half_program, prefill_quantize_program, proof_program,
+    q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program,
+    q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program, q4_0_w4a8_t256_program,
+    q4_decode_program, q4_gemm_f16_experts_glu_t1_program, q4_gemm_f16_experts_program,
     q4_gemm_f16_experts_t1_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
     q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
     q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
@@ -1280,6 +1284,35 @@ pub(super) fn build_attention_flash_gemma4_dflash_rank_full_seats(
         attention_flash_gemma4_dflash_rank_full_seats_spec(),
     )
 }
+pub(super) fn build_attention_flash_gemma4_dflash12b_sliding_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(
+        emitter,
+        attention_flash_gemma4_dflash12b_sliding_seats_spec(),
+    )
+}
+pub(super) fn build_attention_flash_gemma4_dflash12b_full_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_gemma4_dflash12b_full_seats_spec())
+}
+pub(super) fn build_attention_flash_gemma4_dflash12b_rank_sliding_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(
+        emitter,
+        attention_flash_gemma4_dflash12b_rank_sliding_seats_spec(),
+    )
+}
+pub(super) fn build_attention_flash_gemma4_dflash12b_rank_full_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(
+        emitter,
+        attention_flash_gemma4_dflash12b_rank_full_seats_spec(),
+    )
+}
 
 pub(super) fn build_attention_flash_dspine_seats_h8(
     emitter: Emitter,
@@ -1366,6 +1399,10 @@ pub(super) fn build_copy_flat(emitter: Emitter) -> Result<NativeModule, EmitterE
 
 pub(super) fn build_chain_ids(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, chain_ids_spec())
+}
+
+pub(super) fn build_mask_words(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, mask_words_spec())
 }
 
 pub(super) fn build_copy_list(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -5234,6 +5271,54 @@ fn attention_flash_gemma4_dflash_rank_full_seats_spec() -> ModuleSpec {
         program: attention_flash_gemma4_dflash_rank_full_seats_program().to_vec(),
     }
 }
+/// Gemma 4 12B's DFlash drafter: its sliding block attention, causal within 2,047 positions behind the query, the 31B drafter's program at
+/// thirty-two heads of 128 over eight key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash12b_sliding_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash12b-sliding-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash12b_sliding_seats_program().to_vec(),
+    }
+}
+/// Gemma 4 12B's DFlash drafter: its full block attention, no mask, the 31B drafter's program at
+/// thirty-two heads of 128 over eight key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash12b_full_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash12b-full-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash12b_full_seats_program().to_vec(),
+    }
+}
+/// A pair rank's share of Gemma 4 12B's DFlash drafter: its sliding block attention, causal within 2,047 positions behind the query, the 31B drafter's program at
+/// sixteen heads of 128 over four key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash12b_rank_sliding_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash12b-rank-sliding-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash12b_rank_sliding_seats_program().to_vec(),
+    }
+}
+/// A pair rank's share of Gemma 4 12B's DFlash drafter: its full block attention, no mask, the 31B drafter's program at
+/// sixteen heads of 128 over four key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash12b_rank_full_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash12b-rank-full-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash12b_rank_full_seats_program().to_vec(),
+    }
+}
 
 /// Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft: the DSpine seats
 /// program's body at sixteen heads over two key heads, the same register file and seat records.
@@ -5480,6 +5565,17 @@ fn l2_row_spec() -> ModuleSpec {
 
 /// **A chained greedy step's prologue** (ABI 44 group 41): its highest vector register is `v7`,
 /// granule zero.
+fn mask_words_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-f32-mask-words-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MaskWordsKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0000,
+        source_bytes: MaskWordsKernelIr::V1.canonical_bytes(),
+        program: mask_words_program().to_vec(),
+    }
+}
+
 fn chain_ids_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-chain-ids-v1",
@@ -7840,6 +7936,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-rotary-imrope-v1" => Ok(rotary_imrope_spec()),
         "gfx1201-copy-flat-v1" => Ok(copy_flat_spec()),
         "gfx1201-chain-ids-v1" => Ok(chain_ids_spec()),
+        "gfx1201-f32-mask-words-v1" => Ok(mask_words_spec()),
         "gfx1201-copy-list-v1" => Ok(copy_list_spec()),
         "gfx1201-graph-conv-pointwise-v1" => Ok(graph_conv_pointwise_spec()),
         "gfx1201-graph-conv-pointwise-narrow-v1" => Ok(graph_conv_pointwise_narrow_spec()),
@@ -8073,6 +8170,18 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-attention-flash-gemma4-dflash-rank-full-seats-v1" => {
             Ok(attention_flash_gemma4_dflash_rank_full_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash12b-sliding-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash12b_sliding_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash12b-full-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash12b_full_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash12b-rank-sliding-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash12b_rank_sliding_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash12b-rank-full-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash12b_rank_full_seats_spec())
         }
         "gfx1201-dspine-row-scale-v1" => Ok(dspine_row_scale_spec()),
         "gfx1201-dspine-message-v1" => Ok(dspine_message_spec()),

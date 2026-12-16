@@ -2584,6 +2584,9 @@ mod tests {
 
         struct Whole(Vec<u8>);
         impl WeightSource for Whole {
+            fn scalar(&mut self, _name: &str) -> R<Option<f32>> {
+                Ok(None)
+            }
             fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
                 Err(EngineError(format!("{name}: none")))
             }
@@ -3149,6 +3152,9 @@ mod tests {
         // a tensor read whole at another length is refused before it is written
         struct Short;
         impl WeightSource for Short {
+            fn scalar(&mut self, _name: &str) -> R<Option<f32>> {
+                Ok(None)
+            }
             fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
                 Err(EngineError(format!("{name}: none")))
             }
@@ -3172,6 +3178,80 @@ mod tests {
             .expect("named");
         assert!(fill.fill_from(&mut Short).is_err());
         assert_eq!(fill.destinations["m"][0].placed, (0, 0), "nothing written");
+    }
+
+    /// **A `BF16` tile-major matrix short of a tile fills a destination of its padded rows, run by run and whole**
+    /// (the Stream engine's 260-row `hc_ffn_down_inject`, 272 rows on the card): 20 rows placed as their first 16 and
+    /// their last 4 read back as the 32 rows' repack of the 20 and 12 zero rows, and so does the tensor pulled whole;
+    /// a destination named at the 20 rows' bytes refuses the padded last run and the padded whole.
+    ///
+    /// **Mutation.** Name the destination at `n * k * 2` (the Stream engine's `bf16` before the review of e840da6df):
+    /// the last run and the whole pull are refused.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_bf16_tile_matrix_short_of_a_tile_fills_its_padded_destination() {
+        let card = crate::driver::Driver::load().unwrap().open(0).unwrap();
+        let k = 256_u32;
+        let form = WeightForm::Bf16Tiles { k };
+        let row = k as usize * 2;
+        let tensor = rows(row, 20);
+        let mut padded = tensor.clone();
+        padded.resize(32 * row, 0);
+        let whole = bf16_gemm::bf16_tile_major_repack(&padded, 32, k as usize);
+        let buffer = crate::engine::held::weight_of(&card, padded.len()).expect("a weight");
+        let mut fill = WeightFill::default();
+        fill.name("m", &buffer, (0, padded.len()), (form, Pull::Bf16))
+            .expect("named");
+        fill.place("m", 0, &tensor[..16 * row]).expect("a tile");
+        fill.place("m", 16 * row as u64, &tensor[16 * row..])
+            .expect("the last rows, padded");
+        fill.finish().expect("whole");
+        let mut back = vec![0_u8; padded.len()];
+        buffer.read(&mut back).expect("read back");
+        assert_eq!(back, whole);
+        let short = crate::engine::held::weight_of(&card, tensor.len()).expect("a weight");
+        let mut fill = WeightFill::default();
+        fill.name("m", &short, (0, tensor.len()), (form, Pull::Bf16))
+            .expect("named");
+        fill.place("m", 0, &tensor[..16 * row]).expect("a tile");
+        assert!(
+            fill.place("m", 16 * row as u64, &tensor[16 * row..])
+                .is_err(),
+            "the padded last run past the 20 rows' bytes"
+        );
+        struct Rows(Vec<u8>);
+        impl WeightSource for Rows {
+            fn scalar(&mut self, _name: &str) -> R<Option<f32>> {
+                Ok(None)
+            }
+            fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn bf16(&mut self, _name: &str) -> R<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            fn f32s(&mut self, name: &str) -> R<Vec<u8>> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn kquant(&mut self, name: &str) -> R<crate::engine::KQuantWeight> {
+                Err(EngineError(format!("{name}: none")))
+            }
+        }
+        let pulled = crate::engine::held::weight_of(&card, padded.len()).expect("a weight");
+        let mut fill = WeightFill::default();
+        fill.name("m", &pulled, (0, padded.len()), (form, Pull::Bf16))
+            .expect("named");
+        fill.fill_from(&mut Rows(tensor.clone()))
+            .expect("the whole, padded");
+        pulled.read(&mut back).expect("read back");
+        assert_eq!(back, whole);
+        let mut fill = WeightFill::default();
+        fill.name("m", &short, (0, tensor.len()), (form, Pull::Bf16))
+            .expect("named");
+        assert!(
+            fill.fill_from(&mut Rows(tensor.clone())).is_err(),
+            "the padded whole past the 20 rows' bytes"
+        );
     }
 
     /// **A `BF16` row's load-time copy is the shared encoder's `Q8_0` blocks laid as the half-scale tiles** (plan role

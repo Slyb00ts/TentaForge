@@ -2425,19 +2425,23 @@ fn norm_roles(
         ProducerProfile::Mixed | ProducerProfile::Qwen35Hybrid | ProducerProfile::Mxfp4
             if (layer + 1).is_multiple_of(4) =>
         {
-            &[12, 13, 14, 15]
+            &[12, 13, 14, 15, 38, 39]
         }
         ProducerProfile::Mixed | ProducerProfile::Qwen35Hybrid | ProducerProfile::Mxfp4 => {
             &[12, 13, 16, 17, 18, 19]
         }
         ProducerProfile::Nvfp4 if (layer + 1).is_multiple_of(4) => {
-            &[12, 13, 14, 15, 20, 21, 22, 23, 29, 30, 31]
+            &[12, 13, 14, 15, 20, 21, 22, 23, 29, 30, 31, 38, 39]
         }
         ProducerProfile::Nvfp4 => &[12, 13, 16, 17, 18, 19, 29, 30, 31],
     };
     let mut kept = Vec::with_capacity(roles.len());
     for role in roles {
-        if *role >= 20 && *role <= 31 && profile == ProducerProfile::Nvfp4 {
+        // a release's static cache scales (ADR-0050 amendment of 2026-12-16) and an NVFP4 plane's tensor scale are
+        // kept where the file carries them
+        let optional = matches!(*role, 38 | 39)
+            || (*role >= 20 && *role <= 31 && profile == ProducerProfile::Nvfp4);
+        if optional {
             let name = tensor_name(profile, layer, *role)?;
             if source_index(sources, &name).is_err() {
                 continue;
@@ -2493,6 +2497,8 @@ fn tensor_name(profile: ProducerProfile, layer: usize, role: u32) -> ServingResu
         35 if profile == ProducerProfile::GemmaEmbedding2 => "proj.weight",
         36 if profile == ProducerProfile::GemmaEmbedding2 => "post_norm.weight",
         37 if profile == ProducerProfile::GemmaEmbedding2 => "layer_output_scale.weight",
+        38 => "attn_k.cache_scale",
+        39 => "attn_v.cache_scale",
         _ => return Err(refusal("tensor role is not admitted")),
     };
     Ok(format!("blk.{layer}.{suffix}"))

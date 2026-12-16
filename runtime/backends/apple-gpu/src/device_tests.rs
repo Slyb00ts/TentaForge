@@ -5740,9 +5740,88 @@ fn a_lone_rows_q40_product_is_its_definition_bit_for_bit() {
     }
 }
 
+/// **The drafter head's mask writes out exactly the words a draft never proposes** (`dflash_mask_words_f32`, ADR-0016
+/// amendment of 2026-12-16): over 5 rows of 262,144 logits (Gemma 4's vocabulary) and the 15 words of a list that
+/// begins at word 0 and ends at the last, each listed word of every row is negative infinity and every other logit keeps
+/// its bits, a row with a NaN included; a row of nothing but NaN stays so, its listed words too, and names no token; the
+/// other rows' greedy picks never name a listed word.
+#[test]
+#[ignore = "runs on the Apple GPU"]
+fn the_drafter_heads_mask_writes_out_only_the_never_proposed_words() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x6d61_736b);
+    let (rows, vocabulary) = (5_usize, 262_144_usize);
+    let list: Vec<u32> = (0..15_u32)
+        .map(|i| match i {
+            0 => 0,
+            14 => vocabulary as u32 - 1,
+            _ => 1_000 + i * 17_389,
+        })
+        .collect();
+    let mut logits: Vec<f32> = (0..rows * vocabulary)
+        .map(|_| numbers.signed_unit() * 8.0)
+        .collect();
+    // each listed word the largest logit of row 0, one NaN in row 3
+    for word in &list {
+        logits[*word as usize] = 1e30;
+    }
+    logits[3 * vocabulary + 77] = f32::NAN;
+    // row 4 holds no number
+    for logit in &mut logits[4 * vocabulary..] {
+        *logit = f32::NAN;
+    }
+    let mut buffer = filled(device, &f32_bytes(&logits));
+    let words: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let list_buffer = filled(device, &words);
+    device
+        .run(&[kernels
+            .dflash_mask_words_f32(
+                (rows as u32, vocabulary as u32, list.len() as u32),
+                &list_buffer,
+                &mut buffer,
+            )
+            .expect("a dispatch")])
+        .expect("it runs");
+    let answer = read_f32s(&buffer);
+    for row in 0..rows {
+        for column in 0..vocabulary {
+            let (got, was) = (
+                answer[row * vocabulary + column],
+                logits[row * vocabulary + column],
+            );
+            if list.contains(&(column as u32)) && !was.is_nan() {
+                assert_eq!(
+                    got,
+                    f32::NEG_INFINITY,
+                    "row {row} word {column} is not written out"
+                );
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    was.to_bits(),
+                    "row {row} logit {column} moved"
+                );
+            }
+        }
+        let best = (0..vocabulary)
+            .filter(|column| !answer[row * vocabulary + column].is_nan())
+            .max_by(|a, b| answer[row * vocabulary + a].total_cmp(&answer[row * vocabulary + b]));
+        match best {
+            Some(best) => assert!(
+                !list.contains(&(best as u32)),
+                "row {row} picks listed word {best}"
+            ),
+            None => assert_eq!(row, 4, "row {row} lost its numbers"),
+        }
+    }
+}
+
 /// **A lone decode row's affine product is its definition, bit for bit** (`vec_decode_affine_lone_row_b<bits>`, the
 /// exception of 2026-12-05 widened to the MLX affine step on 2026-12-07): every output of the kernel equals
-/// [`crate::test_support::lone_row_affine_oracle`]'s at every MLX width and group, over the 31B's shapes and a row count
+/// [`crate::test_support::lone_row_affine_oracle_over`]'s at each count of partial sums a shape may be given (8, 16 and
+/// 32, `kernels::lone_affine_partials`) and every MLX width and group, over the 31B's shapes and a row count
 /// that is no whole number of the 32-row groups, under activations from 1e-3 to 30 in size and of both signs, with its
 /// steps' headers `f32` and, at the groups of 32 and 64, a release's own `BF16` and `F16` (the native-format rule); and
 /// every output is within 2^-16 of the sum of its terms' sizes (a scaled code's and a bias's apart) of the exact product.
@@ -5806,37 +5885,41 @@ fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
             let mut input: Vec<f32> = (0..columns).map(|_| numbers.signed_unit() * size).collect();
             input[0] = -0.0;
             let source = filled(device, &f32_bytes(&input));
-            let mut output = filled(device, &vec![0xee_u8; rows as usize * 4]);
-            device
-                .run(&[kernels
-                    .gemv_lone_row(shape, &weights, &source, &mut output)
-                    .expect("a dispatch")])
-                .expect("it runs");
-            let answer = read_f32s(&output);
-            let oracle = crate::test_support::lone_row_affine_oracle(
-                &matrix,
-                rows as usize,
-                columns as usize,
-                setting,
-                &input,
-            );
-            let differ = answer
-                .iter()
-                .zip(&oracle)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(
-                differ, 0,
-                "{rows}x{columns} {bits}-bit group {group} {header:?} size {size}: {differ} of {rows} differ from the definition"
-            );
-            for (row, got) in answer.iter().enumerate() {
-                let (value, magnitude) =
-                    affine_exact_row(&matrix, row, columns as usize, setting, &input);
-                let error = (f64::from(*got) - value).abs();
-                assert!(
-                    error <= magnitude * f64::powi(2.0, -16),
-                    "{rows}x{columns} {bits}-bit row {row}: {got} against {value} (sizes {magnitude})"
+            // every count of partial sums a shape may be given, each against the definition at that count
+            for partials in [8_u32, 16, 32] {
+                let mut output = filled(device, &vec![0xee_u8; rows as usize * 4]);
+                device
+                    .run(&[kernels
+                        .gemv_lone_row_over(partials, shape, &weights, &source, &mut output)
+                        .expect("a dispatch")])
+                    .expect("it runs");
+                let answer = read_f32s(&output);
+                let oracle = crate::test_support::lone_row_affine_oracle_over(
+                    partials as usize,
+                    &matrix,
+                    rows as usize,
+                    columns as usize,
+                    setting,
+                    &input,
                 );
+                let differ = answer
+                    .iter()
+                    .zip(&oracle)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    differ, 0,
+                    "{rows}x{columns} {bits}-bit group {group} {header:?} size {size} over {partials} sums: {differ} of {rows} differ from the definition"
+                );
+                for (row, got) in answer.iter().enumerate() {
+                    let (value, magnitude) =
+                        affine_exact_row(&matrix, row, columns as usize, setting, &input);
+                    let error = (f64::from(*got) - value).abs();
+                    assert!(
+                        error <= magnitude * f64::powi(2.0, -16),
+                        "{rows}x{columns} {bits}-bit row {row} over {partials} sums: {got} against {value} (sizes {magnitude})"
+                    );
+                }
             }
         }
     }

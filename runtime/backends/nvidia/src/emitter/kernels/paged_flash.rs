@@ -279,6 +279,40 @@ impl CodePiece {
     }
 }
 
+/// **The portable profile's widening of two E4M3 codes** (sm_86 and sm_89 have no E4M3 conversion): the codes of the
+/// pair `high` of `word` (its bytes 0 and 1, or 2 and 3) become their exact values in `lo` and `hi`. Each code's seven
+/// magnitude bits are placed under a half's exponent field and its sign on top (the value over 2^8, exact, subnormals
+/// included), the magnitude 0x7f (E4M3's NaN, which that placement would read as 480) is given a half NaN's exponent,
+/// and the halves are widened and multiplied by 2^8 (exact). A caller multiplies the values by its scale after this, so
+/// no scale is ever multiplied by 2^8 (a scale near `f32`'s largest stays finite) and every product is the one rounding
+/// of `value * scale` the device conversion's road takes.
+pub(super) fn emit_portable_code_pair(
+    k: &mut KernelBuilder,
+    (word, high): (Reg, bool),
+    (placed, magnitude): (Reg, Reg),
+    (lo16, hi16): (Reg, Reg),
+    (lo, hi): (Reg, Reg),
+) {
+    let selector = if high { "0x4342" } else { "0x4140" };
+    k.line(format!("prmt.b32 {placed}, {word}, 0, {selector};"));
+    k.line(format!("and.b32 {magnitude}, {placed}, 0x007f007f;"));
+    k.line(format!("shl.b32 {magnitude}, {magnitude}, 7;"));
+    k.line(format!("and.b32 {placed}, {placed}, 0x00800080;"));
+    k.line(format!("shl.b32 {placed}, {placed}, 8;"));
+    k.line(format!("or.b32 {placed}, {placed}, {magnitude};"));
+    // the NaN magnitude (0x3f80 placed) alone reaches bit 14 once 0x80 is added: its lane takes the exponent 0x1f
+    k.line(format!("add.u32 {magnitude}, {magnitude}, 0x00800080;"));
+    k.line(format!("and.b32 {magnitude}, {magnitude}, 0x40004000;"));
+    k.line(format!("shr.u32 {magnitude}, {magnitude}, 14;"));
+    k.line(format!("mul.lo.u32 {magnitude}, {magnitude}, 0x7e00;"));
+    k.line(format!("or.b32 {placed}, {placed}, {magnitude};"));
+    k.line(format!("mov.b32 {{{lo16}, {hi16}}}, {placed};"));
+    k.line(format!("cvt.f32.f16 {lo}, {lo16};"));
+    k.line(format!("cvt.f32.f16 {hi}, {hi16};"));
+    k.line(format!("mul.rn.f32 {lo}, {lo}, 0f43800000;"));
+    k.line(format!("mul.rn.f32 {hi}, {hi}, 0f43800000;"));
+}
+
 pub(super) fn emit_piece_split(k: &mut KernelBuilder, key: Reg, part: Reg, piece: Reg, parts: u32) {
     if parts.is_power_of_two() {
         k.line(format!(
@@ -324,7 +358,7 @@ pub fn paged_flash_launch_config(m: u32, per_seat: u32, q_heads: u32) -> Option<
 #[derive(Clone, Copy)]
 pub(super) struct E4m3Stage {
     words: [Reg; 2],
-    scale: Reg,
+    scales: [Reg; 2],
     shifted: Reg,
     pair16: Reg,
     half2: Reg,
@@ -336,10 +370,27 @@ pub(super) struct E4m3Stage {
 }
 
 impl E4m3Stage {
-    pub(super) fn new(k: &mut KernelBuilder) -> Self {
-        Self {
-            words: [k.reg(RegClass::B32), k.reg(RegClass::B32)],
-            scale: k.reg(RegClass::F32),
+    /// The staging's registers; under `e4m3` its scales read from the launch's `k_scale` and `v_scale`.
+    pub(super) fn new(k: &mut KernelBuilder, e4m3: bool) -> Result<Self, EmitError> {
+        let words = [k.reg(RegClass::B32), k.reg(RegClass::B32)];
+        // one register where a half pool's build declares it (its text and pins stand), two under `e4m3`
+        let scales = if e4m3 {
+            [k.reg(RegClass::F32), k.reg(RegClass::F32)]
+        } else {
+            let unused = k.reg(RegClass::F32);
+            [unused, unused]
+        };
+        if e4m3 {
+            // **the layer's static scales** (ADR-0050 amendment of 2026-12-16): a staged element is its code's value times its
+            // layer's scale, the keys' `k_scale` and the values' `v_scale` ([`emit_portable_code_pair`] off `sm_121a`)
+            for (scale, name) in scales.iter().zip(["k_scale", "v_scale"]) {
+                let param = k.ld_param(name)?;
+                k.line(format!("mov.f32 {scale}, {param};"));
+            }
+        }
+        Ok(Self {
+            words,
+            scales,
             shifted: k.reg(RegClass::B32),
             pair16: k.reg(RegClass::B16),
             half2: k.reg(RegClass::B32),
@@ -353,7 +404,7 @@ impl E4m3Stage {
                 k.reg(RegClass::B32),
                 k.reg(RegClass::B32),
             ],
-        }
+        })
     }
 }
 
@@ -449,14 +500,15 @@ impl E4m3TileStage {
             ));
             k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
             {
-                // the row's byte offset, then K and V in turn: two code words, the scale, eight halves
-                k.line(format!("mul.wide.u32 {wide}, {tmp}, {};", d + 4));
-                for (pool, base_dst) in [(kp, 0u32), (vp, tile_bytes)] {
+                // the row's byte offset (`head_dim` codes a row), then K and V in turn: two code words, eight halves
+                k.line(format!("mul.wide.u32 {wide}, {tmp}, {d};"));
+                for (pool, base_dst, scale) in
+                    [(kp, 0u32, e.scales[0]), (vp, tile_bytes, e.scales[1])]
+                {
                     k.line(format!("add.u64 {src_k}, {wide}, {pool};"));
                     k.line(format!("mad.wide.u32 {src_v}, {part}, 8, {src_k};"));
                     k.line(format!("mov.b32 {}, 0;", e.words[0]));
                     k.line(format!("mov.b32 {}, 0;", e.words[1]));
-                    k.line(format!("mov.b32 {}, 0f00000000;", e.scale));
                     k.line(format!(
                         "@{inside} ld.global.nc.u32 {}, [{src_v}];",
                         e.words[0]
@@ -465,13 +517,6 @@ impl E4m3TileStage {
                         "@{inside} ld.global.nc.u32 {}, [{src_v}+4];",
                         e.words[1]
                     ));
-                    k.line(format!(
-                        "@{inside} ld.global.nc.f32 {}, [{src_k}+{d}];",
-                        e.scale
-                    ));
-                    if target != Target::Sm121a {
-                        k.line(format!("mul.rn.f32 {}, {}, 0f43800000;", e.scale, e.scale));
-                    }
                     for (i, word) in e.words.iter().enumerate() {
                         for half in 0..2usize {
                             if target == Target::Sm121a {
@@ -482,31 +527,16 @@ impl E4m3TileStage {
                                 k.line(format!("cvt.f32.f16 {}, {};", e.lo, e.lo16));
                                 k.line(format!("cvt.f32.f16 {}, {};", e.hi, e.hi16));
                             } else {
-                                // the portable profile has no E4M3 conversion: a pair of codes becomes a pair of
-                                // halves by placing each code's seven magnitude bits under an f16 exponent field
-                                // (the value divided by 2^8, exact, subnormals included; the scale carries the 2^8)
-                                let selector = if half == 0 { "0x4140" } else { "0x4342" };
-                                k.line(format!("prmt.b32 {}, {word}, 0, {selector};", e.shifted));
-                                k.line(format!("and.b32 {}, {}, 0x007f007f;", e.half2, e.shifted));
-                                k.line(format!("shl.b32 {}, {}, 7;", e.half2, e.half2));
-                                k.line(format!(
-                                    "and.b32 {}, {}, 0x00800080;",
-                                    e.shifted, e.shifted
-                                ));
-                                k.line(format!("shl.b32 {}, {}, 8;", e.shifted, e.shifted));
-                                k.line(format!(
-                                    "or.b32 {}, {}, {};",
-                                    e.shifted, e.shifted, e.half2
-                                ));
-                                k.line(format!(
-                                    "mov.b32 {{{}, {}}}, {};",
-                                    e.lo16, e.hi16, e.shifted
-                                ));
-                                k.line(format!("cvt.f32.f16 {}, {};", e.lo, e.lo16));
-                                k.line(format!("cvt.f32.f16 {}, {};", e.hi, e.hi16));
+                                emit_portable_code_pair(
+                                    k,
+                                    (*word, half == 1),
+                                    (e.shifted, e.half2),
+                                    (e.lo16, e.hi16),
+                                    (e.lo, e.hi),
+                                );
                             }
-                            k.line(format!("mul.rn.f32 {}, {}, {};", e.lo, e.lo, e.scale));
-                            k.line(format!("mul.rn.f32 {}, {}, {};", e.hi, e.hi, e.scale));
+                            k.line(format!("mul.rn.f32 {}, {}, {scale};", e.lo, e.lo));
+                            k.line(format!("mul.rn.f32 {}, {}, {scale};", e.hi, e.hi));
                             k.line(format!(
                                 "cvt.rn.f16x2.f32 {}, {}, {};",
                                 e.out[2 * i + half],
@@ -540,8 +570,8 @@ pub fn paged_flash_prompt_f16(target: Target, head_dim: u32) -> Result<PtxKernel
 }
 
 /// Builds `paged_flash_prompt_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim` code
-/// bytes then one `f32` scale (stride `head_dim + 4`, four-byte aligned); a staged element is the code's value times
-/// the row's scale in `f32`, rounded to nearest-even `f16`, so everything after the staging is the `f16` kernel's.
+/// bytes (no scale, ADR-0050 amendment of 2026-12-16); a staged element is the code's value times the layer's static
+/// `k_scale` or `v_scale` in `f32` (saturated at 448 times the scale where written), rounded to nearest-even `f16`, so everything after the staging is the `f16` kernel's.
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -580,6 +610,10 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
         k.param(name, ArgKind::U32)?;
     }
     k.param("scale", ArgKind::F32)?;
+    if e4m3 {
+        k.param("k_scale", ArgKind::F32)?;
+        k.param("v_scale", ArgKind::F32)?;
+    }
     let (q, kp, vp, table, lens, out) = (
         k.ld_param("q")?,
         k.ld_param("k_pool")?,
@@ -741,7 +775,7 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
     );
     let (inside, wide) = (p(&mut k), rd(&mut k));
     let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
-    let e = E4m3Stage::new(&mut k);
+    let e = E4m3Stage::new(&mut k, e4m3)?;
     // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
     // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
     let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool| {

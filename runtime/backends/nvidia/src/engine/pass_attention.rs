@@ -66,6 +66,10 @@ pub(crate) struct PassAttention<'a> {
     pub(crate) prompt_tiles: bool,
     pub(crate) quantized: Option<QuantisedRows<'a>>,
     pub(crate) scale: f32,
+    /// **The layer's static cache scales** (`k_scale`, `v_scale`) where its pool is E4M3 codes and its kernels the E4M3
+    /// builds (the hybrid's and the dense engine's; ADR-0050 amendment of 2026-12-16), appended to every attention
+    /// launch's arguments; `None` over a half pool or a windowed place (Gemma 4's codes keep their own scales).
+    pub(crate) cache_scales: Option<(f32, f32)>,
     pub(crate) place: Option<WindowedPlace>,
     pub(crate) select: Option<(&'a DeviceBuffer, u32)>,
     /// **The rows' run words** (`DenseBuffers::runs`), where a one-row pass's rows may be runs of a seat: a launch over
@@ -322,6 +326,12 @@ impl PassAttention<'_> {
         })
     }
 
+    /// The arguments an E4M3 build takes last: the layer's static scales ([`Self::cache_scales`]); none over a half pool.
+    fn cache_tail(&self) -> Vec<Arg<'static>> {
+        self.cache_scales
+            .map_or_else(Vec::new, |(keys, values)| vec![f(keys), f(values)])
+    }
+
     /// **The store a windowed place reads in place**, its bases at the layer's offset (as [`Self::bases`] places the
     /// pools'); [`NO_TIER`] without a place or a store.
     fn place_store(&self) -> (u64, u64, u32) {
@@ -575,6 +585,7 @@ impl PassAttention<'_> {
                 }
                 args.extend(self.attention_tail(from));
                 args.extend(self.slice_tail());
+                args.extend(self.cache_tail());
                 match (stacked, &rows_runs) {
                     (Some((kernel, _)), Some(runs)) => {
                         args.push(Arg::View(runs));
@@ -986,32 +997,34 @@ impl PassAttention<'_> {
                                 // a block a split: no streamed road serves heads of 512, so no card test holds a walk here
                                 let fc = launch_of(splits_from, splits_to - splits_from, 1)?
                                     .spread(q_heads, tiles_count, fd.multiprocessors);
+                                let mut args = vec![
+                                    Arg::Ptr(&qrow),
+                                    Arg::Ptr(keys),
+                                    Arg::Ptr(values),
+                                    Arg::Ptr(table),
+                                    Arg::Ptr(&len_d),
+                                    Arg::View(&records),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(kv_heads),
+                                    Arg::U32(table_blocks),
+                                    Arg::U32(tokens_per),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0u32.wrapping_sub(from)),
+                                    f(self.scale),
+                                    Arg::U32(tile_first),
+                                    Arg::U32(0),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(splits_from),
+                                    Arg::U32(fc.walk),
+                                    Arg::U32(fc.walkers),
+                                ];
+                                args.extend(self.cache_tail());
                                 tiles.launch(
                                     fc.config.grid,
                                     fc.config.block,
                                     fc.config.dynamic_shared_bytes,
-                                    &[
-                                        Arg::Ptr(&qrow),
-                                        Arg::Ptr(keys),
-                                        Arg::Ptr(values),
-                                        Arg::Ptr(table),
-                                        Arg::Ptr(&len_d),
-                                        Arg::View(&records),
-                                        Arg::U32(q_heads),
-                                        Arg::U32(kv_heads),
-                                        Arg::U32(table_blocks),
-                                        Arg::U32(tokens_per),
-                                        Arg::U32(splits),
-                                        Arg::U32(split),
-                                        Arg::U32(0u32.wrapping_sub(from)),
-                                        f(self.scale),
-                                        Arg::U32(tile_first),
-                                        Arg::U32(0),
-                                        Arg::U32(q_heads),
-                                        Arg::U32(splits_from),
-                                        Arg::U32(fc.walk),
-                                        Arg::U32(fc.walkers),
-                                    ],
+                                    &args,
                                     Some(stream),
                                 )?;
                                 Ok(())
@@ -1217,6 +1230,7 @@ impl PassAttention<'_> {
                             }
                             args.extend(self.prompt_tail(tier, first_split_of_run));
                             args.extend(self.slice_tail());
+                            args.extend(self.cache_tail());
                             tiles.launch(
                                 fc.config.grid,
                                 fc.config.block,
@@ -1455,6 +1469,8 @@ pub(crate) enum KeyAppend<'a> {
         cos: &'a DeviceBuffer,
         sin: &'a DeviceBuffer,
         block_bytes: u32,
+        /// The layer's static cache scales (`k_scale`, `v_scale`): a code is the element over its scale.
+        scales: (f32, f32),
     },
 }
 
@@ -1486,8 +1502,9 @@ impl KeyAppend<'_> {
                 cos: cos_d,
                 sin: sin_d,
                 block_bytes: cache_block_bytes,
+                scales: (k_scale, v_scale),
             } => {
-                // the keys are rotated; the quantising append writes codes and scales, the attention reads them
+                // the keys are rotated; the append writes each element's code under its layer's scale
                 let kv_width = (kv_heads * head_dim) as usize;
                 for &(first, rows, to) in runs
                     .iter()
@@ -1516,6 +1533,8 @@ impl KeyAppend<'_> {
                             Arg::U32(table_blocks),
                             Arg::U32(cache_block_bytes),
                             Arg::U32(rows),
+                            f(k_scale),
+                            f(v_scale),
                         ],
                         Some(stream),
                     )?;

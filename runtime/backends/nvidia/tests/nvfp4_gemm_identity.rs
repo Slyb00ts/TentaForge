@@ -663,7 +663,7 @@ fn the_time_of_the_nvfp4_decode_tile() {
         for m in [1_u32, 8] {
             let mut answers: Vec<Vec<u8>> = Vec::new();
             for (unroll, (_, function)) in &kernels {
-                let Ok(config) = g::launch_config_deep(k as u32, n as u32, m, *unroll) else {
+                let Ok(config) = g::launch_config_deep(k as u32, n as u32, m, *unroll, true) else {
                     continue;
                 };
                 let turn = std::cell::Cell::new(0_usize);
@@ -774,7 +774,7 @@ fn the_time_of_the_nvfp4_verify_products() {
                 (
                     "tm12",
                     &decode,
-                    g::launch_config_deep(k as u32, n as u32, m, 12),
+                    g::launch_config_deep(k as u32, n as u32, m, 12, true),
                 ),
                 (
                     "wide",

@@ -3085,8 +3085,10 @@ mod tests {
         // more for the reranker's two share prompt attentions (its split cache), and 64 KiB more for a small hybrid's
         // key-head share prompt attention, and 64 KiB more for a pair rank's share of Qwen4's DFlash 2 drafter attention,
         // and 64 KiB more for the `Q4_0` product's 128-token tile (2026-12-16)
-        assert_eq!((card.bytes, card.allocations), (1_884_856_320, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_897_521_152, 54));
+        // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
+        // 2026-12-16)
+        assert_eq!((card.bytes, card.allocations), (1_884_987_392, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_897_652_224, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -4352,7 +4354,9 @@ mod tests {
         // since a small hybrid's key-head share prompt attention, a hundred and sixty-eight since a pair rank's share of
         // Qwen4's DFlash 2 drafter attention (2026-12-15), a hundred and sixty-nine since the `Q4_0` product's 128-token
         // tile (2026-12-16).
-        assert_eq!(qwen.bytes, 993_304_576);
+        // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
+        // 2026-12-16)
+        assert_eq!(qwen.bytes, 993_435_648);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4371,7 +4375,9 @@ mod tests {
         // (and 192 KiB more for Qwen4's tensor group's share programs, and 64 KiB more for a pair rank's share of Gemma 4's
         // DFlash drafter attentions, and 64 KiB more for the reranker's two share prompt attentions, and 64 KiB more
         // for a small hybrid's key-head share prompt attention, and 64 KiB more for the `Q4_0` product's 128-token tile)
-        assert_eq!(one.bytes, 679_510_016);
+        // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
+        // 2026-12-16)
+        assert_eq!(one.bytes, 679_641_088);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4424,8 +4430,9 @@ mod tests {
         // and 192 KiB more for Qwen4's tensor group's share programs (ADR-0049 amendment of 2026-12-11), and 64 KiB more
         // for a pair rank's share of Gemma 4's DFlash drafter attentions, and 64 KiB more for the reranker's two share
         // prompt attentions, and 64 KiB more for a small hybrid's key-head share prompt attention, and 64 KiB more for
-        // the `Q4_0` product's 128-token tile
-        assert_eq!(bielik.bytes, 156_282_880);
+        // the `Q4_0` product's 128-token tile, and 128 KiB more for the drafter's mask and Gemma 4 12B's DFlash drafter
+        // attentions (2026-12-16)
+        assert_eq!(bielik.bytes, 156_413_952);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4568,7 +4575,9 @@ mod tests {
         // , and 64 KiB more for the reranker's two share prompt attentions (its split cache), and 64 KiB more for a
         // small hybrid's key-head share prompt attention, and 64 KiB more for a pair rank's share of Qwen4's DFlash 2
         // drafter attention (2026-12-15), and 64 KiB more for the `Q4_0` product's 128-token tile (2026-12-16)
-        assert_eq!(one_chunk, 86_560_768);
+        // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
+        // 2026-12-16)
+        assert_eq!(one_chunk, 86_691_840);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4628,7 +4637,9 @@ mod tests {
         // Gemma 4's DFlash drafter attentions, and 64 KiB more since the reranker's two share prompt attentions, and
         // 64 KiB more since a small hybrid's key-head share prompt attention, and 64 KiB more since a pair rank's share
         // of Qwen4's DFlash 2 drafter attention)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_351_808);
+        // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
+        // 2026-12-16)
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_482_880);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

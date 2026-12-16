@@ -3674,7 +3674,6 @@ mod tests {
         let mut file = crate::loader::GgufFile::open(bielik_file()).ok()?;
         let dense = crate::dense::DenseShape::of(&file).expect("a llama shape");
         let shape = crate::engine::EngineShape {
-            e4m3_codes_alone: false,
             layers: dense.layers,
             hidden: dense.hidden,
             q_heads: dense.q_heads,
@@ -3866,7 +3865,6 @@ mod tests {
     #[test]
     fn the_seal_cuts_a_decoders_e4m3_pool_at_its_own_block() {
         let shape = crate::engine::EngineShape {
-            e4m3_codes_alone: false,
             layers: 40,
             hidden: 4_096,
             q_heads: 32,
@@ -3910,7 +3908,7 @@ mod tests {
             sealed_pool_blocks(policy, &shape, limits, (e4m3, 0), profile).expect("a pool")
         };
         assert_eq!(planned(window).pool_blocks, 2_457, "the workspace's cut");
-        assert_eq!(sealed(&policy, &planned(window), true, decoder), 4_766);
+        assert_eq!(sealed(&policy, &planned(window), true, decoder), 4_915);
         assert_eq!(sealed(&policy, &planned(300), true, decoder), 3_000);
         // **a pool laid out by lanes** (Gemma 4's) is cut over every seat's lanes and the blocks its programs place in 64
         // bits: one seat of a 8,192-position window over eleven lanes holds eleven windows, not one; a budget past the

@@ -1063,13 +1063,17 @@ mod tests {
             assert_eq!(gemma.gate.tensor_scale, 1.0);
             assert_eq!(layer.query.unwrap().tensor_scale, 1.0);
         }
+        // (a tensor scale of a role with no plane beside the layer's own norms: 38 and 39 are an attention layer's cache
+        // scales since 2026-12-16, `CACHE_SCALE_ROLES`, so the stray takes 40, a scale of role 20)
         let mut foreign = metadata.clone();
-        foreign.layers[0].norms.last_mut().unwrap().field_role = 38;
+        let mut stray = foreign.layers[0].norms.last().unwrap().clone();
+        stray.field_role = 40;
+        foreign.layers[0].norms.push(stray);
         assert!(
             mixed_plan(&foreign, &constants)
                 .unwrap_err()
                 .to_string()
-                .contains("role 18, which has no plane")
+                .contains("role 20, which has no plane")
         );
         let mut without_geometry = metadata;
         without_geometry.attention_kinds.clear();

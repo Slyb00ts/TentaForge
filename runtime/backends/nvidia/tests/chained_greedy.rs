@@ -367,6 +367,9 @@ struct NanEmbedding {
 const NAN_TOKEN: u32 = 7;
 
 impl WeightSource for NanEmbedding {
+    fn scalar(&mut self, _name: &str) -> Result<Option<f32>, EngineError> {
+        Ok(None)
+    }
     fn mxfp4(
         &mut self,
         name: &str,

@@ -634,6 +634,9 @@ impl SyntheticDense {
 }
 
 impl WeightSource for SyntheticDense {
+    fn scalar(&mut self, _name: &str) -> Result<Option<f32>, EngineError> {
+        Ok(None)
+    }
     fn mxfp4(
         &mut self,
         name: &str,

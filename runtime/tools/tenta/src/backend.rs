@@ -588,9 +588,9 @@ pub(crate) const DEFAULT_ROUND: DrafterRound = DrafterRound {
     cost: 1.25,
 };
 
-/// **Drafter `id`'s round on `backend`** ([`DRAFTER_ROUNDS`]), `None` where no row states it.
-pub(crate) fn drafter_round(backend: Backend, id: &str) -> Option<DrafterRound> {
-    let word = if backend.is_apple_gpu() {
+/// The word a drafter table keys `backend` by.
+fn drafter_backend_word(backend: Backend) -> &'static str {
+    if backend.is_apple_gpu() {
         "apple-gpu"
     } else if backend.is_nvidia() {
         "nvidia"
@@ -598,11 +598,62 @@ pub(crate) fn drafter_round(backend: Backend, id: &str) -> Option<DrafterRound> 
         "amd"
     } else {
         "cpu"
-    };
+    }
+}
+
+/// **Drafter `id`'s round on `backend`** ([`DRAFTER_ROUNDS`]), `None` where no row states it.
+pub(crate) fn drafter_round(backend: Backend, id: &str) -> Option<DrafterRound> {
+    let word = drafter_backend_word(backend);
     DRAFTER_ROUNDS
         .iter()
         .find(|(on, drafter, _)| *on == word && *drafter == id)
         .map(|(_, _, round)| *round)
+}
+
+/// **Drafters a backend attaches only under a written `--drafter on` or `--drafter-id`** (`(backend word, drafter
+/// id)`, the coordinator's rule of 2026-12-16: a default start never gets slower): a row is added with the served cell
+/// that shows the drafter a loss against speculation off, and deleted with the one that shows it a gain.
+///
+/// - `nvidia`, z-lab's Gemma 4 12B drafter (over the 12B QAT `Q4_0` file, the class it drafts for): 1.46 to 1.54 tokens
+///   a round; over HTTP on sm_86 at 250 W its decode 52 to 67 against 81 to 86 tokens a second on one card and 69 to 82
+///   against 99 to 102 on the sequence-sliced pair, its first token 1 to 5 % and 7 to 10 % later
+///   (`evidence/TF-P02-104/nvidia-gemma4-12b-drafter-sm86-20261216.md`). The lone gate holds such a request plain only
+///   after its judging rounds and probes, and no gate takes back the drafter's capture in the prompt pass.
+const DRAFTERS_WRITTEN_ONLY: &[(&str, &str)] =
+    &[("nvidia", tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH)];
+
+/// Whether drafter `id` attaches on `backend` only where the operator writes it ([`DRAFTERS_WRITTEN_ONLY`]).
+pub(crate) fn drafter_written_only(backend: Backend, id: &str) -> bool {
+    let word = drafter_backend_word(backend);
+    DRAFTERS_WRITTEN_ONLY
+        .iter()
+        .any(|(on, drafter)| *on == word && *drafter == id)
+}
+
+/// **A serving list without the drafters [`DRAFTERS_WRITTEN_ONLY`] keeps out of a default start**: `list` itself where
+/// it names none of them, else the same order less those, one list a distinct answer for the process's life.
+pub(crate) fn unwritten_serving_drafters(
+    backend: Backend,
+    list: &'static [&'static str],
+) -> &'static [&'static str] {
+    if !list.iter().any(|id| drafter_written_only(backend, id)) {
+        return list;
+    }
+    static KEPT: std::sync::Mutex<Vec<&'static [&'static str]>> = std::sync::Mutex::new(Vec::new());
+    let kept: Vec<&'static str> = list
+        .iter()
+        .copied()
+        .filter(|id| !drafter_written_only(backend, id))
+        .collect();
+    let mut lists = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(found) = lists.iter().find(|known| ***known == kept[..]) {
+        return found;
+    }
+    let leaked: &'static [&'static str] = Box::leak(kept.into_boxed_slice());
+    lists.push(leaked);
+    leaked
 }
 
 /// **Where the integer decode is a CPU decoder's default, a table keyed by target architecture and system**: for a
@@ -2569,12 +2620,17 @@ pub(crate) fn dflash_verify_rows(
 /// Qwen4 35B-A3B's DFlash 2 drafter (TF-P02-140, ADR-0016 amendment of 2026-12-09); a Stream model is whole on one card.
 /// **Whether `backend`'s DFlash drafter head masks the words its shape names as never proposed** (ADR-0016 amendment of
 /// 2026-12-16; drafter profile version 4): NVIDIA's Gemma 4 drafter writes them out of every head window before its
-/// pick. The host names the words only where this answers yes; AMD and the Apple GPU adopt the same word with their
-/// Gemma 4 12B drafters.
+/// pick, the Apple GPU's drafter head out of its rows' logits before any pick (`dflash_mask_words_f32`, the same
+/// negative infinity), and AMD's out of every whole-vocabulary row of its draft pass (`F32MaskWords`) before the row's
+/// pick. The host names the words only where this answers yes.
 pub(crate) const fn drafter_masks_never_proposed(backend: Backend) -> bool {
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => true,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => true,
+        #[cfg(all(feature = "amd", target_os = "linux"))]
+        Backend::Amd => true,
         _ => false,
     }
 }
@@ -3572,6 +3628,73 @@ pub(crate) const RELEASE_CACHE_ROWS: &[ReleaseCacheRow] = &[ReleaseCacheRow {
     family: tenta_serving::ModelFamily::Gemma4Text,
 }];
 
+/// **What a stage of a span by layers pays a prompt pass, measured per engine and target** (the coordinator's order of
+/// 2026-12-16): a row's figures feed `tenta_serving::stages::balanced_stage_split`, which splits the layers so the
+/// slowest stage costs least within the pool the cards fit. A span no row names keeps the pool's split.
+///
+/// - `nvidia`, `sm86`, the routed stream engine (Qwen4-35B-A3B): microseconds of a 2,048-row prompt pass at 8K on four
+///   3090s at 250 W (Nsight Systems over a served 8K prompt, `raw/sm86-four-card-20261215/prof-span4-8k`, split
+///   11/10/11/8): a QSA layer 14,800 (its index, attention and combine beside the shared products), a GDN layer 9,400
+///   (the delta rule and its convolution beside them), and the first stage 24,700 beside its layers (the host's
+///   embedding and the 67 MB upload of the stream before each pass, 19 to 31 ms on card 0, and the n-gram layer's
+///   1.7 ms); the head of the last stage runs on the last chunk alone. Card 2's 11 layers (3 QSA) ran a pass in 109 to
+///   130 ms, card 0's 11 (2 QSA) in 114 to 119 ms after a 19 to 31 ms wait for its rows
+///   (`evidence/TF-P02-104/nvidia-qwen4-span-balance-sm86-20261216.md`).
+const SPAN_STAGE_COSTS: &[SpanCostRow] = &[SpanCostRow {
+    backend: "nvidia",
+    target: "sm86",
+    engine: SpanEngine::RoutedStream,
+    costs: tenta_serving::stages::StageCosts {
+        recurrent: 9_400,
+        cached: 14_800,
+        first: 24_700,
+        last: 0,
+    },
+}];
+
+/// The engine a row of [`SPAN_STAGE_COSTS`] names, as the model's shape tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpanEngine {
+    /// A routed stream (`ModelShapeRepr::stream`, Qwen4-35B-A3B).
+    RoutedStream,
+}
+
+/// One row of [`SPAN_STAGE_COSTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpanCostRow {
+    /// The backend's CLI name.
+    pub(crate) backend: &'static str,
+    /// The target as the backend's golden files name it (NVIDIA: `Target::key`).
+    pub(crate) target: &'static str,
+    /// The engine the model runs on.
+    pub(crate) engine: SpanEngine,
+    /// What a stage pays a pass.
+    pub(crate) costs: tenta_serving::stages::StageCosts,
+}
+
+/// **The row of `rows` for `backend` on `target` running a model of `shape`**, `None` where no row names it.
+pub(crate) fn span_costs_in(
+    backend: &str,
+    target: &str,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    rows: &[SpanCostRow],
+) -> Option<tenta_serving::stages::StageCosts> {
+    let engine = (shape.stream.stream_present != 0).then_some(SpanEngine::RoutedStream)?;
+    rows.iter()
+        .find(|row| row.backend == backend && row.target == target && row.engine == engine)
+        .map(|row| row.costs)
+}
+
+/// **What a stage of `backend`'s span of a model of `shape` pays a pass** ([`SPAN_STAGE_COSTS`]), on the target the
+/// load runs on; `None` where no row names it.
+pub(crate) fn span_stage_costs(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> Option<tenta_serving::stages::StageCosts> {
+    backend_target(backend)
+        .and_then(|target| span_costs_in(backend.as_str(), target, shape, SPAN_STAGE_COSTS))
+}
+
 /// One row of [`RELEASE_CACHE_ROWS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReleaseCacheRow {
@@ -4247,16 +4370,21 @@ pub(crate) fn serving_drafters(
     // hosts it whole on one card or split by key heads over an in-process tensor pair (a span by layers or a member
     // attaches none; a group past its two key heads leaves it out, `drafter_key_heads_short`); the catalogue matches each
     // drafter to its own classes alone
+    // **Gemma 4 12B drafts with its own z-lab drafter on AMD by default** (ADR-0016 amendment of 2026-12-16, decision 8):
+    // whole on one card and split by key heads over its sequence-sliced pair, the words it never proposes masked out of
+    // its head; texts equal to speculation off, eight clients 27 % and 17 % faster
     if backend == Backend::Amd {
         return if host.hosted() {
             &[
                 tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+                tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
                 tenta_serving::dflash::SERVING_QWEN4_DFLASH,
                 SERVING_DEFAULT,
             ]
         } else {
             &[
                 tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+                tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
                 SERVING_DEFAULT,
             ]
         };
@@ -7841,6 +7969,7 @@ pub(crate) mod drafter_sizing_tests {
             conv_group: 16,
             radius: 2047,
             windows: Vec::new(),
+            never_proposed: Vec::new(),
             vocabulary: 248_320,
             selector: Some(tenta_serving::dflash::DFlashSelector {
                 rank: 256,
@@ -7865,17 +7994,17 @@ pub(crate) mod drafter_sizing_tests {
                 + STASH;
             // the passes' buffers at their widest (the backend's lists, held to the engine by its card tests), both sets
             // kept from pass to pass: the follow of a whole prompt pass with the rows it captured (58,343,424 B at this
-            // test's 256-row pass) and the draft pass of the pool's rings (10,502,144 B at one ring, 83,329,024 B at
-            // eight), the capture less the target's placeholder page its scratch already holds; the 384 MiB allowance
+            // test's 256-row pass) and the draft pass of the pool's rings (10,518,528 B at one ring, 83,345,408 B at
+            // eight, each with the never-proposed list's page), the capture less the target's placeholder page its scratch already holds; the 384 MiB allowance
             // they replaced was 402,653,184 B
             let working =
                 apple_dspine::dflash_working_bytes(&shape, seats as usize, prefill_chunk_tokens());
             assert_eq!(
                 working,
                 match seats {
-                    1 => 68_829_184,
-                    3 => 89_653_248,
-                    _ => 141_656_064,
+                    1 => 68_845_568,
+                    3 => 89_669_632,
+                    _ => 141_672_448,
                 },
                 "{seats} seats"
             );
@@ -9479,17 +9608,41 @@ mod pass_rules_tests {
             !serving_drafters(Backend::Nvidia, &[], DrafterPlace::Elsewhere)
                 .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
         );
-        // the 12B's drafter is NVIDIA's alone (ADR-0016 amendment of 2026-12-16)
+        // the 12B's drafter is NVIDIA's and AMD's, on one card and on a tensor group (ADR-0016 amendment of 2026-12-16)
         assert!(
             serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)
                 .contains(&tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH)
         );
         for hosted in [DrafterPlace::TensorGroup, DrafterPlace::OneCard] {
             assert!(
-                !serving_drafters(Backend::Amd, &[], hosted)
+                serving_drafters(Backend::Amd, &[], hosted)
                     .contains(&tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH)
             );
         }
+        // ... and a measured row keeps it out of a default start (`DRAFTERS_WRITTEN_ONLY`): the unwritten list is the
+        // written one less it, in order, one list for the process; a list without such a drafter is itself
+        let twelve = tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH;
+        assert!(drafter_written_only(Backend::Nvidia, twelve));
+        assert!(!drafter_written_only(Backend::Amd, twelve));
+        assert!(!drafter_written_only(
+            Backend::Nvidia,
+            tenta_serving::dflash::SERVING_GEMMA4_DFLASH
+        ));
+        for place in [DrafterPlace::OneCard, DrafterPlace::TensorGroup] {
+            let written = serving_drafters(Backend::Nvidia, &[], place);
+            let unwritten = unwritten_serving_drafters(Backend::Nvidia, written);
+            let expected: Vec<&str> = written.iter().copied().filter(|id| *id != twelve).collect();
+            assert_eq!(unwritten, &expected[..]);
+            assert!(std::ptr::eq(
+                unwritten,
+                unwritten_serving_drafters(Backend::Nvidia, written)
+            ));
+        }
+        let amd = serving_drafters(Backend::Amd, &[], DrafterPlace::OneCard);
+        assert!(std::ptr::eq(
+            unwritten_serving_drafters(Backend::Amd, amd),
+            amd
+        ));
         // the `Stream` engine's Qwen4 drafter is listed on one card alone too (TF-P02-140)
         assert!(
             serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)
@@ -9882,6 +10035,25 @@ pub(crate) mod release_classes {
                 "minitron-Bielik-7B-v3.0",
             ],
         )
+    }
+
+    /// **A span's stage costs are a row's of its backend, target and engine** (`SPAN_STAGE_COSTS`): NVIDIA's routed stream
+    /// on sm_86 has one, the first stage paying its embedding beside its layers; another target, another backend or a
+    /// shape without a stream has none (the pool's split). **Mutation caught:** the target or the engine left out of the
+    /// key.
+    #[test]
+    fn a_spans_stage_costs_are_its_backend_target_and_engines_row() {
+        use super::{SPAN_STAGE_COSTS as ROWS, span_costs_in as costs};
+        let mut stream = super::drafter_sizing_tests::qwen4_35b_a3b();
+        stream.stream.stream_present = 1;
+        let row = costs("nvidia", "sm86", &stream, ROWS).expect("the 3090's row");
+        assert!(row.first > 0 && row.cached > row.recurrent && row.recurrent > 0);
+        assert_eq!(row.extra(0, 4), row.first);
+        assert_eq!(row.extra(3, 4), row.last);
+        assert!(costs("nvidia", "sm121a", &stream, ROWS).is_none());
+        assert!(costs("amd", "sm86", &stream, ROWS).is_none());
+        let plain = super::drafter_sizing_tests::qwen38_27b();
+        assert!(costs("nvidia", "sm86", &plain, ROWS).is_none());
     }
 
     /// **A release's declared FP8 cache is a listed row's default alone** (ADR-0050 amendment of 2026-12-16,

@@ -2033,6 +2033,8 @@ pub(crate) trait DflashDrive: DrafterHost {
         const SELECTED: usize = 21;
         // The rows the picks read: every compact row of the head's logits, in order.
         const PICKED_ROWS: usize = 22;
+        // The words a draft never proposes (profile 4), where the shape names any.
+        const NEVER_PROPOSED: usize = 23;
         let built = (|| -> AppleResult<()> {
             // the pass's own buffers are the priced list's (`crate::dspine::dflash_draft_buffer_bytes`)
             let list = crate::dspine::dflash_draft_buffer_bytes(
@@ -2041,7 +2043,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                 requests.len(),
                 want,
             );
-            let last = list.len() - 1;
+            let last = PICKED_ROWS;
+            debug_assert_eq!(list.len(), NEVER_PROPOSED + 1);
             set.push(self.pass_upload(device, 1, 0, &ids)?);
             set.push(self.pass_upload(device, 1, 1, &table)?);
             for (index, bytes) in list.iter().enumerate().take(last).skip(2) {
@@ -2051,6 +2054,17 @@ pub(crate) trait DflashDrive: DrafterHost {
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>();
             set.push(self.pass_upload(device, 1, last, &rows)?);
+            // the list's buffer is held whether or not the shape names a word, as it is priced
+            let words: Vec<u8> = shape
+                .never_proposed
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            set.push(if words.is_empty() {
+                self.pass_buffer(device, 1, NEVER_PROPOSED, list[NEVER_PROPOSED])?
+            } else {
+                self.pass_upload(device, 1, NEVER_PROPOSED, &words)?
+            });
             Ok(())
         })();
         #[cfg(test)]
@@ -2410,6 +2424,19 @@ pub(crate) trait DflashDrive: DrafterHost {
                     slot(HALF),
                     false,
                 )?;
+            }
+            // The words a draft never proposes out of every row before any pick (ADR-0016 amendment of 2026-12-16):
+            // a proposal is only ever checked by the target, so the mask moves no answer, only what a draft offers.
+            if !shape.never_proposed.is_empty() {
+                let mask = (
+                    narrow(compact_rows, "proposal rows")?,
+                    narrow(widths.vocabulary, "vocabulary")?,
+                    narrow(shape.never_proposed.len(), "never-proposed words")?,
+                );
+                batch.encode(move |set| {
+                    let ([list], [logits]) = set.slots([slot(NEVER_PROPOSED)], [slot(LOGITS)])?;
+                    kernels.dflash_mask_words_f32(mask, list, logits)
+                })?;
             }
             // Each proposal is its row's greedy pick (`GreedyPickRepr::of_row`); a row of nothing
             // but NaN names no token, and its draft ends there.

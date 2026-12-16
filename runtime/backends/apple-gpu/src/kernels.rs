@@ -75,6 +75,34 @@ pub(crate) const LONE_ROW_WEIGHT_ROWS: u32 = 4;
 /// take a row's 128-wide steps in turn, and their sums meet in group order.
 pub(crate) const LONE_AFFINE_SPLIT: u32 = 8;
 
+/// **The partial sums of a lone row's affine product by its plane's shape** (`(rows, columns, partials)`): 8 (a
+/// threadgroup a 32-row group, a lane a row), 16 (16 rows, two lanes a row) or 32 (8 rows, four lanes a row); a shape
+/// the table does not name takes 8. Step `b` goes to sum `b % partials`, the sums meet in order: a function of the
+/// plane's shape alone, its definition `lone_row_affine_oracle` at that count. The rows are the 31B's planes, measured
+/// on the M5 Max serially over 4-bit weights rotated past the cache (8 / 16 / 32 sums, ms a product): down 5,376 x
+/// 21,504 0.1364 / 0.1222 / 0.1165 (MLX's `qmv_fast` 0.1295); q 8,192 x 5,376 0.0505 / 0.0473 / 0.0473 (`qmv` 0.0470);
+/// o 5,376 x 8,192 0.0546 / 0.0492 / 0.0483 (0.0526); a full layer's q 16,384 x 5,376 0.0898 / 0.0887 / 0.0888 and o
+/// 5,376 x 16,384 0.1049 / 0.0944 / 0.0905; k and v 4,096 x 5,376 0.0284 / 0.0280 / 0.0269; gate and up 21,504 x 5,376
+/// 0.1149 / 0.1143 / 0.1146. A full layer's k, 2,048 x 5,376, keeps 8 (0.0155 / 0.0170 / 0.0174): too few rows to cut
+/// (`evidence/TF-P02-104/apple-gemma4-decode-1k-split-20261216.md`).
+const LONE_AFFINE_PARTIALS_BY_SHAPE: [(u32, u32, u32); 7] = [
+    (5_376, 21_504, 32),
+    (8_192, 5_376, 16),
+    (5_376, 8_192, 32),
+    (16_384, 5_376, 16),
+    (5_376, 16_384, 32),
+    (4_096, 5_376, 32),
+    (21_504, 5_376, 16),
+];
+
+/// The partial sums [`LONE_AFFINE_PARTIALS_BY_SHAPE`] names for a plane of `rows × columns`.
+pub(crate) fn lone_affine_partials(rows: u32, columns: u32) -> u32 {
+    LONE_AFFINE_PARTIALS_BY_SHAPE
+        .iter()
+        .find(|(r, c, _)| *r == rows && *c == columns)
+        .map_or(LONE_AFFINE_SPLIT, |(_, _, partials)| *partials)
+}
+
 /// `MPP_TILE_N`, `MPP_TILE_M` and `MPP_SIMDGROUPS` in the MPP source: a threadgroup covers 64
 /// weight rows by 128 tokens with eight SIMD groups.
 const MPP_ROWS_TILE: usize = 64;
@@ -245,6 +273,25 @@ impl DspineAttentionShape {
     }
 }
 pub(crate) const RMS_NORM_THREADS: usize = 256;
+
+/// **The threadgroup width of Gemma 4's post norm by its row's width** (`gemma4_post_norm_f32`): a row of more than
+/// `.0` columns runs `.1` threads, the widest row that applies; a narrower one runs `RMS_NORM_THREADS`. The width sets
+/// the order of the squares' sum, so the bits are this table's on every road (prompt, decode, verify, alone and in a
+/// batch): a function of the row's width alone. The 31B's 5,376 columns at 512 threads hold 10.5 a thread in the
+/// narrow form, 9.9 to 10.1 us a norm in place on the M5 Max where 256 threads took 15.6
+/// (`evidence/TF-P02-104/apple-gemma4-decode-1k-split-20261216.md`); 1,024 threads were no faster. The test holds each
+/// width to `rms_norm_f32` run at that width (`gemma4_post_norm_answers_the_kernels_it_replaces`).
+const GEMMA4_POST_NORM_THREADS_BY_WIDTH: [(u32, usize); 1] = [(4_096, 512)];
+
+/// The threadgroup width [`GEMMA4_POST_NORM_THREADS_BY_WIDTH`] names for a row of `columns`.
+pub(crate) fn gemma4_post_norm_threads(columns: u32) -> usize {
+    GEMMA4_POST_NORM_THREADS_BY_WIDTH
+        .iter()
+        .filter(|(past, _)| columns > *past)
+        .map(|(_, threads)| *threads)
+        .max()
+        .unwrap_or(RMS_NORM_THREADS)
+}
 
 /// The columns a thread of `gemma4_post_norm_f32`'s narrow form holds in registers (`GEMMA4_POST_NORM_HELD` of
 /// `kernels.metal`): a row past this many a thread takes the wide form.
@@ -1133,6 +1180,7 @@ pub(crate) enum NormChain {
 /// Every pipeline of [`KERNEL_SOURCE`].
 pub struct KernelSet {
     copy_f32: MetalPipeline,
+    dflash_mask_words_f32: MetalPipeline,
     substitute_rows_f32: MetalPipeline,
     dflash_conv_f32: MetalPipeline,
     dflash_attention_f16: MetalPipeline,
@@ -1732,6 +1780,7 @@ impl KernelSet {
         };
         let mut set = Self {
             copy_f32: pipeline("copy_f32")?,
+            dflash_mask_words_f32: pipeline("dflash_mask_words_f32")?,
             substitute_rows_f32: pipeline("substitute_rows_f32")?,
             dflash_conv_f32: pipeline("dflash_conv_f32")?,
             dflash_attention_f16: pipeline("dflash_attention_f16")?,
@@ -2188,10 +2237,37 @@ impl KernelSet {
         weight: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        self.rms_norm_f32_over(threads, shape, input, weight, output)
+    }
+
+    /// [`Self::rms_norm_f32`] over a threadgroup of `threads`, which sets the order of the squares' sum: a pipeline
+    /// that cannot hold it is refused, never run narrower. Gemma 4's post norm is held to it at its own width
+    /// ([`gemma4_post_norm_threads`]).
+    pub(crate) fn rms_norm_f32_over<'a>(
+        &'a self,
+        threads: usize,
+        shape: RmsNormShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("input", input.byte_len(), shape.input_bytes())?;
         at_least("weight", weight.byte_len(), shape.weight_bytes())?;
         at_least("output", output.byte_len(), shape.matrix_bytes())?;
-        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        if threads == 0
+            || !threads.is_multiple_of(32)
+            || threads > 1_024
+            || self.rms_norm_f32.max_threads_per_threadgroup() < threads
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "rms_norm_f32",
+                reason: format!(
+                    "a threadgroup of {threads} threads (the pipeline holds {})",
+                    self.rms_norm_f32.max_threads_per_threadgroup()
+                ),
+            });
+        }
         Ok(MetalDispatch::checked(
             &self.rms_norm_f32,
             vec![
@@ -2213,7 +2289,8 @@ impl KernelSet {
     /// under `scale` the product by the layer's scale, and under `next` the next norm of the sum `rms_norm(sum) ·
     /// next.0` into `next.1`. Every value is the one [`Self::rms_norm_f32`], [`Self::residual_add_f32`],
     /// [`Self::scale_in_place`] and [`Self::rms_norm_f32`] give in turn: the same per-thread order of squares over the
-    /// same threadgroup width, each product and sum rounded on its own
+    /// threadgroup width (that of [`gemma4_post_norm_threads`], [`Self::rms_norm_f32_over`] at it), each product and
+    /// sum rounded on its own
     /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). A row of at most sixteen columns a thread is held in
     /// registers, every read issued before the first reduction; one of at most 24 by the wide form, which holds more
     /// registers and is slower where sixteen hold the row; a wider one is walked by the loop. The form is a function of
@@ -2242,9 +2319,9 @@ impl KernelSet {
         at_least("weight", weight.byte_len(), shape.weight_bytes())?;
         at_least("h", h.byte_len(), shape.matrix_bytes())?;
         at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
-        // the threadgroup width of `rms_norm_f32`, so a thread sums the squares that kernel's thread sums: a pipeline
-        // that cannot hold it is refused, never run narrower
-        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        // the width the row's own width names, the one `rms_norm_f32_over` is held to: a pipeline that cannot hold it
+        // is refused, never run narrower
+        let threads = gemma4_post_norm_threads(shape.columns());
         let variant = usize::from(half.is_some()) * 4
             + usize::from(scale.is_some()) * 2
             + usize::from(next.is_some());
@@ -3248,6 +3325,45 @@ impl KernelSet {
         ))
     }
 
+    /// **The words a draft never proposes written out of the drafter head's logits** (`dflash_mask_words_f32`, ADR-0016
+    /// amendment of 2026-12-16): of `rows` rows of `vocabulary` logits, each of the `count` words of `list` (`u32`, below
+    /// `vocabulary`) becomes negative infinity, so the row's greedy pick never takes it; every other logit keeps its bits.
+    /// NVIDIA's `dflash_mask_words_f32` over a window that holds the whole vocabulary, except that a listed logit that
+    /// holds no number stays NaN: a row of nothing but NaN still names no token (`GreedyPickRepr::of_row`).
+    pub fn dflash_mask_words_f32<'a>(
+        &'a self,
+        (rows, vocabulary, count): (u32, u32, u32),
+        list: impl KernelInput<'a>,
+        logits: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || vocabulary == 0 || count == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "dflash_mask_words_f32",
+                reason: format!("{rows} rows of {vocabulary} logits, {count} words"),
+            });
+        }
+        let logits_bytes = (rows as usize)
+            .checked_mul(vocabulary as usize)
+            .and_then(|elements| elements.checked_mul(4))
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel: "dflash_mask_words_f32",
+                reason: format!("{rows} rows of {vocabulary} logits overflow a size"),
+            })?;
+        at_least("words", list.byte_len(), count as usize * 4)?;
+        at_least("logits", logits.byte_len(), logits_bytes)?;
+        let threads = 32.min(self.dflash_mask_words_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.dflash_mask_words_f32,
+            vec![
+                logits.bind(),
+                list.bind(),
+                MetalBinding::Inline(words(&[count, vocabulary, rows])),
+            ],
+            [(count as usize).div_ceil(threads), rows as usize, 1],
+            [threads, 1, 1],
+        ))
+    }
+
     /// **Image rows into embedding rows**: row `r` of `output` (`rows` rows of `width` floats)
     /// becomes the half row `map[r] - 1` of `source` where `map[r]` is not zero (widened exactly),
     /// and stays where it is zero.
@@ -3666,8 +3782,9 @@ impl KernelSet {
     /// affine twin of 2026-12-07): `output = input · weightsᵀ` for one token row of float activations, in that row's own
     /// `f32` order. A `Q4_0` plane runs `vec_decode_q40_lone_row`, two SIMD groups of [`LONE_ROW_WEIGHT_ROWS`] weight
     /// rows a threadgroup, its bits [`crate::test_support::lone_row_product_oracle`]'s; an affine plane (its rows in
-    /// groups of 32, `group_shift` 5) runs `vec_decode_affine_lone_row_b<bits>`, a threadgroup a group of 32 rows and a
-    /// lane a row, its [`LONE_AFFINE_SPLIT`] SIMD groups taking the steps in turn, its bits
+    /// groups of 32, `group_shift` 5) runs `vec_decode_affine_lone_row_b<bits>`, a threadgroup 32, 16 or 8 rows of a
+    /// group and one, two or four lanes a row, its [`LONE_AFFINE_SPLIT`] SIMD groups' lanes taking the steps in turn
+    /// over the partial sums [`lone_affine_partials`] names for the shape, its bits
     /// [`crate::test_support::lone_row_affine_oracle`]'s. Neither is the tile's, so the engines run it only for a pass of
     /// one decode row under the plan's `lone-decode-row` entry. Only where [`Self::lone_row_serves`] says so.
     pub fn gemv_lone_row<'a>(
@@ -3677,6 +3794,26 @@ impl KernelSet {
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let partials = lone_affine_partials(shape.rows(), shape.columns());
+        self.gemv_lone_row_over(partials, shape, weights, input, output)
+    }
+
+    /// [`Self::gemv_lone_row`] with an affine plane's sums cut into `partials` (8, 16 or 32, see
+    /// [`lone_affine_partials`]); a `Q4_0` plane takes no cut.
+    pub(crate) fn gemv_lone_row_over<'a>(
+        &'a self,
+        partials: u32,
+        shape: GemvShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if ![8, 16, 32].contains(&partials) {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_lone_row",
+                reason: format!("{partials} partial sums (8, 16 or 32)"),
+            });
+        }
         let refused = || MetalError::InvalidShape {
             kernel: "gemv_lone_row",
             reason: format!(
@@ -3724,11 +3861,15 @@ impl KernelSet {
                         shape.group_shift(),
                         setting.bits(),
                         setting.group() as u32,
-                        LONE_AFFINE_SPLIT,
+                        partials,
                         affine_header(setting),
                     ])),
                 ],
-                [(shape.rows() as usize).div_ceil(32), 1, 1],
+                [
+                    (shape.rows() as usize).div_ceil((32 * LONE_AFFINE_SPLIT / partials) as usize),
+                    1,
+                    1,
+                ],
                 [
                     fixed_threads(pipeline, LONE_AFFINE_SPLIT as usize * SIMD_WIDTH)?,
                     1,

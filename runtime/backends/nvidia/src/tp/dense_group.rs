@@ -28,7 +28,7 @@
 //! steps of the feed-forward, and the context projection whole; a draft pass's output and down products are added over
 //! the ranks by the group's exchange, and rank zero runs the head ([`TensorGroup::gemma4_draft`]).
 //!
-//! **What the group does not carry.** No E4M3 cache, no one-byte-budget pool (the pools, and the drafter's contexts, are
+//! **What the group does not carry.** No one-byte-budget pool (the pools, and the drafter's contexts, are
 //! whole at the cut, the counted road of the hybrid group) and no seat image. A decode step may be left on the cards and greedy steps
 //! chained (ABI 44 group 41): the ranks meet at their exchanges on the cards, with no host turn between two steps.
 
@@ -119,6 +119,7 @@ impl TensorGroup<DenseEngine> {
         inner: &mut dyn WeightSource,
         (limits, layers_limit): (EngineLimits, Option<usize>),
         wanted: Option<exchange::ExchangeWire>,
+        kv_e4m3: bool,
     ) -> R<Self> {
         if !shape.is_dense() {
             return Err(EngineError(
@@ -152,6 +153,7 @@ impl TensorGroup<DenseEngine> {
                 &mut source,
                 (limits, layers_limit),
                 place,
+                kv_e4m3,
             )?
             .filled_from(&mut source)?;
             // a rank that read every layer is held to the rule's ranges and answers the bytes the rule places on it
@@ -203,6 +205,7 @@ impl TensorGroup<DenseEngine> {
             &mut GgufSource(&mut file),
             (limits, layers_limit),
             wanted,
+            false,
         )
     }
 

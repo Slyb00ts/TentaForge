@@ -1,8 +1,8 @@
 // =============================================================================
 // File: paged_flash_e4m3_check.rs
-// Description: The E4M3 paged flash prompt attention against the f16 one: a pool of random E4M3 rows (codes, then an
-//              f32 scale, stride d+4) and the same pool decoded to f16 on the host (code value times scale, rounded
-//              to nearest-even); both kernels must answer the same bits. Also the time of each.
+// Description: The E4M3 paged flash prompt attention against the f16 one: a pool of random E4M3 codes (read under a static
+//              key and value scale, the launch's last words) and the same pool decoded to f16 on the host (code value
+//              times scale, rounded to nearest-even); both kernels must answer the same bits. Also the time of each.
 // Example: cargo run --release -p tenta-backend-nvidia --features nvidia --example paged_flash_e4m3_check
 // =============================================================================
 
@@ -92,12 +92,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         order.swap(i, j);
     }
     let rows_total = max_blocks * kv_heads * bp;
-    let stride = d + 4;
+    let scales = [0.7f32, 1.3f32];
     let mut pools_e4m3 = [Vec::new(), Vec::new()];
     let mut pools_f16 = [Vec::new(), Vec::new()];
     for which in 0..2 {
+        let scale = scales[which];
         for _ in 0..rows_total {
-            let scale = 0.5 + rng.f32().abs() * 1.5;
             let mut codes = Vec::with_capacity(d);
             for _ in 0..d {
                 let mut c = ((rng.f32() * 0.5 + 0.5) * 255.0) as u8;
@@ -107,13 +107,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 codes.push(c);
             }
             pools_e4m3[which].extend_from_slice(&codes);
-            pools_e4m3[which].extend_from_slice(&scale.to_le_bytes());
             for c in codes {
                 pools_f16[which].extend_from_slice(&half(decode(c) * scale).to_le_bytes());
             }
         }
     }
-    let _ = stride;
     let (_a, f16m) = {
         let k = paged_flash_prompt_f16(t, d as u32).map_err(e)?;
         let m = card.load_ptx(k.image.text())?;
@@ -144,7 +142,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                vd: &_,
                p0: usize,
                rows: usize,
-               q: &[f32]|
+               q: &[f32],
+               cache: &[f32]|
      -> Result<(Vec<f32>, f64), Box<dyn std::error::Error>> {
         let table: Vec<u8> = (0..rows)
             .flat_map(|_| order.iter().flat_map(|b| b.to_le_bytes()))
@@ -155,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (td, ld) = (up(&table)?, up(&lens)?);
         let qd = up(&q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let out = card.alloc(rows * q_heads * d * 4)?;
-        let args = vec![
+        let mut args = vec![
             Arg::Ptr(&qd),
             Arg::Ptr(kd),
             Arg::Ptr(vd),
@@ -168,6 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::U32(rows as u32),
             Arg::U32(scale.to_bits()),
         ];
+        args.extend(cache.iter().map(|s| Arg::U32(s.to_bits())));
         let cfg =
             paged_flash_launch_config(rows as u32, rows as u32, q_heads as u32).ok_or("launch")?;
         function.launch(cfg.grid, cfg.block, 0, &args, None)?;
@@ -191,8 +191,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for p0 in [0usize, 256, 768, 1792] {
         let rows = 256usize;
         let q: Vec<f32> = (0..rows * q_heads * d).map(|_| rng.f32() * 2.0).collect();
-        let (want, tf) = run(&f16m, &k16, &v16, p0, rows, &q)?;
-        let (got, te) = run(&e4m3m, &k8, &v8, p0, rows, &q)?;
+        let (want, tf) = run(&f16m, &k16, &v16, p0, rows, &q, &[])?;
+        let (got, te) = run(&e4m3m, &k8, &v8, p0, rows, &q, &scales)?;
         let same = got
             .iter()
             .zip(&want)

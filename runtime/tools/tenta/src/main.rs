@@ -10426,6 +10426,14 @@ fn span_cards(
         _ => {}
     }
     let (layers, tail) = stage_layers_of_manifest(manifest, &shape)?;
+    // the blocks the model's table addresses (ABI 74), the most a span's pool is cut to below: a balanced split may give
+    // only the pool past it
+    let span_reach = first_reports
+        .as_ref()
+        .and_then(|reports| reports.models.first())
+        .map(|(block, _)| (block.most_pool_bytes, block.cache_layers))
+        .filter(|(reach, _)| *reach > 0)
+        .map(|(reach, cached)| reach / cached.saturating_mul(per_block).max(1));
     // **What every rank of a group of each size holds, answered by the backend** (ABI 23 group 25
     // `get_tensor_placement`): the attention layout, the key heads and slices each rank caches, a
     // pool block's cost to it, its weights, its exchange and its working set — by the residency
@@ -10574,7 +10582,14 @@ fn span_cards(
                 let granule = first_reports
                     .as_ref()
                     .map_or(0, |reports| reports.capabilities.allocation_granule);
-                stage_split(&layers, &tail, (per_block, granule), &devices)?
+                span_split(
+                    arguments.backend,
+                    &shape,
+                    (&layers, &tail),
+                    (per_block, granule),
+                    &devices,
+                    span_reach,
+                )?
             }
         }
     };
@@ -10623,14 +10638,42 @@ fn span_cards(
             if arguments.split.is_some() {
                 break;
             }
-            let (again, _) = stage_split(&layers, &tail, (per_block, granule), &devices)?;
+            let (again, _) = span_split(
+                arguments.backend,
+                &shape,
+                (&layers, &tail),
+                (per_block, granule),
+                &devices,
+                span_reach,
+            )?;
             if again == ends || priced.iter().any(|(seen, _, _)| *seen == again) {
                 break;
             }
             ends = again;
         }
-        // the priced split of the largest pool (the last priced of equal pools), its own figures on its cards
-        match priced.into_iter().max_by_key(|(_, blocks, _)| *blocks) {
+        // the priced split of the largest pool (the last priced of equal pools), its own figures on its cards; where the
+        // backend's row prices the stages (`backend::span_stage_costs`), the priced split of the least slowest stage among
+        // those whose pool reaches the largest priced pool cut at the model's reach (the balance of `span_split`, kept
+        // across the re-pricing)
+        let costs = backend::span_stage_costs(arguments.backend, &shape);
+        let floor = priced
+            .iter()
+            .map(|(_, blocks, _)| *blocks)
+            .max()
+            .map(|most| span_reach.map_or(most, |reach| most.min(reach)));
+        let chosen = match (costs, floor) {
+            (Some(costs), Some(floor)) if arguments.split.is_none() => priced
+                .into_iter()
+                .filter(|(_, blocks, _)| *blocks >= floor)
+                .min_by_key(|(ends, blocks, _)| {
+                    (
+                        costs.slowest(&layers, ends).unwrap_or(u64::MAX),
+                        std::cmp::Reverse(*blocks),
+                    )
+                }),
+            _ => priced.into_iter().max_by_key(|(_, blocks, _)| *blocks),
+        };
+        match chosen {
             Some((chosen, blocks, answers)) => {
                 for ((device, answer), headroom) in devices.iter_mut().zip(&answers).zip(&headrooms)
                 {
@@ -11965,6 +12008,51 @@ fn a_drafter_may_attach(arguments: &Arguments) -> bool {
     }
 }
 
+/// **A span by layers' split** (no `--split` written): where the backend's measured row prices its stages
+/// (`backend::span_stage_costs`), the split whose slowest stage costs least among those that keep the pool's blocks up to
+/// the model's `reach` (`tenta_serving::stages::balanced_stage_split`), else the pool's own split (`stage_split`). Prints
+/// the balanced ends beside the pool's where they differ.
+fn span_split(
+    backend: backend::Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    (layers, tail): (
+        &[tenta_serving::stages::StageLayer],
+        &tenta_serving::stages::StageTail,
+    ),
+    (per_block, granule): (u64, u64),
+    devices: &[tenta_serving::stages::StageDevice],
+    reach: Option<u64>,
+) -> io::Result<(Vec<u32>, u64)> {
+    let Some(costs) = backend::span_stage_costs(backend, shape) else {
+        return stage_split(layers, tail, (per_block, granule), devices);
+    };
+    let (ends, blocks, pool_ends) = tenta_serving::stages::balanced_stage_split(
+        layers,
+        tail,
+        (per_block, granule),
+        devices,
+        &costs,
+        reach,
+    )?;
+    if ends != pool_ends {
+        let words = |ends: &[u32]| {
+            ends.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let slowest = |ends: &[u32]| costs.slowest(layers, ends).unwrap_or(0);
+        println!(
+            "tenta serve span split=balanced layer_ends={} pool_ends={} slowest_us={} pool_slowest_us={} blocks={blocks}",
+            words(&ends),
+            words(&pool_ends),
+            slowest(&ends),
+            slowest(&pool_ends),
+        );
+    }
+    Ok((ends, blocks))
+}
+
 /// **Whether the served model is an in-process tensor group** (`--span tensor` over several cards, no member).
 fn in_process_tensor_group(arguments: &Arguments) -> bool {
     arguments.tensor_span && arguments.member.is_none() && arguments.devices.len() > 1
@@ -11975,7 +12063,7 @@ fn in_process_tensor_group(arguments: &Arguments) -> bool {
 /// its plan read this one list.
 fn serving_preference(arguments: &Arguments) -> Option<&'static [&'static str]> {
     arguments.command.answers_requests().then(|| {
-        backend::serving_drafters(
+        let list = backend::serving_drafters(
             arguments.backend,
             &served_file_targets(arguments),
             if !spans_cards(arguments) {
@@ -11985,7 +12073,14 @@ fn serving_preference(arguments: &Arguments) -> Option<&'static [&'static str]> 
             } else {
                 backend::DrafterPlace::Elsewhere
             },
-        )
+        );
+        // a drafter a measured row shows a loss attaches only where the operator writes `--drafter on`
+        // (`--drafter-id` names it whatever the list says)
+        if arguments.drafter_forced {
+            list
+        } else {
+            backend::unwritten_serving_drafters(arguments.backend, list)
+        }
     })
 }
 
@@ -28071,7 +28166,7 @@ mod ",
         ));
         // the pool is cut from the boundaries the figures priced, and a moved boundary is priced again
         assert!(cards.contains(
-            "let (again, _) = stage_split(&layers, &tail, (per_block, granule), &devices)?; if again == ends || priced.iter().any(|(seen, _, _)| *seen == again) { break; } ends = again;"
+            "let (again, _) = span_split( arguments.backend, &shape, (&layers, &tail), (per_block, granule), &devices, span_reach, )?; if again == ends || priced.iter().any(|(seen, _, _)| *seen == again) { break; } ends = again;"
         ));
         assert!(cards.contains(
             "let blocks = stage_pool(&layers, &tail, (per_block, granule), &devices, &ends)?; priced.push((ends.clone(), blocks, answers));"

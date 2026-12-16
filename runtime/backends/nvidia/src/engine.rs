@@ -509,6 +509,24 @@ pub trait WeightSource {
     /// # Errors
     /// An unknown tensor or one of another type.
     fn f32s(&mut self, name: &str) -> R<Vec<u8>>;
+    /// **A declared optional `f32` scalar** (a cached layer's static cache scale, `F32 [1]`): `None` where the source
+    /// names no tensor `name`, its one value where it names one of that type and shape. A tensor of the name of any
+    /// other type or shape is refused by name, never read as absent. It is a launch word read on the host, not a
+    /// resident weight, so a tensor group's weight ledger never counts it.
+    ///
+    /// # Errors
+    /// A tensor of the name that is not one `f32`, or a read that fails.
+    fn scalar(&mut self, name: &str) -> R<Option<f32>>;
+}
+
+/// The one `f32` of `bytes`, the scalar `name`'s.
+///
+/// # Errors
+/// Bytes that are not four.
+pub(crate) fn one_f32(name: &str, bytes: &[u8]) -> R<f32> {
+    <[u8; 4]>::try_from(bytes)
+        .map(f32::from_le_bytes)
+        .map_err(|_| EngineError(format!("{name} holds {} bytes, not one f32", bytes.len())))
 }
 
 /// The weights of a GGUF file.
@@ -595,8 +613,11 @@ impl WeightSource for GgufSource<'_> {
             .get(name)
             .ok_or_else(|| EngineError(format!("no tensor {name}")))?
             .dims;
+        let first = *dims
+            .first()
+            .ok_or_else(|| EngineError(format!("{name} has no dimensions")))?;
         Ok((
-            u32::try_from(dims[0]).map_err(fail)?,
+            u32::try_from(first).map_err(fail)?,
             // a vector is one row
             u32::try_from(dims.get(1).copied().unwrap_or(1)).map_err(fail)?,
         ))
@@ -641,6 +662,20 @@ impl WeightSource for GgufSource<'_> {
 
     fn f32s(&mut self, name: &str) -> R<Vec<u8>> {
         self.0.read_tensor(name).map_err(fail)
+    }
+
+    fn scalar(&mut self, name: &str) -> R<Option<f32>> {
+        let Some(tensor) = self.0.tensors.get(name) else {
+            return Ok(None);
+        };
+        if tensor.ty != crate::loader::GGML_F32 || tensor.dims.as_slice() != [1] {
+            return Err(EngineError(format!(
+                "{name} is ggml type {} of dimensions {:?}, not F32 [1]",
+                tensor.ty, tensor.dims
+            )));
+        }
+        let bytes = self.0.read_tensor(name).map_err(fail)?;
+        one_f32(name, &bytes).map(Some)
     }
 }
 
@@ -1000,7 +1035,7 @@ pub(crate) fn block_scaled_launch(
         }
         BlockScaledKernel::Tiled => mxfp4_gemm::launch_config_tiled(k, n, m).map_err(shown),
         BlockScaledKernel::Decode(i) => {
-            mxfp4_gemm::launch_config_deep(k, n, m, DECODE_UNROLLS[i]).map_err(shown)
+            mxfp4_gemm::launch_config_deep(k, n, m, DECODE_UNROLLS[i], nvfp4).map_err(shown)
         }
     }
 }
@@ -2002,6 +2037,39 @@ fn weight_cut(
     }
 }
 
+/// **A cached layer's static cache scales** (`k_scale`, `v_scale`; ADR-0050 amendment of 2026-12-16): the release's
+/// declared scales its converted file carries as `blk.<layer>.attn_k.cache_scale` and `attn_v.cache_scale` (`F32 [1]`,
+/// the multiplier a code's value is read back by), or 1 for both where the file declares none (vLLM's default for a
+/// static FP8 cache without a checkpoint's scales: a magnitude to 448 is held, past it saturates). A pool of half
+/// precision reads neither.
+///
+/// # Errors
+/// One of the two declared without the other, a tensor of either name that is not `F32 [1]`, or a scale that is not a
+/// positive normal number.
+pub(crate) fn layer_cache_scales(source: &mut dyn WeightSource, layer: usize) -> R<(f32, f32)> {
+    let mut read = |plane: &str| -> R<Option<f32>> {
+        let name = format!("blk.{layer}.attn_{plane}.cache_scale");
+        // absent only where the source names no such tensor ([`WeightSource::scalar`]); one it names is `F32 [1]` or
+        // refused by name
+        let Some(value) = source.scalar(&name)? else {
+            return Ok(None);
+        };
+        if !(value.is_normal() && value > 0.0) {
+            return Err(EngineError(format!(
+                "{name} is {value}, not a positive normal scale"
+            )));
+        }
+        Ok(Some(value))
+    };
+    match (read("k")?, read("v")?) {
+        (Some(keys), Some(values)) => Ok((keys, values)),
+        (None, None) => Ok((1.0, 1.0)),
+        _ => Err(EngineError(format!(
+            "blk.{layer} declares one of its two cache scales"
+        ))),
+    }
+}
+
 /// **A vector cut**: its `f32` values' bytes allocated unwritten and named in `fill`.
 fn vector(
     card: &Arc<Card>,
@@ -2039,6 +2107,8 @@ enum Mixer {
         k_norm: DeviceBuffer,
         k_pool: DeviceBuffer,
         v_pool: DeviceBuffer,
+        /// The layer's static cache scales ([`layer_cache_scales`]), read by an E4M3 pool's writer and readers.
+        cache_scales: (f32, f32),
     },
 }
 
@@ -2110,9 +2180,6 @@ struct FlashSplit {
 /// The model's shape, read from the GGUF metadata.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineShape {
-    /// **An E4M3 cache of this shape holds codes alone**: a byte an element and no scale a position (Gemma 4's pool,
-    /// ADR-0050 amendment of 2026-12-15); false where it holds E4M3 rows beside an `f32` scale (the dense cache).
-    pub e4m3_codes_alone: bool,
     pub layers: usize,
     pub hidden: u32,
     pub q_heads: u32,
@@ -2132,7 +2199,7 @@ pub struct EngineShape {
 
 /// **The registered host bytes of the streamed key/value store** of `attention_layers` layers whose pool holds
 /// `streamed_blocks` blocks past its resident prefix, a block of one layer `block_bytes_per_layer` bytes of keys and
-/// values together (f16, or E4M3 rows with their scales) and `lane_bytes_per_layer` of the layer's lane past them (the
+/// values together (f16, or E4M3 codes) and `lane_bytes_per_layer` of the layer's lane past them (the
 /// `Stream` engine's indexer lane, which a spilled block takes with it; zero for every other engine): the keys, values and
 /// lanes of every attention layer's streamed blocks and one spare block.
 #[must_use]
@@ -2168,14 +2235,11 @@ pub(crate) fn streamed_store_pieces(
     )
 }
 
-/// **Bytes one pool block of one cached layer of `shape` takes**, keys and values: E4M3 rows (`head_dim` codes and an
-/// `f32` scale a position and key head, or the codes alone where [`EngineShape::e4m3_codes_alone`]) under `kv_e4m3`,
-/// else half precision.
+/// **Bytes one pool block of one cached layer of `shape` takes**, keys and values: E4M3 codes (a byte an element, the
+/// layer's static scales the launch's, [`kv_e4m3::block_bytes`]) under `kv_e4m3`, else half precision.
 #[must_use]
 pub(crate) const fn pool_block_bytes_of(shape: &EngineShape, kv_e4m3: bool) -> u64 {
-    if kv_e4m3 && shape.e4m3_codes_alone {
-        2 * shape.kv_heads as u64 * CUDA_POOL_BLOCK_POSITIONS as u64 * shape.head_dim as u64
-    } else if kv_e4m3 {
+    if kv_e4m3 {
         2 * kv_e4m3::block_bytes(shape.kv_heads, CUDA_POOL_BLOCK_POSITIONS, shape.head_dim)
     } else {
         shape.kv_block_bytes_per_layer()
@@ -2275,8 +2339,8 @@ pub struct Engine {
     _class_accounts: Vec<tenta_cache::device_ledger::Account>,
     /// How the recurrent state is stored (`F32` unless an option chose a lower precision).
     state_format: recurrence::StateFormat,
-    /// Whether the attention layers' pools hold E4M3 rows (`head_dim` code bytes then an `f32` scale) in place of half
-    /// precision.
+    /// Whether the attention layers' pools hold E4M3 codes (a byte an element under the layer's static scales,
+    /// [`layer_cache_scales`]) in place of half precision.
     kv_e4m3: bool,
     /// Whether the step in flight leaves out the vocabulary head ([`Self::step_headless`]).
     skip_head: bool,
@@ -2837,7 +2901,6 @@ impl Engine {
     pub fn shape_of(file: &GgufFile) -> R<EngineShape> {
         let u = |k: &str| file.unsigned(k).map_err(fail);
         Ok(EngineShape {
-            e4m3_codes_alone: false,
             // a model with a multi-token-prediction block keeps it after its last layer: the engine runs the others
             layers: (u("qwen35.block_count")?
                 - file.unsigned("qwen35.nextn_predict_layers").unwrap_or(0))
@@ -2890,7 +2953,7 @@ impl Engine {
         limits: EngineLimits,
         layers_limit: Option<usize>,
     ) -> R<Self> {
-        Self::from_source_with(card, shape, file, limits, layers_limit, None)
+        Self::from_source_with(card, shape, file, limits, layers_limit, None, false)
     }
 
     /// [`Self::from_source`] with the recurrent state stored in `state_format` (the plan's `recurrent-state` role).
@@ -2908,8 +2971,8 @@ impl Engine {
         Self::from_source_in_kv(card, shape, file, limits, layers_limit, state_format, false)
     }
 
-    /// [`Self::from_source_in`] with the attention pools allocated as an E4M3 cache when `kv_e4m3` (rows of `head_dim`
-    /// codes and an `f32` scale, the dense engine's layout; the keys are rotated in `f32` first, then quantised).
+    /// [`Self::from_source_in`] with the attention pools allocated as an E4M3 cache when `kv_e4m3` (a code an element under
+    /// the layer's static scales, the dense engine's layout; the keys are rotated in `f32` first, then quantised).
     ///
     /// # Errors
     /// As [`Self::from_source`], and a head width the E4M3 cache is not built for under `kv_e4m3`.
@@ -3011,10 +3074,12 @@ impl Engine {
 
     /// [`Self::from_source`] for one rank of a tensor group: `source` answers the rank's shards, `shape` is the
     /// rank's, and every product whose contraction the group splits (`ssm_out`, `attn_output`, `ffn_down`) runs
-    /// over the rank's pieces and is completed by `exchange` before the residual add.
+    /// over the rank's pieces and is completed by `exchange` before the residual add. Its pools hold E4M3 codes under
+    /// `kv_e4m3` (the rank's own key heads, each layer's static scales the whole model's), else half precision.
     ///
     /// # Errors
-    /// What [`Self::from_source`] refuses, or a card without the BF16 `mma` product.
+    /// What [`Self::from_source`] refuses, a card without the BF16 `mma` product, or a head width the E4M3 cache is not
+    /// built for under `kv_e4m3`.
     pub(crate) fn from_source_with(
         card: &Arc<Card>,
         shape: &EngineShape,
@@ -3022,7 +3087,14 @@ impl Engine {
         limits: EngineLimits,
         layers_limit: Option<usize>,
         exchange: Option<Box<dyn Exchange>>,
+        kv_e4m3: bool,
     ) -> R<Self> {
+        if kv_e4m3 && !kv_e4m3_width_served(shape.head_dim) {
+            return Err(EngineError(format!(
+                "the E4M3 key/value cache is not built for heads of {}",
+                shape.head_dim
+            )));
+        }
         // the direct road (examples, tests) keeps the exact `f32` state; a served model takes its plan's
         let state_format = recurrence::StateFormat::F32;
         Self::build(
@@ -3033,7 +3105,7 @@ impl Engine {
             layers_limit,
             exchange,
             state_format,
-            false,
+            kv_e4m3,
             false,
         )
         .map_err(|error| {
@@ -3913,6 +3985,7 @@ impl Engine {
                     )?,
                     q_norm: vector(card, file, &mut fill, &n("attn_q_norm.weight"))?,
                     k_norm: vector(card, file, &mut fill, &n("attn_k_norm.weight"))?,
+                    cache_scales: layer_cache_scales(file, layer)?,
                     k_pool: pool_buffer(
                         card,
                         pool_bytes,
@@ -9179,7 +9252,10 @@ impl Engine {
                     k_norm,
                     k_pool,
                     v_pool,
+                    cache_scales,
                 } => {
+                    // an E4M3 pool's layer scales, every launch over it taking them last
+                    let cache_scales = kernels.e4m3.as_ref().map(|_| *cache_scales);
                     let attention_ordinal = attention_seen;
                     attention_seen += 1;
                     let own = [k_pool, v_pool, table_d];
@@ -9432,7 +9508,10 @@ impl Engine {
                                     Arg::U32(max_blocks),
                                     Arg::U32(tokens_per),
                                     f(1.0 / (head_dim as f32).sqrt()),
-                                ],
+                                ]
+                                .into_iter()
+                                .chain(cache_scales.into_iter().flat_map(|(k, v)| [f(k), f(v)]))
+                                .collect::<Vec<_>>(),
                                 Some(stream),
                             )?;
                             Ok(())
@@ -9462,6 +9541,7 @@ impl Engine {
                                         cos: cos_d,
                                         sin: sin_d,
                                         block_bytes: cache_block_bytes,
+                                        scales: cache_scales.unwrap_or((1.0, 1.0)),
                                     },
                                     None => pass_attention::KeyAppend::F16 {
                                         append: &kernels.append,
@@ -9510,6 +9590,7 @@ impl Engine {
                                         && verify_plan.is_none(),
                                     quantized: None,
                                     scale: 1.0 / (head_dim as f32).sqrt(),
+                                    cache_scales,
                                     place: None,
                                     select: None,
                                     store: None,
@@ -10793,7 +10874,6 @@ impl EngineShape {
     #[must_use]
     pub const fn of_dense(shape: &crate::dense::DenseShape) -> Self {
         Self {
-            e4m3_codes_alone: false,
             layers: shape.layers,
             hidden: shape.hidden,
             q_heads: shape.q_heads,
@@ -11957,7 +12037,6 @@ mod tests {
 
     fn qwen38_27b() -> EngineShape {
         EngineShape {
-            e4m3_codes_alone: false,
             layers: 64,
             hidden: 5120,
             q_heads: 24,

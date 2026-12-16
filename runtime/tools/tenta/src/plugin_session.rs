@@ -6139,7 +6139,19 @@ impl PluginHost {
                 // An id that names no drafter for this file must not look like a run that wanted
                 // none.
                 Some(id) => format!("--drafter-id {id} names no drafter for this model file"),
-                None => "no pinned drafter is catalogued for this model file".to_owned(),
+                None => match target.as_ref().and_then(|target| {
+                    tenta_serving::dflash::CATALOGUE.iter().find(|entry| {
+                        entry.drafts_for(target)
+                            && crate::backend::drafter_written_only(self.chosen, entry.id)
+                    })
+                }) {
+                    // a measured row keeps it out of a default start (`backend::DRAFTERS_WRITTEN_ONLY`)
+                    Some(entry) => format!(
+                        "{} attaches here only under a written --drafter on: a measured cell shows it a loss",
+                        entry.id
+                    ),
+                    None => "no pinned drafter is catalogued for this model file".to_owned(),
+                },
             };
             println!("tenta drafter=none reason=\"{reason}\" model={name}");
             uncatalogued_drafter(
@@ -7017,12 +7029,24 @@ impl PluginHost {
             && image.shape.selector.is_none()
             && image.shape.has_layer_windows()
         {
-            image.shape.never_proposed = model
+            let words: Vec<u32> = model
                 .draft_never_proposed()
                 .into_iter()
                 .filter(|word| *word < image.shape.vocabulary)
-                .take(tenta_serving::dflash::MAX_NEVER_PROPOSED)
                 .collect();
+            // a list past the shape's bound is refused by name, never cut (the review of 4756d924a, its Medium 3)
+            if words.len() > tenta_serving::dflash::MAX_NEVER_PROPOSED {
+                self.give_back_row(opened);
+                return Err(refused(
+                    "naming the words the drafter never proposes",
+                    &format!(
+                        "the target file names {} control words, past the {} a drafter's shape carries",
+                        words.len(),
+                        tenta_serving::dflash::MAX_NEVER_PROPOSED
+                    ),
+                ));
+            }
+            image.shape.never_proposed = words;
             if !image.shape.never_proposed.is_empty() {
                 println!(
                     "tenta drafter_never_proposed words={}",
@@ -13709,7 +13733,8 @@ mod drafter_candidate_tests {
     fn amd_drafts_with_dspine_only_where_it_reads_the_head() {
         use crate::backend::{Backend, drafts_for_target, dspine_passed_over, serving_drafters};
         use tenta_serving::dflash::{
-            DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH,
+            DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH,
+            SERVING_QWEN4_DFLASH,
         };
         for target in [mixed_target(), mxfp4_target()] {
             let targets = std::slice::from_ref(&target);
@@ -13732,7 +13757,12 @@ mod drafter_candidate_tests {
             assert_eq!(ids.first().copied(), Some(SERVING_DEFAULT), "{target:?}");
             assert_eq!(
                 serving_drafters(Backend::Amd, targets, crate::backend::DrafterPlace::OneCard),
-                &[SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, SERVING_DEFAULT],
+                &[
+                    SERVING_GEMMA4_DFLASH,
+                    SERVING_GEMMA4_12B_DFLASH,
+                    SERVING_QWEN4_DFLASH,
+                    SERVING_DEFAULT,
+                ],
                 "{target:?}: {ids:?}"
             );
             assert_eq!(
@@ -13746,12 +13776,21 @@ mod drafter_candidate_tests {
         }
         assert_eq!(
             serving_drafters(Backend::Amd, &[], crate::backend::DrafterPlace::OneCard),
-            &[SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, SERVING_DEFAULT]
+            &[
+                SERVING_GEMMA4_DFLASH,
+                SERVING_GEMMA4_12B_DFLASH,
+                SERVING_QWEN4_DFLASH,
+                SERVING_DEFAULT,
+            ]
         );
         // a span by layers or a member hosts no Qwen4 drafter (TF-P02-140)
         assert_eq!(
             serving_drafters(Backend::Amd, &[], crate::backend::DrafterPlace::Elsewhere),
-            &[SERVING_GEMMA4_DFLASH, SERVING_DEFAULT]
+            &[
+                SERVING_GEMMA4_DFLASH,
+                SERVING_GEMMA4_12B_DFLASH,
+                SERVING_DEFAULT
+            ]
         );
         // a file DSpine does not name is not "passed over": it never was DSpine's
         assert!(dspine_passed_over(Backend::Amd, &[stock_target()]).is_none());

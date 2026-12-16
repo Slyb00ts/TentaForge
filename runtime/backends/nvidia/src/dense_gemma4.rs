@@ -4140,6 +4140,7 @@ impl DenseEngine {
                 [combine_codes, &b.records],
             )),
             scale: 1.0,
+            cache_scales: None,
             // every layer is read at its place; a full layer's window is 0, every position
             place: Some(WindowedPlace {
                 offset: layer.offset,

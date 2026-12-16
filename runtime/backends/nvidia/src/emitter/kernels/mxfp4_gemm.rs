@@ -3411,17 +3411,24 @@ pub fn launch_config_tiled(k: u32, n: u32, m: u32) -> Result<LaunchConfig, GemmS
     Ok(config)
 }
 
-/// The launch of `mxfp4_w4a4_gemm_deep(.., unroll)`: [`launch_config`] with `K / 64` a multiple of `unroll`.
+/// The launch of `mxfp4_w4a4_gemm_deep(.., unroll)`: [`launch_config`] with `K / 64` a multiple of `unroll`; an NVFP4
+/// product's `K` a multiple of 128 too (its scales are tile-major blocks of two steps, so a row's second eight scale
+/// bytes of a step pair lie 64 bytes on: a `K` of 64 would read past the plane).
 ///
 /// # Errors
-/// [`GemmShapeRefusal`] as [`launch_config`], or [`GemmShapeRefusal::StepsNotAMultiple`].
+/// [`GemmShapeRefusal`] as [`launch_config`], [`GemmShapeRefusal::KNotAMultipleOf128`] (NVFP4), or
+/// [`GemmShapeRefusal::StepsNotAMultiple`].
 pub fn launch_config_deep(
     k: u32,
     n: u32,
     m: u32,
     unroll: u32,
+    nvfp4: bool,
 ) -> Result<LaunchConfig, GemmShapeRefusal> {
     let config = launch_config(k, n, m)?;
+    if nvfp4 && !k.is_multiple_of(128) {
+        return Err(GemmShapeRefusal::KNotAMultipleOf128(k));
+    }
     if !(k / 64).is_multiple_of(unroll.max(1)) {
         return Err(GemmShapeRefusal::StepsNotAMultiple(k / 64, unroll));
     }

@@ -1961,6 +1961,7 @@ fn expected_source_dimensions(
             {
                 (dimensions(&[1])?, 0)
             }
+            "attn_k.cache_scale" | "attn_v.cache_scale" => (dimensions(&[1])?, 0),
             _ => return Err(refusal("source name is not admitted")),
         };
         return Ok((dimensions, nvfp4_source_encoding(suffix, encoding, profile)));
@@ -2130,6 +2131,7 @@ fn qwen35_source_dimensions(
                 "ssm_norm.weight" => (&[state], 0),
                 "ssm_conv1d.weight" => (&[kernel, channels], 0),
                 "ssm_a" | "ssm_dt.bias" => (&[value_heads], 0),
+                "attn_k.cache_scale" | "attn_v.cache_scale" => (&[1], 0),
                 _ => return Err(refusal("source name is not admitted")),
             }
         }
@@ -2971,6 +2973,9 @@ fn expected_name_for_role(
         (_, 17) if mixed => "ssm_conv1d.weight",
         (_, 18) if mixed => "ssm_a",
         (_, 19) if mixed => "ssm_dt.bias",
+        // a release's static E4M3 cache scales, on a full-attention layer that carries them
+        (_, 38) if mixed => "attn_k.cache_scale",
+        (_, 39) if mixed => "attn_v.cache_scale",
         (_, 20) if nvfp4 => "attn_q.scale",
         (_, 21) if nvfp4 => "attn_k.scale",
         (_, 22) if nvfp4 => "attn_v.scale",
@@ -3028,6 +3033,16 @@ fn is_tensor_scale(profile: ResidentProfileKind, role: u32) -> bool {
         && (TENSOR_SCALE_ROLE_BASE..TENSOR_SCALE_ROLE_BASE + 12).contains(&role)
 }
 
+/// **A full-attention layer's static E4M3 cache scales** (ADR-0050 amendment of 2026-12-16): the keys' and the values'
+/// (`attn_k.cache_scale`, `attn_v.cache_scale`, one `f32` each), roles of a mixed profile's attention layer kept only
+/// where the file carries them; an E4M3 cache stores `e4m3(x / scale)` and reads its codes back times the scale.
+pub const CACHE_SCALE_ROLES: [u32; 2] = [38, 39];
+
+/// Whether `role` is a cache scale of a mixed profile, a role a file may leave out.
+fn is_cache_scale(profile: ResidentProfileKind, role: u32) -> bool {
+    profile.is_mixed() && CACHE_SCALE_ROLES.contains(&role)
+}
+
 /// **The norm roles a layer of this file carries**: the profile's, less every per-tensor scale the
 /// file does not hold. A matrix of the NVFP4 profile is NVFP4 or `Q8_0` as its file stores it
 /// (ADR-0016 amendment of 2026-11-12), and only an NVFP4 matrix may carry a tensor scale, so a
@@ -3040,6 +3055,22 @@ fn present_norm_roles(
 ) -> ExecutionArtifactResult<Vec<u32>> {
     let mut kept = try_vec_with_capacity(roles.len(), "norm role allocation failed")?;
     for role in roles {
+        if is_cache_scale(profile, *role) {
+            // a layer's two cache scales are declared together or not at all
+            let [keys, values] = CACHE_SCALE_ROLES.map(|role| {
+                expected_name_for_role(ordinal, role, profile)
+                    .map(|name| source_index(metadata, &name).is_ok())
+            });
+            let (keys, values) = (keys?, values?);
+            if keys != values {
+                return Err(refusal(
+                    "a layer declares one of its two cache scales (attn_k.cache_scale, attn_v.cache_scale)",
+                ));
+            }
+            if !keys {
+                continue;
+            }
+        }
         if is_tensor_scale(profile, *role) {
             let scale = expected_name_for_role(ordinal, *role, profile)?;
             if source_index(metadata, &scale).is_err() {
@@ -3060,7 +3091,9 @@ fn present_norm_roles(
 }
 /// The NVFP4 profile's constants per layer: the mixed profile's norms, then the per-tensor scale of
 /// every scaled NVFP4 plane (`20 + role`). The recurrent `attn_qkv` has no scale in the file.
-const NVFP4_FULL_NORM_ROLES: &[u32] = &[12, 13, 14, 15, 20, 21, 22, 23, 29, 30, 31];
+const NVFP4_FULL_NORM_ROLES: &[u32] = &[12, 13, 14, 15, 20, 21, 22, 23, 29, 30, 31, 38, 39];
+/// A mixed profile's full-attention norms and its cache scales where it carries them.
+const MIXED_ATTENTION_NORM_ROLES: &[u32] = &[12, 13, 14, 15, 38, 39];
 const NVFP4_RECURRENT_NORM_ROLES: &[u32] = &[12, 13, 16, 17, 18, 19, 29, 30, 31];
 const GEMMA_PLANE_ROLES: &[u32] = &[0, 1, 2, 3, 9, 10, 11, 34, 35];
 const GEMMA_NORM_ROLES: &[u32] = &[12, 13, 14, 15, 32, 33, 36, 37];
@@ -3076,7 +3109,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::Qwen35Hybrid
             | ResidentProfileKind::Qwen38Mxfp4,
             0,
-        ) => (DENSE_PLANE_ROLES, MIXED_FULL_NORM_ROLES),
+        ) => (DENSE_PLANE_ROLES, MIXED_ATTENTION_NORM_ROLES),
         (
             ResidentProfileKind::Qwen38Mixed
             | ResidentProfileKind::Qwen35Hybrid
@@ -3134,7 +3167,8 @@ fn expected_source_names(
         }
         for role in norms {
             let name = expected_name_for_role(ordinal, *role, profile)?;
-            if is_tensor_scale(profile, *role) && !scaled(&name) {
+            if (is_tensor_scale(profile, *role) || is_cache_scale(profile, *role)) && !scaled(&name)
+            {
                 continue;
             }
             names.push(name);
@@ -5622,7 +5656,9 @@ mod tests {
         assert!(source_index(&metadata, "blk.0.attn_qkv.scale").is_err());
         let full = &metadata.layers[3];
         let roles: Vec<u32> = full.norms.iter().map(|norm| norm.field_role).collect();
-        assert_eq!(roles, [12, 13, 14, 15, 20, 21, 22, 23, 29, 30, 31]);
+        assert_eq!(roles, [12, 13, 14, 15, 20, 21, 22, 23, 29, 30, 31, 38, 39]);
+        assert_eq!(encoding("blk.3.attn_k.cache_scale"), (0, 0, 4, 4));
+        assert!(source_index(&metadata, "blk.0.attn_k.cache_scale").is_err());
         let recurrent = &metadata.layers[0];
         let roles: Vec<u32> = recurrent.norms.iter().map(|norm| norm.field_role).collect();
         assert_eq!(roles, [12, 13, 16, 17, 18, 19, 29, 30, 31]);
@@ -5630,7 +5666,9 @@ mod tests {
         // Every scale role names its own plane's tensor with `.scale` for `.weight`.
         for (layer, kind) in [(3_u32, 0_u32), (0, 1)] {
             let (planes, norms) = expected_roles(ResidentProfileKind::Qwen36Nvfp4Mixed, kind);
-            for role in norms.iter().filter(|role| **role >= TENSOR_SCALE_ROLE_BASE) {
+            for role in norms.iter().filter(|role| {
+                **role >= TENSOR_SCALE_ROLE_BASE && !CACHE_SCALE_ROLES.contains(role)
+            }) {
                 let plane = role - TENSOR_SCALE_ROLE_BASE;
                 assert!(
                     planes.contains(&plane),
@@ -5676,8 +5714,22 @@ mod tests {
         });
         assert_eq!(
             present_norm_roles(&fewer, profile, 3, norms).expect("the held scales"),
+            [12, 13, 14, 15, 21, 22, 23, 29, 31, 38, 39]
+        );
+        // a release without static cache scales carries neither (ADR-0050 amendment of 2026-12-16)
+        let mut unscaled = fewer.clone();
+        unscaled
+            .sources
+            .retain(|source| !source.name.ends_with(".cache_scale"));
+        assert_eq!(
+            present_norm_roles(&unscaled, profile, 3, norms).expect("no cache scale"),
             [12, 13, 14, 15, 21, 22, 23, 29, 31]
         );
+        // a layer that declares one of its two cache scales is refused, never read as unscaled
+        let mut lone = fewer.clone();
+        lone.sources
+            .retain(|source| source.name != "blk.3.attn_v.cache_scale");
+        assert!(present_norm_roles(&lone, profile, 3, norms).is_err());
         let held = |name: &str| source_index(&fewer, name).is_ok();
         let names = expected_source_names(
             fewer.shape.layers as u32,

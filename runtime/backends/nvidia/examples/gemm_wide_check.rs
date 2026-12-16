@@ -142,7 +142,7 @@ mod real {
         );
 
         for unroll in [1u32, 2, 4, 8] {
-            if launch_config_deep(k, n, m, unroll).is_err() {
+            if launch_config_deep(k, n, m, unroll, false).is_err() {
                 continue;
             }
             let launch = launch_config(k, n, m).map_err(|x| format!("{x:?}"))?;

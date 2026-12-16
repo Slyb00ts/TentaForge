@@ -4227,6 +4227,30 @@ kernel void substitute_rows_f32(device const uint *map [[buffer(0)]],
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// dflash_mask_words_f32: the words a draft never proposes written out of the drafter head's logits (ADR-0016 amendment
+// of 2026-12-16, NVIDIA's `dflash_mask_words_f32`): of `rows` rows of `vocabulary` logits, each of the `count` words of
+// `words` set to negative infinity, so the row's greedy pick never takes it; a listed logit that holds no number stays
+// NaN, so a row of nothing but NaN still names no token. A thread a word of a row.
+// ---------------------------------------------------------------------------------------------
+struct MaskWordsParams {
+    uint count;
+    uint vocabulary;
+    uint rows;
+};
+
+kernel void dflash_mask_words_f32(device float *logits [[buffer(0)]],
+                                  device const uint *words [[buffer(1)]],
+                                  constant MaskWordsParams &params [[buffer(2)]],
+                                  uint2 at [[thread_position_in_grid]]) {
+    if (at.x < params.count && at.y < params.rows && words[at.x] < params.vocabulary) {
+        device float *logit = logits + ulong(at.y) * params.vocabulary + words[at.x];
+        if (!isnan(*logit)) {
+            *logit = -INFINITY;
+        }
+    }
+}
+
 kernel void copy_f32(device const float4 *source [[buffer(0)]],
                      device float4 *destination [[buffer(1)]],
                      constant uint &quads [[buffer(2)]],

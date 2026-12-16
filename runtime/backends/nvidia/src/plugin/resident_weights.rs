@@ -959,6 +959,15 @@ impl<A: NvidiaArena> WeightSource for ResidentWeights<'_, A> {
             .map_err(|refusal| EngineError(refusal.to_string()))?;
         Ok(bytes)
     }
+
+    fn scalar(&mut self, name: &str) -> R<Option<f32>> {
+        if source_named(self.sources, name).is_none() {
+            return Ok(None);
+        }
+        // a record of the name is an `f32` record of one value, or refused by name
+        let bytes = self.f32s(name)?;
+        crate::engine::one_f32(name, &bytes).map(Some)
+    }
 }
 
 #[cfg(test)]

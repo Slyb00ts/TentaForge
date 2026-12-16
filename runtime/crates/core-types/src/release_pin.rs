@@ -90,8 +90,8 @@ const QWEN_38_27B_MXFP4_LINEAGE: WeightLineage = WeightLineage {
 /// **The converted compressed-tensors NVFP4 file**: length and SHA-256 of what
 /// `convert_compressed_nvfp4` writes from the pinned sources below (TF-P02-139).
 const QWEN_38_27B_NVFP4: (u64, [u8; 32]) = (
-    21_662_810_784,
-    hex_digest(b"edfbbbfb69a4b021c5ef565831c6cc57b30796435561aa1d200e8557693524bf"),
+    21_662_813_728,
+    hex_digest(b"9e6bd447e3ce756a1b21284acb18c2dbba676c07fe6410516db3d38859d50c44"),
 );
 
 /// **Unsloth's NVFP4 export of Qwen 3.8 27B and the `Q4_K_M` GGUF whose metadata and tokenizer it
@@ -1690,7 +1690,7 @@ pub mod releases {
         family: crate::ModelFamily::Qwen35Hybrid,
         bytes: super::QWEN_38_27B_NVFP4.0,
         sha256: super::QWEN_38_27B_NVFP4.1,
-        tensors: 1_420,
+        tensors: 1_452,
         lineage: Some(&super::QWEN_38_27B_NVFP4_LINEAGE),
         rebuilt_from: None,
         recipe: Some(ConversionRecipe::CompressedNvfp4),

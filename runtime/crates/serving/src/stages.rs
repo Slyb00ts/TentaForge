@@ -158,6 +158,99 @@ pub fn stage_split(
     Ok((ends, pool))
 }
 
+/// **What a stage of a span pays a prompt pass**, from the backend's measured row: each layer that keeps no key/value
+/// cache (`recurrent`), each that does (`cached`), and what the first and the last stage pay beside their layers (the
+/// first stage's embedding and its upload, the last's head). One unit throughout (a row's microseconds a pass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageCosts {
+    pub recurrent: u64,
+    pub cached: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
+impl StageCosts {
+    /// Each layer's figure, in the model's order.
+    #[must_use]
+    pub fn of_layers(&self, layers: &[StageLayer]) -> Vec<u64> {
+        layers
+            .iter()
+            .map(|layer| {
+                if layer.cached {
+                    self.cached
+                } else {
+                    self.recurrent
+                }
+            })
+            .collect()
+    }
+
+    /// **The slowest stage of the split `ends` of `layers`** (`tenta_schedule::pipeline::slowest_stage`), `None` for
+    /// ends that are not a split of them.
+    #[must_use]
+    pub fn slowest(&self, layers: &[StageLayer], ends: &[u32]) -> Option<u64> {
+        let ends: Vec<usize> = ends.iter().map(|end| *end as usize).collect();
+        tenta_schedule::pipeline::slowest_stage(&self.of_layers(layers), &ends, |stage| {
+            self.extra(stage, ends.len())
+        })
+    }
+
+    /// What stage `stage` of `stages` pays beside its layers.
+    #[must_use]
+    pub const fn extra(&self, stage: usize, stages: usize) -> u64 {
+        let mut extra = 0_u64;
+        if stage == 0 {
+            extra = extra.saturating_add(self.first);
+        }
+        if stage + 1 == stages {
+            extra = extra.saturating_add(self.last);
+        }
+        extra
+    }
+}
+
+/// **A span's split by its stages' cost, within the pool** (the coordinator's order of 2026-12-16, prefill first): the
+/// split whose slowest stage costs least (`tenta_schedule::pipeline::balanced_ends`, `costs` the backend's measured row)
+/// among those whose every stage still holds the pool [`stage_split`] fits, cut at `reach` (the blocks the model's table
+/// addresses, ABI 74): no position a start would serve is given for the balance. Each stage's pool is priced from its
+/// own boundaries. Answers the ends and the pool, and the pool split's ends beside them (equal where the balance moved
+/// nothing).
+///
+/// # Errors
+/// As [`stage_split`].
+pub fn balanced_stage_split(
+    layers: &[StageLayer],
+    tail: &StageTail,
+    (per_block, granule): (u64, u64),
+    devices: &[StageDevice],
+    costs: &StageCosts,
+    reach: Option<u64>,
+) -> io::Result<(Vec<u32>, u64, Vec<u32>)> {
+    let (pool_ends, best) = stage_split(layers, tail, (per_block, granule), devices)?;
+    let floor = reach.map_or(best, |reach| best.min(reach));
+    let stages = devices.len();
+    let fits = |stage: usize, from: usize, to: usize| {
+        let (kept, cached) = stage_weights(layers, tail, &(from..to));
+        devices.get(stage).is_some_and(|device| {
+            blocks_of(*device, kept, 0, cached, (per_block, granule)) >= floor
+        })
+    };
+    let Some(ends) = tenta_schedule::pipeline::balanced_ends(
+        &costs.of_layers(layers),
+        stages,
+        |stage| costs.extra(stage, stages),
+        fits,
+    ) else {
+        return Ok((pool_ends.clone(), best, pool_ends));
+    };
+    let ends = ends
+        .into_iter()
+        .map(|end| u32::try_from(end).map_err(|_| io::Error::other("a layer past u32")))
+        .collect::<io::Result<Vec<u32>>>()?;
+    let pool = stage_pool(layers, tail, (per_block, granule), devices, &ends)?;
+    Ok((ends, pool, pool_ends))
+}
+
 /// **The pool, in blocks, every stage of a declared split holds**: the smallest any stage's card
 /// leaves room for once it holds its layers, the tail and its working set.
 pub fn stage_pool(
@@ -2360,6 +2453,60 @@ mod tests {
         )
         .expect("a split");
         assert!(ends[0] > 20, "the head's card took {} layers", 40 - ends[0]);
+    }
+
+    /// **A balanced split gives no pool a start would serve** (`balanced_stage_split`): a first stage that pays its
+    /// embedding beside eight equal layers on two equal cards keeps the pool's split while the pool is the whole reach
+    /// (no block to give), and takes fewer layers where the reach is below the pool, its slowest stage lighter and its
+    /// pool still the reach's. **Mutation caught:** the floor taken as the reach alone (the pool given past it), or the
+    /// costs' extra dropped (no move).
+    #[test]
+    fn a_balanced_split_keeps_the_pool_up_to_the_reach() {
+        let layers: Vec<StageLayer> = (0..8)
+            .map(|layer| StageLayer {
+                weight_bytes: 1 << 30,
+                cached: layer % 4 == 3,
+            })
+            .collect();
+        let tail = StageTail::whole(0);
+        let device = StageDevice {
+            free: 8 << 30,
+            fixed: 0,
+        };
+        let devices = [device, device];
+        let costs = StageCosts {
+            recurrent: 10,
+            cached: 10,
+            first: 25,
+            last: 0,
+        };
+        let (pool_ends, best) =
+            stage_split(&layers, &tail, (PER_BLOCK, 0), &devices).expect("a split");
+        assert_eq!(pool_ends, [4, 8]);
+        let (ends, pool, before) =
+            balanced_stage_split(&layers, &tail, (PER_BLOCK, 0), &devices, &costs, None)
+                .expect("a split");
+        assert_eq!(
+            (ends.as_slice(), pool, before.as_slice()),
+            (&[4_u32, 8][..], best, &[4_u32, 8][..])
+        );
+        let reach = best / 4;
+        let (ends, pool, before) = balanced_stage_split(
+            &layers,
+            &tail,
+            (PER_BLOCK, 0),
+            &devices,
+            &costs,
+            Some(reach),
+        )
+        .expect("a split");
+        assert_eq!(before, [4, 8]);
+        assert_eq!(ends, [3, 8]);
+        assert!(pool >= reach && pool < best, "{pool} {reach} {best}");
+        assert!(costs.slowest(&layers, &ends) < costs.slowest(&layers, &before));
+        assert_eq!(costs.slowest(&layers, &[3, 8]), Some(55));
+        assert_eq!(costs.slowest(&layers, &[4, 8]), Some(65));
+        assert_eq!(costs.slowest(&layers, &[2, 9]), None);
     }
 
     /// **A stage charges each cached layer's two pool arenas a granule of rounding** (2026-11-14, as a

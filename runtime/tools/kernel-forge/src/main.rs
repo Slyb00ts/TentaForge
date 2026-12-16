@@ -406,6 +406,22 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_gemma4_dflash_rank_full_seats(),
             "attention_flash_gemma4_dflash_rank_full_seats_gfx1201_v1.s",
         ),
+        "attention-flash-gemma4-dflash12b-sliding-seats" => (
+            kernels::attention_flash_wide::write_gemma4_dflash12b_sliding_seats(),
+            "attention_flash_gemma4_dflash12b_sliding_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-gemma4-dflash12b-full-seats" => (
+            kernels::attention_flash_wide::write_gemma4_dflash12b_full_seats(),
+            "attention_flash_gemma4_dflash12b_full_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-gemma4-dflash12b-rank-sliding-seats" => (
+            kernels::attention_flash_wide::write_gemma4_dflash12b_rank_sliding_seats(),
+            "attention_flash_gemma4_dflash12b_rank_sliding_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-gemma4-dflash12b-rank-full-seats" => (
+            kernels::attention_flash_wide::write_gemma4_dflash12b_rank_full_seats(),
+            "attention_flash_gemma4_dflash12b_rank_full_seats_gfx1201_v1.s",
+        ),
         "attention-flash-dspine-seats" => (
             kernels::attention_flash_wide::write_dspine_seats(),
             "attention_flash_dspine_seats_gfx1201_v1.s",
@@ -761,6 +777,8 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // **A chained greedy step's prologue** (ABI 44 group 41): each row's id from the previous
         // pass's pick word of its seat, and the pass's own selection page armed on the card.
         "chain-ids" => (kernels::chain_ids::write(), "chain_ids_gfx1201_v1.s"),
+        // **The words a draft never proposes** (ADR-0016 amendment of 2026-12-16): out of a drafter head's logits.
+        "mask-words" => (kernels::mask_words::write(), "f32_mask_words_gfx1201_v1.s"),
         "copy-flat" => (kernels::copy_flat::write(), "copy_flat_gfx1201_v1.s"),
         "copy-list" => (kernels::copy_flat::write_list(), "copy_list_gfx1201_v1.s"),
         "exchange-flags" => (
@@ -1477,6 +1495,22 @@ const EVERY: &[(&str, &str)] = &[
         "attention_flash_gemma4_dflash_rank_full_seats",
     ),
     (
+        "attention-flash-gemma4-dflash12b-sliding-seats",
+        "attention_flash_gemma4_dflash12b_sliding_seats",
+    ),
+    (
+        "attention-flash-gemma4-dflash12b-full-seats",
+        "attention_flash_gemma4_dflash12b_full_seats",
+    ),
+    (
+        "attention-flash-gemma4-dflash12b-rank-sliding-seats",
+        "attention_flash_gemma4_dflash12b_rank_sliding_seats",
+    ),
+    (
+        "attention-flash-gemma4-dflash12b-rank-full-seats",
+        "attention_flash_gemma4_dflash12b_rank_full_seats",
+    ),
+    (
         "attention-flash-dspine-seats-h16",
         "attention_flash_dspine_seats_h16",
     ),
@@ -1782,6 +1816,7 @@ const EVERY: &[(&str, &str)] = &[
     ("argmax", "argmax"),
     ("argmax-pick", "argmax_pick"),
     ("chain-ids", "chain_ids"),
+    ("mask-words", "mask_words"),
     ("nucleus-sampling", "nucleus_sampling"),
     ("sampled-pick", "sampled_pick"),
     ("speculative-pick", "speculative_pick"),

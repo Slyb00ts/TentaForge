@@ -540,6 +540,8 @@ struct DenseLayer {
     /// The key/value row of the engine's pools ([`DenseEngine::pools`]) this layer writes and reads its keys and values
     /// in: its own row, one a layer.
     row: usize,
+    /// The layer's static cache scales (`crate::engine::layer_cache_scales`), read by an E4M3 pool's writer and readers.
+    cache_scales: (f32, f32),
 }
 
 struct DenseKernels {
@@ -585,10 +587,10 @@ struct DenseKernels {
 struct KvE4m3Kernels {
     _modules: Vec<Arc<LoadedModule>>,
     append: Function,
-    /// The tensor-core prompt attention over E4M3 rows (`paged_flash_prompt_e4m3`, which converts with
+    /// The tensor-core prompt attention over E4M3 codes (`paged_flash_prompt_e4m3`, which converts with
     /// `cvt.rn.f16x2.e4m3x2`: the sm_121a profile only), for the half-probability prompt attention.
     prompt_flash: Option<Function>,
-    /// The tensor-core one-row decode attention over E4M3 rows.
+    /// The tensor-core one-row decode attention over E4M3 codes.
     flash_decode: Option<FlashDecode>,
 }
 
@@ -1501,16 +1503,23 @@ impl DenseEngine {
         source: &mut dyn WeightSource,
         (limits, layers_limit): (EngineLimits, Option<usize>),
         place: DenseRankPlace,
+        kv_e4m3: bool,
     ) -> R<EngineCut<Self>> {
         let shape = *shape;
         shape.check()?;
+        if kv_e4m3 && !kv_e4m3_width_served(shape.head_dim) {
+            return Err(EngineError(format!(
+                "the E4M3 key/value cache is not built for heads of {}",
+                shape.head_dim
+            )));
+        }
         let (engine, fill) = Self::build(
             card,
             shape,
             source,
             limits,
             layers_limit,
-            (false, false),
+            (kv_e4m3, false),
             Some(place),
         )
         .map_err(|error| {
@@ -1813,6 +1822,7 @@ impl DenseEngine {
                 gate_up,
                 down,
                 row: layers.len(),
+                cache_scales: crate::engine::layer_cache_scales(source, layer)?,
             });
         }
         let (pools, pool_arena) = dense_pools(
@@ -2601,9 +2611,7 @@ impl DenseEngine {
     /// Gemma 4's E4M3 codes (a byte an element, no scale).
     #[must_use]
     pub fn pool_block_bytes(&self) -> u64 {
-        if self.program.gemma4_codes() {
-            u64::from(self.program.kv_heads() * CUDA_POOL_BLOCK_POSITIONS * self.program.head_dim())
-        } else if self.kv_e4m3.is_some() {
+        if self.program.gemma4_codes() || self.kv_e4m3.is_some() {
             kv_e4m3::block_bytes(
                 self.program.kv_heads(),
                 CUDA_POOL_BLOCK_POSITIONS,
@@ -2621,9 +2629,9 @@ impl DenseEngine {
         self.kv_e4m3.is_some() || self.program.gemma4_codes()
     }
 
-    /// **Switches the key/value cache to E4M3** (`evidence/TF-P02-104/fp8-kv-design-20261027.md`): every position of every kv
-    /// head is stored as one byte a value under an `f32` scale (`peak / 448`), and the attention reads the codes times the
-    /// scale in the f16 kernels' summation order. Reallocates the pools (zeroed) and drops the recorded graphs, so it is
+    /// **Switches the key/value cache to E4M3** (ADR-0050 amendment of 2026-12-16): every element is stored as one byte,
+    /// its value over the layer's static key or value scale (the release's, 1.0 where it declares none; a value past 448
+    /// times the scale saturates), and the attention reads the codes times the scale in the f16 kernels' summation order. Reallocates the pools (zeroed) and drops the recorded graphs, so it is
     /// called before the first step.
     ///
     /// # Errors
@@ -4177,11 +4185,14 @@ impl DenseEngine {
                     cos: &llama.cos,
                     sin: &llama.sin,
                     block_bytes: cache_block_bytes,
+                    scales: layer.cache_scales,
                 },
                 None => KeyAppend::F16 {
                     append: &kernels.append,
                 },
             };
+            // an E4M3 pool's layer scales, every launch over it taking them last
+            let cache_scales = self.kv_e4m3.as_ref().map(|_| layer.cache_scales);
             let flash_decode = self.one_row_attention();
             // without the one-row tensor-core attention, a prompt pass shares each seat's keys and values across a
             // tile of its rows
@@ -4233,7 +4244,10 @@ impl DenseEngine {
                             Arg::U32(max_blocks),
                             Arg::U32(per_seat as u32),
                             f(1.0 / (head_dim as f32).sqrt()),
-                        ];
+                        ]
+                        .into_iter()
+                        .chain(cache_scales.into_iter().flat_map(|(k, v)| [f(k), f(v)]))
+                        .collect::<Vec<_>>();
                         let at =
                             paged_flash::paged_flash_launch_config(m, per_seat as u32, q_heads)
                                 .ok_or("paged flash launch")?;
@@ -4262,6 +4276,7 @@ impl DenseEngine {
                             prompt_tiles: per_seat > 1,
                             quantized: Some(QuantisedRows::Kquant([&b.xq, &b.xd, &b.xa])),
                             scale: 1.0 / (head_dim as f32).sqrt(),
+                            cache_scales,
                             place: None,
                             select: None,
                             store: None,
@@ -4692,6 +4707,9 @@ mod tests {
     }
 
     impl WeightSource for Rows {
+        fn scalar(&mut self, _name: &str) -> R<Option<f32>> {
+            Ok(None)
+        }
         fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
             Err(EngineError(format!("{name}: no MXFP4 here")))
         }

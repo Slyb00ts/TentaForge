@@ -150,6 +150,8 @@ pub(crate) enum Gemma4Kernel {
     SampledPick,
     /// The dense engine's chained greedy prologue (ABI 44 group 41): a chained pass's ids from the pass before it.
     ChainIds,
+    /// The drafter head's mask (ADR-0016 amendment of 2026-12-16): the words a draft never proposes out of its rows.
+    MaskWords,
     Norm,
     GeluGate,
     Gather,
@@ -333,7 +335,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 97] = [
+    pub(crate) const ALL: [Self; 98] = [
         Self::Half,
         Self::Q40,
         Self::Q40T128,
@@ -352,6 +354,7 @@ impl Gemma4Kernel {
         Self::ArgmaxPick,
         Self::SampledPick,
         Self::ChainIds,
+        Self::MaskWords,
         Self::Norm,
         Self::GeluGate,
         Self::Gather,
@@ -458,6 +461,7 @@ impl Gemma4Kernel {
             Self::ArgmaxPick => Program::F32ArgmaxPick,
             Self::SampledPick => Program::F32SampledPick,
             Self::ChainIds => Program::ChainIds,
+            Self::MaskWords => Program::F32MaskWords,
             Self::Elementwise => Program::Elementwise,
             Self::CopyList => Program::CopyList,
             Self::GridMerge => Program::AttentionGridMerge,
@@ -575,6 +579,7 @@ impl Gemma4Kernel {
             Self::ArgmaxPick => super::ArgmaxPickKernelIr::V1.kernarg_bytes,
             Self::SampledPick => super::SampledPickKernelIr::V1.kernarg_bytes,
             Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
+            Self::MaskWords => super::MaskWordsKernelIr::V1.kernarg_bytes,
             Self::Elementwise => super::ElementwiseKernelIr::V1.kernarg_bytes,
             Self::CopyList => super::CopyListKernelIr::V1.kernarg_bytes,
             Self::GridMerge => super::AttentionGridMergeKernelIr::V1.kernarg_bytes,

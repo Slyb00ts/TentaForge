@@ -223,6 +223,9 @@ pub(crate) struct NvidiaTensorGroup<E: GroupRank = Engine> {
     links: Vec<TensorLinkRepr>,
     /// Whether the group's fence has been told on standard error (once).
     fence_told: bool,
+    /// **Whether every rank's pools hold E4M3 codes** (the plan's cache, ADR-0050 amendment of 2026-12-16): its ledgers,
+    /// its pool's block bytes and its effective plan say so.
+    kv_e4m3: bool,
 }
 
 impl<E: GroupRank> NvidiaTensorGroup<E> {
@@ -285,6 +288,7 @@ impl NvidiaTensorGroup<Engine> {
             limits,
             links: Vec::new(),
             fence_told: false,
+            kv_e4m3: false,
         }
     }
 
@@ -1150,12 +1154,6 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             .filled_with(&mut |name, wanted| pull.read(&mut weights, name, wanted))
             .map_err(not_computed);
     };
-    if kv_e4m3 {
-        return Err(NvidiaRefusal::NotComputed(
-            "the E4M3 key/value cache is built for one card; a tensor group of it is not built"
-                .to_owned(),
-        ));
-    }
     if let Some(why) = one_card_only(sealed) {
         return Err(NvidiaRefusal::NotComputed(why.to_owned()));
     }
@@ -1167,6 +1165,11 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     }
     // **The routed stream engine's group** (design A): whole experts a rank, its heads by the shared rule
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_STREAM_PROFILE {
+        if kv_e4m3 {
+            return Err(NvidiaRefusal::NotComputed(
+                "the stream engine's key/value pool is half precision; an E4M3 cache is not built for it".to_owned(),
+            ));
+        }
         return seal_stream_group(cards, sealed, limits, state_format, exchange_wire);
     }
     if sealed.shape.is_dense() {
@@ -1178,9 +1181,15 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         })?;
         // **Gemma 4's text program on the dense engine** (profile kind 16): its ranks cut by the layered rule
         if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
+            if kv_e4m3 {
+                return Err(NvidiaRefusal::NotComputed(
+                    "Gemma 4's E4M3 cache is built on one sm_121a card; its tensor group's pools are half precision"
+                        .to_owned(),
+                ));
+            }
             return seal_gemma4_group(cards, sealed, model, limits, exchange_wire);
         }
-        return seal_dense_group(cards, sealed, model, limits, exchange_wire);
+        return seal_dense_group(cards, sealed, model, limits, exchange_wire, kv_e4m3);
     }
     let mut weights = ResidentWeights::of(sealed);
     let expected =
@@ -1199,6 +1208,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         limits,
         None,
         exchange_wire,
+        kv_e4m3,
     )
     .map_err(not_computed)?;
     hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
@@ -1213,6 +1223,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         limits,
         links,
         fence_told: false,
+        kv_e4m3,
     })))
 }
 
@@ -1229,6 +1240,7 @@ fn seal_dense_group<A: NvidiaArena>(
     model: &tenta_tensor_parallel::residency::ShardModel,
     limits: EngineLimits,
     exchange_wire: Option<crate::tp::ExchangeWire>,
+    kv_e4m3: bool,
 ) -> NvidiaResult<NvidiaResidentEngine> {
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
     let ranks = cards.len();
@@ -1279,6 +1291,7 @@ fn seal_dense_group<A: NvidiaArena>(
         &mut ResidentWeights::of(sealed),
         (limits, None),
         exchange_wire,
+        kv_e4m3,
     )
     .map_err(not_computed)?;
     hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
@@ -1294,6 +1307,7 @@ fn seal_dense_group<A: NvidiaArena>(
             limits,
             links,
             fence_told: false,
+            kv_e4m3,
         },
     )))
 }
@@ -1383,6 +1397,7 @@ fn seal_gemma4_group<A: NvidiaArena>(
             limits,
             links,
             fence_told: false,
+            kv_e4m3: false,
         },
     )))
 }
@@ -1468,6 +1483,7 @@ fn seal_stream_group<A: NvidiaArena>(
             limits,
             links,
             fence_told: false,
+            kv_e4m3: false,
         },
     )))
 }
@@ -1724,12 +1740,14 @@ impl<E: GroupRank> NvidiaTensorGroup<E> {
         };
         let shape = shape_of(rank)?;
         let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
-        crate::plugin::seats::placement_ledger(
+        crate::plugin::seats::placement_ledger_in(
             &shape,
             &self.limits,
             *weights,
             report.device_total,
             report.device_free,
+            self.kv_e4m3,
+            4,
         )
         .map(Some)
     }
@@ -1791,7 +1809,7 @@ impl StepEngine for NvidiaResidentEngine {
                 .engine
                 .rank_shapes()
                 .iter()
-                .map(|shape| crate::plugin::seats::pool_block_bytes_in(shape, false))
+                .map(|shape| crate::plugin::seats::pool_block_bytes_in(shape, group.kv_e4m3))
                 .sum::<NvidiaResult<u64>>()
                 .ok(),
             _ => None,
@@ -2852,6 +2870,8 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Dense(engine) => engine.kv_e4m3(),
             Self::Card(engine) => engine.kv_e4m3(),
+            Self::Group(group) => group.kv_e4m3,
+            Self::DenseGroup(group) => group.kv_e4m3,
             _ => false,
         }
     }

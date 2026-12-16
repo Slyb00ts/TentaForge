@@ -178,6 +178,13 @@ fn streamed_tile(plane: Plane) -> bool {
 /// The fewest rows a plane streams its 33-to-64-token product over ([`streamed_tile`]).
 pub const STREAMED_MIN_ROWS: usize = 2_048;
 
+/// **The workgroups the `Q4_0` product's 128-token tile asks of a pass before it is taken** (gfx1201: its 64 compute
+/// units, one workgroup each): the 12B QAT file on a sequence-sliced tensor pair runs 256-row passes, where the tile
+/// gave a rank's 3,840-row planes 60 workgroups, and its output, full output and full query planes ran 8, 10 and 7 %
+/// longer than on the 64-token tile (the device's stamps over a pair's 2K, 8K and 32K prompts,
+/// `evidence/TF-P02-140/amd-tensor-pair-cells-20261216.md`). Every tile answers a column the same bits.
+pub(crate) const Q40_WIDE_TILE_FILL: usize = 64;
+
 /// **The fewest output rows a `Q4_0` plane takes the wide tile at** (gfx1201, measured on the R9700 at
 /// 64, 128 and 256 tokens over Gemma 4 E2B's shapes, `evidence/TF-P02-104/gemma4-amd-q4-0-tiles-20261203.md`).
 pub const Q40_WIDE_TILE_ROWS: usize = 1_024;
@@ -429,14 +436,23 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
             GEMM_NARROW_TOKENS_PER_TILE,
             GEMM_Q4_NARROW_ROWS_PER_GROUP,
         ),
-        // **A pass of 128 tokens or more takes the 128-token tile** (2026-12-16): its blocks and activations staged
-        // through local memory, every weight a workgroup reads serving twice the tokens, each column's sums the 64-token
-        // tile's (`q4_0_product_device_tests`).
-        (Kind::Q40, false, false) if tokens >= GEMM_Q40_WIDE_TOKENS_PER_TILE => (
-            Program::Q40GemmF16T128,
-            GEMM_Q40_WIDE_TOKENS_PER_TILE,
-            GEMM_Q4_ROWS_PER_GROUP,
-        ),
+        // **A pass of 128 tokens or more takes the 128-token tile where its grid fills the card** (2026-12-16): its blocks
+        // and activations staged through local memory, every weight a workgroup reads serving twice the tokens, each
+        // column's sums the 64-token tile's (`q4_0_product_device_tests`). Under one workgroup a compute unit
+        // ([`Q40_WIDE_TILE_FILL`]) the 64-token tile's twice as many workgroups read the plane faster: the 12B's 3,840-row
+        // planes at a sequence-sliced pair's 256 rows ran 3 to 10 % slower on the 128-token tile in the engine.
+        (Kind::Q40, false, false)
+            if tokens >= GEMM_Q40_WIDE_TOKENS_PER_TILE
+                && plane.rows / GEMM_Q4_ROWS_PER_GROUP
+                    * (tokens / GEMM_Q40_WIDE_TOKENS_PER_TILE)
+                    >= Q40_WIDE_TILE_FILL =>
+        {
+            (
+                Program::Q40GemmF16T128,
+                GEMM_Q40_WIDE_TOKENS_PER_TILE,
+                GEMM_Q4_ROWS_PER_GROUP,
+            )
+        }
         (Kind::Q40, false, false) => (
             Program::Q40GemmF16,
             GEMM_Q4_TOKENS_PER_TILE,
@@ -1925,7 +1941,7 @@ mod tests {
             (Kind::Q5, INTERLEAVED, 16, Program::Q5GemmF16T16),
             // `Q4_0`, Gemma 4's: the `Q4_K` tiles, a single token the sixteen-token tile's column
             (Kind::Q40, 0, 256, Program::Q40GemmF16T128),
-            (Kind::Q40, 0, 128, Program::Q40GemmF16T128),
+            (Kind::Q40, 0, 128, Program::Q40GemmF16),
             (Kind::Q40, 0, 64, Program::Q40GemmF16),
             (Kind::Q40, 0, 32, Program::Q40GemmF16T32),
             (Kind::Q40, 0, 16, Program::Q40GemmF16T16),
@@ -1948,7 +1964,8 @@ mod tests {
 
     /// **A `Q4_0` plane's tile is its shape's at every width past thirty-two** (`Q40_WIDE_TILE_ROWS`):
     /// Gemma 4 E2B's 256-row planes keep the sixteen-token tile, its 512-row planes the thirty-two,
-    /// and its 1,536-row planes and wider take the wide tile, from 128 tokens its 128-token form. The token tiles stay a
+    /// and its 1,536-row planes and wider take the wide tile, from 128 tokens its 128-token form where its grid fills
+    /// the card ([`Q40_WIDE_TILE_FILL`]). The token tiles stay a
     /// power of two.
     #[test]
     fn a_q4_0_planes_tile_is_its_shapes() {
@@ -1957,10 +1974,14 @@ mod tests {
             (256, 256, Program::Q40GemmF16T16, 16),
             (512, 64, Program::Q40GemmF16T32, 2),
             (512, 256, Program::Q40GemmF16T32, 8),
-            (1_536, 256, Program::Q40GemmF16T128, 2),
-            (2_048, 256, Program::Q40GemmF16T128, 2),
+            (1_536, 256, Program::Q40GemmF16, 4),
+            (2_048, 256, Program::Q40GemmF16, 4),
+            (3_840, 256, Program::Q40GemmF16, 4),
+            (3_840, 512, Program::Q40GemmF16T128, 4),
             (6_144, 64, Program::Q40GemmF16, 1),
-            (6_144, 128, Program::Q40GemmF16T128, 1),
+            (6_144, 128, Program::Q40GemmF16, 2),
+            (6_144, 512, Program::Q40GemmF16T128, 4),
+            (15_360, 256, Program::Q40GemmF16T128, 2),
         ] {
             let (program, tokens_per_tile, _) =
                 matrix_program(plane(Kind::Q40, 0, rows), tokens, false);

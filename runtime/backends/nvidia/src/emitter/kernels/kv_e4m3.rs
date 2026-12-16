@@ -27,12 +27,6 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 /// The largest finite E4M3 magnitude.
 pub const KV_E4M3_MAX: f32 = 448.0;
 
-/// The scale of a head row of largest magnitude `peak`: `peak / 448` (zero for an all-zero row).
-#[must_use]
-pub fn e4m3_scale(peak: f32) -> f32 {
-    peak / KV_E4M3_MAX
-}
-
 /// The CPU mirror of the device encoder: the integer algorithm of the module docs.
 #[must_use]
 pub fn e4m3_encode_bits(value: f32) -> u8 {
@@ -235,32 +229,20 @@ fn exercise(target: Target, name: &str, which: Exercise) -> Result<PtxKernel, Em
     k.finish()
 }
 
-/// The bytes of one pool block of an E4M3 cache: `kv_heads x block_positions x (head_dim + 4)`. Inside it, per kv head,
-/// `block_positions` rows of `head_dim + 4` bytes: the row's `head_dim` code bytes, then its `f32` scale. A position's
-/// codes and scale share a 132-byte (head 128) span, and a row's address is `row_index * (head_dim + 4)` as the half
-/// precision pool's is `row_index * head_dim * 2`.
+/// **The bytes of one pool block of one plane of an E4M3 cache**: `kv_heads x block_positions x head_dim`, a code an
+/// element and no scale (every engine's layout, ADR-0050 amendment of 2026-12-16; a layer's static scales are the
+/// launch's).
 #[must_use]
 pub const fn block_bytes(kv_heads: u32, block_positions: u32, head_dim: u32) -> u64 {
-    kv_heads as u64 * block_positions as u64 * (head_dim as u64 + 4)
+    kv_heads as u64 * block_positions as u64 * head_dim as u64
 }
 
-/// The CPU definition of one head row's cache entry: the scale `peak / 448` of the row's largest magnitude (zero
-/// for an all-zero row, whose codes are all zero) and each element's code of `x / scale`.
+/// The CPU definition of one element's cache code under its layer's static scale (`k_scale` or `v_scale`, the
+/// release's declared scale or 1): the code of `x / scale` (`f32` division, rounded to nearest), saturating at +-448,
+/// NaN the code `0x7f`, as vLLM writes a static FP8 cache.
 #[must_use]
-pub fn kv_quantize_head(row: &[f32]) -> (f32, Vec<u8>) {
-    let peak = row.iter().fold(0.0f32, |peak, x| peak.max(x.abs()));
-    let scale = e4m3_scale(peak);
-    let codes = row
-        .iter()
-        .map(|&x| {
-            if scale == 0.0 {
-                0
-            } else {
-                e4m3_encode_bits(x / scale)
-            }
-        })
-        .collect();
-    (scale, codes)
+pub fn kv_code(x: f32, scale: f32) -> u8 {
+    e4m3_encode_bits(x / scale)
 }
 
 /// The launch of [`kv_append_e4m3`] for `m` tokens of `kv_heads` heads: a warp a (token, head), eight to a block.
@@ -275,13 +257,16 @@ pub fn append_launch_config(m: u32, kv_heads: u32) -> Option<LaunchConfig> {
 }
 
 /// Builds `kv_append_e4m3`: the keys (interleaved rotary, `mul.rn`/`sub.rn`/`add.rn` as `rotary_interleaved_f32`)
-/// and the values of a step's tokens quantised into the E4M3 pools at each token's position: one warp a (token,
-/// kv head) finds the row's largest magnitude (a lane maximum and a butterfly: exact in any order), the scale
-/// `peak / 448` (`div.rn`), and the code of each `x / scale` (`div.rn`, [`emit_e4m3_encode`]); an all-zero row has
-/// scale 0 and codes 0. The queries are rotated by `rotary_interleaved_f32` as before.
+/// and the values of a step's tokens written into the plain E4M3 pools at each token's position (ADR-0050 amendment of
+/// 2026-12-16, one layout for every engine): an element's code is [`kv_code`] of it under its layer's static scale
+/// (`k_scale` for the keys, `v_scale` for the values; `div.rn`, [`emit_e4m3_encode`]), a byte an element and no scale
+/// a position, so a row of key head `h` at a block's slot `s` holds its `head_dim` codes at
+/// `block * block_bytes + (h * block_positions + s) * head_dim`, as the half pool's row is at twice that. The queries
+/// are rotated by `rotary_interleaved_f32` as before.
 ///
 /// Parameters `k, v, cos, sin, positions, k_pool, v_pool, table, kv_heads, head_dim, block_positions, max_blocks,
-/// block_bytes, m`; `head_dim` an even width of at most 256 ([`append_launch_config`]).
+/// block_bytes, m` and `k_scale`, `v_scale` (`f32`); `head_dim` an even width of at most 256
+/// ([`append_launch_config`]).
 ///
 /// # Errors
 /// Only a builder error.
@@ -324,6 +309,8 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
     ] {
         k.param(name, ArgKind::U32)?;
     }
+    k.param("k_scale", ArgKind::F32)?;
+    k.param("v_scale", ArgKind::F32)?;
     let (kk, v, cos, sin, positions) = (
         k.ld_param("k")?,
         k.ld_param("v")?,
@@ -344,12 +331,11 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
         k.ld_param("block_bytes")?,
         k.ld_param("m")?,
     );
+    let (k_scale, v_scale) = (k.ld_param("k_scale")?, k.ld_param("v_scale")?);
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
-    let (tid, lane, warp, token, head, pos, half, blk, slot, tmp, bits, other) = (
-        r(&mut k),
-        r(&mut k),
+    let (tid, lane, warp, token, head, pos, half, blk, slot, tmp) = (
         r(&mut k),
         r(&mut k),
         r(&mut k),
@@ -361,8 +347,8 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
         r(&mut k),
         r(&mut k),
     );
-    let (past, zero_scale, lane0) = (pred(&mut k), pred(&mut k), pred(&mut k));
-    let (a, b, code_at, scale_at) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
+    let past = pred(&mut k);
+    let (a, b, code_at) = (rd(&mut k), rd(&mut k), rd(&mut k));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {warp}, {tid}, 5;"));
@@ -384,21 +370,17 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
     k.line(format!("mad.lo.u32 {blk}, {token}, {mb}, {blk};"));
     k.line(format!("mad.wide.u32 {a}, {blk}, 4, {table};"));
     k.line(format!("ld.global.u32 {blk}, [{a}];"));
-    // row start = block * block_bytes + (head * bp + slot) * (head_dim + 4): the codes, then at + head_dim the scale
+    // row start = block * block_bytes + (head * bp + slot) * head_dim: the row's codes
     let row = r(&mut k);
     k.line(format!("mad.lo.u32 {row}, {head}, {bp}, {slot};"));
-    k.line(format!("add.u32 {tmp}, {hd}, 4;"));
-    k.line(format!("mul.wide.u32 {code_at}, {row}, {tmp};"));
+    k.line(format!("mul.wide.u32 {code_at}, {row}, {hd};"));
     k.line(format!("mul.wide.u32 {a}, {blk}, {bs};"));
     k.line(format!("add.u64 {code_at}, {code_at}, {a};"));
-    k.line(format!("cvt.u64.u32 {scale_at}, {hd};"));
-    k.line(format!("add.u64 {scale_at}, {scale_at}, {code_at};"));
-    k.line(format!("setp.eq.u32 {lane0}, {lane}, 0;"));
     // the source rows: (token * kv_heads + head) * head_dim
     let src = r(&mut k);
     k.line(format!("mad.lo.u32 {src}, {token}, {kvh}, {head};"));
     k.line(format!("mul.lo.u32 {src}, {src}, {hd};"));
-    // per lane: pairs j = 0..head_dim/64 (i = lane + 32 j), two values each; a pair past the head is dead (zero)
+    // per lane: pairs j = 0..head_dim/64 (i = lane + 32 j), two values each; a pair past the head is dead
     let pairs = 4usize;
     let pair_live: Vec<Reg> = (0..pairs).map(|_| pred(&mut k)).collect();
     let pair_i: Vec<Reg> = (0..pairs).map(|_| r(&mut k)).collect();
@@ -407,9 +389,7 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
         k.line(format!("setp.lt.u32 {live}, {i}, {half};"));
     }
     let vals: Vec<Reg> = (0..2 * pairs).map(|_| f(&mut k)).collect();
-    let (c, sn, t0, t1, peak, scale, x, q) = (
-        f(&mut k),
-        f(&mut k),
+    let (c, sn, t0, t1, x, q) = (
         f(&mut k),
         f(&mut k),
         f(&mut k),
@@ -418,7 +398,10 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
         f(&mut k),
     );
     let code = r(&mut k);
-    for (plane, (source, pool)) in [(kk, kp), (v, vp)].into_iter().enumerate() {
+    for (plane, (source, pool, scale)) in [(kk, kp, k_scale), (v, vp, v_scale)]
+        .into_iter()
+        .enumerate()
+    {
         let rotate = plane == 0 && rotate_keys;
         // load (and rotate) the lane's values
         for (j, (live, i)) in pair_live.iter().zip(&pair_i).enumerate() {
@@ -447,23 +430,7 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
                 k.line(format!("mov.b32 {lo}, {x};"));
             }
         }
-        // the row's largest magnitude: lane maximum, then a butterfly (a maximum does not depend on the order)
-        k.line(format!("mov.b32 {peak}, 0f00000000;"));
-        for val in &vals {
-            k.line(format!("abs.f32 {x}, {val};"));
-            k.line(format!("max.f32 {peak}, {peak}, {x};"));
-        }
-        for offset in [16u32, 8, 4, 2, 1] {
-            k.line(format!("mov.b32 {bits}, {peak};"));
-            k.line(format!(
-                "shfl.sync.bfly.b32 {other}, {bits}, {offset}, 0x1f, 0xffffffff;"
-            ));
-            k.line(format!("mov.b32 {q}, {other};"));
-            k.line(format!("max.f32 {peak}, {peak}, {q};"));
-        }
-        k.line(format!("div.rn.f32 {scale}, {peak}, 0f43e00000;"));
-        k.line(format!("setp.eq.f32 {zero_scale}, {scale}, 0f00000000;"));
-        // the codes
+        // the codes of `x / scale`
         for (j, (live, i)) in pair_live.iter().zip(&pair_i).enumerate() {
             k.line(format!("shl.b32 {tmp}, {i}, 1;"));
             k.line(format!("cvt.u64.u32 {b}, {tmp};"));
@@ -472,12 +439,9 @@ fn kv_append(target: Target, name: &str, rotate_keys: bool) -> Result<PtxKernel,
             for (e, val) in [vals[2 * j], vals[2 * j + 1]].into_iter().enumerate() {
                 k.line(format!("div.rn.f32 {q}, {val}, {scale};"));
                 emit_e4m3_encode(&mut k, code, q);
-                k.line(format!("selp.b32 {code}, 0, {code}, {zero_scale};"));
                 k.line(format!("@{live} st.global.u8 [{b}+{e}], {code};"));
             }
         }
-        k.line(format!("add.u64 {b}, {scale_at}, {pool};"));
-        k.line(format!("@{lane0} st.global.f32 [{b}], {scale};"));
     }
     k.line("ret;");
     k.finish()

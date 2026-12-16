@@ -6402,8 +6402,8 @@ impl LoadedModel {
     /// drafter's contexts and of its matrices. The whole drafter is dropped once the drafter's card's own image is cut.
     ///
     /// Answers `None` once split, or the whole drafter back where the group does not split it (a group whose key heads
-    /// do not cut into a rank program's geometry, or a cut that failed before the whole drafter was dropped), the line
-    /// saying why; it then drafts whole on the last rank. A rank's share lent again is refused by name: its image holds a
+    /// do not cut into a rank program's geometry, which the plan prices whole on the last rank), the line saying why; it
+    /// then drafts whole on the last rank, alone. A cut that fails is refused, the whole drafter given back unattached. A rank's share lent again is refused by name: its image holds a
     /// rank's planes alone.
     #[allow(clippy::type_complexity)]
     fn split_gemma4_drafter(
@@ -6471,11 +6471,18 @@ impl LoadedModel {
             }
             Ok((made, last_image, rank_shape, device))
         })();
+        // **a cut that failed attaches nothing**: the plan priced each rank its share, not the whole drafter on one rank,
+        // so the whole drafter goes back unattached and the drafter is refused by name (the review of 2e765b554)
         let (mut made, mut last_image, rank_shape, device) = match cut {
             Ok(cut) => cut,
             Err(why) => {
-                eprintln!("tenta-backend-amd drafter split=one-card reason={why}");
-                return Ok(Some(lent));
+                return Err((
+                    AmdPluginRefusal::VerifyRefused(format!(
+                        "the drafter's split over {ranks} cards failed ({why}), and the plan priced no whole drafter on \
+                         one of them"
+                    )),
+                    Some(lent),
+                ));
             }
         };
         let context = lent.card().clone();

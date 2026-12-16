@@ -1129,7 +1129,8 @@ pub fn paged_flash_prompt_split_windowed_f16(
 }
 
 /// Builds `paged_flash_split_e4m3_d{head_dim}`: [`paged_flash_prompt_split_f16`] over an E4M3 pool (a pool row is `head_dim` code
-/// bytes then an `f32` scale, as `paged_flash_prompt_e4m3` reads it).
+/// bytes read under the layer's static `k_scale` and `v_scale`, the launch's last words, as `paged_flash_prompt_e4m3`
+/// reads it).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -1430,6 +1431,11 @@ fn paged_flash_split_built(
     }
     if sliced {
         slice_params(&mut k)?;
+    }
+    if e4m3 {
+        // the layer's static scales ([`super::paged_flash::E4m3Stage`])
+        k.param("k_scale", ArgKind::F32)?;
+        k.param("v_scale", ArgKind::F32)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -2011,7 +2017,7 @@ fn paged_flash_split_built(
     );
     let (inside, wide) = (p(&mut k), rd(&mut k));
     let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
-    let e = E4m3Stage::new(&mut k);
+    let e = E4m3Stage::new(&mut k, e4m3)?;
     // The block table entries of a tile (its 16-position blocks; a block past the row's last is the last): loaded once a
     // tile, a tile ahead, and shared by the tile's key and value copies. Widths whose pieces a key divide 128 take this
     // road (a thread's pieces then fall in blocks known at build time); the others look the block up a piece.
@@ -5514,15 +5520,17 @@ mod tests {
     /// its registers off the plain tile's and the ring's next scores in each road (the same day, the goldens unchanged)
     /// moved them, and a thread's copies read from its first piece's slot and offset (the same day, the same bytes into
     /// the same places) moved them, and the tile walk in two copies, the guard only on the tiles some row of the block
-    /// leaves a position of (the same day, the same tiles in the same order) moved them last.
+    /// leaves a position of (the same day, the same tiles in the same order) moved them, and the E4M3 pool's builds reading
+    /// codes under the layer's static scales (2026-12-16, ADR-0050 amendment of that day; every half pool's build's text
+    /// unchanged byte for byte) moved them last.
     #[test]
     fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
         assert_eq!(
             [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
             [
-                "5851d5660ce8c8a6cc178f52ed94a54d402732c3b00f5292dd7eacc00ec22d16",
-                "5851d5660ce8c8a6cc178f52ed94a54d402732c3b00f5292dd7eacc00ec22d16",
-                "6adb88b8f97dc7115fe0f675c8f5f6d22b77ef62dc4524807b273b821cd53c9b",
+                "6f49218de8fc259694b949d15fcc9c9814ee54fe2a7a3e6a05cbb07d7091b178",
+                "6f49218de8fc259694b949d15fcc9c9814ee54fe2a7a3e6a05cbb07d7091b178",
+                "bad23e8cca4e6cb1856353814383ffc112f98ad6735f180d5cc2d8e28cca4950",
             ]
             .map(str::to_owned)
         );
@@ -5576,6 +5584,16 @@ mod flash_order {
 
     /// Output digests of the order fixture on sm_86 when the plan asks for single-precision accumulators (head width, key heads, E4M3 pool).
     const EXPLICIT_F32_DIGESTS_SM86: [(u32, u32, bool, u64); 20] = [
+        (64, 8, true, 0xeee7adaf2ee86656),
+        (80, 8, true, 0x0fec90f3f3284be4),
+        (96, 8, true, 0xf316404687f7bf43),
+        (112, 8, true, 0x3c1f613b62c7edc6),
+        (128, 8, true, 0x74672cdb10134cda),
+        (144, 8, true, 0x5afe6b1e53825344),
+        (160, 8, true, 0xdfb687e2658f33b0),
+        (192, 8, true, 0x2b55911271bdad48),
+        (224, 8, true, 0x7ac2b8de39410ca5),
+        (256, 8, true, 0x311a03ef1b45f6bd),
         (64, 8, false, 0x3625752539706f71),
         (80, 8, false, 0xa82d7e2d07cf786e),
         (96, 8, false, 0x8bb862886f80931e),
@@ -5586,20 +5604,168 @@ mod flash_order {
         (192, 8, false, 0x36a7f6402091f66d),
         (224, 8, false, 0xbdccfa204dae0778),
         (256, 8, false, 0xf312bf199ebc7798),
-        (64, 8, true, 0x3dcd383277733e97),
-        (80, 8, true, 0x7142ef1179e54ccb),
-        (96, 8, true, 0x187ad957ed1d8c9c),
-        (112, 8, true, 0x959bb00273f2e6df),
-        (128, 8, true, 0x24541b4e0f6a0b82),
-        (144, 8, true, 0xb1b29b4d5f742bff),
-        (160, 8, true, 0xf8aa934e26e111f3),
-        (192, 8, true, 0x90d9caa7f7071015),
-        (224, 8, true, 0x5818c414106bb3cb),
-        (256, 8, true, 0xc16572b3aa7d3a01),
     ];
 
     /// Output digests of the order fixture (`check`) per architecture (the default accumulation of its rule), head width and key heads.
-    const EXPECTED_DIGESTS: [(crate::kernel::Target, u32, u32, bool, u64); 100] = [
+    /// The E4M3 pool's rows are its codes under the layer's static scales (ADR-0050 amendment of 2026-12-16): sm_121a's
+    /// measured on the GB10, sm_86's on a 3090 (2026-12-16).
+    const EXPECTED_DIGESTS: [(crate::kernel::Target, u32, u32, bool, u64); 120] = [
+        (crate::kernel::Target::Sm86, 64, 2, true, 0x043a2cb9eaf6bfac),
+        (crate::kernel::Target::Sm86, 80, 2, true, 0x944ca5d739f59b25),
+        (crate::kernel::Target::Sm86, 96, 2, true, 0x0037e01f46460d24),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            2,
+            true,
+            0x1ade33b919a4e56c,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            2,
+            true,
+            0x7e8b36dc5bb74c9a,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            2,
+            true,
+            0x39b1506870364b05,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            2,
+            true,
+            0xfb29919833f81bd6,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            2,
+            true,
+            0xa86cd3de25f0cb1c,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            2,
+            true,
+            0xadf6582503c8a17a,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            2,
+            true,
+            0x17054ca7c353293c,
+        ),
+        (crate::kernel::Target::Sm86, 64, 4, true, 0x2ba30b3aff315e50),
+        (crate::kernel::Target::Sm86, 80, 4, true, 0x30b8091ba26905b1),
+        (crate::kernel::Target::Sm86, 96, 4, true, 0xf8387b3ddabad028),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            4,
+            true,
+            0x8819db409abadf13,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            4,
+            true,
+            0xafd213ded98dd6c8,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            4,
+            true,
+            0x1ea299d96bdb7e02,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            4,
+            true,
+            0x044253013f5ae8cb,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            4,
+            true,
+            0x2d527ed765a39060,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            4,
+            true,
+            0x999611c9ab98adf0,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            4,
+            true,
+            0xe01f6ab8bf780af9,
+        ),
+        (crate::kernel::Target::Sm86, 64, 8, true, 0x9554eb3c154967d8),
+        (crate::kernel::Target::Sm86, 80, 8, true, 0x925211e3ee56c310),
+        (crate::kernel::Target::Sm86, 96, 8, true, 0xb9351b50e7aee740),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            8,
+            true,
+            0x3c7f230c055b7592,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            8,
+            true,
+            0xde4d5572c5fd7116,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            8,
+            true,
+            0xe1e9981c9218444c,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            8,
+            true,
+            0x8d80d9a01cae11dc,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            8,
+            true,
+            0x31327bf96aeb5e6e,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            8,
+            true,
+            0xf9345fad84ddbb42,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            8,
+            true,
+            0x5c13036c3b070de4,
+        ),
         (
             crate::kernel::Target::Sm86,
             64,
@@ -5669,58 +5835,6 @@ mod flash_order {
             2,
             false,
             0x2ac91425db774cca,
-        ),
-        (crate::kernel::Target::Sm86, 64, 2, true, 0x4037ac7f375d536a),
-        (crate::kernel::Target::Sm86, 80, 2, true, 0xf2654fa49195e609),
-        (crate::kernel::Target::Sm86, 96, 2, true, 0x5c4ac8476b885c1f),
-        (
-            crate::kernel::Target::Sm86,
-            112,
-            2,
-            true,
-            0x54c2ee23c244d961,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            128,
-            2,
-            true,
-            0xd6018d19f8a30b84,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            144,
-            2,
-            true,
-            0x9492ca1e3c526939,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            160,
-            2,
-            true,
-            0x1fece2697d7c7e33,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            192,
-            2,
-            true,
-            0x4bbce6634d9fe1a1,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            224,
-            2,
-            true,
-            0xa08aaa64e09fa25a,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            256,
-            2,
-            true,
-            0xc5f94c32204b8d05,
         ),
         (
             crate::kernel::Target::Sm86,
@@ -5792,58 +5906,6 @@ mod flash_order {
             false,
             0x9d2ef7dd2181797c,
         ),
-        (crate::kernel::Target::Sm86, 64, 4, true, 0xf4df2f3e73ec8fbd),
-        (crate::kernel::Target::Sm86, 80, 4, true, 0x5416ddf8a57717e4),
-        (crate::kernel::Target::Sm86, 96, 4, true, 0xf1fec64c6ecc680c),
-        (
-            crate::kernel::Target::Sm86,
-            112,
-            4,
-            true,
-            0x88586074f184f486,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            128,
-            4,
-            true,
-            0x028376b4bbab4f2a,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            144,
-            4,
-            true,
-            0xdf19add303e4e94c,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            160,
-            4,
-            true,
-            0xb974268524e29c81,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            192,
-            4,
-            true,
-            0x646c56dbcf3dd52b,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            224,
-            4,
-            true,
-            0x5ec67ff1e9067074,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            256,
-            4,
-            true,
-            0x2db7a088b40d5ff9,
-        ),
         (
             crate::kernel::Target::Sm86,
             64,
@@ -5913,58 +5975,6 @@ mod flash_order {
             8,
             false,
             0x1f825bf4b1b3adc9,
-        ),
-        (crate::kernel::Target::Sm86, 64, 8, true, 0xaba6840c96547007),
-        (crate::kernel::Target::Sm86, 80, 8, true, 0x0849b9798613e936),
-        (crate::kernel::Target::Sm86, 96, 8, true, 0xc35e84c2db443806),
-        (
-            crate::kernel::Target::Sm86,
-            112,
-            8,
-            true,
-            0xc18f620e954a6108,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            128,
-            8,
-            true,
-            0x7c5dd3a2c959dd17,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            144,
-            8,
-            true,
-            0xb3b1b52f19d96969,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            160,
-            8,
-            true,
-            0x1b0f190256ef665b,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            192,
-            8,
-            true,
-            0xbf95711bdade2eb6,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            224,
-            8,
-            true,
-            0x005c041ef0ac4afa,
-        ),
-        (
-            crate::kernel::Target::Sm86,
-            256,
-            8,
-            true,
-            0xbfb299a8e86c3b45,
         ),
         (
             crate::kernel::Target::Sm121a,
@@ -6111,140 +6121,280 @@ mod flash_order {
             64,
             2,
             true,
-            0x48e743c845dda8dc,
+            0x0c3f3cceebc856f0,
         ),
         (
             crate::kernel::Target::Sm121a,
             80,
             2,
             true,
-            0xadfc44adac17b9c4,
+            0x3ad24e9b359ec22c,
         ),
         (
             crate::kernel::Target::Sm121a,
             96,
             2,
             true,
-            0xd3ce2a4917acf059,
+            0x3e5638dc99060df5,
         ),
         (
             crate::kernel::Target::Sm121a,
             112,
             2,
             true,
-            0xbef87dc46b2ac0c5,
+            0x371b9b153839bda6,
         ),
         (
             crate::kernel::Target::Sm121a,
             128,
             2,
             true,
-            0x24d19165bff207d5,
+            0x02a6ef270ba37ce7,
         ),
         (
             crate::kernel::Target::Sm121a,
             144,
             2,
             true,
-            0xd391d009939441f9,
+            0xd5b2712940de8e4e,
         ),
         (
             crate::kernel::Target::Sm121a,
             160,
             2,
             true,
-            0x0e42945dbec1173a,
+            0x3b79378aec372df6,
         ),
         (
             crate::kernel::Target::Sm121a,
             192,
             2,
             true,
-            0xf7283378a5fb9820,
+            0xb37eac7c0ed34e9d,
         ),
         (
             crate::kernel::Target::Sm121a,
             224,
             2,
             true,
-            0x08c8e2156fa6fd16,
+            0x6c6277792c3f66ee,
         ),
         (
             crate::kernel::Target::Sm121a,
             256,
             2,
             true,
-            0x42b77b8e03bcc885,
+            0x824cbe1bcb125d8e,
         ),
         (
             crate::kernel::Target::Sm121a,
             64,
             4,
             true,
-            0x07b77012d2a519a2,
+            0xc2c17893b9017bc8,
         ),
         (
             crate::kernel::Target::Sm121a,
             80,
             4,
             true,
-            0xc04833aeeaf4130e,
+            0xf6eeca7a3ae0ba49,
         ),
         (
             crate::kernel::Target::Sm121a,
             96,
             4,
             true,
-            0xe28ee3bc70b88a8d,
+            0x2d627ca1afab35ff,
         ),
         (
             crate::kernel::Target::Sm121a,
             112,
             4,
             true,
-            0x7d9ddf55911112be,
+            0x60e77c9e17313cc5,
         ),
         (
             crate::kernel::Target::Sm121a,
             128,
             4,
             true,
-            0x22929ba29b426ff5,
+            0x88943b4b20794c3d,
         ),
         (
             crate::kernel::Target::Sm121a,
             144,
             4,
             true,
-            0x426b4bc85857e7fc,
+            0x7419c404499d49e3,
         ),
         (
             crate::kernel::Target::Sm121a,
             160,
             4,
             true,
-            0xfb304767ab1d4bd1,
+            0xed85400ec17ea6dc,
         ),
         (
             crate::kernel::Target::Sm121a,
             192,
             4,
             true,
-            0x27c8b1c9bfc3f153,
+            0x50d1753b4ba07f52,
         ),
         (
             crate::kernel::Target::Sm121a,
             224,
             4,
             true,
-            0x634caf0e9bea7856,
+            0x59ed8e0ceef52689,
         ),
         (
             crate::kernel::Target::Sm121a,
             256,
             4,
             true,
-            0xc98ab5d7cddbc651,
+            0x7248941c008dafe9,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            64,
+            8,
+            true,
+            0xea2d2b091d7ed2c3,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            80,
+            8,
+            true,
+            0x0f65d331c17f8969,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            96,
+            8,
+            true,
+            0x0978e8273726d8d3,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            112,
+            8,
+            true,
+            0xff8150e488e9a652,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            128,
+            8,
+            true,
+            0xa1e68de602a42383,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            144,
+            8,
+            true,
+            0xdc36029d42ba156b,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            160,
+            8,
+            true,
+            0x208d3cd6aa01b0f4,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            192,
+            8,
+            true,
+            0xf33a3e45e16924cb,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            224,
+            8,
+            true,
+            0xb632ab7519b86195,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            256,
+            8,
+            true,
+            0xfe730fc431f5b122,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            64,
+            8,
+            false,
+            0x618d103b69adfbea,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            80,
+            8,
+            false,
+            0xdb7ddcef12a4789b,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            96,
+            8,
+            false,
+            0x603561d2e6fc48c7,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            112,
+            8,
+            false,
+            0xe7e16d774453369d,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            128,
+            8,
+            false,
+            0x53fd39094031a0fd,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            144,
+            8,
+            false,
+            0x882645279188f66a,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            160,
+            8,
+            false,
+            0xbc3467e5db91df4a,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            192,
+            8,
+            false,
+            0xcc8d87c583b38a82,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            224,
+            8,
+            false,
+            0xcb4a1f33c44ea80f,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            256,
+            8,
+            false,
+            0xce45fe91bbd13ac5,
         ),
     ];
 
@@ -6319,18 +6469,20 @@ mod flash_order {
                 .flat_map(|_| half(rng.unit() * scale).to_le_bytes())
                 .collect()
         };
-        // an E4M3 pool row: `head_dim` codes (never the NaN code) then an `f32` scale
-        let code_bytes = |rng: &mut Rng, scale: f32| -> Vec<u8> {
-            let positions = pool_elems / head_dim as usize;
-            let mut bytes = Vec::with_capacity(positions * (head_dim as usize + 4));
-            for _ in 0..positions {
-                for _ in 0..head_dim {
+        // an E4M3 pool: a code an element (never the NaN code), read under the layer's static scales below
+        let code_bytes = |rng: &mut Rng| -> Vec<u8> {
+            (0..pool_elems)
+                .map(|_| {
                     let code = ((rng.unit() * 127.0) as i32 & 0xff) as u8;
-                    bytes.push(if code & 0x7f == 0x7f { 0x3f } else { code });
-                }
-                bytes.extend_from_slice(&(scale * (1.0 + rng.unit().abs())).to_le_bytes());
-            }
-            bytes
+                    if code & 0x7f == 0x7f { 0x3f } else { code }
+                })
+                .collect()
+        };
+        // the layer's static key and value scales, the launches' last words under `e4m3`
+        let cache_tail: Vec<Arg<'static>> = if e4m3 {
+            vec![Arg::U32(0.006f32.to_bits()), Arg::U32(0.003f32.to_bits())]
+        } else {
+            Vec::new()
         };
         let (k_pool, v_pool) = if overflow {
             let constant = |value: f32| -> Vec<u8> {
@@ -6340,10 +6492,7 @@ mod flash_order {
             };
             (up(&constant(200.0)), up(&constant(3.0)))
         } else if e4m3 {
-            (
-                up(&code_bytes(&mut rng, 0.004)),
-                up(&code_bytes(&mut rng, 0.002)),
-            )
+            (up(&code_bytes(&mut rng)), up(&code_bytes(&mut rng)))
         } else {
             (
                 up(&half_bytes(&mut rng, 2.0)),
@@ -6386,33 +6535,27 @@ mod flash_order {
                 let v_len = lens.view(r * 4, n * 4).unwrap();
                 let v_out = out.view(r * width * 4, n * width * 4).unwrap();
                 let fc = paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
-                decode
-                    .launch(
-                        fc.grid,
-                        fc.block,
-                        0,
-                        &[
-                            Arg::View(&v_q),
-                            Arg::Ptr(&k_pool),
-                            Arg::Ptr(&v_pool),
-                            Arg::View(&v_table),
-                            Arg::View(&v_len),
-                            Arg::Ptr(&work),
-                            Arg::U32(q_heads),
-                            Arg::U32(kv_heads),
-                            Arg::U32(max_blocks as u32),
-                            Arg::U32(1),
-                            Arg::U32(plan.splits),
-                            Arg::U32(plan.split),
-                            Arg::U32(0),
-                            Arg::U32(scale.to_bits()),
-                            Arg::U64(0),
-                            Arg::U64(0),
-                            Arg::U32(u32::MAX),
-                        ],
-                        None,
-                    )
-                    .unwrap();
+                let mut args = vec![
+                    Arg::View(&v_q),
+                    Arg::Ptr(&k_pool),
+                    Arg::Ptr(&v_pool),
+                    Arg::View(&v_table),
+                    Arg::View(&v_len),
+                    Arg::Ptr(&work),
+                    Arg::U32(q_heads),
+                    Arg::U32(kv_heads),
+                    Arg::U32(max_blocks as u32),
+                    Arg::U32(1),
+                    Arg::U32(plan.splits),
+                    Arg::U32(plan.split),
+                    Arg::U32(0),
+                    Arg::U32(scale.to_bits()),
+                    Arg::U64(0),
+                    Arg::U64(0),
+                    Arg::U32(u32::MAX),
+                ];
+                args.extend(cache_tail.iter().cloned());
+                decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
                 let cc = paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
                 combine
                     .launch(
@@ -6487,35 +6630,31 @@ mod flash_order {
                     for head_first in (0..q_heads).step_by(group as usize) {
                         let heads = group.min(q_heads - head_first);
                         fc.grid[0] = heads;
+                        let mut args = vec![
+                            Arg::Ptr(&q),
+                            Arg::Ptr(&k_pool),
+                            Arg::Ptr(&v_pool),
+                            Arg::Ptr(&table),
+                            Arg::Ptr(&lens),
+                            Arg::Ptr(&work),
+                            Arg::U32(q_heads),
+                            Arg::U32(kv_heads),
+                            Arg::U32(max_blocks as u32),
+                            Arg::U32(per_seat),
+                            Arg::U32(splits),
+                            Arg::U32(split),
+                            Arg::U32(0u32.wrapping_sub(first_row)),
+                            Arg::U32(scale.to_bits()),
+                            Arg::U32(first_tile),
+                            Arg::U32(head_first),
+                            Arg::U32(heads),
+                            Arg::U32(0),
+                            Arg::U32(launch.walk),
+                            Arg::U32(launch.walkers),
+                        ];
+                        args.extend(cache_tail.iter().cloned());
                         tiles
-                            .launch(
-                                fc.grid,
-                                fc.block,
-                                fc.dynamic_shared_bytes,
-                                &[
-                                    Arg::Ptr(&q),
-                                    Arg::Ptr(&k_pool),
-                                    Arg::Ptr(&v_pool),
-                                    Arg::Ptr(&table),
-                                    Arg::Ptr(&lens),
-                                    Arg::Ptr(&work),
-                                    Arg::U32(q_heads),
-                                    Arg::U32(kv_heads),
-                                    Arg::U32(max_blocks as u32),
-                                    Arg::U32(per_seat),
-                                    Arg::U32(splits),
-                                    Arg::U32(split),
-                                    Arg::U32(0u32.wrapping_sub(first_row)),
-                                    Arg::U32(scale.to_bits()),
-                                    Arg::U32(first_tile),
-                                    Arg::U32(head_first),
-                                    Arg::U32(heads),
-                                    Arg::U32(0),
-                                    Arg::U32(launch.walk),
-                                    Arg::U32(launch.walkers),
-                                ],
-                                None,
-                            )
+                            .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
                             .unwrap();
                         let v_len = lens
                             .view(first_row as usize * 4, rows as usize * 4)
@@ -6599,27 +6738,30 @@ mod flash_order {
             "ORDERDIGEST d{head_dim} kv{kv_heads} e4m3={e4m3} acc={:?} {h:016x}",
             plan.accumulate
         );
-        if let Some(&(_, _, _, _, expected)) = EXPECTED_DIGESTS
-            .iter()
-            .find(|&&(target, d, kv, e, _)| {
-                target == t && d == head_dim && kv == kv_heads && e == e4m3
-            })
-            .filter(|_| accumulate.is_none())
-        {
+        // an architecture the table holds has a row for every case it runs: a missing row fails (its digest is the
+        // ORDERDIGEST line above, pinned on that architecture's card), never passes unguarded
+        if accumulate.is_none() && EXPECTED_DIGESTS.iter().any(|row| row.0 == t) {
+            let expected = EXPECTED_DIGESTS
+                .iter()
+                .find(|&&(target, d, kv, e, _)| {
+                    target == t && d == head_dim && kv == kv_heads && e == e4m3
+                })
+                .map(|row| row.4);
             assert_eq!(
-                h, expected,
-                "d{head_dim} kv{kv_heads}: the output bits moved from the table"
+                Some(h),
+                expected,
+                "d{head_dim} kv{kv_heads} e4m3={e4m3}: the output bits moved from the table, or the table holds no row"
             );
         }
-        if t == crate::kernel::Target::Sm86
-            && accumulate == Some(AttentionAccumulate::F32)
-            && let Some(&(_, _, _, expected)) = EXPLICIT_F32_DIGESTS_SM86
+        if t == crate::kernel::Target::Sm86 && accumulate == Some(AttentionAccumulate::F32) {
+            let expected = EXPLICIT_F32_DIGESTS_SM86
                 .iter()
                 .find(|&&(d, kv, e, _)| d == head_dim && kv == kv_heads && e == e4m3)
-        {
+                .map(|row| row.3);
             assert_eq!(
-                h, expected,
-                "d{head_dim} kv{kv_heads}: the f32 output bits moved"
+                Some(h),
+                expected,
+                "d{head_dim} kv{kv_heads} e4m3={e4m3}: the f32 output bits moved, or the table holds no row"
             );
         }
         let first_difference = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
@@ -7125,11 +7267,12 @@ mod flash_order {
         }
         let bytes =
             |halves: &[u16]| -> Vec<u8> { halves.iter().flat_map(|h| h.to_le_bytes()).collect() };
-        // an E4M3 pool row: `head_dim` codes (never the NaN code) then an `f32` scale, as the order fixture's; a row past
-        // its seat's length as `PastTheSeats` names it (the same draws either way, so the other rows are the clean pool's)
-        let e4m3_pool = |rng: &mut Rng, scale: f32, values: bool| -> Vec<u8> {
+        // an E4M3 pool: a code an element (never the NaN code but where a row past its seat's length is poisoned, as
+        // `PastTheSeats` names it: a value row's every code and an odd slot's key codes NaN), read under the layer's static
+        // scales (the same draws either way, so the other rows are the clean pool's)
+        let e4m3_pool = |rng: &mut Rng, values: bool| -> Vec<u8> {
             let (d, heads) = (head_dim as usize, kv_heads as usize);
-            let mut pool = Vec::with_capacity(pool_elems / d * (d + 4));
+            let mut pool = Vec::with_capacity(pool_elems);
             for block in 0..seats as usize * max_blocks {
                 let (seat, from) = (block / max_blocks, block % max_blocks * bp as usize);
                 for _ in 0..heads {
@@ -7146,13 +7289,6 @@ mod flash_order {
                                 code
                             });
                         }
-                        let row_scale = scale * (1.0 + rng.unit().abs());
-                        let row_scale = match (left, values) {
-                            (false, _) => row_scale,
-                            (true, true) => f32::NAN,
-                            (true, false) => f32::INFINITY,
-                        };
-                        pool.extend_from_slice(&row_scale.to_le_bytes());
                     }
                 }
             }
@@ -7160,8 +7296,8 @@ mod flash_order {
         };
         let (k_pool, v_pool) = if e4m3 {
             (
-                up(&e4m3_pool(&mut rng, 0.004, false)),
-                up(&e4m3_pool(&mut rng, 0.002, true)),
+                up(&e4m3_pool(&mut rng, false)),
+                up(&e4m3_pool(&mut rng, true)),
             )
         } else {
             (up(&bytes(&keys)), up(&bytes(&values)))
@@ -7385,6 +7521,12 @@ mod flash_order {
                 })
                 .into_iter()
                 .flatten()
+                .chain(
+                    // the layer's static key and value scales of an E4M3 pool (whose kernels take no window)
+                    e4m3.then(|| [Arg::U32(0.006f32.to_bits()), Arg::U32(0.003f32.to_bits())])
+                        .into_iter()
+                        .flatten(),
+                )
                 .collect()
         };
         let decode_rows = |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
@@ -7775,7 +7917,7 @@ mod flash_order {
                 m, per_seat, q_heads,
             )
             .unwrap();
-            let args = [
+            let mut args = vec![
                 Arg::Ptr(&q_buffer),
                 Arg::Ptr(&k_pool),
                 Arg::Ptr(&v_pool),
@@ -7788,6 +7930,7 @@ mod flash_order {
                 Arg::U32(per_seat),
                 Arg::U32(scale.to_bits()),
             ];
+            args.extend(pool_tail(0));
             whole.launch(fc.grid, fc.block, 0, &args, None).unwrap();
             card.synchronize().unwrap();
         }

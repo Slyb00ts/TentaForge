@@ -1,8 +1,8 @@
 // =============================================================================
 // File: decode_flash_e4m3_check.rs
 // Description: The one-row tensor-core decode attention over an E4M3 pool (`paged_flash_decode_split_e4m3`) against the
-//              same kernel over the f16 pool the codes mean (every row's code times its scale rounded to nearest-even
-//              f16): the outputs must agree bit for bit (the staging is the only difference), and the time of each
+//              same kernel over the f16 pool the codes mean (every code times its layer's static scale rounded to
+//              nearest-even f16): the outputs must agree bit for bit (the staging is the only difference), and the time of each
 //              over one paged pool at several lengths. Diagnostic harness.
 // Example: cargo run --release -p tenta-backend-nvidia --example decode_flash_e4m3_check -- [--q-heads 24] [--kv-heads 4] [--head-dim 256] [--rows 1] [--split 256]
 // =============================================================================
@@ -16,10 +16,13 @@
 )]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Instant;
+    // the planes' static scales (a release's declared ones are of this order)
+    const K_SCALE: f32 = 0.004;
+    const V_SCALE: f32 = 0.003;
     use tenta_backend_nvidia::{
         driver::{Arg, Driver},
         emitter::kernels::{
-            kv_e4m3::{e4m3_decode_bits, kv_quantize_head},
+            kv_e4m3::{e4m3_decode_bits, kv_code},
             paged_flash_decode::{
                 paged_flash_decode_launch_config, paged_flash_decode_split_e4m3,
                 paged_flash_decode_split_f16,
@@ -124,25 +127,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scale = 1.0 / (d as f32).sqrt();
     for positions in [2048usize, 8192, 32768, 131_072] {
         let max_blocks = positions / bp;
-        // sixteen distinct blocks of rows, repeated (K and V from different ones); a row is d codes then a scale
+        // sixteen distinct blocks of rows, repeated (K and V from different ones); a row is d codes under the plane's
+        // static scale
         let rows_per_block = kv_heads * bp;
-        let make = |rng: &mut Rng| -> (Vec<u8>, Vec<u16>) {
+        let make = |rng: &mut Rng, s: f32| -> (Vec<u8>, Vec<u16>) {
             let mut codes = Vec::new();
             let mut halves = Vec::new();
             for _ in 0..rows_per_block {
-                let row: Vec<f32> = (0..d).map(|_| rng.f32() * 1.5).collect();
-                let (s, c) = kv_quantize_head(&row);
-                codes.extend_from_slice(&c);
-                codes.extend_from_slice(&s.to_le_bytes());
+                let c: Vec<u8> = (0..d).map(|_| kv_code(rng.f32() * 1.5, s)).collect();
                 halves.extend(
                     c.iter()
                         .map(|&b| half(e4m3_decode_bits(b).unwrap_or(0.0) * s)),
                 );
+                codes.extend_from_slice(&c);
             }
             (codes, halves)
         };
-        let k_blocks: Vec<_> = (0..16).map(|_| make(&mut rng)).collect();
-        let v_blocks: Vec<_> = (0..16).map(|_| make(&mut rng)).collect();
+        let k_blocks: Vec<_> = (0..16).map(|_| make(&mut rng, K_SCALE)).collect();
+        let v_blocks: Vec<_> = (0..16).map(|_| make(&mut rng, V_SCALE)).collect();
         let build = |blocks: &[(Vec<u8>, Vec<u16>)]| -> (Vec<u8>, Vec<u8>) {
             let mut c = Vec::new();
             let mut h = Vec::new();
@@ -186,30 +188,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                    k: &tenta_backend_nvidia::driver::DeviceBuffer,
                    v: &tenta_backend_nvidia::driver::DeviceBuffer,
                    work: &tenta_backend_nvidia::driver::DeviceBuffer,
-                   out: &tenta_backend_nvidia::driver::DeviceBuffer|
+                   out: &tenta_backend_nvidia::driver::DeviceBuffer,
+                   codes: bool|
          -> Result<(), Box<dyn std::error::Error>> {
-            function.launch(
-                dc.grid,
-                dc.block,
-                0,
-                &[
-                    Arg::Ptr(&qd),
-                    Arg::Ptr(k),
-                    Arg::Ptr(v),
-                    Arg::Ptr(&td),
-                    Arg::Ptr(&ld),
-                    Arg::Ptr(work),
-                    Arg::U32(q_heads as u32),
-                    Arg::U32(kv_heads as u32),
-                    Arg::U32(max_blocks as u32),
-                    Arg::U32(1),
-                    Arg::U32(splits),
-                    Arg::U32(split_size),
-                    Arg::U32(0),
-                    Arg::U32(scale.to_bits()),
-                ],
-                None,
-            )?;
+            let mut launch_args = vec![
+                Arg::Ptr(&qd),
+                Arg::Ptr(k),
+                Arg::Ptr(v),
+                Arg::Ptr(&td),
+                Arg::Ptr(&ld),
+                Arg::Ptr(work),
+                Arg::U32(q_heads as u32),
+                Arg::U32(kv_heads as u32),
+                Arg::U32(max_blocks as u32),
+                Arg::U32(1),
+                Arg::U32(splits),
+                Arg::U32(split_size),
+                Arg::U32(0),
+                Arg::U32(scale.to_bits()),
+                Arg::U64(0),
+                Arg::U64(0),
+                Arg::U32(u32::MAX),
+            ];
+            if codes {
+                launch_args.extend([Arg::U32(K_SCALE.to_bits()), Arg::U32(V_SCALE.to_bits())]);
+            }
+            function.launch(dc.grid, dc.block, 0, &launch_args, None)?;
             combine.launch(
                 cc.grid,
                 cc.block,
@@ -222,13 +226,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Arg::U32(splits),
                     Arg::U32(split_size),
                     Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(q_heads as u32),
                 ],
                 None,
             )?;
             Ok(())
         };
-        run(&flash16, &k16d, &v16d, &work16, &out16)?;
-        run(&flash8, &k8d, &v8d, &work8, &out8)?;
+        run(&flash16, &k16d, &v16d, &work16, &out16, false)?;
+        run(&flash8, &k8d, &v8d, &work8, &out8, true)?;
         card.synchronize()?;
         let time = |f: &dyn Fn() -> Result<(), Box<dyn std::error::Error>>| -> Result<f64, Box<dyn std::error::Error>> {
             let started = Instant::now();
@@ -238,8 +244,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             card.synchronize()?;
             Ok(started.elapsed().as_secs_f64() / 30.0)
         };
-        let t16 = time(&|| run(&flash16, &k16d, &v16d, &work16, &out16))?;
-        let t8 = time(&|| run(&flash8, &k8d, &v8d, &work8, &out8))?;
+        let t16 = time(&|| run(&flash16, &k16d, &v16d, &work16, &out16, false))?;
+        let t8 = time(&|| run(&flash8, &k8d, &v8d, &work8, &out8, true))?;
         let read = |b: &tenta_backend_nvidia::driver::DeviceBuffer| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
             let mut bytes = vec![0u8; rows * q_heads * d * 4];
             b.read(&mut bytes)?;
@@ -251,9 +257,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (a, b) = (read(&out16)?, read(&out8)?);
         let same = a == b;
         let finite = b.iter().all(|x| f32::from_bits(*x).is_finite());
-        let bytes8 = (positions * kv_heads * (d + 4) * 2) as f64;
+        let bytes8 = (positions * kv_heads * d * 2) as f64;
         println!(
-            "{rows} row(s) at {positions} positions: f16 pool {:.1} us, E4M3 pool {:.1} us ({:.2}x, {:.0} GB/s of codes and scales); E4M3 equals the f16 kernel over the dequantised pool bit for bit: {same}; finite: {finite}",
+            "{rows} row(s) at {positions} positions: f16 pool {:.1} us, E4M3 pool {:.1} us ({:.2}x, {:.0} GB/s of codes); E4M3 equals the f16 kernel over the dequantised pool bit for bit: {same}; finite: {finite}",
             t16 * 1e6,
             t8 * 1e6,
             t16 / t8,

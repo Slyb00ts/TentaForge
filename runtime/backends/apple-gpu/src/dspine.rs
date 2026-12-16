@@ -505,6 +505,10 @@ pub fn dflash_draft_buffer_bytes(
         compact * rank * 4,
         compact * 4,
     ]);
+    // the words a draft never proposes (profile 4), uploaded each pass for the head's mask: priced at the most a shape
+    // may name whatever this shape names, since a start plans its drafter from the pinned shape before the host writes
+    // the target's list into it (one page)
+    list.push(tenta_execution_artifact::MAX_NEVER_PROPOSED * 4);
     list
 }
 

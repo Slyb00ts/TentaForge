@@ -711,6 +711,93 @@ fn the_q4_k_tiles_priced_over_qwen_prompt_shapes() {
     }
 }
 
+/// **The 128-token tiles against the 64-token ones by the card's fill** (a diagnostic, never a gate): `Q4_0` and `F16`
+/// planes of Gemma 4's prompt products, one card's and a tensor pair rank's share, at 256 and 512 tokens, each tile
+/// forced, sixteen passes a submission, with the workgroups the 128-token tile's grid gives. A sequence-sliced pair runs
+/// 256-row passes, where the 128-token tile leaves a rank's narrower planes under one workgroup a compute unit.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+fn the_wide_tiles_priced_by_the_cards_fill() {
+    use super::qwen::{
+        GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_F16_WIDE_TOKENS_PER_TILE,
+        GEMM_Q4_ROWS_PER_GROUP, GEMM_Q4_TOKENS_PER_TILE, GEMM_Q40_WIDE_TOKENS_PER_TILE,
+    };
+    const WIDEST: usize = 512;
+    const SHAPES: [(&str, usize, usize); 14] = [
+        ("12B gate", 15_360, 3_840),
+        ("12B down", 3_840, 15_360),
+        ("12B sliding qkv", 8_192, 3_840),
+        ("12B output", 3_840, 4_096),
+        ("12B rank gate", 7_680, 3_840),
+        ("12B rank down", 3_840, 7_680),
+        ("12B rank qkv", 4_096, 3_840),
+        ("12B rank output", 3_840, 2_048),
+        ("31B rank gate", 10_752, 5_376),
+        ("31B rank down", 5_376, 10_752),
+        ("E4B gate", 10_240, 2_560),
+        ("E4B down", 2_560, 10_240),
+        ("E2B gate", 6_144, 1_536),
+        ("E2B down", 1_536, 6_144),
+    ];
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, rows, columns)) in SHAPES.into_iter().enumerate() {
+        for (kind, narrow, wide, (narrow_tokens, wide_tokens), rows_per_group) in [
+            (
+                Kind::Q40,
+                Program::Q40GemmF16,
+                Program::Q40GemmF16T128,
+                (GEMM_Q4_TOKENS_PER_TILE, GEMM_Q40_WIDE_TOKENS_PER_TILE),
+                GEMM_Q4_ROWS_PER_GROUP,
+            ),
+            (
+                Kind::F16,
+                Program::F16GemmF16,
+                Program::F16GemmF16T128,
+                (GEMM_BF16_TOKENS_PER_TILE, GEMM_F16_WIDE_TOKENS_PER_TILE),
+                GEMM_BF16_ROWS_PER_GROUP,
+            ),
+        ] {
+            let weights = upload(
+                &runner,
+                &plane_bytes(kind, rows, columns, 0x51_0000 + shape as u64),
+            );
+            let plane = Plane::row_major(0, rows, columns, kind, kernel_block_bytes(kind));
+            let tile = runner
+                .allocate_device((WIDEST * columns * 2) as u64)
+                .expect("a buffer");
+            let output = runner
+                .allocate_device((WIDEST * rows * 4) as u64)
+                .expect("a buffer");
+            for tokens in [256_usize, 512] {
+                let mut line = format!(
+                    "wide_tile_fill shape=\"{name}\" kind={kind:?} rows={rows} columns={columns} tokens={tokens} wide_groups={}",
+                    rows / rows_per_group * (tokens / wide_tokens)
+                );
+                for (program, tokens_per_tile) in [(narrow, narrow_tokens), (wide, wide_tokens)] {
+                    let mut pass = dispatch(plane, &weights, &tile, &output, tokens);
+                    let token_tiles = tokens / tokens_per_tile;
+                    pass.program = program;
+                    pass.workgroups = (rows / rows_per_group * token_tiles) as u32;
+                    pass.arguments = gemm_arguments(
+                        output.va(),
+                        weights.va(),
+                        tile.va(),
+                        rows,
+                        columns,
+                        token_tiles,
+                        0,
+                        false,
+                        0,
+                    );
+                    let took = runner.submit(&vec![pass; 16]).expect("the passes run") / 16;
+                    line.push_str(&format!(" {program:?}={:.1}us", took.as_secs_f64() * 1e6));
+                }
+                println!("{line}");
+            }
+        }
+    }
+}
+
 /// Gemma 4 E2B's tied head: a `Q6_K` plane of the vocabulary's rows over the hidden width.
 const HEAD: (usize, usize) = (262_144, 1_536);
 

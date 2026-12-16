@@ -611,7 +611,6 @@ pub(crate) fn gemma4_engine_of(
     let row = u32::try_from(rows.row_elements())
         .map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))?;
     Ok(EngineShape {
-        e4m3_codes_alone: true,
         layers: rows.lanes().width(),
         hidden: block.hidden,
         q_heads: block.query_heads,
@@ -657,7 +656,6 @@ pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> 
         ));
     }
     Ok(EngineShape {
-        e4m3_codes_alone: false,
         layers: usize::try_from(shape.layers)
             .map_err(|_| NvidiaRefusal::PlacementUnanswered("layers"))?,
         hidden: narrow(shape.hidden)?,
@@ -1264,7 +1262,7 @@ pub(crate) struct StreamedCut {
     pub resident_blocks: u64,
     pub ring_slots: u32,
     pub part_rows: u32,
-    /// Whether the pool holds E4M3 rows.
+    /// Whether the pool holds E4M3 codes.
     pub kv_e4m3: bool,
     /// The slots of each staging set a disk tier's stage window reads into, cut out of the same grant as the store
     /// ([`store_cut_beside_stage_sets`]); zero without a tier.
@@ -2527,10 +2525,10 @@ mod tests {
         assert_eq!(row.cache_layers, 16);
         assert_eq!(row.key_bytes_per_block, 1024 * 16 * 2);
         assert_eq!(row.value_bytes_per_block, row.key_bytes_per_block);
-        // the hybrid engine's attention layers hold E4M3 rows too: 4 heads x 16 positions x (256 + 4) bytes a key pool
+        // the hybrid engine's attention layers hold E4M3 codes too: 4 heads x 16 positions x 256 bytes a key pool
         let e4m3 = kv_block_bytes(&qwen38(), 3, 3, true).unwrap();
         assert_eq!(e4m3.cache_layers, 16);
-        assert_eq!(e4m3.key_bytes_per_block, 4 * 16 * 260);
+        assert_eq!(e4m3.key_bytes_per_block, 4 * 16 * 256);
         assert_eq!(e4m3.value_bytes_per_block, e4m3.key_bytes_per_block);
     }
 
@@ -2559,11 +2557,11 @@ mod tests {
     }
 
     #[test]
-    fn an_e4m3_block_is_a_dense_models_pair_of_rows_with_their_scales() {
+    fn an_e4m3_block_is_a_dense_models_pair_of_code_planes() {
         let row = kv_block_bytes(&bielik(), 3, 3, true).unwrap();
         assert_eq!(row.cache_layers, 40);
-        // 8 key heads x 16 positions x (128 codes + the f32 scale)
-        assert_eq!(row.key_bytes_per_block, 8 * 16 * 132);
+        // 8 key heads x 16 positions x 128 codes (the layer's scales are the launch's)
+        assert_eq!(row.key_bytes_per_block, 8 * 16 * 128);
         assert_eq!(row.value_bytes_per_block, row.key_bytes_per_block);
         let half = kv_block_bytes(&bielik(), 1, 1, true).unwrap();
         assert!(row.key_bytes_per_block * 100 < half.key_bytes_per_block * 52);
@@ -3842,14 +3840,14 @@ mod tests {
                 20_000 - 4_096
             )
         );
-        // an E4M3 pool's block a side is its rows of 256 codes and an f32 scale a position and key head
+        // an E4M3 pool's block a side is 256 codes a position and key head (the layer's scales are the launch's)
         let e4m3 = at(Some(StreamedCut {
             kv_e4m3: true,
             ..cut
         }));
         assert_eq!(
             e4m3.host_held_bytes - tables,
-            2 * 16 * (20_000 - 4_096 + 1) * (4 * 16 * (256 + 4))
+            2 * 16 * (20_000 - 4_096 + 1) * (4 * 16 * 256)
         );
         let plain = at(None);
         assert_eq!(plain.host_held_bytes, tables);

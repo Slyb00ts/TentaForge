@@ -56,6 +56,7 @@ pub mod graph_unary;
 #[cfg(test)]
 pub mod lane;
 pub mod lone_row_q4k;
+pub mod mask_words;
 pub mod mlx_affine;
 pub mod moe;
 pub mod mx_quantize;

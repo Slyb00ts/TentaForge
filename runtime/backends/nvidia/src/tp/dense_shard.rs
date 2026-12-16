@@ -444,6 +444,11 @@ impl DenseShardSource<'_> {
 }
 
 impl WeightSource for DenseShardSource<'_> {
+    /// A launch word every rank reads whole.
+    fn scalar(&mut self, name: &str) -> R<Option<f32>> {
+        self.inner.scalar(name)
+    }
+
     /// The dense group reads K-quants and `f32` constants; an MXFP4 matrix is the hybrid group's.
     fn mxfp4(&mut self, name: &str) -> R<Mxfp4Weight> {
         Err(refused(format!(

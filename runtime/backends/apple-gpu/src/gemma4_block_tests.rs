@@ -743,11 +743,13 @@ fn the_gemma4_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
 /// **Gemma 4's post norm answers the kernels it replaces, bit for bit** (`gemma4_post_norm_f32`): for each of its four
 /// variants (the next norm or not, the layer's scale or not), rows of the hidden width and of a head's, which a
 /// thread's registers hold, of 1,000 (threads holding four columns beside threads holding three), of 2,600 and 3,840
-/// (E4B's and the 12B's widths, ten and fifteen columns a thread, held since 2026-12-05), of 5,376 (the 31B's, 21 a
-/// thread in the wide form since 2026-12-06) and of 7,000 columns, past what the wide form holds (the loop's road), 1, 3
-/// and 37 rows, the stream's values
+/// (E4B's and the 12B's widths, ten and fifteen columns a thread, held since 2026-12-05), of 5,376 (the 31B's, 10.5 a
+/// thread at the 512 threads `GEMMA4_POST_NORM_THREADS_BY_WIDTH` names past 4,096 columns, since 2026-12-16) and of
+/// 7,000, of 10,000 (the wide form at 512 threads) and of 13,000 columns, past what the wide form holds (the loop's
+/// road), 1, 3 and 37 rows, the stream's values
 /// large beside the norm's so a fused multiply-add would show, the sum and the next norm are the bits of
-/// `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn.
+/// `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn, each norm at the width the
+/// post norm runs (`rms_norm_f32_over` at `gemma4_post_norm_threads`).
 ///
 /// **Mutation.** Fuse the norm's product into the residual's sum (`fma(x * inverse, weight, h)`): a sum differs and
 /// this fails. (`gemma4_added`'s contract pragma is a guard: without it this compiler leaves the sum unfused here.)
@@ -761,7 +763,10 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
     } = &open!();
     let mut numbers = Numbers(0x6e4a_9057);
     let mut checked = 0;
-    for columns in [HIDDEN, PER_LAYER, 1_000, 2_600, 3_840, 5_376, 7_000] {
+    for columns in [
+        HIDDEN, PER_LAYER, 1_000, 2_600, 3_840, 5_376, 7_000, 10_000, 13_000,
+    ] {
+        let threads = crate::kernels::gemma4_post_norm_threads(columns as u32);
         for rows in [1_usize, 3, 37] {
             let count = rows * columns;
             let mut values = |scale: f32| -> Vec<f32> {
@@ -786,7 +791,13 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
                     let mut next_normed = filled(device, &vec![0_u8; count * 4]);
                     device
                         .run(&[kernels
-                            .rms_norm_f32(shape, &x_buffer, &weight_buffer, &mut normed)
+                            .rms_norm_f32_over(
+                                threads,
+                                shape,
+                                &x_buffer,
+                                &weight_buffer,
+                                &mut normed,
+                            )
                             .expect("a norm")])
                         .expect("it runs");
                     device
@@ -803,7 +814,7 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
                     }
                     device
                         .run(&[kernels
-                            .rms_norm_f32(shape, &sum, &next_buffer, &mut next_normed)
+                            .rms_norm_f32_over(threads, shape, &sum, &next_buffer, &mut next_normed)
                             .expect("a norm")])
                         .expect("it runs");
                     // the half copy the product after it reads: `f32_to_f16` of the value it reads
@@ -875,7 +886,7 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
             }
         }
     }
-    assert_eq!(checked, 168);
+    assert_eq!(checked, 216);
 }
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**

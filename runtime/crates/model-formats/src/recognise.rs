@@ -379,7 +379,13 @@ pub(crate) enum Storage {
     /// A norm, bias or constant: `F32`, or `BF16` where the file stores it so (an MLX or Hugging Face release's
     /// own norms; a backend widens it exactly at the load).
     Vector,
+    /// A launch scalar read on the host (a release's static cache scale): `F32` alone, of the rule's dimensions.
+    Scalar,
 }
+
+/// **Rules whose tensors a block carries together or not at all**: a release's static E4M3 cache scales, a pair a
+/// full-attention layer (ADR-0050 amendment of 2026-12-16).
+const PAIRED_RULES: &[(&str, &str)] = &[("attn_k.cache_scale", "attn_v.cache_scale")];
 
 /// **One rule of a family's tensor grammar.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,7 +427,7 @@ use GeometryTerm::{
     HalfHeadWidth, HeadWidth, Hidden, KvWidth, One, OutputWidth, PerLayerInput, PerLayerInputs,
     ProjectorWidth, QueryWidth, RecurrentChannels, RecurrentInner, State, ValueHeads, Vocabulary,
 };
-use Storage::{Matrix, Vector};
+use Storage::{Matrix, Scalar, Vector};
 
 const EMBEDDING: TensorRule = rule(
     "token_embd.weight",
@@ -541,6 +547,9 @@ const QWEN35_HYBRID: &[TensorRule] = &[
     ATTN_OUTPUT,
     Q_NORM,
     K_NORM,
+    // a release's static E4M3 cache scales, a pair a full-attention layer or none (ADR-0050 amendment of 2026-12-16)
+    rule("attn_k.cache_scale", Attention, &[One], Scalar, false),
+    rule("attn_v.cache_scale", Attention, &[One], Scalar, false),
     rule(
         "attn_qkv.weight",
         Recurrent,
@@ -1744,6 +1753,16 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
                     }
                     expected == tensor.dimensions
                 }
+                Storage::Scalar => {
+                    if tensor.quantization != QuantizationType::F32 {
+                        return Err(RecognitionError::TensorType {
+                            name: tensor.name.clone(),
+                            expected: "F32",
+                            found: tensor.quantization,
+                        });
+                    }
+                    expected == tensor.dimensions
+                }
                 Storage::Matrix => stored_as(&expected, &tensor.dimensions, tensor.quantization),
             },
             part => companion_fits(part, &expected, &tensor.dimensions, tensor.quantization),
@@ -1817,6 +1836,34 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
                         name: name(&format!("{module}.{word}")),
                     });
                 }
+            }
+        }
+    }
+    // a pair's tensors together in a block, or neither
+    for tensor in recognised
+        .iter()
+        .filter(|tensor| tensor.part == TensorPart::Whole)
+    {
+        for &(one, other) in PAIRED_RULES {
+            let partner = if tensor.rule == one {
+                other
+            } else if tensor.rule == other {
+                one
+            } else {
+                continue;
+            };
+            let paired = recognised.iter().any(|candidate| {
+                candidate.part == TensorPart::Whole
+                    && candidate.layer == tensor.layer
+                    && candidate.rule == partner
+            });
+            if !paired {
+                return Err(RecognitionError::MissingTensor {
+                    name: match tensor.layer {
+                        Some(layer) => format!("blk.{layer}.{partner}"),
+                        None => partner.to_owned(),
+                    },
+                });
             }
         }
     }

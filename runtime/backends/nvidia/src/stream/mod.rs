@@ -1275,7 +1275,8 @@ impl Namer<'_> {
         })
     }
 
-    /// A `BF16` matrix of `k` columns, row-major, its rows padded with zero rows to whole tiles.
+    /// A `BF16` matrix of `k` columns, tile-major, its rows padded with zero rows to whole tiles (the destination
+    /// registered at its padded length, as `q8`'s is: the repack's last run lands the zero rows too).
     fn bf16(&mut self, name: &str, k: u32, n: u32) -> R<Bf16> {
         let (kk, nn, outer) = self.record(name, &[BF16])?;
         if (kk, nn, outer) != (k, n, 1) || !k.is_multiple_of(256) {
@@ -1290,7 +1291,7 @@ impl Namer<'_> {
         self.fill.name(
             name,
             &w,
-            (0, n as usize * k as usize * 2),
+            (0, padded as usize * k as usize * 2),
             (WeightForm::Bf16Tiles { k }, Pull::Bf16),
         )?;
         Ok(Bf16 { w, k, n: padded })

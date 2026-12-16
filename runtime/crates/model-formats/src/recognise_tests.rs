@@ -344,6 +344,38 @@ fn a_tensor_of_the_wrong_width_is_refused_by_name() {
     );
 }
 
+/// **A release's static cache scales are a pair of `F32 [1]` a full-attention layer, or none** (ADR-0050 amendment of
+/// 2026-12-16): the pair is recognised, a lone scale is refused by its partner's name and a scale of another type by its
+/// own.
+#[test]
+fn a_layers_cache_scales_come_as_an_f32_pair_or_not_at_all() {
+    let (metadata, tensors) = qwen35();
+    let scale = |plane: &str| {
+        tensor(
+            format!("blk.3.attn_{plane}.cache_scale"),
+            &[1],
+            QuantizationType::F32,
+        )
+    };
+    let mut paired = tensors.clone();
+    paired.extend([scale("k"), scale("v")]);
+    recognised(&metadata, &paired).expect("a pair");
+    let mut lone = tensors.clone();
+    lone.push(scale("k"));
+    assert_eq!(
+        recognised(&metadata, &lone),
+        Err(RecognitionError::MissingTensor {
+            name: "blk.3.attn_v.cache_scale".into()
+        })
+    );
+    let mut wide = paired.clone();
+    wide.last_mut().expect("the values' scale").quantization = QuantizationType::Bf16;
+    assert!(matches!(
+        recognised(&metadata, &wide),
+        Err(RecognitionError::TensorType { name, .. }) if name == "blk.3.attn_v.cache_scale"
+    ));
+}
+
 /// **A block past the file's count is refused.**
 #[test]
 fn a_block_past_the_count_is_refused() {

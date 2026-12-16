@@ -42,8 +42,11 @@
 //! so the release holds no activation scale for them. The 16-bit matrices (`in_proj_a`,
 //! `in_proj_b`, the embedding) stay BF16, bit for bit (owner rule of 2026-11-13: every release
 //! keeps its own quantization; a backend without the product converts at load). The release's key and value
-//! cache scales (`k_scale`, `v_scale`, a static FP8 cache per tensor) are not read: every engine
-//! keeps a scale a position and key head, computed as it writes the cache.
+//! cache scales (`self_attn.k_scale`, `self_attn.v_scale`, one BF16 a full-attention layer, the static
+//! FP8 cache it was calibrated for) are carried widened to `f32` as `blk.<layer>.attn_k.cache_scale`
+//! and `attn_v.cache_scale` (`F32 [1]`, after the donor's tensors): an E4M3 cache stores a key as
+//! `e4m3(k / k_scale)` and reads it back times the scale, as vLLM does (ADR-0050 amendment of
+//! 2026-12-16). A release with neither carries none (every engine reads 1.0); one alone is refused.
 //!
 //! **Both.** The norms are widened to `f32` and, where llama.cpp's `qwen35` converter adds one to a
 //! Qwen3.5 zero-centred norm, one is added in `f32` — exact for every value these files hold.
@@ -218,6 +221,8 @@ enum Plan {
     Bf16,
     /// A norm widened to `f32`, plus one when `offset`.
     Norm { offset: bool },
+    /// A static cache scale: one BF16 widened to `f32`, a positive normal number.
+    CacheScale,
     /// `-exp(A_log)` per value head, in converted head order.
     NegExp { order: Vec<usize> },
     /// A vector widened to `f32`, in converted head order.
@@ -532,6 +537,45 @@ fn plan_rows(
             ));
         }
     }
+    // the release's static cache scales, a pair a full-attention layer or none
+    for layer in (0..geometry.layers).filter(|layer| (layer + 1).is_multiple_of(geometry.interval))
+    {
+        let base = format!("model.language_model.layers.{layer}.self_attn");
+        let pair = ["k", "v"].map(|side| {
+            let source = format!("{base}.{side}_scale");
+            find(&source).map(|stored| (side, source, stored))
+        });
+        match pair {
+            [None, None] => {}
+            [Some(_), None] | [None, Some(_)] => {
+                return Err(refused(format!(
+                    "`{base}` carries one of its key and value cache scales"
+                )));
+            }
+            [Some(k), Some(v)] => {
+                for (side, source, (dtype, stored)) in [k, v] {
+                    if dtype != SafetensorsDtype::Bf16 || stored.iter().product::<u64>() != 1 {
+                        return Err(refused(format!(
+                            "`{source}` is {dtype:?} {stored:?}; a cache scale is one BF16"
+                        )));
+                    }
+                    let written = format!("blk.{layer}.attn_{side}.cache_scale");
+                    rows.push((
+                        Row {
+                            gguf: written.clone(),
+                            source,
+                            plan: Plan::CacheScale,
+                        },
+                        PlannedTensor {
+                            name: written,
+                            dimensions: vec![1],
+                            quantization: QuantizationType::F32,
+                        },
+                    ));
+                }
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -756,6 +800,15 @@ fn produce(
             }
         }
         Plan::Bf16 => buffer.extend_from_slice(&read(&row.source)?),
+        Plan::CacheScale => {
+            let values = bf16_values(&read(&row.source)?);
+            match values.as_slice() {
+                [scale] if scale.is_normal() && *scale > 0.0 => {
+                    buffer.extend_from_slice(&scale.to_le_bytes());
+                }
+                _ => return Err(format!("{values:?} is not a positive normal cache scale")),
+            }
+        }
         Plan::Norm { offset } => {
             for value in bf16_values(&read(&row.source)?) {
                 let value = if *offset { value + 1.0 } else { value };
@@ -841,7 +894,8 @@ const NVFP4_TRANSFORMATION: &str = "compressed-nvfp4/2: every nvfp4-pack-quantiz
      no static activation scale); every BF16 matrix (the embedding, in_proj_a, in_proj_b) carried \
      unchanged as BF16; value heads in tiled order; norms widened to f32, plus one where \
      llama.cpp's qwen35 converter adds it; ssm_a = -exp(A_log) in f64 rounded to f32; the \
-     release's key and value cache scales not read; metadata and tokenizer retained from the pinned \
+     release's key and value cache scales (one BF16 each a full-attention layer) widened to F32 [1] \
+     as blk.<layer>.attn_k.cache_scale and attn_v.cache_scale; metadata and tokenizer retained from the pinned \
      Q4_K_M GGUF, the chat template the release's own";
 
 /// **The Quark MXFP4 export converted** into the release's GGUF; see the module documentation.

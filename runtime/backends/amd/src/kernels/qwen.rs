@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 231] = [
+pub const COMPARED_ELSEWHERE: [&str; 236] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -255,10 +255,17 @@ pub const COMPARED_ELSEWHERE: [&str; 231] = [
     "AttentionFlashDspine",
     "AttentionFlashDspineSeats",
     "AttentionFlashDspineSeatsH16",
+    // `kernels::argmax_pick_device_tests::the_drafter_mask_answers_the_hosts_rows_and_picks` (ADR-0016 amendment of
+    // 2026-12-16): every masked row held to the host's masked row and its pick to the host's pick.
+    "F32MaskWords",
     "AttentionFlashGemma4DflashSlidingSeats",
     "AttentionFlashGemma4DflashFullSeats",
     "AttentionFlashGemma4DflashRankSlidingSeats",
     "AttentionFlashGemma4DflashRankFullSeats",
+    "AttentionFlashGemma4Dflash12bSlidingSeats",
+    "AttentionFlashGemma4Dflash12bFullSeats",
+    "AttentionFlashGemma4Dflash12bRankSlidingSeats",
+    "AttentionFlashGemma4Dflash12bRankFullSeats",
     "AttentionFlashDspineSeatsH8",
     "AttentionFlashQwen4DflashSlidingSeats",
     "AttentionFlashQwen4DflashRankSlidingSeats",

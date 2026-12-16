@@ -301,6 +301,208 @@ fn picks_answer_of_row(runner: &mut DispatchRunner) {
     assert!(wrong.is_empty(), "rows answered wrongly: {wrong:?}");
 }
 
+/// **The drafter head's mask** (ADR-0016 amendment of 2026-12-16): `F32MaskWords` over fifteen rows of Gemma 4's
+/// vocabulary sets each listed word inside the vocabulary to negative infinity, a word past it left alone, and every
+/// other element keeps its bits; each row's pick after it is `of_row` of the row the host masks. The list is longer than
+/// a wave and ends inside one, and names each row's own maximum, so the mask moves every pick.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_drafter_mask_answers_the_hosts_rows_and_picks() {
+    const VOCABULARY: usize = 262_144;
+    const ROWS: usize = 15;
+    let mut runner = DispatchRunner::open().expect("a card");
+    let mut stir = Stir(0x51ed_270b);
+    let mut rows: Vec<Vec<f32>> = (0..ROWS)
+        .map(|_| {
+            (0..VOCABULARY)
+                .map(|_| (stir.next() % 50_000) as f32 / 1_000.0 - 25.0)
+                .collect()
+        })
+        .collect();
+    // every row's peak at a listed word, a tie past it at a word the list leaves alone
+    let mut list: Vec<u32> = (0..299_u32).map(|word| 2 + word * 877).collect();
+    list.push(VOCABULARY as u32 + 5);
+    for (row, values) in rows.iter_mut().enumerate() {
+        values[list[row * 7] as usize] = 99.0;
+        values[list[row * 7] as usize + 1] = 98.5;
+    }
+    let mut masked = rows.clone();
+    for values in &mut masked {
+        for word in &list {
+            if (*word as usize) < VOCABULARY {
+                values[*word as usize] = f32::NEG_INFINITY;
+            }
+        }
+    }
+    let mut logits = runner
+        .allocate_device((ROWS * VOCABULARY * 4) as u64)
+        .expect("the rows");
+    logits.write(0, &bytes_of(&rows.concat())).expect("written");
+    let mut words = runner.allocate_device(4_096).expect("the list");
+    let listed: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
+    words.write(0, &listed).expect("written");
+    let mut picks = runner.allocate(4_096).expect("the picks");
+    picks.write(0, &[0xa5; 512]).expect("armed");
+    let mut plan = vec![Dispatch {
+        program: Program::F32MaskWords,
+        barrier: true,
+        workgroups: ROWS as u32,
+        arguments: vec![
+            (0, logits.va()),
+            (8, words.va()),
+            (16, list.len() as u64 | ((VOCABULARY as u64) << 32)),
+        ],
+    }];
+    for row in 0..ROWS {
+        plan.push(Dispatch {
+            program: Program::F32ArgmaxPick,
+            barrier: true,
+            workgroups: 1,
+            arguments: argmax_pick_arguments(
+                picks.va() + (row * 4) as u64,
+                logits.va() + (row * VOCABULARY * 4) as u64,
+                VOCABULARY,
+                picks.va() + 256 + (row * 16) as u64,
+            ),
+        });
+    }
+    runner.submit(&plan).expect("submitted");
+    let mut answered = vec![0_u8; ROWS * VOCABULARY * 4];
+    logits.read(0, &mut answered).expect("read");
+    let mut records = vec![0_u8; 512];
+    picks.read(0, &mut records).expect("read");
+    let mut differing = 0_usize;
+    for (row, values) in masked.iter().enumerate() {
+        let got = &answered[row * VOCABULARY * 4..(row + 1) * VOCABULARY * 4];
+        differing += got
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(values)
+            .filter(|(bytes, value)| u32::from_le_bytes(**bytes) != value.to_bits())
+            .count();
+        let record = record_of(&records[256 + row * 16..256 + row * 16 + 16]);
+        let word = u32::from_le_bytes(records[row * 4..row * 4 + 4].try_into().expect("four"));
+        let expected = GreedyPickRepr::of_row(values);
+        println!("mask-words row={row} expected={expected:?} record={record:?} word={word}");
+        assert_eq!(record, expected, "row {row}");
+        assert_eq!(word, expected.token, "row {row}");
+        assert_ne!(word, list[row * 7], "row {row}: the masked peak was picked");
+    }
+    assert_eq!(
+        differing, 0,
+        "elements differing from the host's masked rows"
+    );
+}
+
+/// **The mask at its edges, and the picks it leaves** (the review of 2e765b554, its High 3 and a Medium): the longest
+/// list a shape carries (4,096 words) naming word zero and the last word; a row whose peaks are those two, a row of
+/// `NaN` alone, a row whose only numbers are listed words (the rest negative infinity), and a row whose only numbers are
+/// listed words beside `NaN`. Every masked row is the host's bit for bit, every record `of_row` of it, and only the
+/// first row is a proposal (`dflash::proposals_of`): a masked word is never proposed.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_drafter_mask_at_its_edges_proposes_no_masked_word() {
+    const VOCABULARY: usize = 262_144;
+    const ROWS: usize = 4;
+    let mut runner = DispatchRunner::open().expect("a card");
+    let mut list: Vec<u32> = vec![0, VOCABULARY as u32 - 1];
+    list.extend((0..4_094_u32).map(|word| 3 + word * 61));
+    assert_eq!(list.len(), tenta_execution_artifact::MAX_NEVER_PROPOSED);
+    let mut stir = Stir(0x0dd_ba11);
+    let mut rows = vec![vec![0.0_f32; VOCABULARY]; ROWS];
+    for value in rows[0].iter_mut() {
+        *value = (stir.next() % 50_000) as f32 / 1_000.0 - 25.0;
+    }
+    rows[0][0] = 99.0;
+    rows[0][VOCABULARY - 1] = 98.0;
+    rows[1].fill(f32::NAN);
+    rows[2].fill(f32::NEG_INFINITY);
+    rows[3].fill(f32::NAN);
+    for word in &list {
+        rows[2][*word as usize] = 5.0;
+        rows[3][*word as usize] = 5.0;
+    }
+    let mut masked = rows.clone();
+    for values in &mut masked {
+        for word in &list {
+            values[*word as usize] = f32::NEG_INFINITY;
+        }
+    }
+    let mut logits = runner
+        .allocate_device((ROWS * VOCABULARY * 4) as u64)
+        .expect("the rows");
+    logits.write(0, &bytes_of(&rows.concat())).expect("written");
+    let mut words = runner.allocate_device(16_384).expect("the list");
+    let listed: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
+    words.write(0, &listed).expect("written");
+    let mut picks = runner.allocate(4_096).expect("the picks");
+    picks.write(0, &[0xa5; 512]).expect("armed");
+    let mut plan = vec![Dispatch {
+        program: Program::F32MaskWords,
+        barrier: true,
+        workgroups: ROWS as u32,
+        arguments: vec![
+            (0, logits.va()),
+            (8, words.va()),
+            (16, list.len() as u64 | ((VOCABULARY as u64) << 32)),
+        ],
+    }];
+    for row in 0..ROWS {
+        plan.push(Dispatch {
+            program: Program::F32ArgmaxPick,
+            barrier: true,
+            workgroups: 1,
+            arguments: argmax_pick_arguments(
+                picks.va() + (row * 4) as u64,
+                logits.va() + (row * VOCABULARY * 4) as u64,
+                VOCABULARY,
+                picks.va() + 256 + (row * 16) as u64,
+            ),
+        });
+    }
+    runner.submit(&plan).expect("submitted");
+    let mut answered = vec![0_u8; ROWS * VOCABULARY * 4];
+    logits.read(0, &mut answered).expect("read");
+    let mut records = vec![0_u8; 512];
+    picks.read(0, &mut records).expect("read");
+    let mut kept = Vec::new();
+    for (row, values) in masked.iter().enumerate() {
+        let got = &answered[row * VOCABULARY * 4..(row + 1) * VOCABULARY * 4];
+        let differing = got
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(values)
+            .filter(|(bytes, value)| u32::from_le_bytes(**bytes) != value.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "row {row}: elements differing from the host's masked row"
+        );
+        let record = record_of(&records[256 + row * 16..256 + row * 16 + 16]);
+        let expected = GreedyPickRepr::of_row(values);
+        println!("mask-edges row={row} expected={expected:?} record={record:?}");
+        assert_eq!(record, expected, "row {row}");
+        let proposals = crate::kernels::gemma4::dflash::proposals_of(
+            &[[
+                record.token,
+                record.candidates,
+                record.value,
+                record.reserved,
+            ]],
+            VOCABULARY,
+        );
+        kept.push(proposals);
+    }
+    assert_eq!(kept[0].len(), 1);
+    assert!(!list.contains(&kept[0][0]), "a masked word proposed");
+    assert!(
+        kept[1..].iter().all(Vec::is_empty),
+        "a row with no proposal proposed: {kept:?}"
+    );
+}
+
 /// **Many rows at once, as a step dispatches them**: one dispatch a row into consecutive records,
 /// every row random with ties, each record held to `of_row`.
 #[test]

@@ -357,6 +357,8 @@ struct RankLoad<'a> {
     plan: &'a shard::RankPlan,
     limits: EngineLimits,
     layers_limit: Option<usize>,
+    /// Whether the rank's pools hold E4M3 codes ([`Engine::from_source_with`]).
+    kv_e4m3: bool,
 }
 
 impl RankLoad<'_> {
@@ -381,6 +383,7 @@ impl RankLoad<'_> {
             self.limits,
             self.layers_limit,
             Some(Box::new(exchange)),
+            self.kv_e4m3,
         )?;
         Ok((engine, source.read.values().sum()))
     }
@@ -416,6 +419,11 @@ impl<S: WeightSource> WeightSource for Counted<S> {
         let bytes = self.inner.f32s(name)?;
         self.read.insert(name.to_owned(), bytes.len() as u64);
         Ok(bytes)
+    }
+
+    /// A launch word read on the host, never a resident weight: not counted.
+    fn scalar(&mut self, name: &str) -> R<Option<f32>> {
+        self.inner.scalar(name)
     }
 }
 
@@ -480,6 +488,7 @@ impl TensorGroup<Engine> {
                             plan,
                             limits,
                             layers_limit,
+                            kv_e4m3: false,
                         };
                         rank.build(&mut GgufSource(&mut file), exchange)
                     })
@@ -511,6 +520,7 @@ impl TensorGroup<Engine> {
         limits: EngineLimits,
         layers_limit: Option<usize>,
         wanted: Option<exchange::ExchangeWire>,
+        kv_e4m3: bool,
     ) -> R<Self> {
         let plans = shard::plans(&shape, cards.len())?;
         let wire = exchange::wire_for(cards.len(), wanted);
@@ -526,6 +536,7 @@ impl TensorGroup<Engine> {
                     plan,
                     limits,
                     layers_limit,
+                    kv_e4m3,
                 };
                 rank.build(source, exchange)
             })
@@ -4117,7 +4128,7 @@ mod tests {
             .max(u32::try_from(split).expect("a split's blocks"))
     }
 
-    /// [`streamed_rows_are_resident_rows`] on one card (the tensor group holds no E4M3 pool): the script's steps on an
+    /// [`streamed_rows_are_resident_rows`] on one card (an E4M3 pool too, under `kv_e4m3`): the script's steps on an
     /// engine of the slice with every block resident and on one with the script's resident prefix and the rest in the host
     /// store, every step's logits equal bit for bit, the host store equal to the resident pool past the prefix, and the
     /// registered host bytes the working set's `host_held_bytes` under the same cut.

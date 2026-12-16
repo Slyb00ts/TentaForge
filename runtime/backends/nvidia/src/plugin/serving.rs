@@ -18621,7 +18621,6 @@ mod tests {
         let mut file = crate::loader::GgufFile::open(&path).expect("the model file");
         let dense = crate::dense::DenseShape::of(&file).expect("a llama shape");
         let shape = EngineShape {
-            e4m3_codes_alone: false,
             layers: dense.layers,
             hidden: dense.hidden,
             q_heads: dense.q_heads,
@@ -20736,7 +20735,6 @@ mod tests {
             let mut file = crate::loader::GgufFile::open(&dense).expect("the model file");
             let shape_of = crate::dense::DenseShape::of(&file).expect("a llama shape");
             let shape = EngineShape {
-                e4m3_codes_alone: false,
                 layers: shape_of.layers,
                 hidden: shape_of.hidden,
                 q_heads: shape_of.q_heads,
@@ -20781,7 +20779,6 @@ mod tests {
             let mut file = crate::loader::GgufFile::open(&path).expect("the model file");
             let dense = crate::dense::DenseShape::of(&file).expect("a llama shape");
             let shape = EngineShape {
-                e4m3_codes_alone: false,
                 layers: dense.layers,
                 hidden: dense.hidden,
                 q_heads: dense.q_heads,
@@ -20981,7 +20978,6 @@ mod tests {
         let mut file = crate::loader::GgufFile::open(&path).expect("the model file");
         let dense = crate::dense::DenseShape::of(&file).expect("a llama shape");
         let shape = EngineShape {
-            e4m3_codes_alone: false,
             layers: dense.layers,
             hidden: dense.hidden,
             q_heads: dense.q_heads,

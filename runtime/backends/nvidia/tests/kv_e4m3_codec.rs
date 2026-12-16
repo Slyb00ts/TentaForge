@@ -13,6 +13,16 @@ use tenta_backend_nvidia::emitter::kernels::kv_e4m3::{
 };
 use tenta_backend_nvidia::kernel::Target;
 
+/// **The card's own architecture**: the codec's kernels are built for the card the test opens.
+fn target_of(card: &tenta_backend_nvidia::driver::Card) -> Target {
+    match card.info().compute_capability {
+        (12, 1) => Target::Sm121a,
+        (8, 6) => Target::Sm86,
+        (8, 9) => Target::Sm89,
+        other => panic!("no kernels for compute capability {other:?}"),
+    }
+}
+
 #[test]
 #[ignore = "opens card 0"]
 fn the_device_codec_is_the_cpu_mirror_bit_for_bit() {
@@ -40,7 +50,7 @@ fn the_device_codec_is_the_cpu_mirror_bit_for_bit() {
         0x3b00_0000,
     ]);
     let n = values.len() as u32;
-    let kernel = e4m3_encode_f32(Target::Sm86).expect("encoder builds");
+    let kernel = e4m3_encode_f32(target_of(&card)).expect("encoder builds");
     let loaded = map
         .load(&card, &kernel.descriptor, &kernel.image)
         .expect("encoder loads");
@@ -73,9 +83,9 @@ fn the_device_codec_is_the_cpu_mirror_bit_for_bit() {
     let codes: Vec<u32> = (0..256).collect();
     for fast in [false, true] {
         let kernel = if fast {
-            e4m3_decode_fast_f32(Target::Sm86)
+            e4m3_decode_fast_f32(target_of(&card))
         } else {
-            e4m3_decode_f32(Target::Sm86)
+            e4m3_decode_f32(target_of(&card))
         }
         .expect("decoder builds");
         let loaded = map
@@ -117,13 +127,16 @@ fn the_device_codec_is_the_cpu_mirror_bit_for_bit() {
 }
 
 /// `kv_append_e4m3` writes the pool bytes the CPU definition says: the keys rotated (the interleaved reference) and
-/// quantised under their row's scale, the values quantised, an all-zero row scale 0 and codes 0, at positions that
-/// land in scattered blocks.
+/// each element's [`kv_code`] under its plane's static scale, the values' under theirs (a value past 448 times the
+/// scale saturating, an all-zero row's codes zero), `head_dim` codes a row at positions that land in scattered
+/// blocks, and nothing beside them.
+///
+/// **Mutation.** Divide by the other plane's scale, or keep the scaled row's `head_dim + 4` pitch: the bytes differ.
 #[test]
 #[ignore = "opens card 0"]
 fn the_append_kernel_writes_the_cpu_definitions_pool_bytes() {
     use tenta_backend_nvidia::emitter::kernels::kv_e4m3::{
-        append_launch_config, block_bytes, kv_append_e4m3, kv_quantize_head,
+        append_launch_config, block_bytes, kv_append_e4m3, kv_code,
     };
     use tenta_backend_nvidia::emitter::kernels::rotary::{
         rotary_interleaved_reference, rotary_table,
@@ -133,6 +146,7 @@ fn the_append_kernel_writes_the_cpu_definitions_pool_bytes() {
     let card = driver.open(0).expect("open card 0");
     let map = ModuleMap::new();
     let (kvh, d, bp, m, max_blocks) = (8u32, 128u32, 16u32, 37u32, 8u32);
+    let (k_scale, v_scale) = (0.03125f32, 0.0193f32);
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
         seed ^= seed << 13;
@@ -172,7 +186,7 @@ fn the_append_kernel_writes_the_cpu_definitions_pool_bytes() {
     let (pd, td) = (up(&u32_bytes(&positions)), up(&u32_bytes(&table)));
     let kpool = up(&vec![0u8; pool_bytes]);
     let vpool = up(&vec![0u8; pool_bytes]);
-    let kernel = kv_append_e4m3(Target::Sm86).expect("builds");
+    let kernel = kv_append_e4m3(target_of(&card)).expect("builds");
     let loaded = map
         .load(&card, &kernel.descriptor, &kernel.image)
         .expect("loads");
@@ -194,6 +208,8 @@ fn the_append_kernel_writes_the_cpu_definitions_pool_bytes() {
                 Arg::U32(max_blocks),
                 Arg::U32(bytes_per_block as u32),
                 Arg::U32(m),
+                Arg::U32(k_scale.to_bits()),
+                Arg::U32(v_scale.to_bits()),
             ],
             None,
         )
@@ -206,6 +222,8 @@ fn the_append_kernel_writes_the_cpu_definitions_pool_bytes() {
     // expected: later tokens at the same (block, slot) overwrite earlier ones in launch order only if positions
     // collide; the test's positions and tables are chosen so every (block, slot, head) is written once
     let mut seen = std::collections::HashSet::new();
+    let mut expected_k = vec![0u8; pool_bytes];
+    let mut expected_v = vec![0u8; pool_bytes];
     for token in 0..m as usize {
         let position = positions[token] as usize;
         let block = table[token * max_blocks as usize + position / bp as usize] as usize;
@@ -220,27 +238,22 @@ fn the_append_kernel_writes_the_cpu_definitions_pool_bytes() {
                 &cos[at..at + d as usize / 2],
                 &sin[at..at + d as usize / 2],
             );
-            for (plane, (row_values, got)) in
-                [(key, &got_k), (v[row..row + d as usize].to_vec(), &got_v)]
-                    .into_iter()
-                    .enumerate()
-            {
-                let (scale, codes) = kv_quantize_head(&row_values);
-                let code_at =
-                    block * bytes_per_block + (head * bp as usize + slot) * (d as usize + 4);
-                let scale_at = code_at + d as usize;
-                assert_eq!(
-                    &got[code_at..code_at + d as usize],
-                    &codes[..],
-                    "codes of plane {plane}, token {token}, head {head}"
-                );
-                let got_scale = f32::from_le_bytes(got[scale_at..scale_at + 4].try_into().unwrap());
-                assert_eq!(
-                    got_scale.to_bits(),
-                    scale.to_bits(),
-                    "scale of plane {plane}, token {token}, head {head}"
-                );
+            for (row_values, scale, expected) in [
+                (key, k_scale, &mut expected_k),
+                (v[row..row + d as usize].to_vec(), v_scale, &mut expected_v),
+            ] {
+                let code_at = block * bytes_per_block + (head * bp as usize + slot) * d as usize;
+                for (e, x) in row_values.iter().enumerate() {
+                    expected[code_at + e] = kv_code(*x, scale);
+                }
             }
         }
     }
+    assert_eq!(got_k, expected_k, "the key pool");
+    assert_eq!(got_v, expected_v, "the value pool");
+    assert_eq!(
+        kv_code(1.0e4, v_scale),
+        0x7e,
+        "a value past 448 times its scale saturates"
+    );
 }

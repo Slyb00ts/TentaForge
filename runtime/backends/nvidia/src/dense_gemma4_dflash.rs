@@ -108,6 +108,23 @@ fn head_logits(shape: &DFlashShape) -> (usize, usize) {
     }
 }
 
+/// **The window of the vocabulary a draft's head takes over `read` proposal rows**: as many words as the logits buffer
+/// ([`head_logits`]) holds for those rows, a whole number of `HEAD_WINDOW_ALIGN`, at least [`HEAD_WINDOW_WORDS`] and at most
+/// the vocabulary. A draft of fewer rows than the buffer's reads the head in fewer, wider windows: a launch of the head's
+/// products covers a window's words a row of a lane, so a narrow window leaves the card idle. Gemma 4 12B's lone draft of
+/// fifteen rows took 32 windows of 8,192 words, 64 blocks a launch on the 3090's 82 SMs, 147 to 183 us a launch (175 GB/s
+/// of the head's `Q6_K` rows), 20 ms of a 33 ms round (Nsight, 2026-12-16); its windows are now four of 65,536 words.
+/// Every window's logits are the whole head's columns and the windows' picks join to the whole row's
+/// (`greedy_pick::join_picks`), so a window's width changes no proposal; the picks it writes are no more than
+/// [`head_pick_bytes`] prices, since a window is never narrower than the buffer's and `read` never more than its rows.
+fn head_window(shape: &DFlashShape, read: usize) -> u32 {
+    let (rows, words) = head_logits(shape);
+    let align = super::HEAD_WINDOW_ALIGN as usize;
+    let held = rows.saturating_mul(words) / read.max(1) / align * align;
+    let window = held.max(words).min(shape.vocabulary as usize);
+    u32::try_from(window).unwrap_or(u32::MAX)
+}
+
 /// **The head's pick records of `shape`**: a proposal row's for each window of the vocabulary.
 fn head_pick_bytes(shape: &DFlashShape) -> usize {
     let (rows, words) = head_logits(shape);
@@ -219,6 +236,10 @@ pub fn gemma4_drafter_buffer_sizes(
             (head_logits(shape).0 * head_logits(shape).1 * 4) as u64,
             head_pick_bytes(shape) as u64,
         ]);
+        // the words a draft never proposes (`TFDFSH05`), masked in the head's windows
+        if !shape.never_proposed.is_empty() {
+            sizes.push((shape.never_proposed.len() * 4) as u64);
+        }
     }
     // a DFlash 2 drafter's convolutions (the coefficients and the convolved rows) and selector (its projected rows and
     // the candidates' ids and scores), none for a drafter without them
@@ -698,7 +719,8 @@ impl Gemma4Drafter {
         }
         let weights = count.taken();
         let kernels = DrafterKernels::load(card, shape)?;
-        let never_proposed = if shape.never_proposed.is_empty() {
+        // the words the head never proposes, beside the head on rank zero alone
+        let never_proposed = if shape.never_proposed.is_empty() || rank != 0 {
             None
         } else {
             let words: Vec<u8> = shape
@@ -3315,7 +3337,7 @@ impl super::super::DenseEngine {
         let mut bases = Vec::new();
         gemma.head_rows(
             (Arg::View(&rows), Arg::View(&output_norm), shape.epsilon),
-            (&head.logits, head_logits(shape).1 as u32),
+            (&head.logits, head_window(shape, read as usize)),
             read,
             stream,
             |from, words| {
@@ -3501,6 +3523,33 @@ mod tests {
     use super::*;
     use crate::driver::Driver;
     use crate::emitter::kernels::q8_gemm;
+
+    /// **A draft's head window is as wide as the logits buffer holds its rows** ([`head_window`]): a lone draft of fifteen
+    /// rows reads Gemma 4's vocabulary in four windows of 65,536 words, a full pass of eight drafts at the buffer's
+    /// [`HEAD_WINDOW_WORDS`]; every window is aligned, inside the buffer for its rows, and its picks inside the records
+    /// [`head_pick_bytes`] prices.
+    #[test]
+    fn a_drafts_head_window_widens_to_what_its_rows_leave() {
+        let vocabulary = 262_144_usize;
+        let (shape, _) = test_drafter(256, 262_144);
+        let (rows, words) = head_logits(&shape);
+        let align = super::super::HEAD_WINDOW_ALIGN as usize;
+        assert_eq!(head_window(&shape, 15), 65_536);
+        assert_eq!(head_window(&shape, rows), HEAD_WINDOW_WORDS);
+        for read in 1..=rows {
+            let window = head_window(&shape, read) as usize;
+            assert!(window >= words && window <= vocabulary, "{read}: {window}");
+            assert!(
+                window == vocabulary || window.is_multiple_of(align),
+                "{read}: {window}"
+            );
+            assert!(read * window <= rows * words, "{read}: {window}");
+            assert!(
+                vocabulary.div_ceil(window) * read * PICK_RECORD_BYTES <= head_pick_bytes(&shape),
+                "{read}: {window}"
+            );
+        }
+    }
 
     /// **One resident interleaved `Q8_0` matrix of the image, tile-major** (the encoders' `q8_gemm_f16_tiled` operands, the
     /// reference `q8_step_gemm_f16` answers the bits of): its `rows × columns` codes in the order

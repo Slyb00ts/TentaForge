@@ -7611,12 +7611,13 @@ kernel void vec_decode_q40_lone_row(device const uchar *weights [[buffer(0)]],
     }
 }
 // **A lone decode row's affine product** (the owner's word of 2026-12-07 through the coordinator, the exception of
-// 2026-12-05 widened to the MLX affine step): the order of one row alone, `f32` throughout. A threadgroup answers one
-// 32-row group of the resident layout (`group_shift` 5), a lane one weight row, so the lanes' steps lie back to back;
-// its LONE_AFFINE_SPLIT SIMD groups take the row's 128-wide steps `b = g, g + SPLIT, ...` in increasing order. In a step,
+// 2026-12-05 widened to the MLX affine step): the order of one row alone, `f32` throughout. A threadgroup answers 32,
+// 16 or 8 rows of a 32-row group of the resident layout (`group_shift` 5), one, two or four lanes a weight row, so the
+// lanes' steps lie back to back; a row's `params.split` partial sums (8, 16 or 32, the host's table by the plane's
+// shape) take its 128-wide steps `b = p, p + split, ...` in increasing order. In a step,
 // for each scale group in column order, the lane folds the group's activations against its codes in column order in one
 // `fma` chain from +0.0 (`qx`) and adds the activations one after another from +0.0 (`xs`), then
-// `acc = fma(scale, qx, fma(bias, xs, acc))`. The SIMD groups' sums meet in group order. Every bit is a function of the
+// `acc = fma(scale, qx, fma(bias, xs, acc))`. The partial sums meet in their order. Every bit is a function of the
 // row, the weights and the library's safe math alone: `lone_row_affine_oracle` is its definition on the host.
 constant uint LONE_AFFINE_SPLIT = 8;
 
@@ -7640,17 +7641,23 @@ kernel void vec_decode_affine_lone_row_t(device const uchar *weights [[buffer(0)
                                          uint2 tile [[threadgroup_position_in_grid]],
                                          uint lane [[thread_index_in_simdgroup]],
                                          uint simd_gid [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float partial[LONE_AFFINE_SPLIT][32];
+    threadgroup float partial[4 * LONE_AFFINE_SPLIT][32];
     constexpr uint GROUPS = 128 / GROUP;
     constexpr uint CHUNKS = GROUP / 8;
     constexpr uint WORDS = 4 * BITS;
     const uint header = params.header;
     const uint header_bytes = affine_header_bytes(GROUP, header);
     const uint step_bytes = header_bytes + 16 * BITS;
-    const uint row = tile.x * 32 + lane;
+    // `params.split` partial sums (8, 16 or 32): a row's lanes, `split / LONE_AFFINE_SPLIT` of them, take the partial
+    // sums `simd_gid * lanes + 0, 1, ...`, so a threadgroup answers `32 / lanes` rows of a 32-row group
+    const uint lanes = params.split / LONE_AFFINE_SPLIT;
+    const uint answered = 32 / lanes;
+    const uint local = lane % answered;
+    const uint row = tile.x * answered + local;
+    const uint sum_index = simd_gid * lanes + lane / answered;
     const uint steps = params.columns / 128;
     float acc = 0.0f;
-    for (uint b = simd_gid; b < steps; b += LONE_AFFINE_SPLIT) {
+    for (uint b = sum_index; b < steps; b += params.split) {
         device const uchar *step = weights + block_offset(row, b, steps, step_bytes, 5);
         device const uint2 *codes = (device const uint2 *)(step + header_bytes);
         uint w[WORDS + 2];
@@ -7680,11 +7687,11 @@ kernel void vec_decode_affine_lone_row_t(device const uchar *weights [[buffer(0)
             acc = fma(pair.x, qx, fma(pair.y, xs, acc));
         }
     }
-    partial[simd_gid][lane] = acc;
+    partial[sum_index][local] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_gid == 0 && row < params.rows) {
+    if (simd_gid == 0 && lane < answered && row < params.rows) {
         float total = partial[0][lane];
-        for (uint g = 1; g < LONE_AFFINE_SPLIT; ++g) {
+        for (uint g = 1; g < params.split; ++g) {
             total += partial[g][lane];
         }
         output[row] = total;

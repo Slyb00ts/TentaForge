@@ -84,11 +84,6 @@ pub(crate) const GEMMA4_DRAFT_POSITIONS: usize = draft_contexts::GEMMA4_DRAFT_PO
 /// one R9700 serving Gemma 4 31B decoded 89.6 against 117.7 tok/s at 8 clients and 2K and refused its 64K and 120K turns
 /// after the 2K cells (2026-12-10, `evidence/TF-P02-104/gemma4-31b-amd-drafter-ring-growth-20261210.md`).
 const RING_PROMISE_FLOOR: usize = DRAFT_REQUESTS;
-/// Workgroups one seat of Gemma 4's all-seats attention takes, as a shift (kernel-forge's `GEMMA4_DFLASH_SEAT_SHIFT`).
-const SEAT_SHIFT: u32 = 9;
-/// Workgroups one seat of a pair rank's share of it takes (kernel-forge's `GEMMA4_DFLASH_RANK_SEAT_SHIFT`: thirty-two
-/// heads, [`KEY_SPLITS`] splits).
-const RANK_SEAT_SHIFT: u32 = 8;
 /// Workgroups one seat of the Qwen4 DFlash 2 all-seats attention takes, as a shift (kernel-forge's
 /// `QWEN4_DFLASH_SEAT_SHIFT`: sixteen heads, [`KEY_SPLITS`] splits).
 const STREAM_SEAT_SHIFT: u32 = 7;
@@ -183,10 +178,10 @@ fn host(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
     Ok(buffer)
 }
 
-/// **Whether a drafter shape is one this module computes**: z-lab's Gemma 4 31B drafter's geometry (the two attention
-/// programs' sixty-four heads of 128 over eight, a cache row of 1,024, sliding layers of radius 2,047 and full layers
-/// with no mask, no convolution and no selector), or the shared DFlash 2 geometry the mixed engine drafts with
-/// ([`stream_geometry`]).
+/// **Whether a drafter shape is one this module computes**: one of z-lab's Gemma 4 drafters' geometries or a pair rank's
+/// share of one ([`gemma4_attention`]: the 31B's sixty-four heads of 128 over eight, the 12B's thirty-two over eight, a
+/// cache row of 1,024, sliding layers of radius 2,047 and full layers with no mask, no convolution and no selector), or
+/// the shared DFlash 2 geometry the mixed engine drafts with ([`stream_geometry`]).
 #[must_use]
 pub(crate) fn computes(shape: &DFlashShape) -> bool {
     gemma4_geometry(shape) || stream_shape(shape)
@@ -218,22 +213,56 @@ pub(crate) fn stream_rank_geometry(shape: &DFlashShape) -> bool {
 }
 
 fn gemma4_geometry(shape: &DFlashShape) -> bool {
-    (draft_contexts::gemma4_drafter_shape(shape) && shape.kv_width() == CACHE_ROW)
-        || gemma4_rank_geometry(shape)
+    gemma4_attention(shape).is_some()
 }
 
-/// **Whether a drafter shape is a pair rank's share of z-lab's Gemma 4 31B drafter** (the drafter split over a tensor
-/// group by key heads, `tenta_execution_artifact::dflash_rank_shape` of the published shape over two cards): thirty-two
-/// heads of 128 over four, a cache row of 512, the rank programs' geometry; everything else the published shape's.
-#[must_use]
-pub(crate) fn gemma4_rank_geometry(shape: &DFlashShape) -> bool {
-    draft_contexts::shared_drafter_shape(shape)
-        && shape.heads == 32
-        && shape.kv_heads == 4
-        && shape.kv_width() == CACHE_ROW / 2
+/// **A Gemma 4 drafter geometry's two block attention programs** (sliding, full) **and the workgroups one seat of them
+/// takes, as a shift** (kernel-forge's `GEMMA4_DFLASH_SEAT_SHIFT` and its kin: the heads times [`KEY_SPLITS`] splits),
+/// `None` a shape none of them computes: z-lab's Gemma 4 31B drafter (sixty-four heads over eight, a cache row of
+/// 1,024) and a pair rank's share of it (thirty-two over four); z-lab's Gemma 4 12B drafter (thirty-two heads over eight,
+/// the same cache row; ADR-0016 amendment of 2026-12-16) and a pair rank's share of it (sixteen over four). Every one is
+/// the shared plan's shape with a block of sixteen, no convolution and no selector.
+fn gemma4_attention(shape: &DFlashShape) -> Option<(Program, Program, u32)> {
+    if !(draft_contexts::shared_drafter_shape(shape)
         && shape.block_size == draft_contexts::DRAFT_BLOCK
         && shape.conv_group == 0
-        && shape.selector.is_none()
+        && shape.selector.is_none())
+    {
+        return None;
+    }
+    let programs = match (shape.heads, shape.kv_heads, shape.kv_width()) {
+        (64, 8, CACHE_ROW) => (
+            Program::AttentionFlashGemma4DflashSlidingSeats,
+            Program::AttentionFlashGemma4DflashFullSeats,
+        ),
+        (32, 4, row) if row == CACHE_ROW / 2 => (
+            Program::AttentionFlashGemma4DflashRankSlidingSeats,
+            Program::AttentionFlashGemma4DflashRankFullSeats,
+        ),
+        (32, 8, CACHE_ROW) => (
+            Program::AttentionFlashGemma4Dflash12bSlidingSeats,
+            Program::AttentionFlashGemma4Dflash12bFullSeats,
+        ),
+        (16, 4, row) if row == CACHE_ROW / 2 => (
+            Program::AttentionFlashGemma4Dflash12bRankSlidingSeats,
+            Program::AttentionFlashGemma4Dflash12bRankFullSeats,
+        ),
+        _ => return None,
+    };
+    Some((
+        programs.0,
+        programs.1,
+        (shape.heads * KEY_SPLITS).trailing_zeros(),
+    ))
+}
+
+/// **Whether a drafter shape is a pair rank's share of one of z-lab's Gemma 4 drafters** (the drafter split over a
+/// tensor group by key heads, `tenta_execution_artifact::dflash_rank_shape` of the published shape over two cards): four
+/// key heads of 128, a cache row of 512 (the 31B's thirty-two heads, the 12B's sixteen), the rank programs' geometry;
+/// everything else the published shape's.
+#[must_use]
+pub(crate) fn gemma4_rank_geometry(shape: &DFlashShape) -> bool {
+    shape.kv_heads == 4 && gemma4_attention(shape).is_some()
 }
 
 /// **Whether a drafter shape is the DFlash 2 geometry the mixed engine's routed stream drafts with** (RadixArk's
@@ -300,9 +329,21 @@ struct DraftLayer {
 struct DeviceBuffers {
     shared: DrafterBuffers,
     split: usize,
-    /// The proposal rows' logits as the head writes them: a power of two of whole tiles of rows on the mixed engine
-    /// (its head runs the tiled product), the shared table's rows on Gemma's.
+    /// The proposal rows' logits as the head writes them: a power of two of whole tiles of rows on either engine (each
+    /// head runs a tiled product over every proposal row of a pass), and on Gemma's the room of the words a draft never
+    /// proposes behind them ([`LIST_ROOM`]).
     logits: usize,
+}
+
+/// **The room behind Gemma's proposal rows for the words a draft never proposes** (ADR-0016 amendment of 2026-12-16):
+/// the most a shape carries, a `u32` each, whatever its own list's length, so the plan (made before the target's words
+/// are read) and the load price the drafter alike.
+const LIST_ROOM: usize = tenta_execution_artifact::MAX_NEVER_PROPOSED * 4;
+
+/// **The bytes the head's rows take of a draft pass**: whole tiles over every proposal row of [`DRAFT_REQUESTS`] seats
+/// (eight seats of fifteen proposals are 120 rows, whose product writes 128).
+const fn proposal_logits_bytes(shape: &DFlashShape) -> usize {
+    compact_rows(DRAFT_REQUESTS * (shape.block_size - 1)) * shape.vocabulary as usize * 4
 }
 
 impl DeviceBuffers {
@@ -321,12 +362,8 @@ impl DeviceBuffers {
         };
         let shared = DrafterBuffers::of(shape, append_rows, capture_rows);
         let logits = match feed {
-            Feed::Waves => shared.logits,
-            Feed::Passes(_) => {
-                compact_rows(DRAFT_REQUESTS * (shape.block_size - 1))
-                    * shape.vocabulary as usize
-                    * 4
-            }
+            Feed::Waves => proposal_logits_bytes(shape) + LIST_ROOM,
+            Feed::Passes(_) => proposal_logits_bytes(shape),
         };
         Self {
             shared,
@@ -334,6 +371,25 @@ impl DeviceBuffers {
             logits,
         }
     }
+}
+
+/// **A seat's proposals from its rows' greedy pick records** (`[token, candidates, value bits, reserved]`, the
+/// `GreedyPickRepr` the pick writes): its tokens up to the first row whose pick is no proposal. A row with no candidate
+/// (every element negative infinity or a masked word, the rest `NaN`), a `NaN` or negative infinite value, or a token
+/// past the vocabulary (the no-token pick of a row with no number) ends the seat's proposals there: a masked word, the
+/// first element of a row with no number, is never proposed.
+pub(crate) fn proposals_of(records: &[[u32; 4]], vocabulary: usize) -> Vec<u32> {
+    records
+        .iter()
+        .take_while(|[token, candidates, value, _]| {
+            let value = f32::from_bits(*value);
+            *candidates > 0
+                && !value.is_nan()
+                && value != f32::NEG_INFINITY
+                && (*token as usize) < vocabulary
+        })
+        .map(|[token, ..]| *token)
+        .collect()
 }
 
 /// **The rows the head runs over `read` proposal rows**: a power of two of whole tiles.
@@ -433,6 +489,9 @@ pub(crate) struct Gemma4Drafter {
     pub(super) logits: MemoryBuffer,
     pub(super) words: MemoryBuffer,
     pub(super) picks: MemoryBuffer,
+    /// **Where the words a draft never proposes lie in [`Self::logits`], and their count** (ADR-0016 amendment of
+    /// 2026-12-16), read by the head's mask before every row's pick; `None` where the shape names none.
+    pub(super) never_proposed: Option<(u64, u32)>,
     /// The seats of the step Gemma's program runs now, run by run (set by the dense engine before a step).
     pub(super) run_seats: Vec<usize>,
     /// **The seats each of the last [`LIVE_STEPS`] steps ran**, the newest last: the live seats the drafter's line reads.
@@ -574,14 +633,14 @@ impl Gemma4Drafter {
     ) -> io::Result<Self> {
         if !computes(&shape) {
             return Err(refused(
-                "the drafter is neither Gemma 4 31B's DFlash geometry (sixty-four heads of 128 over eight, layers of \
-                 radius 2047 or no mask, no convolution) nor the shared DFlash 2 geometry (every layer sliding, \
+                "the drafter is neither a Gemma 4 DFlash geometry (the 31B's sixty-four heads of 128 over eight or the \
+                 12B's thirty-two over eight, layers of radius 2047 or no mask, no convolution) nor the shared DFlash 2 geometry (every layer sliding, \
                  sixteen heads of 128 over two, its convolutions and a selector of sixteen)",
             ));
         }
         let feed = Feed::of(&shape, rows);
-        // (a pair rank's share of Gemma 4's drafter runs the rank programs at its thirty-two heads)
-        let rank = gemma4_rank_geometry(&shape);
+        // (a pair rank's share of Gemma 4's drafter runs the rank programs at its four key heads)
+        let gemma = gemma4_attention(&shape);
         let kv = shape.kv_width();
         let block = shape.block_size;
         let layout = DFlashLayout::of(&shape).map_err(|error| refused(error.to_string()))?;
@@ -604,19 +663,18 @@ impl Gemma4Drafter {
                 down: plane(DFlashMatrix::Down)?,
                 context_key: plane(DFlashMatrix::ContextKey)?,
                 context_value: plane(DFlashMatrix::ContextValue)?,
-                attention: match (feed, window, rank) {
+                attention: match (feed, window, gemma) {
                     (Feed::Passes(_), ..) if stream_rank_geometry(&shape) => {
                         Program::AttentionFlashQwen4DflashRankSlidingSeats
                     }
                     (Feed::Passes(_), ..) => Program::AttentionFlashQwen4DflashSlidingSeats,
-                    (Feed::Waves, Some(_), false) => {
-                        Program::AttentionFlashGemma4DflashSlidingSeats
+                    (Feed::Waves, Some(_), Some((sliding, ..))) => sliding,
+                    (Feed::Waves, None, Some((_, full, _))) => full,
+                    (Feed::Waves, _, None) => {
+                        return Err(refused(
+                            "a Gemma 4 drafter's waves name no attention program of its geometry",
+                        ));
                     }
-                    (Feed::Waves, None, false) => Program::AttentionFlashGemma4DflashFullSeats,
-                    (Feed::Waves, Some(_), true) => {
-                        Program::AttentionFlashGemma4DflashRankSlidingSeats
-                    }
-                    (Feed::Waves, None, true) => Program::AttentionFlashGemma4DflashRankFullSeats,
                 },
                 conv: if shape.has_convolutions() {
                     Some(ConvLayer {
@@ -652,6 +710,30 @@ impl Gemma4Drafter {
         table_buffer.write(0, &table_bytes)?;
         let buffers = DeviceBuffers::of(&shape, feed);
         let sizes = buffers.shared;
+        let mut logits = device(context, buffers.logits)?;
+        // the words a draft never proposes, in the room behind the head's rows (each row's mask reads the whole list)
+        let never_proposed = if shape.never_proposed.is_empty() {
+            None
+        } else {
+            if shape.never_proposed.len() > tenta_execution_artifact::MAX_NEVER_PROPOSED
+                || feed != Feed::Waves
+            {
+                return Err(refused(
+                    "the drafter names more words it never proposes than its room holds, or drafts in passes",
+                ));
+            }
+            let bytes: Vec<u8> = shape
+                .never_proposed
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            let at = proposal_logits_bytes(&shape);
+            logits.write(at, &bytes)?;
+            let count = u32::try_from(shape.never_proposed.len()).map_err(|_| {
+                refused("the drafter names more words it never proposes than a count holds")
+            })?;
+            Some((at as u64, count))
+        };
         let split = buffers.split;
         let draft_rows = DRAFT_REQUESTS * block;
         let selector = Selector::load(context, &layout, &shape, tables, draft_rows)?;
@@ -693,8 +775,10 @@ impl Gemma4Drafter {
             values.push(Some(SlotArena::reserve(context, slots, extent_bytes(kv))?));
         }
         let (seat_shift, split_region) = match feed {
-            Feed::Waves if rank => (RANK_SEAT_SHIFT, split_region(shape.heads)),
-            Feed::Waves => (SEAT_SHIFT, split_region(shape.heads)),
+            Feed::Waves => (
+                gemma.map_or(0, |(.., shift)| shift),
+                split_region(shape.heads),
+            ),
             Feed::Passes(_) if stream_rank_geometry(&shape) => {
                 (STREAM_RANK_SEAT_SHIFT, split_region(shape.heads))
             }
@@ -731,9 +815,10 @@ impl Gemma4Drafter {
             up: device(context, sizes.up)?,
             records: host(context, shape.layers * DRAFT_REQUESTS * SEAT_RECORD_BYTES)?,
             split: device(context, split)?,
-            logits: device(context, buffers.logits)?,
+            logits,
             words: host(context, DRAFT_REQUESTS * BLOCK * 4)?,
             picks: host(context, DRAFT_REQUESTS * BLOCK * SELECTION_RECORD_BYTES)?,
+            never_proposed,
             contexts,
             run_seats: Vec::new(),
             captures: true,
@@ -2732,6 +2817,10 @@ impl Gemma4Engine {
             .as_ref()
             .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
         let mask = drafter.shape.mask_token;
+        let never_proposed = drafter
+            .never_proposed
+            .as_ref()
+            .map(|(at, count)| (drafter.logits.va() + *at, *count));
         let hidden_rows = drafter.hidden.va();
         let (logits, words, picks) = (drafter.logits.va(), drafter.words.va(), drafter.picks.va());
         let hidden = self.figures.hidden;
@@ -2809,7 +2898,13 @@ impl Gemma4Engine {
         // **a rank's share drafts in a frame of its group** (the drafter split by key heads): every rank meets for the
         // pass's width, sums its two partials a layer with the others and holds the same residual, so every rank's head
         // below answers the same picks
-        if self.ranks > 1 {
+        // (by where the drafter lies, not by the group: a drafter a group could not split drafts whole on its last rank,
+        // alone, and meets no other rank)
+        let shared = self
+            .dflash
+            .as_ref()
+            .is_some_and(|drafter| gemma4_rank_geometry(&drafter.shape));
+        if self.ranks > 1 && shared {
             let width = (placed.len() * BLOCK).next_power_of_two().max(BLOCK);
             let mut frame = self
                 .group
@@ -2831,6 +2926,24 @@ impl Gemma4Engine {
         self.tile(hidden_rows, read, hidden)?;
         let embedding = self.embedding;
         self.product(embedding, logits, read)?;
+        // the words a draft never proposes out of every row before its pick (ADR-0016 amendment of 2026-12-16): the
+        // pick's row is the head's with those elements at negative infinity, NVIDIA's mask over a window from zero
+        if let Some((list, count)) = never_proposed {
+            if (read * vocabulary * 4) as u64 > u64::from(u32::MAX) {
+                return Err(refused("the drafter's rows pass what the mask addresses"));
+            }
+            let (kernel, block) = super::dense_entry(&Dispatch {
+                program: Program::F32MaskWords,
+                workgroups: read as u32,
+                barrier: true,
+                arguments: vec![
+                    (0, logits),
+                    (8, list),
+                    (16, u64::from(count) | ((vocabulary as u64) << 32)),
+                ],
+            })?;
+            self.push(kernel, read as u32, &block)?;
+        }
         for row in 0..read {
             let (kernel, block) = super::dense_entry(&Dispatch {
                 program: Program::F32ArgmaxPick,
@@ -2850,20 +2963,25 @@ impl Gemma4Engine {
             }
         }
         self.flush(None)?;
-        let mut bytes = vec![0_u8; read * 4];
+        let mut bytes = vec![0_u8; read * SELECTION_RECORD_BYTES];
         self.dflash
             .as_ref()
             .ok_or_else(|| refused("the drafter left its program"))?
-            .words
+            .picks
             .read(0, &mut bytes)?;
-        let picked: Vec<u32> = bytes
-            .as_chunks::<4>()
+        let records: Vec<[u32; 4]> = bytes
+            .as_chunks::<SELECTION_RECORD_BYTES>()
             .0
             .iter()
-            .map(|word| u32::from_le_bytes(*word))
+            .map(|record| {
+                let word = |at: usize| {
+                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+                };
+                [word(0), word(4), word(8), word(12)]
+            })
             .collect();
         Ok((0..drafting.len())
-            .map(|slot| picked[slot * want..(slot + 1) * want].to_vec())
+            .map(|slot| proposals_of(&records[slot * want..(slot + 1) * want], vocabulary))
             .collect())
     }
 }
@@ -2925,5 +3043,102 @@ mod rank_share_tests {
             crate::plugin::capability::dflash_key_head_split_peak(&shape, 8, 256, 2, 262_144)
                 .expect("the peak");
         assert!(peak > 0);
+    }
+    /// z-lab's Gemma 4 12B drafter's published shape, the 12B QAT file's fifteen words a draft never proposes beside it.
+    fn gemma4_12b() -> DFlashShape {
+        DFlashShape {
+            never_proposed: vec![
+                0, 2, 3, 4, 46, 47, 98, 105, 255_999, 256_000, 258_880, 258_881, 258_882, 258_883,
+                258_884,
+            ],
+            model_dim: 3840,
+            hidden_dim: 7680,
+            target_layers: vec![1, 10, 19, 27, 36, 45],
+            heads: 32,
+            ..gemma4_31b()
+        }
+    }
+
+    /// **The 12B drafter and its pair share run programs of their own, and its list costs the plan nothing it did not
+    /// price** (the review of 2e765b554, its High 2 and a Medium): the plan prices the shape before the target's words
+    /// are read, so a list in the room behind the head's rows prices the drafter, whole and a rank's share, as an empty
+    /// list does; the head's rows are whole tiles over eight seats of fifteen proposals (128 rows, its High 1).
+    ///
+    /// **Mutation caught:** a list allocated by its length (a granule more at the load than the plan), logits of 120
+    /// rows where the head writes 128, the 12B refused or run on the 31B's programs.
+    #[test]
+    fn the_12b_drafter_and_its_list_price_as_the_plan_did() {
+        let shape = gemma4_12b();
+        let plain = DFlashShape {
+            never_proposed: Vec::new(),
+            ..shape.clone()
+        };
+        assert_eq!(
+            gemma4_attention(&shape),
+            Some((
+                Program::AttentionFlashGemma4Dflash12bSlidingSeats,
+                Program::AttentionFlashGemma4Dflash12bFullSeats,
+                8
+            ))
+        );
+        let rank = tenta_execution_artifact::dflash_rank_shape(&shape, 2).expect("a pair");
+        assert_eq!(rank.never_proposed, shape.never_proposed);
+        assert!(gemma4_rank_geometry(&rank));
+        assert_eq!(
+            gemma4_attention(&rank),
+            Some((
+                Program::AttentionFlashGemma4Dflash12bRankSlidingSeats,
+                Program::AttentionFlashGemma4Dflash12bRankFullSeats,
+                7
+            ))
+        );
+        assert!(crate::plugin::capability::gemma4_dflash_splits(&shape, 2));
+        let price = |shape: &DFlashShape| {
+            Gemma4Drafter::device_bytes(shape, 0, (128, 262_144), Feed::Waves).expect("priced")
+        };
+        assert_eq!(price(&shape), price(&plain));
+        let plain_rank = tenta_execution_artifact::dflash_rank_shape(&plain, 2).expect("a pair");
+        assert_eq!(price(&rank), price(&plain_rank));
+        let buffers = DeviceBuffers::of(&shape, Feed::Waves);
+        assert_eq!(buffers.logits, 128 * 262_144 * 4 + LIST_ROOM);
+        assert!(proposal_logits_bytes(&shape) + shape.never_proposed.len() * 4 <= buffers.logits);
+    }
+
+    /// **A seat's proposals end at the first row whose pick is no proposal** (the review of 2e765b554, its High 3): a
+    /// row with no candidate (every element negative infinity or masked, the pick's token zero, a masked word), a
+    /// row with no number (the no-token pick), a `NaN` or negative infinite value, a token past the vocabulary.
+    ///
+    /// **Mutation caught:** the picks' words read without their records, a masked zero proposed.
+    #[test]
+    fn a_draft_ends_at_its_first_row_that_picked_nothing() {
+        let pick = |token: u32, value: f32| [token, 1, value.to_bits(), 0];
+        let nothing = [0, 0, f32::NEG_INFINITY.to_bits(), 0];
+        let none = [u32::MAX, 0, f32::NEG_INFINITY.to_bits(), 0];
+        let vocabulary = 262_144;
+        assert_eq!(
+            proposals_of(&[pick(7, 1.0), pick(9, 0.5)], vocabulary),
+            vec![7, 9]
+        );
+        assert_eq!(
+            proposals_of(&[pick(7, 1.0), nothing, pick(9, 0.5)], vocabulary),
+            vec![7]
+        );
+        assert_eq!(
+            proposals_of(&[none, pick(9, 0.5)], vocabulary),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            proposals_of(&[pick(7, f32::NAN)], vocabulary),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            proposals_of(&[pick(7, f32::NEG_INFINITY)], vocabulary),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            proposals_of(&[pick(262_144, 1.0)], vocabulary),
+            Vec::<u32>::new()
+        );
+        assert_eq!(proposals_of(&[pick(0, -3.0)], vocabulary), vec![0]);
     }
 }

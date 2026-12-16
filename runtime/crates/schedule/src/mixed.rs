@@ -219,6 +219,10 @@ fn attach_tensor_scales(
         if gemma && matches!(norm.field_role, 32 | 33 | 36 | 37) {
             continue;
         }
+        // a cache scale is the attention's, read by the backend at its cache (no plane's)
+        if tenta_execution_artifact::CACHE_SCALE_ROLES.contains(&norm.field_role) {
+            continue;
+        }
         let Some(role) = norm.field_role.checked_sub(TENSOR_SCALE_ROLE_BASE) else {
             continue;
         };

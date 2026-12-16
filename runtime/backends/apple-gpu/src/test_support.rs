@@ -89,7 +89,8 @@ pub(crate) use crate::kernels::accumulation_is_ordered;
 /// (128-wide steps, a step a header of one `(scale, bias)` pair a group in the setting's header width, each widened
 /// exactly to `f32`, then its chunks of eight codes, even chunks before odd, rows in groups of 32), `rows × columns`,
 /// against one row of `f32` activations. A row's steps are shared out to
-/// `LONE_AFFINE_SPLIT` partial sums, step `b` to sum `b % LONE_AFFINE_SPLIT`, in increasing order; in a step, for each
+/// the partial sums `kernels::lone_affine_partials` names for the shape, step `b` to sum `b % partials`, in increasing
+/// order; in a step, for each
 /// scale group in column order, `qx` is one `fma` chain from +0.0 over the group's activations against their codes in
 /// column order, `xs` the activations added one after another from +0.0, and the sum becomes
 /// `fma(scale, qx, fma(bias, xs, sum))`; the partial sums are added in order.
@@ -100,8 +101,20 @@ pub(crate) fn lone_row_affine_oracle(
     setting: tenta_execution_artifact::AffineResident,
     input: &[f32],
 ) -> Vec<f32> {
+    let partials = crate::kernels::lone_affine_partials(rows as u32, columns as u32) as usize;
+    lone_row_affine_oracle_over(partials, weights, rows, columns, setting, input)
+}
+
+/// [`lone_row_affine_oracle`] over `split` partial sums, whatever the table names for the shape.
+pub(crate) fn lone_row_affine_oracle_over(
+    split: usize,
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    setting: tenta_execution_artifact::AffineResident,
+    input: &[f32],
+) -> Vec<f32> {
     let (bits, group) = (setting.bits(), setting.group());
-    let split = crate::kernels::LONE_AFFINE_SPLIT as usize;
     let steps = columns / 128;
     let groups_per_step = 128 / group;
     let header = setting.header_bytes();

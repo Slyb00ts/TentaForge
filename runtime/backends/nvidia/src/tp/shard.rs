@@ -218,6 +218,11 @@ fn suffix(name: &str) -> &str {
 }
 
 impl WeightSource for ShardSource<'_> {
+    /// A launch word every rank reads whole (a cached layer's static scales are the layer's, not a head's).
+    fn scalar(&mut self, name: &str) -> R<Option<f32>> {
+        self.inner.scalar(name)
+    }
+
     /// The rank's shard's `(k, n)` from the whole tensor's, cut as [`Self::mxfp4`], [`Self::bf16`] and [`Self::f32s`]
     /// cut it, without reading it: rows the share's rows, columns its columns, `ssm_alpha` and `ssm_beta` padded to
     /// a whole tile, a vector's channels or heads the share's.
@@ -378,7 +383,6 @@ mod tests {
     /// The hybrid Qwen 3.8 27B's shape.
     fn qwen38_27b() -> EngineShape {
         EngineShape {
-            e4m3_codes_alone: false,
             layers: 64,
             hidden: 5120,
             q_heads: 24,
@@ -456,6 +460,9 @@ mod tests {
     }
 
     impl WeightSource for Fake {
+        fn scalar(&mut self, _name: &str) -> R<Option<f32>> {
+            Ok(None)
+        }
         /// The dims a GGUF states: a matrix `(k, n)`, the head `(hidden, vocabulary)`, the conv `(taps, channels)`,
         /// a vector `(length, 1)`.
         fn dims(&mut self, name: &str) -> R<(u32, u32)> {
@@ -496,7 +503,6 @@ mod tests {
 
     fn small() -> (EngineShape, Fake) {
         let shape = EngineShape {
-            e4m3_codes_alone: false,
             layers: 4,
             hidden: 1024,
             q_heads: 8,
@@ -792,6 +798,9 @@ mod tests {
     }
 
     impl WeightSource for Zeros27b {
+        fn scalar(&mut self, _name: &str) -> R<Option<f32>> {
+            Ok(None)
+        }
         fn mxfp4(&mut self, name: &str) -> R<Mxfp4Weight> {
             let (k, n) = self.matrix_shape(name);
             Ok(Mxfp4Weight {

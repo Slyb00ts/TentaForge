@@ -52,6 +52,10 @@ mod attention_flash_fp8_keys_fp8_values_h12;
 mod attention_flash_fp8_keys_fp8_values_h16;
 mod attention_flash_fp8_keys_fp8_values_h4;
 mod attention_flash_fp8_keys_fp8_values_h8;
+mod attention_flash_gemma4_dflash12b_full_seats;
+mod attention_flash_gemma4_dflash12b_rank_full_seats;
+mod attention_flash_gemma4_dflash12b_rank_sliding_seats;
+mod attention_flash_gemma4_dflash12b_sliding_seats;
 mod attention_flash_gemma4_dflash_full_seats;
 mod attention_flash_gemma4_dflash_rank_full_seats;
 mod attention_flash_gemma4_dflash_rank_sliding_seats;
@@ -263,6 +267,7 @@ mod kv_append_fp8_r512;
 mod kv_pack_int4;
 mod kv_pack_nvfp4;
 mod l2_row;
+mod mask_words;
 mod mlx_affine_gather;
 mod mlx_affine_q2_gemm_f16;
 mod mlx_affine_q2_gemm_f16_t1;
@@ -743,6 +748,7 @@ pub enum Instruction {
     CopyFlatProgram,
     CopyListProgram,
     ChainIdsProgram,
+    MaskWordsProgram,
     RotaryHalfProgram,
     RotaryInt4Program,
     L2RowProgram,
@@ -880,6 +886,10 @@ pub enum Instruction {
     AttentionFlashGemma4DflashFullSeatsProgram,
     AttentionFlashGemma4DflashRankSlidingSeatsProgram,
     AttentionFlashGemma4DflashRankFullSeatsProgram,
+    AttentionFlashGemma4Dflash12bSlidingSeatsProgram,
+    AttentionFlashGemma4Dflash12bFullSeatsProgram,
+    AttentionFlashGemma4Dflash12bRankSlidingSeatsProgram,
+    AttentionFlashGemma4Dflash12bRankFullSeatsProgram,
     AttentionFlashDspineSeatsH8Program,
     AttentionFlashQwen4DflashSlidingSeatsProgram,
     AttentionFlashQwen4DflashRankSlidingSeatsProgram,
@@ -1042,6 +1052,29 @@ pub struct CopyFlatKernelIr {
 pub struct ChainIdsKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
+}
+
+/// **The words a draft never proposes out of a drafter head's logits** (ADR-0016 amendment of 2026-12-16): one wave a
+/// row, three words of arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskWordsKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl MaskWordsKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 32,
+        kernarg_bytes: 24,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.mask.words.1_");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
 }
 
 impl ChainIdsKernelIr {
@@ -8213,6 +8246,27 @@ impl Emitter {
                 output.extend_from_slice(&attention_flash_gemma4_dflash_rank_full_seats::program());
                 return Ok(());
             }
+            Instruction::AttentionFlashGemma4Dflash12bSlidingSeatsProgram => {
+                output
+                    .extend_from_slice(&attention_flash_gemma4_dflash12b_sliding_seats::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashGemma4Dflash12bFullSeatsProgram => {
+                output.extend_from_slice(&attention_flash_gemma4_dflash12b_full_seats::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashGemma4Dflash12bRankSlidingSeatsProgram => {
+                output.extend_from_slice(
+                    &attention_flash_gemma4_dflash12b_rank_sliding_seats::program(),
+                );
+                return Ok(());
+            }
+            Instruction::AttentionFlashGemma4Dflash12bRankFullSeatsProgram => {
+                output.extend_from_slice(
+                    &attention_flash_gemma4_dflash12b_rank_full_seats::program(),
+                );
+                return Ok(());
+            }
             Instruction::AttentionFlashDspineSeatsH8Program => {
                 output.extend_from_slice(&attention_flash_dspine_seats_h8::program());
                 return Ok(());
@@ -8340,6 +8394,10 @@ impl Emitter {
             }
             Instruction::ChainIdsProgram => {
                 output.extend_from_slice(&chain_ids::program());
+                return Ok(());
+            }
+            Instruction::MaskWordsProgram => {
+                output.extend_from_slice(&mask_words::program());
                 return Ok(());
             }
             Instruction::GraphConvPointwiseProgram => {
@@ -10035,6 +10093,30 @@ impl Emitter {
     ) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_gemma4_dflash_rank_full_seats(self)
     }
+    /// Gemma 4 12B's DFlash drafter: its sliding block attention, causal within 2,047 positions behind the query over every seat of a draft (thirty-two heads of 128 over eight key heads).
+    pub fn emit_attention_flash_gemma4_dflash12b_sliding_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_gemma4_dflash12b_sliding_seats(self)
+    }
+    /// Gemma 4 12B's DFlash drafter: its full block attention, no mask over every seat of a draft (thirty-two heads of 128 over eight key heads).
+    pub fn emit_attention_flash_gemma4_dflash12b_full_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_gemma4_dflash12b_full_seats(self)
+    }
+    /// A pair rank's share of Gemma 4 12B's DFlash drafter: its sliding block attention, causal within 2,047 positions behind the query over every seat of a draft (sixteen heads of 128 over four key heads).
+    pub fn emit_attention_flash_gemma4_dflash12b_rank_sliding_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_gemma4_dflash12b_rank_sliding_seats(self)
+    }
+    /// A pair rank's share of Gemma 4 12B's DFlash drafter: its full block attention, no mask over every seat of a draft (sixteen heads of 128 over four key heads).
+    pub fn emit_attention_flash_gemma4_dflash12b_rank_full_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_gemma4_dflash12b_rank_full_seats(self)
+    }
 
     pub fn emit_attention_flash_dspine_seats_h8(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_dspine_seats_h8(self)
@@ -10164,6 +10246,10 @@ impl Emitter {
     /// A chained greedy step's prologue (ABI 44 group 41).
     pub fn emit_chain_ids(self) -> Result<NativeModule, EmitterError> {
         object::build_chain_ids(self)
+    }
+
+    pub fn emit_f32_mask_words(self) -> Result<NativeModule, EmitterError> {
+        object::build_mask_words(self)
     }
 
     pub fn emit_copy_list(self) -> Result<NativeModule, EmitterError> {
@@ -11946,6 +12032,18 @@ fn attention_flash_gemma4_dflash_rank_sliding_seats_program() -> [Instruction; 1
 fn attention_flash_gemma4_dflash_rank_full_seats_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashGemma4DflashRankFullSeatsProgram]
 }
+fn attention_flash_gemma4_dflash12b_sliding_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashGemma4Dflash12bSlidingSeatsProgram]
+}
+fn attention_flash_gemma4_dflash12b_full_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashGemma4Dflash12bFullSeatsProgram]
+}
+fn attention_flash_gemma4_dflash12b_rank_sliding_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashGemma4Dflash12bRankSlidingSeatsProgram]
+}
+fn attention_flash_gemma4_dflash12b_rank_full_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashGemma4Dflash12bRankFullSeatsProgram]
+}
 
 fn attention_flash_dspine_seats_h8_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashDspineSeatsH8Program]
@@ -12067,6 +12165,10 @@ fn copy_flat_program() -> [Instruction; 1] {
 
 fn chain_ids_program() -> [Instruction; 1] {
     [Instruction::ChainIdsProgram]
+}
+
+fn mask_words_program() -> [Instruction; 1] {
+    [Instruction::MaskWordsProgram]
 }
 
 fn copy_list_program() -> [Instruction; 1] {

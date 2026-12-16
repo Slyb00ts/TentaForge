@@ -604,6 +604,73 @@ pub fn write_gemma4_dflash_rank_full_seats() -> String {
     emit_with(GEMMA4_DFLASH_RANK_FULL, false, true)
 }
 
+/// **Gemma 4 12B's DFlash drafter's sliding attention** (`z-lab/gemma4-12B-it-DFlash`, layers 0 to 3, ADR-0016
+/// amendment of 2026-12-16): thirty-two heads of one hundred and twenty-eight over eight key heads, four query heads to a
+/// key head, a query row of 4,096 and the 31B drafter's cache row; everything else the 31B drafter's sliding program
+/// (causal within the window of 2,048, [`GEMMA4_DFLASH_KEY_SPLITS`] splits).
+const GEMMA4_12B_DFLASH_SLIDING: Geometry = Geometry {
+    query_stride: 4096,
+    group: 4,
+    heads: 32,
+    ..GEMMA4_DFLASH_SLIDING
+};
+
+/// The same drafter's full attention (layer 4): no causal mask and no window.
+const GEMMA4_12B_DFLASH_FULL: Geometry = Geometry {
+    causal: false,
+    radius: None,
+    ..GEMMA4_12B_DFLASH_SLIDING
+};
+
+/// **One rank's share of Gemma 4 12B's DFlash drafter over a pair** (the drafter split by key heads): sixteen heads over
+/// four key heads, a query row of 2,048 and a cache row of 512; everything else the whole drafter's program, so each head
+/// answers the bits it answers on one card.
+const GEMMA4_12B_DFLASH_RANK_SLIDING: Geometry = Geometry {
+    query_stride: 2048,
+    heads: 16,
+    kv_stride: 512,
+    ..GEMMA4_12B_DFLASH_SLIDING
+};
+
+/// The same share of the drafter's full attention.
+const GEMMA4_12B_DFLASH_RANK_FULL: Geometry = Geometry {
+    causal: false,
+    radius: None,
+    ..GEMMA4_12B_DFLASH_RANK_SLIDING
+};
+
+/// Workgroups one seat of Gemma 4 12B's all-seats DFlash attention takes, as a shift: thirty-two heads and
+/// [`GEMMA4_DFLASH_KEY_SPLITS`] splits.
+pub const GEMMA4_12B_DFLASH_SEAT_SHIFT: u32 = 8;
+const _: () = assert!(GEMMA4_12B_DFLASH_SEAT_SHIFT == GEMMA4_12B_DFLASH_SLIDING.seat_shift());
+const _: () = assert!(GEMMA4_12B_DFLASH_SEAT_SHIFT == GEMMA4_12B_DFLASH_FULL.seat_shift());
+/// Workgroups one seat of a pair rank's share of it takes, as a shift: sixteen heads.
+pub const GEMMA4_12B_DFLASH_RANK_SEAT_SHIFT: u32 = 7;
+const _: () =
+    assert!(GEMMA4_12B_DFLASH_RANK_SEAT_SHIFT == GEMMA4_12B_DFLASH_RANK_SLIDING.seat_shift());
+const _: () =
+    assert!(GEMMA4_12B_DFLASH_RANK_SEAT_SHIFT == GEMMA4_12B_DFLASH_RANK_FULL.seat_shift());
+
+/// Gemma 4 12B's DFlash drafter's sliding block attention over every seat of a draft in one dispatch.
+pub fn write_gemma4_dflash12b_sliding_seats() -> String {
+    emit_with(GEMMA4_12B_DFLASH_SLIDING, false, true)
+}
+
+/// Gemma 4 12B's DFlash drafter's full block attention over every seat of a draft in one dispatch.
+pub fn write_gemma4_dflash12b_full_seats() -> String {
+    emit_with(GEMMA4_12B_DFLASH_FULL, false, true)
+}
+
+/// A pair rank's share of Gemma 4 12B's DFlash drafter's sliding block attention over every seat of a draft.
+pub fn write_gemma4_dflash12b_rank_sliding_seats() -> String {
+    emit_with(GEMMA4_12B_DFLASH_RANK_SLIDING, false, true)
+}
+
+/// A pair rank's share of Gemma 4 12B's DFlash drafter's full block attention over every seat of a draft.
+pub fn write_gemma4_dflash12b_rank_full_seats() -> String {
+    emit_with(GEMMA4_12B_DFLASH_RANK_FULL, false, true)
+}
+
 /// **Qwen4-35B-A3B's DFlash 2 drafter's attention** (`RadixArk/Qwen4-35B-A3B-Dflash2`, ADR-0016 amendment of
 /// 2026-12-09): every layer sliding, sixteen heads of one hundred and twenty-eight over two key heads, a query row of
 /// 2,048 and a cache row of 256, **causal** within the window of 2,048 (a key at most 2,047 positions behind its query),
@@ -2452,6 +2519,37 @@ fn emit_body(
             },
             &format!(
                 "Project-owned gfx1201 block attention of one pair rank's share of Gemma 4 31B's DFlash drafter over every seat of a draft in one dispatch: thirty-two heads of one hundred and twenty-eight elements over four key heads, {}, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's block table: the whole drafter's program at the rank's geometry, so every head and seat answers the bits it answers on one card.",
+                if CAUSAL {
+                    "causal, a key at most 2047 positions behind its query"
+                } else {
+                    "no mask, the seat's whole drafter context and every row of the block"
+                },
+                geometry.key_splits
+            ),
+        )
+    } else if HEAD_DIM == 128
+        && (HEADS == 32 || HEADS == 16)
+        && GROUP == 4
+        && matches!(radius, None | Some(2047))
+        && geometry.key_splits == GEMMA4_DFLASH_KEY_SPLITS
+        && seats
+    {
+        let whole = HEADS == 32;
+        Source::new(
+            match (whole, CAUSAL) {
+                (true, true) => "attention_flash_gemma4_dflash12b_sliding_seats_gfx1201_v1.s",
+                (true, false) => "attention_flash_gemma4_dflash12b_full_seats_gfx1201_v1.s",
+                (false, true) => "attention_flash_gemma4_dflash12b_rank_sliding_seats_gfx1201_v1.s",
+                (false, false) => "attention_flash_gemma4_dflash12b_rank_full_seats_gfx1201_v1.s",
+            },
+            &format!(
+                "Project-owned gfx1201 block attention of {} over every seat of a draft in one dispatch: {HEADS} heads of one hundred and twenty-eight elements over {} key heads, four query heads to a key head, {}, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's block table: the 31B drafter's program at this geometry. A prologue reads each workgroup's seat record (the arguments a dispatch of that seat alone carries), so a seat's rows are the bits they are alone.",
+                if whole {
+                    "Gemma 4 12B's DFlash drafter"
+                } else {
+                    "one pair rank's share of Gemma 4 12B's DFlash drafter"
+                },
+                HEADS / GROUP,
                 if CAUSAL {
                     "causal, a key at most 2047 positions behind its query"
                 } else {

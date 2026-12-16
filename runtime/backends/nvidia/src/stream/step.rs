@@ -1851,6 +1851,7 @@ impl NvidiaStreamEngine {
             prompt_tiles: piece.per > 1,
             quantized: None,
             scale: 1.0 / (e.head_dim as f32).sqrt(),
+            cache_scales: None,
             place: None,
             select: Some((&b.select, select_words)),
             store: match staged {

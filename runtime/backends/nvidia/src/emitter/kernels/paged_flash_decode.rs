@@ -333,9 +333,9 @@ pub fn paged_flash_decode_split_f16(
 }
 
 /// Builds `paged_flash_decode_split_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim`
-/// code bytes then one `f32` scale (stride `head_dim + 4`); a staged element is the code's value (decoded with
-/// integers, portable PTX: the sm_86 profile has no E4M3 conversion) times the row's scale in `f32`, rounded to
-/// nearest-even `f16`, so everything after the staging is the `f16` kernel's. The keys and values are staged
+/// code bytes (no scale, ADR-0050 amendment of 2026-12-16); a staged element is the code's value (decoded with
+/// integers, portable PTX: the sm_86 profile has no E4M3 conversion) times the layer's static `k_scale` or `v_scale`
+/// (the launch's last words) in `f32`, rounded to nearest-even `f16`, so everything after the staging is the `f16` kernel's. The keys and values are staged
 /// together and synchronously (no copy engine path).
 ///
 /// # Errors
@@ -710,6 +710,10 @@ fn decode_split_built(
     if sliced {
         super::paged_flash_split::slice_params(&mut k)?;
     }
+    if e4m3 {
+        k.param("k_scale", ArgKind::F32)?;
+        k.param("v_scale", ArgKind::F32)?;
+    }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
         k.ld_param("k_pool")?,
@@ -728,6 +732,20 @@ fn decode_split_built(
         k.ld_param("first_split")?,
     );
     let scale = k.ld_param("scale")?;
+    // **the layer's static scales** (ADR-0050 amendment of 2026-12-16): a staged element is its code's value times its
+    // layer's scale, the keys' `k_scale` and the values' `v_scale` ([`super::paged_flash::emit_portable_code_pair`] off
+    // `sm_121a`)
+    let layer_scales = if e4m3 {
+        [k.reg(RegClass::F32), k.reg(RegClass::F32)]
+    } else {
+        [scale, scale]
+    };
+    if e4m3 {
+        for (reg, name) in layer_scales.iter().zip(["k_scale", "v_scale"]) {
+            let param = k.ld_param(name)?;
+            k.line(format!("mov.f32 {reg}, {param};"));
+        }
+    }
     let (tier_k, tier_v, tier_from) = (
         k.ld_param("tier_k")?,
         k.ld_param("tier_v")?,
@@ -1149,7 +1167,9 @@ fn decode_split_built(
         k.reg(RegClass::B16),
         k.reg(RegClass::B16),
     );
-    let (words, scale_v, code, lo, hi, out4) = (
+    // the register a row's scale took before the layer's scales (ADR-0050 amendment of 2026-12-16), declared and unread
+    // so every build's register numbering, and a half pool's text and pins, stand
+    let (words, _row_scale, code, lo, hi, out4) = (
         [r(&mut k), r(&mut k)],
         fr(&mut k),
         r(&mut k),
@@ -1271,14 +1291,17 @@ fn decode_split_built(
                 FLASH_BLOCK_POSITIONS - 1
             ));
             k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            k.line(format!("mul.wide.u32 {wide}, {tmp}, {};", d + 4));
-            for (pool, tier, base_dst) in [(kp, tier_k, 0u32), (vp, tier_v, tile_bytes)] {
+            // the row's byte offset: `head_dim` codes a row
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, {d};"));
+            for (pool, tier, base_dst, scale_v) in [
+                (kp, tier_k, 0u32, layer_scales[0]),
+                (vp, tier_v, tile_bytes, layer_scales[1]),
+            ] {
                 k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
                 k.line(format!("add.u64 {src_k}, {wide}, {base};"));
                 k.line(format!("mad.wide.u32 {src_v}, {part}, 8, {src_k};"));
                 k.line(format!("mov.b32 {}, 0;", words[0]));
                 k.line(format!("mov.b32 {}, 0;", words[1]));
-                k.line(format!("mov.b32 {scale_v}, 0f00000000;"));
                 k.line(format!(
                     "@{inside} ld.global.nc.u32 {}, [{src_v}];",
                     words[0]
@@ -1287,12 +1310,6 @@ fn decode_split_built(
                     "@{inside} ld.global.nc.u32 {}, [{src_v}+4];",
                     words[1]
                 ));
-                k.line(format!(
-                    "@{inside} ld.global.nc.f32 {scale_v}, [{src_k}+{d}];"
-                ));
-                if target != Target::Sm121a {
-                    k.line(format!("mul.rn.f32 {scale_v}, {scale_v}, 0f43800000;"));
-                }
                 for (i, word) in words.iter().enumerate() {
                     for half in 0..2usize {
                         if target == Target::Sm121a {
@@ -1306,19 +1323,13 @@ fn decode_split_built(
                             k.line(format!("mul.rn.f32 {lo}, {lo}, {scale_v};"));
                             k.line(format!("mul.rn.f32 {hi}, {hi}, {scale_v};"));
                         } else {
-                            // the portable profile has no E4M3 conversion: a pair of codes becomes a pair of halves by
-                            // placing each code's seven magnitude bits under an f16 exponent field (the value divided
-                            // by 2^8, exact, subnormals included; the scale carries the 2^8)
-                            let selector = if half == 0 { "0x4140" } else { "0x4342" };
-                            k.line(format!("prmt.b32 {code}, {word}, 0, {selector};"));
-                            k.line(format!("and.b32 {half2}, {code}, 0x007f007f;"));
-                            k.line(format!("shl.b32 {half2}, {half2}, 7;"));
-                            k.line(format!("and.b32 {code}, {code}, 0x00800080;"));
-                            k.line(format!("shl.b32 {code}, {code}, 8;"));
-                            k.line(format!("or.b32 {code}, {code}, {half2};"));
-                            k.line(format!("mov.b32 {{{lo16}, {hi16}}}, {code};"));
-                            k.line(format!("cvt.f32.f16 {lo}, {lo16};"));
-                            k.line(format!("cvt.f32.f16 {hi}, {hi16};"));
+                            super::paged_flash::emit_portable_code_pair(
+                                &mut k,
+                                (*word, half == 1),
+                                (code, half2),
+                                (lo16, hi16),
+                                (lo, hi),
+                            );
                             k.line(format!("mul.rn.f32 {lo}, {lo}, {scale_v};"));
                             k.line(format!("mul.rn.f32 {hi}, {hi}, {scale_v};"));
                         }
