@@ -274,6 +274,8 @@ fn every_q4_0_and_f16_tile_answers_a_rows_bits_alone_and_in_a_batch() {
                     magnitude += term.abs();
                 }
                 let got = f64::from(widest[token * rows + row]);
+                // `f64::max` keeps the number beside a NaN, so a row that is no number is asserted here
+                assert!(got.is_finite(), "token {token} row {row} answered {got}");
                 worst = worst.max((got - sum).abs() / magnitude);
             }
         }
@@ -548,6 +550,17 @@ fn every_q4_k_tile_answers_a_rows_bits_alone_in_a_batch_and_interleaved() {
                 arguments: half_arguments(tile.va(), source.va(), columns),
             }])
             .expect("the activation tile is written");
+        let flat = runner
+            .allocate_device((columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::HalfFlat,
+                barrier: true,
+                workgroups: columns.div_ceil(2_048) as u32,
+                arguments: half_arguments(flat.va(), source.va(), columns),
+            }])
+            .expect("the flat half row is written");
         let widest = runner
             .allocate_device((WAVE * rows * 4) as u64)
             .expect("a buffer");
@@ -569,17 +582,29 @@ fn every_q4_k_tile_answers_a_rows_bits_alone_in_a_batch_and_interleaved() {
                     magnitude += term.abs();
                 }
                 let got = f64::from(widest[token * rows + row]);
+                // `f64::max` keeps the number beside a NaN, so a row that is no number is asserted here
+                assert!(got.is_finite(), "token {token} row {row} answered {got}");
                 worst = worst.max((got - sum).abs() / magnitude);
             }
         }
         let (mut differing, mut tiles_differing) = (0_usize, 0_usize);
         for (weights, laid_plane, shift) in [(&row_major, plane, 0), (&grouped, shifted, SHIFT)] {
-            for tokens in [16_usize, 32, 64, 128, 256] {
+            // A lone row's pass is the production road on the interleaved layout every served `Q4_K` plane
+            // is laid in (`Q4GemmF16T1`); a row-major plane's one-token form is the scalar product only
+            // `gemv_probe` reaches, the one place `choose_program` lets the layouts disagree.
+            let widths: &[usize] = if shift == 0 {
+                &[16, 32, 64, 128, 256]
+            } else {
+                &[1, 16, 32, 64, 128, 256]
+            };
+            for &tokens in widths {
                 let output = runner
                     .allocate_device((WAVE * rows * 4) as u64)
                     .expect("a buffer");
+                // a lone row is read as the flat half row production converts it to (`lone_row_reads_flat`)
+                let activation = if tokens == 1 { &flat } else { &tile };
                 runner
-                    .submit(&[dispatch(laid_plane, weights, &tile, &output, tokens)])
+                    .submit(&[dispatch(laid_plane, weights, activation, &output, tokens)])
                     .expect("the pass runs");
                 let got = output.read_f32(0, tokens * rows).expect("read");
                 differing += got
@@ -1459,6 +1484,8 @@ fn every_bf16_tile_answers_a_rows_bits_under_gemma4s_widening() {
                     magnitude += (a * w).abs();
                 }
                 let got = f64::from(widest[token * rows + row]);
+                // `f64::max` keeps the number beside a NaN, so a row that is no number is asserted here
+                assert!(got.is_finite(), "token {token} row {row} answered {got}");
                 worst = worst.max((got - sum).abs() / magnitude);
             }
         }

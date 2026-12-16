@@ -3482,6 +3482,7 @@ mod tests {
     /// the convolutions and a selector.
     fn qwen4_shape() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 2048,
             hidden_dim: 6144,
             block_size: 8,
@@ -3507,6 +3508,7 @@ mod tests {
     /// z-lab's Gemma 4 31B drafter: four sliding layers and a full one, sixty-four heads over eight, a block of sixteen.
     fn gemma4_shape() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5376,
             hidden_dim: 21_504,
             block_size: 16,

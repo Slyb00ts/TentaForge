@@ -862,6 +862,60 @@ pub fn copy_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
+/// Builds `dflash_mask_words_f32`: **the words a draft never proposes written out of a head window's logits**
+/// (ADR-0016 amendment of 2026-12-16): row `r` of `rows` (the grid's `x`), `[rows][window]` `f32` logits holding words
+/// `from .. from + window`, each of the `count` words of `words` inside the window set to negative infinity, so the
+/// window's greedy pick never takes it. Launch: block `(32, 1, 1)`, grid `(rows, 1, 1)`.
+///
+/// # Errors
+/// Only a builder error.
+pub fn dflash_mask_words_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "dflash_mask_words_f32")?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["logits", "words"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["count", "from", "window"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (logits, words) = (k.ld_param("logits")?, k.ld_param("words")?);
+    let (count, from, window) = (
+        k.ld_param("count")?,
+        k.ld_param("from")?,
+        k.ld_param("window")?,
+    );
+    let (i, row, word, at) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    let (a, b) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let (past, outside) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    let minus = k.reg(RegClass::F32);
+    k.line(format!("mov.u32 {i}, %tid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mov.b32 {minus}, 0fFF800000;"));
+    k.label("WORDS")?;
+    k.line(format!("setp.ge.u32 {past}, {i}, {count};"));
+    k.line(format!("@{past} bra DONE;"));
+    k.line(format!("mad.wide.u32 {a}, {i}, 4, {words};"));
+    k.line(format!("ld.global.u32 {word}, [{a}];"));
+    // a word below the window wraps past it: one unsigned test holds both ends
+    k.line(format!("sub.u32 {at}, {word}, {from};"));
+    k.line(format!("setp.ge.u32 {outside}, {at}, {window};"));
+    k.line(format!("@{outside} bra NEXT;"));
+    k.line(format!("mad.lo.u32 {at}, {row}, {window}, {at};"));
+    k.line(format!("mad.wide.u32 {b}, {at}, 4, {logits};"));
+    k.line(format!("st.global.f32 [{b}], {minus};"));
+    k.label("NEXT")?;
+    k.line(format!("add.u32 {i}, {i}, 32;"));
+    k.line("bra WORDS;");
+    k.label("DONE")?;
+    k.line("ret;");
+    k.finish()
+}
+
 /// The head width `dflash_attention_f16` is written for.
 pub const DFLASH_HEAD_WIDTH: u32 = 128;
 
@@ -1107,10 +1161,29 @@ pub const DFLASH_PAGED_RECORD_WORDS: u32 = 4;
 /// Positions of a block of the paged context pool [`dflash_paged_attention_f16`] reads.
 pub const DFLASH_PAGED_BLOCK: u32 = 16;
 
-/// Query heads one block of [`dflash_paged_attention_f16`] takes, a warp each: they share one key-value head.
-pub const DFLASH_PAGED_HEADS_A_BLOCK: u32 = 8;
-/// Rows of a seat's block one block of [`dflash_paged_attention_f16`] takes, four queries a warp.
-pub const DFLASH_PAGED_ROWS_A_BLOCK: u32 = 4;
+/// Warps of a block of [`dflash_paged_attention_f16`]: a tile's 128 dimensions land sixteen a warp.
+pub const DFLASH_PAGED_WARPS: u32 = 8;
+/// Rows of a seat's block one warp of [`dflash_paged_attention_f16`] takes, four queries.
+pub const DFLASH_PAGED_ROWS_A_WARP: u32 = 4;
+
+/// **The query heads one block of [`dflash_paged_attention_f16`] takes for a drafter of `heads` over `kv_heads`**, a warp
+/// a head, all of one key-value head: eight where a key-value head's group is a multiple of eight (z-lab's Gemma 4 31B
+/// drafter, 64 over 8), else four where it is a multiple of four (its 12B drafter, 32 over 8), the block's eight warps then
+/// two row groups of four heads; zero where neither divides it.
+#[must_use]
+pub const fn dflash_paged_heads_a_block(heads: u32, kv_heads: u32) -> u32 {
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        return 0;
+    }
+    let group = heads / kv_heads;
+    if group.is_multiple_of(8) {
+        8
+    } else if group.is_multiple_of(4) {
+        4
+    } else {
+        0
+    }
+}
 /// Positions of the key-value tile [`dflash_paged_attention_f16`] stages in shared memory, a lane each.
 const DFLASH_PAGED_TILE: u32 = 32;
 /// Words of a row of the transposed key tile (one dimension's 32 positions, padded by one so the stores meet several
@@ -1123,17 +1196,15 @@ const DFLASH_KT_BYTES: u32 = DFLASH_HEAD_WIDTH * DFLASH_KT_STRIDE_WORDS * 4;
 const DFLASH_V_ROW_BYTES: u32 = (DFLASH_HEAD_WIDTH + 8) * 2;
 /// Bytes of the value tile.
 const DFLASH_V_BYTES: u32 = DFLASH_PAGED_TILE * DFLASH_V_ROW_BYTES;
-/// Bytes of the block's queries: four rows of eight heads of 128 `f32`.
-const DFLASH_Q_BYTES: u32 =
-    DFLASH_PAGED_ROWS_A_BLOCK * DFLASH_PAGED_HEADS_A_BLOCK * DFLASH_HEAD_WIDTH * 4;
+/// Bytes of the block's queries: four rows a warp of 128 `f32` (four rows of eight heads, or eight rows of four).
+const DFLASH_Q_BYTES: u32 = DFLASH_PAGED_ROWS_A_WARP * DFLASH_PAGED_WARPS * DFLASH_HEAD_WIDTH * 4;
 
 /// **Whether [`dflash_paged_attention_f16`] takes a drafter of `heads` query heads over `kv_heads` key-value heads**:
-/// every block's eight heads share one key-value head, so the group of a key-value head is a multiple of eight.
+/// every block's heads share one key-value head, so the group of a key-value head is a multiple of eight or of four
+/// ([`dflash_paged_heads_a_block`]).
 #[must_use]
 pub const fn dflash_paged_attention_fits(heads: u32, kv_heads: u32) -> bool {
-    kv_heads > 0
-        && heads.is_multiple_of(kv_heads)
-        && (heads / kv_heads).is_multiple_of(DFLASH_PAGED_HEADS_A_BLOCK)
+    dflash_paged_heads_a_block(heads, kv_heads) != 0
 }
 
 /// Builds `dflash_paged_attention_f16`: Gemma 4's DFlash drafter attention (ADR-0016 amendment of 2026-12-07) over **every
@@ -1152,8 +1223,9 @@ pub const fn dflash_paged_attention_fits(heads: u32, kv_heads: u32) -> bool {
 ///
 /// **One block reads a key-value head's positions once for 32 queries** (2026-12-13; the kernel before it read them once a
 /// query and cost 2.2 ms a launch at eight seats of 2K, `evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-prompt-packing-and-kernels-20261213.md`):
-/// a block of eight warps takes eight heads of one key-value head (a warp a head) and four rows of one seat (four queries a
-/// warp). It walks the union of its rows' windows in tiles of 32 positions: the tile's keys land transposed in `f32` and its
+/// a block of eight warps takes `heads_a_block` heads of one key-value head (a warp a head, [`dflash_paged_heads_a_block`])
+/// and four rows of one seat a warp: eight heads of four rows, or four heads of eight rows (warp `w` head `w % 4` of rows
+/// `4 (w / 4)` on), each warp's four queries the same code either way. It walks the union of its rows' windows in tiles of 32 positions: the tile's keys land transposed in `f32` and its
 /// values in half precision in shared memory, then each lane scores one position against each of its warp's four queries
 /// (a fused multiply-add a dimension, ascending, then the scale), the warp keeps each query's online softmax (a butterfly
 /// maximum and sum, the same on every lane), and each lane accumulates its four columns over the tile's positions
@@ -1165,15 +1237,31 @@ pub const fn dflash_paged_attention_fits(heads: u32, kv_heads: u32) -> bool {
 /// A query that sees a score that is not finite answers NaN in every column, as every other road does (the exponential's
 /// clamp would otherwise turn a NaN score into a finite weight).
 ///
-/// Launch ([`dflash_paged_attention_launch_config`]): block `(256, 1, 1)`, grid `(heads / 8, ceil(block / 4), seats)`;
-/// `query` and `output` are `[seat][row][head][128]` `f32`.
+/// Launch ([`dflash_paged_attention_launch_config`]): block `(256, 1, 1)`, grid `(heads / H, ceil(block / (32 / H)), seats)`
+/// for `H = heads_a_block`; `query` and `output` are `[seat][row][head][128]` `f32`. Named `dflash_paged_attention_f16` at
+/// eight heads a block and `dflash_paged_attention_f16_h4` at four.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError> {
-    const WARPS: u32 = DFLASH_PAGED_HEADS_A_BLOCK;
-    const QUERIES: u32 = DFLASH_PAGED_ROWS_A_BLOCK;
-    let mut k = KernelBuilder::new(target, "dflash_paged_attention_f16")?;
+/// [`EmitError::BadOperand`] for `heads_a_block` other than eight or four, or a builder error.
+pub fn dflash_paged_attention_f16(
+    target: Target,
+    heads_a_block: u32,
+) -> Result<PtxKernel, EmitError> {
+    const WARPS: u32 = DFLASH_PAGED_WARPS;
+    const QUERIES: u32 = DFLASH_PAGED_ROWS_A_WARP;
+    let (heads_block, name) = match heads_a_block {
+        8 => (8, "dflash_paged_attention_f16"),
+        4 => (4, "dflash_paged_attention_f16_h4"),
+        _ => {
+            return Err(EmitError::BadOperand(
+                "dflash_paged_attention_f16: eight or four heads a block",
+            ));
+        }
+    };
+    // the block's row groups (one at eight heads, two at four) and the rows it takes
+    let groups = WARPS / heads_block;
+    let block_rows = QUERIES * groups;
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32 * WARPS, 1, 1])?;
     k.shared(DFLASH_KT_BYTES + DFLASH_V_BYTES + DFLASH_Q_BYTES, 0);
     for name in ["query", "keys", "values", "output", "table", "records"] {
@@ -1218,6 +1306,7 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
         r(&mut k),
         r(&mut k),
     );
+    let (head0, head_in, row_group, block_row0) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let (lo, hi, tile, position, tmp, tmp2, entry, last_row) = (
         r(&mut k),
         r(&mut k),
@@ -1238,12 +1327,17 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {warp}, {tid}, 5;"));
-    // the block's eight heads and their one key-value head
-    k.line(format!("mov.u32 {head}, %ctaid.x;"));
-    k.line(format!("mul.lo.u32 {head}, {head}, {WARPS};"));
+    // the block's heads and their one key-value head; warp w takes head w % H of its row group w / H
+    k.line(format!("mov.u32 {head0}, %ctaid.x;"));
+    k.line(format!("mul.lo.u32 {head0}, {head0}, {heads_block};"));
     k.line(format!("div.u32 {per_group}, {heads}, {kv_heads};"));
-    k.line(format!("div.u32 {kv_head}, {head}, {per_group};"));
-    k.line(format!("add.u32 {head}, {head}, {warp};"));
+    k.line(format!("div.u32 {kv_head}, {head0}, {per_group};"));
+    k.line(format!("and.b32 {head_in}, {warp}, {};", heads_block - 1));
+    k.line(format!(
+        "shr.u32 {row_group}, {warp}, {};",
+        heads_block.trailing_zeros()
+    ));
+    k.line(format!("add.u32 {head}, {head0}, {head_in};"));
     k.line(format!(
         "mul.lo.u32 {stride}, {kv_heads}, {DFLASH_HEAD_WIDTH};"
     ));
@@ -1256,8 +1350,13 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
     k.line(format!(
         "ld.global.v4.u32 {{{row_entry}, {first}, {base}, {unused}}}, [{ta}];"
     ));
-    k.line(format!("mov.u32 {row0}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {row0}, {row0}, {QUERIES};"));
+    k.line(format!("mov.u32 {block_row0}, %ctaid.y;"));
+    k.line(format!(
+        "mul.lo.u32 {block_row0}, {block_row0}, {block_rows};"
+    ));
+    k.line(format!(
+        "mad.lo.u32 {row0}, {row_group}, {QUERIES}, {block_row0};"
+    ));
     k.line(format!("setp.ne.u32 {is_causal}, {causal}, 0;"));
     k.line(format!("mov.u32 {kt_base}, smem;"));
     k.line(format!("add.u32 {v_base}, {kt_base}, {DFLASH_KT_BYTES};"));
@@ -1287,31 +1386,42 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
         high.push(h);
         valid.push(v);
     }
-    // the union of the windows: from the first row's low (the lowest) to the last valid row's high (the highest)
-    k.line(format!("add.u32 {last_row}, {row0}, {};", QUERIES - 1));
+    // the union of the block's windows, the same in every warp: from the block's first row's low (the lowest, a row of the
+    // block) to its last valid row's high (the highest)
+    k.line(format!(
+        "add.u32 {last_row}, {block_row0}, {};",
+        block_rows - 1
+    ));
     k.line(format!("sub.u32 {tmp}, {block}, 1;"));
     k.line(format!("min.u32 {last_row}, {last_row}, {tmp};"));
-    k.line(format!("mov.u32 {lo}, {};", low[0]));
+    k.line(format!("add.u32 {tmp}, {first}, {block_row0};"));
+    k.line(format!("mov.u32 {lo}, {base};"));
+    k.line(format!("setp.gt.u32 {more}, {tmp}, {radius};"));
+    k.line(format!("sub.u32 {tmp2}, {tmp}, {radius};"));
+    k.line(format!("@!{more} mov.u32 {tmp2}, 0;"));
+    k.line(format!("@{is_causal} max.u32 {lo}, {lo}, {tmp2};"));
     k.line(format!("add.u32 {hi}, {first}, {block};"));
     k.line(format!("sub.u32 {hi}, {hi}, 1;"));
     k.line(format!("@{is_causal} add.u32 {hi}, {first}, {last_row};"));
 
-    // the block's queries into shared memory: [row][warp][128] f32, a row past the block left zero
+    // the block's queries into shared memory: [row][head][128] f32 over its rows and heads, a row past the block left zero
     for n in 0..(QUERIES * WARPS * DFLASH_HEAD_WIDTH) / (32 * WARPS) {
         let (idx, qi, qh, qd, rowq) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
         let value = f(&mut k);
         k.line(format!("add.u32 {idx}, {tid}, {};", n * 32 * WARPS));
-        k.line(format!("shr.u32 {qi}, {idx}, 10;"));
+        k.line(format!(
+            "shr.u32 {qi}, {idx}, {};",
+            (heads_block * DFLASH_HEAD_WIDTH).trailing_zeros()
+        ));
         k.line(format!("shr.u32 {qh}, {idx}, 7;"));
-        k.line(format!("and.b32 {qh}, {qh}, 7;"));
+        k.line(format!("and.b32 {qh}, {qh}, {};", heads_block - 1));
         k.line(format!("and.b32 {qd}, {idx}, 127;"));
-        k.line(format!("add.u32 {rowq}, {row0}, {qi};"));
+        k.line(format!("add.u32 {rowq}, {block_row0}, {qi};"));
         k.line(format!("mov.b32 {value}, 0f00000000;"));
         k.line(format!("setp.lt.u32 {inside}, {rowq}, {block};"));
         // global: ((seat * block + row) * heads + block's first head + h) * 128 + d
         k.line(format!("mad.lo.u32 {tmp}, {seat}, {block}, {rowq};"));
-        k.line(format!("sub.u32 {tmp2}, {head}, {warp};"));
-        k.line(format!("add.u32 {tmp2}, {tmp2}, {qh};"));
+        k.line(format!("add.u32 {tmp2}, {head0}, {qh};"));
         k.line(format!("mad.lo.u32 {tmp}, {tmp}, {heads}, {tmp2};"));
         k.line(format!(
             "mad.lo.u32 {tmp}, {tmp}, {DFLASH_HEAD_WIDTH}, {qd};"
@@ -1453,9 +1563,13 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
         let (kt_at, q_at) = (r(&mut k), r(&mut k));
         k.line(format!("shl.b32 {kt_at}, {lane}, 2;"));
         k.line(format!("add.u32 {kt_at}, {kt_at}, {kt_base};"));
-        // warp w's queries: [i][w][128] at q_base + ((i * 8 + w) * 128) * 4
+        // warp w's queries: row 4 g + i of head h (g = w / H, h = w % H) at q_base + (((4 g + i) * H + h) * 128) * 4
         k.line(format!(
-            "mad.lo.u32 {q_at}, {warp}, {}, {q_base};",
+            "mad.lo.u32 {q_at}, {row_group}, {}, {q_base};",
+            QUERIES * heads_block * DFLASH_HEAD_WIDTH * 4
+        ));
+        k.line(format!(
+            "mad.lo.u32 {q_at}, {head_in}, {}, {q_at};",
             DFLASH_HEAD_WIDTH * 4
         ));
         for g in 0..DFLASH_HEAD_WIDTH / 4 {
@@ -1467,7 +1581,7 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
                 ));
             }
             for (i, s) in scores.iter().enumerate() {
-                let offset = (i as u32 * WARPS * DFLASH_HEAD_WIDTH + 4 * g) * 4;
+                let offset = (i as u32 * heads_block * DFLASH_HEAD_WIDTH + 4 * g) * 4;
                 k.line(format!(
                     "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{q_at}+{offset}];",
                     qv[0], qv[1], qv[2], qv[3]
@@ -1626,21 +1740,27 @@ pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError
     k.finish()
 }
 
-/// The launch of `dflash_paged_attention_f16` for `heads` heads (eight a block, [`dflash_paged_attention_fits`]), a
-/// block of `block` rows (four a block) and `seats` seats.
+/// The launch of `dflash_paged_attention_f16` for `heads` heads over `kv_heads` (eight or four a block,
+/// [`dflash_paged_heads_a_block`]; a shape it does not fit, [`dflash_paged_attention_fits`], is the caller's to refuse), a
+/// block of `block` rows (four a warp) and `seats` seats.
 #[must_use]
 pub const fn dflash_paged_attention_launch_config(
     heads: u32,
+    kv_heads: u32,
     block: u32,
     seats: u32,
 ) -> LaunchConfig {
+    let heads_block = match dflash_paged_heads_a_block(heads, kv_heads) {
+        0 => 8,
+        h => h,
+    };
     LaunchConfig {
         grid: [
-            heads / DFLASH_PAGED_HEADS_A_BLOCK,
-            block.div_ceil(DFLASH_PAGED_ROWS_A_BLOCK),
+            heads / heads_block,
+            block.div_ceil(DFLASH_PAGED_ROWS_A_WARP * (DFLASH_PAGED_WARPS / heads_block)),
             seats,
         ],
-        block: [32 * DFLASH_PAGED_HEADS_A_BLOCK, 1, 1],
+        block: [32 * DFLASH_PAGED_WARPS, 1, 1],
         dynamic_shared_bytes: 0,
     }
 }
@@ -1668,11 +1788,31 @@ mod tests {
             dflash_append_f16(Target::Sm121a),
             dflash_append_many_f16(Target::Sm121a),
             dflash_attention_f16(Target::Sm121a),
-            dflash_paged_attention_f16(Target::Sm121a),
-            dflash_paged_attention_f16(Target::Sm86),
+            dflash_paged_attention_f16(Target::Sm121a, 8),
+            dflash_paged_attention_f16(Target::Sm86, 8),
+            dflash_paged_attention_f16(Target::Sm121a, 4),
+            dflash_paged_attention_f16(Target::Sm86, 4),
+            dflash_mask_words_f32(Target::Sm121a),
+            dflash_mask_words_f32(Target::Sm86),
         ] {
             assert!(kernel.is_ok());
         }
+        assert!(dflash_paged_attention_f16(Target::Sm86, 2).is_err());
+        // the 31B drafter (64 over 8, a pair's share 32 over 4) and the 12B's (32 over 8, a share 16 over 4)
+        assert_eq!(dflash_paged_heads_a_block(64, 8), 8);
+        assert_eq!(dflash_paged_heads_a_block(32, 4), 8);
+        assert_eq!(dflash_paged_heads_a_block(32, 8), 4);
+        assert_eq!(dflash_paged_heads_a_block(16, 4), 4);
+        assert_eq!(dflash_paged_heads_a_block(16, 8), 0);
+        assert!(!dflash_paged_attention_fits(24, 8));
+        assert_eq!(
+            dflash_paged_attention_launch_config(64, 8, 16, 3).grid,
+            [8, 4, 3]
+        );
+        assert_eq!(
+            dflash_paged_attention_launch_config(32, 8, 16, 3).grid,
+            [8, 2, 3]
+        );
         assert_eq!(q8_launch_config(5120, 5120, 8).unwrap().grid, [80, 1, 1]);
         assert_eq!(q8_launch_config(5120, 5120, 65).unwrap().grid, [80, 2, 1]);
         // an odd count of groups: the block's second group is past the image

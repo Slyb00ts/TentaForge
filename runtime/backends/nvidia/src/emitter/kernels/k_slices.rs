@@ -789,10 +789,14 @@ mod card {
                 .collect();
             let w = upload(
                 &card,
-                &weights
-                    .iter()
-                    .flat_map(|b| b.to_le_bytes())
-                    .collect::<Vec<u8>>(),
+                &bf16_gemm::bf16_tile_major_repack(
+                    &weights
+                        .iter()
+                        .flat_map(|b| b.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                    n,
+                    k,
+                ),
             );
             let x: Vec<f32> = (0..TOKENS * k).map(|_| rng.unit(3.0)).collect();
             let rounded: Vec<u16> = x.iter().map(|v| bf16_gemm::f32_to_bf16_bits(*v)).collect();
@@ -927,10 +931,19 @@ mod card {
             .map(|_| bf16_gemm::f32_to_bf16_bits(rng.unit(0.2)))
             .collect();
         let raw: Vec<u8> = weights.iter().flat_map(|b| b.to_le_bytes()).collect();
-        let w = upload(&card, &raw);
+        let w = upload(
+            &card,
+            &bf16_gemm::bf16_tile_major_repack(&raw, 2 * heads, k),
+        );
         let halves = [
-            upload(&card, &raw[..heads * k * 2]),
-            upload(&card, &raw[heads * k * 2..]),
+            upload(
+                &card,
+                &bf16_gemm::bf16_tile_major_repack(&raw[..heads * k * 2], heads, k),
+            ),
+            upload(
+                &card,
+                &bf16_gemm::bf16_tile_major_repack(&raw[heads * k * 2..], heads, k),
+            ),
         ];
         let slices = k_slices(t, k as u32, heads as u32);
         assert_eq!(

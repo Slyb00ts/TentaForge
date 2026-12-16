@@ -5,7 +5,7 @@
 // =============================================================================
 
         .text
-        // workgroup memory 18560 bytes, 240 registers a thread
+        // workgroup memory 18688 bytes, 240 registers a thread
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[12:15], s[0:1], 0x20
         s_load_dwordx4 s[16:19], s[0:1], 0x30
@@ -55,7 +55,7 @@
         // this thread's own lane of workgroup memory, which is still one element a thread
         v_lshlrev_b32 v2, 2, v0
         // and where in the staged group its slice of the row begins
-        v_mul_u32_u24 v5, 2048, v4
+        v_mul_u32_u24 v5, 2064, v4
         s_mov_b32 s33, 0
 .Lgroup:
         // One token per pass, one element per thread. The group is held transposed — the
@@ -193,21 +193,25 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_mul_lo_u32 v136, 64, v0
+        // and past the pad of every slice before its own
+        v_lshrrev_b32 v137, 5, v0
+        v_lshlrev_b32 v137, 4, v137
+        v_add_u32 v136, v136, v137
         v_add_u32 v137, 0, v136
         ds_store_b128 v137, v[8:11]
-        v_add_u32 v137, 8192, v136
+        v_add_u32 v137, 8256, v136
         ds_store_b128 v137, v[40:43]
         v_add_u32 v137, 16, v136
         ds_store_b128 v137, v[12:15]
-        v_add_u32 v137, 8208, v136
+        v_add_u32 v137, 8272, v136
         ds_store_b128 v137, v[44:47]
         v_add_u32 v137, 32, v136
         ds_store_b128 v137, v[16:19]
-        v_add_u32 v137, 8224, v136
+        v_add_u32 v137, 8288, v136
         ds_store_b128 v137, v[48:51]
         v_add_u32 v137, 48, v136
         ds_store_b128 v137, v[20:23]
-        v_add_u32 v137, 8240, v136
+        v_add_u32 v137, 8304, v136
         ds_store_b128 v137, v[52:55]
         // One token to a thread, so the group's decay and write strength cost one memory
         // latency rather than sixteen; the running sum that follows touches no memory.
@@ -228,9 +232,9 @@
         v_cndmask_b32 v140, 0, v140, vcc_lo
         v_cndmask_b32 v141, 0, v141, vcc_lo
         v_lshlrev_b32 v142, 2, v0
-        v_add_u32 v143, 18432, v142
+        v_add_u32 v143, 18560, v142
         ds_store_b32 v143, v140
-        v_add_u32 v143, 18496, v142
+        v_add_u32 v143, 18624, v142
         ds_store_b32 v143, v141
         // The running sum of the decay is the same sixteen numbers for every token, so each
         // of the sixteen threads reads all of them once and keeps the ones up to its own.
@@ -239,10 +243,10 @@
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         v_mov_b32 v162, 0
-        ds_load_b128 v[144:147], v162 offset:18432
-        ds_load_b128 v[148:151], v162 offset:18448
-        ds_load_b128 v[152:155], v162 offset:18464
-        ds_load_b128 v[156:159], v162 offset:18480
+        ds_load_b128 v[144:147], v162 offset:18560
+        ds_load_b128 v[148:151], v162 offset:18576
+        ds_load_b128 v[152:155], v162 offset:18592
+        ds_load_b128 v[156:159], v162 offset:18608
         s_wait_dscnt 0x0
         v_mov_b32 v160, v144
         v_cmp_le_u32 vcc_lo, 1, v0
@@ -290,7 +294,7 @@
         v_cmp_le_u32 vcc_lo, 15, v0
         v_cndmask_b32 v161, 0, v159, vcc_lo
         v_add_f32 v160, v160, v161
-        v_add_u32 v143, 18432, v142
+        v_add_u32 v143, 18560, v142
         ds_store_b32 v143, v160
         s_mov_b32 exec_lo, s34
         s_wait_dscnt 0x0
@@ -376,36 +380,36 @@
         // still being multiplied.
         v_add_u32 v143, 0, v137
         ds_load_b128 v[144:147], v143
-        v_add_u32 v143, 8192, v137
+        v_add_u32 v143, 8256, v137
         ds_load_b128 v[160:163], v143
         v_add_u32 v143, 16, v137
         ds_load_b128 v[148:151], v143
-        v_add_u32 v143, 8208, v137
+        v_add_u32 v143, 8272, v137
         ds_load_b128 v[164:167], v143
         v_add_u32 v143, 32, v137
         ds_load_b128 v[152:155], v143
-        v_add_u32 v143, 8224, v137
+        v_add_u32 v143, 8288, v137
         ds_load_b128 v[168:171], v143
         v_add_u32 v143, 48, v137
         ds_load_b128 v[156:159], v143
-        v_add_u32 v143, 8240, v137
+        v_add_u32 v143, 8304, v137
         ds_load_b128 v[172:175], v143
         s_wait_loadcnt 0x2
         v_add_u32 v143, 64, v137
         ds_load_b128 v[184:187], v143
-        v_add_u32 v143, 8256, v137
+        v_add_u32 v143, 8320, v137
         ds_load_b128 v[200:203], v143
         v_add_u32 v143, 80, v137
         ds_load_b128 v[188:191], v143
-        v_add_u32 v143, 8272, v137
+        v_add_u32 v143, 8336, v137
         ds_load_b128 v[204:207], v143
         v_add_u32 v143, 96, v137
         ds_load_b128 v[192:195], v143
-        v_add_u32 v143, 8288, v137
+        v_add_u32 v143, 8352, v137
         ds_load_b128 v[208:211], v143
         v_add_u32 v143, 112, v137
         ds_load_b128 v[196:199], v143
-        v_add_u32 v143, 8304, v137
+        v_add_u32 v143, 8368, v137
         ds_load_b128 v[212:215], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -475,19 +479,19 @@
         v_fmac_f32 v71, v216, v175
         v_add_u32 v143, 128, v137
         ds_load_b128 v[144:147], v143
-        v_add_u32 v143, 8320, v137
+        v_add_u32 v143, 8384, v137
         ds_load_b128 v[160:163], v143
         v_add_u32 v143, 144, v137
         ds_load_b128 v[148:151], v143
-        v_add_u32 v143, 8336, v137
+        v_add_u32 v143, 8400, v137
         ds_load_b128 v[164:167], v143
         v_add_u32 v143, 160, v137
         ds_load_b128 v[152:155], v143
-        v_add_u32 v143, 8352, v137
+        v_add_u32 v143, 8416, v137
         ds_load_b128 v[168:171], v143
         v_add_u32 v143, 176, v137
         ds_load_b128 v[156:159], v143
-        v_add_u32 v143, 8368, v137
+        v_add_u32 v143, 8432, v137
         ds_load_b128 v[172:175], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -557,19 +561,19 @@
         v_fmac_f32 v71, v217, v215
         v_add_u32 v143, 192, v137
         ds_load_b128 v[184:187], v143
-        v_add_u32 v143, 8384, v137
+        v_add_u32 v143, 8448, v137
         ds_load_b128 v[200:203], v143
         v_add_u32 v143, 208, v137
         ds_load_b128 v[188:191], v143
-        v_add_u32 v143, 8400, v137
+        v_add_u32 v143, 8464, v137
         ds_load_b128 v[204:207], v143
         v_add_u32 v143, 224, v137
         ds_load_b128 v[192:195], v143
-        v_add_u32 v143, 8416, v137
+        v_add_u32 v143, 8480, v137
         ds_load_b128 v[208:211], v143
         v_add_u32 v143, 240, v137
         ds_load_b128 v[196:199], v143
-        v_add_u32 v143, 8432, v137
+        v_add_u32 v143, 8496, v137
         ds_load_b128 v[212:215], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -639,19 +643,19 @@
         v_fmac_f32 v71, v218, v175
         v_add_u32 v143, 256, v137
         ds_load_b128 v[144:147], v143
-        v_add_u32 v143, 8448, v137
+        v_add_u32 v143, 8512, v137
         ds_load_b128 v[160:163], v143
         v_add_u32 v143, 272, v137
         ds_load_b128 v[148:151], v143
-        v_add_u32 v143, 8464, v137
+        v_add_u32 v143, 8528, v137
         ds_load_b128 v[164:167], v143
         v_add_u32 v143, 288, v137
         ds_load_b128 v[152:155], v143
-        v_add_u32 v143, 8480, v137
+        v_add_u32 v143, 8544, v137
         ds_load_b128 v[168:171], v143
         v_add_u32 v143, 304, v137
         ds_load_b128 v[156:159], v143
-        v_add_u32 v143, 8496, v137
+        v_add_u32 v143, 8560, v137
         ds_load_b128 v[172:175], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -725,19 +729,19 @@
         s_wait_loadcnt 0x2
         v_add_u32 v143, 320, v137
         ds_load_b128 v[184:187], v143
-        v_add_u32 v143, 8512, v137
+        v_add_u32 v143, 8576, v137
         ds_load_b128 v[200:203], v143
         v_add_u32 v143, 336, v137
         ds_load_b128 v[188:191], v143
-        v_add_u32 v143, 8528, v137
+        v_add_u32 v143, 8592, v137
         ds_load_b128 v[204:207], v143
         v_add_u32 v143, 352, v137
         ds_load_b128 v[192:195], v143
-        v_add_u32 v143, 8544, v137
+        v_add_u32 v143, 8608, v137
         ds_load_b128 v[208:211], v143
         v_add_u32 v143, 368, v137
         ds_load_b128 v[196:199], v143
-        v_add_u32 v143, 8560, v137
+        v_add_u32 v143, 8624, v137
         ds_load_b128 v[212:215], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -807,19 +811,19 @@
         v_fmac_f32 v71, v220, v175
         v_add_u32 v143, 384, v137
         ds_load_b128 v[144:147], v143
-        v_add_u32 v143, 8576, v137
+        v_add_u32 v143, 8640, v137
         ds_load_b128 v[160:163], v143
         v_add_u32 v143, 400, v137
         ds_load_b128 v[148:151], v143
-        v_add_u32 v143, 8592, v137
+        v_add_u32 v143, 8656, v137
         ds_load_b128 v[164:167], v143
         v_add_u32 v143, 416, v137
         ds_load_b128 v[152:155], v143
-        v_add_u32 v143, 8608, v137
+        v_add_u32 v143, 8672, v137
         ds_load_b128 v[168:171], v143
         v_add_u32 v143, 432, v137
         ds_load_b128 v[156:159], v143
-        v_add_u32 v143, 8624, v137
+        v_add_u32 v143, 8688, v137
         ds_load_b128 v[172:175], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -889,19 +893,19 @@
         v_fmac_f32 v71, v221, v215
         v_add_u32 v143, 448, v137
         ds_load_b128 v[184:187], v143
-        v_add_u32 v143, 8640, v137
+        v_add_u32 v143, 8704, v137
         ds_load_b128 v[200:203], v143
         v_add_u32 v143, 464, v137
         ds_load_b128 v[188:191], v143
-        v_add_u32 v143, 8656, v137
+        v_add_u32 v143, 8720, v137
         ds_load_b128 v[204:207], v143
         v_add_u32 v143, 480, v137
         ds_load_b128 v[192:195], v143
-        v_add_u32 v143, 8672, v137
+        v_add_u32 v143, 8736, v137
         ds_load_b128 v[208:211], v143
         v_add_u32 v143, 496, v137
         ds_load_b128 v[196:199], v143
-        v_add_u32 v143, 8688, v137
+        v_add_u32 v143, 8752, v137
         ds_load_b128 v[212:215], v143
         s_wait_dscnt 0x8
         s_wait_kmcnt 0x8
@@ -1191,28 +1195,28 @@
         s_mov_b32 s35, 0
 .Lgram:
         ds_load_b32 v152, v136 offset:0
-        ds_load_b32 v160, v136 offset:8192
+        ds_load_b32 v160, v136 offset:8256
         ds_load_b64 v[168:169], v137 offset:0
         ds_load_b32 v153, v136 offset:64
-        ds_load_b32 v161, v136 offset:8256
+        ds_load_b32 v161, v136 offset:8320
         ds_load_b64 v[170:171], v137 offset:64
         ds_load_b32 v154, v136 offset:128
-        ds_load_b32 v162, v136 offset:8320
+        ds_load_b32 v162, v136 offset:8384
         ds_load_b64 v[172:173], v137 offset:128
         ds_load_b32 v155, v136 offset:192
-        ds_load_b32 v163, v136 offset:8384
+        ds_load_b32 v163, v136 offset:8448
         ds_load_b64 v[174:175], v137 offset:192
         ds_load_b32 v156, v136 offset:256
-        ds_load_b32 v164, v136 offset:8448
+        ds_load_b32 v164, v136 offset:8512
         ds_load_b64 v[176:177], v137 offset:256
         ds_load_b32 v157, v136 offset:320
-        ds_load_b32 v165, v136 offset:8512
+        ds_load_b32 v165, v136 offset:8576
         ds_load_b64 v[178:179], v137 offset:320
         ds_load_b32 v158, v136 offset:384
-        ds_load_b32 v166, v136 offset:8576
+        ds_load_b32 v166, v136 offset:8640
         ds_load_b64 v[180:181], v137 offset:384
         ds_load_b32 v159, v136 offset:448
-        ds_load_b32 v167, v136 offset:8640
+        ds_load_b32 v167, v136 offset:8704
         ds_load_b64 v[182:183], v137 offset:448
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
@@ -1251,13 +1255,19 @@
         v_add_u32 v136, 512, v136
         v_add_u32 v137, 512, v137
         s_add_u32 s35, s35, 8
+        // the next element opens a lane's slice: step over its pad
+        s_and_b32 s36, s35, 31
+        s_cmp_eq_u32 s36, 0
+        s_cselect_b32 s36, 16, 0
+        v_add_u32 v136, s36, v136
+        v_add_u32 v137, s36, v137
         s_cmp_lt_u32 s35, 128
         s_cbranch_scc1 .Lgram
         // the decay between the two tokens of the entry, and the triangle it belongs to
         v_lshlrev_b32 v145, 2, v142
-        ds_load_b32 v146, v145 offset:18432
+        ds_load_b32 v146, v145 offset:18560
         v_lshlrev_b32 v145, 2, v143
-        ds_load_b64 v[148:149], v145 offset:18432
+        ds_load_b64 v[148:149], v145 offset:18560
         v_add_u32 v151, 1, v143
         s_wait_dscnt 0x0
         v_sub_f32 v150, v146, v148
@@ -1284,8 +1294,8 @@
         v_cndmask_b32 v141, 0, v141, vcc_lo
         // the two entries of a thread are neighbours, so each gram is one store
         v_lshlrev_b32 v145, 3, v0
-        ds_store_b64 v145, v[138:139] offset:16384
-        ds_store_b64 v145, v[140:141] offset:17408
+        ds_store_b64 v145, v[138:139] offset:16512
+        ds_store_b64 v145, v[140:141] offset:17536
         s_wait_dscnt 0x0
         s_barrier_signal -1
         s_barrier_wait -1
@@ -1457,14 +1467,14 @@
         v_lshlrev_b32 v142, 2, v142
         global_load_dword v159, v142, s[14:15] offset:0
         global_load_dword v175, v142, s[14:15] offset:4
-        ds_load_b128 v[176:179], v6 offset:18432
-        ds_load_b128 v[192:195], v6 offset:18496
-        ds_load_b128 v[180:183], v6 offset:18448
-        ds_load_b128 v[196:199], v6 offset:18512
-        ds_load_b128 v[184:187], v6 offset:18464
-        ds_load_b128 v[200:203], v6 offset:18528
-        ds_load_b128 v[188:191], v6 offset:18480
-        ds_load_b128 v[204:207], v6 offset:18544
+        ds_load_b128 v[176:179], v6 offset:18560
+        ds_load_b128 v[192:195], v6 offset:18624
+        ds_load_b128 v[180:183], v6 offset:18576
+        ds_load_b128 v[196:199], v6 offset:18640
+        ds_load_b128 v[184:187], v6 offset:18592
+        ds_load_b128 v[200:203], v6 offset:18656
+        ds_load_b128 v[188:191], v6 offset:18608
+        ds_load_b128 v[204:207], v6 offset:18672
         s_wait_dscnt 0x0
         v_mul_f32 v176, 0x3fb8aa3b, v176
         v_mul_f32 v177, 0x3fb8aa3b, v177
@@ -1502,10 +1512,10 @@
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[224:227], v6 offset:17408
-        ds_load_b128 v[228:231], v6 offset:17424
-        ds_load_b128 v[232:235], v6 offset:17440
-        ds_load_b128 v[236:239], v6 offset:17456
+        ds_load_b128 v[224:227], v6 offset:17536
+        ds_load_b128 v[228:231], v6 offset:17552
+        ds_load_b128 v[232:235], v6 offset:17568
+        ds_load_b128 v[236:239], v6 offset:17584
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v176, v8, v144
         v_mul_f32 v72, v192, v7
@@ -1518,14 +1528,14 @@
         v_mul_f32 v120, v176, v56
         v_fmac_f32 v120, v224, v88
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16448
-        ds_load_b128 v[224:227], v6 offset:17472
-        ds_load_b128 v[212:215], v6 offset:16464
-        ds_load_b128 v[228:231], v6 offset:17488
-        ds_load_b128 v[216:219], v6 offset:16480
-        ds_load_b128 v[232:235], v6 offset:17504
-        ds_load_b128 v[220:223], v6 offset:16496
-        ds_load_b128 v[236:239], v6 offset:17520
+        ds_load_b128 v[208:211], v6 offset:16576
+        ds_load_b128 v[224:227], v6 offset:17600
+        ds_load_b128 v[212:215], v6 offset:16592
+        ds_load_b128 v[228:231], v6 offset:17616
+        ds_load_b128 v[216:219], v6 offset:16608
+        ds_load_b128 v[232:235], v6 offset:17632
+        ds_load_b128 v[220:223], v6 offset:16624
+        ds_load_b128 v[236:239], v6 offset:17648
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v177, v9, v145
         v_fma_f32 v7, -v208, v72, v7
@@ -1542,14 +1552,14 @@
         v_fmac_f32 v121, v224, v88
         v_fmac_f32 v121, v225, v89
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16512
-        ds_load_b128 v[224:227], v6 offset:17536
-        ds_load_b128 v[212:215], v6 offset:16528
-        ds_load_b128 v[228:231], v6 offset:17552
-        ds_load_b128 v[216:219], v6 offset:16544
-        ds_load_b128 v[232:235], v6 offset:17568
-        ds_load_b128 v[220:223], v6 offset:16560
-        ds_load_b128 v[236:239], v6 offset:17584
+        ds_load_b128 v[208:211], v6 offset:16640
+        ds_load_b128 v[224:227], v6 offset:17664
+        ds_load_b128 v[212:215], v6 offset:16656
+        ds_load_b128 v[228:231], v6 offset:17680
+        ds_load_b128 v[216:219], v6 offset:16672
+        ds_load_b128 v[232:235], v6 offset:17696
+        ds_load_b128 v[220:223], v6 offset:16688
+        ds_load_b128 v[236:239], v6 offset:17712
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v178, v10, v146
         v_fma_f32 v7, -v208, v72, v7
@@ -1570,14 +1580,14 @@
         v_fmac_f32 v122, v225, v89
         v_fmac_f32 v122, v226, v90
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16576
-        ds_load_b128 v[224:227], v6 offset:17600
-        ds_load_b128 v[212:215], v6 offset:16592
-        ds_load_b128 v[228:231], v6 offset:17616
-        ds_load_b128 v[216:219], v6 offset:16608
-        ds_load_b128 v[232:235], v6 offset:17632
-        ds_load_b128 v[220:223], v6 offset:16624
-        ds_load_b128 v[236:239], v6 offset:17648
+        ds_load_b128 v[208:211], v6 offset:16704
+        ds_load_b128 v[224:227], v6 offset:17728
+        ds_load_b128 v[212:215], v6 offset:16720
+        ds_load_b128 v[228:231], v6 offset:17744
+        ds_load_b128 v[216:219], v6 offset:16736
+        ds_load_b128 v[232:235], v6 offset:17760
+        ds_load_b128 v[220:223], v6 offset:16752
+        ds_load_b128 v[236:239], v6 offset:17776
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v179, v11, v147
         v_fma_f32 v7, -v208, v72, v7
@@ -1602,14 +1612,14 @@
         v_fmac_f32 v123, v226, v90
         v_fmac_f32 v123, v227, v91
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16640
-        ds_load_b128 v[224:227], v6 offset:17664
-        ds_load_b128 v[212:215], v6 offset:16656
-        ds_load_b128 v[228:231], v6 offset:17680
-        ds_load_b128 v[216:219], v6 offset:16672
-        ds_load_b128 v[232:235], v6 offset:17696
-        ds_load_b128 v[220:223], v6 offset:16688
-        ds_load_b128 v[236:239], v6 offset:17712
+        ds_load_b128 v[208:211], v6 offset:16768
+        ds_load_b128 v[224:227], v6 offset:17792
+        ds_load_b128 v[212:215], v6 offset:16784
+        ds_load_b128 v[228:231], v6 offset:17808
+        ds_load_b128 v[216:219], v6 offset:16800
+        ds_load_b128 v[232:235], v6 offset:17824
+        ds_load_b128 v[220:223], v6 offset:16816
+        ds_load_b128 v[236:239], v6 offset:17840
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v180, v12, v148
         v_fma_f32 v7, -v208, v72, v7
@@ -1638,14 +1648,14 @@
         v_fmac_f32 v124, v227, v91
         v_fmac_f32 v124, v228, v92
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16704
-        ds_load_b128 v[224:227], v6 offset:17728
-        ds_load_b128 v[212:215], v6 offset:16720
-        ds_load_b128 v[228:231], v6 offset:17744
-        ds_load_b128 v[216:219], v6 offset:16736
-        ds_load_b128 v[232:235], v6 offset:17760
-        ds_load_b128 v[220:223], v6 offset:16752
-        ds_load_b128 v[236:239], v6 offset:17776
+        ds_load_b128 v[208:211], v6 offset:16832
+        ds_load_b128 v[224:227], v6 offset:17856
+        ds_load_b128 v[212:215], v6 offset:16848
+        ds_load_b128 v[228:231], v6 offset:17872
+        ds_load_b128 v[216:219], v6 offset:16864
+        ds_load_b128 v[232:235], v6 offset:17888
+        ds_load_b128 v[220:223], v6 offset:16880
+        ds_load_b128 v[236:239], v6 offset:17904
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v181, v13, v149
         v_fma_f32 v7, -v208, v72, v7
@@ -1678,14 +1688,14 @@
         v_fmac_f32 v125, v228, v92
         v_fmac_f32 v125, v229, v93
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16768
-        ds_load_b128 v[224:227], v6 offset:17792
-        ds_load_b128 v[212:215], v6 offset:16784
-        ds_load_b128 v[228:231], v6 offset:17808
-        ds_load_b128 v[216:219], v6 offset:16800
-        ds_load_b128 v[232:235], v6 offset:17824
-        ds_load_b128 v[220:223], v6 offset:16816
-        ds_load_b128 v[236:239], v6 offset:17840
+        ds_load_b128 v[208:211], v6 offset:16896
+        ds_load_b128 v[224:227], v6 offset:17920
+        ds_load_b128 v[212:215], v6 offset:16912
+        ds_load_b128 v[228:231], v6 offset:17936
+        ds_load_b128 v[216:219], v6 offset:16928
+        ds_load_b128 v[232:235], v6 offset:17952
+        ds_load_b128 v[220:223], v6 offset:16944
+        ds_load_b128 v[236:239], v6 offset:17968
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v182, v14, v150
         v_fma_f32 v7, -v208, v72, v7
@@ -1722,14 +1732,14 @@
         v_fmac_f32 v126, v229, v93
         v_fmac_f32 v126, v230, v94
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16832
-        ds_load_b128 v[224:227], v6 offset:17856
-        ds_load_b128 v[212:215], v6 offset:16848
-        ds_load_b128 v[228:231], v6 offset:17872
-        ds_load_b128 v[216:219], v6 offset:16864
-        ds_load_b128 v[232:235], v6 offset:17888
-        ds_load_b128 v[220:223], v6 offset:16880
-        ds_load_b128 v[236:239], v6 offset:17904
+        ds_load_b128 v[208:211], v6 offset:16960
+        ds_load_b128 v[224:227], v6 offset:17984
+        ds_load_b128 v[212:215], v6 offset:16976
+        ds_load_b128 v[228:231], v6 offset:18000
+        ds_load_b128 v[216:219], v6 offset:16992
+        ds_load_b128 v[232:235], v6 offset:18016
+        ds_load_b128 v[220:223], v6 offset:17008
+        ds_load_b128 v[236:239], v6 offset:18032
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v183, v15, v151
         v_fma_f32 v7, -v208, v72, v7
@@ -1770,14 +1780,14 @@
         v_fmac_f32 v127, v230, v94
         v_fmac_f32 v127, v231, v95
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16896
-        ds_load_b128 v[224:227], v6 offset:17920
-        ds_load_b128 v[212:215], v6 offset:16912
-        ds_load_b128 v[228:231], v6 offset:17936
-        ds_load_b128 v[216:219], v6 offset:16928
-        ds_load_b128 v[232:235], v6 offset:17952
-        ds_load_b128 v[220:223], v6 offset:16944
-        ds_load_b128 v[236:239], v6 offset:17968
+        ds_load_b128 v[208:211], v6 offset:17024
+        ds_load_b128 v[224:227], v6 offset:18048
+        ds_load_b128 v[212:215], v6 offset:17040
+        ds_load_b128 v[228:231], v6 offset:18064
+        ds_load_b128 v[216:219], v6 offset:17056
+        ds_load_b128 v[232:235], v6 offset:18080
+        ds_load_b128 v[220:223], v6 offset:17072
+        ds_load_b128 v[236:239], v6 offset:18096
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v184, v16, v152
         v_fma_f32 v7, -v208, v72, v7
@@ -1822,14 +1832,14 @@
         v_fmac_f32 v128, v231, v95
         v_fmac_f32 v128, v232, v96
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:16960
-        ds_load_b128 v[224:227], v6 offset:17984
-        ds_load_b128 v[212:215], v6 offset:16976
-        ds_load_b128 v[228:231], v6 offset:18000
-        ds_load_b128 v[216:219], v6 offset:16992
-        ds_load_b128 v[232:235], v6 offset:18016
-        ds_load_b128 v[220:223], v6 offset:17008
-        ds_load_b128 v[236:239], v6 offset:18032
+        ds_load_b128 v[208:211], v6 offset:17088
+        ds_load_b128 v[224:227], v6 offset:18112
+        ds_load_b128 v[212:215], v6 offset:17104
+        ds_load_b128 v[228:231], v6 offset:18128
+        ds_load_b128 v[216:219], v6 offset:17120
+        ds_load_b128 v[232:235], v6 offset:18144
+        ds_load_b128 v[220:223], v6 offset:17136
+        ds_load_b128 v[236:239], v6 offset:18160
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v185, v17, v153
         v_fma_f32 v7, -v208, v72, v7
@@ -1878,14 +1888,14 @@
         v_fmac_f32 v129, v232, v96
         v_fmac_f32 v129, v233, v97
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:17024
-        ds_load_b128 v[224:227], v6 offset:18048
-        ds_load_b128 v[212:215], v6 offset:17040
-        ds_load_b128 v[228:231], v6 offset:18064
-        ds_load_b128 v[216:219], v6 offset:17056
-        ds_load_b128 v[232:235], v6 offset:18080
-        ds_load_b128 v[220:223], v6 offset:17072
-        ds_load_b128 v[236:239], v6 offset:18096
+        ds_load_b128 v[208:211], v6 offset:17152
+        ds_load_b128 v[224:227], v6 offset:18176
+        ds_load_b128 v[212:215], v6 offset:17168
+        ds_load_b128 v[228:231], v6 offset:18192
+        ds_load_b128 v[216:219], v6 offset:17184
+        ds_load_b128 v[232:235], v6 offset:18208
+        ds_load_b128 v[220:223], v6 offset:17200
+        ds_load_b128 v[236:239], v6 offset:18224
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v186, v18, v154
         v_fma_f32 v7, -v208, v72, v7
@@ -1938,14 +1948,14 @@
         v_fmac_f32 v130, v233, v97
         v_fmac_f32 v130, v234, v98
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:17088
-        ds_load_b128 v[224:227], v6 offset:18112
-        ds_load_b128 v[212:215], v6 offset:17104
-        ds_load_b128 v[228:231], v6 offset:18128
-        ds_load_b128 v[216:219], v6 offset:17120
-        ds_load_b128 v[232:235], v6 offset:18144
-        ds_load_b128 v[220:223], v6 offset:17136
-        ds_load_b128 v[236:239], v6 offset:18160
+        ds_load_b128 v[208:211], v6 offset:17216
+        ds_load_b128 v[224:227], v6 offset:18240
+        ds_load_b128 v[212:215], v6 offset:17232
+        ds_load_b128 v[228:231], v6 offset:18256
+        ds_load_b128 v[216:219], v6 offset:17248
+        ds_load_b128 v[232:235], v6 offset:18272
+        ds_load_b128 v[220:223], v6 offset:17264
+        ds_load_b128 v[236:239], v6 offset:18288
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v187, v19, v155
         v_fma_f32 v7, -v208, v72, v7
@@ -2002,14 +2012,14 @@
         v_fmac_f32 v131, v234, v98
         v_fmac_f32 v131, v235, v99
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:17152
-        ds_load_b128 v[224:227], v6 offset:18176
-        ds_load_b128 v[212:215], v6 offset:17168
-        ds_load_b128 v[228:231], v6 offset:18192
-        ds_load_b128 v[216:219], v6 offset:17184
-        ds_load_b128 v[232:235], v6 offset:18208
-        ds_load_b128 v[220:223], v6 offset:17200
-        ds_load_b128 v[236:239], v6 offset:18224
+        ds_load_b128 v[208:211], v6 offset:17280
+        ds_load_b128 v[224:227], v6 offset:18304
+        ds_load_b128 v[212:215], v6 offset:17296
+        ds_load_b128 v[228:231], v6 offset:18320
+        ds_load_b128 v[216:219], v6 offset:17312
+        ds_load_b128 v[232:235], v6 offset:18336
+        ds_load_b128 v[220:223], v6 offset:17328
+        ds_load_b128 v[236:239], v6 offset:18352
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v188, v20, v156
         v_fma_f32 v7, -v208, v72, v7
@@ -2070,14 +2080,14 @@
         v_fmac_f32 v132, v235, v99
         v_fmac_f32 v132, v236, v100
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:17216
-        ds_load_b128 v[224:227], v6 offset:18240
-        ds_load_b128 v[212:215], v6 offset:17232
-        ds_load_b128 v[228:231], v6 offset:18256
-        ds_load_b128 v[216:219], v6 offset:17248
-        ds_load_b128 v[232:235], v6 offset:18272
-        ds_load_b128 v[220:223], v6 offset:17264
-        ds_load_b128 v[236:239], v6 offset:18288
+        ds_load_b128 v[208:211], v6 offset:17344
+        ds_load_b128 v[224:227], v6 offset:18368
+        ds_load_b128 v[212:215], v6 offset:17360
+        ds_load_b128 v[228:231], v6 offset:18384
+        ds_load_b128 v[216:219], v6 offset:17376
+        ds_load_b128 v[232:235], v6 offset:18400
+        ds_load_b128 v[220:223], v6 offset:17392
+        ds_load_b128 v[236:239], v6 offset:18416
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v189, v21, v157
         v_fma_f32 v7, -v208, v72, v7
@@ -2142,14 +2152,14 @@
         v_fmac_f32 v133, v236, v100
         v_fmac_f32 v133, v237, v101
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:17280
-        ds_load_b128 v[224:227], v6 offset:18304
-        ds_load_b128 v[212:215], v6 offset:17296
-        ds_load_b128 v[228:231], v6 offset:18320
-        ds_load_b128 v[216:219], v6 offset:17312
-        ds_load_b128 v[232:235], v6 offset:18336
-        ds_load_b128 v[220:223], v6 offset:17328
-        ds_load_b128 v[236:239], v6 offset:18352
+        ds_load_b128 v[208:211], v6 offset:17408
+        ds_load_b128 v[224:227], v6 offset:18432
+        ds_load_b128 v[212:215], v6 offset:17424
+        ds_load_b128 v[228:231], v6 offset:18448
+        ds_load_b128 v[216:219], v6 offset:17440
+        ds_load_b128 v[232:235], v6 offset:18464
+        ds_load_b128 v[220:223], v6 offset:17456
+        ds_load_b128 v[236:239], v6 offset:18480
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v190, v22, v158
         v_fma_f32 v7, -v208, v72, v7
@@ -2218,14 +2228,14 @@
         v_fmac_f32 v134, v237, v101
         v_fmac_f32 v134, v238, v102
         // the gram rows this token reads, both of them in one wait, for both values
-        ds_load_b128 v[208:211], v6 offset:17344
-        ds_load_b128 v[224:227], v6 offset:18368
-        ds_load_b128 v[212:215], v6 offset:17360
-        ds_load_b128 v[228:231], v6 offset:18384
-        ds_load_b128 v[216:219], v6 offset:17376
-        ds_load_b128 v[232:235], v6 offset:18400
-        ds_load_b128 v[220:223], v6 offset:17392
-        ds_load_b128 v[236:239], v6 offset:18416
+        ds_load_b128 v[208:211], v6 offset:17472
+        ds_load_b128 v[224:227], v6 offset:18496
+        ds_load_b128 v[212:215], v6 offset:17488
+        ds_load_b128 v[228:231], v6 offset:18512
+        ds_load_b128 v[216:219], v6 offset:17504
+        ds_load_b128 v[232:235], v6 offset:18528
+        ds_load_b128 v[220:223], v6 offset:17520
+        ds_load_b128 v[236:239], v6 offset:18544
         s_wait_dscnt 0x0
         v_fma_f32 v7, -v191, v23, v159
         v_fma_f32 v7, -v208, v72, v7
@@ -2418,10 +2428,10 @@
         s_mov_b32 exec_lo, s40
         // the state, read a second time and written once: decayed over the whole group and
         // carrying every correction the group made, each decayed from where it was made
-        v_mov_b32 v136, 18492
+        v_mov_b32 v136, 18620
         ds_load_b32 v137, v136
         s_wait_dscnt 0x0
-        v_mov_b32 v136, 18432
+        v_mov_b32 v136, 18560
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2430,7 +2440,7 @@
         s_nop 1
         v_mul_f32 v104, v139, v72
         v_mul_f32 v120, v139, v88
-        v_mov_b32 v136, 18436
+        v_mov_b32 v136, 18564
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2439,7 +2449,7 @@
         s_nop 1
         v_mul_f32 v105, v139, v73
         v_mul_f32 v121, v139, v89
-        v_mov_b32 v136, 18440
+        v_mov_b32 v136, 18568
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2448,7 +2458,7 @@
         s_nop 1
         v_mul_f32 v106, v139, v74
         v_mul_f32 v122, v139, v90
-        v_mov_b32 v136, 18444
+        v_mov_b32 v136, 18572
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2457,7 +2467,7 @@
         s_nop 1
         v_mul_f32 v107, v139, v75
         v_mul_f32 v123, v139, v91
-        v_mov_b32 v136, 18448
+        v_mov_b32 v136, 18576
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2466,7 +2476,7 @@
         s_nop 1
         v_mul_f32 v108, v139, v76
         v_mul_f32 v124, v139, v92
-        v_mov_b32 v136, 18452
+        v_mov_b32 v136, 18580
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2475,7 +2485,7 @@
         s_nop 1
         v_mul_f32 v109, v139, v77
         v_mul_f32 v125, v139, v93
-        v_mov_b32 v136, 18456
+        v_mov_b32 v136, 18584
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2484,7 +2494,7 @@
         s_nop 1
         v_mul_f32 v110, v139, v78
         v_mul_f32 v126, v139, v94
-        v_mov_b32 v136, 18460
+        v_mov_b32 v136, 18588
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2493,7 +2503,7 @@
         s_nop 1
         v_mul_f32 v111, v139, v79
         v_mul_f32 v127, v139, v95
-        v_mov_b32 v136, 18464
+        v_mov_b32 v136, 18592
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2502,7 +2512,7 @@
         s_nop 1
         v_mul_f32 v112, v139, v80
         v_mul_f32 v128, v139, v96
-        v_mov_b32 v136, 18468
+        v_mov_b32 v136, 18596
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2511,7 +2521,7 @@
         s_nop 1
         v_mul_f32 v113, v139, v81
         v_mul_f32 v129, v139, v97
-        v_mov_b32 v136, 18472
+        v_mov_b32 v136, 18600
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2520,7 +2530,7 @@
         s_nop 1
         v_mul_f32 v114, v139, v82
         v_mul_f32 v130, v139, v98
-        v_mov_b32 v136, 18476
+        v_mov_b32 v136, 18604
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2529,7 +2539,7 @@
         s_nop 1
         v_mul_f32 v115, v139, v83
         v_mul_f32 v131, v139, v99
-        v_mov_b32 v136, 18480
+        v_mov_b32 v136, 18608
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2538,7 +2548,7 @@
         s_nop 1
         v_mul_f32 v116, v139, v84
         v_mul_f32 v132, v139, v100
-        v_mov_b32 v136, 18484
+        v_mov_b32 v136, 18612
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2547,7 +2557,7 @@
         s_nop 1
         v_mul_f32 v117, v139, v85
         v_mul_f32 v133, v139, v101
-        v_mov_b32 v136, 18488
+        v_mov_b32 v136, 18616
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138
@@ -2556,7 +2566,7 @@
         s_nop 1
         v_mul_f32 v118, v139, v86
         v_mul_f32 v134, v139, v102
-        v_mov_b32 v136, 18492
+        v_mov_b32 v136, 18620
         ds_load_b32 v138, v136
         s_wait_dscnt 0x0
         v_sub_f32 v139, v137, v138

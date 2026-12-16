@@ -374,6 +374,8 @@ struct DrafterKernels {
     rotary: Function,
     add: Function,
     silu: Function,
+    /// The words a draft never proposes written out of a head window ([`dk::dflash_mask_words_f32`]).
+    mask: Function,
     /// A DFlash 2 drafter's two-tap convolution and its selector's top candidates (`None` for a drafter without them).
     conv: Option<Function>,
     top: Option<Function>,
@@ -406,12 +408,20 @@ impl DrafterKernels {
             multiprocessors: card.info().multiprocessors,
             to_half: load_kernel(card, e(encoder_flash::f32_to_f16_rows(t))?, &mut keep)?,
             append: load_kernel(card, e(dk::dflash_append_many_f16(t))?, &mut keep)?,
-            attention: load_kernel(card, e(dk::dflash_paged_attention_f16(t))?, &mut keep)?,
+            attention: load_kernel(
+                card,
+                e(dk::dflash_paged_attention_f16(
+                    t,
+                    dk::dflash_paged_heads_a_block(shape.heads as u32, shape.kv_heads as u32),
+                ))?,
+                &mut keep,
+            )?,
             copy: load_kernel(card, e(dk::copy_f32(t))?, &mut keep)?,
             rms: load_kernel(card, e(rms_norm::rms_norm_f32(t))?, &mut keep)?,
             rotary: load_kernel(card, e(rotary::rotary_f32(t))?, &mut keep)?,
             add: load_kernel(card, e(elementwise::residual_add_f32(t))?, &mut keep)?,
             silu: load_kernel(card, e(elementwise::silu_gate_f32(t))?, &mut keep)?,
+            mask: load_kernel(card, e(dk::dflash_mask_words_f32(t))?, &mut keep)?,
             _modules: keep,
         })
     }
@@ -549,6 +559,9 @@ pub(crate) struct Gemma4Drafter {
     layout: DFlashLayout,
     image: DeviceBuffer,
     kernels: DrafterKernels,
+    /// **The words a draft never proposes** (the shape's, ADR-0016 amendment of 2026-12-16) on the card as `u32`, and
+    /// their count: masked out of every head window before its pick. `None` where the shape names none.
+    never_proposed: Option<(DeviceBuffer, u32)>,
     /// The rotary tables, mapped host memory the card reads in place ([`gemma4_drafter_table_bytes`]).
     cos: super::AngleTable,
     sin: super::AngleTable,
@@ -685,6 +698,19 @@ impl Gemma4Drafter {
         }
         let weights = count.taken();
         let kernels = DrafterKernels::load(card, shape)?;
+        let never_proposed = if shape.never_proposed.is_empty() {
+            None
+        } else {
+            let words: Vec<u8> = shape
+                .never_proposed
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            Some((
+                held::drafter_upload(card, &words)?,
+                shape.never_proposed.len() as u32,
+            ))
+        };
         let table_positions = window + 2 * DRAFT_BLOCK;
         let (cos, sin) = rotary::rotary_table(shape.rope_base, shape.head_dim, table_positions);
         let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -810,6 +836,7 @@ impl Gemma4Drafter {
             layout,
             image: image_buffer,
             kernels,
+            never_proposed,
             cos,
             sin,
             table_positions,
@@ -2655,6 +2682,7 @@ impl Gemma4Drafter {
             )?;
             let c = dk::dflash_paged_attention_launch_config(
                 shape.heads as u32,
+                shape.kv_heads as u32,
                 launch.block as u32,
                 launch.requests as u32,
             );
@@ -3293,6 +3321,22 @@ impl super::super::DenseEngine {
             |from, words| {
                 let picks = view(&head.picks, bases.len() * window_bytes, window_bytes)?;
                 bases.push(from);
+                // the words a draft never proposes, out of this window's rows before its pick
+                if let Some((list, count)) = &drafter.never_proposed {
+                    drafter.kernels.mask.launch(
+                        [read, 1, 1],
+                        [32, 1, 1],
+                        0,
+                        &[
+                            Arg::Ptr(&head.logits),
+                            Arg::Ptr(list),
+                            Arg::U32(*count),
+                            Arg::U32(from),
+                            Arg::U32(words),
+                        ],
+                        Some(stream),
+                    )?;
+                }
                 k.greedy_pick.launch(
                     pick.grid,
                     pick.block,
@@ -3395,6 +3439,7 @@ fn trace_taps(stream: &Stream, x: &DeviceBuffer, ordinal: usize, rows: u32, word
 pub(crate) fn test_drafter(model_dim: usize, vocabulary: u32) -> (DFlashShape, Vec<u8>) {
     use tenta_execution_artifact::DFLASH_Q8_STEP_BYTES;
     let shape = DFlashShape {
+        never_proposed: Vec::new(),
         model_dim,
         hidden_dim: 4_096,
         block_size: DRAFT_BLOCK,
@@ -3803,181 +3848,193 @@ mod tests {
         let card = Driver::load().unwrap().open(0).unwrap();
         let t = target_of(&card).unwrap();
         let mut keep = Vec::new();
-        let kernel = load_kernel(
-            &card,
-            e(dk::dflash_paged_attention_f16(t)).unwrap(),
-            &mut keep,
-        )
-        .unwrap();
-        let (heads, kv_heads, head, block) = (64usize, 8usize, 128usize, DRAFT_BLOCK);
-        let kv = kv_heads * head;
-        let positions = 2_200 + 2 * block;
-        let blocks = positions.div_ceil(block);
-        let table: Vec<u32> = (0..blocks as u32).collect();
-        let to_half = |v: &[f32]| -> Vec<u8> {
-            v.iter()
-                .flat_map(|x| {
-                    // a NaN is the half NaN (the helper rounds finite values only)
-                    let bits = if x.is_nan() {
-                        0x7E00
-                    } else {
-                        f32_to_half_bits(*x)
-                    };
-                    bits.to_le_bytes()
-                })
-                .collect()
-        };
-        let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let upload = |bytes: &[u8]| {
-            let buffer = card.alloc(bytes.len().max(16)).unwrap();
-            buffer.write(bytes).unwrap();
-            buffer
-        };
-        let table_buffer = upload(
-            &table
-                .iter()
-                .flat_map(|e| e.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-        let keys: Vec<f32> = (0..blocks * block * kv)
-            .map(|i| half(value(1, i)))
-            .collect();
-        let values: Vec<f32> = (0..blocks * block * kv)
-            .map(|i| half(value(2, i)))
-            .collect();
-        // a logical row's query, whatever row of its block it is
-        let query_of = |logical: usize| -> Vec<f32> {
-            (0..heads * head)
-                .map(|i| value(3, logical * heads * head + i) * 2.0)
-                .collect()
-        };
-        let out_buffer = card.alloc(block * heads * head * 4).unwrap();
-        let scale = 1.0 / (head as f32).sqrt();
-        // the block at `position`, keys and values as given, causal or not: every row's output
-        let run = |position: usize, keys: &[f32], values: &[f32], causal: bool| -> Vec<f32> {
-            let (k_buffer, v_buffer) = (upload(&to_half(keys)), upload(&to_half(values)));
-            let query: Vec<f32> = (0..block)
-                .flat_map(|row| query_of(position + row))
-                .collect();
-            let query_buffer = upload(&words(&query));
-            let records = upload(
-                &[0_u32, position as u32, 0, 0]
+        // z-lab's Gemma 4 31B drafter (eight heads a block) and its 12B drafter (four heads a block, two row groups)
+        for (heads, kv_heads) in [(64usize, 8usize), (32, 8)] {
+            let (head, block) = (128usize, DRAFT_BLOCK);
+            let kernel = load_kernel(
+                &card,
+                e(dk::dflash_paged_attention_f16(
+                    t,
+                    dk::dflash_paged_heads_a_block(heads as u32, kv_heads as u32),
+                ))
+                .unwrap(),
+                &mut keep,
+            )
+            .unwrap();
+            let kv = kv_heads * head;
+            let positions = 2_200 + 2 * block;
+            let blocks = positions.div_ceil(block);
+            let table: Vec<u32> = (0..blocks as u32).collect();
+            let to_half = |v: &[f32]| -> Vec<u8> {
+                v.iter()
+                    .flat_map(|x| {
+                        // a NaN is the half NaN (the helper rounds finite values only)
+                        let bits = if x.is_nan() {
+                            0x7E00
+                        } else {
+                            f32_to_half_bits(*x)
+                        };
+                        bits.to_le_bytes()
+                    })
+                    .collect()
+            };
+            let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let upload = |bytes: &[u8]| {
+                let buffer = card.alloc(bytes.len().max(16)).unwrap();
+                buffer.write(bytes).unwrap();
+                buffer
+            };
+            let table_buffer = upload(
+                &table
                     .iter()
-                    .flat_map(|w| w.to_le_bytes())
+                    .flat_map(|e| e.to_le_bytes())
                     .collect::<Vec<u8>>(),
             );
-            let c = dk::dflash_paged_attention_launch_config(heads as u32, block as u32, 1);
-            kernel
-                .launch(
-                    c.grid,
-                    c.block,
-                    0,
-                    &[
-                        Arg::Ptr(&query_buffer),
-                        Arg::Ptr(&k_buffer),
-                        Arg::Ptr(&v_buffer),
-                        Arg::Ptr(&out_buffer),
-                        Arg::Ptr(&table_buffer),
-                        Arg::Ptr(&records),
-                        Arg::U32(heads as u32),
-                        Arg::U32(kv_heads as u32),
-                        Arg::U32(block as u32),
-                        Arg::U32(u32::from(causal)),
-                        Arg::U32(2_047),
-                        Arg::U32(scale.to_bits()),
-                    ],
-                    None,
-                )
-                .unwrap();
-            card.synchronize().unwrap();
-            let mut bytes = vec![0_u8; block * heads * head * 4];
-            out_buffer
-                .view(0, bytes.len())
-                .unwrap()
-                .read(&mut bytes)
-                .unwrap();
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| f32::from_le_bytes(*w))
-                .collect()
-        };
-        let span = heads * head;
-        let row_bits = |out: &[f32], row: usize| -> Vec<u32> {
-            out[row * span..(row + 1) * span]
-                .iter()
-                .map(|v| v.to_bits())
-                .collect()
-        };
-        // 1. logical row 2,048 alone and behind one to three rows of its block
-        let alone = row_bits(&run(2_048, &keys, &values, true), 0);
-        for behind in 1..=3 {
-            let grouped = row_bits(&run(2_048 - behind, &keys, &values, true), behind);
-            assert_eq!(
-                alone, grouped,
-                "row 2,048 behind {behind} rows of its block is not its bits alone"
-            );
-        }
-        assert!(alone.iter().all(|b| f32::from_bits(*b).is_finite()));
-        // 2. a NaN key and value at the block's sixth position
-        let position = 1_000;
-        let poisoned = |at: usize, value_too: bool| -> (Vec<f32>, Vec<f32>) {
-            let (mut k, mut v) = (keys.clone(), values.clone());
-            for c in 0..kv {
-                k[at * kv + c] = f32::NAN;
-                if value_too {
-                    v[at * kv + c] = f32::NAN;
+            let keys: Vec<f32> = (0..blocks * block * kv)
+                .map(|i| half(value(1, i)))
+                .collect();
+            let values: Vec<f32> = (0..blocks * block * kv)
+                .map(|i| half(value(2, i)))
+                .collect();
+            // a logical row's query, whatever row of its block it is
+            let query_of = |logical: usize| -> Vec<f32> {
+                (0..heads * head)
+                    .map(|i| value(3, logical * heads * head + i) * 2.0)
+                    .collect()
+            };
+            let out_buffer = card.alloc(block * heads * head * 4).unwrap();
+            let scale = 1.0 / (head as f32).sqrt();
+            // the block at `position`, keys and values as given, causal or not: every row's output
+            let run = |position: usize, keys: &[f32], values: &[f32], causal: bool| -> Vec<f32> {
+                let (k_buffer, v_buffer) = (upload(&to_half(keys)), upload(&to_half(values)));
+                let query: Vec<f32> = (0..block)
+                    .flat_map(|row| query_of(position + row))
+                    .collect();
+                let query_buffer = upload(&words(&query));
+                let records = upload(
+                    &[0_u32, position as u32, 0, 0]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                );
+                let c = dk::dflash_paged_attention_launch_config(
+                    heads as u32,
+                    kv_heads as u32,
+                    block as u32,
+                    1,
+                );
+                kernel
+                    .launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&query_buffer),
+                            Arg::Ptr(&k_buffer),
+                            Arg::Ptr(&v_buffer),
+                            Arg::Ptr(&out_buffer),
+                            Arg::Ptr(&table_buffer),
+                            Arg::Ptr(&records),
+                            Arg::U32(heads as u32),
+                            Arg::U32(kv_heads as u32),
+                            Arg::U32(block as u32),
+                            Arg::U32(u32::from(causal)),
+                            Arg::U32(2_047),
+                            Arg::U32(scale.to_bits()),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                card.synchronize().unwrap();
+                let mut bytes = vec![0_u8; block * heads * head * 4];
+                out_buffer
+                    .view(0, bytes.len())
+                    .unwrap()
+                    .read(&mut bytes)
+                    .unwrap();
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| f32::from_le_bytes(*w))
+                    .collect()
+            };
+            let span = heads * head;
+            let row_bits = |out: &[f32], row: usize| -> Vec<u32> {
+                out[row * span..(row + 1) * span]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            };
+            // 1. logical row 2,048 alone and behind one to three rows of its block
+            let alone = row_bits(&run(2_048, &keys, &values, true), 0);
+            for behind in 1..=3 {
+                let grouped = row_bits(&run(2_048 - behind, &keys, &values, true), behind);
+                assert_eq!(
+                    alone, grouped,
+                    "row 2,048 behind {behind} rows of its block is not its bits alone"
+                );
+            }
+            assert!(alone.iter().all(|b| f32::from_bits(*b).is_finite()));
+            // 2. a NaN key and value at the block's sixth position
+            let position = 1_000;
+            let poisoned = |at: usize, value_too: bool| -> (Vec<f32>, Vec<f32>) {
+                let (mut k, mut v) = (keys.clone(), values.clone());
+                for c in 0..kv {
+                    k[at * kv + c] = f32::NAN;
+                    if value_too {
+                        v[at * kv + c] = f32::NAN;
+                    }
+                }
+                (k, v)
+            };
+            let (k_nan, v_nan) = poisoned(position + 5, true);
+            let clean = run(position, &keys, &values, true);
+            let dirty = run(position, &k_nan, &v_nan, true);
+            for row in 0..block {
+                if row < 5 {
+                    assert_eq!(
+                        row_bits(&clean, row),
+                        row_bits(&dirty, row),
+                        "row {row} sees the NaN of a future position"
+                    );
+                } else {
+                    assert!(
+                        dirty[row * span..(row + 1) * span]
+                            .iter()
+                            .all(|v| v.is_nan()),
+                        "row {row} sees a NaN key and answers a number"
+                    );
                 }
             }
-            (k, v)
-        };
-        let (k_nan, v_nan) = poisoned(position + 5, true);
-        let clean = run(position, &keys, &values, true);
-        let dirty = run(position, &k_nan, &v_nan, true);
-        for row in 0..block {
-            if row < 5 {
-                assert_eq!(
-                    row_bits(&clean, row),
-                    row_bits(&dirty, row),
-                    "row {row} sees the NaN of a future position"
-                );
-            } else {
-                assert!(
-                    dirty[row * span..(row + 1) * span]
-                        .iter()
-                        .all(|v| v.is_nan()),
-                    "row {row} sees a NaN key and answers a number"
-                );
+            let full = run(position, &k_nan, &v_nan, false);
+            assert!(
+                full.iter().all(|v| v.is_nan()),
+                "the full layer sees the NaN and answers a number"
+            );
+            // 3. a NaN key at context position 60, the block at 2,100: rows 0 to 7 reach it, 8 to 15 do not
+            let position = 2_100;
+            let (k_nan, _) = poisoned(60, false);
+            let clean = run(position, &keys, &values, true);
+            let dirty = run(position, &k_nan, &values, true);
+            for row in 0..block {
+                if position + row <= 60 + 2_047 {
+                    assert!(
+                        dirty[row * span..(row + 1) * span]
+                            .iter()
+                            .all(|v| v.is_nan()),
+                        "row {row} sees a NaN score and answers a number"
+                    );
+                } else {
+                    assert_eq!(
+                        row_bits(&clean, row),
+                        row_bits(&dirty, row),
+                        "row {row} past the NaN's radius changed"
+                    );
+                }
             }
+            println!("radius edge, future NaN and radius NaN: every row its own");
         }
-        let full = run(position, &k_nan, &v_nan, false);
-        assert!(
-            full.iter().all(|v| v.is_nan()),
-            "the full layer sees the NaN and answers a number"
-        );
-        // 3. a NaN key at context position 60, the block at 2,100: rows 0 to 7 reach it, 8 to 15 do not
-        let position = 2_100;
-        let (k_nan, _) = poisoned(60, false);
-        let clean = run(position, &keys, &values, true);
-        let dirty = run(position, &k_nan, &values, true);
-        for row in 0..block {
-            if position + row <= 60 + 2_047 {
-                assert!(
-                    dirty[row * span..(row + 1) * span]
-                        .iter()
-                        .all(|v| v.is_nan()),
-                    "row {row} sees a NaN score and answers a number"
-                );
-            } else {
-                assert_eq!(
-                    row_bits(&clean, row),
-                    row_bits(&dirty, row),
-                    "row {row} past the NaN's radius changed"
-                );
-            }
-        }
-        println!("radius edge, future NaN and radius NaN: every row its own");
     }
 
     /// **A sliding row read through a ring row sees its radius and nothing behind it** (`dflash_paged_attention_f16` over
@@ -3999,13 +4056,17 @@ mod tests {
         let card = Driver::load().unwrap().open(0).unwrap();
         let t = target_of(&card).unwrap();
         let mut keep = Vec::new();
+        let (heads, kv_heads, head, block) = (64usize, 8usize, 128usize, DRAFT_BLOCK);
         let kernel = load_kernel(
             &card,
-            e(dk::dflash_paged_attention_f16(t)).unwrap(),
+            e(dk::dflash_paged_attention_f16(
+                t,
+                dk::dflash_paged_heads_a_block(heads as u32, kv_heads as u32),
+            ))
+            .unwrap(),
             &mut keep,
         )
         .unwrap();
-        let (heads, kv_heads, head, block) = (64usize, 8usize, 128usize, DRAFT_BLOCK);
         let kv = kv_heads * head;
         let position = 5_000_usize;
         // the ring's row over every block a draft at `position` reaches
@@ -4066,7 +4127,12 @@ mod tests {
                 .collect::<Vec<u8>>(),
         );
         let scale = 1.0 / (head as f32).sqrt();
-        let c = dk::dflash_paged_attention_launch_config(heads as u32, block as u32, 1);
+        let c = dk::dflash_paged_attention_launch_config(
+            heads as u32,
+            kv_heads as u32,
+            block as u32,
+            1,
+        );
         kernel
             .launch(
                 c.grid,
@@ -4152,188 +4218,199 @@ mod tests {
         let card = Driver::load().unwrap().open(0).unwrap();
         let t = target_of(&card).unwrap();
         let mut keep = Vec::new();
-        let kernel = load_kernel(
-            &card,
-            e(dk::dflash_paged_attention_f16(t)).unwrap(),
-            &mut keep,
-        )
-        .unwrap();
-        let (heads, kv_heads, head, block) = (64usize, 8usize, 128usize, DRAFT_BLOCK);
-        let kv = kv_heads * head;
-        // (block position, context base) a seat: one short, one past the window, one started past zero
-        let seats = [(37usize, 0usize), (2_100, 0), (900, 600)];
-        let row_blocks: Vec<usize> = seats
-            .iter()
-            .map(|(position, _)| (position + 2 * block).div_ceil(block))
-            .collect();
-        let blocks: usize = row_blocks.iter().sum();
-        // a scattered pool: seat s's entry j is the block `order[...]`, a fixed permutation of the pool
-        let order: Vec<u32> = {
-            let mut order: Vec<u32> = (0..blocks as u32).collect();
-            for i in (1..order.len()).rev() {
-                let j = (value(7, i).abs() * (i + 1) as f32) as usize % (i + 1);
-                order.swap(i, j);
-            }
-            order
-        };
-        let mut table = Vec::new();
-        let mut row_at = Vec::new();
-        for rows in &row_blocks {
-            row_at.push(table.len());
-            table.extend_from_slice(&order[table.len()..table.len() + rows]);
-        }
-        let positions = blocks * block;
-        let keys: Vec<f32> = (0..positions * kv).map(|i| half(value(1, i))).collect();
-        let values: Vec<f32> = (0..positions * kv).map(|i| half(value(2, i))).collect();
-        let to_half = |v: &[f32]| -> Vec<u8> {
-            v.iter()
-                .flat_map(|x| f32_to_half_bits(*x).to_le_bytes())
-                .collect()
-        };
-        let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let upload = |bytes: &[u8]| {
-            let buffer = card.alloc(bytes.len().max(16)).unwrap();
-            buffer.write(bytes).unwrap();
-            buffer
-        };
-        let (k_buffer, v_buffer) = (upload(&to_half(&keys)), upload(&to_half(&values)));
-        let table_buffer = upload(
-            &table
+        // z-lab's Gemma 4 31B drafter (eight heads a block) and its 12B drafter (four heads a block, two row groups)
+        for (heads, kv_heads) in [(64usize, 8usize), (32, 8)] {
+            let (head, block) = (128usize, DRAFT_BLOCK);
+            let kernel = load_kernel(
+                &card,
+                e(dk::dflash_paged_attention_f16(
+                    t,
+                    dk::dflash_paged_heads_a_block(heads as u32, kv_heads as u32),
+                ))
+                .unwrap(),
+                &mut keep,
+            )
+            .unwrap();
+            let kv = kv_heads * head;
+            // (block position, context base) a seat: one short, one past the window, one started past zero
+            let seats = [(37usize, 0usize), (2_100, 0), (900, 600)];
+            let row_blocks: Vec<usize> = seats
                 .iter()
-                .flat_map(|e| e.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-        let rows = seats.len() * block;
-        let query: Vec<f32> = (0..rows * heads * head)
-            .map(|i| value(3, i) * 2.0)
-            .collect();
-        let query_buffer = upload(&words(&query));
-        let out_buffer = card.alloc(rows * heads * head * 4).unwrap();
-        let scale = 1.0 / (head as f32).sqrt();
-        let physical = |seat: usize, p: usize| -> usize {
-            table[row_at[seat] + p / block] as usize * block + p % block
-        };
-        let run = |chosen: &[usize], causal: bool| -> Vec<f32> {
-            let mut records = Vec::new();
-            let mut q = Vec::new();
-            for &seat in chosen {
-                let (position, base) = seats[seat];
-                for word in [row_at[seat] as u32, position as u32, base as u32, 0] {
-                    records.extend_from_slice(&word.to_le_bytes());
+                .map(|(position, _)| (position + 2 * block).div_ceil(block))
+                .collect();
+            let blocks: usize = row_blocks.iter().sum();
+            // a scattered pool: seat s's entry j is the block `order[...]`, a fixed permutation of the pool
+            let order: Vec<u32> = {
+                let mut order: Vec<u32> = (0..blocks as u32).collect();
+                for i in (1..order.len()).rev() {
+                    let j = (value(7, i).abs() * (i + 1) as f32) as usize % (i + 1);
+                    order.swap(i, j);
                 }
-                q.extend_from_slice(
-                    &query[seat * block * heads * head..(seat + 1) * block * heads * head],
-                );
+                order
+            };
+            let mut table = Vec::new();
+            let mut row_at = Vec::new();
+            for rows in &row_blocks {
+                row_at.push(table.len());
+                table.extend_from_slice(&order[table.len()..table.len() + rows]);
             }
-            let records = upload(&records);
-            query_buffer
-                .view(0, q.len() * 4)
-                .unwrap()
-                .write(&words(&q))
-                .unwrap();
-            let c = dk::dflash_paged_attention_launch_config(
-                heads as u32,
-                block as u32,
-                chosen.len() as u32,
+            let positions = blocks * block;
+            let keys: Vec<f32> = (0..positions * kv).map(|i| half(value(1, i))).collect();
+            let values: Vec<f32> = (0..positions * kv).map(|i| half(value(2, i))).collect();
+            let to_half = |v: &[f32]| -> Vec<u8> {
+                v.iter()
+                    .flat_map(|x| f32_to_half_bits(*x).to_le_bytes())
+                    .collect()
+            };
+            let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let upload = |bytes: &[u8]| {
+                let buffer = card.alloc(bytes.len().max(16)).unwrap();
+                buffer.write(bytes).unwrap();
+                buffer
+            };
+            let (k_buffer, v_buffer) = (upload(&to_half(&keys)), upload(&to_half(&values)));
+            let table_buffer = upload(
+                &table
+                    .iter()
+                    .flat_map(|e| e.to_le_bytes())
+                    .collect::<Vec<u8>>(),
             );
-            kernel
-                .launch(
-                    c.grid,
-                    c.block,
-                    0,
-                    &[
-                        Arg::Ptr(&query_buffer),
-                        Arg::Ptr(&k_buffer),
-                        Arg::Ptr(&v_buffer),
-                        Arg::Ptr(&out_buffer),
-                        Arg::Ptr(&table_buffer),
-                        Arg::Ptr(&records),
-                        Arg::U32(heads as u32),
-                        Arg::U32(kv_heads as u32),
-                        Arg::U32(block as u32),
-                        Arg::U32(u32::from(causal)),
-                        Arg::U32(2_047),
-                        Arg::U32(scale.to_bits()),
-                    ],
-                    None,
-                )
-                .unwrap();
-            card.synchronize().unwrap();
-            let mut bytes = vec![0_u8; chosen.len() * block * heads * head * 4];
-            out_buffer
-                .view(0, bytes.len())
-                .unwrap()
-                .read(&mut bytes)
-                .unwrap();
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| f32::from_le_bytes(*w))
-                .collect()
-        };
-        for causal in [true, false] {
-            let together = run(&[0, 1, 2], causal);
-            let mut checked = 0;
-            for seat in 0..seats.len() {
-                let (position, base) = seats[seat];
-                let alone = run(&[seat], causal);
-                let span = block * heads * head;
-                assert!(
-                    alone
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .eq(together[seat * span..(seat + 1) * span]
-                            .iter()
-                            .map(|v| v.to_bits())),
-                    "seat {seat} (causal {causal}): its rows alone are not its rows beside the others"
+            let rows = seats.len() * block;
+            let query: Vec<f32> = (0..rows * heads * head)
+                .map(|i| value(3, i) * 2.0)
+                .collect();
+            let query_buffer = upload(&words(&query));
+            let out_buffer = card.alloc(rows * heads * head * 4).unwrap();
+            let scale = 1.0 / (head as f32).sqrt();
+            let physical = |seat: usize, p: usize| -> usize {
+                table[row_at[seat] + p / block] as usize * block + p % block
+            };
+            let run = |chosen: &[usize], causal: bool| -> Vec<f32> {
+                let mut records = Vec::new();
+                let mut q = Vec::new();
+                for &seat in chosen {
+                    let (position, base) = seats[seat];
+                    for word in [row_at[seat] as u32, position as u32, base as u32, 0] {
+                        records.extend_from_slice(&word.to_le_bytes());
+                    }
+                    q.extend_from_slice(
+                        &query[seat * block * heads * head..(seat + 1) * block * heads * head],
+                    );
+                }
+                let records = upload(&records);
+                query_buffer
+                    .view(0, q.len() * 4)
+                    .unwrap()
+                    .write(&words(&q))
+                    .unwrap();
+                let c = dk::dflash_paged_attention_launch_config(
+                    heads as u32,
+                    kv_heads as u32,
+                    block as u32,
+                    chosen.len() as u32,
                 );
-                for row in 0..block {
-                    let q_at = position + row;
-                    let (low, high) = if causal {
-                        (base.max(q_at.saturating_sub(2_047)), q_at)
-                    } else {
-                        (base, position + block - 1)
-                    };
-                    for h in 0..heads {
-                        let kv_head = h / (heads / kv_heads);
-                        let q = &query[((seat * block + row) * heads + h) * head..][..head];
-                        let scores: Vec<f64> = (low..=high)
-                            .map(|p| {
-                                let k = &keys[physical(seat, p) * kv + kv_head * head..][..head];
-                                q.iter()
-                                    .zip(k)
-                                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                                    .sum::<f64>()
-                                    * f64::from(scale)
-                            })
-                            .collect();
-                        let most = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                        let weights: Vec<f64> = scores.iter().map(|s| (s - most).exp()).collect();
-                        let total: f64 = weights.iter().sum();
-                        for c in 0..head {
-                            let expected: f64 = (low..=high)
-                                .zip(&weights)
-                                .map(|(p, w)| {
-                                    w * f64::from(
-                                        values[physical(seat, p) * kv + kv_head * head + c],
-                                    )
+                kernel
+                    .launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&query_buffer),
+                            Arg::Ptr(&k_buffer),
+                            Arg::Ptr(&v_buffer),
+                            Arg::Ptr(&out_buffer),
+                            Arg::Ptr(&table_buffer),
+                            Arg::Ptr(&records),
+                            Arg::U32(heads as u32),
+                            Arg::U32(kv_heads as u32),
+                            Arg::U32(block as u32),
+                            Arg::U32(u32::from(causal)),
+                            Arg::U32(2_047),
+                            Arg::U32(scale.to_bits()),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                card.synchronize().unwrap();
+                let mut bytes = vec![0_u8; chosen.len() * block * heads * head * 4];
+                out_buffer
+                    .view(0, bytes.len())
+                    .unwrap()
+                    .read(&mut bytes)
+                    .unwrap();
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| f32::from_le_bytes(*w))
+                    .collect()
+            };
+            for causal in [true, false] {
+                let together = run(&[0, 1, 2], causal);
+                let mut checked = 0;
+                for seat in 0..seats.len() {
+                    let (position, base) = seats[seat];
+                    let alone = run(&[seat], causal);
+                    let span = block * heads * head;
+                    assert!(
+                        alone
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .eq(together[seat * span..(seat + 1) * span]
+                                .iter()
+                                .map(|v| v.to_bits())),
+                        "seat {seat} (causal {causal}): its rows alone are not its rows beside the others"
+                    );
+                    for row in 0..block {
+                        let q_at = position + row;
+                        let (low, high) = if causal {
+                            (base.max(q_at.saturating_sub(2_047)), q_at)
+                        } else {
+                            (base, position + block - 1)
+                        };
+                        for h in 0..heads {
+                            let kv_head = h / (heads / kv_heads);
+                            let q = &query[((seat * block + row) * heads + h) * head..][..head];
+                            let scores: Vec<f64> = (low..=high)
+                                .map(|p| {
+                                    let k =
+                                        &keys[physical(seat, p) * kv + kv_head * head..][..head];
+                                    q.iter()
+                                        .zip(k)
+                                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                                        .sum::<f64>()
+                                        * f64::from(scale)
                                 })
-                                .sum::<f64>()
-                                / total;
-                            let got = alone[(row * heads + h) * head + c];
-                            assert!(
-                                (f64::from(got) - expected).abs() <= 2e-5 + 1e-4 * expected.abs(),
-                                "seat {seat} row {row} head {h} column {c} (causal {causal}): {got} against {expected}"
-                            );
-                            checked += 1;
+                                .collect();
+                            let most = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let weights: Vec<f64> =
+                                scores.iter().map(|s| (s - most).exp()).collect();
+                            let total: f64 = weights.iter().sum();
+                            for c in 0..head {
+                                let expected: f64 = (low..=high)
+                                    .zip(&weights)
+                                    .map(|(p, w)| {
+                                        w * f64::from(
+                                            values[physical(seat, p) * kv + kv_head * head + c],
+                                        )
+                                    })
+                                    .sum::<f64>()
+                                    / total;
+                                let got = alone[(row * heads + h) * head + c];
+                                assert!(
+                                    (f64::from(got) - expected).abs()
+                                        <= 2e-5 + 1e-4 * expected.abs(),
+                                    "seat {seat} row {row} head {h} column {c} (causal {causal}): {got} against {expected}"
+                                );
+                                checked += 1;
+                            }
                         }
                     }
                 }
+                println!(
+                    "causal {causal}: {checked} outputs within the bound, every seat's rows alone as together"
+                );
             }
-            println!(
-                "causal {causal}: {checked} outputs within the bound, every seat's rows alone as together"
-            );
         }
     }
 }

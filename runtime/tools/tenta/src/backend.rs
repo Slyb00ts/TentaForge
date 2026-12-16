@@ -2567,6 +2567,18 @@ pub(crate) fn dflash_verify_rows(
 /// vLLM shards a drafter, on a tensor group (`evidence/TF-P02-104/nvidia-gemma4-pair-drafter-split-sm86-20261210.md`); a
 /// span by layers or a member attaches none, so such a composition is offered none and plans no room for it. The `Stream` engine hosts
 /// Qwen4 35B-A3B's DFlash 2 drafter (TF-P02-140, ADR-0016 amendment of 2026-12-09); a Stream model is whole on one card.
+/// **Whether `backend`'s DFlash drafter head masks the words its shape names as never proposed** (ADR-0016 amendment of
+/// 2026-12-16; drafter profile version 4): NVIDIA's Gemma 4 drafter writes them out of every head window before its
+/// pick. The host names the words only where this answers yes; AMD and the Apple GPU adopt the same word with their
+/// Gemma 4 12B drafters.
+pub(crate) const fn drafter_masks_never_proposed(backend: Backend) -> bool {
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => true,
+        _ => false,
+    }
+}
+
 const fn nvidia_hosts_gemma4_drafter(backend: Backend, hosted: bool) -> bool {
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -4262,8 +4274,11 @@ pub(crate) fn serving_drafters(
         // drafter inside Gemma's program of the dense engine; **so does Qwen4 35B-A3B**, its DFlash 2 drafter a child of the
         // `Stream` program (ADR-0016 amendment of 2026-12-09); the catalogue matches each to its own classes alone, and the
         // serving default stays last, where its stock twin is found
+        // **Gemma 4 12B drafts with its own z-lab drafter on NVIDIA alone** (ADR-0016 amendment of 2026-12-16), on one
+        // card and on a pair of sequence slices
         &[
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+            tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
             tenta_serving::dflash::SERVING_QWEN4_DFLASH,
             SERVING_DEFAULT,
         ]
@@ -7122,6 +7137,7 @@ pub(crate) mod drafter_sizing_tests {
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     fn pinned_27b_drafter() -> tenta_serving::dflash::DFlashShape {
         tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -7176,6 +7192,7 @@ pub(crate) mod drafter_sizing_tests {
     /// RadixArk's Qwen4 35B-A3B DFlash 2 drafter's shape (every layer sliding, its convolutions and its selector).
     fn qwen4_dflash2() -> tenta_serving::dflash::DFlashShape {
         tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 2048,
             hidden_dim: 6144,
             block_size: 8,
@@ -7352,6 +7369,7 @@ pub(crate) mod drafter_sizing_tests {
     #[test]
     fn the_qwen4_drafter_is_priced_from_the_shared_tables() {
         let shape = tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 2048,
             hidden_dim: 6144,
             block_size: 8,
@@ -7515,6 +7533,7 @@ pub(crate) mod drafter_sizing_tests {
     #[test]
     fn the_window_moves_only_the_nvidia_drafters_charge() {
         let shape = tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -7598,6 +7617,7 @@ pub(crate) mod drafter_sizing_tests {
     #[test]
     fn an_nvidia_pair_charges_every_rank_its_share_of_the_gemma4_drafter() {
         let shape = tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5376,
             hidden_dim: 10_752,
             block_size: 16,
@@ -7643,6 +7663,7 @@ pub(crate) mod drafter_sizing_tests {
     #[test]
     fn the_nvidia_group_charges_every_rank_its_share_of_the_drafter() {
         let shape = tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -8007,6 +8028,7 @@ pub(crate) mod drafter_sizing_tests {
     fn amd_charges_the_ring_pool_and_the_27b_pair_derives_the_ceiling() {
         use tenta_serving::slots::{SlotStop, fit_slots};
         let shape = tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -9457,6 +9479,17 @@ mod pass_rules_tests {
             !serving_drafters(Backend::Nvidia, &[], DrafterPlace::Elsewhere)
                 .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
         );
+        // the 12B's drafter is NVIDIA's alone (ADR-0016 amendment of 2026-12-16)
+        assert!(
+            serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)
+                .contains(&tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH)
+        );
+        for hosted in [DrafterPlace::TensorGroup, DrafterPlace::OneCard] {
+            assert!(
+                !serving_drafters(Backend::Amd, &[], hosted)
+                    .contains(&tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH)
+            );
+        }
         // the `Stream` engine's Qwen4 drafter is listed on one card alone too (TF-P02-140)
         assert!(
             serving_drafters(Backend::Nvidia, &[], DrafterPlace::OneCard)

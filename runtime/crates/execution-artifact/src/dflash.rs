@@ -26,6 +26,12 @@
 //! drafter, ADR-0016 amendment of 2026-12-09: five causal sliding layers, convolutions and a
 //! selector) lays its image out as version 2 does and encodes as metadata `TFDFSH04` under profile
 //! version 3: version 2's fields, then one word a layer as `TFDFSH03` writes them.
+//!
+//! **A shape that names the words a draft never proposes** (ADR-0016 amendment of 2026-12-16: the target file's control
+//! tokens other than its end-of-generation tokens, which the host reads from the file's own token types) lays its image
+//! out as version 1 does and encodes as metadata `TFDFSH05` under profile version 4: `TFDFSH03`'s fields, then the
+//! words' count and the words, ascending. Only a drafter without a selector whose layers name their windows (z-lab's
+//! Gemma 4 drafters) carries one.
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::{ContentHash, SchemaId};
@@ -71,6 +77,12 @@ pub struct DFlashShape {
     /// `None` a layer with no mask over the seat's whole context. Empty where every layer attends
     /// without a mask within [`Self::radius`] on either side, as every earlier drafter does.
     pub windows: Vec<Option<usize>>,
+    /// **The words a draft never proposes**, ascending (ADR-0016 amendment of 2026-12-16): the target file's control
+    /// tokens other than its end-of-generation tokens, masked out of the drafter head's pick. A proposal is only ever
+    /// checked by the target, so the mask moves no answer, only what a draft offers: z-lab's Gemma 4 12B drafter's tied
+    /// head picked the 12B QAT file's `<image|>` row (norm 5.5 against 1 for a word) for nearly every row. Empty where the
+    /// host names none.
+    pub never_proposed: Vec<u32>,
 }
 
 /// **A DFlash 2 candidate selector's shape**: each proposal row's `top_k` largest logits are
@@ -242,6 +254,14 @@ impl DFlashLayout {
             && (shape.windows.is_empty()
                 || (shape.windows.len() == shape.layers
                     && (shape.selector.is_some() || shape.conv_group == 0)))
+            // the words a draft never proposes: only beside a plain drafter's own windows (`TFDFSH05`), ascending,
+            // each a word of the vocabulary
+            && (shape.never_proposed.is_empty()
+                || (shape.selector.is_none()
+                    && shape.has_layer_windows()
+                    && shape.never_proposed.len() <= MAX_NEVER_PROPOSED
+                    && shape.never_proposed.is_sorted_by(|a, b| a < b)
+                    && shape.never_proposed.last().is_some_and(|word| *word < shape.vocabulary)))
             && [d, shape.hidden_dim, shape.query_width()]
                 .iter()
                 .all(|columns| columns % DFLASH_Q8_STEP_COLUMNS == 0)
@@ -453,6 +473,14 @@ pub const DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION: u32 = 3;
 /// The metadata of a selector shape whose layers attend under their own windows: version 2's fields (version 1's, then
 /// the selector's rank and top k), then one word a layer as [`WINDOWED_SHAPE_MAGIC`] writes them.
 const WINDOWED_SELECTOR_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH04";
+/// The profile version of a drafter whose shape names the words a draft never proposes (ADR-0016 amendment of
+/// 2026-12-16): version 1's layout rule, its shape `TFDFSH05`.
+pub const DFLASH_UNPROPOSED_PROFILE_VERSION: u32 = 4;
+/// The metadata of a windowed shape without a selector that names the words a draft never proposes: `TFDFSH03`'s
+/// fields, then a `u32` count and the words as `u32`, ascending.
+const UNPROPOSED_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH05";
+/// The most words a shape may name as never proposed.
+pub const MAX_NEVER_PROPOSED: usize = 4096;
 /// The most target layers a shape may name.
 const MAX_TARGET_LAYERS: usize = 64;
 
@@ -483,10 +511,11 @@ pub fn dflash_profile() -> ExecutionArtifactResult<ProfileDescriptor> {
 }
 
 /// **The profile version a drafter of `shape` loads under**: 1 without a selector, 2 with one, 3 with one and its
-/// layers' own windows.
+/// layers' own windows, 4 without one where it names the words a draft never proposes.
 #[must_use]
 pub fn dflash_profile_version_of(shape: &DFlashShape) -> u32 {
     match (shape.selector.is_some(), shape.has_layer_windows()) {
+        (false, _) if !shape.never_proposed.is_empty() => DFLASH_UNPROPOSED_PROFILE_VERSION,
         (false, _) => DFLASH_PROFILE_VERSION,
         (true, false) => DFLASH_SELECTOR_PROFILE_VERSION,
         (true, true) => DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION,
@@ -503,6 +532,18 @@ pub fn dflash_profile_of(shape: &DFlashShape) -> ExecutionArtifactResult<Profile
 pub fn dflash_profile_version(version: u32) -> ExecutionArtifactResult<ProfileDescriptor> {
     if version == DFLASH_PROFILE_VERSION {
         return dflash_profile();
+    }
+    if version == DFLASH_UNPROPOSED_PROFILE_VERSION {
+        return Ok(ProfileDescriptor {
+            name: DFLASH_PROFILE_NAME.to_owned(),
+            version: DFLASH_UNPROPOSED_PROFILE_VERSION,
+            body_hash: content_hash(
+                "tentaforge-dflash-profile",
+                4,
+                b"amd-dflash-drafter/4: amd-dflash-drafter/1's layout; shape TFDFSH05: TFDFSH03's fields, then a u32 count and the u32 words a draft never proposes, ascending",
+            )?,
+            schema_ref: content_hash("tentaforge-profile-schema", 1, DFLASH_PROFILE_NAME.as_bytes())?,
+        });
     }
     if version == DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION {
         return Ok(ProfileDescriptor {
@@ -540,6 +581,7 @@ pub fn is_dflash_profile(name: &str, version: u32) -> bool {
             DFLASH_PROFILE_VERSION
                 | DFLASH_SELECTOR_PROFILE_VERSION
                 | DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION
+                | DFLASH_UNPROPOSED_PROFILE_VERSION
         )
 }
 
@@ -550,11 +592,16 @@ pub fn dflash_profile_fits(shape: &DFlashShape, version: u32) -> bool {
 }
 
 /// **Encodes a drafter shape** as the drafter load's resident metadata: a magic, then every field
-/// little-endian, then the target layers.
+/// little-endian, then the target layers. A shape's words never proposed are written only where it is windowed without
+/// a selector (`TFDFSH05`); [`decode_dflash_shape`] refuses them anywhere else.
 #[must_use]
 pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
-    let mut out = Vec::with_capacity(112 + 4 * shape.target_layers.len());
-    out.extend_from_slice(if shape.selector.is_some() && shape.has_layer_windows() {
+    let unproposed = !shape.never_proposed.is_empty();
+    let mut out =
+        Vec::with_capacity(116 + 4 * (shape.target_layers.len() + shape.never_proposed.len()));
+    out.extend_from_slice(if unproposed {
+        UNPROPOSED_SHAPE_MAGIC
+    } else if shape.selector.is_some() && shape.has_layer_windows() {
         WINDOWED_SELECTOR_SHAPE_MAGIC
     } else if shape.selector.is_some() {
         SELECTOR_SHAPE_MAGIC
@@ -593,6 +640,12 @@ pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
             out.extend_from_slice(&window.map_or(0, |radius| radius as u64 + 1).to_le_bytes());
         }
     }
+    if unproposed {
+        out.extend_from_slice(&(shape.never_proposed.len() as u32).to_le_bytes());
+        for word in &shape.never_proposed {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
     out
 }
 
@@ -606,11 +659,12 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
         at += length;
         Ok(piece)
     };
-    let (selected, windowed) = match take(8)? {
-        magic if magic == SHAPE_MAGIC => (false, false),
-        magic if magic == SELECTOR_SHAPE_MAGIC => (true, false),
-        magic if magic == WINDOWED_SHAPE_MAGIC => (false, true),
-        magic if magic == WINDOWED_SELECTOR_SHAPE_MAGIC => (true, true),
+    let (selected, windowed, unproposed) = match take(8)? {
+        magic if magic == SHAPE_MAGIC => (false, false, false),
+        magic if magic == SELECTOR_SHAPE_MAGIC => (true, false, false),
+        magic if magic == WINDOWED_SHAPE_MAGIC => (false, true, false),
+        magic if magic == WINDOWED_SELECTOR_SHAPE_MAGIC => (true, true, false),
+        magic if magic == UNPROPOSED_SHAPE_MAGIC => (false, true, true),
         _ => return Err(malformed()),
     };
     let mut wide = [0_usize; 9];
@@ -657,6 +711,18 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
             });
         }
     }
+    let mut never_proposed = Vec::new();
+    if unproposed {
+        let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| malformed())?) as usize;
+        if count == 0 || count > MAX_NEVER_PROPOSED {
+            return Err(malformed());
+        }
+        for _ in 0..count {
+            never_proposed.push(u32::from_le_bytes(
+                take(4)?.try_into().map_err(|_| malformed())?,
+            ));
+        }
+    }
     if at != bytes.len() {
         return Err(malformed());
     }
@@ -688,8 +754,14 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
         vocabulary,
         selector,
         windows,
+        never_proposed,
     };
     let sane = shape.block_size >= 2
+        && shape.never_proposed.is_sorted_by(|a, b| a < b)
+        && shape
+            .never_proposed
+            .last()
+            .is_none_or(|word| *word < shape.vocabulary)
         && shape.block_size <= 32
         && shape.mask_token < shape.vocabulary
         && rope_base.is_finite()
@@ -1159,6 +1231,7 @@ mod dflash_layout_tests {
 
     fn mirai() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 16,
@@ -1195,6 +1268,7 @@ mod dflash_layout_tests {
     #[test]
     fn a_shape_of_layer_windows_round_trips_and_a_wrong_count_is_refused() {
         let shape = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5376,
             hidden_dim: 21504,
             block_size: 16,
@@ -1221,10 +1295,103 @@ mod dflash_layout_tests {
         assert!(DFlashLayout::of(&wrong).is_err());
     }
 
+    /// **The words a draft never proposes cross as `TFDFSH05` under profile version 4** (ADR-0016 amendment of
+    /// 2026-12-16): z-lab's Gemma 4 12B drafter with its target's control words round-trips, its windowed bytes are
+    /// `TFDFSH03`'s with the list behind them, and a list out of order, past the vocabulary, empty under the magic, past
+    /// its bound or beside a selector is refused.
+    #[test]
+    fn a_shape_naming_words_never_proposed_round_trips_as_version_five() {
+        let shape = DFlashShape {
+            never_proposed: vec![
+                0, 2, 3, 4, 46, 47, 98, 105, 255_999, 256_000, 258_880, 258_884,
+            ],
+            model_dim: 3840,
+            hidden_dim: 7680,
+            block_size: 16,
+            mask_token: 4,
+            target_layers: vec![1, 10, 19, 27, 36, 45],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1_000_000.0,
+            epsilon: 1e-6,
+            conv_group: 0,
+            radius: 2047,
+            vocabulary: 262_144,
+            selector: None,
+            windows: vec![Some(2047), Some(2047), Some(2047), Some(2047), None],
+        };
+        assert_eq!(
+            dflash_profile_version_of(&shape),
+            DFLASH_UNPROPOSED_PROFILE_VERSION
+        );
+        assert!(dflash_profile_of(&shape).is_ok());
+        assert!(is_dflash_profile(
+            DFLASH_PROFILE_NAME,
+            DFLASH_UNPROPOSED_PROFILE_VERSION
+        ));
+        DFlashLayout::of(&shape).unwrap();
+        let bytes = encode_dflash_shape(&shape);
+        assert_eq!(&bytes[..8], b"TFDFSH05");
+        assert_eq!(decode_dflash_shape(&bytes).unwrap(), shape);
+        let plain = DFlashShape {
+            never_proposed: Vec::new(),
+            ..shape.clone()
+        };
+        let plain_bytes = encode_dflash_shape(&plain);
+        assert_eq!(&plain_bytes[..8], b"TFDFSH03");
+        assert_eq!(bytes[8..plain_bytes.len()], plain_bytes[8..]);
+        assert_eq!(dflash_profile_version_of(&plain), DFLASH_PROFILE_VERSION);
+        let list_at = plain_bytes.len();
+        let with_list = |words: &[u32]| {
+            let mut out = bytes[..list_at].to_vec();
+            out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+            for word in words {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            out
+        };
+        assert_eq!(
+            decode_dflash_shape(&with_list(&shape.never_proposed)).unwrap(),
+            shape
+        );
+        assert!(decode_dflash_shape(&with_list(&[5, 3])).is_err());
+        assert!(decode_dflash_shape(&with_list(&[7, 7])).is_err());
+        assert!(decode_dflash_shape(&with_list(&[262_144])).is_err());
+        assert!(decode_dflash_shape(&with_list(&[])).is_err());
+        let past: Vec<u32> = (0..=MAX_NEVER_PROPOSED as u32).collect();
+        assert!(decode_dflash_shape(&with_list(&past)).is_err());
+        assert!(decode_dflash_shape(&bytes[..bytes.len() - 1]).is_err());
+        assert!(
+            DFlashLayout::of(&DFlashShape {
+                never_proposed: vec![9, 1],
+                ..shape.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            DFlashLayout::of(&DFlashShape {
+                never_proposed: vec![1],
+                windows: Vec::new(),
+                ..shape.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            DFlashLayout::of(&DFlashShape {
+                never_proposed: vec![1],
+                ..qwen4()
+            })
+            .is_err()
+        );
+    }
+
     /// RadixArk's Qwen4 35B-A3B drafter (ADR-0016 amendment of 2026-12-09): five causal layers of radius 2047, the
     /// convolutions and a selector.
     fn qwen4() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 2048,
             hidden_dim: 6144,
             block_size: 8,
@@ -1305,7 +1472,7 @@ mod dflash_layout_tests {
                 .expect("version 2")
                 .body_hash
         );
-        assert!(dflash_profile_version(4).is_err());
+        assert!(dflash_profile_version(5).is_err());
         // the card's part: about 0.43 GB of `Q8_0` matrices; the two codebooks, 254 MB, stay on the host
         let layout = DFlashLayout::of(&shape).expect("a layout");
         assert_eq!(

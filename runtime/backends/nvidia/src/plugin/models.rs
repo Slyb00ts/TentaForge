@@ -4157,6 +4157,7 @@ mod tests {
         };
         let (target, draft_model, workspace) = (10_u64, 20_u64, 21_u64);
         let shape = tenta_execution_artifact::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 256,
             hidden_dim: 256,
             block_size: 8,

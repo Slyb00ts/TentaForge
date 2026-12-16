@@ -18,7 +18,7 @@
 
 use crate::driver::DeviceBuffer;
 use crate::emitter::kernels::{
-    f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q4_0_gemm, q8_gemm,
+    bf16_gemm, f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q4_0_gemm, q8_gemm,
 };
 use crate::encoder_kquant;
 use crate::engine::{EngineError, WeightSource};
@@ -243,6 +243,10 @@ pub(crate) enum WeightForm {
     Copy,
     /// The rows as they are, `step` bytes a 256-element step (an embedding table's ggml rows, BF16 rows).
     Plain { step: u32, k: u32 },
+    /// **`BF16` rows tile-major** (`bf16_gemm::bf16_tile_major_repack`), the layout every BF16 product reads
+    /// (`bf16_gemm_sliced*`, `bf16_gemm_tiled*`, `bf16_gemm_split`; a word table and a head stay [`Self::Plain`]): a run
+    /// is whole 16-row tiles, a last run short of a tile padded with zero rows.
+    Bf16Tiles { k: u32 },
     /// `Q4_K` rows repacked tile-major (`kquant_gemm::repack_q4k`).
     Q4kTiles { k: u32 },
     /// `Q5_K` rows repacked tile-major (`kquant_gemm::repack_q5k`).
@@ -315,6 +319,7 @@ impl WeightForm {
         match self {
             Self::Copy => None,
             Self::Plain { step, .. } => Some(step as u64),
+            Self::Bf16Tiles { .. } => Some(512),
             Self::Q8CopyTiles { .. } => Some(512),
             Self::Q4kTiles { .. } | Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some(144),
             Self::Q5kTiles { .. } => Some(176),
@@ -336,6 +341,7 @@ impl WeightForm {
         match self {
             Self::Copy => 0,
             Self::Plain { k, .. }
+            | Self::Bf16Tiles { k }
             | Self::Q4kTiles { k }
             | Self::Q5kTiles { k }
             | Self::Q6kTiles { k }
@@ -398,6 +404,11 @@ impl WeightForm {
             |values: Vec<f32>| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let tiles = |codes: &[u8]| Cow::Owned(q8_gemm::q8_tile_major_repack(codes, count, k));
         Ok(match self {
+            Self::Bf16Tiles { .. } => (
+                Cow::Owned(bf16_gemm::bf16_tile_major_repack(&rows, count, k)),
+                None,
+                None,
+            ),
             Self::Q4kTiles { .. } => (
                 Cow::Owned(kquant_gemm::repack_q4k(&rows, count, k)),
                 None,
@@ -430,7 +441,7 @@ impl WeightForm {
                 let (data, scale) = split_nvfp4(&rows);
                 (
                     Cow::Owned(mxfp4_gemm::tile_major_repack(&data, count, k)),
-                    Some(scale),
+                    Some(mxfp4_gemm::nvfp4_scale_tile_major_repack(&scale, count, k)),
                     None,
                 )
             }
@@ -680,7 +691,9 @@ impl UnitTransform {
                 // would begin, which the destination then refuses as out of order)
                 let pads = matches!(
                     self.product,
-                    WeightForm::Q8Tiles { .. } | WeightForm::Q8HalfTiles { .. }
+                    WeightForm::Q8Tiles { .. }
+                        | WeightForm::Q8HalfTiles { .. }
+                        | WeightForm::Bf16Tiles { .. }
                 );
                 if !at.is_multiple_of(unit) || !length.is_multiple_of(if pads { row } else { unit })
                 {
@@ -1297,6 +1310,7 @@ impl Destination {
             (
                 Pulled::Bytes(bytes),
                 WeightForm::Q4kTiles { .. }
+                | WeightForm::Bf16Tiles { .. }
                 | WeightForm::Q5kTiles { .. }
                 | WeightForm::Q6kTiles { .. }
                 | WeightForm::Q4_0Rows { .. }
@@ -1319,7 +1333,8 @@ impl Destination {
                 // a `Q8_0` tile form's rows padded with zero rows to whole tiles of 16 (the gated residual's 260-row
                 // `down_inject`), as the placing's last run is
                 let count = bytes.len() / row;
-                let rows: Cow<'_, [u8]> = if step == 32 && !count.is_multiple_of(16) {
+                let pads = step == 32 || matches!(form, WeightForm::Bf16Tiles { .. });
+                let rows: Cow<'_, [u8]> = if pads && !count.is_multiple_of(16) {
                     let mut padded = bytes.clone();
                     padded.resize(count.next_multiple_of(16) * row, 0);
                     Cow::Owned(padded)
@@ -1462,9 +1477,16 @@ impl Destination {
                 }
                 let n = *n as usize;
                 match form {
-                    WeightForm::Mxfp4Tiles { .. } | WeightForm::Nvfp4Tiles { .. } => (
+                    WeightForm::Mxfp4Tiles { .. } => (
                         Cow::Owned(mxfp4_gemm::tile_major_repack(data, n, k)),
                         borrowed(scale),
+                        None,
+                    ),
+                    WeightForm::Nvfp4Tiles { .. } => (
+                        Cow::Owned(mxfp4_gemm::tile_major_repack(data, n, k)),
+                        Some(Cow::Owned(mxfp4_gemm::nvfp4_scale_tile_major_repack(
+                            scale, n, k,
+                        ))),
                         None,
                     ),
                     WeightForm::Mxfp4S8 { .. } => {
@@ -2197,7 +2219,10 @@ mod tests {
             }
             WeightForm::Nvfp4Tiles { .. } => {
                 let (data, scale) = split_nvfp4(blocks);
-                (mxfp4_gemm::tile_major_repack(&data, n, k), scale)
+                (
+                    mxfp4_gemm::tile_major_repack(&data, n, k),
+                    mxfp4_gemm::nvfp4_scale_tile_major_repack(&scale, n, k),
+                )
             }
             WeightForm::Q8Tiles { .. } => {
                 let (codes, scales) = split_q8_0(blocks);

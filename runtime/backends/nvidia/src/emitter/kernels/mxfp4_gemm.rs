@@ -426,6 +426,10 @@ fn tile_major_decode(
     if !(1..=16).contains(&unroll) {
         return Err(EmitError::BadOperand("unroll must be 2..=16"));
     }
+    if nv && unroll > 1 && unroll % 2 == 1 {
+        // a trip starts on a block of two steps' scales ([`nvfp4_scale_tile_major_repack`])
+        return Err(EmitError::BadOperand("an NVFP4 unroll is one or even"));
+    }
     let name = if nv {
         "nvfp4_w4a4_gemm_tm"
     } else {
@@ -519,13 +523,42 @@ fn tile_major_decode(
     k.line(format!("mad.wide.u32 {wp0}, {tmp}, 16, {w_data};"));
     k.line(format!("add.u64 {wp0}, {wp0}, {lane_off};"));
     let (sp0, sp1, sx) = (rd(&mut k), rd(&mut k), rd(&mut k));
-    for (dst, row, base) in [
-        (sp0, row0, w_scale),
-        (sp1, row1, w_scale),
-        (sx, tokc, x_scale),
-    ] {
-        k.line(format!("mad.wide.u32 {dst}, {row}, {scales_k}, {base};"));
+    // NVFP4 weight scales tile-major ([`nvfp4_scale_tile_major_repack`]): tile `bx` is `K` bytes, blocks of 128 bytes
+    // of two steps, row `i` of the tile at `8 i` of a block and its second step's word at `+ 4`
+    let (scale_base, scale_index, scale_wide) = if nv && !ring {
+        (Some(rd(&mut k)), Some(r(&mut k)), Some(rd(&mut k)))
+    } else {
+        (None, None, None)
+    };
+    if nv {
+        k.line(format!("mul.wide.u32 {sp0}, {bx}, {kk};"));
+        k.line(format!("add.u64 {sp0}, {sp0}, {w_scale};"));
+        k.line(format!("mul.lo.u32 {tmp}, {g}, 8;"));
+        k.line(format!("cvt.u64.u32 {sp1}, {tmp};"));
+        k.line(format!("add.u64 {sp0}, {sp0}, {sp1};"));
+        k.line(format!("add.u64 {sp1}, {sp0}, 64;"));
+        k.line(format!("mad.wide.u32 {sx}, {tokc}, {scales_k}, {x_scale};"));
+        if let (Some(base), Some(index)) = (scale_base, scale_index) {
+            k.line(format!("mov.b64 {base}, {sp0};"));
+            k.line(format!("mov.u32 {index}, 0;"));
+        }
+    } else {
+        for (dst, row, base) in [
+            (sp0, row0, w_scale),
+            (sp1, row1, w_scale),
+            (sx, tokc, x_scale),
+        ] {
+            k.line(format!("mad.wide.u32 {dst}, {row}, {scales_k}, {base};"));
+        }
     }
+    // the weight scale word of step `u` of a trip, from the trip's pointer
+    let weight_scale_at = |u: u32| -> u32 {
+        if nv {
+            u / 2 * 128 + u % 2 * 4
+        } else {
+            step_scales * u
+        }
+    };
 
     let h = k.reg(RegClass::B16);
     let sel = k.reg(RegClass::B16);
@@ -581,8 +614,20 @@ fn tile_major_decode(
         } else {
             (lane0, lane1)
         };
+        if let (Some(base), Some(index), Some(scale_wide)) = (scale_base, scale_index, scale_wide) {
+            // one step a trip: step `index`'s word is block `index / 2`'s, at `4 (index % 2)`
+            k.line(format!("shr.u32 {tmp}, {index}, 1;"));
+            k.line(format!("mul.wide.u32 {scale_wide}, {tmp}, 128;"));
+            k.line(format!("add.u64 {sp0}, {base}, {scale_wide};"));
+            k.line(format!("and.b32 {tmp}, {index}, 1;"));
+            k.line(format!("mul.wide.u32 {scale_wide}, {tmp}, 4;"));
+            k.line(format!("add.u64 {sp0}, {sp0}, {scale_wide};"));
+            k.line(format!("add.u64 {sp1}, {sp0}, 64;"));
+            k.line(format!("add.u32 {index}, {index}, 1;"));
+        }
         for (u, st) in set.iter().enumerate() {
             let (data, scale) = (32 * u, step_scales as usize * u);
+            let weight_scale = weight_scale_at(u as u32);
             k.line(format!(
                 "{pre}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wp0}+{}];",
                 st.a[0],
@@ -599,20 +644,30 @@ fn tile_major_decode(
             ));
             k.line(format!("mov.b32 {}, 0x7f7f7f7f;", st.sa));
             k.line(format!("mov.b32 {}, 0x7f7f7f7f;", st.sb));
-            for (pred, ptr, dst) in [(l0, sp0, st.sa), (l1, sp1, st.sa), (l0, sx, st.sb)] {
+            for (pred, ptr, dst, at) in [
+                (l0, sp0, st.sa, weight_scale as usize),
+                (l1, sp1, st.sa, weight_scale as usize),
+                (l0, sx, st.sb, scale),
+            ] {
                 if nv {
-                    k.line(format!("@{pred} ld.global.u32 {dst}, [{ptr}+{scale}];"));
+                    k.line(format!("@{pred} ld.global.u32 {dst}, [{ptr}+{at}];"));
                 } else {
-                    k.line(format!("@{pred} ld.global.u16 {h}, [{ptr}+{scale}];"));
+                    k.line(format!("@{pred} ld.global.u16 {h}, [{ptr}+{at}];"));
                     k.line(format!("@{pred} cvt.u32.u16 {dst}, {h};"));
                 }
             }
         }
         k.line(format!("add.u64 {wp0}, {wp0}, {};", 512 * unroll));
         k.line(format!("add.u64 {xp}, {xp}, {};", 32 * unroll));
-        for ptr in [sp0, sp1, sx] {
-            k.line(format!("add.u64 {ptr}, {ptr}, {};", step_scales * unroll));
+        if scale_base.is_none() {
+            for ptr in [sp0, sp1] {
+                k.line(format!(
+                    "add.u64 {ptr}, {ptr}, {};",
+                    weight_scale_at(unroll)
+                ));
+            }
         }
+        k.line(format!("add.u64 {sx}, {sx}, {};", step_scales * unroll));
     };
     let compute = |k: &mut KernelBuilder, set: &[Step]| -> Result<(), EmitError> {
         for st in set {
@@ -685,6 +740,32 @@ fn tile_major_decode(
     }
     k.line("ret;");
     k.finish()
+}
+
+/// **An NVFP4 matrix's E4M3 block scales tile-major**, the layout every NVFP4 reader takes (`[N, K / 16]` bytes as
+/// released, `N` a multiple of 16, `K` of 128): tile `r` (rows `16 r .. 16 r + 15`) is `K` bytes, `K / 128` blocks of 128
+/// bytes, block `p` holding at `8 i` row `16 r + i`'s eight scale bytes of elements `128 p .. 128 p + 127` (the words of
+/// steps `2 p` and `2 p + 1`). A decode warp's scale words of a step are one 128-byte block (where they were 16 rows
+/// `K / 16` bytes apart), a prompt stage's copy of a row's two steps is still its 8 bytes. The bytes are the same, only
+/// their place differs.
+///
+/// # Panics
+/// If `n` is not a multiple of 16, `k` not a multiple of 128 or `scales` not `n * k / 16` bytes.
+#[must_use]
+pub fn nvfp4_scale_tile_major_repack(scales: &[u8], n: usize, k: usize) -> Vec<u8> {
+    assert!(n.is_multiple_of(16) && k.is_multiple_of(128) && scales.len() == n * k / 16);
+    let (row_bytes, blocks) = (k / 16, k / 128);
+    let mut out = vec![0_u8; scales.len()];
+    for tile in 0..n / 16 {
+        for block in 0..blocks {
+            for i in 0..16 {
+                let from = (16 * tile + i) * row_bytes + 8 * block;
+                let to = ((tile * blocks + block) * 16 + i) * 8;
+                out[to..to + 8].copy_from_slice(&scales[from..from + 8]);
+            }
+        }
+    }
+    out
 }
 
 /// The weights of `n` rows of `k` elements (`k / 2` code bytes a row, row order) in the tile-major order the wide, the
@@ -1301,6 +1382,8 @@ struct StageCopies {
     weights: Vec<(Reg, Reg)>,
     activations: Vec<(Reg, Reg)>,
     gs: Reg,
+    /// What `gs` moves on a stage where it is not `sw` (NVFP4: a weight row's 128-byte scale block, a token's `sw`).
+    gs_on: Option<Reg>,
     ds: Reg,
     scale_dutiful: Reg,
     sbase: Reg,
@@ -1336,7 +1419,10 @@ impl StageCopies {
             "@{} cp.async.ca.shared.global [{dst}], [{}], {sw};",
             self.scale_dutiful, self.gs
         ));
-        k.line(format!("add.u64 {}, {}, {sw};", self.gs, self.gs));
+        match self.gs_on {
+            Some(on) => k.line(format!("add.u64 {}, {}, {on};", self.gs, self.gs)),
+            None => k.line(format!("add.u64 {}, {}, {sw};", self.gs, self.gs)),
+        };
         k.line("cp.async.commit_group;");
     }
 }
@@ -1476,15 +1562,39 @@ fn stage_copies(k: &mut KernelBuilder, shape: &CopyShape, regs: &CopyRegs) -> St
     k.line(format!("sub.u32 {tmp2}, {tid}, 128;"));
     k.line(format!("add.u32 {tmp2}, {tok_base}, {tmp2};"));
     k.line(format!("min.u32 {tmp2}, {tmp2}, {m_less};"));
-    k.line(format!(
-        "selp.u32 {sc_src_row}, {tmp}, {tmp2}, {scale_is_a};"
-    ));
-    k.line(format!(
-        "selp.u64 {sc_base}, {weight_scale}, {x_scale}, {scale_is_a};"
-    ));
-    k.line(format!(
-        "mad.wide.u32 {gs}, {sc_src_row}, {scales_k}, {sc_base};"
-    ));
+    let gs_on = if nv {
+        // the weight row's scales tile-major ([`nvfp4_scale_tile_major_repack`]): row `r` at `(r / 16) K + 8 (r % 16)`,
+        // a stage's two steps its 8 bytes there, the next stage's 128 bytes on; a token's row-major
+        assert_eq!(ksteps, 2, "an NVFP4 stage is two steps");
+        let (weight_at, token_at, on, step) = (rd(k), rd(k), rd(k), rd(k));
+        k.line(format!("shr.u32 {sc_src_row}, {tmp}, 4;"));
+        k.line(format!("mul.wide.u32 {weight_at}, {sc_src_row}, {kk};"));
+        k.line(format!("add.u64 {weight_at}, {weight_at}, {weight_scale};"));
+        k.line(format!("and.b32 {sc_src_row}, {tmp}, 15;"));
+        k.line(format!("mul.wide.u32 {step}, {sc_src_row}, 8;"));
+        k.line(format!("add.u64 {weight_at}, {weight_at}, {step};"));
+        k.line(format!(
+            "mad.wide.u32 {token_at}, {tmp2}, {scales_k}, {x_scale};"
+        ));
+        k.line(format!(
+            "selp.b64 {gs}, {weight_at}, {token_at}, {scale_is_a};"
+        ));
+        k.line(format!("mov.b64 {on}, {sw};"));
+        k.line(format!("mov.b64 {step}, 128;"));
+        k.line(format!("selp.b64 {on}, {step}, {on}, {scale_is_a};"));
+        Some(on)
+    } else {
+        k.line(format!(
+            "selp.u32 {sc_src_row}, {tmp}, {tmp2}, {scale_is_a};"
+        ));
+        k.line(format!(
+            "selp.u64 {sc_base}, {weight_scale}, {x_scale}, {scale_is_a};"
+        ));
+        k.line(format!(
+            "mad.wide.u32 {gs}, {sc_src_row}, {scales_k}, {sc_base};"
+        ));
+        None
+    };
     k.line(format!("sub.u32 {tmp}, {tid}, 128;"));
     if nv {
         k.line(format!("shl.b32 {tmp}, {tmp}, {sw_shift};"));
@@ -1505,6 +1615,7 @@ fn stage_copies(k: &mut KernelBuilder, shape: &CopyShape, regs: &CopyRegs) -> St
         weights: weight_regs,
         activations: activation_regs,
         gs,
+        gs_on,
         ds,
         scale_dutiful,
         sbase,

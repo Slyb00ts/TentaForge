@@ -10734,6 +10734,7 @@ mod tests {
     fn a_drafters_ring_lowers_the_tier_card_or_refuses_below_its_floor() {
         use tenta_execution_artifact::DFlashShape;
         let drafter = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 0,
             hidden_dim: 0,
             block_size: 8,
@@ -20207,6 +20208,7 @@ mod tests {
     fn a_drafter_drafts_for_known_seats_only() {
         use tenta_execution_artifact::DFlashShape;
         let shape = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 0,
             hidden_dim: 0,
             block_size: 8,

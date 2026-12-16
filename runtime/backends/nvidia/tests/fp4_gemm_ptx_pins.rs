@@ -88,9 +88,10 @@ fn the_pipelined_fp4_and_tiled_fp8_products_are_the_frozen_ptx() {
         // moved by 33c92fefb: emit_exp keeps a NaN where it clamped, and the GeGLU reads it through emit_gelu
         ("mxfp4 pipelined geglu 128:3:2", 0x8b2f_5dd5_21d9_1bf9),
         ("mxfp4 pipelined geglu 64:3:4", 0x60ac_3176_d5a6_fd18),
-        // moved by the masked copy of the main loop for the tile a pass ends inside (a partial last tile)
-        ("nvfp4 pipelined 128:3:2", 0x1f0a_a880_c8a1_11f5),
-        ("nvfp4 pipelined silu 128:3", 0x17aa_3200_934b_3468),
+        // moved by the weight scales tile-major (`mxfp4_gemm::nvfp4_scale_tile_major_repack`): a row's two steps of
+        // scales copied from its 128-byte block, the next stage 128 bytes on; every tile the same bytes
+        ("nvfp4 pipelined 128:3:2", 0x3cd7_8379_e279_5d1c),
+        ("nvfp4 pipelined silu 128:3", 0xfba4_bce8_9e20_8fee),
         ("fp8 tiled stages 3", 0xb3fa_e6a7_79dd_3181),
         // moved by the epilogue's move into `emit_fp8_wide_epilogue`, shared with the tensor-map tile: its registers are
         // numbered after the main loop's; every tile the same bytes (`fp8_gemm_identity`)

@@ -208,3 +208,12 @@ fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_exact_q4_0() {
         joined_words_answer_a_word_a_call(name, false, false, true);
     }
 }
+
+/// **The 31B's exact `Q4_0` products on a tensor pair** (Astra's Medium on the series of 2026-12-16): the 31B's full
+/// layers are not cut in sequence slices, so with the FP8 prompt off each rank runs its 512-row waves on the exact
+/// 128-token `Q4_0` tile, and the joined words answer a word a call's bits.
+#[test]
+#[ignore = "opens /dev/kfd on two cards and needs gemma-4-31B_q4_0-it.gguf"]
+fn a_pairs_wide_waves_rows_are_its_pieces_rows_bit_for_bit_exact_q4_0() {
+    joined_words_answer_a_word_a_call("bench/gemma-4-31B_q4_0-it.gguf", true, false, true);
+}

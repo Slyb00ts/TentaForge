@@ -140,6 +140,18 @@ impl Prompt {
 
     /// The prompt through `program` in one dispatch: the outputs of its real tokens and the state it leaves.
     fn run(&self, runner: &mut DispatchRunner, program: Program) -> (Vec<f32>, Vec<f32>) {
+        let (output, state, _) = self.run_priced(runner, program, 0);
+        (output, state)
+    }
+
+    /// [`Self::run`], then the same dispatch `again` times more over what it left (a price, not an answer): the outputs
+    /// and state of the first run, and the fastest of the others.
+    fn run_priced(
+        &self,
+        runner: &mut DispatchRunner,
+        program: Program,
+        again: usize,
+    ) -> (Vec<f32>, Vec<f32>, std::time::Duration) {
         // the chunked form's next run of the state is in flight as it finishes one, so the record has room behind it
         let mut padded = self.state.clone();
         padded.resize(self.state.len() + 16_384, 0.0);
@@ -179,15 +191,26 @@ impl Prompt {
                 0,
             ),
         };
-        runner.submit(&[dispatch]).expect("the program runs");
-        (
+        runner
+            .submit(std::slice::from_ref(&dispatch))
+            .expect("the program runs");
+        let answer = (
             output
                 .read_f32(0, self.tokens * VALUE_ROW)
                 .expect("output read"),
             states
                 .read_f32(0, VALUE_HEADS * WIDTH * WIDTH)
                 .expect("state read"),
-        )
+        );
+        let fastest = (0..again)
+            .map(|_| {
+                runner
+                    .submit(std::slice::from_ref(&dispatch))
+                    .expect("the program runs")
+            })
+            .min()
+            .unwrap_or_default();
+        (answer.0, answer.1, fastest)
     }
 }
 
@@ -235,6 +258,44 @@ fn the_split_delta_rule_holds_the_oracle_bound() {
         assert!(
             errors[2] < BOUND && errors[3] < BOUND,
             "the split rule is off the oracle at {tokens} tokens: {errors:?}"
+        );
+    }
+}
+
+/// The bits of a run's outputs and state, folded (FNV-1a over every word).
+fn digest(output: &[f32], state: &[f32]) -> u64 {
+    output
+        .iter()
+        .chain(state)
+        .fold(0xcbf2_9ce4_8422_2325, |hash, value| {
+            (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// **The exact chunked delta rule priced, and its bits held** (priced as a diagnostic, never a gate): `DeltaChunked`
+/// over a prompt of 17 tokens, a pass of 256 and a prompt of 1,003 (thirty-two value heads, sixteen key heads), the time
+/// of one dispatch and the digest of the outputs and the state it leaves, held to the digests the program answered
+/// before its staged slices were padded (2026-12-16: 384.8 -> 291.7 us at 256 tokens, 1,609.8 -> 1,033.6 us at 1,003;
+/// the lanes' slices had begun a whole turn of the banks apart). A change to the program keeps these bits.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_exact_delta_rule_priced_and_folded() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (seed, tokens, held) in [
+        (37, 17_usize, 0xcc32_aa50_769e_3ded_u64),
+        (41, 256, 0xf737_7a99_f4a5_1ed0),
+        (43, 1003, 0xa31e_f63d_a774_9dbc),
+    ] {
+        let prompt = Prompt::new(seed, tokens);
+        let (output, state, fastest) = prompt.run_priced(&mut runner, Program::DeltaChunked, 8);
+        let answered = digest(&output, &state);
+        println!(
+            "delta-exact tokens={tokens} digest={answered:016x} fastest_us={:.1}",
+            fastest.as_secs_f64() * 1e6
+        );
+        assert_eq!(
+            answered, held,
+            "tokens={tokens}: the exact rule's bits moved"
         );
     }
 }

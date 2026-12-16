@@ -36,7 +36,9 @@ use tenta_model_formats::{
 use crate::error::{ServingRefusal, ServingResult};
 
 /// The destination encoding a drafter load's image declares, and the shape placement sizes.
-pub use tenta_execution_artifact::{DFLASH_IMAGE_ENCODING, DFlashSelector, DFlashShape};
+pub use tenta_execution_artifact::{
+    DFLASH_IMAGE_ENCODING, DFlashSelector, DFlashShape, MAX_NEVER_PROPOSED,
+};
 
 /// The bytes of a drafter image the card computes with (the rest is host tables).
 pub fn device_image_bytes(shape: &DFlashShape) -> ServingResult<u64> {
@@ -48,9 +50,9 @@ pub fn device_image_bytes(shape: &DFlashShape) -> ServingResult<u64> {
 /// speculation crate through this one.
 pub use tenta_speculative::drafter::{
     CATALOGUE, CurlTransport, DraftClass, DraftTarget, DrafterEntry, DrafterError, DrafterKind,
-    LISTED_BY_BACKEND, SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE,
-    SERVING_DSPINE_STOCK, SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, Transport, drafter_by_id,
-    drafters_for, fetch,
+    GEMMA4_DFLASH, LISTED_BY_BACKEND, SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE,
+    SERVING_DSPINE_STOCK, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH,
+    Transport, drafter_by_id, drafters_for, fetch,
 };
 
 /// The live counts a row of [`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`] names.
@@ -182,6 +184,7 @@ struct SourcePlan<'a> {
 
 fn shape_of(config: &DFlashConfig) -> DFlashShape {
     DFlashShape {
+        never_proposed: Vec::new(),
         model_dim: config.model_dim,
         hidden_dim: config.hidden_dim,
         block_size: config.block_size,
@@ -1768,6 +1771,7 @@ mod dflash_load_tests {
 
     fn small() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 256,
             hidden_dim: 256,
             block_size: 16,

@@ -219,6 +219,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     SPEAKLEASH_BIELIK_11B,
     ZLAB_GEMMA4_31B,
     RADIXARK_QWEN4_35B_A3B,
+    ZLAB_GEMMA4_12B,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -255,6 +256,14 @@ pub const SERVING_BIELIK_DFLASH: [&str; 2] =
 /// backend's drafter computes its causal sliding layers, ADR-0016 amendment of 2026-12-07).
 pub const SERVING_GEMMA4_DFLASH: &str = ZLAB_GEMMA4_31B.id;
 
+/// **z-lab's Gemma 4 12B drafter**, which a serving command takes only where its backend lists it (NVIDIA's dense engine,
+/// on one card and on a pair of sequence slices; ADR-0016 amendment of 2026-12-16).
+pub const SERVING_GEMMA4_12B_DFLASH: &str = ZLAB_GEMMA4_12B.id;
+
+/// **Every Gemma 4 DFlash drafter** (the 31B's and the 12B's): a dense target's, whose context starts where a prefix hit
+/// leaves its seat, so a snapshot carries none.
+pub const GEMMA4_DFLASH: [&str; 2] = [SERVING_GEMMA4_DFLASH, SERVING_GEMMA4_12B_DFLASH];
+
 /// **RadixArk's Qwen4 35B-A3B drafter**, which a serving command takes only where its backend lists it (NVIDIA's
 /// `Stream` engine on one card, TF-P02-140; ADR-0016 amendment of 2026-12-09).
 pub const SERVING_QWEN4_DFLASH: &str = RADIXARK_QWEN4_35B_A3B.id;
@@ -263,11 +272,12 @@ pub const SERVING_QWEN4_DFLASH: &str = RADIXARK_QWEN4_35B_A3B.id;
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 4] = [
+pub const LISTED_BY_BACKEND: [&str; 5] = [
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
     SERVING_GEMMA4_DFLASH,
     SERVING_QWEN4_DFLASH,
+    SERVING_GEMMA4_12B_DFLASH,
 ];
 
 /// The resident kinds and encodings the catalogue's classes name.
@@ -375,6 +385,45 @@ const ZLAB_GEMMA4_31B: DrafterEntry = DrafterEntry {
             path: "model.safetensors",
             bytes: 3_071_941_240,
             sha256: "b3f28580103d6e8a0a1d9389646957b9309df5982558afd754b9810357f425b7",
+        },
+    ],
+};
+
+/// The QAT `Q4_0` GGUF of Gemma 4 12B it (`gemma4-text`, 48 layers of 3840).
+const GEMMA4_12B_Q4_0: DraftClass = DraftClass {
+    kind: Kind::Gemma4Text,
+    bulk: Encoding::Q4_0,
+    decoder_layers: 48,
+    hidden: 3840,
+};
+
+/// **z-lab's Gemma 4 12B drafter** (`z-lab/gemma4-12B-it-DFlash`, BF16), resolved 2026-12-16 (ADR-0016 amendment of
+/// 2026-12-16): the 31B drafter's form at the 12B's widths (five layers of 3840, four causal sliding layers of 2,048 and a
+/// full one, 32 query and 8 key heads of 128), a block of sixteen, conditioned on the target's layers 1, 10, 19, 27, 36
+/// and 45 of 48, the target's embedding and head. The repository publishes no card and names no licence (z-lab's 31B
+/// drafter is Apache-2.0), so the entry states none.
+const ZLAB_GEMMA4_12B: DrafterEntry = DrafterEntry {
+    id: "zlab-gemma-4-12b-it-dflash",
+    kind: DrafterKind::DFlash,
+    target: TargetMatch {
+        architecture: "gemma4",
+        vocabularies: &[GEMMA4_VOCABULARY],
+        classes: &[GEMMA4_12B_Q4_0],
+        lineages: &["google/gemma-4-12B-it", "google/gemma-4-12B"],
+    },
+    repository: "z-lab/gemma4-12B-it-DFlash",
+    revision: "541d351de6dc9cd698fc348612bd5cdf03c636d0",
+    license: "NOASSERTION",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_130,
+            sha256: "2af84de3a8ffc5766640494a5fe4144657b8b75363809be108650682b0e8a13c",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 1_455_000_120,
+            sha256: "8b32507dcff3ca4c1bbbb6c1cca7d17749bbf394480024e505228b6ed40afa02",
         },
     ],
 };
@@ -1396,10 +1445,11 @@ mod drafter_tests {
         }
     }
 
-    /// **z-lab's Gemma 4 drafter drafts for the 31B's QAT GGUF, its Quark MXFP4 release, its MLX releases and NVIDIA's
-    /// ModelOpt NVFP4 release (bulk `BF16`), and for nothing else of the family** (the 12B and the 31B's headers as they read on 2026-12-07; a release names its base by its card).
+    /// **z-lab's Gemma 4 31B drafter drafts for the 31B's QAT GGUF, its Quark MXFP4 release, its MLX releases and NVIDIA's
+    /// ModelOpt NVFP4 release (bulk `BF16`), and its 12B drafter for the 12B's QAT GGUF alone** (the 12B and the 31B's
+    /// headers as they read on 2026-12-07; a release names its base by its card).
     #[test]
-    fn the_gemma4_drafter_drafts_for_the_31b_classes_alone() {
+    fn each_gemma4_drafter_drafts_for_its_own_classes_alone() {
         let mut vocabulary = [0; 32];
         for (at, byte) in vocabulary.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&GEMMA4_VOCABULARY[2 * at..2 * at + 2], 16).expect("hex");
@@ -1443,10 +1493,23 @@ mod drafter_tests {
             hidden: 3840,
             ..GEMMA4_31B_Q4_0
         };
-        assert!(ids(&gemma(twelve, "google/gemma-4-12B-it")).is_empty());
+        assert_eq!(twelve, GEMMA4_12B_Q4_0);
+        assert_eq!(
+            ids(&gemma(twelve, "google/gemma-4-12B-it")),
+            [ZLAB_GEMMA4_12B.id]
+        );
+        assert_eq!(
+            ids(&gemma(twelve, "google/gemma-4-12B")),
+            [ZLAB_GEMMA4_12B.id]
+        );
+        // the 31B's lineage on the 12B's shape, and the 12B's on the 31B's, are offered nothing
+        assert!(ids(&gemma(twelve, "google/gemma-4-31B-it")).is_empty());
+        assert!(ids(&gemma(GEMMA4_31B_Q4_0, "google/gemma-4-12B-it")).is_empty());
         // a 31B-shaped file of another lineage, or one naming none, is offered nothing
         assert!(ids(&gemma(GEMMA4_31B_Q4_0, "someone/other-31B")).is_empty());
         ZLAB_GEMMA4_31B.admit().expect("a well-formed entry");
+        ZLAB_GEMMA4_12B.admit().expect("a well-formed entry");
+        assert!(LISTED_BY_BACKEND.contains(&SERVING_GEMMA4_12B_DFLASH));
     }
 
     /// **RadixArk's drafter drafts for the Qwen4 35B-A3B `Q4_K_M` file and for nothing else** (its header as it reads on

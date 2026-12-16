@@ -3954,6 +3954,7 @@ mod dflash_plan_tests {
     #[test]
     fn the_drafters_host_bytes_are_its_codebooks_once() {
         let plain = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 16,
@@ -4000,6 +4001,7 @@ mod dflash_plan_tests {
     #[test]
     fn a_dflash2_drafter_is_counted_as_the_card_takes_it() {
         let dflash2 = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -5409,6 +5411,7 @@ mod negative_zero_tests {
     #[test]
     fn the_negative_zero_rows_are_a_verify_pass_and_not_a_prompt() {
         let shape = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -5440,6 +5443,7 @@ mod negative_zero_tests {
     #[test]
     fn the_charge_is_the_pools_rings_and_not_the_seats() {
         let shape = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -5497,6 +5501,7 @@ mod negative_zero_tests {
     #[test]
     fn the_load_holds_no_rows_a_target_lends() {
         let shape = DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,

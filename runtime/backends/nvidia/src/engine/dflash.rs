@@ -3760,6 +3760,7 @@ mod tests {
     /// The 27B's pinned DFlash drafter.
     fn pinned_27b_shape() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17408,
             block_size: 8,
@@ -3784,6 +3785,7 @@ mod tests {
 
     fn shape() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 256,
             hidden_dim: 256,
             block_size: 8,

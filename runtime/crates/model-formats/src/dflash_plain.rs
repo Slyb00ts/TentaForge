@@ -48,6 +48,45 @@ fn expect_bool_any(members: &[(String, JsonValue)], key: &str) -> Result<(), DFl
 }
 
 /// Whether a member is absent or null.
+/// **The rotary base**: `rope_theta` at the root (the 31B drafter's `transformers` 5.6), or `rope_parameters` holding only
+/// a `default` type and its `rope_theta` (the 12B drafter's `transformers` 5.10); both at once must name one base, and
+/// any other rotary type or parameter is refused.
+fn rope_base(root: &[(String, JsonValue)]) -> Result<f64, DFlashError> {
+    let nested = match json::member(root, "rope_parameters") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => {
+            let parameters = object(value, "rope_parameters")?;
+            if let Some((key, _)) = parameters
+                .iter()
+                .find(|(key, _)| key != "rope_theta" && key != "rope_type")
+            {
+                return Err(config_error(format!(
+                    "rope_parameters names {key}: a rope scaling is not supported"
+                )));
+            }
+            expect_text(parameters, "rope_type", "default")?;
+            Some(float(parameters, "rope_theta")?)
+        }
+    };
+    match (unset(root, "rope_theta"), nested) {
+        (true, Some(base)) => Ok(base),
+        (true, None) => Err(config_error(
+            "no rope_theta at the root or in rope_parameters",
+        )),
+        (false, None) => float(root, "rope_theta"),
+        (false, Some(base)) => {
+            let root_base = float(root, "rope_theta")?;
+            if root_base.to_bits() == base.to_bits() {
+                Ok(base)
+            } else {
+                Err(config_error(
+                    "rope_theta and rope_parameters name two bases",
+                ))
+            }
+        }
+    }
+}
+
 fn unset(members: &[(String, JsonValue)], key: &str) -> bool {
     matches!(json::member(members, key), None | Some(JsonValue::Null))
 }
@@ -155,7 +194,7 @@ pub fn read_plain_dflash_config(bytes: &[u8]) -> Result<DFlashConfig, DFlashErro
         }
         cap as f32
     };
-    let rope_base = float(root, "rope_theta")?;
+    let rope_base = rope_base(root)?;
     let num_target_layers = u32_of(root, "num_target_layers")?;
     let target_layer_ids = field(draft, "target_layer_ids")?
         .as_array()
@@ -384,6 +423,71 @@ mod tests {
         let bielik = read_plain_dflash_config(BIELIK_7B.as_bytes()).unwrap();
         assert!(!bielik.has_causal_windows());
         assert_eq!(bielik.soft_cap, 0.0);
+    }
+
+    /// z-lab's Gemma 4 12B drafter's `config.json`, as published (`z-lab/gemma4-12B-it-DFlash` at
+    /// `541d351de6dc9cd698fc348612bd5cdf03c636d0`, resolved 2026-12-16): the 31B's form at the 12B's widths, its rotary
+    /// base in `rope_parameters`.
+    const ZLAB_GEMMA4_12B: &str = r#"{"architectures":["DFlashDraftModel"],"attention_bias":false,
+        "attention_dropout":0.0,"block_size":16,"bos_token_id":2,"dflash_config":{"mask_token_id":4,
+        "target_layer_ids":[1,10,19,27,36,45]},"dtype":"bfloat16","eos_token_id":1,
+        "final_logit_softcapping":30.0,"head_dim":128,"hidden_act":"silu","hidden_size":3840,
+        "initializer_range":0.02,"intermediate_size":7680,
+        "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+        "max_position_embeddings":262144,"max_window_layers":5,"model_type":"qwen3",
+        "num_attention_heads":32,"num_hidden_layers":5,"num_key_value_heads":8,"num_target_layers":48,
+        "pad_token_id":0,"rms_norm_eps":1e-06,"rope_parameters":{"rope_theta":1000000,"rope_type":"default"},
+        "sliding_window":2048,"tie_word_embeddings":true,"transformers_version":"5.10.2","use_cache":true,
+        "use_sliding_window":true,"vocab_size":262144}"#;
+
+    /// **The 12B drafter reads with its rotary base in `rope_parameters`**, the 31B's form at its own widths; a scaled
+    /// rotary type, a parameter past the base, two disagreeing bases or none at all is refused.
+    ///
+    /// **Mutation.** Read the base from the root alone, take any `rope_type`, or prefer one of two bases: an assertion
+    /// fails.
+    #[test]
+    fn the_published_gemma4_12b_configuration_reads_its_nested_rotary_base() {
+        let config = read_plain_dflash_config(ZLAB_GEMMA4_12B.as_bytes()).unwrap();
+        assert_eq!(
+            (config.model_dim, config.hidden_dim, config.block_size),
+            (3840, 7680, 16)
+        );
+        assert_eq!(config.target_layer_ids, [1, 10, 19, 27, 36, 45]);
+        assert_eq!(config.num_target_layers, 48);
+        assert_eq!(
+            (config.heads, config.kv_heads, config.head_dim),
+            (32, 8, 128)
+        );
+        assert_eq!(
+            config.causal_windows,
+            [Some(2048), Some(2048), Some(2048), Some(2048), None]
+        );
+        assert_eq!(config.rope_base, 1_000_000.0);
+        assert_eq!(config.soft_cap, 30.0);
+        let nested = "\"rope_parameters\":{\"rope_theta\":1000000,\"rope_type\":\"default\"}";
+        assert!(ZLAB_GEMMA4_12B.contains(nested));
+        for refused in [
+            "\"rope_parameters\":{\"rope_theta\":1000000,\"rope_type\":\"yarn\"}",
+            "\"rope_parameters\":{\"rope_theta\":1000000,\"rope_type\":\"default\",\"factor\":8}",
+            "\"rope_parameters\":{\"rope_type\":\"default\"}",
+            "\"rope_theta\":10000,\"rope_parameters\":{\"rope_theta\":1000000,\"rope_type\":\"default\"}",
+            "\"rope_parameters\":null",
+        ] {
+            let text = ZLAB_GEMMA4_12B.replacen(nested, refused, 1);
+            assert!(
+                read_plain_dflash_config(text.as_bytes()).is_err(),
+                "{refused}"
+            );
+        }
+        let both = ZLAB_GEMMA4_12B.replacen(
+            nested,
+            "\"rope_theta\":1000000,\"rope_parameters\":{\"rope_theta\":1000000,\"rope_type\":\"default\"}",
+            1,
+        );
+        assert_eq!(
+            read_plain_dflash_config(both.as_bytes()).unwrap().rope_base,
+            1_000_000.0
+        );
     }
 
     #[test]

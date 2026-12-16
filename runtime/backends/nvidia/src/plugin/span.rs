@@ -3163,19 +3163,14 @@ impl StepEngine for NvidiaResidentEngine {
             }
             Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Group(group) => group.engine.attach_dflash(shape, image),
-            // Gemma 4's drafter split over the ranks; any other is refused by name
+            // Gemma 4's drafter split over the ranks by its key heads, a pair cut in sequence slices too (ADR-0016
+            // amendment of 2026-12-16): the drafter keeps its own pool and table and reads the target's residual alone,
+            // which every rank holds whole whatever its cache's cut; any other is refused by name
             Self::DenseGroup(group) => {
                 if !shape.has_layer_windows() {
                     return Err(EngineError(
                         "the DFlash drafter is not built for the dense engine".into(),
                     ));
-                }
-                // a pair cut in sequence slices drafts nothing yet (the owner's word of 2026-12-15, step one): an
-                // unwritten drafter is left out, a written `--drafter on` refused by this name
-                if group.engine.table_block_positions()
-                    > crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize
-                {
-                    return Err(EngineError(SLICED_PAIR_DRAFTS_NOTHING.into()));
                 }
                 group.told(|engine| engine.attach_gemma4_drafter(shape, image))
             }
@@ -4316,11 +4311,6 @@ pub(crate) fn stream_tensor_placement(
         })
         .collect()
 }
-
-/// **The refusal of a drafter on a Gemma 4 pair cut in sequence slices** (ADR-0049 amendment of 2026-12-12; the owner's
-/// word of 2026-12-15: the slices' first step serves no drafter, the drafter is the next).
-pub(crate) const SLICED_PAIR_DRAFTS_NOTHING: &str =
-    "a Gemma 4 pair cut in sequence slices drafts nothing yet: serve it with --drafter off";
 
 /// **Every page-locked piece a Gemma 4 group's ranks register** (each rank's [`placement::gemma4_registered_pieces`] and
 /// its two stop records, `dense::DenseRank`'s `records`): a portable registration is mapped into every card of the

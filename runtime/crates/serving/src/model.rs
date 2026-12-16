@@ -251,6 +251,9 @@ impl DeclaredSampling {
     }
 }
 
+/// `tokenizer.ggml.token_type`'s control kind (llama.cpp's `LLAMA_TOKEN_TYPE_CONTROL`).
+const CONTROL_TOKEN_TYPE: i32 = 3;
+
 impl AdmittedModel {
     /// The sampling defaults the file declares.
     #[must_use]
@@ -341,6 +344,27 @@ impl AdmittedModel {
             }
         }
         tokens
+    }
+
+    /// **The words a drafter never proposes for this file** (ADR-0016 amendment of 2026-12-16), ascending: the tokens
+    /// its own `tokenizer.ggml.token_type` marks control (3) other than its end-of-sequence token and its declared stops
+    /// ([`Self::declared_stop_tokens`]), so a draft can still end a turn. Empty where the file states no token types.
+    #[must_use]
+    pub fn draft_never_proposed(&self) -> Vec<u32> {
+        use tenta_model_formats::MetadataArray;
+        let Some(MetadataArray::Int32(types)) =
+            self.source().document().array("tokenizer.ggml.token_type")
+        else {
+            return Vec::new();
+        };
+        let stops = self.declared_stop_tokens();
+        types
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| **kind == CONTROL_TOKEN_TYPE)
+            .filter_map(|(id, _)| u32::try_from(id).ok())
+            .filter(|id| *id != self.eos_token && !stops.contains(id))
+            .collect()
     }
 
     /// The end-of-sequence token's identifier, for the startup line that names what ends a run.
@@ -3244,7 +3268,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "reads release headers under the test-models directory"]
     fn every_release_is_offered_the_drafters_of_its_class_and_lineage() {
-        let releases: [(&str, &[&str], &[&str]); 10] = [
+        let releases: [(&str, &[&str], &[&str]); 11] = [
             (
                 "bench/bielik-7b-Q4_K_M.gguf",
                 &[],
@@ -3302,6 +3326,11 @@ pub(crate) mod tests {
                 "hf/gemma-4-31B-it-NVFP4",
                 &["google/gemma-4-31B-it"],
                 &["zlab-gemma-4-31b-it-dflash"],
+            ),
+            (
+                "bench/gemma-4-12b-it-qat-q4_0.gguf",
+                &["google/gemma-4-12B-it"],
+                &["zlab-gemma-4-12b-it-dflash"],
             ),
             (
                 "bench/qwen36-27b-Q4_K_M.gguf",
@@ -3524,7 +3553,8 @@ pub(crate) mod tests {
     /// a layer, no `attn_v` on a full layer, no per-layer input; each block is the closed one and its snapshot's shape
     /// is the closed row. Skipped where a file is not present.
     ///
-    /// **Mutation caught:** the key/value heads read as one count, or a full layer's missing `attn_v` refused.
+    /// **Mutation caught:** the key/value heads read as one count, or a full layer's missing `attn_v` refused; the end
+    /// token or a declared stop left in the words a draft never proposes.
     #[test]
     #[ignore = "reads Gemma 4 12B's 7.0 GB and 31B's 17.7 GB files from <test models>"]
     fn gemma4_12b_and_31b_are_admitted_by_their_keys() {
@@ -3565,6 +3595,14 @@ pub(crate) mod tests {
             assert!(snapshot.shape.is_exactly(
                 &tenta_execution_artifact::gemma4_text_shapes().expect("closed")[row].0
             ));
+            // the words a draft never proposes: the file's control words less the end token and `<turn|>`
+            assert_eq!(
+                model.draft_never_proposed(),
+                [
+                    0, 2, 3, 4, 46, 47, 98, 105, 255_999, 256_000, 258_880, 258_881, 258_882,
+                    258_883, 258_884
+                ]
+            );
         }
     }
 

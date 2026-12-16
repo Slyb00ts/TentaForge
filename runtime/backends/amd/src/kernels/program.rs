@@ -2831,7 +2831,7 @@ impl Program {
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,
-            Self::DeltaChunked => 18_560,
+            Self::DeltaChunked => 18_688,
             // kernel-forge's delta_wmma::GROUP_SEGMENT
             Self::DeltaWmma => 50_432,
             // kernel-forge's delta_split::GROUP_SEGMENT

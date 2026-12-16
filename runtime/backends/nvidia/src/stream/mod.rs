@@ -1291,7 +1291,7 @@ impl Namer<'_> {
             name,
             &w,
             (0, n as usize * k as usize * 2),
-            (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+            (WeightForm::Bf16Tiles { k }, Pull::Bf16),
         )?;
         Ok(Bf16 { w, k, n: padded })
     }

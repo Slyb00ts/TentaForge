@@ -11426,6 +11426,7 @@ pub(crate) fn synthetic_dflash_of(
         vocabulary: vocabulary as u32,
         selector: None,
         windows: Vec::new(),
+        never_proposed: Vec::new(),
     };
     let layout = DFlashLayout::of(&shape).expect("a layout");
     let mut image = vec![0_u8; layout.total_bytes()];

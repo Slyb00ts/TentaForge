@@ -11946,7 +11946,7 @@ fn served_file_targets(arguments: &Arguments) -> Vec<tenta_serving::dflash::Draf
 
 /// **Whether a pinned drafter whose context a snapshot carries may attach to the served model**: speculation and the
 /// drafter on, and, for one served file whose header reads, a catalogue entry that drafts for it under this composition's
-/// preference ([`serving_preference`]) other than Gemma 4's DFlash drafter (a dense model keeps no snapshot, and that
+/// preference ([`serving_preference`]) other than a Gemma 4 DFlash drafter (a dense model keeps no snapshot, and that
 /// drafter's context starts where a hit leaves its seat); a server of several models or a file whose header does not
 /// read is answered yes. A start whose drafter can never attach then plans as `--drafter off` does, and a start of Gemma
 /// 4's drafter keeps a group's wide prompt pass.
@@ -11960,7 +11960,7 @@ fn a_drafter_may_attach(arguments: &Arguments) -> bool {
             arguments.drafter_id,
             serving_preference(arguments),
         )
-        .is_some_and(|id| id != tenta_serving::dflash::SERVING_GEMMA4_DFLASH),
+        .is_some_and(|id| !tenta_serving::dflash::GEMMA4_DFLASH.contains(&id)),
         _ => true,
     }
 }
@@ -30901,6 +30901,7 @@ mod ",
     #[test]
     fn a_one_shots_snapshot_page_counts_its_drafters_context_section() {
         let dflash2 = tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5120,
             hidden_dim: 17_408,
             block_size: 16,

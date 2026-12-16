@@ -44,7 +44,7 @@ pub const GROUPED_GROUPS: usize = 4;
 /// # Errors
 /// Only a builder error.
 pub fn bf16_gemm(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, "bf16_gemm", TILES, 1, false, false, 1, 2)
+    build(target, "bf16_gemm", TILES, 1, false, false, false, 1, 2)
 }
 
 /// Builds `bf16_gemm_g4` for `target`: [`bf16_gemm`] over activations already rounded to BF16 (`x` BF16 rows
@@ -64,6 +64,7 @@ pub fn bf16_gemm_grouped(target: Target) -> Result<PtxKernel, EmitError> {
         GROUPED_TILES,
         GROUPED_GROUPS,
         true,
+        false,
         false,
         1,
         2,
@@ -89,6 +90,7 @@ pub fn bf16_gemm_split(target: Target) -> Result<PtxKernel, EmitError> {
         GROUPED_GROUPS,
         true,
         false,
+        true,
         SPLITS,
         2,
     )
@@ -111,6 +113,7 @@ pub fn bf16_gemm_sliced(target: Target) -> Result<PtxKernel, EmitError> {
         1,
         false,
         false,
+        true,
         0,
         SLICED_CHUNKS_IN_FLIGHT,
     )
@@ -131,6 +134,7 @@ pub fn bf16_gemm_sliced_bf16(target: Target) -> Result<PtxKernel, EmitError> {
         1,
         true,
         false,
+        true,
         0,
         SLICED_CHUNKS_IN_FLIGHT,
     )
@@ -149,6 +153,7 @@ pub fn bf16_gemm_sliced_bf16_out(target: Target) -> Result<PtxKernel, EmitError>
         "bf16_gemm_sliced_bf16_out",
         1,
         1,
+        true,
         true,
         true,
         0,
@@ -291,6 +296,7 @@ fn build(
     groups: usize,
     bf16_x: bool,
     bf16_out: bool,
+    tile_major: bool,
     splits: u32,
     depth: usize,
 ) -> Result<PtxKernel, EmitError> {
@@ -355,29 +361,58 @@ fn build(
     let valid = p(&mut k);
     k.line(format!("setp.lt.u32 {valid}, {tok}, {m};"));
 
-    // Weight pointers per tile: rows (base + 16 i + g) and (+8), clamped to the last row (their results are not stored),
-    // at this thread's 32 bytes of each 64-element chunk; activations at the token's matching 64 bytes (32 of BF16).
-    let (tw, tx, row_bytes, r64) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
-    k.line(format!("mul.wide.u32 {tw}, {t}, 32;"));
+    // Weight pointers per tile. Tile-major ([`bf16_tile_major_repack`], the projections): tile `base / 16 + i` (clamped
+    // to the last tile; its results are not stored) is `K / 64` blocks of 2 KB, a block a chunk of 64 `k`, and this
+    // thread's 32 bytes of row `g` are at `128 g + 32 t` of the block, of row `g + 8` 1 KB on. Row-major (a head or a word table, read as released): rows (base + 16 i + g) and
+    // (+8), clamped to the last row, at this thread's 32 bytes of each 64-element chunk. Activations at the token's
+    // matching 64 bytes (32 of BF16).
+    let (tx, r64) = (rd(&mut k), rd(&mut k));
+    let row = r(&mut k);
     k.line(format!(
         "mul.wide.u32 {tx}, {t}, {};",
         if bf16_x { 32 } else { 64 }
     ));
-    k.line(format!("mul.wide.u32 {row_bytes}, {kk}, 2;"));
-    let (row, rowc) = (r(&mut k), r(&mut k));
     let mut wp: Vec<[Reg; 2]> = Vec::new();
-    for i in 0..tiles {
-        let pair = [rd(&mut k), rd(&mut k)];
-        for (half, ptr) in pair.iter().enumerate() {
-            k.line(format!("add.u32 {row}, {base}, {};", 16 * i + 8 * half));
-            k.line(format!("add.u32 {row}, {row}, {g};"));
-            k.line(format!("min.u32 {rowc}, {row}, {last_row};"));
-            k.line(format!("cvt.u64.u32 {r64}, {rowc};"));
-            k.line(format!("mad.lo.u64 {ptr}, {r64}, {row_bytes}, {w};"));
-            k.line(format!("add.u64 {ptr}, {ptr}, {tw};"));
+    if tile_major {
+        let lane16 = rd(&mut k);
+        let (tile_at, last_tile, chunks_all) = (r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("shr.u32 {chunks_all}, {kk}, 6;"));
+        k.line(format!("shr.u32 {last_tile}, {last_row}, 4;"));
+        k.line(format!("mul.lo.u32 {tile_at}, {t}, 32;"));
+        k.line(format!("mad.lo.u32 {tile_at}, {g}, 128, {tile_at};"));
+        k.line(format!("cvt.u64.u32 {lane16}, {tile_at};"));
+        for i in 0..tiles {
+            let pair = [rd(&mut k), rd(&mut k)];
+            k.line(format!("shr.u32 {tile_at}, {base}, 4;"));
+            k.line(format!("add.u32 {tile_at}, {tile_at}, {i};"));
+            k.line(format!("min.u32 {tile_at}, {tile_at}, {last_tile};"));
+            k.line(format!("mul.wide.u32 {r64}, {tile_at}, {chunks_all};"));
+            k.line(format!("shl.b64 {r64}, {r64}, 11;"));
+            k.line(format!("add.u64 {}, {w}, {r64};", pair[0]));
+            k.line(format!("add.u64 {}, {}, {lane16};", pair[0], pair[0]));
+            k.line(format!("add.u64 {}, {}, 1024;", pair[1], pair[0]));
+            wp.push(pair);
         }
-        wp.push(pair);
+    } else {
+        let (tw, row_bytes) = (rd(&mut k), rd(&mut k));
+        k.line(format!("mul.wide.u32 {tw}, {t}, 32;"));
+        k.line(format!("mul.wide.u32 {row_bytes}, {kk}, 2;"));
+        let rowc = r(&mut k);
+        for i in 0..tiles {
+            let pair = [rd(&mut k), rd(&mut k)];
+            for (half, ptr) in pair.iter().enumerate() {
+                k.line(format!("add.u32 {row}, {base}, {};", 16 * i + 8 * half));
+                k.line(format!("add.u32 {row}, {row}, {g};"));
+                k.line(format!("min.u32 {rowc}, {row}, {last_row};"));
+                k.line(format!("cvt.u64.u32 {r64}, {rowc};"));
+                k.line(format!("mad.lo.u64 {ptr}, {r64}, {row_bytes}, {w};"));
+                k.line(format!("add.u64 {ptr}, {ptr}, {tw};"));
+            }
+            wp.push(pair);
+        }
     }
+    // a chunk on: a 2 KB block tile-major, 128 bytes of a row; a thread's second 16 bytes of a row 16 on either way
+    let (w_step, w_hi) = if tile_major { (2048, 16) } else { (128, 16) };
     let elem = if bf16_x { 1 } else { 2 };
     let xp = rd(&mut k);
     k.line(format!("mul.wide.u32 {xp}, {tokc}, {kk};"));
@@ -481,7 +516,7 @@ fn build(
         let (z, off, off_x, plane) = (r(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
         k.line(format!("mov.u32 {z}, %ctaid.z;"));
         k.line(format!("mul.lo.u32 {tmp_split}, {z}, {steps};"));
-        k.line(format!("mul.wide.u32 {off}, {tmp_split}, 128;"));
+        k.line(format!("mul.wide.u32 {off}, {tmp_split}, {w_step};"));
         k.line(format!(
             "mul.wide.u32 {off_x}, {tmp_split}, {};",
             128 * elem
@@ -516,7 +551,7 @@ fn build(
                     lo[0], lo[1], lo[2], lo[3]
                 ));
                 k.line(format!(
-                    "{pre}ld.global.v4.u32 {{{}, {}, {}, {}}}, [{ptr}+16];",
+                    "{pre}ld.global.v4.u32 {{{}, {}, {}, {}}}, [{ptr}+{w_hi}];",
                     hi[0], hi[1], hi[2], hi[3]
                 ));
             }
@@ -536,7 +571,7 @@ fn build(
         }
         for pair in &wp {
             for ptr in pair {
-                k.line(format!("{pre}add.u64 {ptr}, {ptr}, 128;"));
+                k.line(format!("{pre}add.u64 {ptr}, {ptr}, {w_step};"));
             }
         }
         for xp in &xps {
@@ -889,7 +924,7 @@ fn build_tiled(target: Target, block: TiledBlock, bf16_out: bool) -> Result<PtxK
     // last row, and of the tokens (token q / 8 the same), clamped to the last token (their outputs are not stored); each
     // the global address of the next chunk to copy and its place in a stage.
     let (piece, low) = (r(&mut k), r(&mut k));
-    let mut pieces: Vec<(Reg, Reg)> = Vec::new();
+    let mut pieces: Vec<(Reg, Reg, u32)> = Vec::new();
     for (base, count, first, last, area) in
         [(w, tn, row0, last_row, 0), (x, tm, tok0, one_less, x_area)]
     {
@@ -910,23 +945,39 @@ fn build_tiled(target: Target, block: TiledBlock, bf16_out: bool) -> Result<PtxK
             k.line(format!("mad.lo.u32 {place}, {piece}, 16, {place};"));
             k.line(format!("add.u32 {at}, {at}, {first};"));
             k.line(format!("min.u32 {at}, {at}, {last};"));
-            k.line(format!("mul.wide.u32 {wide}, {at}, {kk};"));
-            k.line(format!("shl.b64 {wide}, {wide}, 1;"));
-            k.line(format!("add.u64 {ptr}, {base}, {wide};"));
-            k.line(format!("and.b32 {at}, {q32}, 7;"));
-            k.line(format!("mad.wide.u32 {ptr}, {at}, 16, {ptr};"));
-            pieces.push((ptr, place));
+            if area == 0 {
+                // the weights tile-major ([`bf16_tile_major_repack`]): row `at`'s tile is `K / 64` blocks of 2 KB, its
+                // piece `p` (the row's 16 bytes `16 p` of the chunk) at `128 (at % 16) + 16 p`; a chunk on is 2 KB on
+                k.line(format!("shr.u32 {piece}, {at}, 4;"));
+                k.line(format!("mul.wide.u32 {wide}, {piece}, {steps};"));
+                k.line(format!("shl.b64 {wide}, {wide}, 11;"));
+                k.line(format!("add.u64 {ptr}, {base}, {wide};"));
+                k.line(format!("and.b32 {low}, {at}, 15;"));
+                k.line(format!("and.b32 {piece}, {q32}, 7;"));
+                k.line(format!("shl.b32 {piece}, {piece}, 4;"));
+                k.line(format!("mad.lo.u32 {low}, {low}, 128, {piece};"));
+                k.line(format!("cvt.u64.u32 {wide}, {low};"));
+                k.line(format!("add.u64 {ptr}, {ptr}, {wide};"));
+                pieces.push((ptr, place, 2048));
+            } else {
+                k.line(format!("mul.wide.u32 {wide}, {at}, {kk};"));
+                k.line(format!("shl.b64 {wide}, {wide}, 1;"));
+                k.line(format!("add.u64 {ptr}, {base}, {wide};"));
+                k.line(format!("and.b32 {at}, {q32}, 7;"));
+                k.line(format!("mad.wide.u32 {ptr}, {at}, 16, {ptr};"));
+                pieces.push((ptr, place, 128));
+            }
         }
     }
     // Copies the next chunk (where one is left) into the stage at `put` and moves on; one commit group either way.
     let issue = |k: &mut KernelBuilder| {
         k.line(format!("setp.lt.u32 {ahead}, {issued}, {steps};"));
-        for &(ptr, place) in &pieces {
+        for &(ptr, place, on) in &pieces {
             k.line(format!("add.u32 {at}, {put}, {place};"));
             k.line(format!(
                 "@{ahead} cp.async.cg.shared.global [{at}], [{ptr}], 16;"
             ));
-            k.line(format!("@{ahead} add.u64 {ptr}, {ptr}, 128;"));
+            k.line(format!("@{ahead} add.u64 {ptr}, {ptr}, {on};"));
         }
         k.line("cp.async.commit_group;");
         k.line(format!("add.u32 {issued}, {issued}, 1;"));
@@ -1167,6 +1218,35 @@ pub fn launch_config_grouped(k: u32, n: u32, m: u32) -> Result<LaunchConfig, Bf1
         1,
     ];
     Ok(config)
+}
+
+/// **A BF16 matrix's tile-major layout**, the one every BF16 product reads (`[N, K]` rows as released, `N` a multiple
+/// of 16, `K` of 64): tile `r` (rows `16 r .. 16 r + 15`) is `K / 64` blocks of 2 KB, block `c` the chunk `64 c .. 64 c +
+/// 63`, holding at `128 i` the chunk's 128 bytes of row `16 r + i`. A decode warp's chunk is one contiguous 2 KB read
+/// (row-major, its 16 rows were 128 bytes each `2 K` apart) and a prompt block's copy keeps the row-major copy's lines:
+/// a 128-byte global line is one row's piece of the chunk, written whole to its row of the stage (the lanes' order of
+/// a first version, a thread's 32 bytes contiguous, split every line over two rows: a third of the sectors and half the
+/// shared wavefronts in excess, the prompt product 27 % slower). The same bytes, placed; a product's operands, and so
+/// its bits, are the row-major product's.
+///
+/// # Panics
+/// If `n` is not a multiple of 16, `k` of 64, or `rows` is not `n * k * 2` bytes.
+#[must_use]
+pub fn bf16_tile_major_repack(rows: &[u8], n: usize, k: usize) -> Vec<u8> {
+    assert!(n.is_multiple_of(16) && k.is_multiple_of(64) && rows.len() == n * k * 2);
+    let chunks = k / 64;
+    let mut out = vec![0u8; rows.len()];
+    for tile in 0..n / 16 {
+        for chunk in 0..chunks {
+            let block = (tile * chunks + chunk) * 2048;
+            for i in 0..16 {
+                let from = (tile * 16 + i) * k * 2 + chunk * 128;
+                let to = block + i * 128;
+                out[to..to + 128].copy_from_slice(&rows[from..from + 128]);
+            }
+        }
+    }
+    out
 }
 
 /// Rounds an `f32` to BF16 bits, to nearest even (NaN stays a NaN).
@@ -1525,6 +1605,8 @@ mod card {
                 .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
                 .collect();
             let wb = upload(&card, &w);
+            // the plain kernel (a head's reader) reads the rows as released, the tiled and sliced ones tile-major
+            let wt = upload(&card, &bf16_tile_major_repack(&w, n as usize, k as usize));
             for m in [1u32, 8, 9, 128, 1000, 2048] {
                 let x = activations(m as usize, k as usize, &mut rng);
                 let xb = upload(
@@ -1541,7 +1623,7 @@ mod card {
                 let want = read(&want, bytes);
                 for block in TiledBlock::ALL {
                     got.fill(0xa5).unwrap();
-                    ks.tiled(block, &wb, &xh, &got, (k, n), m);
+                    ks.tiled(block, &wt, &xh, &got, (k, n), m);
                     card.synchronize().unwrap();
                     let got = read(&got, bytes);
                     let differ = want
@@ -1566,8 +1648,8 @@ mod card {
                     );
                     want_s.fill(0x5a).unwrap();
                     got_s.fill(0xa5).unwrap();
-                    ks.sliced(false, &wb, &xb, &want_s, (k, n), (m, slices));
-                    ks.sliced(true, &wb, &xh, &got_s, (k, n), (m, slices));
+                    ks.sliced(false, &wt, &xb, &want_s, (k, n), (m, slices));
+                    ks.sliced(true, &wt, &xh, &got_s, (k, n), (m, slices));
                     card.synchronize().unwrap();
                     assert_eq!(
                         read(&got_s, plane_bytes),
@@ -1760,6 +1842,7 @@ mod card {
                             1,
                             false,
                             false,
+                            true,
                             0,
                             d,
                         )
@@ -1781,7 +1864,9 @@ mod card {
             let w: Vec<u8> = (0..(k * n) as usize)
                 .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
                 .collect();
-            let copies: Vec<DeviceBuffer> = (0..40).map(|_| upload(&card, &w)).collect();
+            let copies: Vec<DeviceBuffer> = (0..40)
+                .map(|_| upload(&card, &bf16_tile_major_repack(&w, n as usize, k as usize)))
+                .collect();
             let x = activations(m as usize, k as usize, &mut rng);
             let xb = upload(
                 &card,
@@ -1852,7 +1937,18 @@ mod card {
         for d in [2_usize, 3, 4] {
             let f = load_kernel(
                 &card,
-                build(t, &format!("bf16_gemm_d{d}"), TILES, 1, false, false, 1, d).unwrap(),
+                build(
+                    t,
+                    &format!("bf16_gemm_d{d}"),
+                    TILES,
+                    1,
+                    false,
+                    false,
+                    false,
+                    1,
+                    d,
+                )
+                .unwrap(),
                 &mut keep,
             )
             .unwrap();
@@ -1889,7 +1985,11 @@ mod card {
             out.read(&mut answer).unwrap();
             answers.push(answer);
         }
-        // the sliced kernel, one slice, at the head
+        // the sliced kernel, one slice, at the head: the same rows tile-major
+        let tiled_copies: Vec<DeviceBuffer> = {
+            let tiled = bf16_tile_major_repack(&w, n as usize, k as usize);
+            (0..3).map(|_| upload(&card, &tiled)).collect()
+        };
         let cs = launch_config_sliced(k, n, m, 1).unwrap();
         for (d, f) in kernels.iter().filter(|(d, _)| [4, 6].contains(d)) {
             let run = |wb: &DeviceBuffer| {
@@ -1909,11 +2009,11 @@ mod card {
                 )
                 .unwrap();
             };
-            run(&copies[0]);
+            run(&tiled_copies[0]);
             card.synchronize().unwrap();
             let start = std::time::Instant::now();
             for _ in 0..3 {
-                for wb in &copies {
+                for wb in &tiled_copies {
                     run(wb);
                 }
             }
@@ -1923,7 +2023,7 @@ mod card {
                 " sliced-d{d} {us:.0} us {:.1} GB/s",
                 w.len() as f64 / us / 1e3
             );
-            run(&copies[0]);
+            run(&tiled_copies[0]);
             let mut answer = vec![0_u8; (m * n * 4) as usize];
             out.read(&mut answer).unwrap();
             answers.push(answer);
@@ -1956,7 +2056,9 @@ mod card {
             let w: Vec<u8> = (0..(k * n) as usize)
                 .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
                 .collect();
-            let copies: Vec<_> = (0..4).map(|_| upload(&card, &w)).collect();
+            let copies: Vec<_> = (0..4)
+                .map(|_| upload(&card, &bf16_tile_major_repack(&w, n as usize, k as usize)))
+                .collect();
             let bytes = f64::from(k) * f64::from(n) * 2.0;
             for m in [16u32, 32, 64, 128] {
                 let x = activations(m as usize, k as usize, &mut rng);
@@ -2042,7 +2144,7 @@ mod card {
             let w: Vec<u8> = (0..(k * n) as usize)
                 .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
                 .collect();
-            let wb = upload(&card, &w);
+            let wb = upload(&card, &bf16_tile_major_repack(&w, n as usize, k as usize));
             let x = activations(m as usize, k as usize, &mut rng);
             let xb = upload(
                 &card,

@@ -10,8 +10,8 @@
 
 use tenta_backend_nvidia::driver::{Arg, Driver, ModuleMap};
 use tenta_backend_nvidia::emitter::kernels::bf16_gemm::{
-    SPLITS, bf16_gemm_split, bf16_sum_splits, f32_to_bf16_bits, launch_config_split,
-    round_rows_bf16, round_rows_launch_config,
+    SPLITS, bf16_gemm_split, bf16_sum_splits, bf16_tile_major_repack, f32_to_bf16_bits,
+    launch_config_split, round_rows_bf16, round_rows_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -58,12 +58,14 @@ fn a_split_product_is_its_values_and_a_rows_bits_do_not_depend_on_the_batch() {
             .map(|_| f32_to_bf16_bits(rng.unit(0.2)))
             .collect();
         let w = card.alloc(n * k * 2).unwrap();
-        w.write(
+        w.write(&bf16_tile_major_repack(
             &weights
                 .iter()
                 .flat_map(|b| b.to_le_bytes())
                 .collect::<Vec<u8>>(),
-        )
+            n,
+            k,
+        ))
         .unwrap();
         let tokens = 70usize;
         let x: Vec<f32> = (0..tokens * k).map(|_| rng.unit(3.0)).collect();

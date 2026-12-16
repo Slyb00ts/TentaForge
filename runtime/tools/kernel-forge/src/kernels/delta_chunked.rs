@@ -36,10 +36,18 @@ const WIDTH: usize = 128;
 /// State elements one thread holds of each of its values.
 const SLICE: usize = WIDTH / LANES;
 const ROW_BYTES: usize = WIDTH * 4;
+/// The bytes of one lane's slice of the staged group, padded by one read's width. The four lanes
+/// of a value pair read the same element of their own slices at once; unpadded, the slices begin
+/// `2,048` bytes apart, a whole number of turns of the workgroup memory's banks, so every staged
+/// read of the projection and the carry met itself four times in the same banks. The pad puts the
+/// four lanes on four different groups of banks, and nothing but addresses moves.
+const SLICE_STRIDE: usize = SLICE * GROUP * 4 + 16;
+/// One staged operand of the group, every lane's padded slice.
+const STAGED_BYTES: usize = LANES * SLICE_STRIDE;
 
 const KEYS: usize = 0;
-const QUERIES: usize = KEYS + GROUP * ROW_BYTES;
-const CROSS_KEY: usize = QUERIES + GROUP * ROW_BYTES;
+const QUERIES: usize = KEYS + STAGED_BYTES;
+const CROSS_KEY: usize = QUERIES + STAGED_BYTES;
 const CROSS_QUERY: usize = CROSS_KEY + GROUP * GROUP * 4;
 const CUMULATIVE: usize = CROSS_QUERY + GROUP * GROUP * 4;
 const STRENGTH: usize = CUMULATIVE + GROUP * 4;
@@ -127,7 +135,7 @@ pub fn write() -> String {
     out.comment("this thread's own lane of workgroup memory, which is still one element a thread");
     out.line("v_lshlrev_b32 v2, 2, v0");
     out.comment("and where in the staged group its slice of the row begins");
-    out.line(&format!("v_mul_u32_u24 v5, {}, v4", SLICE * GROUP * 4));
+    out.line(&format!("v_mul_u32_u24 v5, {SLICE_STRIDE}, v4"));
     out.line("s_mov_b32 s33, 0");
 
     out.label(".Lgroup");
@@ -160,6 +168,18 @@ pub fn write() -> String {
     out.comment("one wait for all of them, not one for each");
     out.line("s_waitcnt vmcnt(0)");
     out.line(&format!("v_mul_lo_u32 v{}, {}, v0", TMP, GROUP * 4));
+    out.comment("and past the pad of every slice before its own");
+    out.line(&format!(
+        "v_lshrrev_b32 v{}, {}, v0",
+        TMP + 1,
+        SLICE.trailing_zeros()
+    ));
+    out.line(&format!(
+        "v_lshlrev_b32 v{0}, {1}, v{0}",
+        TMP + 1,
+        (SLICE_STRIDE - SLICE * GROUP * 4).trailing_zeros()
+    ));
+    out.line(&format!("v_add_u32 v{}, v{}, v{}", TMP, TMP, TMP + 1));
     for quarter in 0..GROUP / 4 {
         out.line(&format!(
             "v_add_u32 v{}, {}, v{}",
@@ -471,6 +491,17 @@ pub fn write() -> String {
         UNROLL * GROUP * 4
     ));
     out.line(&format!("s_add_u32 s35, s35, {UNROLL}"));
+    out.comment("the next element opens a lane's slice: step over its pad");
+    out.line(&format!("s_and_b32 s36, s35, {}", SLICE - 1));
+    out.line("s_cmp_eq_u32 s36, 0");
+    out.line(&format!(
+        "s_cselect_b32 s36, {}, 0",
+        SLICE_STRIDE - SLICE * GROUP * 4
+    ));
+    out.line(&format!("v_add_u32 v{row_address}, s36, v{row_address}"));
+    out.line(&format!(
+        "v_add_u32 v{column_address}, s36, v{column_address}"
+    ));
     out.line(&format!("s_cmp_lt_u32 s35, {WIDTH}"));
     out.line("s_cbranch_scc1 .Lgram");
     out.comment("the decay between the two tokens of the entry, and the triangle it belongs to");

@@ -1413,6 +1413,12 @@ impl NvidiaStreamEngine {
                 s.m,
             )?;
         } else {
+            // the matrix is tile-major (`bf16_tile_major_repack`): a half begins on a tile
+            if !heads.is_multiple_of(16) {
+                return Err(EngineError(format!(
+                    "{heads} value heads do not end on a 16-row tile of the joined beta and alpha"
+                )));
+            }
             let beta_w = view(&gdn.beta_alpha.w, 0, heads, hidden as usize * 2)?;
             let alpha_w = view(&gdn.beta_alpha.w, heads, heads, hidden as usize * 2)?;
             let rounded = self.rounded(&b.x, hidden, s.m)?;

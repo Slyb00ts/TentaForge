@@ -1902,7 +1902,8 @@ fn weight_cut(
                     "{name}: NVFP4 needs the block-scaled matrix unit"
                 )));
             }
-            if !whole(16, 64) {
+            // whole blocks of two steps' scales (`mxfp4_gemm::nvfp4_scale_tile_major_repack`)
+            if !whole(16, 128) {
                 return Err(EngineError(format!(
                     "{name}: an NVFP4 matrix of {n} rows by {k} columns"
                 )));
@@ -1939,7 +1940,7 @@ fn weight_cut(
                 name,
                 &data,
                 (0, nu * ku * 2),
-                (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+                (WeightForm::Bf16Tiles { k }, Pull::Bf16),
             )?;
             Ok(matrix(
                 data,

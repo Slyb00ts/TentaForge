@@ -7003,13 +7003,33 @@ impl PluginHost {
                 reason: "the plan names no source to convert".to_owned(),
             }),
         };
-        let image = match converted_image {
+        let mut image = match converted_image {
             Ok(image) => image,
             Err(refusal) => {
                 self.give_back_row(opened);
                 return Err(refused("converting the pinned drafter", &refusal));
             }
         };
+        // the target file's control words a draft never proposes, where the backend's head masks them and the shape
+        // carries them (a windowed drafter without a selector, profile version 4; ADR-0016 amendment of 2026-12-16)
+        if let (DrafterImage::DFlash(image), Some(model)) = (&mut image, target.as_deref())
+            && crate::backend::drafter_masks_never_proposed(self.chosen)
+            && image.shape.selector.is_none()
+            && image.shape.has_layer_windows()
+        {
+            image.shape.never_proposed = model
+                .draft_never_proposed()
+                .into_iter()
+                .filter(|word| *word < image.shape.vocabulary)
+                .take(tenta_serving::dflash::MAX_NEVER_PROPOSED)
+                .collect();
+            if !image.shape.never_proposed.is_empty() {
+                println!(
+                    "tenta drafter_never_proposed words={}",
+                    image.shape.never_proposed.len()
+                );
+            }
+        }
         let converted = started.elapsed();
         let described = image.describe(entry);
         // What the card had free before the drafter, to hold its load to its plan: read once the host's own converted

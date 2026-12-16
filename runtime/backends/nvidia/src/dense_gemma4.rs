@@ -2562,7 +2562,7 @@ impl Image<'_> {
                 name,
                 &weights,
                 (0, bytes),
-                (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+                (WeightForm::Bf16Tiles { k }, Pull::Bf16),
             )?;
             return Ok(Gemma4Matrix {
                 weights: MatrixWeights::Bf16(weights),

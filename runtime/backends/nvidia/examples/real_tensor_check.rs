@@ -14,7 +14,10 @@ mod real {
     use tenta_backend_nvidia::{
         driver::{Arg, Card, DeviceBuffer, Driver},
         emitter::kernels::{
-            mxfp4_gemm::{launch_config, nvfp4_w4a4_gemm_tile_major, tile_major_repack},
+            mxfp4_gemm::{
+                launch_config, nvfp4_scale_tile_major_repack, nvfp4_w4a4_gemm_tile_major,
+                tile_major_repack,
+            },
             mxfp4_quantize::{launch_config as quant_config, nvfp4_quantize_f32},
             q8_gemm::{
                 gemm_launch_config, q8_gemm_s8, q8_quantize_f32, q8_tile_major_repack,
@@ -107,7 +110,7 @@ mod real {
             None,
         )?;
         let wd = up(&card, &tile_major_repack(&data, n, k))?;
-        let ws = up(&card, &scales)?;
+        let ws = up(&card, &nvfp4_scale_tile_major_repack(&scales, n, k))?;
         let out = card.alloc(m * n * 4)?;
         let cfg = launch_config(k as u32, n as u32, m as u32).map_err(|e| format!("{e:?}"))?;
         gemm.launch(

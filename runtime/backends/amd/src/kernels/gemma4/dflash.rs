@@ -2875,6 +2875,7 @@ mod rank_share_tests {
     /// z-lab's Gemma 4 31B drafter's published shape.
     fn gemma4_31b() -> DFlashShape {
         DFlashShape {
+            never_proposed: Vec::new(),
             model_dim: 5376,
             hidden_dim: 21_504,
             block_size: 16,

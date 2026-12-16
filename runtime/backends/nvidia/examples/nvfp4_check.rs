@@ -15,8 +15,8 @@ mod real {
         driver::{Arg, Card, DeviceBuffer, Driver},
         emitter::kernels::{
             mxfp4_gemm::{
-                launch_config, launch_config_tiled, nvfp4_w4a4_gemm_tile_major,
-                nvfp4_w4a4_gemm_tiled, tile_major_repack,
+                launch_config, launch_config_tiled, nvfp4_scale_tile_major_repack,
+                nvfp4_w4a4_gemm_tile_major, nvfp4_w4a4_gemm_tiled, tile_major_repack,
             },
             mxfp4_quantize::{launch_config as quant_config, nvfp4_quantize_f32},
         },
@@ -206,7 +206,7 @@ mod real {
             .collect();
         let scale2 = 0.0123f32;
         let wd = up(&card, &tile_major_repack(&w_codes, n, k))?;
-        let ws = up(&card, &w_scales)?;
+        let ws = up(&card, &nvfp4_scale_tile_major_repack(&w_scales, n, k))?;
         let out = card.alloc(m * n * 4)?;
         let w_real = dequantise(&w_codes, &w_scales, n, k);
         let x_real = dequantise(&want_data, &want_scales, m, k);

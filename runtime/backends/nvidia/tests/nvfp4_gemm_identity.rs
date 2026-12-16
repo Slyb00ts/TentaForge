@@ -177,7 +177,7 @@ fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
         let w_scales = scales(n);
         let x_scales = scales(most);
         let wd = upload(&card, &g::tile_major_repack(&w_codes, n, k));
-        let ws = upload(&card, &w_scales);
+        let ws = upload(&card, &g::nvfp4_scale_tile_major_repack(&w_scales, n, k));
         let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
         let out = card.alloc(most * n * 4).expect("the output");
         let run = |function: &Function,
@@ -384,7 +384,7 @@ fn every_bf16_output_nvfp4_product_answers_a_row_the_same_bytes() {
         let w_scales = scales(n);
         let x_scales = scales(most);
         let wd = upload(&card, &g::tile_major_repack(&w_codes, n, k));
-        let ws = upload(&card, &w_scales);
+        let ws = upload(&card, &g::nvfp4_scale_tile_major_repack(&w_scales, n, k));
         let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
         let out = card.alloc(most * n * 2).expect("the output");
         let run = |function: &Function,
@@ -892,7 +892,10 @@ fn the_fused_feed_forward_equals_the_two_products_and_the_quantiser() {
         let x_scales = scales(most, &|_| None);
         let gd = upload(&card, &g::tile_major_repack(&gate_codes, n, k));
         let ud = upload(&card, &g::tile_major_repack(&up_codes, n, k));
-        let (gs, us) = (upload(&card, &gate_scales), upload(&card, &up_scales));
+        let (gs, us) = (
+            upload(&card, &g::nvfp4_scale_tile_major_repack(&gate_scales, n, k)),
+            upload(&card, &g::nvfp4_scale_tile_major_repack(&up_scales, n, k)),
+        );
         let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
         let gate_out = card.alloc(most * n * 4).expect("the gate row");
         let up_out = card.alloc(most * n * 4).expect("the up row");
@@ -1082,7 +1085,10 @@ fn the_fused_geglu_equals_the_two_products_the_geglu_and_the_quantiser() {
         let x_scales = scales(most, &|_| None);
         let gd = upload(&card, &g::tile_major_repack(&gate_codes, n, k));
         let ud = upload(&card, &g::tile_major_repack(&up_codes, n, k));
-        let (gs, us) = (upload(&card, &gate_scales), upload(&card, &up_scales));
+        let (gs, us) = (
+            upload(&card, &g::nvfp4_scale_tile_major_repack(&gate_scales, n, k)),
+            upload(&card, &g::nvfp4_scale_tile_major_repack(&up_scales, n, k)),
+        );
         let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
         let gate_out = card.alloc(most * n * 4).expect("the gate row");
         let up_out = card.alloc(most * n * 4).expect("the up row");
@@ -1340,7 +1346,7 @@ fn the_nvfp4_quantiser_and_product_answer_the_definition() {
         let w_scales: Vec<u8> = (0..n * k / 16).map(|_| 20 + (next() % 60) as u8).collect();
         let (wd, ws) = (
             upload(&card, &g::tile_major_repack(&w_codes, n, k)),
-            upload(&card, &w_scales),
+            upload(&card, &g::nvfp4_scale_tile_major_repack(&w_scales, n, k)),
         );
         let (xc, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
         let out = card.alloc(m * n * 4).expect("the output");
