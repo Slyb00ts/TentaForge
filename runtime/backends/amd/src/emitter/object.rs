@@ -48,8 +48,8 @@ use super::{
     DeltaWmmaKernelIr, DflashConvKernelIr, DspineBridgeKernelIr, ElementwiseKernelIr,
     EmbedGatherBf16KernelIr, EmbedGatherKernelIr, EmbedGatherQ4KernelIr, EmbedGatherQ5KernelIr,
     EmbedGatherQ6KernelIr, EmbedGatherQ8KernelIr, Emitter, EmitterError, ExchangeFlagsKernelIr,
-    F16GemmF16KernelIr, F16GemmF16T16KernelIr, F16GemmF16T32KernelIr, F32AddKernelIr,
-    F32ArgmaxKernelIr, F32DotKernelIr, F32Top16KernelIr, Fp4ProbeKernelIr,
+    F16GemmF16KernelIr, F16GemmF16T16KernelIr, F16GemmF16T32KernelIr, F16GemmF16T128KernelIr,
+    F32AddKernelIr, F32ArgmaxKernelIr, F32DotKernelIr, F32Top16KernelIr, Fp4ProbeKernelIr,
     Fp8ChannelActivationKernelIr, Fp8ChannelMaximumKernelIr, Fp8ChannelR32T16KernelIr,
     Fp8ChannelR64T16KernelIr, Fp8ChannelR64T64KernelIr, Fp8ChannelT256KernelIr,
     Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr, Fp8QuantizeHalfKernelIr, GatedSiluKernelIr,
@@ -146,8 +146,8 @@ use super::{
     embed_gather_bf16_program, embed_gather_program, embed_gather_q4_program,
     embed_gather_q5_program, embed_gather_q6_program, embed_gather_q8_program,
     exchange_flags_program, f16_gemm_f16_program, f16_gemm_f16_t16_program,
-    f16_gemm_f16_t32_program, f32_add_program, f32_argmax_program, f32_dot_program,
-    f32_top16_program, fp4_probe_program, fp8_channel_activation_program,
+    f16_gemm_f16_t32_program, f16_gemm_f16_t128_program, f32_add_program, f32_argmax_program,
+    f32_dot_program, f32_top16_program, fp4_probe_program, fp8_channel_activation_program,
     fp8_channel_maximum_program, fp8_channel_r32_t16_program, fp8_channel_r64_t16_program,
     fp8_channel_r64_t64_program, fp8_channel_t256_program, fp8_decode_probe_program,
     fp8_probe_program, fp8_quantize_half_program, gated_silu_program, gated_silu_q8_program,
@@ -668,6 +668,10 @@ pub(super) fn build_bf16_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, 
 
 pub(super) fn build_f16_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, f16_gemm_f16_t16_spec())
+}
+
+pub(super) fn build_f16_gemm_f16_t128(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, f16_gemm_f16_t128_spec())
 }
 
 pub(super) fn build_bf16_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -3670,6 +3674,18 @@ fn bf16_gemm_f16_t16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000b,
         source_bytes: Bf16GemmF16T16KernelIr::V1.canonical_bytes(),
         program: bf16_gemm_f16_t16_program().to_vec(),
+    }
+}
+
+/// The F16 matrix product at a sixteen-token tile (Gemma 4), with its own register granule.
+fn f16_gemm_f16_t128_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-f16-gemm-f16-t128-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: F16GemmF16T128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0018,
+        source_bytes: F16GemmF16T128KernelIr::V1.canonical_bytes(),
+        program: f16_gemm_f16_t128_program().to_vec(),
     }
 }
 
@@ -8121,6 +8137,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-bf16-gemm-f16-t1-v1" => Ok(bf16_gemm_f16_t1_spec()),
         "gfx1201-bf16-gemm-f16-t16-v1" => Ok(bf16_gemm_f16_t16_spec()),
         "gfx1201-f16-gemm-f16-t16-v1" => Ok(f16_gemm_f16_t16_spec()),
+        "gfx1201-f16-gemm-f16-t128-v1" => Ok(f16_gemm_f16_t128_spec()),
         "gfx1201-bf16-gemm-f16-t32-v1" => Ok(bf16_gemm_f16_t32_spec()),
         "gfx1201-f16-gemm-f16-t32-v1" => Ok(f16_gemm_f16_t32_spec()),
         "gfx1201-embed-gather-bf16-v1" => Ok(embed_gather_bf16_spec()),

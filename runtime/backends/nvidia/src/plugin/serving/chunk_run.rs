@@ -354,6 +354,8 @@ impl<E: StepEngine> ServedModel<E> {
                     .collect();
                 served.stepped(&all, false, |engine| engine.step_wide_run(&wide))?;
                 ran.set(true);
+                #[cfg(test)]
+                JOINED_PASSES.fetch_add(wide.len(), std::sync::atomic::Ordering::Relaxed);
                 served.seats.set_held(seat, first + at);
                 if let Some(chunk) = passes.last().and_then(|pass| pieces[pass.end - 1].1) {
                     completed.set(chunk as u64 + 1);

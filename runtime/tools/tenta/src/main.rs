@@ -10343,6 +10343,11 @@ struct SpanCards {
 }
 
 /// See [`SpanCards`].
+/// **The most times a span's stages are priced and its split cut again** (`span_cards`): the split stands, or comes back to
+/// one already priced, within two in practice; the priced split of the largest pool is kept, its pool cut from its own
+/// figures.
+const SPAN_PRICING_ROUNDS: usize = 4;
+
 fn span_cards(
     arguments: &Arguments,
     host: &plugin_session::PluginHost,
@@ -10570,44 +10575,66 @@ fn span_cards(
     };
     // **each stage's own working set** (ABI 56 `plan_stage_working_set`, AMD's decision of 2026-11-17): where the backend
     // prices its stages, every card is charged its stage's figure in place of the model-wide working set (the 27B pair:
-    // card 0 1,591,279,616 B, card 1 2,314,010,624 B with the seam's slots, against 1,923,088,384 B each), and the split is
-    // cut again over those figures once
+    // card 0 1,591,279,616 B, card 1 2,314,010,624 B with the seam's slots, against 1,923,088,384 B each). A stage's figure
+    // depends on its own layers (its recurrent pages, its graphs), so a split cut again over the figures is priced again
+    // and cut again until its boundaries stand (the review of 7ff69473f, its H2); the pool is always cut from the
+    // boundaries the last figures priced, so no card is charged another split's stage
     let mut stage_working = Vec::new();
     let (ends, blocks) = if !arguments.tensor_span && !ends.is_empty() {
-        match host.stage_working_sets(
-            &ordinals,
-            &shape,
-            artifact,
-            (seats as u64, context as u64),
-            &ends,
-        )? {
-            Some(answers) if answers.len() == devices.len() => {
-                let granule = first_reports
-                    .as_ref()
-                    .map_or(0, |reports| reports.capabilities.allocation_granule);
+        let granule = first_reports
+            .as_ref()
+            .map_or(0, |reports| reports.capabilities.allocation_granule);
+        // every split priced so far, with its pool and its figures: a split that comes back (two splits each other's
+        // cut, as Qwen4's 20/20 and 21/19 on two cards) ends the search at the priced split of the largest pool
+        let mut priced: Vec<(Vec<u32>, u64, Vec<tenta_serving::plugin::WorkingSetRepr>)> =
+            Vec::new();
+        let mut ends = ends;
+        for round in 0..SPAN_PRICING_ROUNDS {
+            let Some(answers) = host
+                .stage_working_sets(
+                    &ordinals,
+                    &shape,
+                    artifact,
+                    (seats as u64, context as u64),
+                    &ends,
+                )?
+                .filter(|answers| answers.len() == devices.len())
+            else {
+                break;
+            };
+            for ((device, answer), headroom) in devices.iter_mut().zip(&answers).zip(&headrooms) {
+                device.fixed = charged_working_set(answer, granule).saturating_add(*headroom);
+            }
+            println!(
+                "tenta serve span stage_working_sets={} round={round}",
+                answers
+                    .iter()
+                    .map(|answer| charged_working_set(answer, granule).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let blocks = stage_pool(&layers, &tail, (per_block, granule), &devices, &ends)?;
+            priced.push((ends.clone(), blocks, answers));
+            if arguments.split.is_some() {
+                break;
+            }
+            let (again, _) = stage_split(&layers, &tail, (per_block, granule), &devices)?;
+            if again == ends || priced.iter().any(|(seen, _, _)| *seen == again) {
+                break;
+            }
+            ends = again;
+        }
+        // the priced split of the largest pool (the last priced of equal pools), its own figures on its cards
+        match priced.into_iter().max_by_key(|(_, blocks, _)| *blocks) {
+            Some((chosen, blocks, answers)) => {
                 for ((device, answer), headroom) in devices.iter_mut().zip(&answers).zip(&headrooms)
                 {
                     device.fixed = charged_working_set(answer, granule).saturating_add(*headroom);
                 }
-                println!(
-                    "tenta serve span stage_working_sets={}",
-                    answers
-                        .iter()
-                        .map(|answer| charged_working_set(answer, granule).to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
                 stage_working = answers;
-                match &arguments.split {
-                    Some(_) => {
-                        let blocks =
-                            stage_pool(&layers, &tail, (per_block, granule), &devices, &ends)?;
-                        (ends, blocks)
-                    }
-                    None => stage_split(&layers, &tail, (per_block, granule), &devices)?,
-                }
+                (chosen, blocks)
             }
-            _ => (ends, blocks),
+            None => (ends, blocks),
         }
     } else {
         (ends, blocks)
@@ -28045,7 +28072,8 @@ mod ",
     /// part to its stage's, cuts the split again over them, and the cards' memory parts name each stage's own code and
     /// exchange; a backend that prices no stage keeps the model-wide figure.
     ///
-    /// **Mutation.** Leave the stage figures out of the cards' fixed parts: this fails.
+    /// **Mutation.** Leave the stage figures out of the cards' fixed parts, or cut the pool from a split the figures did not
+    /// price (the review of 7ff69473f, its H2): this fails.
     #[test]
     fn a_span_by_layers_charges_every_card_its_own_stage() {
         let source = include_str!("main.rs");
@@ -28065,14 +28093,18 @@ mod ",
             .expect("its end")
             .0;
         assert!(cards.contains(
-            "host.stage_working_sets( &ordinals, &shape, artifact, (seats as u64, context as u64), &ends, )?"
+            ".stage_working_sets( &ordinals, &shape, artifact, (seats as u64, context as u64), &ends, )?"
         ));
         assert!(cards.contains(
             "device.fixed = charged_working_set(answer, granule).saturating_add(*headroom);"
         ));
-        assert!(
-            cards.contains("None => stage_split(&layers, &tail, (per_block, granule), &devices)?,")
-        );
+        // the pool is cut from the boundaries the figures priced, and a moved boundary is priced again
+        assert!(cards.contains(
+            "let (again, _) = stage_split(&layers, &tail, (per_block, granule), &devices)?; if again == ends || priced.iter().any(|(seen, _, _)| *seen == again) { break; } ends = again;"
+        ));
+        assert!(cards.contains(
+            "let blocks = stage_pool(&layers, &tail, (per_block, granule), &devices, &ends)?; priced.push((ends.clone(), blocks, answers));"
+        ));
         assert!(flat.contains(
             ".map_or((code, exchange), |stage| { (stage.code_bytes, stage.exchange_bytes) });"
         ));

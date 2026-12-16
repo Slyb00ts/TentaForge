@@ -134,6 +134,7 @@ mod embed_gather_q6;
 mod embed_gather_q8;
 mod exchange_flags;
 mod f16_gemm_f16;
+mod f16_gemm_f16_t128;
 mod f16_gemm_f16_t16;
 mod f16_gemm_f16_t32;
 mod f32_top16;
@@ -587,6 +588,7 @@ pub enum Instruction {
     Bf16GemmF16T1Program,
     Bf16GemmF16T16Program,
     F16GemmF16T16Program,
+    F16GemmF16T128Program,
     Bf16GemmF16T32Program,
     F16GemmF16T32Program,
     EmbedGatherBf16Program,
@@ -1643,6 +1645,14 @@ pub struct F16GemmF16T16KernelIr {
 /// The BF16 product over two tiles of sixteen tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bf16GemmF16T32KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// **The F16 matrix product at a hundred-and-twenty-eight-token tile** (Gemma 4's narrowed BF16 release, 2026-12-16):
+/// the wide body at eight token tiles, each column still its own sums in the same order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct F16GemmF16T128KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -3830,6 +3840,21 @@ impl Bf16GemmF16T32KernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.bf16.t32.v1\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+impl F16GemmF16T128KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 192,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.f16.t128.v1\0\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -7423,6 +7448,10 @@ impl Emitter {
                 output.extend_from_slice(&f16_gemm_f16_t16::program());
                 return Ok(());
             }
+            Instruction::F16GemmF16T128Program => {
+                output.extend_from_slice(&f16_gemm_f16_t128::program());
+                return Ok(());
+            }
             Instruction::Bf16GemmF16T32Program => {
                 output.extend_from_slice(&bf16_gemm_f16_t32::program());
                 return Ok(());
@@ -9225,6 +9254,10 @@ impl Emitter {
     /// The F16 matrix product at a sixteen-token tile (Gemma 4).
     pub fn emit_f16_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
         object::build_f16_gemm_f16_t16(self)
+    }
+
+    pub fn emit_f16_gemm_f16_t128(self) -> Result<NativeModule, EmitterError> {
+        object::build_f16_gemm_f16_t128(self)
     }
 
     pub fn emit_bf16_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
@@ -11204,6 +11237,10 @@ fn bf16_gemm_f16_t16_program() -> [Instruction; 1] {
 
 fn f16_gemm_f16_t16_program() -> [Instruction; 1] {
     [Instruction::F16GemmF16T16Program]
+}
+
+fn f16_gemm_f16_t128_program() -> [Instruction; 1] {
+    [Instruction::F16GemmF16T128Program]
 }
 
 fn bf16_gemm_f16_t32_program() -> [Instruction; 1] {

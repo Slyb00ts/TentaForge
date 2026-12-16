@@ -660,6 +660,8 @@ pub enum Program {
     F16GemmF16T32,
     /// The F16 product over one tile of sixteen tokens.
     F16GemmF16T16,
+    /// The F16 product at a 128-token tile (Gemma 4 narrowed from BF16).
+    F16GemmF16T128,
     /// The embedding lookup over a resident BF16 table (TF-P02-095).
     EmbedGatherBf16,
     /// The FP8 path cost probe of the S4 decision, not a product (TF-P02-095).
@@ -1003,7 +1005,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 297;
+    pub const COUNT: usize = 298;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1164,6 +1166,7 @@ impl Program {
         Self::F16GemmF16,
         Self::F16GemmF16T32,
         Self::F16GemmF16T16,
+        Self::F16GemmF16T128,
         Self::EmbedGatherBf16,
         Self::Mxfp4Fp8CostProbe,
         Self::EmbedGatherQ8,
@@ -1514,6 +1517,7 @@ impl Program {
             Self::F16GemmF16 => "emit_f16_gemm_f16",
             Self::F16GemmF16T32 => "emit_f16_gemm_f16_t32",
             Self::F16GemmF16T16 => "emit_f16_gemm_f16_t16",
+            Self::F16GemmF16T128 => "emit_f16_gemm_f16_t128",
             Self::EmbedGatherBf16 => "emit_embed_gather_bf16",
             Self::Mxfp4Fp8CostProbe => "emit_mxfp4_fp8_cost_probe",
             Self::EmbedGatherQ8 => "emit_embed_gather_q8",
@@ -1855,6 +1859,7 @@ impl Program {
             Self::F16GemmF16 => emitter.emit_f16_gemm_f16(),
             Self::F16GemmF16T32 => emitter.emit_f16_gemm_f16_t32(),
             Self::F16GemmF16T16 => emitter.emit_f16_gemm_f16_t16(),
+            Self::F16GemmF16T128 => emitter.emit_f16_gemm_f16_t128(),
             Self::EmbedGatherBf16 => emitter.emit_embed_gather_bf16(),
             Self::Mxfp4Fp8CostProbe => emitter.emit_mxfp4_fp8_cost_probe(),
             Self::EmbedGatherQ8 => emitter.emit_embed_gather_q8(),
@@ -2200,6 +2205,7 @@ impl Program {
             Self::F16GemmF16 => Some("f16_gemm_f16_gfx1201_v1.s"),
             Self::F16GemmF16T32 => Some("f16_gemm_f16_t32_gfx1201_v1.s"),
             Self::F16GemmF16T16 => Some("f16_gemm_f16_t16_gfx1201_v1.s"),
+            Self::F16GemmF16T128 => Some("f16_gemm_f16_t128_gfx1201_v1.s"),
             Self::EmbedGatherBf16 => Some("embed_gather_bf16_gfx1201_v1.s"),
             Self::Mxfp4Fp8CostProbe => Some("mxfp4_fp8_cost_probe_gfx1201_v1.s"),
             Self::EmbedGatherQ8 => Some("embed_gather_q8_gfx1201_v1.s"),
@@ -2554,7 +2560,9 @@ impl Program {
             Self::Bf16GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Bf16GemmF16T16 => 256,
             Self::Bf16GemmF16T32 => 256,
-            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 => 256,
+            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 | Self::F16GemmF16T128 => {
+                256
+            }
             Self::EmbedGatherBf16 => 256,
             Self::Mxfp4Fp8CostProbe => 256,
             Self::EmbedGatherQ8 => 256,
@@ -2873,7 +2881,9 @@ impl Program {
             Self::Bf16GemmF16T1 => 0,
             Self::Bf16GemmF16T16 => 0,
             Self::Bf16GemmF16T32 => 0,
-            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 => 0,
+            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 | Self::F16GemmF16T128 => {
+                0
+            }
             Self::EmbedGatherBf16 => 0,
             Self::Mxfp4Fp8CostProbe => 0,
             Self::EmbedGatherQ8 => 0,

@@ -1116,6 +1116,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_bf16::write_f16(2),
             "f16_gemm_f16_t32_gfx1201_v1.s",
         ),
+        "gemm-f16-t128" => (
+            kernels::gemm_bf16::write_f16(8),
+            "f16_gemm_f16_t128_gfx1201_v1.s",
+        ),
         "gemm-f16-t16" => (
             kernels::gemm_bf16::write_f16(1),
             "f16_gemm_f16_t16_gfx1201_v1.s",
@@ -1753,6 +1757,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-f16", "f16_gemm_f16"),
     ("gemm-f16-t32", "f16_gemm_f16_t32"),
     ("gemm-f16-t16", "f16_gemm_f16_t16"),
+    ("gemm-f16-t128", "f16_gemm_f16_t128"),
     ("embed-gather-bf16", "embed_gather_bf16"),
     ("gemm-nvfp4", "nvfp4_gemm_f16"),
     ("gemm-nvfp4-t1", "nvfp4_gemm_f16_t1"),
@@ -2519,6 +2524,27 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "f16_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t128_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t128_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_F16_WIDE_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t128_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",

@@ -2139,6 +2139,7 @@ fn stream_working_parts(
 pub(crate) fn stream_stage_working_sets(
     shape: &ModelShapeRepr,
     query: &NvidiaCardQuery,
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
     stages: &[std::ops::Range<usize>],
 ) -> NvidiaResult<Vec<tenta_device::plugin::repr::WorkingSetRepr>> {
     if shape.stream.stream_present == 0 {
@@ -2146,11 +2147,7 @@ pub(crate) fn stream_stage_working_sets(
             "a span by layers runs only the qwen4-exp stream engine on this backend",
         ));
     }
-    if let Some(why) = query
-        .beside
-        .as_ref()
-        .and_then(|beside| stream_plan_refusal(&beside.plan))
-    {
+    if let Some(why) = stream_plan_refusal(plan) {
         return Err(NvidiaRefusal::PlacementUnanswered(why));
     }
     let engine = engine_shape(shape)?;

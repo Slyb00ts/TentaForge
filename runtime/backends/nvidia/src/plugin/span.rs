@@ -1489,20 +1489,26 @@ impl NvidiaResidentEngine {
                 },
                 &group.engine.weights_on_cards(),
             ),
-            // a span's stage: its own weights, step buffers and pool share on its card
+            // a span's stage: its own weights, step buffers and pool share on its card, the tails it mapped for good, its
+            // inbox and its indexer lanes (a block's lane on every QSA layer of the stage, outside a pool block's price)
             Self::StreamSpan(span) => {
+                let beside = span.stage_beside(stage as usize);
                 let Some(stage) = span.stages().get(stage as usize) else {
                     return Ok(None);
                 };
                 let report =
                     placement::report(&crate::plugin::card::CardFacts::of_card(&stage._card))?;
                 let (weights, steps) = stage.held_on_card_bytes();
+                let lanes =
+                    stage.shape.stage_attention_layers() as u64 * stage.shape.index_lane_bytes();
                 crate::plugin::seats::ledger_of(
                     (
-                        StepEngine::pool_block_bytes(stage).unwrap_or(0),
+                        StepEngine::pool_block_bytes(stage)
+                            .unwrap_or(0)
+                            .saturating_add(lanes),
                         stage.limits.pool_blocks as u64,
                     ),
-                    steps,
+                    steps.saturating_add(beside),
                     weights,
                     report.device_total,
                     report.device_free,

@@ -6585,7 +6585,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Bf16GemmF16T32
         | Program::F16GemmF16
         | Program::F16GemmF16T32
-        | Program::F16GemmF16T16 => crate::kernels::qwen::GEMM_BF16_BLOCK_BYTES as u64,
+        | Program::F16GemmF16T16
+        | Program::F16GemmF16T128 => crate::kernels::qwen::GEMM_BF16_BLOCK_BYTES as u64,
         Program::Q8GemmF16
         | Program::Q8GemmF16T1
         | Program::Q8GemmF16T16

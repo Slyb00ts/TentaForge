@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 229] = [
+pub const COMPARED_ELSEWHERE: [&str; 230] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -81,6 +81,7 @@ pub const COMPARED_ELSEWHERE: [&str; 229] = [
     "F16GemmF16",
     "F16GemmF16T32",
     "F16GemmF16T16",
+    "F16GemmF16T128",
     // the backend's device test `kernels::dense_fp8_device_tests` (ADR-0050 amendment of 2026-11-27),
     // which holds every byte the append writes to the host's E4M3 codec on the card, and the prompt
     // attention to the four-bit key program's bits over a cache both formats hold exactly.
@@ -526,6 +527,9 @@ pub const GEMM_MXFP4_GLU_UP_ARGUMENT: usize = 0x80;
 pub const GEMM_MXFP4_BLOCK_BYTES: usize = 136;
 pub const GEMM_BF16_ROWS_PER_GROUP: usize = 128;
 pub const GEMM_BF16_TOKENS_PER_TILE: usize = 64;
+/// **The token tile of the `F16` product's widest form** (2026-12-16): eight sixteen-token tiles a wave, the prompt
+/// of a Gemma 4 release narrowed from BF16 at the load. A column's sums are its own, in the same order, at every tile.
+pub const GEMM_F16_WIDE_TOKENS_PER_TILE: usize = 128;
 pub const GEMM_BF16_BLOCK_BYTES: usize = 512;
 /// **Where an MXFP4 product reads the canonical pieces its rows' sums are cut into** (TF-P02-095
 /// S9, ADR-0049 slice S24-3), `kernel-forge`'s `gemm_mxfp4::SPLIT_ARGUMENT`; zero is a sum that is

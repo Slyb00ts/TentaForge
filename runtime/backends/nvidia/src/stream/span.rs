@@ -97,6 +97,22 @@ impl Handoffs {
     }
 }
 
+/// **A wavefront stage's thread, failed unless it finished** (the review of 7ff69473f, its H1): dropped on any way out of
+/// the thread that is not its stage's success (a refusal or a panic's unwinding), it marks the hand-offs failed and wakes
+/// every stage waiting on them, so no stage waits for a hand-off its neighbour will never make.
+struct FailsUnlessDone<'a> {
+    handoffs: &'a Handoffs,
+    done: bool,
+}
+
+impl Drop for FailsUnlessDone<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.handoffs.mark(|state| state.failed = true);
+        }
+    }
+}
+
 impl NvidiaStreamSpan {
     /// **The span of `stages`** (in layer order, ranges that meet and cover the model): each stage's wide rows mapped for
     /// good (a span takes no pass scratch record), its inbox and its events made.
@@ -191,6 +207,18 @@ impl NvidiaStreamSpan {
         &mut self.stages[last]
     }
 
+    /// **What stage `index` holds on its card past its build's count** (the stage ledger, the review of 7ff69473f): its step
+    /// buffers' tails mapped for good past the floor and its inbox's hand-off slots.
+    pub(crate) fn stage_beside(&self, index: usize) -> u64 {
+        self.stages.get(index).map_or(0, |stage| {
+            stage.tails.mapped_past_the_floor()
+                + self.inbox[index]
+                    .iter()
+                    .map(|slot| slot.len() as u64)
+                    .sum::<u64>()
+        })
+    }
+
     /// The bytes of `rows` rows of the stream.
     fn stream_bytes(&self, rows: usize) -> usize {
         rows * self.first().shape.stream_width() as usize * 4
@@ -255,81 +283,90 @@ impl NvidiaStreamSpan {
         let handoffs = Handoffs::new(count);
         let (inbox, handed, taken) = (&self.inbox, &self.handed, &self.taken);
         let answers: Vec<Result<(), EngineError>> = std::thread::scope(|scope| {
+            // a thread the system refuses to start fails the hand-offs before any other stage waits on it for good
             let threads: Vec<_> = self
                 .stages
                 .iter_mut()
                 .enumerate()
                 .map(|(index, stage)| {
                     let (handoffs, bytes, cells) = (&handoffs, &bytes, &cells);
-                    scope.spawn(move || {
-                        let answer = (|| -> Result<(), EngineError> {
-                            for cell in cells.iter().filter(|cell| cell.stage == index) {
-                                let (at, slot) = (cell.pass, cell.slot);
-                                let pass = &passes[at];
-                                let head = !pass.headless && index == last;
-                                let how = RoutedStreamPass { prompt: true, head };
-                                let shape = stage.put_pass(
-                                    pass.rows,
-                                    pass.rows.len(),
-                                    Some(pass.pieces),
-                                    how,
-                                    false,
-                                )?;
-                                if let Some((before, _)) = cell.after {
-                                    handoffs.wait(|state| state.handed[before] > at)?;
-                                    stage
-                                        .stream
-                                        .wait_peer_event(&handed[before][slot])
-                                        .map_err(fail)?;
-                                    stage
-                                        .buffers
-                                        .stream
-                                        .copy_from_async(
-                                            &inbox[index][slot],
-                                            bytes[at],
-                                            &stage.stream,
-                                        )
-                                        .map_err(fail)?;
-                                    taken[index][slot]
-                                        .record(Some(&stage.stream))
-                                        .map_err(fail)?;
-                                    handoffs.mark(|state| state.taken[index] = at + 1);
-                                }
-                                stage.launches(&shape, head)?;
-                                if index < last {
-                                    if let Some((next, freed)) = cell.slot_free {
-                                        handoffs.wait(|state| state.taken[next] > freed)?;
+                    let spawned = std::thread::Builder::new()
+                        .name(format!("span-stage-{index}"))
+                        .spawn_scoped(scope, move || {
+                            let mut guard = FailsUnlessDone {
+                                handoffs,
+                                done: false,
+                            };
+                            let answer = (|| -> Result<(), EngineError> {
+                                for cell in cells.iter().filter(|cell| cell.stage == index) {
+                                    let (at, slot) = (cell.pass, cell.slot);
+                                    let pass = &passes[at];
+                                    let head = !pass.headless && index == last;
+                                    let how = RoutedStreamPass { prompt: true, head };
+                                    let shape = stage.put_pass(
+                                        pass.rows,
+                                        pass.rows.len(),
+                                        Some(pass.pieces),
+                                        how,
+                                        false,
+                                    )?;
+                                    if let Some((before, _)) = cell.after {
+                                        handoffs.wait(|state| state.handed[before] > at)?;
                                         stage
                                             .stream
-                                            .wait_peer_event(&taken[next][slot])
+                                            .wait_peer_event(&handed[before][slot])
                                             .map_err(fail)?;
+                                        stage
+                                            .buffers
+                                            .stream
+                                            .copy_from_async(
+                                                &inbox[index][slot],
+                                                bytes[at],
+                                                &stage.stream,
+                                            )
+                                            .map_err(fail)?;
+                                        taken[index][slot]
+                                            .record(Some(&stage.stream))
+                                            .map_err(fail)?;
+                                        handoffs.mark(|state| state.taken[index] = at + 1);
                                     }
-                                    inbox[index + 1][slot]
-                                        .copy_from_async(
-                                            &stage.buffers.stream,
-                                            bytes[at],
-                                            &stage.stream,
-                                        )
-                                        .map_err(fail)?;
-                                    handed[index][slot]
-                                        .record(Some(&stage.stream))
-                                        .map_err(fail)?;
-                                    handoffs.mark(|state| state.handed[index] = at + 1);
+                                    stage.launches(&shape, head)?;
+                                    if index < last {
+                                        if let Some((next, freed)) = cell.slot_free {
+                                            handoffs.wait(|state| state.taken[next] > freed)?;
+                                            stage
+                                                .stream
+                                                .wait_peer_event(&taken[next][slot])
+                                                .map_err(fail)?;
+                                        }
+                                        inbox[index + 1][slot]
+                                            .copy_from_async(
+                                                &stage.buffers.stream,
+                                                bytes[at],
+                                                &stage.stream,
+                                            )
+                                            .map_err(fail)?;
+                                        handed[index][slot]
+                                            .record(Some(&stage.stream))
+                                            .map_err(fail)?;
+                                        handoffs.mark(|state| state.handed[index] = at + 1);
+                                    }
                                 }
-                            }
-                            stage.stream.synchronize().map_err(fail)
-                        })();
-                        if answer.is_err() {
-                            handoffs.mark(|state| state.failed = true);
-                        }
-                        answer
+                                stage.stream.synchronize().map_err(fail)
+                            })();
+                            guard.done = answer.is_ok();
+                            answer
+                        });
+                    spawned.map_err(|error| {
+                        handoffs.mark(|state| state.failed = true);
+                        EngineError(format!("a span stage's thread did not start: {error}"))
                     })
                 })
                 .collect();
             threads
                 .into_iter()
                 .map(|thread| {
-                    thread.join().unwrap_or_else(|_| {
+                    thread?.join().unwrap_or_else(|_| {
                         Err(EngineError("a span stage's thread panicked".into()))
                     })
                 })
@@ -648,5 +685,50 @@ impl StepEngine for NvidiaStreamSpan {
         _held: &[usize],
     ) -> Result<Vec<u32>, EngineError> {
         Err(span_refuses("a drafter"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FailsUnlessDone, Handoffs};
+
+    /// **A stage's thread that panics ends every wait on its hand-offs** (the review of 7ff69473f, its H1): stage 0 waits for
+    /// stage 1 to take a slot; stage 1 panics before it takes it. The wait answers a refusal instead of blocking for good,
+    /// and so does a wait begun after the panic.
+    ///
+    /// **Mutation caught:** the guard not marking the hand-offs failed on its drop (this test then hangs).
+    #[test]
+    fn a_panicking_stage_ends_its_neighbours_wait() {
+        let handoffs = Handoffs::new(2);
+        let waited = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| handoffs.wait(|state| state.taken[1] > 0));
+            let panicking = scope.spawn(|| {
+                let _guard = FailsUnlessDone {
+                    handoffs: &handoffs,
+                    done: false,
+                };
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                panic!("a stage's launch panicked");
+            });
+            assert!(panicking.join().is_err(), "the stage panicked");
+            waiter.join().expect("the waiter returns")
+        });
+        assert!(waited.is_err(), "the wait is refused");
+        assert!(handoffs.wait(|_| false).is_err(), "a later wait too");
+    }
+
+    /// **A stage that finished fails nothing**: its guard, marked done, leaves its neighbours' waits standing.
+    #[test]
+    fn a_finished_stage_fails_nothing() {
+        let handoffs = Handoffs::new(2);
+        {
+            let mut guard = FailsUnlessDone {
+                handoffs: &handoffs,
+                done: false,
+            };
+            guard.done = true;
+        }
+        handoffs.mark(|state| state.taken[1] = 1);
+        assert!(handoffs.wait(|state| state.taken[1] > 0).is_ok());
     }
 }

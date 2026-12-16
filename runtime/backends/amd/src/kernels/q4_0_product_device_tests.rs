@@ -973,14 +973,16 @@ const BF16_SHAPES: [(&str, usize, usize); 4] = [
 ];
 
 /// **A narrowed `BF16` plane answers the `BF16` products' bits** (the prompt lever of 2026-12-16): the 12B's four plane
-/// shapes in the resident layout, their values to about 2 with a single-precision denormal and a value under half
-/// precision's normal range at `2^8` among them, read by the `BF16` products under `GEMMA4_BF16_WIDEN`, and their half
-/// copy (each value as [`bf16_narrowed_half`] at `2^8`, in the `F16` products' row-major step, the steps where the
-/// resident layout keeps them) read by the `F16` products at the same scale: every row of every width the table chooses
-/// (a single row, 16, 32, 64, 128 and the wave's 256) the same bits.
+/// shapes in the resident layout, their values to about 2 with a single-precision denormal, a value under half
+/// precision's normal range at `2^8` and values whose significand half precision cannot hold at `2^8` among them (half
+/// denormals of `2^-24` to `2^-21` with bits below `2^-24`, both ties and past them, both signs), read by the `BF16`
+/// products under `GEMMA4_BF16_WIDEN`, and their half copy (each value as [`bf16_narrowed_half`] at `2^8`, in the `F16`
+/// products' row-major step, the steps where the resident layout keeps them) read by the `F16` products at the same
+/// scale: every row of every width the table chooses (a single row, 16, 32, 64, the 128-token tile at 128, the wave's
+/// 256 and a wide wave's 512) the same bits.
 ///
 /// **Mutation caught.** The `F16` products without the scale word answer every row `2^8` times larger; a copy narrowed
-/// to nearest instead of toward zero moves rows.
+/// to nearest instead of toward zero moves the rows of the values that need rounding.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn a_narrowed_bf16_plane_answers_the_bf16_products_bits() {
@@ -988,6 +990,7 @@ fn a_narrowed_bf16_plane_answers_the_bf16_products_bits() {
     use super::product::BF16_SCALE_ARGUMENT;
     use tenta_execution_artifact::{BF16_STEP_BYTES, INTERLEAVE_ROWS, bf16_resident_offset};
     const WAVE: usize = crate::kernels::gemma4::GEMMA4_WAVE_ROWS;
+    const WIDE: usize = crate::kernels::gemma4::GEMMA4_WIDE_WAVE_ROWS;
     let scale = f32::from_bits(GEMMA4_BF16_WIDEN);
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     for (shape, (name, rows, columns)) in BF16_SHAPES.into_iter().enumerate() {
@@ -1001,6 +1004,17 @@ fn a_narrowed_bf16_plane_answers_the_bf16_products_bits() {
             if index.is_multiple_of(4_001) {
                 // 2^-30: under half precision's normal range at 2^8
                 return 0x3080;
+            }
+            if index.is_multiple_of(97) {
+                // a half denormal at 2^8 whose bits pass 2^-24, toward zero and to nearest apart: 2^-22 times 1.875
+                // (a tie), 1.9921875 (past it) and 1.3125 (under it), 2^-24 times 1.6015625, either sign
+                const ROUNDED: [u16; 4] = [0x30f0, 0x30ff, 0x30a8, 0x2fcd];
+                let sign = if (index / 97).is_multiple_of(2) {
+                    0
+                } else {
+                    0x8000
+                };
+                return sign | ROUNDED[(index / 194) % 4];
             }
             let magnitude = if index.is_multiple_of(4_099) {
                 1.0
@@ -1033,27 +1047,27 @@ fn a_narrowed_bf16_plane_answers_the_bf16_products_bits() {
         bf16.group_shift = INTERLEAVE_ROWS.trailing_zeros();
         let mut f16 = Plane::row_major(0, rows, columns, Kind::F16, kernel_block_bytes(Kind::F16));
         f16.group_shift = INTERLEAVE_ROWS.trailing_zeros();
-        let input: Vec<f32> = (0..WAVE * columns)
+        let input: Vec<f32> = (0..WIDE * columns)
             .map(|index| pseudo_random(seed ^ 0x33, index))
             .collect();
         let source = upload(&runner, &floats(&input));
         let tile = runner
-            .allocate_device((WAVE * columns * 2) as u64)
+            .allocate_device((WIDE * columns * 2) as u64)
             .expect("a buffer");
         runner
             .submit(&[Dispatch {
                 program: Program::PrefillHalf,
                 barrier: true,
-                workgroups: sliced_workgroups(columns, WAVE),
+                workgroups: sliced_workgroups(columns, WIDE),
                 arguments: half_arguments(tile.va(), source.va(), columns),
             }])
             .expect("the activation tile is written");
         let mut differing = 0_usize;
-        for tokens in [1_usize, 16, 32, 64, 128, WAVE] {
+        for tokens in [1_usize, 16, 32, 64, 128, WAVE, WIDE] {
             let mut outputs = Vec::new();
             for (plane, weights) in [(bf16, &wide), (f16, &narrow)] {
                 let output = runner
-                    .allocate_device((WAVE * rows * 4) as u64)
+                    .allocate_device((WIDE * rows * 4) as u64)
                     .expect("a buffer");
                 // (a single row is the sixteen-token tile's column, as the engine asks it: the `BF16` single-token
                 // form reads a decode step's flat tile, which Gemma's engine never runs)

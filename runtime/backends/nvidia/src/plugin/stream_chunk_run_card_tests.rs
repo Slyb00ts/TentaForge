@@ -145,6 +145,17 @@ pub(super) fn with_sealed_qwen4<T>(
     (positions, seats, host_store): (u64, u64, u64),
     body: impl FnOnce(&crate::plugin::models::SharedServed, &AdmittedModel, usize) -> T,
 ) -> Option<T> {
+    with_sealed_qwen4_on((positions, seats, host_store), &[], body)
+}
+
+/// [`with_sealed_qwen4`], or, where `span` names layer ends, **the model spanned by layers** (group 23) over cards 0, 1, ...
+/// of the process (one a stage, the last end the model's layer count), outside the one budget: a pool of every seat's
+/// whole window (`POOL_POSITIONS`), as a span start's.
+pub(super) fn with_sealed_qwen4_on<T>(
+    (positions, seats, host_store): (u64, u64, u64),
+    span: &[u32],
+    body: impl FnOnce(&crate::plugin::models::SharedServed, &AdmittedModel, usize) -> T,
+) -> Option<T> {
     let path = PathBuf::from(tenta_test_models::path(
         "qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
     ));
@@ -176,12 +187,29 @@ pub(super) fn with_sealed_qwen4<T>(
     let device = adapter
         .open_device(backend, 1, SECURITY)
         .expect("card 0 opens");
-    let mut plan = vec![Role::request(
-        role::POOL_ACCOUNTING,
-        Role::REQUIRED,
-        Role::NATIVE,
-        [1, 0, 0, 0],
-    )];
+    let others: Vec<_> = (1..span.len() as u64)
+        .map(|card| {
+            adapter
+                .open_device(backend, card + 1, SECURITY)
+                .expect("a stage's card opens")
+        })
+        .collect();
+    let mut plan = if span.is_empty() {
+        vec![Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        )]
+    } else {
+        // a span verifies nothing: no lanes
+        vec![Role::request(
+            role::VERIFY_LANES,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [0, 0, 0, 0],
+        )]
+    };
     if host_store > 0 {
         plan.push(Role::request(
             role::KV_HOST_STORE,
@@ -219,9 +247,17 @@ pub(super) fn with_sealed_qwen4<T>(
     };
     let policy = WorkspacePolicyRepr {
         struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
-        pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        pool_kind: if span.is_empty() {
+            WorkspacePolicyRepr::POOL_ONE_BUDGET
+        } else {
+            WorkspacePolicyRepr::POOL_POSITIONS
+        },
         pool_reserved: 0,
-        pool_value: P,
+        pool_value: if span.is_empty() {
+            P
+        } else {
+            positions * seats
+        },
         weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
         weights_on_card_value: 0,
         kv_in_host: 0,
@@ -242,6 +278,16 @@ pub(super) fn with_sealed_qwen4<T>(
             &mut reply,
         )
         .expect("begun");
+    if !span.is_empty() {
+        let stages: Vec<_> = std::iter::once(device)
+            .chain(others.iter().copied())
+            .zip(span)
+            .map(|(card, end)| tenta_device::plugin::repr::DeviceStageRepr::new(card, *end))
+            .collect();
+        adapter
+            .span_model(pair.load, &context, &stages)
+            .expect("the span");
+    }
     let mut answer = vec![Role::UNWRITTEN; plan.len()];
     adapter
         .set_precision_plan(pair.load, &context, &plan, &mut answer)
@@ -290,6 +336,9 @@ pub(super) fn with_sealed_qwen4<T>(
     adapter
         .release_model(seat.model, &context)
         .expect("the model released");
+    for other in others {
+        adapter.close_device(other).expect("a stage's card closes");
+    }
     adapter.close_device(device).expect("the device closes");
     adapter.destroy(backend).expect("the backend goes");
     Some(answer)

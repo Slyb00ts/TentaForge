@@ -2551,11 +2551,12 @@ pub(crate) extern "C" fn plan_stage_working_set(
             integrated,
             beside: None,
         };
-        let answers =
-            match crate::plugin::placement::stream_stage_working_sets(&shape, &query, &ranges) {
-                Ok(answers) => answers,
-                Err(refusal) => return refusal.cross(),
-            };
+        let answers = match crate::plugin::placement::stream_stage_working_sets(
+            &shape, &query, &plan, &ranges,
+        ) {
+            Ok(answers) => answers,
+            Err(refusal) => return refusal.cross(),
+        };
         ffi::with_out_values(out, |into| {
             if into.len() != answers.len() {
                 return Status::INVALID;

@@ -21,16 +21,17 @@ use crate::kernels::affine::{
 };
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{
-    GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_MICRO_TOKENS_PER_TILE,
-    GEMM_MXFP4_MICRO_ROWS_PER_GROUP, GEMM_MXFP4_ROWS_PER_GROUP, GEMM_MXFP4_SHARED_ROWS_PER_GROUP,
-    GEMM_MXFP4_SHARED_TOKENS_PER_TILE, GEMM_MXFP4_STREAMED_ROWS_PER_GROUP,
-    GEMM_MXFP4_TOKENS_PER_TILE, GEMM_MXFP4_W4A8_ROWS_PER_GROUP, GEMM_NARROW_ROWS_PER_GROUP,
-    GEMM_NARROW_TOKENS_PER_TILE, GEMM_NVFP4_ROWS_PER_GROUP, GEMM_NVFP4_SHARED_ROWS_PER_GROUP,
-    GEMM_NVFP4_SHARED_TOKENS_PER_TILE, GEMM_NVFP4_TOKENS_PER_TILE, GEMM_Q4_NARROW_ROWS_PER_GROUP,
-    GEMM_Q4_ROWS_PER_GROUP, GEMM_Q4_TOKENS_PER_TILE, GEMM_Q5_ROWS_PER_GROUP,
-    GEMM_Q5_TOKENS_PER_TILE, GEMM_Q6_NARROW_ROWS_PER_GROUP, GEMM_Q6_ROWS_PER_GROUP,
-    GEMM_Q6_TOKENS_PER_TILE, GEMM_Q8_ROWS_PER_GROUP, GEMM_Q8_TOKENS_PER_TILE,
-    GEMM_Q8_WIDE_ROWS_PER_GROUP, GEMM_TENSOR_SCALE_ARGUMENT, gemm_arguments,
+    GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_F16_WIDE_TOKENS_PER_TILE,
+    GEMM_MICRO_TOKENS_PER_TILE, GEMM_MXFP4_MICRO_ROWS_PER_GROUP, GEMM_MXFP4_ROWS_PER_GROUP,
+    GEMM_MXFP4_SHARED_ROWS_PER_GROUP, GEMM_MXFP4_SHARED_TOKENS_PER_TILE,
+    GEMM_MXFP4_STREAMED_ROWS_PER_GROUP, GEMM_MXFP4_TOKENS_PER_TILE, GEMM_MXFP4_W4A8_ROWS_PER_GROUP,
+    GEMM_NARROW_ROWS_PER_GROUP, GEMM_NARROW_TOKENS_PER_TILE, GEMM_NVFP4_ROWS_PER_GROUP,
+    GEMM_NVFP4_SHARED_ROWS_PER_GROUP, GEMM_NVFP4_SHARED_TOKENS_PER_TILE,
+    GEMM_NVFP4_TOKENS_PER_TILE, GEMM_Q4_NARROW_ROWS_PER_GROUP, GEMM_Q4_ROWS_PER_GROUP,
+    GEMM_Q4_TOKENS_PER_TILE, GEMM_Q5_ROWS_PER_GROUP, GEMM_Q5_TOKENS_PER_TILE,
+    GEMM_Q6_NARROW_ROWS_PER_GROUP, GEMM_Q6_ROWS_PER_GROUP, GEMM_Q6_TOKENS_PER_TILE,
+    GEMM_Q8_ROWS_PER_GROUP, GEMM_Q8_TOKENS_PER_TILE, GEMM_Q8_WIDE_ROWS_PER_GROUP,
+    GEMM_TENSOR_SCALE_ARGUMENT, gemm_arguments,
 };
 use crate::kernels::resident::{Kind, Plane};
 
@@ -568,6 +569,13 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
         (Kind::F16, false, true) => (
             Program::F16GemmF16T32,
             GEMM_NARROW_TOKENS_PER_TILE,
+            GEMM_BF16_ROWS_PER_GROUP,
+        ),
+        // **A pass of 128 tokens or more takes the 128-token tile**: every weight a wave reads serves twice the
+        // tokens, each column's sums unchanged (`a_narrowed_bf16_plane_answers_the_bf16_products_bits`).
+        (Kind::F16, false, false) if tokens >= GEMM_F16_WIDE_TOKENS_PER_TILE => (
+            Program::F16GemmF16T128,
+            GEMM_F16_WIDE_TOKENS_PER_TILE,
             GEMM_BF16_ROWS_PER_GROUP,
         ),
         (Kind::F16, false, false) => (
@@ -1913,7 +1921,9 @@ mod tests {
             (Kind::Q40, 0, 16, Program::Q40GemmF16T16),
             (Kind::Q40, 0, 1, Program::Q40GemmF16T1c),
             // `F16`, Gemma 4's per-layer projection: the BF16 tiles
-            (Kind::F16, 0, 256, Program::F16GemmF16),
+            (Kind::F16, 0, 256, Program::F16GemmF16T128),
+            (Kind::F16, 0, 128, Program::F16GemmF16T128),
+            (Kind::F16, 0, 64, Program::F16GemmF16),
             (Kind::F16, 0, 32, Program::F16GemmF16T32),
             (Kind::F16, 0, 16, Program::F16GemmF16T16),
             (Kind::F16, 0, 1, Program::F16GemmF16T16),
