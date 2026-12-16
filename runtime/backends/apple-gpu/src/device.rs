@@ -898,6 +898,8 @@ pub struct MetalBatch<'s> {
     dispatches: usize,
     /// `--diagnostics apple-profile` (diagnostic): the kernel of each dispatch, one command buffer each.
     profiled: Option<Vec<(String, usize)>>,
+    /// `--diagnostics apple-segments` (diagnostic): the kernels of each segment, one command buffer each.
+    segments: Option<Segments>,
     /// This batch among every batch of the process ([`MetalBatch::serial`]).
     serial: u64,
 }
@@ -920,6 +922,112 @@ pub(crate) fn profiling() -> bool {
         }
         on
     })
+}
+
+/// **`--diagnostics apple-segments` (diagnostic, never on in serving)**: a batch is committed in a command buffer at
+/// every buffer barrier, so each command buffer is one segment as the pass serves it (the dispatches that run beside one
+/// another, and the drain before the next), and its device span is summed by the segment's kernels
+/// ([`segments_report`]). The gaps between the command buffers are not in the sums.
+pub(crate) fn segmenting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::diagnostics::get().segments;
+        if on {
+            eprintln!(
+                "tenta apple segments=on (--diagnostics apple-segments, diagnostic): a command buffer at every buffer barrier; timings are not serving timings"
+            );
+        }
+        on
+    })
+}
+
+/// **The segments of a batch** (`--diagnostics apple-segments`): the kernels of each committed command buffer, and of
+/// the open one.
+#[derive(Default)]
+struct Segments {
+    done: Vec<Vec<String>>,
+    open: Vec<String>,
+}
+
+impl Segments {
+    /// The open segment ends with the command buffer just committed.
+    fn cut(&mut self) {
+        self.done.push(std::mem::take(&mut self.open));
+    }
+
+    /// Every segment, the open one last (the batch's last command buffer).
+    fn all(mut self) -> Vec<Vec<String>> {
+        self.cut();
+        self.done
+    }
+}
+
+/// A segments table's rows: a segment's kernels, its segments and their device seconds.
+type SegmentRows = Vec<(String, usize, f64)>;
+
+/// The segments table: its rows, and the batches since the last print.
+static SEGMENT_TABLE: std::sync::Mutex<(SegmentRows, usize)> =
+    std::sync::Mutex::new((Vec::new(), 0));
+
+/// The batches a segments table sums before [`segments_report`] prints it.
+const SEGMENT_BATCHES: usize = 128;
+
+/// Adds a finished batch's segments to the table, and prints it every [`SEGMENT_BATCHES`] batches.
+fn record_segments(segments: Option<Segments>, spans: &[f64]) {
+    let Some(segments) = segments else {
+        return;
+    };
+    let full = {
+        let mut table = SEGMENT_TABLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (kernels, seconds) in segments.all().into_iter().zip(spans) {
+            let key = if kernels.is_empty() {
+                "(none)".to_owned()
+            } else {
+                kernels.join(" + ")
+            };
+            match table.0.iter_mut().find(|entry| entry.0 == key) {
+                Some(entry) => {
+                    entry.1 += 1;
+                    entry.2 += seconds;
+                }
+                None => table.0.push((key, 1, *seconds)),
+            }
+        }
+        table.1 += 1;
+        table.1 >= SEGMENT_BATCHES
+    };
+    if full {
+        segments_report();
+    }
+}
+
+/// Prints the segments table gathered since the last print, slowest first, as milliseconds a batch, and clears it.
+pub fn segments_report() {
+    let mut table = SEGMENT_TABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let batches = table.1.max(1) as f64;
+    let total: f64 = table.0.iter().map(|entry| entry.2).sum();
+    let count: usize = table.0.iter().map(|entry| entry.1).sum();
+    table.0.sort_by(|a, b| b.2.total_cmp(&a.2));
+    eprintln!(
+        "tenta apple segments over {} batches: {:.3} ms of device time a batch, {:.1} segments a batch",
+        table.1,
+        total * 1e3 / batches,
+        count as f64 / batches
+    );
+    for (kernels, segments, seconds) in &table.0 {
+        eprintln!(
+            "tenta apple segments   {:>8.3} ms {:>6.1} x {:>7.4} ms  {kernels}",
+            seconds * 1e3 / batches,
+            *segments as f64 / batches,
+            seconds * 1e3 / *segments as f64
+        );
+    }
+    table.0.clear();
+    table.1 = 0;
 }
 
 /// The profile table: kernel name to (dispatches, device seconds).
@@ -1038,6 +1146,7 @@ impl MetalDevice {
             busy: self.busy(),
             dispatches: 0,
             profiled: profiling().then(Vec::new),
+            segments: segmenting().then(Segments::default),
             serial: NEXT_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -1087,14 +1196,28 @@ impl<'s> MetalBatch<'s> {
                 largest_read(&dispatch),
             )
         });
+        let segment_name = self
+            .segments
+            .is_some()
+            .then(|| dispatch.pipeline.function().to_string());
         if ablated(&dispatch) {
             // the group after it keeps the order the dispatch's own barrier gave it
             self.batch.barrier();
             return Ok(());
         }
         let encoded = dispatch.encode()?;
+        // a barrier ends a segment: under `apple-segments` its command buffer is committed here
+        if let Some(segments) = self.segments.as_mut()
+            && !segments.open.is_empty()
+        {
+            self.batch.flush().map_err(MetalError::Execution)?;
+            segments.cut();
+        }
         self.batch.encode(&encoded, true);
         self.dispatches += 1;
+        if let (Some(segments), Some(kernel)) = (self.segments.as_mut(), segment_name) {
+            segments.open.push(kernel);
+        }
         if let (Some(names), Some(name)) = (self.profiled.as_mut(), name) {
             names.push(name);
             self.batch.flush().map_err(MetalError::Execution)?;
@@ -1132,12 +1255,19 @@ impl<'s> MetalBatch<'s> {
                 largest_read(&dispatch),
             )
         });
+        let segment_name = self
+            .segments
+            .is_some()
+            .then(|| dispatch.pipeline.function().to_string());
         if ablated(&dispatch) {
             return Ok(());
         }
         let encoded = dispatch.encode()?;
         self.batch.encode(&encoded, false);
         self.dispatches += 1;
+        if let (Some(segments), Some(kernel)) = (self.segments.as_mut(), segment_name) {
+            segments.open.push(kernel);
+        }
         if let (Some(names), Some(name)) = (self.profiled.as_mut(), name) {
             names.push(name);
             self.batch.flush().map_err(MetalError::Execution)?;
@@ -1149,7 +1279,16 @@ impl<'s> MetalBatch<'s> {
     /// on encoding the rest into a next command buffer of the same queue, which runs after it (the
     /// buffers' hazard tracking orders what depends on what).
     pub fn flush(&mut self) -> Result<(), MetalError> {
-        self.batch.flush().map_err(MetalError::Execution)
+        self.batch.flush().map_err(MetalError::Execution)?;
+        self.cut_segment();
+        Ok(())
+    }
+
+    /// Under `apple-segments`, the open segment ends with the command buffer a flush just committed.
+    fn cut_segment(&mut self) {
+        if let Some(segments) = self.segments.as_mut() {
+            segments.cut();
+        }
     }
 
     /// **[`Self::flush`], the work encoded after it waiting on the device until `event` reaches `value`** (ABI 79: a
@@ -1162,7 +1301,9 @@ impl<'s> MetalBatch<'s> {
     ) -> Result<(), MetalError> {
         self.batch
             .flush_behind(&event.0, value)
-            .map_err(MetalError::Execution)
+            .map_err(MetalError::Execution)?;
+        self.cut_segment();
+        Ok(())
     }
 
     /// **This batch among every batch of the process**: a command buffer index ([`Self::committed`]) is this batch's
@@ -1188,7 +1329,9 @@ impl<'s> MetalBatch<'s> {
     /// **Commits what is encoded so far and waits for it**, then goes on encoding into a next command buffer (ADR-0069
     /// B3: the host stages a stream window only once the work that wrote the pool and read the window before is done).
     pub fn flush_and_wait(&mut self) -> Result<(), MetalError> {
-        self.batch.flush_wait().map_err(MetalError::Execution)
+        self.batch.flush_wait().map_err(MetalError::Execution)?;
+        self.cut_segment();
+        Ok(())
     }
 
     /// Dispatches encoded so far.
@@ -1205,6 +1348,7 @@ impl<'s> MetalBatch<'s> {
     /// by [`Self::flush`], in commit order (the last is the open one).
     pub fn finish_spans(self) -> Result<(RunReport, Vec<f64>), MetalError> {
         let completion = self.batch.finish().map_err(MetalError::Execution)?;
+        record_segments(self.segments, &completion.spans);
         Ok(report(self.profiled, completion))
     }
 
@@ -1223,6 +1367,7 @@ impl<'s> MetalBatch<'s> {
             batch: unsafe { self.batch.detach() },
             _busy: self.busy,
             profiled: self.profiled,
+            segments: self.segments,
         }
     }
 }
@@ -1249,6 +1394,7 @@ pub(crate) struct MetalInFlight {
     /// Dropped after `batch`, whose drop waits for the device.
     _busy: Option<crate::keep_warm::Busy>,
     profiled: Option<Vec<(String, usize)>>,
+    segments: Option<Segments>,
 }
 
 impl MetalInFlight {
@@ -1265,6 +1411,7 @@ impl MetalInFlight {
     /// [`Self::finish`] with each command buffer's span, in commit order.
     pub(crate) fn finish_spans(self) -> Result<(RunReport, Vec<f64>), MetalError> {
         let completion = self.batch.finish().map_err(MetalError::Execution)?;
+        record_segments(self.segments, &completion.spans);
         Ok(report(self.profiled, completion))
     }
 }

@@ -142,12 +142,12 @@ fn dispatch(
     .expect("a whole tile")
 }
 
-/// A plane's three tiles: (program, tokens a tile, rows a workgroup).
-fn tiles_of(kind: Kind) -> [(Program, usize, usize); 3] {
+/// A plane's four tiles: (program, tokens a tile, rows a workgroup).
+fn tiles_of(kind: Kind) -> [(Program, usize, usize); 4] {
     use super::qwen::{
-        GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_MICRO_TOKENS_PER_TILE,
-        GEMM_NARROW_TOKENS_PER_TILE, GEMM_Q4_NARROW_ROWS_PER_GROUP, GEMM_Q4_ROWS_PER_GROUP,
-        GEMM_Q4_TOKENS_PER_TILE,
+        GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_F16_WIDE_TOKENS_PER_TILE,
+        GEMM_MICRO_TOKENS_PER_TILE, GEMM_NARROW_TOKENS_PER_TILE, GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        GEMM_Q4_ROWS_PER_GROUP, GEMM_Q4_TOKENS_PER_TILE, GEMM_Q40_WIDE_TOKENS_PER_TILE,
     };
     if kind == Kind::F16 {
         return [
@@ -164,6 +164,11 @@ fn tiles_of(kind: Kind) -> [(Program, usize, usize); 3] {
             (
                 Program::F16GemmF16,
                 GEMM_BF16_TOKENS_PER_TILE,
+                GEMM_BF16_ROWS_PER_GROUP,
+            ),
+            (
+                Program::F16GemmF16T128,
+                GEMM_F16_WIDE_TOKENS_PER_TILE,
                 GEMM_BF16_ROWS_PER_GROUP,
             ),
         ];
@@ -184,6 +189,11 @@ fn tiles_of(kind: Kind) -> [(Program, usize, usize); 3] {
             GEMM_Q4_TOKENS_PER_TILE,
             GEMM_Q4_ROWS_PER_GROUP,
         ),
+        (
+            Program::Q40GemmF16T128,
+            GEMM_Q40_WIDE_TOKENS_PER_TILE,
+            GEMM_Q4_ROWS_PER_GROUP,
+        ),
     ]
 }
 
@@ -191,9 +201,9 @@ fn tiles_of(kind: Kind) -> [(Program, usize, usize); 3] {
 /// terms' magnitudes of the exact reference** (the weights and activations the operand holds, summed
 /// in `f64`; what is left is the matrix unit's binary32 sums): Gemma 4 E2B's eight `Q4_0` shapes,
 /// the 12B's sliding query (fifteen column steps) and E2B's `F16` one at one token and 16, 32, 64 and 128 through the product table, each pass's rows the
-/// bits of a pass of the engine's wave (256 tokens). **And the three tiles answer one another's bits
-/// at the wave's width**: `T16`, `T32` and the wide tile, each forced over the 256 tokens, answer the
-/// table's pass — which is what lets the table choose a `Q4_0` plane's tile by its shape
+/// bits of a pass of the engine's wave (256 tokens). **And the four tiles answer one another's bits
+/// at the wave's width**: `T16`, `T32`, the wide tile and its 128-token form (staged through local memory, 2026-12-16),
+/// each forced over the 256 tokens, answer the table's pass — which is what lets the table choose a `Q4_0` plane's tile by its shape
 /// (`product::Q40_WIDE_TILE_ROWS`).
 ///
 /// **Mutation caught.** Block `j`'s scale read from the other half of its dword (an odd block's `d`

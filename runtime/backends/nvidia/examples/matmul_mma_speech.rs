@@ -47,15 +47,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let kernels = [
         (
             "tiled f32",
-            matmul_tiled_f32(target, &[]).map_err(|e| format!("{e:?}"))?,
+            matmul_tiled_f32(target, None, &[]).map_err(|e| format!("{e:?}"))?,
         ),
         (
             "mma pairs",
-            matmul_mma(target, ConvMmaOperands::HalfPair, &[]).map_err(|e| format!("{e:?}"))?,
+            matmul_mma(target, ConvMmaOperands::HalfPair, None, &[])
+                .map_err(|e| format!("{e:?}"))?,
         ),
         (
             "mma half",
-            matmul_mma(target, ConvMmaOperands::Half, &[]).map_err(|e| format!("{e:?}"))?,
+            matmul_mma(target, ConvMmaOperands::Half, None, &[]).map_err(|e| format!("{e:?}"))?,
         ),
     ];
     let mut keep = Vec::new();

@@ -81,13 +81,13 @@ use super::{
     Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr,
     Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
     Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
-    Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40W4a8T256KernelIr,
-    QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr,
-    RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr, RmsRowsKernelIr,
-    RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr,
-    RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr,
-    RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr,
-    SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
+    Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40GemmF16T128KernelIr,
+    Q40W4a8T256KernelIr, QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr,
+    RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr,
+    RmsRowsKernelIr, RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr,
+    RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr,
+    RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr,
+    SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
     SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
     StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr,
     WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
@@ -188,14 +188,15 @@ use super::{
     nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, prefill_half_mx_program,
     prefill_half_program, prefill_quantize_program, proof_program, q4_0_gemm_f16_program,
     q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program,
-    q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_t1_program,
-    q4_gemm_f16_experts_program, q4_gemm_f16_experts_t1_program, q4_gemm_f16_program,
-    q4_gemm_f16_t1_program, q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program,
-    q4_gemm_f16_t32_program, q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program,
-    q4_gemv_f16_program, q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program,
-    q4_lone_row_c_program, q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program,
-    q5_gemm_f16_t16_program, q5_gemm_f16_t32_program, q6_gemm_f16_experts_program,
-    q6_gemm_f16_program, q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
+    q4_0_gemm_f16_t128_program, q4_0_w4a8_t256_program, q4_decode_program,
+    q4_gemm_f16_experts_glu_t1_program, q4_gemm_f16_experts_program,
+    q4_gemm_f16_experts_t1_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
+    q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
+    q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
+    q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
+    q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program, q5_gemm_f16_t16_program,
+    q5_gemm_f16_t32_program, q6_gemm_f16_experts_program, q6_gemm_f16_program,
+    q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
     q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
     q8_gemm_f16_program, q8_gemm_f16_t1_program, q8_gemm_f16_t16_program, q8_gemm_f16_t32_program,
     q8_gemv_f16_program, q8_quantize_program, qsa_index_prep_program, qsa_index_scores_program,
@@ -526,6 +527,10 @@ pub(super) fn build_q4_gemm_f16(emitter: Emitter) -> Result<NativeModule, Emitte
 
 pub(super) fn build_q4_0_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4_0_gemm_f16_spec())
+}
+
+pub(super) fn build_q4_0_gemm_f16_t128(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_0_gemm_f16_t128_spec())
 }
 
 pub(super) fn build_q5_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -3155,6 +3160,18 @@ fn q4_0_gemm_f16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_001e,
         source_bytes: Q40GemmF16KernelIr::V1.canonical_bytes(),
         program: q4_0_gemm_f16_program().to_vec(),
+    }
+}
+
+/// The Q4_0 matrix product at its 128-token tile (Gemma 4), with its own register granule.
+fn q4_0_gemm_f16_t128_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-0-gemm-f16-t128-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q40GemmF16T128KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001c,
+        source_bytes: Q40GemmF16T128KernelIr::V1.canonical_bytes(),
+        program: q4_0_gemm_f16_t128_program().to_vec(),
     }
 }
 
@@ -8212,6 +8229,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-q6-k-gemm-wmma-f16-v1" => Ok(q6_gemm_f16_spec()),
         "gfx1201-q4-k-gemm-wmma-f16-v1" => Ok(q4_gemm_f16_spec()),
         "gfx1201-q4-0-gemm-f16-v1" => Ok(q4_0_gemm_f16_spec()),
+        "gfx1201-q4-0-gemm-f16-t128-v1" => Ok(q4_0_gemm_f16_t128_spec()),
         "gfx1201-q5-k-gemm-wmma-f16-v1" => Ok(q5_gemm_f16_spec()),
         "gfx1201-wmma-f16-probe-v1" => Ok(wmma_probe_f16_spec()),
         "gfx1201-rms-batched-v1" => Ok(rms_batched_spec()),

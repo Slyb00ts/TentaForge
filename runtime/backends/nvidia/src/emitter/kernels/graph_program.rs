@@ -158,6 +158,13 @@ pub fn conv_operands(tail: Option<&ConvTail>) -> usize {
     })
 }
 
+/// **The activation operands of a MatMul kernel with `tail`, in the order its widths are given**: the two operands, `out`, then the tail's
+/// inputs that are not the product (`tin{k}`, ascending `k`).
+#[must_use]
+pub fn matmul_operands(tail: Option<&ConvTail>) -> usize {
+    1 + conv_operands(tail)
+}
+
 /// The widths of a kernel's tail inputs: `widths` past its first `first` operands.
 pub(crate) fn tail_inputs(widths: &[Stored], first: usize) -> &[Stored] {
     widths.get(first..).unwrap_or(&[])
@@ -614,7 +621,13 @@ fn conv_general(
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, (acc, idx, m), "t", tail_inputs(widths, 2))?,
+        Some(tail) => emit_thread_tail(
+            &mut k,
+            tail,
+            (acc, idx, m),
+            ("t", None),
+            tail_inputs(widths, 2),
+        )?,
         None => acc,
     };
     let op = stored_address(&mut k, out, idx, width_of(widths, 1));
@@ -909,7 +922,7 @@ pub fn conv_dense_f32(
                 &mut k,
                 tail,
                 (acc[t], oi, mm),
-                &format!("t{t}_"),
+                (&format!("t{t}_"), None),
                 tail_inputs(widths, 2),
             )?;
             emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 1));
@@ -1072,7 +1085,13 @@ pub fn conv_direct3_f32(
     k.line(format!("add.rn.f32 {acc}, {acc}, {bv};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, (acc, idx, m), "t", tail_inputs(widths, 2))?,
+        Some(tail) => emit_thread_tail(
+            &mut k,
+            tail,
+            (acc, idx, m),
+            ("t", None),
+            tail_inputs(widths, 2),
+        )?,
         None => acc,
     };
     let op = stored_address(&mut k, out, idx, width_of(widths, 1));
@@ -1696,7 +1715,7 @@ pub fn conv_tile3_f32(
                     &mut k,
                     tail,
                     (sum, oi, m),
-                    &format!("t{f}_{p}_"),
+                    (&format!("t{f}_{p}_"), None),
                     tail_inputs(widths, 2),
                 )?;
                 emit_store(&mut k, "", &op.to_string(), result, out_width);
@@ -2128,7 +2147,13 @@ pub fn conv_split_combine_f32(
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, (acc, idx, m), "t", tail_inputs(widths, 1))?,
+        Some(tail) => emit_thread_tail(
+            &mut k,
+            tail,
+            (acc, idx, m),
+            ("t", None),
+            tail_inputs(widths, 1),
+        )?,
         None => acc,
     };
     let op = stored_address(&mut k, out, idx, width_of(widths, 0));
@@ -2264,23 +2289,33 @@ pub const fn pointwise_tiles(target: Target) -> &'static [PointwiseTile] {
 /// Builds `graph_matmul_tiled_f32`: the arguments of `graph_matmul_f32` (pointers here `x` the right operand, `w` the left, `out`; the same words), the sum
 /// tiled as the pointwise Conv is: the left operand is the weight tile and the right the input tile, a block 32 rows by 16 columns of one batch, each output the
 /// ordered `acc + f32(a * b)` over `k` from `+0.0`. Launch blocks of [`matmul_tiled_block`] threads, one a tile ([`matmul_tiled_blocks`]).
-/// `widths` are the stored widths of `x`, `w` and `out` (both operands of a MatMul are graph values).
+/// `widths` are the stored widths of `x`, `w` and `out` (both operands of a MatMul are graph values), then of the tail's inputs. With a
+/// `tail` the kernel runs that chain on each product before the store (its pointers `tin{k}` follow `out`; a row is a filter, a column a
+/// pixel of one image).
 ///
 /// # Errors
 /// A builder error, or more widths than activation operands.
-pub fn matmul_tiled_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+pub fn matmul_tiled_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
-        &stored_name("graph_matmul_tiled_f32", widths, 3)?,
+        &stored_name(
+            tail.map_or("graph_matmul_tiled_f32", |tail| tail.name.as_str()),
+            widths,
+            matmul_operands(tail),
+        )?,
         (4, 2),
         PointwiseRoad::MatMul,
         MATMUL_TILED_SHAPE,
-        None,
+        tail,
         PointwiseWidths {
             x: width_of(widths, 0),
             w: width_of(widths, 1),
             out: width_of(widths, 2),
-            tins: &[],
+            tins: tail_inputs(widths, 3),
         },
     )
 }
@@ -2866,7 +2901,7 @@ fn conv_pointwise_shaped(
                     &mut k,
                     tail,
                     (*a, oi, m),
-                    &format!("t{i}_{j}_"),
+                    (&format!("t{i}_{j}_"), matmul.then_some((filters, plane))),
                     widths.tins,
                 )?;
                 emit_store(&mut k, "", &op.to_string(), result, widths.out);
@@ -2939,18 +2974,59 @@ pub fn conv_depthwise_threads(planes: u64, ho: u64, wo: u64) -> u64 {
         * u64::from(GRAPH_KERNEL_BLOCK)
 }
 
-/// Emits the elementwise tail of a Conv kernel for one output: the chain `tail` over the result `acc`. `element` is the output's index,
-/// `channel` its filter; a [`TailInput::Scalar`] reads index zero. `tag` makes the labels of this output's steps unique where a thread holds
-/// several outputs (an erf's branches). `tins` are the widths of the tail's inputs `tin{k}` ([`tail_inputs`]).
+/// Emits the elementwise tail of a Conv or MatMul kernel for one output: the chain `tail` over the result `acc`. `element` is the output's
+/// index, `channel` its filter (a MatMul's row); a [`TailInput::Scalar`] reads index zero, a [`TailInput::Pixel`] `element % plane` and a
+/// [`TailInput::Position`] `n * plane + pixel` of the element `(n, filter, pixel)`. `matmul` gives a MatMul kernel's `(m, n)` as the filters and
+/// the plane; a Conv kernel's are read from its words `filters`, `out_h` and `out_w`. `tag` makes the labels of this output's steps unique where
+/// a thread holds several outputs (an erf's branches). `tins` are the widths of the tail's inputs `tin{k}` ([`tail_inputs`]).
 fn emit_thread_tail(
     k: &mut KernelBuilder,
     tail: &ConvTail,
     (acc, element, channel): (Reg, Reg, Reg),
-    tag: &str,
+    (tag, matmul): (&str, Option<(Reg, Reg)>),
     tins: &[Stored],
 ) -> Result<Reg, EmitError> {
     let zero = r32(k);
     k.line(format!("mov.u32 {zero}, 0;"));
+    let (positions, pixels) = (
+        tail.inputs.contains(&TailInput::Position),
+        tail.inputs.contains(&TailInput::Pixel),
+    );
+    let geometry = if positions || pixels {
+        Some(if let Some(given) = matmul {
+            given
+        } else {
+            let (filters, out_h, out_w) = (
+                k.ld_param("filters")?,
+                k.ld_param("out_h")?,
+                k.ld_param("out_w")?,
+            );
+            let plane = r32(k);
+            k.line(format!("mul.lo.u32 {plane}, {out_h}, {out_w};"));
+            (filters, plane)
+        })
+    } else {
+        None
+    };
+    // `element % plane`, the element's pixel
+    let pixel = if let Some((_, plane)) = geometry.filter(|_| pixels) {
+        let at = r32(k);
+        k.line(format!("rem.u32 {at}, {element}, {plane};"));
+        at
+    } else {
+        zero
+    };
+    // `(element / (filters * plane)) * plane + element % plane`, the element's image and pixel
+    let position = if let Some((filters, plane)) = geometry.filter(|_| positions) {
+        let (image, at) = (r32(k), r32(k));
+        k.line(format!("mul.lo.u32 {image}, {plane}, {filters};"));
+        k.line(format!("div.u32 {image}, {element}, {image};"));
+        k.line(format!("rem.u32 {at}, {element}, {plane};"));
+        k.line(format!("mad.lo.u32 {at}, {image}, {plane}, {at};"));
+        at
+    } else {
+        zero
+    };
     emit_chain_steps(k, tail.inputs.len(), &tail.steps, tag, &mut |k, which| {
         let class = *tail
             .inputs
@@ -2961,6 +3037,8 @@ fn emit_thread_tail(
             TailInput::Element => element,
             TailInput::Channel => channel,
             TailInput::Scalar => zero,
+            TailInput::Position => position,
+            TailInput::Pixel => pixel,
         };
         let base = k.ld_param(&format!("tin{which}"))?;
         let value = f32r(k);
@@ -3212,7 +3290,7 @@ pub fn conv_depthwise_f32(
             &mut k,
             tail,
             (acc, out_index, c),
-            "t",
+            ("t", None),
             tail_inputs(widths, 2),
         )?
     } else {
@@ -5964,7 +6042,7 @@ pub fn convtranspose_f32(
                     &mut k,
                     tail,
                     (a, oi, *mf),
-                    &format!("t{f}_{j}_"),
+                    (&format!("t{f}_{j}_"), None),
                     tail_inputs(widths, 2),
                 )?
             } else {
@@ -6934,15 +7012,33 @@ const MATMUL_UNROLL: u32 = 32;
 /// Builds `graph_matmul_f32` (version 4): pointers `a b out`, words `m`, `n`, `k`, `batch0` (the output's last batch extent),
 /// the element strides of the batch axes `a1 a0 b1 b0` (zero for a broadcast axis) and `total`. A thread owns an output:
 /// `sum_k a * b` as `acc + f32(a * b)` from `+0.0`, `k` ascending.
-/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]), then of the tail's inputs. With a `tail` the kernel runs that chain
+/// on the product before the store (its pointers `tin{k}` follow `out`; a row is a filter, a column a pixel of one image).
 ///
 /// # Errors
 /// A builder error, or more widths than activation operands.
-pub fn matmul_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+pub fn matmul_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    let mut pointers = vec!["a".to_owned(), "b".to_owned(), "out".to_owned()];
+    if let Some(tail) = tail {
+        for (which, class) in tail.inputs.iter().enumerate() {
+            if *class != TailInput::Conv {
+                pointers.push(format!("tin{which}"));
+            }
+        }
+    }
+    let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
     let mut k = setup(
-        &stored_name("graph_matmul_f32", widths, 3)?,
+        &stored_name(
+            tail.map_or("graph_matmul_f32", |tail| tail.name.as_str()),
+            widths,
+            matmul_operands(tail),
+        )?,
         target,
-        &["a", "b", "out"],
+        &pointer_refs,
         &["m", "n", "k", "batch0", "a1", "a0", "b1", "b0", "total"],
     )?;
     let (a, b, out) = (k.ld_param("a")?, k.ld_param("b")?, k.ld_param("out")?);
@@ -7045,8 +7141,18 @@ pub fn matmul_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitEr
     k.line(format!("add.u32 {c}, {c}, 1;"));
     k.line("bra LK;");
     k.label("LKEND")?;
+    let result = match tail {
+        Some(tail) => emit_thread_tail(
+            &mut k,
+            tail,
+            (acc, idx, mi),
+            ("t", Some((m, n))),
+            tail_inputs(widths, 3),
+        )?,
+        None => acc,
+    };
     let op = stored_address(&mut k, out, idx, out_width);
-    emit_store(&mut k, "", &op.to_string(), acc, out_width);
+    emit_store(&mut k, "", &op.to_string(), result, out_width);
     k.line("ret;");
     k.finish()
 }
@@ -8048,6 +8154,115 @@ pub fn byte_table_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, Em
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A tail that reads a mask over the frames builds on every Conv kernel that runs one** (`TailInput::Position`): the thread's kernels
+    /// index it from the words `filters`, `out_h` and `out_w` (`rem.u32` of the element by the plane), the matrix unit's from its row, and the
+    /// split's combine as the thread kernels; a tail without it reads none of them.
+    #[test]
+    fn a_position_tail_builds_on_every_conv_kernel() {
+        let tail = ConvTail {
+            name: "graph_conv_position_probe".to_owned(),
+            inputs: vec![TailInput::Conv, TailInput::Position],
+            steps: vec![ChainStep {
+                op: ChainOp::Mul,
+                lhs: ChainSrc::In(0),
+                rhs: ChainSrc::In(1),
+            }],
+        };
+        for target in [Target::Sm86, Target::Sm121a] {
+            for kernel in [
+                conv_f32(target, Some(&tail), &[]).unwrap(),
+                conv_edge_f32(target, Some(&tail), &[]).unwrap(),
+                conv_split_combine_f32(target, Some(&tail), &[]).unwrap(),
+            ] {
+                let text = kernel.image.text();
+                assert_eq!(kernel.descriptor.name, "graph_conv_position_probe");
+                assert!(
+                    text.contains("tin1") && text.contains("rem.u32"),
+                    "{target:?}"
+                );
+                assert!(
+                    !text.contains("fma"),
+                    "a product is never fused into its sum"
+                );
+            }
+            for operands in [
+                super::super::graph_conv_mma::ConvMmaOperands::Half,
+                super::super::graph_conv_mma::ConvMmaOperands::HalfPair,
+            ] {
+                let kernel = super::super::graph_conv_mma::conv_mma(
+                    target,
+                    operands,
+                    super::super::graph_conv_mma::ConvMmaTile::Wide,
+                    Some(&tail),
+                    &[],
+                )
+                .unwrap();
+                assert!(kernel.image.text().contains("tin1"), "{target:?}");
+            }
+        }
+    }
+
+    /// **A tail builds on every MatMul kernel** (a MatMul heads a group of the shared planner): the plain and the tiled kernels and the
+    /// matrix unit's in every mode take the tail's name and its pointers after `out`, the thread kernels read a value a pixel at the element
+    /// over the plane `n` (`rem.u32`); the matrix unit refuses a value an image's pixel, which its row cannot index across the batches.
+    ///
+    /// **Mutation.** Drop the tail's pointers or its name from a MatMul kernel, or let the matrix unit's MatMul take a `Position`: an
+    /// assertion fails.
+    #[test]
+    fn a_tail_builds_on_every_matmul_kernel() {
+        use super::super::graph_conv_mma::{ConvMmaOperands, matmul_mma};
+        let tail = ConvTail {
+            name: "graph_matmul_tail_probe".to_owned(),
+            inputs: vec![TailInput::Conv, TailInput::Pixel, TailInput::Scalar],
+            steps: vec![
+                ChainStep {
+                    op: ChainOp::Add,
+                    lhs: ChainSrc::In(0),
+                    rhs: ChainSrc::In(1),
+                },
+                ChainStep {
+                    op: ChainOp::Div,
+                    lhs: ChainSrc::Acc,
+                    rhs: ChainSrc::In(2),
+                },
+            ],
+        };
+        for target in [Target::Sm86, Target::Sm121a] {
+            let mut kernels = vec![
+                matmul_f32(target, Some(&tail), &[]).unwrap(),
+                matmul_tiled_f32(target, Some(&tail), &[]).unwrap(),
+            ];
+            for operands in [
+                ConvMmaOperands::Half,
+                ConvMmaOperands::HalfPair,
+                ConvMmaOperands::WeightPair,
+                ConvMmaOperands::Brain,
+            ] {
+                kernels.push(matmul_mma(target, operands, Some(&tail), &[]).unwrap());
+            }
+            for (at, kernel) in kernels.iter().enumerate() {
+                let text = kernel.image.text();
+                assert_eq!(kernel.descriptor.name, "graph_matmul_tail_probe");
+                assert!(
+                    text.contains("tin1") && text.contains("tin2"),
+                    "{target:?} {at}"
+                );
+                assert!(
+                    !text.contains("fma"),
+                    "a product is never fused into its sum"
+                );
+                if at < 2 {
+                    assert!(text.contains("rem.u32"), "{target:?} {at}");
+                }
+            }
+            let mask = ConvTail {
+                inputs: vec![TailInput::Conv, TailInput::Position],
+                ..tail.clone()
+            };
+            assert!(matmul_mma(target, ConvMmaOperands::Half, Some(&mask), &[]).is_err());
+        }
+    }
 
     /// **The edge Conv builds for both targets, clamps every tap into the plane and reads it unguarded** (the ADR-0045 amendment of
     /// 2026-11-30, a Pad by its border is its Conv's padding): `graph_conv_edge_f32` takes [`conv_f32`]'s parameters, rounds the product
@@ -9169,12 +9384,12 @@ mod tests {
                 true,
             ),
             (
-                Box::new(|w| matmul_mma(target, ConvMmaOperands::Half, w)),
+                Box::new(|w| matmul_mma(target, ConvMmaOperands::Half, None, w)),
                 3,
                 true,
             ),
-            (Box::new(|w| matmul_tiled_f32(target, w)), 3, true),
-            (Box::new(|w| matmul_f32(target, w)), 3, true),
+            (Box::new(|w| matmul_tiled_f32(target, None, w)), 3, true),
+            (Box::new(|w| matmul_f32(target, None, w)), 3, true),
             (
                 Box::new(|w| chain_f32(target, "graph_chain_probe", 2, &[], &tail.steps, w)),
                 3,

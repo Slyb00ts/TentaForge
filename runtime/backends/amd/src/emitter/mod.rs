@@ -333,6 +333,7 @@ mod prefill_half_mx;
 mod prefill_quantize;
 mod q4;
 mod q4_0_gemm_f16;
+mod q4_0_gemm_f16_t128;
 mod q4_0_gemm_f16_t16;
 mod q4_0_gemm_f16_t1c;
 mod q4_0_gemm_f16_t32;
@@ -940,6 +941,7 @@ pub enum Instruction {
     Q6GemmF16Program,
     Q4GemmF16Program,
     Q40GemmF16Program,
+    Q40GemmF16T128Program,
     Q5GemmF16Program,
     WmmaProbeF16Program,
     RmsBatchedProgram,
@@ -1365,6 +1367,14 @@ pub struct Q4GemmF16KernelIr {
 /// The Q4_0 matrix product at the wide prompt tile (Gemma 4): the Q4_K program body over the file's Q4_0 blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q40GemmF16KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// **The Q4_0 matrix product at a hundred-and-twenty-eight-token tile** (Gemma 4, 2026-12-16): its blocks and
+/// activations staged through local memory, each column the wide tile's sums in the same order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q40GemmF16T128KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -3243,6 +3253,21 @@ impl Q40GemmF16KernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.q4.gemm.f16\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+impl Q40GemmF16T128KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q40.t128.v1\0\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -7300,6 +7325,10 @@ impl Emitter {
                 output.extend_from_slice(&q4_0_gemm_f16::program());
                 return Ok(());
             }
+            Instruction::Q40GemmF16T128Program => {
+                output.extend_from_slice(&q4_0_gemm_f16_t128::program());
+                return Ok(());
+            }
             Instruction::Q5GemmF16Program => {
                 output.extend_from_slice(&q5_gemm_f16::program());
                 return Ok(());
@@ -9084,6 +9113,11 @@ impl Emitter {
     /// The Q4_0 matrix product at the wide prompt tile (Gemma 4).
     pub fn emit_q40_gemm_f16(self) -> Result<NativeModule, EmitterError> {
         object::build_q4_0_gemm_f16(self)
+    }
+
+    /// The Q4_0 matrix product at its 128-token tile (Gemma 4).
+    pub fn emit_q40_gemm_f16_t128(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_0_gemm_f16_t128(self)
     }
 
     pub fn emit_q5_gemm_f16(self) -> Result<NativeModule, EmitterError> {
@@ -11089,6 +11123,10 @@ fn q4_gemm_f16_program() -> [Instruction; 1] {
 
 fn q4_0_gemm_f16_program() -> [Instruction; 1] {
     [Instruction::Q40GemmF16Program]
+}
+
+fn q4_0_gemm_f16_t128_program() -> [Instruction; 1] {
+    [Instruction::Q40GemmF16T128Program]
 }
 
 fn q5_gemm_f16_program() -> [Instruction; 1] {

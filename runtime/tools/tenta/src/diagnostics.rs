@@ -63,6 +63,12 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::OptionalNumber,
         backend: Instrumented::AppleGpu,
     },
+    // a command buffer at every buffer barrier, device time summed by the segment's kernels
+    Known {
+        name: "apple-segments",
+        takes: Takes::Nothing,
+        backend: Instrumented::AppleGpu,
+    },
     // a tensor graph's device time by kernel (each kernel's dispatches priced together) and a run's host side
     Known {
         name: "apple-graph-profile",

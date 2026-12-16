@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 230] = [
+pub const COMPARED_ELSEWHERE: [&str; 231] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -75,6 +75,7 @@ pub const COMPARED_ELSEWHERE: [&str; 230] = [
     // slice 5): Gemma 4's `Q4_0` and `F16` products at every tile against an exact reference, a row
     // alone equal to every wider pass
     "Q40GemmF16",
+    "Q40GemmF16T128",
     "Q40GemmF16T32",
     "Q40GemmF16T16",
     "Q40GemmF16T1c",
@@ -533,6 +534,15 @@ pub const GEMM_F16_WIDE_TOKENS_PER_TILE: usize = 128;
 /// **The local memory of the `F16` product's 128-token tile** (kernel-forge's `gemm_f16_blocked::GROUP_SEGMENT`): a
 /// workgroup's staged slice, the weights' 128 rows at a 144-byte pitch and the activations' eight 2 KiB token-tile runs.
 pub const GEMM_F16_WIDE_GROUP_SEGMENT: u32 = 34816;
+
+/// **The token tile of the `Q4_0` product's widest form** (2026-12-16): a workgroup of 128 rows by 128 tokens, its
+/// operands staged through local memory; a column's sums are the 64-token tile's, in the same order.
+pub const GEMM_Q40_WIDE_TOKENS_PER_TILE: usize = 128;
+
+/// **The local memory of the `Q4_0` product's 128-token tile** (kernel-forge's `gemm_q4_0_blocked::GROUP_SEGMENT`): a
+/// workgroup's staged slice, the blocks' 128 rows at a 36-byte pitch, the activations' eight 2 KiB token-tile runs and
+/// a spare word.
+pub const GEMM_Q40_WIDE_GROUP_SEGMENT: u32 = 21008;
 pub const GEMM_BF16_BLOCK_BYTES: usize = 512;
 /// **Where an MXFP4 product reads the canonical pieces its rows' sums are cut into** (TF-P02-095
 /// S9, ADR-0049 slice S24-3), `kernel-forge`'s `gemm_mxfp4::SPLIT_ARGUMENT`; zero is a sum that is

@@ -2979,8 +2979,12 @@ kernel void gemma4_attention_prompt(device const half *query [[buffer(0)]],
                     merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
                 }
             }
+            // **a row group's values are read to its own last row, never past it** (2026-12-16): a position past
+            // it weighs zero in every row of the group, and zero times a later row's NaN value is NaN, so a load past
+            // it would make a row's bits depend on a later row's values and on where the pass is cut; clamped at the
+            // group's end, as a decode row clamps at its own, it reads a value the group sees
             typename decltype(rows)::ValueRef value_refs[2][2][2];
-            chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
+            chunk_value_refs(rows, kv_head, chunk_first, own_limit, fm, value_refs);
             half4 v_next[8];
             chunk_values_sub_load(value_refs, fn, own_first, 0, v_next);
             #pragma unroll

@@ -164,11 +164,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// prompt attention (its cache split by key heads) 295 in a hundred and sixty-six, and a card's key head of Qwen3.5's
 /// small hybrids on a tensor group (four heads of 256 over one) 296 in a hundred and sixty-seven, and a pair rank's share
 /// of Qwen4-35B-A3B's DFlash 2 drafter's block attention (eight heads over one, the drafter split by key heads) 297 in a
-/// hundred and sixty-eight.
+/// hundred and sixty-eight, and the `F16` product's 128-token tile (2026-12-16) 298 in the same, and the `Q4_0`
+/// product's 128-token tile (2026-12-16) 299 in a hundred and sixty-nine.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 168 * 65_536;
+pub const CODE_BYTES: u64 = 169 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -370,6 +371,8 @@ pub enum Program {
     Q4GemmF16,
     /// The wide Q4_0 matrix product (Gemma 4): the Q4_K program body over the file's 18-byte blocks.
     Q40GemmF16,
+    /// The Q4_0 product at a 128-token tile (Gemma 4), its operands staged through local memory.
+    Q40GemmF16T128,
     /// The wide Q6_K matrix product.
     Q6GemmF16,
     /// The same product over a thirty-two token tile.
@@ -1005,7 +1008,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 298;
+    pub const COUNT: usize = 299;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1043,6 +1046,7 @@ impl Program {
         Self::PrefillHalf,
         Self::Q4GemmF16,
         Self::Q40GemmF16,
+        Self::Q40GemmF16T128,
         Self::Q6GemmF16,
         Self::Q4GemmF16T32,
         Self::Q40GemmF16T32,
@@ -1370,6 +1374,7 @@ impl Program {
             Self::PrefillHalf => "emit_prefill_half",
             Self::Q4GemmF16 => "emit_q4_gemm_f16",
             Self::Q40GemmF16 => "emit_q40_gemm_f16",
+            Self::Q40GemmF16T128 => "emit_q40_gemm_f16_t128",
             Self::Q6GemmF16 => "emit_q6_gemm_f16",
             Self::Q4GemmF16T32 => "emit_q4_gemm_f16_t32",
             Self::Q40GemmF16T32 => "emit_q40_gemm_f16_t32",
@@ -1706,6 +1711,7 @@ impl Program {
             Self::PrefillHalf => emitter.emit_prefill_half(),
             Self::Q4GemmF16 => emitter.emit_q4_gemm_f16(),
             Self::Q40GemmF16 => emitter.emit_q40_gemm_f16(),
+            Self::Q40GemmF16T128 => emitter.emit_q40_gemm_f16_t128(),
             Self::Q6GemmF16 => emitter.emit_q6_gemm_f16(),
             Self::Q4GemmF16T32 => emitter.emit_q4_gemm_f16_t32(),
             Self::Q40GemmF16T32 => emitter.emit_q40_gemm_f16_t32(),
@@ -2050,6 +2056,7 @@ impl Program {
             Self::PrefillHalf => Some("prefill_half_gfx1201_v1.s"),
             Self::Q4GemmF16 => Some("q4_gemm_f16_gfx1201_v1.s"),
             Self::Q40GemmF16 => Some("q4_0_gemm_f16_gfx1201_v1.s"),
+            Self::Q40GemmF16T128 => Some("q4_0_gemm_f16_t128_gfx1201_v1.s"),
             Self::Q6GemmF16 => Some("q6_gemm_f16_gfx1201_v1.s"),
             Self::Q4GemmF16T32 => Some("q4_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q40GemmF16T32 => Some("q4_0_gemm_f16_t32_gfx1201_v1.s"),
@@ -2427,6 +2434,7 @@ impl Program {
             Self::PrefillHalf => 256,
             Self::Q4GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
             Self::Q40GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
+            Self::Q40GemmF16T128 => 256,
             Self::Q6GemmF16 => 256,
             Self::Q4GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q40GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
@@ -2737,6 +2745,7 @@ impl Program {
             Self::PrefillHalf => 0,
             Self::Q4GemmF16 => 0,
             Self::Q40GemmF16 => 0,
+            Self::Q40GemmF16T128 => crate::kernels::qwen::GEMM_Q40_WIDE_GROUP_SEGMENT,
             Self::Q6GemmF16 => 0,
             Self::Q4GemmF16T32 => 0,
             Self::Q40GemmF16T32 => 0,

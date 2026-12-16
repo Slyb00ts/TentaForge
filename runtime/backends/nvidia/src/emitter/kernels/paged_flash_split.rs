@@ -2409,28 +2409,37 @@ fn paged_flash_split_built(
         }
         k.line("cp.async.commit_group;");
     };
-    // a thread's chunks of 16 codes into their two half pieces each (the keys' 16 is in the scale)
-    let widen_codes = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+    // a thread's chunks of 16 codes into their two half pieces each (the keys' 16 is in the scale): step `j` of its keys,
+    // its half piece `h` (the first loads the chunk's codes, so the two run in order)
+    let code_steps = key_tile / code_keys_a_step;
+    let widen_code_half = |k: &mut KernelBuilder, values: bool, stage: Reg, j: u32, h: usize| {
         let Some((_, slot, half0, half1, _, words, halves, [lo, hi])) = code_chunks else {
             return;
         };
         let past = if values { tile_bytes } else { 0 };
-        for j in 0..key_tile / code_keys_a_step {
+        {
             let keys = code_keys_a_step * j;
-            k.line(format!(
-                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{slot}+{}];",
-                words[0],
-                words[1],
-                words[2],
-                words[3],
-                keys * d + past / 2
-            ));
-            for (i, word) in words.into_iter().enumerate() {
+            if h == 0 {
+                k.line(format!(
+                    "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{slot}+{}];",
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3],
+                    keys * d + past / 2
+                ));
+            }
+            for (i, word) in words.into_iter().enumerate().skip(2 * h).take(2) {
                 k.line(format!("mov.b32 {{{lo}, {hi}}}, {word};"));
                 k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {lo};", halves[2 * i]));
                 k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {hi};", halves[2 * i + 1]));
             }
-            for (half, four) in [half0, half1].into_iter().zip(halves.chunks(4)) {
+            for (half, four) in [half0, half1]
+                .into_iter()
+                .zip(halves.chunks(4))
+                .skip(h)
+                .take(1)
+            {
                 k.line(format!("add.u32 {tmp2}, {stage}, {half};"));
                 k.line(format!(
                     "st.shared.v4.b32 [{tmp2}+{}], {{{}, {}, {}, {}}};",
@@ -2441,6 +2450,12 @@ fn paged_flash_split_built(
                     four[3]
                 ));
             }
+        }
+    };
+    let widen_codes = |k: &mut KernelBuilder, values: bool, stage: Reg| {
+        for j in 0..code_steps {
+            widen_code_half(k, values, stage, j, 0);
+            widen_code_half(k, values, stage, j, 1);
         }
     };
     let ring_copy = |k: &mut KernelBuilder, tile: Reg, values: bool, block: Reg, stage: Reg| {
@@ -2597,6 +2612,13 @@ fn paged_flash_split_built(
     };
     let cur_bits = selection.as_ref().map(|sel| sel.cur);
     let next_bits = selection.as_ref().map(|sel| sel.next);
+    // **The pipelined ring widens its codes a tile early** (16 codes a copy): a thread's copies are its own staging slots'
+    // and only it widens them, so no meeting stands between its wait and its widening. Its codes are copied a tile ahead
+    // of their widening, and widened in the tile's body, beside the other warps' products, into the areas the half ring's
+    // body copies fill at the same point (the next tile's values into the stage filled, the keys of the tile after it
+    // into the stage read: neither is read in that body); the meeting is a barrier alone. The same codes widen into the
+    // same places, so a row's bits are the widening-at-the-meeting ring's.
+    let early_codes = pipelined && code_chunks.is_some();
     // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
     // while its scores are formed, the next tile's keys while its probabilities meet the values. The ring (heads of
     // 512) copies a whole tile a tile ahead instead: the first tile's keys and values before the loop, the next tile's
@@ -2635,6 +2657,15 @@ fn paged_flash_split_built(
             copy(&mut k, next_ts, false, &cur, fill, None);
             k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
             load_blocks(&mut k, ahead, &nxt);
+            if early_codes {
+                // the first tile's values and the next keys widened before the loop, then the codes the first body widens
+                // (the next tile's values, the keys of the tile after it) on their way
+                k.line("cp.async.wait_group 0;");
+                widen_ring(&mut k, true, read);
+                widen_ring(&mut k, false, fill);
+                copy(&mut k, next_ts, true, &cur, fill, None);
+                copy(&mut k, ahead, false, &nxt, read, None);
+            }
             k.line("cp.async.wait_group 2;");
             k.line("bar.sync 0;");
             scores(&mut k, read, &early16, &s)?;
@@ -2766,10 +2797,13 @@ fn paged_flash_split_built(
                 k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
                 load_blocks(&mut k, ahead, &nxt);
             }
-            // the one block-wide meeting of a tile: every copy of this tile has landed, and every warp has finished the
-            // tile before it, so the stage it read (and the exchange it wrote) may be written again
-            k.line("cp.async.wait_group 0;");
-            if let (true, Some((read, fill, ..))) = (codes, ring_regs) {
+            // the one block-wide meeting of a tile: every copy of this tile has landed (the early ring's codes were widened
+            // in the body before, by the threads that copied them), and every warp has finished the tile before it, so the
+            // stage it read (and the exchange it wrote) may be written again
+            if !early_codes {
+                k.line("cp.async.wait_group 0;");
+            }
+            if let (true, false, Some((read, fill, ..))) = (codes, early_codes, ring_regs) {
                 // the copies landed: this tile's values (into the stage read) and the next tile's keys (the stage filled)
                 widen_ring(&mut k, true, read);
                 widen_ring(&mut k, false, fill);
@@ -2821,8 +2855,11 @@ fn paged_flash_split_built(
             if half {
                 scores(&mut k, fill, &s16n, &s)?;
             }
-            copy(&mut k, next_ts, true, &cur, fill, None);
-            copy(&mut k, after_next, false, &nxt, read, None);
+            // (a pool of codes widens and copies inside the tile's values product below)
+            if !early_codes {
+                copy(&mut k, next_ts, true, &cur, fill, None);
+                copy(&mut k, after_next, false, &nxt, read, None);
+            }
         } else if let Some((_, fill, ..)) = ring_regs {
             // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so
             // that their address arithmetic fills the products' latency rather than delaying the first of them
@@ -3148,10 +3185,55 @@ fn paged_flash_split_built(
                     bfr[0], bfr[1], bfr[2], bfr[3]
                 ));
             };
+            // the early ring's widening (this thread's codes copied a tile ago: the next tile's values into the stage
+            // filled, the keys of the tile after it into the stage read), a piece at a time between the value products so
+            // that the conversions run beside the warps' products rather than all at once, then the codes the next body
+            // widens on their way
+            let pieces: Vec<(bool, Reg, u32, usize)> = match ring_regs {
+                Some((read, fill, ..)) if early_codes => [(true, fill), (false, read)]
+                    .into_iter()
+                    .flat_map(|(values, stage)| {
+                        (0..code_steps).flat_map(move |j| [0, 1].map(|h| (values, stage, j, h)))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let steps = pfr.len() as u32 * (columns / 16);
+            // piece `i` before step `(i + 1) steps / (n + 1)`, every piece at a step of the product
+            let pieces_at = |step: u32| -> Vec<usize> {
+                let n = pieces.len() as u32;
+                (0..n)
+                    .filter(|i| (i + 1) * steps / (n + 1) == step)
+                    .map(|i| i as usize)
+                    .collect()
+            };
+            let widen_early = |k: &mut KernelBuilder, step: Option<u32>| {
+                if pieces.is_empty() {
+                    return;
+                }
+                let at = match step {
+                    Some(step) => pieces_at(step),
+                    None => (0..pieces.len()).collect(),
+                };
+                for i in at {
+                    if i == 0 {
+                        k.line("cp.async.wait_group 0;");
+                    }
+                    let (values, stage, j, h) = pieces[i];
+                    widen_code_half(k, values, stage, j, h);
+                }
+            };
+            let copy_early = |k: &mut KernelBuilder| {
+                if let Some((read, fill, _, ahead)) = ring_regs.filter(|_| early_codes) {
+                    copy(k, after_next, true, &nxt, fill, None);
+                    copy(k, ahead, false, &far, read, None);
+                }
+            };
             // the tile's product: every row of the mma tile reads the tile's values as they are
             let plain = |k: &mut KernelBuilder| -> Result<(), EmitError> {
                 for (kk, frag) in pfr.iter().enumerate() {
                     for ndp in 0..columns / 16 {
+                        widen_early(k, Some(kk as u32 * (columns / 16) + ndp));
                         load_values(k, kk, ndp);
                         if half {
                             emit_mma_half(k, o16[2 * ndp as usize], *frag, [bfr[0], bfr[1]]);
@@ -3172,6 +3254,7 @@ fn paged_flash_split_built(
                         }
                     }
                 }
+                copy_early(k);
                 Ok(())
             };
             // **a row never multiplies a value it leaves out** (a zero weight times a value that is not a number is not a
@@ -3334,6 +3417,8 @@ fn paged_flash_split_built(
                 ));
                 k.line(format!("@{more_rows} bra PV_ROW;"));
                 stash(&mut k, true);
+                widen_early(&mut k, None);
+                copy_early(&mut k);
                 k.line("bra PV_DONE;");
                 k.label("PV_PLAIN")?;
                 if let Some(fill) = next_scores {

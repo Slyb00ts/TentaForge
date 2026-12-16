@@ -1000,6 +1000,7 @@ pub(crate) const fn mirrors(program: Program) -> bool {
             | Program::Q40GemmF16T16
             | Program::Q40GemmF16T32
             | Program::Q40GemmF16
+            | Program::Q40GemmF16T128
             | Program::Q40W4a8T256
             | Program::Q8GemmF16T1
             | Program::Q8GemmF16T16

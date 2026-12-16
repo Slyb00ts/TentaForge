@@ -468,6 +468,13 @@ impl Operands {
         Some(conv_mma::ConvMmaOperands::HalfPair),
     );
 
+    /// One term on the Convs' inputs, the pairs on their weights and on the MatMuls (`FP16` with term count 3, the ADR-0050 amendment
+    /// of 2026-12-16).
+    const CONV_INPUTS_ONE_TERM: Self = Self(
+        Some(conv_mma::ConvMmaOperands::WeightPair),
+        Some(conv_mma::ConvMmaOperands::HalfPair),
+    );
+
     /// The load's operands.
     const fn graph(self) -> GraphOperands {
         GraphOperands {
@@ -804,7 +811,7 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
     let models: [PlannedModel; 6] = [
         ("onnx/yolox-tiny/yolox_tiny.onnx", &[], [302, 141, 266, 98]),
         ("onnx/yolov8n-pose/model.onnx", &[], [304, 169, 238, 102]),
-        ("onnx/yolov11n-face/model.onnx", &[], [360, 191, 287, 116]),
+        ("onnx/yolov11n-face/model.onnx", &[], [360, 190, 287, 115]),
         (
             "onnx/yunet/face_detection_yunet_2023mar.onnx",
             &[],
@@ -818,7 +825,7 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
         (
             "onnx/ppocrv5/ppocrv5_rec.onnx",
             REC_BINDINGS,
-            [361, 123, 353, 115],
+            [361, 114, 353, 106],
         ),
     ];
     let rules =
@@ -884,9 +891,12 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
 /// channels fold) and the vocoder at the first latent bucket (its norms over the channels are `[1, 512, 576]`, the latent's 96 frames
 /// six times, so they fold there), each loaded under no rule, with the groups alone, with
 /// the placed copies alone and with both (and with both the folds of the Pads, of the norms over the channels and the composed copies: the
-/// estimator's 29 sites, 579 to 550 launches at 96 and 509 to 480 at 160); two requests of pseudo-random
-/// inputs at every port answer every output byte for byte, and each load
-/// runs the launches this test names.
+/// estimator's 29 sites, 579 to 550 launches at 96 and 509 to 480 at 160; its frames' mask read in the epilogue of the Conv before it, a
+/// `[N, 1, T]` operand of `conv_mma::TailInput::Position`, 550 to 496 and 480 to 426; its MatMuls' biases and scales read in the MatMul's
+/// epilogue, a MatMul heading its group, 496 to 458 and 426 to 388, the text encoder's 248 to 210 and the duration predictor's 149 to 127);
+/// two requests of pseudo-random inputs at every port answer every output byte for byte under the exact products and under the speech words'
+/// matrix-unit operands (one term, the pairs on the Convs and the MatMuls, and the Conv inputs' one term), and each load runs the launches
+/// this test names.
 ///
 /// **Mutation.** As [`each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it`]'s.
 #[test]
@@ -897,12 +907,12 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
         (
             "onnx/tts-supertonic-3/duration_predictor.onnx",
             TEXT,
-            [218, 163, 212, 149],
+            [218, 141, 212, 127],
         ),
         (
             "onnx/tts-supertonic-3/text_encoder.onnx",
             TEXT,
-            [359, 293, 335, 248],
+            [359, 255, 335, 210],
         ),
         (
             "onnx/tts-supertonic-3/vector_estimator.onnx",
@@ -911,7 +921,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 ("text_length", 128),
                 ("latent_length", 96),
             ],
-            [913, 645, 875, 550],
+            [913, 553, 875, 458],
         ),
         // past the columns kernel's gate: the norms over the channels fold
         (
@@ -921,7 +931,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 ("text_length", 128),
                 ("latent_length", 160),
             ],
-            [913, 645, 875, 480],
+            [913, 553, 875, 388],
         ),
         (
             "onnx/tts-supertonic-3/vocoder.onnx",
@@ -949,33 +959,43 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
         };
         let loads = rules.map(|rules| load_file_planned(&card, &file, bindings, 1, rules));
         let inputs: Vec<Vec<Vec<u8>>> = (0..2).map(|_| loads[0].port_frames(&mut rng)).collect();
-        let mut answers = Vec::new();
         let mut counts = [0; 4];
-        for (at, model) in loads.iter().enumerate() {
-            let mut claim = model.claim(1, false, false);
-            answers.push(
-                (0..inputs.len())
-                    .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
-                    .collect::<Vec<_>>(),
-            );
-            counts[at] = claim
-                .run
-                .as_ref()
-                .and_then(|run| run.prepared.as_ref())
-                .expect("prepared")
-                .launches
-                .len();
-        }
-        assert!(
-            answers[0][0] != answers[0][1],
-            "{path}: the requests answer differently"
-        );
-        for (at, answer) in answers.iter().enumerate() {
+        // the exact products and the speech words' matrix-unit operands (a group's epilogue runs in the matrix unit's kernel there)
+        for operands in [
+            Operands(None, None),
+            conv_mma::ConvMmaOperands::Half.into(),
+            Operands::PAIRS_ON_BOTH,
+            Operands::CONV_INPUTS_ONE_TERM,
+        ] {
+            let mut answers = Vec::new();
+            for (at, model) in loads.iter().enumerate() {
+                let mut claim = model.claim(1, false, operands);
+                answers.push(
+                    (0..inputs.len())
+                        .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+                        .collect::<Vec<_>>(),
+                );
+                if operands.0.is_none() {
+                    counts[at] = claim
+                        .run
+                        .as_ref()
+                        .and_then(|run| run.prepared.as_ref())
+                        .expect("prepared")
+                        .launches
+                        .len();
+                }
+            }
             assert!(
-                *answer == answers[0],
-                "{path}, {:?}: other bytes than the plan under no rule",
-                rules[at]
+                answers[0][0] != answers[0][1],
+                "{path}: the requests answer differently"
             );
+            for (at, answer) in answers.iter().enumerate() {
+                assert!(
+                    *answer == answers[0],
+                    "{path}, {operands:?}, {:?}: other bytes than the plan under no rule",
+                    rules[at]
+                );
+            }
         }
         eprintln!(
             "{path}: launches {counts:?}, seat arena {:?}",

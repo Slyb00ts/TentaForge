@@ -850,6 +850,13 @@ fn plan_graph_list(
     let head_at = |at: usize, symbols: &Symbols| -> bool {
         (|| {
             let step = placed.get(at)?;
+            if matches!(op_at(at)?, GraphOp::MatMul) {
+                return Some(matmul_takes_a_tail(
+                    &program.dims_with(*step.reads.first()?, symbols)?,
+                    &program.dims_with(*step.reads.get(1)?, symbols)?,
+                    &program.dims_with(step.write?, symbols)?,
+                ));
+            }
             let folded = pads.get(&stated.get(at)?.node?);
             Some(conv_takes_a_tail(
                 op_at(at)?,
@@ -924,13 +931,22 @@ fn plan_graph_list(
             .iter()
             .map(|member| form_at(member.step, symbols))
             .collect();
-        group_chain(
+        let matmul =
+            headed(members) && matches!(op_at(members.first()?.step), Some(GraphOp::MatMul));
+        let dims = program.dims_with(shape_of(members)?, symbols)?;
+        let chain = group_chain(
             members,
             &forms,
             &values_of(members),
-            &program.dims_with(shape_of(members)?, symbols)?,
+            &if matmul { matmul_as_conv(&dims)? } else { dims },
             headed(members),
-        )
+        )?;
+        // a MatMul's row knows its batch's columns, not its image's pixels across the batches
+        let pixels_across = chain
+            .tail
+            .as_ref()
+            .is_some_and(|tail| tail.contains(&conv_mma::TailInput::Position));
+        (!(matmul && pixels_across)).then_some(chain)
     };
     let takes = |members: &[GroupMember]| -> bool {
         match (chain_at(members, largest), chain_at(members, &smallest)) {
@@ -1711,7 +1727,9 @@ impl Kernels {
                 .map(|operands| load(conv_mma::conv_mma_split(target, operands, &[])))
                 .transpose()?,
             matmul_mma: matmuls
-                .map(|operands| load(conv_mma::matmul_mma(target, operands, &[])).map(Arc::new))
+                .map(|operands| {
+                    load(conv_mma::matmul_mma(target, operands, None, &[])).map(Arc::new)
+                })
                 .transpose()?,
             pool: load(kernels::maxpool_f32(target, &[]))?,
             relu: load(kernels::relu_f32(target, &[]))?,
@@ -1737,8 +1755,8 @@ impl Kernels {
             argmax: load(kernels::argmax_f32(target, &[]))?,
             reducemax: load(kernels::reducemax_f32(target, &[]))?,
             softmax: load(kernels::softmax_f32(target, &[]))?,
-            matmul: load(kernels::matmul_f32(target, &[]))?,
-            matmul_tiled: load(kernels::matmul_tiled_f32(target, &[]))?,
+            matmul: load(kernels::matmul_f32(target, None, &[]))?,
+            matmul_tiled: load(kernels::matmul_tiled_f32(target, None, &[]))?,
             averagepool: load(kernels::averagepool_f32(target, &[]))?,
             erf: load(kernels::erf_f32(target, &[]))?,
             tanh: load(kernels::tanh_f32(target, &[]))?,
@@ -2041,6 +2059,22 @@ fn conv_takes_a_tail(op: &GraphOp, folded: Option<&[u64; 4]>, x: &[u64], out: &[
     }
 }
 
+/// **Whether the kernel a MatMul node runs has an epilogue**: every MatMul kernel ([`Which::MatMul`], [`Which::MatMulTiled`],
+/// [`Which::MatMulMma`]) runs a tail on its product, so a MatMul the backend lowers (operands and result of rank two to four, the result at
+/// least two) heads a group whatever the load's precision plan chooses for it.
+fn matmul_takes_a_tail(a: &[u64], b: &[u64], out: &[u64]) -> bool {
+    (2..=4).contains(&a.len()) && (2..=4).contains(&b.len()) && out.len() >= 2
+}
+
+/// **A MatMul's result `[.., m, n]` read as a Conv's `[batches, m, 1, n]`**: a row is a filter, a column a pixel of a one-row image, a batch
+/// an image (the order of the elements is the same).
+fn matmul_as_conv(dims: &[u64]) -> Option<Vec<u64>> {
+    let (&n, rest) = dims.split_last()?;
+    let (&m, batches) = rest.split_last()?;
+    let batches = batches.iter().try_fold(1_u64, |a, d| a.checked_mul(*d))?;
+    Some(vec![batches, m, 1, n])
+}
+
 /// **Whether the columns kernel runs a layer norm over the channels of a source of `source`'s dimensions** (`fold_channel_norms`): what this
 /// backend answers the shared rule. `kernels::layernorm_columns_f32` computes each column `(n, ., w)` with the layer norm rows kernel's
 /// operations in their order (`kernels::layernorm_rows_f32`, which is `kernels::layernorm_f32`'s bit for bit), so it takes `[N, C, W]` of
@@ -2208,19 +2242,25 @@ fn conv_takes_a_pad(
 }
 
 /// The tail class of one chain input of a Conv with `filters` filters and `hw` pixels an image producing `total` elements, or none when the tail
-/// kernel cannot index it.
+/// kernel cannot index it. A `[N, 1, H, W]` operand (a speech model's mask over its frames) is read at its image's pixel
+/// ([`conv_mma::TailInput::Position`]).
 fn tail_class(words: [u32; 3], total: u64, filters: u64, hw: u64) -> Option<conv_mma::TailInput> {
     let [inner, period, outer] = words;
-    if outer != u32::MAX {
-        return None;
-    }
     let (inner, period) = (u64::from(inner), u64::from(period));
+    if outer != u32::MAX {
+        // a `[N, 1, H, W]` operand: one value an image's pixel
+        return (inner == 1 && period == hw && Some(u64::from(outer)) == filters.checked_mul(hw))
+            .then_some(conv_mma::TailInput::Position);
+    }
     if inner == 1 && period == total {
         Some(conv_mma::TailInput::Element)
     } else if inner == 1 && period == 1 {
         Some(conv_mma::TailInput::Scalar)
     } else if inner == hw && period == filters {
         Some(conv_mma::TailInput::Channel)
+    } else if inner == 1 && period == hw {
+        // one value a pixel of every image (a MatMul's bias over its columns)
+        Some(conv_mma::TailInput::Pixel)
     } else {
         None
     }
@@ -2483,7 +2523,7 @@ fn edge_kernel(
     })
 }
 
-/// The kernel of the Conv `which` with `tail` in its epilogue, its operands stored at `widths` (empty: `f32`; a split Conv's are its
+/// The kernel of the Conv or MatMul `which` with `tail` in its epilogue, its operands stored at `widths` (empty: `f32`; a split Conv's are its
 /// combine's), built once a distinct pair of a binding.
 fn tail_kernel(
     card: &Arc<Card>,
@@ -2544,6 +2584,18 @@ fn tail_kernel(
         Which::ConvMma(operands, tile) => {
             tail.name = format!("{}_tail_{count}", conv_mma::conv_mma_name(operands, tile));
             conv_mma::conv_mma(target, operands, tile, Some(&tail), widths)
+        }
+        Which::MatMul => {
+            tail.name = format!("graph_matmul_f32_tail_{count}");
+            kernels::matmul_f32(target, Some(&tail), widths)
+        }
+        Which::MatMulTiled => {
+            tail.name = format!("graph_matmul_tiled_f32_tail_{count}");
+            kernels::matmul_tiled_f32(target, Some(&tail), widths)
+        }
+        Which::MatMulMma(operands) => {
+            tail.name = format!("{}_tail_{count}", operands.matmul_kernel_name());
+            conv_mma::matmul_mma(target, operands, Some(&tail), widths)
         }
         _ => Err(crate::emitter::EmitError::BadOperand(
             "a Conv kernel with no epilogue",
@@ -2618,9 +2670,15 @@ fn stored_widths(launch: &Launch) -> Vec<kernels::Stored> {
         Which::CastUU => Vec::new(),
         Which::Equal => vec![read(0), read(1)],
         Which::Where => vec![read(1), read(2), out],
-        Which::MatMulTiled | Which::MatMulMma(_) => vec![read(1), read(0), out],
-        Which::MatMul
-        | Which::Add
+        Which::MatMulTiled | Which::MatMulMma(_) => [read(1), read(0), out]
+            .into_iter()
+            .chain(launch.reads.iter().skip(2).map(|operand| operand.2))
+            .collect(),
+        Which::MatMul => [read(0), read(1), out]
+            .into_iter()
+            .chain(launch.reads.iter().skip(2).map(|operand| operand.2))
+            .collect(),
+        Which::Add
         | Which::Mul
         | Which::Sub
         | Which::Div
@@ -2688,9 +2746,9 @@ fn stored_kernel(
         Which::ArgMax => kernels::argmax_f32(target, widths),
         Which::ReduceMax => kernels::reducemax_f32(target, widths),
         Which::Softmax => kernels::softmax_f32(target, widths),
-        Which::MatMul => kernels::matmul_f32(target, widths),
-        Which::MatMulTiled => kernels::matmul_tiled_f32(target, widths),
-        Which::MatMulMma(operands) => conv_mma::matmul_mma(target, operands, widths),
+        Which::MatMul => kernels::matmul_f32(target, None, widths),
+        Which::MatMulTiled => kernels::matmul_tiled_f32(target, None, widths),
+        Which::MatMulMma(operands) => conv_mma::matmul_mma(target, operands, None, widths),
         Which::AveragePool => kernels::averagepool_f32(target, widths),
         Which::Erf => kernels::erf_f32(target, widths),
         Which::Tanh => kernels::tanh_f32(target, widths),
@@ -2792,6 +2850,19 @@ fn grouped_launches(
         let out = program
             .dims_with(group.shape, symbols)
             .ok_or(NvidiaGraphError::Invalid("a dimension cannot be evaluated"))?;
+        // a MatMul at the head is read as the Conv of `[batches, m, 1, n]`, as the load's plan read it
+        let matmul_head = group.head
+            && members.first().is_some_and(|launch| {
+                matches!(
+                    launch.kernel,
+                    Which::MatMul | Which::MatMulTiled | Which::MatMulMma(_)
+                )
+            });
+        let out = if matmul_head {
+            matmul_as_conv(&out).ok_or_else(refused)?
+        } else {
+            out
+        };
         let forms: Vec<Option<Ew>> = members.iter().map(|member| member.ew.clone()).collect();
         let chain = group_chain(&group.members, &forms, &group.values, &out, group.head)
             .ok_or_else(refused)?;
@@ -2847,7 +2918,11 @@ fn grouped_launches(
             .ok_or_else(refused)?;
         let launch = if let Some(classes) = chain.tail {
             let mut conv = members.swap_remove(0);
-            if conv.reads.len() != 3 {
+            let operands = match conv.kernel {
+                Which::MatMul | Which::MatMulTiled | Which::MatMulMma(_) => 2,
+                _ => 3,
+            };
+            if conv.reads.len() != operands {
                 return Err(refused());
             }
             conv.reads.extend(reads);
@@ -3148,6 +3223,8 @@ fn launch_all(
                     Arg::View(&reads[1]),
                     Arg::View(&write),
                 ]);
+                // the inputs of the elementwise tail the MatMul absorbed, after the result
+                args.extend(reads[2..].iter().map(Arg::View));
             }
             // the tiled kernels name the right operand first (the input tile), then the left (the weight tile)
             Which::MatMulTiled | Which::MatMulMma(_) => {
@@ -3156,6 +3233,7 @@ fn launch_all(
                     Arg::View(&reads[0]),
                     Arg::View(&write),
                 ]);
+                args.extend(reads[2..].iter().map(Arg::View));
             }
             Which::BatchNorm => {
                 args.extend([
@@ -5704,7 +5782,10 @@ fn stage_inputs(
 }
 
 /// [`stage_inputs`], each copy ordered on the seat's own stream where `ordered` (a call in flight: the copy then waits for no other
-/// seat's work); the bytes are read before it returns either way.
+/// seat's work); the bytes are read before it returns either way. **The ports of the staging layout cross in one copy**: they lie back to
+/// back in the seat's input area, so their bytes are laid out once on the host at their offsets (the alignment gaps zero, which no
+/// dispatch reads) and written by one copy and one wait, where each port was a copy and a wait of its own (seven a Supertonic-3 estimator
+/// step); a folded port of bytes is written at its own staging, as before.
 fn stage_inputs_on(
     claim: &NvidiaGraphClaim,
     slot: usize,
@@ -5723,39 +5804,66 @@ fn stage_inputs_on(
         .streams
         .get(slot)
         .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    let write = |at: usize, bytes: &[u8]| -> Result<(), NvidiaGraphError> {
+        seat.view(at, bytes.len())
+            .and_then(|view| {
+                if ordered {
+                    view.write_on(bytes, stream)
+                } else {
+                    view.write(bytes)
+                }
+            })
+            .map_err(|e| NvidiaGraphError::device(&e))
+    };
+    // the layout's ports, by their offset in the input area
+    let mut laid: Vec<(usize, &[u8])> = Vec::with_capacity(request.inputs.len());
     for (port, (_, bytes)) in request.inputs.iter().enumerate() {
+        if bytes.is_empty() {
+            continue;
+        }
         let folded = claim
             .plan
             .bytes
             .iter()
             .find(|byte| byte.fold.port as usize == port);
-        let at = match folded {
-            Some(byte) => byte.staged_at,
-            None => {
-                claim.plan.input_at
-                    + claim
-                        .plan
-                        .layout
-                        .inputs
-                        .get(port)
-                        .copied()
-                        .ok_or(NvidiaGraphError::Invalid("input"))?
-            }
-        };
-        let at = usize::try_from(at).map_err(|_| NvidiaGraphError::Invalid("input"))?;
-        if !bytes.is_empty() {
-            seat.view(at, bytes.len())
-                .and_then(|view| {
-                    if ordered {
-                        view.write_on(bytes, stream)
-                    } else {
-                        view.write(bytes)
-                    }
-                })
-                .map_err(|e| NvidiaGraphError::device(&e))?;
+        if let Some(byte) = folded {
+            let at =
+                usize::try_from(byte.staged_at).map_err(|_| NvidiaGraphError::Invalid("input"))?;
+            write(at, bytes)?;
+            continue;
         }
+        let offset = claim
+            .plan
+            .layout
+            .inputs
+            .get(port)
+            .copied()
+            .ok_or(NvidiaGraphError::Invalid("input"))?;
+        laid.push((
+            usize::try_from(offset).map_err(|_| NvidiaGraphError::Invalid("input"))?,
+            bytes,
+        ));
     }
-    Ok(())
+    let (Some(first), Some(end)) = (
+        laid.iter().map(|(at, _)| *at).min(),
+        laid.iter()
+            .map(|(at, bytes)| at.checked_add(bytes.len()))
+            .try_fold(0_usize, |end, at| at.map(|at| end.max(at))),
+    ) else {
+        return Ok(());
+    };
+    let mut host = vec![0_u8; end - first];
+    for (at, bytes) in &laid {
+        host[at - first..at - first + bytes.len()].copy_from_slice(bytes);
+    }
+    let input_at =
+        usize::try_from(claim.plan.input_at).map_err(|_| NvidiaGraphError::Invalid("input"))?;
+    write(
+        input_at
+            .checked_add(first)
+            .ok_or(NvidiaGraphError::Invalid("input"))?,
+        &host,
+    )
 }
 
 /// **The tables of a load's folded ports of bytes** (ADR-0045 amendment of 2026-11-30, the byte input), on the card: the planner's
@@ -6538,6 +6646,74 @@ mod seat_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A mask over the frames is a tail input read at its image's pixel** (`conv_mma::TailInput::Position`): a `[N, 1, T]` operand of a Conv
+    /// of `[N, M, 1, T]` reads `n T + t`, a `[N, M, 1]` one per filter and image has no class (no tail kernel indexes it), and a pixel vector
+    /// shared by the images (`[1, 1, T]`, periodic words) has none either.
+    ///
+    /// **Mutation caught.** Position taken for any `outer` (the `[N, M, 1]` operand) or for any period.
+    #[test]
+    fn a_mask_over_the_frames_is_read_at_its_image_and_pixel() {
+        let class = |operand: &[u64], out: &[u64]| {
+            let total = out.iter().product();
+            tail_class(
+                kernels::chain_operand_words(operand, out)?,
+                total,
+                out[1],
+                out[2..].iter().product(),
+            )
+        };
+        assert_eq!(
+            class(&[2, 1, 160], &[2, 512, 160]),
+            Some(conv_mma::TailInput::Position)
+        );
+        assert_eq!(
+            class(&[2, 1, 1, 160], &[2, 512, 1, 160]),
+            Some(conv_mma::TailInput::Position)
+        );
+        assert_eq!(
+            class(&[1, 512, 1], &[2, 512, 160]),
+            Some(conv_mma::TailInput::Channel)
+        );
+        assert_eq!(
+            class(&[2, 512, 160], &[2, 512, 160]),
+            Some(conv_mma::TailInput::Element)
+        );
+        assert_eq!(class(&[2, 512, 1], &[2, 512, 160]), None);
+        // one value a pixel of every image (a MatMul's bias over its columns)
+        assert_eq!(
+            class(&[1, 1, 160], &[2, 512, 160]),
+            Some(conv_mma::TailInput::Pixel)
+        );
+        assert_eq!(
+            class(&[512], &[2, 96, 1, 512]),
+            Some(conv_mma::TailInput::Pixel)
+        );
+        assert_eq!(class(&[2, 1, 80, 1], &[2, 512, 80, 2]), None);
+    }
+
+    /// **A MatMul heads a group as a Conv of `[batches, m, 1, n]`** (every MatMul kernel runs a tail): its result is read as that Conv's, so
+    /// its `[n]` bias is one value a pixel and its scalar scale one value, and the backend's lowering bounds which MatMul is taken.
+    ///
+    /// **Mutation.** Fold the batches into the rows, swap the rows and the columns, or take a MatMul of rank five: an assertion fails.
+    #[test]
+    fn a_matmul_is_read_as_a_conv_of_its_batches() {
+        assert_eq!(matmul_as_conv(&[2, 96, 256]), Some(vec![2, 96, 1, 256]));
+        assert_eq!(matmul_as_conv(&[2, 4, 96, 96]), Some(vec![8, 96, 1, 96]));
+        assert_eq!(matmul_as_conv(&[96, 256]), Some(vec![1, 96, 1, 256]));
+        assert_eq!(matmul_as_conv(&[256]), None);
+        assert!(matmul_takes_a_tail(
+            &[2, 96, 256],
+            &[256, 512],
+            &[2, 96, 512]
+        ));
+        assert!(!matmul_takes_a_tail(
+            &[1, 2, 2, 96, 256],
+            &[256, 512],
+            &[1, 2, 2, 96, 512]
+        ));
+        assert!(!matmul_takes_a_tail(&[256], &[256, 512], &[512]));
+    }
 
     /// **A graph load is bounded by the card, never by a class cap** (the ADR-0047 amendment of 2026-12-01): on a 24 GiB card a load of
     /// 3 GiB (past the 2 GiB cap decision S6-3 set) is asked of the account, and one past the card's whole memory less the driver's headroom
@@ -8199,7 +8375,18 @@ mod tests {
             ])
         );
         assert!(group_chain(&behind, &tail([3, 7, u32::MAX]), &read, &out, true).is_none());
-        assert!(group_chain(&behind, &tail([1, 64, 1024]), &read, &out, true).is_none());
+        // a mask over the pixels, `[1, 1, 8, 8]` against `[1, 16, 8, 8]`, is read at its image's pixel; one whose period is no image's is not
+        assert_eq!(
+            group_chain(&behind, &tail([1, 64, 1024]), &read, &out, true)
+                .expect("a tail")
+                .tail,
+            Some(vec![
+                conv_mma::TailInput::Conv,
+                conv_mma::TailInput::Position
+            ])
+        );
+        assert!(group_chain(&behind, &tail([1, 32, 1024]), &read, &out, true).is_none());
+        assert!(group_chain(&behind, &tail([1, 64, 512]), &read, &out, true).is_none());
         // the Convs with an epilogue
         let conv = |kernel: [u64; 2]| GraphOp::Conv {
             group: 1,

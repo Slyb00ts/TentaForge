@@ -40,6 +40,7 @@ pub mod gemm_mxfp4;
 pub mod gemm_mxfp4_streamed;
 pub mod gemm_nvfp4;
 pub mod gemm_q4;
+pub mod gemm_q4_0_blocked;
 pub mod gemm_q6;
 pub mod gemm_q8;
 pub mod gemma4;

@@ -30,7 +30,7 @@
 
 use super::graph_program::{
     Ahead, CONV_WORDS, ChainStep, Stored, conv_operands, emit_chain_steps, emit_load, emit_store,
-    emit_stored_address, stored_name, tail_inputs, tail_width, width_of,
+    emit_stored_address, matmul_operands, stored_name, tail_inputs, tail_width, width_of,
 };
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, Target};
@@ -284,6 +284,10 @@ pub enum ConvMmaOperands {
     /// One bfloat16 term, `v` rounded to nearest even (`cvt.rn.bf16x2.f32`, the `f32` range): one product a 16-step
     /// (`graph_conv_mma_bf16`).
     Brain,
+    /// The input (a MatMul's right operand) as [`Self::Half`]'s one term and the weights (its left operand) as [`Self::HalfPair`]'s
+    /// two: two products a 16-step, `x * w_lo` then `x * w_hi`, the order of the pair road's lean stage (`graph_conv_mma_f16x2`; the
+    /// speech word of the ADR-0050 amendment of 2026-12-16). A `binary16` input with no infinity answers the pair road's bits.
+    WeightPair,
 }
 
 impl ConvMmaOperands {
@@ -294,6 +298,7 @@ impl ConvMmaOperands {
             Self::HalfPair => "graph_conv_mma_f16x3",
             Self::Half => "graph_conv_mma_f16",
             Self::Brain => "graph_conv_mma_bf16",
+            Self::WeightPair => "graph_conv_mma_f16x2",
         }
     }
 
@@ -304,6 +309,7 @@ impl ConvMmaOperands {
             Self::HalfPair => "graph_conv_mma_split_f16x3",
             Self::Half => "graph_conv_mma_split_f16",
             Self::Brain => "graph_conv_mma_split_bf16",
+            Self::WeightPair => "graph_conv_mma_split_f16x2",
         }
     }
 
@@ -314,6 +320,7 @@ impl ConvMmaOperands {
             Self::HalfPair => "graph_matmul_mma_f16x3",
             Self::Half => "graph_matmul_mma_f16",
             Self::Brain => "graph_matmul_mma_bf16",
+            Self::WeightPair => "graph_matmul_mma_f16x2",
         }
     }
 }
@@ -364,6 +371,12 @@ pub enum TailInput {
     Channel,
     /// One value for every element.
     Scalar,
+    /// One value an image's pixel (an operand of `[N, 1, H, W]` broadcast over the filters, a speech model's mask over its frames), read at
+    /// `n * H * W + pixel` of the output element `(n, filter, pixel)`.
+    Position,
+    /// One value a pixel, the same in every image (an operand of `[H, W]` broadcast over the images and the filters; a MatMul's `[n]` bias
+    /// over its rows and batches), read at the `pixel` of the output element `(n, filter, pixel)`.
+    Pixel,
 }
 
 /// An elementwise chain run on each output element in the epilogue, after the bias, in place of a second kernel that would read the Conv's result back:
@@ -614,19 +627,24 @@ pub const MATMUL_MMA_WORDS: [&str; 9] = ["m", "n", "k", "batch0", "a1", "a0", "b
 pub fn matmul_mma(
     target: Target,
     operands: ConvMmaOperands,
+    tail: Option<&ConvTail>,
     widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     mma_kernel(
         target,
         (operands, ConvMmaTile::Wide),
-        None,
+        tail,
         Road::MatMul,
-        &stored_name(operands.matmul_kernel_name(), widths, 3)?,
+        &stored_name(
+            tail.map_or(operands.matmul_kernel_name(), |tail| tail.name.as_str()),
+            widths,
+            matmul_operands(tail),
+        )?,
         MmaWidths {
             x: width_of(widths, 0),
             w: width_of(widths, 1),
             out: width_of(widths, 2),
-            tins: &[],
+            tins: widths.get(3..).unwrap_or(&[]),
         },
     )
 }
@@ -639,7 +657,9 @@ pub fn matmul_mma(
 #[must_use]
 pub fn matmul_mma_applies(operands: ConvMmaOperands, m: u64, n: u64) -> bool {
     match operands {
-        ConvMmaOperands::HalfPair => m >= CONV_MMA_FILTERS && n >= CONV_MMA_PIXELS,
+        ConvMmaOperands::HalfPair | ConvMmaOperands::WeightPair => {
+            m >= CONV_MMA_FILTERS && n >= CONV_MMA_PIXELS
+        }
         ConvMmaOperands::Half | ConvMmaOperands::Brain => true,
     }
 }
@@ -663,8 +683,18 @@ fn mma_kernel(
 ) -> Result<PtxKernel, EmitError> {
     let (matmul, split) = (road == Road::MatMul, road == Road::Split);
     debug_assert!(!split || tail.is_none(), "a split's tail is the combine's");
+    if matmul && tail.is_some_and(|tail| tail.inputs.contains(&TailInput::Position)) {
+        return Err(EmitError::BadOperand(
+            "a MatMul's tail reads no value an image's pixel",
+        ));
+    }
     debug_assert!(road == Road::Conv || tile == ConvMmaTile::Wide);
-    let pair = operands == ConvMmaOperands::HalfPair;
+    // the weights carry two terms under the pairs and under `WeightPair`, the input two under the pairs alone
+    let pair = matches!(
+        operands,
+        ConvMmaOperands::HalfPair | ConvMmaOperands::WeightPair
+    );
+    let x_pair = operands == ConvMmaOperands::HalfPair;
     // the tile: its pixels and filters, the staging slots of a thread (a row each eighth), the shared tiles' offsets and a warp's share
     let (tile_pixels, tile_filters) = (tile.pixels(), tile.filters());
     let (pixel_slots, filter_slots) = ((tile_pixels / 8) as usize, (tile_filters / 8) as usize);
@@ -1076,7 +1106,8 @@ fn mma_kernel(
     // a `binary16` input's remainders are `+0` but for an infinity or a NaN: a stage whose every remainder of the block's input is `+0`
     // skips the products `x_lo * w_hi` (the barrier's OR of the threads' remainder bits), whose terms are exact zeros (or a NaN where
     // `w_hi` is one, and `x_hi * w_hi` is then that NaN too): an accumulator is `+0` or nonzero, never `-0`, so adding them moves no bit
-    let lean = (pair && widths.x == Stored::F16).then(|| (r32(&mut k), pred(&mut k), pred(&mut k)));
+    let lean =
+        (x_pair && widths.x == Stored::F16).then(|| (r32(&mut k), pred(&mut k), pred(&mut k)));
     if let Some((bits, _, _)) = lean {
         k.line(format!("mov.b32 {bits}, 0;"));
     }
@@ -1092,7 +1123,7 @@ fn mma_kernel(
                 k.line(format!("min.NaN.f16x2 {packed}, {raw}, {top};"));
                 k.line(format!("max.NaN.f16x2 {packed}, {packed}, {bottom};"));
                 k.line(format!("st.shared.b32 [{stage_a}+{at}], {packed};"));
-                if pair {
+                if pair && (x_pair || !x_operand) {
                     k.line(format!("sub.rn.f16x2 {raw}, {raw}, {packed};"));
                     k.line(format!(
                         "st.shared.b32 [{stage_a}+{}], {raw};",
@@ -1124,7 +1155,7 @@ fn mma_kernel(
                 ));
             }
             k.line(format!("st.shared.b32 [{stage_a}+{at}], {packed};"));
-            if let Some(lo_regs) = &lo_regs {
+            if let Some(lo_regs) = lo_regs.as_ref().filter(|_| x_pair || !x_operand) {
                 emit_residual(&mut k, &two, packed, lo_regs);
                 k.line(format!(
                     "st.shared.b32 [{stage_a}+{}], {};",
@@ -1191,6 +1222,25 @@ fn mma_kernel(
                     } else {
                         k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b[nt], acc[mt][nt])?;
                     }
+                }
+            }
+            continue;
+        }
+        // one term of the input: the lean road's products, `x * w_lo` then `x * w_hi`, on every stage
+        if !x_pair {
+            for (nt, frag) in b_lo.iter().enumerate() {
+                let base = lo_offset + nt as u32 * 8 * ROW_BYTES + ks * 32;
+                k.line(format!("ld.shared.b32 {}, [{frag_b}+{base}];", frag[0]));
+                k.line(format!(
+                    "ld.shared.b32 {}, [{frag_b}+{}];",
+                    frag[1],
+                    base + 16
+                ));
+            }
+            for mt in 0..2 {
+                for nt in 0..fragments {
+                    k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b_lo[nt], acc[mt][nt])?;
+                    k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b[nt], acc[mt][nt])?;
                 }
             }
             continue;
@@ -1278,6 +1328,12 @@ fn mma_kernel(
     // the four pixel rows of this thread's fragment (mt, h): whether the row exists and the offset of its first filter's output
     let row_ok: [[Reg; 2]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| pred(&mut k)));
     let row_off: [[Reg; 2]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| r32(&mut k)));
+    // the index `n * hw + pixel` of each row, where the tail reads a value an image's pixel, and the row's pixel, where it reads one value a
+    // pixel of every image (a MatMul's row is a column of one batch: its image is zero, its pixel the column)
+    let positions = tail.is_some_and(|tail| tail.inputs.contains(&TailInput::Position));
+    let pixels = tail.is_some_and(|tail| tail.inputs.contains(&TailInput::Pixel));
+    let row_at: [[Reg; 2]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| r32(&mut k)));
+    let row_pix: [[Reg; 2]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| r32(&mut k)));
     for mt in 0..2_u32 {
         for h in 0..2_u32 {
             k.line(format!("mad.lo.u32 {pr}, {wm}, 32, {};", mt * 16 + h * 8));
@@ -1287,9 +1343,21 @@ fn mma_kernel(
                 "setp.lt.u32 {}, {pr}, {npix};",
                 row_ok[mt as usize][h as usize]
             ));
+            if positions {
+                k.line(format!(
+                    "mov.u32 {}, {pr};",
+                    row_at[mt as usize][h as usize]
+                ));
+            }
             k.line(format!("div.u32 {nimg}, {pr}, {hw};"));
             k.line(format!("mul.lo.u32 {pix}, {nimg}, {hw};"));
             k.line(format!("sub.u32 {pix}, {pr}, {pix};"));
+            if pixels {
+                k.line(format!(
+                    "mov.u32 {}, {pix};",
+                    row_pix[mt as usize][h as usize]
+                ));
+            }
             let off = row_off[mt as usize][h as usize];
             k.line(format!("mul.lo.u32 {off}, {nimg}, {filters};"));
             k.line(format!("mad.lo.u32 {off}, {off}, {hw}, {pix};"));
@@ -1345,6 +1413,8 @@ fn mma_kernel(
                                     TailInput::Element => fidx,
                                     TailInput::Channel => f_base,
                                     TailInput::Scalar => zero_index,
+                                    TailInput::Position => row_at[mt as usize][h as usize],
+                                    TailInput::Pixel => row_pix[mt as usize][h as usize],
                                 };
                                 let base = k.ld_param(&format!("tin{which}"))?;
                                 let (value, at) = (f32r(k), rd(k));
@@ -1452,8 +1522,9 @@ mod tests {
             (ConvMmaOperands::HalfPair, 48),
             (ConvMmaOperands::Half, 16),
             (ConvMmaOperands::Brain, 16),
+            (ConvMmaOperands::WeightPair, 32),
         ] {
-            let kernel = matmul_mma(Target::Sm121a, operands, &[]).expect("kernel");
+            let kernel = matmul_mma(Target::Sm121a, operands, None, &[]).expect("kernel");
             let text = kernel.image.text();
             assert_eq!(kernel.descriptor.name, operands.matmul_kernel_name());
             assert_eq!(
@@ -1478,7 +1549,7 @@ mod tests {
     /// **A `binary16` input of the half pairs is staged in its own type and skips its zero remainders' products by a block's vote**: the
     /// input's terms are clamped and subtracted as `f16x2` (no `cvt.f32.f16` for it), the stage's barrier is `bar.red.or.pred` over the
     /// remainders' bits, and each 16-step has a lean road of two products a fragment beside the full road of three. A `binary32` input
-    /// keeps `bar.sync` and three products a fragment, and the one-term modes keep their one.
+    /// keeps `bar.sync` and three products a fragment, and the one-term modes keep their one (`WeightPair` its two, no vote).
     ///
     /// **Mutation.** Vote with `bar.sync`, drop the full road, take the lean road for a `binary32` input or for a one-term mode, or widen
     /// the input before rounding it: a count or a pattern below fails.
@@ -1526,7 +1597,11 @@ mod tests {
                 text.matches("mma.sync.aligned.").count(),
                 2 * 2 * 3 * fragments
             );
-            for operands in [ConvMmaOperands::Half, ConvMmaOperands::Brain] {
+            for operands in [
+                ConvMmaOperands::Half,
+                ConvMmaOperands::Brain,
+                ConvMmaOperands::WeightPair,
+            ] {
                 let one =
                     conv_mma(Target::Sm121a, operands, tile, None, &[F16, F32]).expect("kernel");
                 assert!(
@@ -1547,6 +1622,7 @@ mod tests {
             (ConvMmaOperands::HalfPair, 48),
             (ConvMmaOperands::Half, 16),
             (ConvMmaOperands::Brain, 16),
+            (ConvMmaOperands::WeightPair, 32),
         ] {
             let kernel = conv_mma_split(Target::Sm121a, operands, &[]).expect("kernel");
             let text = kernel.image.text();

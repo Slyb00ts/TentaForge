@@ -6542,6 +6542,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q4GemvWave32
         | Program::Q4GemvC2
         | Program::Q40GemmF16
+        | Program::Q40GemmF16T128
         | Program::Q40GemmF16T16
         | Program::Q40GemmF16T1c
         | Program::Q40GemmF16T32

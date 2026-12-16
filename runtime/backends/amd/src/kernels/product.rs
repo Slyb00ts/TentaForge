@@ -31,7 +31,7 @@ use crate::kernels::qwen::{
     GEMM_Q4_TOKENS_PER_TILE, GEMM_Q5_ROWS_PER_GROUP, GEMM_Q5_TOKENS_PER_TILE,
     GEMM_Q6_NARROW_ROWS_PER_GROUP, GEMM_Q6_ROWS_PER_GROUP, GEMM_Q6_TOKENS_PER_TILE,
     GEMM_Q8_ROWS_PER_GROUP, GEMM_Q8_TOKENS_PER_TILE, GEMM_Q8_WIDE_ROWS_PER_GROUP,
-    GEMM_TENSOR_SCALE_ARGUMENT, gemm_arguments,
+    GEMM_Q40_WIDE_TOKENS_PER_TILE, GEMM_TENSOR_SCALE_ARGUMENT, gemm_arguments,
 };
 use crate::kernels::resident::{Kind, Plane};
 
@@ -428,6 +428,14 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
             Program::Q40GemmF16T32,
             GEMM_NARROW_TOKENS_PER_TILE,
             GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        // **A pass of 128 tokens or more takes the 128-token tile** (2026-12-16): its blocks and activations staged
+        // through local memory, every weight a workgroup reads serving twice the tokens, each column's sums the 64-token
+        // tile's (`q4_0_product_device_tests`).
+        (Kind::Q40, false, false) if tokens >= GEMM_Q40_WIDE_TOKENS_PER_TILE => (
+            Program::Q40GemmF16T128,
+            GEMM_Q40_WIDE_TOKENS_PER_TILE,
+            GEMM_Q4_ROWS_PER_GROUP,
         ),
         (Kind::Q40, false, false) => (
             Program::Q40GemmF16,
@@ -1916,7 +1924,9 @@ mod tests {
             (Kind::Q5, INTERLEAVED, 32, Program::Q5GemmF16T32),
             (Kind::Q5, INTERLEAVED, 16, Program::Q5GemmF16T16),
             // `Q4_0`, Gemma 4's: the `Q4_K` tiles, a single token the sixteen-token tile's column
-            (Kind::Q40, 0, 256, Program::Q40GemmF16),
+            (Kind::Q40, 0, 256, Program::Q40GemmF16T128),
+            (Kind::Q40, 0, 128, Program::Q40GemmF16T128),
+            (Kind::Q40, 0, 64, Program::Q40GemmF16),
             (Kind::Q40, 0, 32, Program::Q40GemmF16T32),
             (Kind::Q40, 0, 16, Program::Q40GemmF16T16),
             (Kind::Q40, 0, 1, Program::Q40GemmF16T1c),
@@ -1938,7 +1948,8 @@ mod tests {
 
     /// **A `Q4_0` plane's tile is its shape's at every width past thirty-two** (`Q40_WIDE_TILE_ROWS`):
     /// Gemma 4 E2B's 256-row planes keep the sixteen-token tile, its 512-row planes the thirty-two,
-    /// and its 1,536-row planes and wider take the wide tile. The token tiles stay a power of two.
+    /// and its 1,536-row planes and wider take the wide tile, from 128 tokens its 128-token form. The token tiles stay a
+    /// power of two.
     #[test]
     fn a_q4_0_planes_tile_is_its_shapes() {
         for (rows, tokens, expected, tiles) in [
@@ -1946,9 +1957,10 @@ mod tests {
             (256, 256, Program::Q40GemmF16T16, 16),
             (512, 64, Program::Q40GemmF16T32, 2),
             (512, 256, Program::Q40GemmF16T32, 8),
-            (1_536, 256, Program::Q40GemmF16, 4),
-            (2_048, 256, Program::Q40GemmF16, 4),
+            (1_536, 256, Program::Q40GemmF16T128, 2),
+            (2_048, 256, Program::Q40GemmF16T128, 2),
             (6_144, 64, Program::Q40GemmF16, 1),
+            (6_144, 128, Program::Q40GemmF16T128, 1),
         ] {
             let (program, tokens_per_tile, _) =
                 matrix_program(plane(Kind::Q40, 0, rows), tokens, false);

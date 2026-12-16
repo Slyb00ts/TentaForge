@@ -229,7 +229,7 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      are one memory. Printed as `tenta serve ram_ceiling=<bytes> (<pct>% of
                      <available> available of <total>) device=.. weights=.. swap=.. prefix_cache=..
                      snapshots=.. drafter=.. other=..`. Not with `--host-budget`
-  --precision <p>    `serve` and `run` on the amd, apple-gpu, cpu and nvidia backends (cpu: `exact` is `f32` activations in the dense encoders' products, the default their own `Q8` blocks, `fp8` is refused by name; nvidia: `fp8` is the E4M3 key/value cache alone, dense or hybrid; lossy and opt-in: about 98 % of positions keep the exact answer on a dense model, about 81 % on the W4A4 hybrid, the class of `--state-precision fp16`; no agreement-with-exact claim): `auto` (the default), `exact` or `fp8`.
+  --precision <p>    `serve` and `run` on the amd, apple-gpu, cpu and nvidia backends (cpu: `exact` is `f32` activations in the dense encoders' products, the default their own `Q8` blocks, `fp8` is refused by name; nvidia: `fp8` is the E4M3 key/value cache alone, dense or hybrid; lossy, opt-in except where a release declares its FP8 cache and a row of `RELEASE_CACHE_ROWS` lists the model (Gemma 4 on the GB10, one card, ADR-0050 amendment of 2026-12-16; `--kv-cache f16` or `exact` opts out): about 98 % of positions keep the exact answer on a dense model, about 81 % on the W4A4 hybrid, the class of `--state-precision fp16`; no agreement-with-exact claim): `auto` (the default), `exact` or `fp8`.
                      `exact` is the bit-identical path every frozen answer of this tree was taken
                      on. `fp8` is the three parts below at `fp8`: FP8 prompt products, the FP8
                      decode head (W4A4 MXFP4 models only) and the FP8 cache; `fp8-exchange` is its
@@ -271,7 +271,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      W4A8 decode numerics vLLM's Quark MXFP4 road runs; prompt passes keep `--prompt-precision`).
                      Nothing written is the exact path; `--precision` never names it. Answers differently
   --kv-cache <c>     `f16` or `fp8` (E4M3 keys and values, the keys under a scale a position and head; about
-                     half the cache's memory a position, and answers differently). Each part option beats `--precision`. Written bare it is
+                     half the cache's memory a position, and answers differently). Unwritten, a release that declares
+                     its FP8 cache takes it where a row of `RELEASE_CACHE_ROWS` lists the model on one card (nvidia:
+                     Gemma 4 on the GB10, ADR-0050 amendment of 2026-12-16); `f16` opts out. Each part option beats `--precision`. Written bare it is
                      every model's; `--kv-cache <model>=<c>` is the cache of one model by its `--model` name
                      (repeat it for others), never beside the bare form; an unknown name is refused
   --attention-precision <a>  `exact` (the default), `f16` or `f32`: the dense and the hybrid engine's prompt attention,
@@ -559,6 +561,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      apple-profile[=<GB/s>]  every dispatch its own command buffer, device time
                        summed by kernel and printed; the value is the device's read peak and
                        ranks the table by the time lost against it
+                     apple-segments  a command buffer at every buffer barrier, so each is one
+                       segment of the pass as it serves; device time summed by the segment's
+                       kernels, printed every 128 batches (not beside apple-profile)
                      apple-graph-profile  a tensor graph's device time by kernel, each kernel's
                        dispatches priced together, and the host's side of a run
                      stage-times  the hybrid engine prints each pass's device time per stage
@@ -21468,16 +21473,11 @@ fn configure_precision(arguments: &Arguments) -> Result<(), String> {
     }
     let mut startups = Vec::with_capacity(arguments.models.len());
     let mut withdrawals = Vec::with_capacity(arguments.models.len());
-    // **a release's declared cache is the composition's** (ADR-0050 amendment of 2026-12-15): its default holds only where
-    // every model served declares it, so each model's resolution reads it over the whole composition
-    let composition_declares = composition_declares_a_release_cache(&arguments.models);
+    // **a release's declared cache is each model's own** (ADR-0050 amendment of 2026-12-16): a model whose release declares
+    // it and whose row lists it takes it beside a model that keeps half precision, each pool its own
     for declared in &arguments.models {
-        let (line, startup, withdrawn) = precision_of_in(
-            arguments,
-            std::slice::from_ref(declared),
-            composition_declares,
-        )
-        .map_err(|message| format!("model `{}`: {message}", declared.name))?;
+        let (line, startup, withdrawn) = precision_of(arguments, std::slice::from_ref(declared))
+            .map_err(|message| format!("model `{}`: {message}", declared.name))?;
         println!("tenta model={} {line}", declared.name);
         if startups.is_empty() {
             precision::record(line);
@@ -21578,34 +21578,6 @@ fn precision_of(
     arguments: &Arguments,
     models: &[DeclaredModel],
 ) -> Result<(String, precision::Startup, Option<precision::Withdrawn>), String> {
-    precision_of_in(
-        arguments,
-        models,
-        composition_declares_a_release_cache(models),
-    )
-}
-
-/// **Whether every model of a composition is a release that declares its FP8 cache** (`ModelClass::release_cache_fp8`, read
-/// from the header alone, ADR-0070): a graph, an unreadable or an unrecognised file declares nothing.
-fn composition_declares_a_release_cache(models: &[DeclaredModel]) -> bool {
-    let classes: Vec<Option<tenta_serving::ModelClass>> = models
-        .iter()
-        .map(|declared| {
-            (!is_graph_model(&declared.path))
-                .then(|| tenta_serving::ModelClass::read(&declared.path).ok())
-                .flatten()
-        })
-        .collect();
-    precision::every_model_declares_its_cache(&classes)
-}
-
-/// [`precision_of`] for `models` of a composition, `composition_declares` whether every model it serves declares its
-/// release's FP8 cache ([`composition_declares_a_release_cache`]).
-fn precision_of_in(
-    arguments: &Arguments,
-    models: &[DeclaredModel],
-    composition_declares: bool,
-) -> Result<(String, precision::Startup, Option<precision::Withdrawn>), String> {
     let takes = matches!(arguments.command, Command::Run | Command::Serve)
         && arguments.backend.takes_precision();
     let mut classes = Vec::new();
@@ -21682,16 +21654,15 @@ fn precision_of_in(
     {
         resolved.kv_cache = (precision::KvCache::F16, precision::Chooser::Model);
     }
-    // **a release's own FP8 cache is its default** where the backend takes the declaration (ADR-0050 amendment of
-    // 2026-12-15): every model a release that declares it, nothing written (`--kv-cache f16` or `--precision exact`
-    // keeps half precision), one card; asked preferred, so a card that does not build it answers half precision
-    if composition_declares
-        && precision::release_cache_default(
-            resolved.kv_cache,
-            arguments.backend.takes_a_releases_declared_cache() && !arguments.tensor_span,
-            &classes,
-        )
-    {
+    // **a release's own FP8 cache is its default** where the backend's row lists the model (ADR-0050 amendments of
+    // 2026-12-15 and 2026-12-16): every model a release that declares it, nothing written (`--kv-cache f16` or
+    // `--precision exact` keeps half precision), one card (independent replicas keep it; a span by layers or a tensor
+    // group does not ask it); asked preferred, so a card that does not build it answers half precision
+    if precision::release_cache_default(
+        resolved.kv_cache,
+        arguments.backend.takes_a_releases_declared_cache(&classes) && !spans_cards(arguments),
+        &classes,
+    ) {
         resolved.kv_cache = (precision::KvCache::Fp8, precision::Chooser::Model);
     }
     // a layout whose W8A8 prompt is its default on this backend takes it where nothing was written: an exact prompt the
@@ -35356,6 +35327,20 @@ mod ",
     ///
     /// **Mutation.** Resolve the models together again, or drop a selection: this fails.
     #[test]
+    fn a_releases_declared_cache_is_asked_on_one_card_alone() {
+        // **A release's declared FP8 cache is asked of one card** (ADR-0050 amendment of 2026-12-16): a span by layers or a
+        // tensor group (`spans_cards`) keeps half precision, since the backend refuses a Gemma 4 span over the codes;
+        // independent replicas keep the default. **Mutation.** Test `tensor_span` alone: this fails.
+        let source = include_str!("main.rs");
+        assert!(source.contains(
+            "arguments.backend.takes_a_releases_declared_cache(&classes) && !spans_cards(arguments),"
+        ));
+        assert!(source.contains(
+            "fn spans_cards(arguments: &Arguments) -> bool {\n    !arguments.devices.is_empty() && !arguments.replicas\n}"
+        ));
+    }
+
+    #[test]
     fn every_model_is_planned_and_loaded_under_its_own_precision() {
         let source = include_str!("main.rs");
         let body = |name: &str| {
@@ -35368,10 +35353,7 @@ mod ",
                 .0
         };
         let configure = body("configure_precision");
-        assert!(
-            configure
-                .contains("std::slice::from_ref(declared),\n            composition_declares,")
-        );
+        assert!(configure.contains("precision_of(arguments, std::slice::from_ref(declared))"));
         assert!(configure.contains("precision::keep_startups(startups);"));
         let serve = body("execute_serve");
         assert!(serve.contains("let windows = model_windows(&admitted, shape)?;"));

@@ -306,7 +306,8 @@ pub(crate) const fn state_encoding(format: StateFormat) -> u32 {
 /// `parameters[0]` zero the `f16` operand pairs of a one-group Conv, the MatMuls staying exact; `FP16` with `parameters[0]` one, a
 /// speech graph's word of the ADR-0050 amendment of 2026-12-01, one `f16` term an operand for the one-group Convs and the
 /// MatMuls, every sum in `f32`; `FP16` with `parameters[0]` two, a speech graph's word of the amendment of 2026-12-04, the pairs on
-/// the one-group Convs and on the MatMuls) and the answer to each entry. The activation roles are the format; `NATIVE` and no entry are
+/// the one-group Convs and on the MatMuls; `FP16` with `parameters[0]` three, the word of the amendment of 2026-12-16, one term on the
+/// one-group Convs' inputs, the pairs on their weights and on the MatMuls) and the answer to each entry. The activation roles are the format; `NATIVE` and no entry are
 /// the exact kernels, the half format is always asked for by name (so the effective format is what the plan says, and a model's
 /// pins follow it); the prompt and the decode share one format and one term count, since a graph has one pass. Every other role
 /// is honoured only as `NATIVE`: a graph has no such part. A required entry not computed is the `Err`.
@@ -353,13 +354,14 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
         );
         // `FP16` is the pair road (`parameters[0]` zero), one binary16 term an operand (`1`, a speech graph's word, ADR-0050
-        // amendment of 2026-12-01) or the pairs on the Convs and the MatMuls (`2`, the amendment of 2026-12-04), its activations
+        // amendment of 2026-12-01), the pairs on the Convs and the MatMuls (`2`, the amendment of 2026-12-04) or one term on the Convs'
+        // inputs and the pairs on their weights and on the MatMuls (`3`, the amendment of 2026-12-16), its activations
         // stored as `f32` (`parameters[1]` zero) or binary16 (`1`, the amendment of 2026-12-02), the binary16 storage from the Conv
         // `parameters[2]` names (zero the whole graph, the amendment of 2026-12-04); no other term count or storage is computed
         let computed = if activation {
             matches!(entry.encoding, Role::NATIVE | PLAN_F32)
                 || (entry.encoding == FP16
-                    && entry.parameters[0] <= 2
+                    && entry.parameters[0] <= 3
                     && entry.parameters[1] <= 1
                     && (entry.parameters[2] == 0
                         || (entry.parameters[1] == 1
@@ -408,15 +410,16 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
                 continue;
             }
             chosen = Some(format);
-            operands = (entry.encoding == FP16).then_some(if entry.parameters[0] == 1 {
-                ConvMmaOperands::Half
-            } else {
-                ConvMmaOperands::HalfPair
+            operands = (entry.encoding == FP16).then_some(match entry.parameters[0] {
+                1 => ConvMmaOperands::Half,
+                3 => ConvMmaOperands::WeightPair,
+                _ => ConvMmaOperands::HalfPair,
             });
-            // the MatMuls take the matrix unit under one term (`1`) and under the pairs on both (`2`); the pair road (`0`) keeps them exact
+            // the MatMuls take the matrix unit under one term (`1`), under the pairs on both (`2`) and in pairs beside the Convs' one
+            // input term (`3`); the pair road (`0`) keeps them exact
             matmuls = match (entry.encoding == FP16, entry.parameters[0]) {
                 (true, 1) => Some(ConvMmaOperands::Half),
-                (true, 2) => Some(ConvMmaOperands::HalfPair),
+                (true, 2 | 3) => Some(ConvMmaOperands::HalfPair),
                 _ => None,
             };
             storage = if entry.encoding == FP16 && entry.parameters[1] == 1 {
@@ -1764,16 +1767,21 @@ mod tests {
             assert!(resolved.answers.iter().all(|a| !a.honoured()));
         }
         // one binary16 term an operand (a speech graph's word, parameters[0] = 1) is the one-term mode on the Convs and the MatMuls;
-        // the pairs on both (2) the pairs on the Convs and on the MatMuls; three terms are not computed
+        // the pairs on both (2) the pairs on the Convs and on the MatMuls; one term on the Convs' inputs (3) the weights' pairs on the
+        // Convs and the pairs on the MatMuls; four is not computed
         let terms = |requirement, count| {
             [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
                 .map(|which| Role::request(which, requirement, FP16, [count, 0, 0, 0]))
         };
-        for (count, operands) in [(1, ConvMmaOperands::Half), (2, ConvMmaOperands::HalfPair)] {
+        for (count, convs, matmuls) in [
+            (1, ConvMmaOperands::Half, ConvMmaOperands::Half),
+            (2, ConvMmaOperands::HalfPair, ConvMmaOperands::HalfPair),
+            (3, ConvMmaOperands::WeightPair, ConvMmaOperands::HalfPair),
+        ] {
             let resolved = resolve_graph(&terms(Role::REQUIRED, count)).expect("computed");
             assert_eq!(
                 (resolved.operands, resolved.matmuls),
-                (Some(operands), Some(operands))
+                (Some(convs), Some(matmuls))
             );
             assert!(
                 resolved
@@ -1782,8 +1790,8 @@ mod tests {
                     .all(|a| a.honoured() && a.encoding == FP16 && a.parameters[0] == count)
             );
         }
-        assert!(resolve_graph(&terms(Role::REQUIRED, 3)).is_err());
-        let resolved = resolve_graph(&terms(Role::PREFERRED, 3)).expect("preferred");
+        assert!(resolve_graph(&terms(Role::REQUIRED, 4)).is_err());
+        let resolved = resolve_graph(&terms(Role::PREFERRED, 4)).expect("preferred");
         assert_eq!((resolved.operands, resolved.matmuls), (None, None));
         assert!(
             resolved

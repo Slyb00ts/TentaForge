@@ -4,7 +4,7 @@
 // prompt's whole words joined into one wide pass answer the bits of the same prompt run a word a call, its last row and
 // the decode steps after it: both 31B files on the FP8 prompt, on one card and on a tensor pair, and the 12B's BF16
 // release on the exact products (2026-12-16), on one card in wide waves and on its pair, cut in sequence slices, in
-// words.
+// words, and the QAT `Q4_0` files of the 12B, E4B and E2B on the exact products.
 // Example: cargo test --release -p tenta-backend-amd --lib plugin::gemma4_chunk_run_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -192,4 +192,19 @@ fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_bf16() {
 #[ignore = "opens /dev/kfd on two cards and needs hf-new/google__gemma-4-12b-it"]
 fn a_sliced_pairs_joined_words_run_no_wide_wave_bf16() {
     joined_words_answer_a_word_a_call("hf-new/google__gemma-4-12b-it", true, false, false);
+}
+
+/// **The exact `Q4_0` products** (2026-12-16): the QAT files of the 12B, E4B and E2B, whose lone prompt runs wide waves
+/// on the 128-token `Q4_0` tile (and E2B's and E4B's per-layer inputs and shared caches over the wave's rows), each joined
+/// run its words' bits.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 12B, E4B and E2B QAT Q4_0 files"]
+fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_exact_q4_0() {
+    for name in [
+        "bench/gemma-4-12b-it-qat-q4_0.gguf",
+        "bench/gemma-4-E4B_q4_0-it.gguf",
+        "bench/gemma-4-E2B_q4_0-it.gguf",
+    ] {
+        joined_words_answer_a_word_a_call(name, false, false, true);
+    }
 }

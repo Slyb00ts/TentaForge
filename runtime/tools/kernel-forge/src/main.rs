@@ -964,6 +964,12 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_q4_0(4, 2, kernels::gemm_q4::WIDE_WAVES),
             "q4_0_gemm_f16_gfx1201_v1.s",
         ),
+        // **The `Q4_0` product's 128-token tile** (2026-12-16): its operands staged through local memory, each
+        // column the 64-token tile's sums in the same order. See `kernels::gemm_q4_0_blocked`.
+        "gemm-q4-0-t128" => (
+            kernels::gemm_q4_0_blocked::write(),
+            "q4_0_gemm_f16_t128_gfx1201_v1.s",
+        ),
         "gemm-q4-0-t32" => (
             kernels::gemm_q4::write_q4_0(2, 1, kernels::gemm_q4::NARROW_WAVES),
             "q4_0_gemm_f16_t32_gfx1201_v1.s",
@@ -1527,6 +1533,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q6", "q6_gemm_f16"),
     ("gemm-q5", "q5_gemm_f16"),
     ("gemm-q4-0", "q4_0_gemm_f16"),
+    ("gemm-q4-0-t128", "q4_0_gemm_f16_t128"),
     ("gemm-q4-0-t32", "q4_0_gemm_f16_t32"),
     ("gemm-q4-0-t16", "q4_0_gemm_f16_t16"),
     ("gemm-q4-0-t1c", "q4_0_gemm_f16_t1c"),
@@ -2420,6 +2427,27 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q4_0_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t128_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t128_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q40_WIDE_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t128_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -3753,6 +3781,12 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::gemm_f16_blocked::GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/qwen.rs",
             constant: "GEMM_F16_WIDE_GROUP_SEGMENT",
+        },
+        // **The `Q4_0` product's 128-token tile's local memory**: its staged blocks and activations.
+        HostConstant {
+            generated: kernels::gemm_q4_0_blocked::GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/qwen.rs",
+            constant: "GEMM_Q40_WIDE_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_FULL_GROUP_SEGMENT as u64,

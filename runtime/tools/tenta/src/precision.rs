@@ -1264,6 +1264,11 @@ pub(crate) const ONE_OPERAND_TERM: u64 = 1;
 /// operand, as the pair road's Convs, and the MatMuls on the matrix unit in the same pairs where a backend's rule takes them.
 pub(crate) const PAIRS_ON_BOTH: u64 = 2;
 
+/// The term count of one binary16 term on a speech graph's Conv inputs and two on their weights and on its MatMuls (ADR-0050
+/// amendment of 2026-12-16, the Convs' inputs on one term): two products a 16-step on a Conv where the pairs run three, the MatMuls
+/// as [`PAIRS_ON_BOTH`]'s.
+pub(crate) const CONV_INPUTS_ONE_TERM: u64 = 3;
+
 /// **What a speech graph's products multiply** (ADR-0050 amendment of 2026-12-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
@@ -1282,16 +1287,20 @@ pub(crate) enum SpeechOperands {
     PairsOnBoth,
     /// One binary16 term an operand, the Convs and the MatMuls ([`ONE_OPERAND_TERM`]).
     OneTerm,
+    /// One binary16 term on the Convs' inputs, two on their weights and on the MatMuls ([`CONV_INPUTS_ONE_TERM`]).
+    ConvInputsOneTerm,
 }
 
 /// **A speech graph's default operands, by its class** (the owner's decision of 2026-12-01; ADR-0070 extended to
 /// `onnx-graph`): 16-bit operands with `f32` sums once the sound-quality gate (the served audio against the `f32` road, ONNX
 /// Runtime's TF32 default the bar) held on the backends that compute them.
-/// - **Supertonic-3's vector estimator takes the pairs** on its Convs and MatMuls ([`SpeechOperands::PairsOnBoth`], ADR-0050
-///   amendment of 2026-12-04): on the GB10 their spectrogram p10 is 61.6 dB against the bar's 31.7 and Polish serves 3.4 % more at
-///   one client and 6.0 % more at eight than the pairs on the Convs alone (`evidence/TF-P02-104/gb10-speech-matmul-pairs-20261204.md`).
-///   One term fails the bar there (sm_86: spectrogram p10 27.4 dB, waveform 16.8 against 22.5; its five flow steps compound the
-///   error).
+/// - **Supertonic-3's vector estimator takes one term on its Convs' inputs** and the pairs on their weights and on its MatMuls
+///   ([`SpeechOperands::ConvInputsOneTerm`], ADR-0050 amendment of 2026-12-16, the Conv inputs' one term): two products a Conv 16-step
+///   where the pairs ([`SpeechOperands::PairsOnBoth`], the amendment of 2026-12-04) run three. On sm_86 it holds the bar by 6.0 dB on
+///   the spectrogram's p10 (37.7) and 5.2 dB on the waveform's (27.67)
+///   (`evidence/TF-P02-104/sm86-speech-conv-inputs-one-term-20261216.md`). One term on every operand fails the bar there (spectrogram
+///   p10 27.4 dB, waveform 16.8 against 22.5; its five flow steps compound the error), and so do one term on the Convs (30.35) and
+///   one term on their weights (31.6): the weights' remainder carries the error.
 /// - **Its vocoder takes one term** ([`SpeechOperands::OneTerm`], ADR-0050 amendment of 2026-12-16): on sm_86 it clears the
 ///   bar by 16.2 dB on the spectrogram's p10 (47.9) and 15.1 dB on the waveform's (37.6), and Polish serves 2.5 % more at eight
 ///   clients than the pairs, level at one (`evidence/TF-P02-104/sm86-speech-oneterm-by-graph-20261216.md`).
@@ -1302,7 +1311,7 @@ pub(crate) enum SpeechOperands {
 const SPEECH_OPERANDS: &[(GraphClass, SpeechOperands)] = &[
     (
         class("supertonic-vector-estimator"),
-        SpeechOperands::PairsOnBoth,
+        SpeechOperands::ConvInputsOneTerm,
     ),
     (class("supertonic-vocoder"), SpeechOperands::OneTerm),
 ];
@@ -1336,6 +1345,9 @@ fn speech_plan_of(operands: SpeechOperands, options: &Options) -> Vec<Role> {
         }
         SpeechOperands::OneTerm => {
             stored_roles(Role::PREFERRED, FP16, ONE_OPERAND_TERM, None, options)
+        }
+        SpeechOperands::ConvInputsOneTerm => {
+            stored_roles(Role::PREFERRED, FP16, CONV_INPUTS_ONE_TERM, None, options)
         }
     }
 }
@@ -1736,16 +1748,6 @@ pub(crate) fn release_cache_default(
         && cache.1 != Chooser::Option
         && !models.is_empty()
         && models.iter().all(|model| model.release_cache_fp8)
-}
-
-/// **Whether every model of a composition declares its release's FP8 cache** (ADR-0050 amendment of 2026-12-15): `None`
-/// a model whose header names no class (a graph, an unreadable or unrecognised file), which declares nothing. A server of
-/// several models resolves each model alone, so [`release_cache_default`] reads this over the whole composition.
-pub(crate) fn every_model_declares_its_cache(classes: &[Option<ModelClass>]) -> bool {
-    !classes.is_empty()
-        && classes
-            .iter()
-            .all(|class| class.is_some_and(|class| class.release_cache_fp8))
 }
 
 /// **Whether the models' declared FP8 cache goes with their prompt** (Gemma 4 31B's, ADR-0050 amendment of 2026-12-07): a
@@ -3438,14 +3440,17 @@ mod tests {
     ///
     /// **Mutation.** Swap the two rows' words, or plan every speech graph by one word: an assertion below fails.
     #[test]
-    fn the_estimator_takes_the_pairs_and_the_vocoder_one_term() {
+    fn the_estimator_takes_the_weights_pairs_and_the_vocoder_one_term() {
         let default = Options::default();
         let exact = Options {
             umbrella: Some(Umbrella::Exact),
             ..Options::default()
         };
         for (family, operands) in [
-            ("supertonic-vector-estimator", SpeechOperands::PairsOnBoth),
+            (
+                "supertonic-vector-estimator",
+                SpeechOperands::ConvInputsOneTerm,
+            ),
             ("supertonic-vocoder", SpeechOperands::OneTerm),
         ] {
             let class = Some(super::class(family));
@@ -3497,13 +3502,14 @@ mod tests {
     }
 
     /// **A speech graph's plan** (ADR-0050 amendments of 2026-12-01 and 2026-12-04): each word's plan as [`SpeechOperands`] names
-    /// it, the estimator's default the pairs on the Convs and the MatMuls (`FP16` preferred, term count [`PAIRS_ON_BOTH`]), `f32` required
+    /// it, the estimator's default one term on the Convs' inputs and the pairs on their weights and on the MatMuls (`FP16` preferred,
+    /// term count [`CONV_INPUTS_ONE_TERM`], the amendment of 2026-12-16), `f32` required
     /// under `--precision exact` either way; the file's detection profile is no argument of it.
     ///
     /// **Mutation.** Send the pair road's term count (`0`) for one term: the first assertion fails. Put the default back to
     /// `Exact`: the last assertion fails.
     #[test]
-    fn the_estimator_takes_the_pairs_on_both_by_default() {
+    fn the_estimator_takes_one_conv_input_term_by_default() {
         let encodings = |plan: &[Role]| -> Vec<(u32, u32)> {
             plan.iter()
                 .map(|entry| (entry.requirement, entry.encoding))
@@ -3545,6 +3551,7 @@ mod tests {
             SpeechOperands::Pairs,
             SpeechOperands::PairsOnBoth,
             SpeechOperands::OneTerm,
+            SpeechOperands::ConvInputsOneTerm,
         ] {
             assert_eq!(
                 encodings(&super::speech_plan_of(operands, &exact)),
@@ -3561,8 +3568,12 @@ mod tests {
         for entry in &estimator {
             assert_eq!(
                 (entry.requirement, entry.encoding, entry.parameters),
-                (Role::PREFERRED, FP16, [super::PAIRS_ON_BOTH, 0, 0, 0]),
-                "the estimator's default is the pairs on both"
+                (
+                    Role::PREFERRED,
+                    FP16,
+                    [super::CONV_INPUTS_ONE_TERM, 0, 0, 0]
+                ),
+                "the estimator's default is one term on the Convs' inputs"
             );
         }
     }
@@ -3654,6 +3665,10 @@ mod tests {
             (SpeechOperands::Pairs, 0),
             (SpeechOperands::PairsOnBoth, super::PAIRS_ON_BOTH),
             (SpeechOperands::OneTerm, super::ONE_OPERAND_TERM),
+            (
+                SpeechOperands::ConvInputsOneTerm,
+                super::CONV_INPUTS_ONE_TERM,
+            ),
         ] {
             let plan = super::speech_plan_of(operands, &half);
             assert_eq!(
@@ -3923,19 +3938,6 @@ mod tests {
         let unwritten = resolve(&options(&[]).expect("options"), &[declared], false, false)
             .expect("nothing written");
         assert!(release_cache_default(unwritten.kv_cache, true, &[declared]));
-        // **the composition's rule**: a release served beside a model that declares nothing (or a graph, or a file of no
-        // class) takes no FP8 cache, though its own resolution sees itself alone
-        assert!(every_model_declares_its_cache(&[Some(declared)]));
-        assert!(every_model_declares_its_cache(&[
-            Some(declared),
-            Some(declared)
-        ]));
-        assert!(!every_model_declares_its_cache(&[
-            Some(declared),
-            Some(NVFP4)
-        ]));
-        assert!(!every_model_declares_its_cache(&[Some(declared), None]));
-        assert!(!every_model_declares_its_cache(&[]));
         assert!(!release_cache_default(cache(&[]), false, &[declared]));
         assert!(!release_cache_default(cache(&[]), true, &[NVFP4]));
         assert!(!release_cache_default(cache(&[]), true, &[declared, NVFP4]));

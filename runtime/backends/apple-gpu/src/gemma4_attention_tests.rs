@@ -705,6 +705,67 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     assert_eq!(moved, 0);
 }
 
+/// **A later row's NaN value never reaches an earlier row of a walk's other row groups**: a 512-row walk from position 16
+/// on the 31B's full layer and on E2B's first sliding layer, a NaN in every value of position 144 (a row of the walk's
+/// ninth row group). The rows 16 to 143 answer the bits of their own 128-row walk and of their decode rows (each row's
+/// reads clamped at its own end), every value finite; the rows from 144 on, which see the NaN, answer NaN in every head.
+/// A position past a row group's last row weighs zero in each of its rows, and zero times NaN is NaN, so the walk clamps
+/// a row group's value reads at its own last row. A NaN at a later row of the same sixteen still reaches the rows before
+/// it in that group on the walk, at any piece size, as it always did.
+///
+/// **Mutation.** The value reads clamped at the walk's end (`total_positions`), as the walk had them before 2026-12-16,
+/// answer NaN for rows 128 to 143.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_later_rows_nan_value_reaches_no_earlier_row_group_of_the_walk() {
+    let opened = &open!();
+    let (small, small_rows) = layout(35, 15, 1);
+    let (largest, largest_rows) = layout_31b(12);
+    const NAN_AT: usize = 144;
+    let run = (1_usize, 16_usize, 527_usize);
+    let clean_rows = NAN_AT - run.1;
+    for (shape, rows, layer) in [(&largest, &largest_rows, 5_usize), (&small, &small_rows, 0)] {
+        let reading = reading(shape, rows, layer);
+        let mut pool = Pool::new(rows.row_elements(), 128, &[8, 50, 70], 0x6e4a_a700);
+        for element in 0..reading.key_heads * reading.head {
+            let at = pool.index(run.0, NAN_AT, reading.place.offset + element);
+            pool.values[at] = 0x7e00;
+        }
+        let buffers = PoolBuffers::new(&opened.device, &pool);
+        let width = reading.heads * reading.head;
+        let q = queries(run.2 - run.1 + 1, reading, 91 + layer as u64);
+        let whole = prompt_rows(opened, (&pool, &buffers), reading, run, &q);
+        let early = (run.0, run.1, NAN_AT - 1);
+        let piece = prompt_rows(
+            opened,
+            (&pool, &buffers),
+            reading,
+            early,
+            &q[..clean_rows * width],
+        );
+        let decoded = decode_rows(
+            opened,
+            (&pool, &buffers),
+            reading,
+            early,
+            &q[..clean_rows * width],
+        );
+        let (head, finite) = (
+            &whole[..clean_rows * width],
+            whole[..clean_rows * width].iter().all(|v| v.is_finite()),
+        );
+        let after_nan = whole[clean_rows * width..].iter().all(|v| v.is_nan());
+        let (against_piece, against_decode) = (differing(head, &piece), differing(head, &decoded));
+        println!(
+            "gemma4_attention_later_nan heads={} head={} window={:?} finite={finite} after_nan={after_nan} \
+             against_piece={against_piece} against_decode={against_decode}",
+            reading.heads, reading.head, reading.window
+        );
+        assert!(finite && after_nan, "layer {layer}");
+        assert_eq!((against_piece, against_decode), (0, 0), "layer {layer}");
+    }
+}
+
 /// **A sliding row reads its window and nothing below the chunk that holds it**: a seat of 10,240 positions whose keys
 /// and values below position 9,472 (the chunk that holds 10,000's lowest seen position, 9,489) are NaN, and its rows
 /// 10,000 to 10,015 answer the bits of the clean pool on every road, every value finite and within 2^-7 of the

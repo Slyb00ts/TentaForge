@@ -6,7 +6,7 @@
 // =============================================================================
 
 //! **The Apple GPU instruments, switched by a plain call** (owner order of 2026-11-07: no environment
-//! variable anywhere). `tenta --diagnostics apple-profile[=GB/s],apple-graph-profile,stage-times,dump-features=<dir>`
+//! variable anywhere). `tenta --diagnostics apple-profile[=GB/s],apple-segments,apple-graph-profile,stage-times,dump-features=<dir>`
 //! parses the operator's list once and hands this backend its part through [`set`], before any device
 //! opens; no ABI word carries it. Every instrument is off unless that call switched it on.
 //!
@@ -26,6 +26,11 @@ pub struct AppleDiagnostics {
     /// `Some(Some(peak))` on with the device's read peak in GB/s, which ranks the table by the
     /// milliseconds a kernel spends above what its largest read would take at that rate.
     pub profile: Option<Option<f64>>,
+    /// **`apple-segments`**: every batch is cut into a command buffer at each buffer barrier, so each command buffer is
+    /// one segment of the pass as it serves (the dispatches that run beside one another, then the drain), and its device
+    /// span is summed by the segment's kernels (`device::segments_report`, printed every 128 batches). The segments keep
+    /// their concurrency; the gaps between the command buffers are not in the sums. Not beside `apple-profile`.
+    pub segments: bool,
     /// **`apple-graph-profile`**: a tensor graph's device time by kernel (each kernel's dispatches run
     /// together in command buffers of their own, repeated until the device holds its clock) and the
     /// host's side of the run (prepare, encode, wait).

@@ -90,8 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_mr, reducemean) = load(g::reducemean_f32(target, &[]).map_err(e)?)?;
     let (_mx, softmax) = load(g::softmax_f32(target, &[]).map_err(e)?)?;
     let (_mxr, softmax_rows) = load(g::softmax_rows_f32(target, &[]).map_err(e)?)?;
-    let (_mm, matmul) = load(g::matmul_f32(target, &[]).map_err(e)?)?;
-    let (_mmt, matmul_tiled) = load(g::matmul_tiled_f32(target, &[]).map_err(e)?)?;
+    let (_mm, matmul) = load(g::matmul_f32(target, None, &[]).map_err(e)?)?;
+    let (_mmt, matmul_tiled) = load(g::matmul_tiled_f32(target, None, &[]).map_err(e)?)?;
     let (_ma, averagepool) = load(g::averagepool_f32(target, &[]).map_err(e)?)?;
     let bytes_of = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let up = |bytes: &[u8]| -> Result<Buffer, Box<dyn std::error::Error>> {

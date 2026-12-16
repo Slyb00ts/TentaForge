@@ -267,17 +267,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{line}");
     }
     // the MatMuls as MatMuls: one batch axis, operands contiguous a batch
-    let plain = load(matmul_f32(target, &[]))?;
-    let tiled = load(matmul_tiled_f32(target, &[]))?;
+    let plain = load(matmul_f32(target, None, &[]))?;
+    let tiled = load(matmul_tiled_f32(target, None, &[]))?;
     let matmul_modes = [
-        ("f16", load(matmul_mma(target, ConvMmaOperands::Half, &[]))?),
+        (
+            "f16",
+            load(matmul_mma(target, ConvMmaOperands::Half, None, &[]))?,
+        ),
         (
             "bf16",
-            load(matmul_mma(target, ConvMmaOperands::Brain, &[]))?,
+            load(matmul_mma(target, ConvMmaOperands::Brain, None, &[]))?,
         ),
         (
             "f16x3",
-            load(matmul_mma(target, ConvMmaOperands::HalfPair, &[]))?,
+            load(matmul_mma(target, ConvMmaOperands::HalfPair, None, &[]))?,
         ),
     ];
     let mut matmul_sums: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();

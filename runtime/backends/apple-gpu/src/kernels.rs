@@ -631,20 +631,15 @@ pub(crate) const GEMMA4_SPREAD_ROWS_MOST: u32 = 1;
 /// - 31B sliding, 32 over 16 of 256: 0.309 against 0.306, 0.307 against 0.310: level within 1 % under the unroll of two,
 ///   kept as 2026-12-09 measured it (0.331 against 0.316, 0.330 against 0.316).
 ///
-/// - 12B full, 16 over 1 of 512, at the engine's piece of 512 (2026-12-16, the same diagnostic at a piece of 512, one
-///   process's best): 4.051 against 3.744 at the 8K end, 17.556 against 15.705 at the 32K end. At a piece of 256 it was
-///   level (2.036 against 2.042, 8.177 against 8.314).
-///
 /// Left at one: E2B and E4B sliding, 8 over 1 and over 2 of 256 (0.048 to 0.049 against 0.049 to 0.050 at both ends, and
 /// 0.085 to 0.087 against 0.089 to 0.090 at a piece of 512); the 12B sliding, 16 over 8 of 256 (0.157 against 0.163,
-/// 0.156 against 0.164; at a piece of 512 0.306 against 0.304 and 0.306 against 0.310).
-pub(crate) const GEMMA4_PROMPT_TWO_ROW_GROUPS: [(u32, u32, u32); 5] = [
-    (8, 1, 512),
-    (8, 2, 512),
-    (16, 1, 512),
-    (32, 4, 512),
-    (32, 16, 256),
-];
+/// 0.156 against 0.164; at a piece of 512 0.306 against 0.304 and 0.306 against 0.310); the 12B full, 16 over 1 of 512,
+/// since its served passes are of 256 rows (it is not in `APPLE_512_PASS_TESTED`), where two were level to slower (2.036
+/// against 2.042, 8.177 against 8.314). At a piece of 512 two would be faster there (2026-12-16, one process's best:
+/// 4.051 against 3.744 at the 8K end, 17.556 against 15.705 at the 32K end): a row for the release that takes the
+/// 512-row pass.
+pub(crate) const GEMMA4_PROMPT_TWO_ROW_GROUPS: [(u32, u32, u32); 4] =
+    [(8, 1, 512), (8, 2, 512), (32, 4, 512), (32, 16, 256)];
 
 /// **The row groups a threadgroup of Gemma 4's prompt walk runs for `shape`'s head layout**: two where
 /// [`GEMMA4_PROMPT_TWO_ROW_GROUPS`] lists it and the device takes the hand layout (`hand_layout`), else one.

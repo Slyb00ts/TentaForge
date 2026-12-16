@@ -1568,7 +1568,7 @@ fn the_matmuls_answer_the_binary32_kernel_rounded_once() {
     check(
         &card,
         "matmul",
-        &|widths| matmul_f32(target, widths),
+        &|widths| matmul_f32(target, None, widths),
         &[
             Operand::Act(left.clone()),
             Operand::Act(right.clone()),
@@ -1589,7 +1589,7 @@ fn the_matmuls_answer_the_binary32_kernel_rounded_once() {
     check(
         &card,
         "matmul tiled",
-        &|widths| matmul_tiled_f32(target, widths),
+        &|widths| matmul_tiled_f32(target, None, widths),
         &tiled,
         &words,
         Launch {
@@ -1609,7 +1609,7 @@ fn the_matmuls_answer_the_binary32_kernel_rounded_once() {
         check(
             &card,
             &format!("matmul mma {operands:?}"),
-            &|widths| matmul_mma(target, operands, widths),
+            &|widths| matmul_mma(target, operands, None, widths),
             &tiled,
             &words,
             Launch {
@@ -1895,7 +1895,7 @@ fn the_staged_kernels_carry_infinities_and_nans_as_the_binary32_kernel() {
     check(
         &card,
         "non-finite matmul tiled",
-        &|widths| matmul_tiled_f32(target, widths),
+        &|widths| matmul_tiled_f32(target, None, widths),
         &tiled,
         &words,
         Launch {
@@ -1911,7 +1911,7 @@ fn the_staged_kernels_carry_infinities_and_nans_as_the_binary32_kernel() {
         check(
             &card,
             &format!("non-finite matmul mma {operands:?}"),
-            &|widths| matmul_mma(target, operands, widths),
+            &|widths| matmul_mma(target, operands, None, widths),
             &tiled,
             &words,
             Launch {
@@ -1986,7 +1986,7 @@ fn the_lean_road_answers_the_full_roads_signed_zeros() {
         block: CONV_MMA_BLOCK,
         shared: 0,
     };
-    let build = |widths: &[Stored]| matmul_mma(target, ConvMmaOperands::HalfPair, widths);
+    let build = |widths: &[Stored]| matmul_mma(target, ConvMmaOperands::HalfPair, None, widths);
     let wide = run(
         &card,
         build(&[]).unwrap(),

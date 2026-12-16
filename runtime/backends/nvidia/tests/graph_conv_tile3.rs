@@ -563,6 +563,11 @@ fn the_tiled_tail_answers_the_conv_then_the_chain() {
                         TailInput::Element => (&res, [1, total as u32, u32::MAX]),
                         TailInput::Channel => (&chb, [(ho * wo) as u32, m as u32, u32::MAX]),
                         TailInput::Scalar => (&scalar, [1, 1, u32::MAX]),
+                        // no chain of this test reads a mask over the frames (`graph_conv_tail.rs` holds that class)
+                        TailInput::Position => unreachable!("a chain of this test reads no mask"),
+                        TailInput::Pixel => {
+                            unreachable!("a chain of this test reads no value a pixel")
+                        }
                     };
                     chain_args.push(Arg::Ptr(buffer));
                     chain_words.extend(words);

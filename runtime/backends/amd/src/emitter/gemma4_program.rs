@@ -122,8 +122,9 @@ pub(crate) fn gemma4_slice_row_entry(
 pub(crate) enum Gemma4Kernel {
     /// The dense engine's lane-major half-precision activation tile (`Program::PrefillHalf`).
     Half,
-    /// The dense engine's `Q4_0` products at its three tiles.
+    /// The dense engine's `Q4_0` products at its four tiles.
     Q40,
+    Q40T128,
     Q40T32,
     Q40T16,
     /// The dense engine's `Q4_0` product of a one-row pass (token zero of the sixteen-token tile).
@@ -332,9 +333,10 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 96] = [
+    pub(crate) const ALL: [Self; 97] = [
         Self::Half,
         Self::Q40,
+        Self::Q40T128,
         Self::Q40T32,
         Self::Q40T16,
         Self::Q40T1c,
@@ -440,6 +442,7 @@ impl Gemma4Kernel {
         Some(match self {
             Self::Half => Program::PrefillHalf,
             Self::Q40 => Program::Q40GemmF16,
+            Self::Q40T128 => Program::Q40GemmF16T128,
             Self::Q40T32 => Program::Q40GemmF16T32,
             Self::Q40T16 => Program::Q40GemmF16T16,
             Self::Q40T1c => Program::Q40GemmF16T1c,
@@ -556,6 +559,7 @@ impl Gemma4Kernel {
         match self {
             Self::Half => super::PrefillHalfKernelIr::V1.kernarg_bytes,
             Self::Q40 => super::Q40GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Q40T128 => super::Q40GemmF16T128KernelIr::V1.kernarg_bytes,
             Self::Q40T32 => super::Q40GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::Q40T16 => super::Q40GemmF16T16KernelIr::V1.kernarg_bytes,
             Self::Q40T1c => super::Q40GemmF16T1cKernelIr::V1.kernarg_bytes,

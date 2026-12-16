@@ -667,6 +667,21 @@ fn the_split_tail_answers_the_combine_then_the_chain() {
                 step(ChainOp::Sub, ChainSrc::Acc, ChainSrc::In(3)),
             ],
         ),
+        (
+            "a speech block's end: a per-filter scale, a residual, a mask over the frames twice",
+            vec![
+                TailInput::Conv,
+                TailInput::Channel,
+                TailInput::Element,
+                TailInput::Position,
+            ],
+            vec![
+                step(ChainOp::Mul, ChainSrc::In(1), ChainSrc::In(0)),
+                step(ChainOp::Add, ChainSrc::In(2), ChainSrc::Acc),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
+            ],
+        ),
     ];
     let combine = load(
         &card,
@@ -706,10 +721,17 @@ fn the_split_tail_answers_the_combine_then_the_chain() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ total as u64);
         let channel: Vec<f32> = (0..m).map(|_| rng.unit() * 2.0 + 3.0).collect();
         let residual: Vec<f32> = (0..total).map(|_| rng.unit() * 2.0).collect();
-        let (chb, res, scalar) = (
+        // a mask over the frames, `[N, 1, H, W]`: a different value at each image's pixel
+        let positions: Vec<f32> = (0..n * h * w)
+            .map(|i| {
+                (u32::try_from(i).unwrap().wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0 + 0.5
+            })
+            .collect();
+        let (chb, res, scalar, pos) = (
             upload(&card, &channel).unwrap(),
             upload(&card, &residual).unwrap(),
             upload(&card, &[1.25]).unwrap(),
+            upload(&card, &positions).unwrap(),
         );
         for (name, classes, steps) in &chains {
             let tail = ConvTail {
@@ -738,6 +760,8 @@ fn the_split_tail_answers_the_combine_then_the_chain() {
                     TailInput::Element => (&res, [1, total as u32, u32::MAX]),
                     TailInput::Channel => (&chb, [(h * w) as u32, m as u32, u32::MAX]),
                     TailInput::Scalar => (&scalar, [1, 1, u32::MAX]),
+                    TailInput::Position => (&pos, [1, (h * w) as u32, (m * h * w) as u32]),
+                    TailInput::Pixel => (&pos, [1, (h * w) as u32, u32::MAX]),
                 };
                 chain_args.push(Arg::Ptr(buffer));
                 chain_words.extend(words);

@@ -118,7 +118,7 @@ const SHAPES: [(u64, u64, u64, u64, u64, u64, u64); 5] = [
 /// the five steps of a batch normalization (the per-filter values all one tensor here, its statistics each in their own in
 /// `graph_chain_batchnorm.rs`).
 fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
-    use TailInput::{Channel, Conv, Element, Scalar};
+    use TailInput::{Channel, Conv, Element, Pixel, Position, Scalar};
     let step = |op, lhs, rhs| ChainStep { op, lhs, rhs };
     vec![
         (
@@ -205,6 +205,24 @@ fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
             ],
         ),
         (
+            "a speech block's end: a per-filter scale, a residual, a mask over the frames twice",
+            vec![Conv, Channel, Element, Position],
+            vec![
+                step(ChainOp::Mul, ChainSrc::In(1), ChainSrc::In(0)),
+                step(ChainOp::Add, ChainSrc::In(2), ChainSrc::Acc),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
+            ],
+        ),
+        (
+            "a bias over the pixels of every image, then a scale (a MatMuls bias and an attentions scale)",
+            vec![Conv, Pixel, Scalar],
+            vec![
+                step(ChainOp::Add, ChainSrc::In(0), ChainSrc::In(1)),
+                step(ChainOp::Div, ChainSrc::Acc, ChainSrc::In(2)),
+            ],
+        ),
+        (
             "a batch normalization, its square root read from a second per-filter input",
             vec![Conv, Channel, Channel, Channel, Channel],
             vec![
@@ -222,6 +240,12 @@ fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
             ],
         ),
     ]
+}
+
+/// The value of a `[N, 1, H, W]` mask at image pixel `i` (`n H W + pixel`): different at every position of one image and from one image to the
+/// next, so a read at the wrong image or pixel is a different value.
+fn mask(i: usize) -> f32 {
+    (u32::try_from(i).unwrap().wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0 + 0.5
 }
 
 /// The chain evaluated on the host, each step one rounded IEEE operation (the hard sigmoid is the oracle's `max(0, min(1, (alpha * x) + beta))`),
@@ -312,124 +336,148 @@ fn check_shape(
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
-        let run = |n_run: u64, x_run: &[f32], residual: &[f32]| -> R<(Vec<u32>, Vec<u32>)> {
-            let total = n_run * m * hw;
-            let words = [
-                c, h, w, m, c, m, k, k, ho, wo, pad, pad, 1, 1, 1, total, 1, 1,
-            ];
-            let (xb, wb, bb) = (
-                upload(card, x_run)?,
-                upload(card, &wt)?,
-                upload(card, &bias)?,
-            );
-            let (chb, res) = (upload(card, &channel)?, upload(card, residual)?);
-            let sc: Vec<DeviceBuffer> = scalars
-                .iter()
-                .map(|v| upload(card, &[*v]))
-                .collect::<R<_>>()?;
-            let threads = conv_mma_threads(total, m, tile);
-            let cfg = LaunchConfig {
-                grid: [(threads / u64::from(CONV_MMA_BLOCK)) as u32, 1, 1],
-                block: [CONV_MMA_BLOCK, 1, 1],
-                dynamic_shared_bytes: 0,
-            };
-            // the unfused road: the plain Conv, then the chain kernel over its result
-            let conv_out = card.alloc(total as usize * 4)?;
-            let mut args = vec![
-                Arg::Ptr(&xb),
-                Arg::Ptr(&wb),
-                Arg::Ptr(&bb),
-                Arg::Ptr(&conv_out),
-            ];
-            args.extend(words.iter().map(|v| Arg::U32(*v as u32)));
-            plain.launch(cfg.grid, cfg.block, 0, &args, None)?;
-            let chain_out = card.alloc(total as usize * 4)?;
-            let mut scalar_at = 0;
-            let mut pointers: Vec<&DeviceBuffer> = Vec::new();
-            let mut chain_words: Vec<u32> = Vec::new();
-            for class in &classes {
-                match class {
-                    TailInput::Conv => {
-                        pointers.push(&conv_out);
-                        chain_words.extend([1, total as u32, u32::MAX]);
-                    }
-                    TailInput::Element => {
-                        pointers.push(&res);
-                        chain_words.extend([1, total as u32, u32::MAX]);
-                    }
-                    TailInput::Channel => {
-                        pointers.push(&chb);
-                        chain_words.extend([hw as u32, m as u32, u32::MAX]);
-                    }
-                    TailInput::Scalar => {
-                        pointers.push(&sc[scalar_at]);
-                        scalar_at += 1;
-                        chain_words.extend([1, 1, u32::MAX]);
-                    }
-                }
-            }
-            let mut chain_args: Vec<Arg<'_>> = pointers.iter().map(|b| Arg::Ptr(b)).collect();
-            chain_args.push(Arg::Ptr(&chain_out));
-            chain_args.extend(chain_words.iter().map(|v| Arg::U32(*v)));
-            chain_args.push(Arg::U32(total as u32));
-            let chain_cfg = launch_config(total)?;
-            chain_kernel.launch(chain_cfg.grid, chain_cfg.block, 0, &chain_args, None)?;
-            // the fused road
-            let fused_out = card.alloc(total as usize * 4)?;
-            let mut fused_args = vec![
-                Arg::Ptr(&xb),
-                Arg::Ptr(&wb),
-                Arg::Ptr(&bb),
-                Arg::Ptr(&fused_out),
-            ];
-            let mut scalar_at = 0;
-            for class in &classes {
-                match class {
-                    TailInput::Conv => {}
-                    TailInput::Element => fused_args.push(Arg::Ptr(&res)),
-                    TailInput::Channel => fused_args.push(Arg::Ptr(&chb)),
-                    TailInput::Scalar => {
-                        fused_args.push(Arg::Ptr(&sc[scalar_at]));
-                        scalar_at += 1;
+        // `first`: the batch's first image, where the mask over the frames is read from
+        let run =
+            |n_run: u64, first: u64, x_run: &[f32], residual: &[f32]| -> R<(Vec<u32>, Vec<u32>)> {
+                let total = n_run * m * hw;
+                let words = [
+                    c, h, w, m, c, m, k, k, ho, wo, pad, pad, 1, 1, 1, total, 1, 1,
+                ];
+                let (xb, wb, bb) = (
+                    upload(card, x_run)?,
+                    upload(card, &wt)?,
+                    upload(card, &bias)?,
+                );
+                let (chb, res) = (upload(card, &channel)?, upload(card, residual)?);
+                let positions: Vec<f32> = (first * hw..(first + n_run) * hw)
+                    .map(|i| mask(i as usize))
+                    .collect();
+                let pos = upload(card, &positions)?;
+                // one value a pixel, the same for every image of the batch and alone
+                let pixel_values: Vec<f32> = (0..hw as usize).map(mask).collect();
+                let pixel = upload(card, &pixel_values)?;
+                let sc: Vec<DeviceBuffer> = scalars
+                    .iter()
+                    .map(|v| upload(card, &[*v]))
+                    .collect::<R<_>>()?;
+                let threads = conv_mma_threads(total, m, tile);
+                let cfg = LaunchConfig {
+                    grid: [(threads / u64::from(CONV_MMA_BLOCK)) as u32, 1, 1],
+                    block: [CONV_MMA_BLOCK, 1, 1],
+                    dynamic_shared_bytes: 0,
+                };
+                // the unfused road: the plain Conv, then the chain kernel over its result
+                let conv_out = card.alloc(total as usize * 4)?;
+                let mut args = vec![
+                    Arg::Ptr(&xb),
+                    Arg::Ptr(&wb),
+                    Arg::Ptr(&bb),
+                    Arg::Ptr(&conv_out),
+                ];
+                args.extend(words.iter().map(|v| Arg::U32(*v as u32)));
+                plain.launch(cfg.grid, cfg.block, 0, &args, None)?;
+                let chain_out = card.alloc(total as usize * 4)?;
+                let mut scalar_at = 0;
+                let mut pointers: Vec<&DeviceBuffer> = Vec::new();
+                let mut chain_words: Vec<u32> = Vec::new();
+                for class in &classes {
+                    match class {
+                        TailInput::Conv => {
+                            pointers.push(&conv_out);
+                            chain_words.extend([1, total as u32, u32::MAX]);
+                        }
+                        TailInput::Element => {
+                            pointers.push(&res);
+                            chain_words.extend([1, total as u32, u32::MAX]);
+                        }
+                        TailInput::Channel => {
+                            pointers.push(&chb);
+                            chain_words.extend([hw as u32, m as u32, u32::MAX]);
+                        }
+                        TailInput::Scalar => {
+                            pointers.push(&sc[scalar_at]);
+                            scalar_at += 1;
+                            chain_words.extend([1, 1, u32::MAX]);
+                        }
+                        TailInput::Position => {
+                            pointers.push(&pos);
+                            chain_words.extend([1, hw as u32, (m * hw) as u32]);
+                        }
+                        TailInput::Pixel => {
+                            pointers.push(&pixel);
+                            chain_words.extend([1, hw as u32, u32::MAX]);
+                        }
                     }
                 }
-            }
-            fused_args.extend(words.iter().map(|v| Arg::U32(*v as u32)));
-            fused.launch(cfg.grid, cfg.block, 0, &fused_args, None)?;
-            card.synchronize()?;
-            let conv_bits = download(&conv_out, total as usize)?;
-            let chain_bits = download(&chain_out, total as usize)?;
-            let sigmoid_bits = plain_sigmoid(card, &conv_out, total)?;
-            for at in 0..total as usize {
-                let mut inputs = Vec::new();
+                let mut chain_args: Vec<Arg<'_>> = pointers.iter().map(|b| Arg::Ptr(b)).collect();
+                chain_args.push(Arg::Ptr(&chain_out));
+                chain_args.extend(chain_words.iter().map(|v| Arg::U32(*v)));
+                chain_args.push(Arg::U32(total as u32));
+                let chain_cfg = launch_config(total)?;
+                chain_kernel.launch(chain_cfg.grid, chain_cfg.block, 0, &chain_args, None)?;
+                // the fused road
+                let fused_out = card.alloc(total as usize * 4)?;
+                let mut fused_args = vec![
+                    Arg::Ptr(&xb),
+                    Arg::Ptr(&wb),
+                    Arg::Ptr(&bb),
+                    Arg::Ptr(&fused_out),
+                ];
                 let mut scalar_at = 0;
                 for class in &classes {
-                    inputs.push(match class {
-                        TailInput::Conv => f32::from_bits(conv_bits[at]),
-                        TailInput::Element => residual[at],
-                        TailInput::Channel => channel[(at / hw as usize) % m as usize],
+                    match class {
+                        TailInput::Conv => {}
+                        TailInput::Element => fused_args.push(Arg::Ptr(&res)),
+                        TailInput::Channel => fused_args.push(Arg::Ptr(&chb)),
                         TailInput::Scalar => {
+                            fused_args.push(Arg::Ptr(&sc[scalar_at]));
                             scalar_at += 1;
-                            scalars[scalar_at - 1]
                         }
-                    });
+                        TailInput::Position => fused_args.push(Arg::Ptr(&pos)),
+                        TailInput::Pixel => fused_args.push(Arg::Ptr(&pixel)),
+                    }
                 }
-                let expected = host_chain(&steps, &inputs, f32::from_bits(sigmoid_bits[at]));
-                assert!(
-                    chain_bits[at] == expected.to_bits()
-                        || (expected.is_nan() && f32::from_bits(chain_bits[at]).is_nan()),
-                    "{name} {shape:?}: element {at}: the chain kernel {:08x}, the host {:08x}",
-                    chain_bits[at],
-                    expected.to_bits()
-                );
-            }
-            Ok((download(&fused_out, total as usize)?, chain_bits))
-        };
+                fused_args.extend(words.iter().map(|v| Arg::U32(*v as u32)));
+                fused.launch(cfg.grid, cfg.block, 0, &fused_args, None)?;
+                card.synchronize()?;
+                let conv_bits = download(&conv_out, total as usize)?;
+                let chain_bits = download(&chain_out, total as usize)?;
+                let sigmoid_bits = plain_sigmoid(card, &conv_out, total)?;
+                for at in 0..total as usize {
+                    let mut inputs = Vec::new();
+                    let mut scalar_at = 0;
+                    for class in &classes {
+                        inputs.push(match class {
+                            TailInput::Conv => f32::from_bits(conv_bits[at]),
+                            TailInput::Element => residual[at],
+                            TailInput::Channel => channel[(at / hw as usize) % m as usize],
+                            TailInput::Scalar => {
+                                scalar_at += 1;
+                                scalars[scalar_at - 1]
+                            }
+                            TailInput::Position => mask(
+                                (first as usize + at / (m * hw) as usize) * hw as usize
+                                    + at % hw as usize,
+                            ),
+                            TailInput::Pixel => mask(at % hw as usize),
+                        });
+                    }
+                    let expected = host_chain(&steps, &inputs, f32::from_bits(sigmoid_bits[at]));
+                    assert!(
+                        chain_bits[at] == expected.to_bits()
+                            || (expected.is_nan() && f32::from_bits(chain_bits[at]).is_nan()),
+                        "{name} {shape:?}: element {at}: the chain kernel {:08x}, the host {:08x}",
+                        chain_bits[at],
+                        expected.to_bits()
+                    );
+                }
+                Ok((download(&fused_out, total as usize)?, chain_bits))
+            };
         let per_image = (m * hw) as usize;
         let residual: Vec<f32> = (0..n as usize * per_image)
             .map(|_| rng.unit() * 2.0)
             .collect();
-        let (fused_bits, unfused_bits) = run(n, &x, &residual)?;
+        let (fused_bits, unfused_bits) = run(n, 0, &x, &residual)?;
         let same =
             |a: u32, b: u32| a == b || (f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan());
         for (at, (a, b)) in fused_bits.iter().zip(&unfused_bits).enumerate() {
@@ -443,6 +491,7 @@ fn check_shape(
         for ni in 0..n as usize {
             let (alone, _) = run(
                 1,
+                ni as u64,
                 &x[ni * image..(ni + 1) * image],
                 &residual[ni * per_image..(ni + 1) * per_image],
             )?;
@@ -500,6 +549,12 @@ fn check_tail_kernel(
     let residual: Vec<f32> = (0..outputs).map(|_| rng.unit() * 2.0).collect();
     let scalars = [0.1666667_f32, 0.5, 1.25, -0.3];
     let (chb, res) = (upload(card, &channel)?, upload(card, &residual)?);
+    let pos = upload(
+        card,
+        &(0..(outputs / filters) as usize)
+            .map(mask)
+            .collect::<Vec<_>>(),
+    )?;
     let sc: Vec<DeviceBuffer> = scalars
         .iter()
         .map(|v| upload(card, &[*v]))
@@ -552,6 +607,16 @@ fn check_tail_kernel(
                     scalar_at += 1;
                     chain_words.extend([1, 1, u32::MAX]);
                 }
+                TailInput::Position => {
+                    pointers.push(&pos);
+                    fused_extra.push(&pos);
+                    chain_words.extend([1, hw as u32, (filters * hw) as u32]);
+                }
+                TailInput::Pixel => {
+                    pointers.push(&pos);
+                    fused_extra.push(&pos);
+                    chain_words.extend([1, hw as u32, u32::MAX]);
+                }
             }
         }
         let mut chain_args: Vec<Arg<'_>> = pointers.iter().map(|b| Arg::Ptr(b)).collect();
@@ -590,6 +655,10 @@ fn check_tail_kernel(
                         scalar_at += 1;
                         scalars[scalar_at - 1]
                     }
+                    TailInput::Position => {
+                        mask(at / (filters * hw) as usize * hw as usize + at % hw as usize)
+                    }
+                    TailInput::Pixel => mask(at % hw as usize),
                 });
             }
             let expected = host_chain(&steps, &inputs, f32::from_bits(sigmoid_bits[at])).to_bits();

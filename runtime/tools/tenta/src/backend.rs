@@ -810,14 +810,23 @@ impl Backend {
     /// **Whether a release's own FP8 cache declaration is this backend's default cache** (ADR-0050 amendment of
     /// 2026-12-15; `kv_cache_scheme` / `kv_cache_quant_algo`, [`tenta_serving::ModelClass::release_cache_fp8`]): asked as
     /// a preferred plan entry where nothing is written, which a load whose card does not build the release's cache answers
-    /// with the half-precision one. **No backend takes it today** (owner, 2026-12-15, prefill first): NVIDIA's prompt pass over Gemma 4's pool of codes on sm_121a measured its lone TTFT 1.7 % (8K) to 8.6 %
-    /// (122K) behind the half-precision cache's on one binary
-    /// (`evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fp8-cache-20261215.md`), so a release's default is the half-precision
-    /// cache and `--kv-cache fp8` the operator's word. A backend whose prompt pass over the codes holds 1 % of the half
-    /// cache's at 8K to 122K answers true; AMD and the Apple GPU read a class's own declaration instead.
-    pub(crate) const fn takes_a_releases_declared_cache(self) -> bool {
-        let _ = self;
-        false
+    /// with the half-precision one (NVIDIA's Gemma 4 off sm_121a, `gemma4_cache_falls_back`). The owner's bar
+    /// (2026-12-15, prefill first): a backend takes it for a family whose prompt pass over the codes holds 1 % of the half
+    /// cache's lone TTFT at 2K to 122K on one binary over HTTP, and whose road holds the guard. **NVIDIA's Gemma 4 takes it**
+    /// since its heads-of-512 ring widens its codes inside the tile's value product (ADR-0050 amendment of 2026-12-16,
+    /// `evidence/TF-P02-104/gb10-gemma4-31b-nvfp4-fp8-ring-20261216.md`): a row of [`RELEASE_CACHE_ROWS`], keyed by the
+    /// backend and the model's family, measured on its target (a card that does not build the codes answers the half
+    /// cache). Asked of each model alone (a server of several resolves each model alone), so a Gemma 4 beside a Qwen
+    /// takes its own FP8 cache and the Qwen keeps half precision; a model no row lists (the hybrid Qwen 3.8 27B NVFP4
+    /// release declares the cache too, and its reader over the codes is slower at long prompts) keeps the half cache, and
+    /// `--kv-cache fp8` stays the operator's word there. AMD and the Apple GPU read a class's own declaration instead.
+    pub(crate) fn takes_a_releases_declared_cache(
+        self,
+        models: &[tenta_serving::ModelClass],
+    ) -> bool {
+        backend_target(self).is_some_and(|target| {
+            release_cache_listed_in(self.as_str(), target, models, RELEASE_CACHE_ROWS)
+        })
     }
 
     /// Whether `--precision fp8` means the FP8 (E4M3) key/value cache alone on this backend: the NVIDIA backend
@@ -1259,8 +1268,15 @@ pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Resu
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     {
         use tenta_backend_apple_gpu::diagnostics::{AppleDiagnostics, set};
+        if list.is_on("apple-profile") && list.is_on("apple-segments") {
+            return Err(
+                "--diagnostics apple-profile and apple-segments cut a batch two ways: name one"
+                    .to_owned(),
+            );
+        }
         set(AppleDiagnostics {
             profile: list.get("apple-profile"),
+            segments: list.is_on("apple-segments"),
             graph_profile: list.is_on("apple-graph-profile"),
             stage_times: list.is_on("stage-times"),
             step_clock: list.is_on("step-clock"),
@@ -3528,6 +3544,47 @@ pub(crate) const WEIGHT_COPY_ROWS: &[WeightCopyRow] = &[WeightCopyRow {
     // this release's attention does (ADR-0050 amendment of 2026-12-12)
     scope: tenta_serving::plugin::precision_role::WEIGHT_COPY_HEAD,
 }];
+
+/// **The rows where a release's declared FP8 key/value cache is the default** ([`Backend::takes_a_releases_declared_cache`],
+/// ADR-0050 amendment of 2026-12-16): a model of the family a row names, on the backend and target it names, whose release
+/// declares the cache and where nothing was written, takes it. A row is listed only after its prompt pass over the codes
+/// held 1 % of the half cache's lone TTFT at 2K to 122K on one binary over HTTP and its road held the guard; it is keyed on
+/// the family, since the codes' readers are the family's program, whatever the release's quantization.
+///
+/// | backend, target | family |
+/// |---|---|
+/// | NVIDIA `sm121a` | Gemma 4 (text) |
+pub(crate) const RELEASE_CACHE_ROWS: &[ReleaseCacheRow] = &[ReleaseCacheRow {
+    backend: "nvidia",
+    target: "sm121a",
+    family: tenta_serving::ModelFamily::Gemma4Text,
+}];
+
+/// One row of [`RELEASE_CACHE_ROWS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseCacheRow {
+    /// The backend's CLI name.
+    pub(crate) backend: &'static str,
+    /// The target as the backend's golden files name it (NVIDIA: `Target::key`).
+    pub(crate) target: &'static str,
+    /// The model's family.
+    pub(crate) family: tenta_serving::ModelFamily,
+}
+
+/// **Whether every model of `models` has a row of `rows` on `backend` and `target`** (none: false).
+pub(crate) fn release_cache_listed_in(
+    backend: &str,
+    target: &str,
+    models: &[tenta_serving::ModelClass],
+    rows: &[ReleaseCacheRow],
+) -> bool {
+    !models.is_empty()
+        && models.iter().all(|model| {
+            rows.iter().any(|row| {
+                row.backend == backend && row.target == target && row.family == model.family
+            })
+        })
+}
 
 /// One row of [`WEIGHT_COPY_ROWS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9792,6 +9849,27 @@ pub(crate) mod release_classes {
                 "minitron-Bielik-7B-v3.0",
             ],
         )
+    }
+
+    /// **A release's declared FP8 cache is a listed row's default alone** (ADR-0050 amendment of 2026-12-16,
+    /// [`super::release_cache_listed_in`]): NVIDIA's sm_121a takes it for Gemma 4, not for the hybrid Qwen release (whose
+    /// NVFP4 file declares the cache too), not on another target or backend, and not for a model set holding one model no
+    /// row lists, or none; AMD and the CPU read no target and take none.
+    ///
+    /// **Mutation.** Match a row by its backend alone, or by any model of the set: this fails.
+    #[test]
+    fn a_releases_declared_cache_is_taken_where_a_row_lists_the_model() {
+        use super::release_classes::{GEMMA4_31B_Q40 as GEMMA, QWEN36_NVFP4 as QWEN};
+        use super::{RELEASE_CACHE_ROWS as ROWS, release_cache_listed_in as listed};
+        assert!(listed("nvidia", "sm121a", &[GEMMA], ROWS));
+        assert!(listed("nvidia", "sm121a", &[GEMMA, GEMMA], ROWS));
+        assert!(!listed("nvidia", "sm121a", &[QWEN], ROWS));
+        assert!(!listed("nvidia", "sm121a", &[GEMMA, QWEN], ROWS));
+        assert!(!listed("nvidia", "sm121a", &[], ROWS));
+        assert!(!listed("nvidia", "sm86", &[GEMMA], ROWS));
+        assert!(!listed("amd", "sm121a", &[GEMMA], ROWS));
+        assert!(!super::Backend::Amd.takes_a_releases_declared_cache(&[GEMMA]));
+        assert!(!super::Backend::Cpu.takes_a_releases_declared_cache(&[GEMMA]));
     }
 
     /// **The `Q8_0` copy's table names a release by backend, target and whole layout** ([`super::weight_copy_scope_in`]):
