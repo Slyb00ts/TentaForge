@@ -1225,6 +1225,23 @@ fn gemma4_tokenizer(
     Ok(())
 }
 
+/// **A four-bit release's tensor (after its prefix) as a code or a scale tensor**: `(stem, true)` for a scale tensor
+/// (`<stem>_scale` stored as the kind's scale type), `(name, false)` for a `U8` code tensor, `None` for any other. The
+/// scale is asked first: Quark's MXFP4 stores its E8M0 scales as `U8` too, so a `U8` tensor is a code only where its
+/// name is not a scale's.
+fn four_bit_part_of(
+    kind: FourBit,
+    published: &str,
+    dtype: SafetensorsDtype,
+) -> Option<(&str, bool)> {
+    if dtype == kind.scale_dtype()
+        && let Some(stem) = published.strip_suffix("_scale")
+    {
+        return Some((stem, true));
+    }
+    (dtype == SafetensorsDtype::U8).then_some((published, false))
+}
+
 /// The GGUF name of a Gemma 4 text tensor (after its prefix), or `None` for a name the family does not hold.
 fn gemma4_gguf_name(published: &str) -> Option<String> {
     let (stem, companion) = match published.rsplit_once('.') {
@@ -1573,15 +1590,16 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
                 });
                 continue;
             }
-            let four_bit_part = match four_bit {
-                Some(kind) if tensor.dtype == SafetensorsDtype::U8 => {
-                    Some((published, &mut four_bit_codes, kind))
-                }
-                Some(kind) if tensor.dtype == kind.scale_dtype() => published
-                    .strip_suffix("_scale")
-                    .map(|stem| (stem, &mut four_bit_scales, kind)),
-                _ => None,
-            };
+            let four_bit_part = four_bit.and_then(|kind| {
+                four_bit_part_of(kind, published, tensor.dtype).map(|(stem, scale)| {
+                    let list = if scale {
+                        &mut four_bit_scales
+                    } else {
+                        &mut four_bit_codes
+                    };
+                    (stem, list, kind)
+                })
+            });
             if let Some((stem, list, kind)) = four_bit_part {
                 let gguf = gemma4_gguf_name(stem)
                     .filter(|_| stem.ends_with(".weight"))
@@ -2098,6 +2116,139 @@ mod tiktoken;
 #[cfg(test)]
 mod gemma4_door_tests {
     use super::*;
+
+    /// **A text tensor's GGUF name as the door reads it**: the prefix stripped, a four-bit release's code or scale
+    /// tensor taken by [`four_bit_part_of`], and the name mapped by [`gemma4_gguf_name`] (a scale's stem a `.weight`).
+    fn admitted(
+        four_bit: Option<FourBit>,
+        name: &str,
+        dtype: SafetensorsDtype,
+    ) -> Option<(String, bool)> {
+        let published = GEMMA4_TEXT_PREFIXES
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))?;
+        match four_bit.and_then(|kind| four_bit_part_of(kind, published, dtype)) {
+            Some((stem, scale)) => gemma4_gguf_name(stem)
+                .filter(|_| stem.ends_with(".weight"))
+                .map(|gguf| (gguf, scale)),
+            None => gemma4_gguf_name(published).map(|gguf| (gguf, false)),
+        }
+    }
+
+    /// **The 31B's Quark MXFP4 release and the 12B's unified release admit their text tensors**, under both text-model
+    /// prefixes: MXFP4's `U8` codes and `U8` E8M0 `weight_scale` tensors (`amd/gemma-4-31B-it-MXFP4`), NVFP4's `U8`
+    /// codes beside its E4M3 scales, and the unified release's `BF16` matrices and norms (`google/gemma-4-12b-it`).
+    ///
+    /// **Mutation caught.** The code arm asked before the scale arm (the NVFP4 door's order, which read every MXFP4
+    /// `weight_scale` as a code tensor and refused it).
+    #[test]
+    fn the_mxfp4_and_unified_releases_admit_their_text_tensors() {
+        use SafetensorsDtype::{Bf16, F8E4M3, U8};
+        for prefix in GEMMA4_TEXT_PREFIXES {
+            for (four_bit, name, dtype, gguf, scale) in [
+                (
+                    Some(FourBit::Mxfp4),
+                    "layers.0.mlp.down_proj.weight",
+                    U8,
+                    "blk.0.ffn_down.weight",
+                    false,
+                ),
+                (
+                    Some(FourBit::Mxfp4),
+                    "layers.0.mlp.down_proj.weight_scale",
+                    U8,
+                    "blk.0.ffn_down.weight",
+                    true,
+                ),
+                (
+                    Some(FourBit::Mxfp4),
+                    "layers.59.self_attn.q_proj.weight_scale",
+                    U8,
+                    "blk.59.attn_q.weight",
+                    true,
+                ),
+                (
+                    Some(FourBit::Mxfp4),
+                    "layers.59.self_attn.q_proj.weight",
+                    U8,
+                    "blk.59.attn_q.weight",
+                    false,
+                ),
+                (
+                    Some(FourBit::Mxfp4),
+                    "layers.3.input_layernorm.weight",
+                    Bf16,
+                    "blk.3.attn_norm.weight",
+                    false,
+                ),
+                (
+                    Some(FourBit::Mxfp4),
+                    "embed_tokens.weight",
+                    Bf16,
+                    "token_embd.weight",
+                    false,
+                ),
+                (
+                    Some(FourBit::Nvfp4),
+                    "layers.0.mlp.up_proj.weight",
+                    U8,
+                    "blk.0.ffn_up.weight",
+                    false,
+                ),
+                (
+                    Some(FourBit::Nvfp4),
+                    "layers.0.mlp.up_proj.weight_scale",
+                    F8E4M3,
+                    "blk.0.ffn_up.weight",
+                    true,
+                ),
+                (
+                    None,
+                    "layers.0.self_attn.k_proj.weight",
+                    Bf16,
+                    "blk.0.attn_k.weight",
+                    false,
+                ),
+                (
+                    None,
+                    "layers.47.mlp.gate_proj.weight",
+                    Bf16,
+                    "blk.47.ffn_gate.weight",
+                    false,
+                ),
+                (
+                    None,
+                    "layers.5.self_attn.q_norm.weight",
+                    Bf16,
+                    "blk.5.attn_q_norm.weight",
+                    false,
+                ),
+                (
+                    None,
+                    "embed_tokens.weight",
+                    Bf16,
+                    "token_embd.weight",
+                    false,
+                ),
+            ] {
+                let full = format!("{prefix}{name}");
+                assert_eq!(
+                    admitted(four_bit, &full, dtype),
+                    Some((gguf.to_owned(), scale)),
+                    "{full}"
+                );
+            }
+        }
+        // NVFP4's codes stay codes, and a `U8` scale is no NVFP4 scale.
+        assert_eq!(
+            four_bit_part_of(
+                FourBit::Nvfp4,
+                "layers.0.mlp.up_proj.weight_scale",
+                SafetensorsDtype::U8
+            ),
+            Some(("layers.0.mlp.up_proj.weight_scale", false))
+        );
+    }
 
     /// **The unified Gemma 4 release is read as Gemma 4** (`Gemma4UnifiedForConditionalGeneration`, Gemma 4 12B at
     /// `google/gemma-4-12b-it` 43c9d014): its text model `gemma4_unified_text` is admitted beside `gemma4_text`, and its
