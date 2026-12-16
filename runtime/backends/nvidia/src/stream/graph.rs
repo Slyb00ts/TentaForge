@@ -157,8 +157,9 @@ pub(crate) fn decode_graph_nodes(
     let routed = 7 + 4 + 1;
     // a mixer's write is its ffn read's (counted with the mixer); a routed block's the next read's, but before the n-gram
     // layer (counted there) and the first layer's, which has none
-    let mut nodes = ngram;
-    for layer in 0..e.layers {
+    // (a span's stage records its own layers, the n-gram layer where it runs it, the head on the last)
+    let mut nodes = if shape.holds_table() { ngram } else { 0 };
+    for layer in shape.stage_layers() {
         let mixer = if shape.is_attention(layer) { qsa } else { gdn };
         let routed_write = if layer + 1 == shape.table_layer {
             0
@@ -168,7 +169,11 @@ pub(crate) fn decode_graph_nodes(
         nodes += 2 * read + mixer + routed + routed_write;
     }
     // the final read (the last block's write in it), the head's activations and the head
-    nodes + read + 1 + p(hidden, e.vocabulary)
+    if shape.last_stage() {
+        nodes + read + 1 + p(hidden, e.vocabulary)
+    } else {
+        nodes + 1
+    }
 }
 
 /// **The working set's graphs part of an engine of `shape` over `limits` on `target`**: one graph a recorded row count

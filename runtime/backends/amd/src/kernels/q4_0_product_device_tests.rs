@@ -972,6 +972,114 @@ const BF16_SHAPES: [(&str, usize, usize); 4] = [
     ("12b down", 3_840, 15_360),
 ];
 
+/// **A narrowed `BF16` plane answers the `BF16` products' bits** (the prompt lever of 2026-12-16): the 12B's four plane
+/// shapes in the resident layout, their values to about 2 with a single-precision denormal and a value under half
+/// precision's normal range at `2^8` among them, read by the `BF16` products under `GEMMA4_BF16_WIDEN`, and their half
+/// copy (each value as [`bf16_narrowed_half`] at `2^8`, in the `F16` products' row-major step, the steps where the
+/// resident layout keeps them) read by the `F16` products at the same scale: every row of every width the table chooses
+/// (a single row, 16, 32, 64, 128 and the wave's 256) the same bits.
+///
+/// **Mutation caught.** The `F16` products without the scale word answer every row `2^8` times larger; a copy narrowed
+/// to nearest instead of toward zero moves rows.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_narrowed_bf16_plane_answers_the_bf16_products_bits() {
+    use super::gemma4::{GEMMA4_BF16_WIDEN, bf16_narrowed_half};
+    use super::product::BF16_SCALE_ARGUMENT;
+    use tenta_execution_artifact::{BF16_STEP_BYTES, INTERLEAVE_ROWS, bf16_resident_offset};
+    const WAVE: usize = crate::kernels::gemma4::GEMMA4_WAVE_ROWS;
+    let scale = f32::from_bits(GEMMA4_BF16_WIDEN);
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, rows, columns)) in BF16_SHAPES.into_iter().enumerate() {
+        let seed = 0x43_0000 + shape as u64;
+        let value = |row: usize, column: usize| -> u16 {
+            let index = row * columns + column;
+            if index.is_multiple_of(5_003) {
+                // a single-precision denormal
+                return 0x0011;
+            }
+            if index.is_multiple_of(4_001) {
+                // 2^-30: under half precision's normal range at 2^8
+                return 0x3080;
+            }
+            let magnitude = if index.is_multiple_of(4_099) {
+                1.0
+            } else {
+                0.01
+            };
+            ((pseudo_random(seed, index) * magnitude).to_bits() >> 16) as u16
+        };
+        let steps = columns / 256;
+        let mut wide = vec![0_u8; rows * steps * BF16_STEP_BYTES];
+        let mut narrow = vec![0_u8; rows * steps * BF16_STEP_BYTES];
+        for row in 0..rows {
+            let (group, within) = (row / INTERLEAVE_ROWS, row % INTERLEAVE_ROWS);
+            for step in 0..steps {
+                let base = (group * steps * INTERLEAVE_ROWS + step * INTERLEAVE_ROWS + within)
+                    * BF16_STEP_BYTES;
+                for element in 0..256 {
+                    let bits = value(row, step * 256 + element);
+                    let at = base + bf16_resident_offset(element);
+                    wide[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+                    let at = base + 2 * element;
+                    narrow[at..at + 2]
+                        .copy_from_slice(&bf16_narrowed_half(bits, scale).to_le_bytes());
+                }
+            }
+        }
+        let (wide, narrow) = (upload(&runner, &wide), upload(&runner, &narrow));
+        let mut bf16 =
+            Plane::row_major(0, rows, columns, Kind::Bf16, kernel_block_bytes(Kind::Bf16));
+        bf16.group_shift = INTERLEAVE_ROWS.trailing_zeros();
+        let mut f16 = Plane::row_major(0, rows, columns, Kind::F16, kernel_block_bytes(Kind::F16));
+        f16.group_shift = INTERLEAVE_ROWS.trailing_zeros();
+        let input: Vec<f32> = (0..WAVE * columns)
+            .map(|index| pseudo_random(seed ^ 0x33, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((WAVE * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, WAVE),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let mut differing = 0_usize;
+        for tokens in [1_usize, 16, 32, 64, 128, WAVE] {
+            let mut outputs = Vec::new();
+            for (plane, weights) in [(bf16, &wide), (f16, &narrow)] {
+                let output = runner
+                    .allocate_device((WAVE * rows * 4) as u64)
+                    .expect("a buffer");
+                // (a single row is the sixteen-token tile's column, as the engine asks it: the `BF16` single-token
+                // form reads a decode step's flat tile, which Gemma's engine never runs)
+                let asked = if plane.kind == Kind::Bf16 {
+                    batch_width(tokens)
+                } else {
+                    tokens
+                };
+                let mut pass = dispatch(plane, weights, &tile, &output, asked);
+                pass.arguments
+                    .push((BF16_SCALE_ARGUMENT, u64::from(GEMMA4_BF16_WIDEN)));
+                runner.submit(&[pass]).expect("the pass runs");
+                outputs.push(output.read_f32(0, tokens * rows).expect("read"));
+            }
+            let moved = outputs[0]
+                .iter()
+                .zip(&outputs[1])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!("bf16_narrowed shape=\"{name}\" tokens={tokens} against_bf16={moved}");
+            differing += moved;
+        }
+        assert_eq!(differing, 0, "{name}");
+    }
+}
+
 /// **Every `BF16` tile answers a row's bits under Gemma 4's widening, alone and in every wider pass, within 2^-16 of
 /// the exact reference** (2026-12-15, a release's `BF16` layers): the 12B's planes in the resident layout
 /// (`relay_bf16_step`, rows in groups of 32), their values up to about 4 in magnitude (the release's reach 4.125), read

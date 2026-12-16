@@ -218,7 +218,7 @@ impl StepEngine for NvidiaStreamEngine {
     /// records (`one_budget_state_mapped`), not in a block's price.
     fn pool_block_bytes(&self) -> Option<u64> {
         use crate::engine::pool_device::PoolEngine as _;
-        let arenas = 2 * self.shape.engine.attention_layers();
+        let arenas = 2 * self.shape.stage_attention_layers();
         Some(
             (0..arenas)
                 .map(|arena| self.arena_block_size(arena) as u64)

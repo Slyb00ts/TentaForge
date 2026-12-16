@@ -2788,6 +2788,30 @@ pub(crate) const fn run_word(
     }
 }
 
+/// **The rows a lone prompt's chunk run fills on a span by layers** ([`run_word`]'s rule for a pipeline): NVIDIA's routed
+/// stream engine runs a run's wide passes as a wavefront over its stages (`tenta_schedule::pipeline::wavefront`), its
+/// fill and drain a stage's pass less than a pass a stage, so a run cut by the hold at two passes runs half its stages
+/// idle. Four wide passes of 2,048 rows a stage: a run of `stages · 4 · 2,048` tokens, held to the ABI's run bound. Zero on one
+/// card, a tensor group and every other backend.
+pub(crate) const fn span_run_word(backend: Backend, stages: usize) -> usize {
+    if backend.is_nvidia() && stages >= 2 {
+        let word = stages * NVIDIA_SPAN_PASSES_A_STAGE * NVIDIA_SPAN_PASS_ROWS;
+        if word < tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS {
+            word
+        } else {
+            tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS
+        }
+    } else {
+        0
+    }
+}
+
+/// The wide passes a stage of an NVIDIA span by layers runs in one chunk run ([`span_run_word`]).
+const NVIDIA_SPAN_PASSES_A_STAGE: usize = 4;
+
+/// The rows of the NVIDIA routed stream engine's widest pass (`stream::STREAM_WIDE_ROWS`).
+const NVIDIA_SPAN_PASS_ROWS: usize = 2_048;
+
 /// **AMD's run word for a routed-stream model** (Qwen4-35B-A3B, schedule class 5): the mixed engine runs a lone
 /// prompt's chunk run in joined passes of four 256-row words (`kernels::schedule::JOINED_PROMPT_PASS`, on one card and on
 /// every rank of an in-process tensor group), so a run of three words pays a pass of four and a run of five two passes.
@@ -8579,6 +8603,29 @@ mod pass_rules_tests {
             assert_eq!(run_word(Backend::Cpu, offered, &stream), 0, "{offered}");
         }
         assert_eq!(AMD_ROUTED_STREAM_RUN_WORD, 4 * 256);
+    }
+
+    /// **An NVIDIA span by layers runs four wide passes a stage in one chunk run** (2026-12-16): the wavefront's fill and
+    /// drain cost a pass a stage less one, so the run carries `stages · 4` passes of 2,048 rows, within the ABI's run
+    /// bound; one card, a tensor group (a stage count of one) and every other backend state none.
+    ///
+    /// **Mutation caught:** a word for one stage, for AMD or the CPU, past the run bound, or not four passes a stage.
+    #[test]
+    fn an_nvidia_span_runs_four_passes_a_stage() {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            assert_eq!(span_run_word(Backend::Nvidia, 1), 0);
+            assert_eq!(span_run_word(Backend::Nvidia, 2), 16_384);
+            assert_eq!(span_run_word(Backend::Nvidia, 4), 32_768);
+            assert_eq!(
+                span_run_word(Backend::Nvidia, 32),
+                tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS.min(32 * 4 * 2_048)
+            );
+        }
+        for stages in [1, 2, 4] {
+            assert_eq!(span_run_word(Backend::Amd, stages), 0);
+            assert_eq!(span_run_word(Backend::Cpu, stages), 0);
+        }
     }
 
     /// **A lone request probes late only where its drafter parks a held seat's rows**: AMD's routed-stream model, no

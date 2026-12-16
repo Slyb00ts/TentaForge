@@ -2436,6 +2436,137 @@ extern "C" fn plan_working_set_bytes(
     })
 }
 
+/// **ABI 56 group 23 `plan_stage_working_set`**: one working set a stage of a span by layers, before any load, the
+/// question admitted whole before any figure is read and every answer written into the caller's destination of one a
+/// stage. Only the `qwen4-exp` stream spans by layers here (`placement::stream_stage_working_sets`); a plan under the one
+/// budget is refused, as the span's seal refuses it. The manifest and the resident metadata are verified against their
+/// addresses and not read: a stage's weights are the host ledger's (`stage_weights`), its device weights zero.
+pub(crate) extern "C" fn plan_stage_working_set(
+    device: tenta_device::plugin::repr::DeviceHandle,
+    shape: *const tenta_device::plugin::repr::ModelShapeRepr,
+    manifest: *const ArtifactRepr,
+    metadata: *const ArtifactRepr,
+    seats: u64,
+    positions: u64,
+    plan: SliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    stages: SliceRepr<tenta_device::plugin::repr::DeviceStageRepr>,
+    out: MutSliceRepr<tenta_device::plugin::repr::WorkingSetRepr>,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(shape) = read(shape) else {
+            return Status::INVALID;
+        };
+        let Ok(artifact) = read(manifest) else {
+            return Status::INVALID;
+        };
+        let Ok(resident) = read(metadata) else {
+            return Status::INVALID;
+        };
+        let Ok(asked) = core_ffi::read_working_set_artifacts(
+            GroupFunction::PlanStageWorkingSet,
+            &artifact,
+            &resident,
+        ) else {
+            return Status::INVALID;
+        };
+        if let Some((manifest, Some((metadata, address)))) = &asked
+            && tenta_execution_artifact::metadata_named_by(manifest, (metadata, address)).is_err()
+        {
+            return Status::INVALID;
+        }
+        let Ok(plan) = core_ffi::with_slice_bounded(
+            GroupFunction::PlanStageWorkingSet,
+            plan,
+            tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES,
+            |borrowed| Ok(borrowed.to_vec()),
+        ) else {
+            return Status::INVALID;
+        };
+        let Ok(stages) = core_ffi::with_slice_bounded(
+            GroupFunction::PlanStageWorkingSet,
+            stages,
+            tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES,
+            |borrowed| Ok(borrowed.to_vec()),
+        ) else {
+            return Status::INVALID;
+        };
+        if tenta_device::plugin::repr::admit_precision_plan(
+            &plan,
+            GroupFunction::PlanStageWorkingSet,
+        )
+        .is_err()
+            || tenta_device::plugin::repr::admit_stage_working_set_question(
+                device,
+                shape.layers,
+                &stages,
+                out.len,
+            )
+            .is_err()
+        {
+            return Status::INVALID;
+        }
+        let (total, capability, flash_attention, integrated) =
+            match device_of(device, GroupFunction::PlanStageWorkingSet) {
+                Ok(model_device) => (
+                    model_device.card.info().total_memory,
+                    model_device.card.info().compute_capability,
+                    crate::plugin::precision::flash_attention(&model_device.card),
+                    model_device.card.info().integrated,
+                ),
+                Err(refusal) => return refusal.cross(),
+            };
+        let Ok((state, _)) = crate::plugin::precision::resolve(
+            &plan,
+            flash_attention,
+            crate::plugin::precision::ActivationChoice::Priced,
+        ) else {
+            return Status::UNSUPPORTED;
+        };
+        if crate::plugin::precision::one_budget(&plan) {
+            return NvidiaRefusal::PlacementUnanswered(
+                "a span by layers is priced outside the one budget",
+            )
+            .cross();
+        }
+        let mut start = 0_usize;
+        let ranges: Vec<std::ops::Range<usize>> = stages
+            .iter()
+            .map(|stage| {
+                let end = stage.layer_end as usize;
+                let range = start..end;
+                start = end;
+                range
+            })
+            .collect();
+        let query = crate::plugin::placement::NvidiaCardQuery {
+            mode: tenta_cache::one_budget::PoolMode::Seats,
+            seats,
+            positions,
+            chunk_tokens: crate::plugin::precision::prompt_pass(&plan),
+            state_value_bytes: state.bytes(),
+            verify_lanes: crate::plugin::precision::verify_lanes(&plan),
+            card_total: Some(total),
+            compute_capability: Some(capability),
+            streamed: None,
+            integrated,
+            beside: None,
+        };
+        let answers =
+            match crate::plugin::placement::stream_stage_working_sets(&shape, &query, &ranges) {
+                Ok(answers) => answers,
+                Err(refusal) => return refusal.cross(),
+            };
+        ffi::with_out_values(out, |into| {
+            if into.len() != answers.len() {
+                return Status::INVALID;
+            }
+            into.copy_from_slice(&answers);
+            Status::OK
+        })
+        .unwrap_or(Status::INVALID)
+    })
+}
+
 extern "C" fn set_precision_plan(
     load: ModelLoadHandle,
     context: *const ModelLoadContextRepr,

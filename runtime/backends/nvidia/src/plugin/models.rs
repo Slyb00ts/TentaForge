@@ -113,6 +113,9 @@ struct LoadRecord {
     source: SourceOperationContext,
     /// The cards of a tensor group (`span_tensor`, group 25), rank zero this load's; `None` for one card.
     tensor: Option<Vec<Arc<Card>>>,
+    /// **The stages of a span by layers** (`span_model`, group 23): each stage's card and the layer its range ends at,
+    /// stage zero this load's card; `None` for one card or a tensor group.
+    span: Option<Vec<(Arc<Card>, u32)>>,
     /// **The residency rule's model of a dense group's manifest**, read at `span_tensor` (the sealed model keeps no
     /// manifest); `None` for one card or the hybrid engine.
     dense_model: Option<tenta_tensor_parallel::residency::ShardModel>,
@@ -1514,6 +1517,7 @@ impl Models {
                 incarnation: context.device_incarnation,
                 source: context.source_operation,
                 tensor: None,
+                span: None,
                 dense_model: None,
                 chunked: false,
                 state_store: crate::plugin::precision::default_state(),
@@ -1693,6 +1697,7 @@ impl Models {
         let streamed = record.streamed.take();
         let streams = record.streams;
         let tensor = record.tensor.take();
+        let span = record.span.take();
         let dense_model = record.dense_model.take();
         // a tensor group computes its state in f32 (a written lower one was refused with the plan)
         let state_format = if tensor.is_some() {
@@ -1835,7 +1840,16 @@ impl Models {
                 rank_lanes.as_ref().map(|(lanes, slices)| (lanes, *slices)),
             ),
         )?;
-        let engine = if streams {
+        // a span by layers verifies nothing (`stream::span`): it holds no verify lanes, and its effective plan answers
+        // `verify-lanes 0`, so the host speculates nothing on it
+        let mut limits = limits;
+        if span.is_some() {
+            limits.verify_lanes = 0;
+        }
+        let engine = if let Some(stages) = &span {
+            // a span by layers (group 23): every stage cut for its range on its card and filled from the host arena
+            crate::plugin::span::seal_stream_span(stages, &sealed, limits, state_format)?
+        } else if streams {
             // the engine was cut at the first weights write and its weights placed as they arrived
             let Streamed { cut, placing, .. } = streamed.ok_or_else(|| {
                 NvidiaRefusal::ModelManifest("the load wrote no weights".to_owned())
@@ -1885,6 +1899,12 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::Stream(engine) => {
                 engine.held_on_card_bytes().0
             }
+            // a span's weights are every stage's, as its stage ledgers answer them
+            crate::plugin::span::NvidiaResidentEngine::StreamSpan(span) => span
+                .stages()
+                .iter()
+                .map(|stage| stage.held_on_card_bytes().0)
+                .sum(),
             _ => weights,
         };
         let exchange_wire = engine.exchange_wire();
@@ -2139,6 +2159,56 @@ impl Models {
         Ok(())
     }
 
+    /// `span_model` (group 23): the load runs as a span of layer stages over the stages' cards, declared once, before its
+    /// first chunk; only the routed stream engine runs one. A refusal changes nothing.
+    pub(crate) fn span_model(
+        &mut self,
+        device: &ModelDevice,
+        load: ModelLoadHandle,
+        context: &ModelLoadContextRepr,
+        stages: &[(ModelDevice, u32)],
+    ) -> NvidiaResult<()> {
+        let record = self.load_record(device, load, context, GroupFunction::SpanModel)?;
+        if record.state != LoadState::Loading
+            || record.chunked
+            || record.tensor.is_some()
+            || record.span.is_some()
+        {
+            return Err(NvidiaRefusal::NotComputed(
+                "a span after the load's first chunk, a second span, or a span beside a tensor group".to_owned(),
+            ));
+        }
+        let session = record
+            .session
+            .as_ref()
+            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+        if !session.runs_stream() {
+            return Err(NvidiaRefusal::NotComputed(
+                "a span of layer stages: the routed stream engine (qwen4-exp) runs one; every other model splits by \
+                 heads across cards (span_tensor)"
+                    .to_owned(),
+            ));
+        }
+        let span = crate::plugin::span::admit_stages(device, stages)?;
+        if record.one_budget {
+            return Err(NvidiaRefusal::NotComputed(
+                "a span by layers runs outside the one byte budget (a counted exception, as a tensor group)"
+                    .to_owned(),
+            ));
+        }
+        // the stages read their layers whole from the load: a whole arena in host memory
+        if record.streams {
+            let session = record
+                .session
+                .as_mut()
+                .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+            session.replace_arena(DeviceArena::Host(host_arena(session.arena_bytes())?))?;
+            record.streams = false;
+        }
+        record.span = Some(span);
+        Ok(())
+    }
+
     /// **`set_disk_directory` (group 46)**: the directory the load makes its own unnamed disk files in (the key/value
     /// disk tier below its host store, plan role 21), set between `begin_model_load` and the first chunk, once; a
     /// refusal changes nothing.
@@ -2251,6 +2321,12 @@ impl Models {
             ));
         }
         let one_budget = crate::plugin::precision::one_budget(plan);
+        if one_budget && record.span.is_some() {
+            return Ok(Err(
+                "a span by layers runs outside the one byte budget (a counted exception, as a tensor group)"
+                    .to_owned(),
+            ));
+        }
         if one_budget && record.tensor.is_some() {
             return Ok(Err(
                 "the one-budget pool is built for one card; a tensor group of it is not built"

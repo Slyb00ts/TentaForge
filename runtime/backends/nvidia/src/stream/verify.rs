@@ -576,7 +576,10 @@ impl NvidiaStreamEngine {
         for (index, layer) in self.layers.iter().enumerate() {
             if index == self.shape.table_layer {
                 // the n-gram history from the saved normed rows; the stream and gated rows it adds into are scratch
-                let g = &self.ngram;
+                let g = self
+                    .ngram
+                    .as_ref()
+                    .ok_or("the n-gram layer is another stage's")?;
                 let channels = self.shape.stream_width();
                 let c = stream_ngram::conv_launch_config(count, channels)
                     .ok_or("n-gram conv launch")?;

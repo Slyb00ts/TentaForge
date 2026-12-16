@@ -803,17 +803,29 @@ pub(crate) fn kv_block_bytes(
     .ok_or(NvidiaRefusal::PlacementUnanswered(
         "a block past 64 bits or of no bytes",
     ))?;
+    let key_bytes_per_block = per_block.saturating_add(index_lane_bytes(shape, e4m3)?);
     Ok(KvBlockBytesRepr {
         struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
         key_encoding,
         value_encoding,
         block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
         cache_layers,
-        key_bytes_per_block: per_block.saturating_add(index_lane_bytes(shape, e4m3)?),
+        key_bytes_per_block,
         value_bytes_per_block: per_block,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
-        most_pool_bytes: 0,
+        // **a `qwen4-exp` pool's reach** (ABI 74): the blocks its table and kernels address at a block's bytes over every
+        // cached layer, so a span by layers, whose stages number one block count over a few layers each, is cut there
+        // (`plan_workspace` refuses a pool past it by name); every other model answers none
+        most_pool_bytes: if shape.stream.stream_present != 0 {
+            crate::plugin::models::addressable_pool_blocks(
+                u64::from(engine.kv_heads) * u64::from(engine.head_dim),
+            )
+            .saturating_mul(cache_layers)
+            .saturating_mul(key_bytes_per_block.saturating_add(per_block))
+        } else {
+            0
+        },
     })
 }
 
@@ -2115,6 +2127,71 @@ fn stream_working_parts(
         .unwrap_or(0);
     }
     Ok(parts)
+}
+
+/// **Each stage's working set of a `qwen4-exp` span by layers** (ABI 56 `plan_stage_working_set`): a stage's own engine
+/// (`stream::stage_working_parts`) with the card's runtime overhead and its decode graphs; no weights (the host's ledger
+/// charges each stage its layers' own, `stage_weights`). Only the routed stream spans by layers on this backend; every
+/// other model is refused by name, as the seal refuses its span.
+///
+/// # Errors
+/// A model that is not a stream, a plan the stream refuses, or a figure past the host width.
+pub(crate) fn stream_stage_working_sets(
+    shape: &ModelShapeRepr,
+    query: &NvidiaCardQuery,
+    stages: &[std::ops::Range<usize>],
+) -> NvidiaResult<Vec<tenta_device::plugin::repr::WorkingSetRepr>> {
+    if shape.stream.stream_present == 0 {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "a span by layers runs only the qwen4-exp stream engine on this backend",
+        ));
+    }
+    if let Some(why) = query
+        .beside
+        .as_ref()
+        .and_then(|beside| stream_plan_refusal(&beside.plan))
+    {
+        return Err(NvidiaRefusal::PlacementUnanswered(why));
+    }
+    let engine = engine_shape(shape)?;
+    let mut limits = working_limits(
+        &engine,
+        (query.seats, query.positions, query.chunk_tokens),
+        query.verify_lanes,
+        query.card_total,
+        query.compute_capability,
+    )?;
+    limits.max_rows = limits.max_rows.min(crate::stream::STREAM_MAX_ROWS);
+    // a span verifies nothing: its seal holds no verify lanes (`models::seal`)
+    limits.verify_lanes = 0;
+    let whole = crate::stream::StreamEngineShape::of_repr(&engine, shape).map_err(|_| {
+        NvidiaRefusal::PlacementUnanswered("a qwen4-exp shape the stream engine does not run")
+    })?;
+    let target = query
+        .compute_capability
+        .and_then(|capability| crate::engine::target_of_capability(capability).ok());
+    stages
+        .iter()
+        .map(|layers| {
+            let stream = whole.stage(layers.clone()).map_err(|_| {
+                NvidiaRefusal::PlacementUnanswered("a stage the stream engine does not cut")
+            })?;
+            let mut parts = crate::stream::stage_working_parts(
+                &stream,
+                &limits,
+                query.state_value_bytes,
+                query.integrated,
+            );
+            parts.code.extend(
+                Some(super::runtime_overhead::runtime_overhead_bytes(
+                    query.compute_capability,
+                ))
+                .filter(|bytes| *bytes > 0),
+            );
+            parts.graphs = crate::stream::graph_parts(&stream, &limits, target);
+            Ok(tenta_pool_runtime::price(&parts, nvidia_charge())?)
+        })
+        .collect()
 }
 
 /// **The floor word of the pass scratch** (the coordinator's design of 2026-12-08): under the one byte budget on a

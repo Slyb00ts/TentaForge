@@ -3764,7 +3764,7 @@ impl Bf16GemmF16KernelIr {
 impl F16GemmF16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3809,7 +3809,7 @@ impl Bf16GemmF16T16KernelIr {
 impl F16GemmF16T16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3839,7 +3839,7 @@ impl Bf16GemmF16T32KernelIr {
 impl F16GemmF16T32KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 192,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {

@@ -222,6 +222,9 @@ tenta --model qwen3.8-27b-mxfp4 serve
 # One model over two GPUs, tensor parallel
 tenta --model qwen38-27b-mxfp4.gguf serve --devices 0,1 --span tensor
 
+# Qwen4-35B-A3B over four NVIDIA GPUs by layers, its prompt pipelined across the cards
+tenta --backend nvidia --model Qwen4-35B-A3B-Q4_K_M.gguf serve --devices 0,1,2,3
+
 # A named backend: NVIDIA, the Apple GPU or the CPU
 tenta --backend nvidia    --model qwen38-27b-Q4_K_M.gguf serve
 tenta --backend apple-gpu --model qwen38-27b-Q4_K_M.gguf serve

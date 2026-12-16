@@ -11,6 +11,8 @@
         // the mirror and the tokens it takes (TF-P02-095 S22; zero for none)
         s_load_dwordx2 s[34:35], s[0:1], 0x70
         s_load_dword s33, s[0:1], 0x6c
+        // the narrowed copy's scale, 2^k's bits (zero for none: the file's own half values)
+        s_load_dword s22, s[0:1], 0xb8
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
@@ -206,6 +208,19 @@
         s_add_u32 s21, s21, 1
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
+        // a copy narrowed from BF16 at 2^k gives its 2^-k back, exactly as the BF16 form does; zero none
+        s_cmp_eq_u32 s22, 0
+        s_cbranch_scc1 .Lunscaled
+        s_sub_u32 s23, 0x7f000000, s22
+        v_mul_f32 v76, s23, v76
+        v_mul_f32 v77, s23, v77
+        v_mul_f32 v78, s23, v78
+        v_mul_f32 v79, s23, v79
+        v_mul_f32 v80, s23, v80
+        v_mul_f32 v81, s23, v81
+        v_mul_f32 v82, s23, v82
+        v_mul_f32 v83, s23, v83
+.Lunscaled:
         // the result, token major
         v_lshlrev_b32 v92, 3, v4
         v_add_u32 v90, v89, v3

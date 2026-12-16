@@ -4456,6 +4456,16 @@ impl Stream {
         })
     }
 
+    /// **Makes later work on this stream wait for `event` of another card** (a span's stage waiting for the stage before's
+    /// hand-off): the driver takes an event of another context in `cuStreamWaitEvent`.
+    pub fn wait_peer_event(&self, event: &Event) -> Result<(), DriverError> {
+        self.card.bind()?;
+        // SAFETY: live stream of this card's context and a live event; the driver accepts an event of another context.
+        self.card.driver.check("cuStreamWaitEvent", unsafe {
+            (self.card.driver.entries.stream_wait_event)(self.handle, event.handle, 0)
+        })
+    }
+
     /// Makes later work on this stream wait for `event`.
     pub fn wait_event(&self, event: &Event) -> Result<(), DriverError> {
         if !Arc::ptr_eq(&self.card, &event.card) {

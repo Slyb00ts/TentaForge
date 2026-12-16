@@ -218,6 +218,19 @@ const _: () = assert!(GEMMA4_INTERLEAVE_GROUP_ROWS == super::resident::INTERLEAV
 const _: () = assert!(GEMMA4_INTERLEAVE_STEP_BYTES == kernel_block_bytes(Kind::Q40));
 
 impl Plane {
+    /// **Whether this plane is a release's `BF16` matrix the engine narrows to its half copy at the load** (the half
+    /// copy of 2026-12-16, [`narrow_planes`]): the `F16` products read it at the `BF16` widening's scale
+    /// ([`Gemma4Engine::widen`]); before [`narrow_planes`] it holds its `BF16` steps. A file's own `F16` plane is never
+    /// resident.
+    fn narrowed(self) -> bool {
+        self.resident && self.kind == Kind::F16
+    }
+
+    /// Whether this plane's bytes are `BF16` as the producer wrote them (the measure reads them so).
+    fn holds_bf16(self) -> bool {
+        self.kind == Kind::Bf16 || self.narrowed()
+    }
+
     /// **Whether the engine lays this plane out in the interleaved layout** (b1 of the one-client decode plan,
     /// 2026-12-06): a `Q4_0` plane of whole groups of [`GEMMA4_INTERLEAVE_GROUP_ROWS`] rows, whose steps then lie together a
     /// group (the dense engine's resident layout, `resident::interleaved`). A row-major stride of a multiple of 1,024
@@ -331,7 +344,7 @@ fn bf16_maxima(
     /// Rows a run measures: its words fill 4 MiB of host pages.
     const RUN_ROWS: usize = 16_384;
     let mut maxima = vec![None; planes.len()];
-    if planes.iter().all(|plane| plane.kind != Kind::Bf16) {
+    if !planes.iter().any(|plane| plane.holds_bf16()) {
         return Ok(maxima);
     }
     let words = MemoryBuffer::allocate(
@@ -341,7 +354,7 @@ fn bf16_maxima(
     )?;
     let mut measured = std::collections::HashMap::new();
     for (at, plane) in planes.iter().enumerate() {
-        if plane.kind != Kind::Bf16 {
+        if !plane.holds_bf16() {
             continue;
         }
         if let Some(largest) = measured.get(&plane.offset) {
@@ -377,6 +390,76 @@ fn bf16_maxima(
     Ok(maxima)
 }
 
+/// **The scale a narrowed half copy is written at and read at** ([`narrow_planes`]): the engine's `BF16` widening,
+/// `2^16`'s bits where that word is zero.
+fn narrowing_scale(widen: u32) -> u32 {
+    if widen == 0 { 0x4780_0000 } else { widen }
+}
+
+/// **Narrows every [`Plane::narrowed`] plane of `planes` to its half copy in place, on the card, once** (the prompt lever
+/// of 2026-12-16): the interleave program's narrowing mode writes each `BF16` value `w` as `w · 2^k` (`scale`) narrowed
+/// toward zero, the half value the `BF16` product forms in its tile, in the `F16` product's step order; the `F16`
+/// products then read the copy at the same scale and answer the `BF16` products' bits
+/// (`a_narrowed_bf16_plane_answers_the_bf16_products_bits`), without the widening in every tile of every pass. The copy
+/// takes the plane's own bytes, so nothing more is held. Answers the planes and bytes narrowed.
+fn narrow_planes(
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    card: u64,
+    planes: &[Plane],
+    scale: u32,
+) -> io::Result<(usize, u64)> {
+    let (mut count, mut bytes) = (0, 0_u64);
+    let mut narrowed = std::collections::HashSet::new();
+    for plane in planes
+        .iter()
+        .filter(|plane| plane.narrowed() && narrowed.insert(plane.offset))
+    {
+        let steps = plane.columns / 256;
+        let rows_a_run = (((1 << 24) - 1) / steps.max(1)).min(plane.rows).max(1);
+        let mut first = 0;
+        while first < plane.rows {
+            let rows = rows_a_run.min(plane.rows - first);
+            let args = InterleaveArguments::narrow(
+                card + plane.offset + (first * steps * GEMMA4_MEASURE_STEP_BYTES) as u64,
+                rows as u64,
+                steps as u64,
+                scale,
+            )
+            .map_err(argument)?;
+            runner.push(Gemma4Kernel::Interleave, args.workgroups(), &args.kernarg())?;
+            first += rows;
+        }
+        count += 1;
+        bytes += (plane.rows * steps * GEMMA4_MEASURE_STEP_BYTES) as u64;
+    }
+    runner.flush()?;
+    Ok((count, bytes))
+}
+
+/// **The half value the `BF16` product forms in its tile from `bits` at `scale`** (`2^k`), as the host computes it: the
+/// value widened by a shift, a single-precision denormal flushed to zero (the product's float mode), multiplied by the
+/// scale and narrowed toward zero, a half denormal kept. The narrowing's and the products' tests hold the card to it.
+#[cfg(test)]
+pub(crate) fn bf16_narrowed_half(bits: u16, scale: f32) -> u16 {
+    let wide = u32::from(bits) << 16;
+    let sign = ((wide >> 16) & 0x8000) as u16;
+    let value = if wide & 0x7f80_0000 == 0 {
+        0.0
+    } else {
+        f32::from_bits(wide & 0x7fff_ffff) * scale
+    };
+    if value >= 65_504.0 {
+        return sign | 0x7bff;
+    }
+    if value >= f32::from_bits(0x3880_0000) {
+        // 2^-14 and past: the exponent rebiased, the mantissa's ten high bits
+        let b = value.to_bits();
+        let exponent = ((b >> 23) & 0xff) - 127 + 15;
+        return sign | ((exponent << 10) | ((b >> 13) & 0x3ff)) as u16;
+    }
+    sign | (value * 16_777_216.0) as u16
+}
+
 /// **The widening a Gemma 4 engine's `BF16` products take** (the review of `2c1b4f012`, 2026-12-16), as the scale word
 /// ([`super::product::BF16_SCALE_ARGUMENT`]; zero `2^16`): `planes[0]` is the head (the word table), the rest every
 /// other plane the engine reads (the per-layer table and projection, each layer's matrices and its per-layer input
@@ -390,7 +473,7 @@ fn bf16_widening(
     maxima: &[Option<u16>],
     name: impl Fn(usize) -> String,
 ) -> io::Result<u32> {
-    let layers = planes.iter().skip(1).any(|plane| plane.kind == Kind::Bf16);
+    let layers = planes.iter().skip(1).any(|plane| plane.holds_bf16());
     let mut k: i32 = if layers {
         (GEMMA4_BF16_WIDEN >> 23) as i32 - 127
     } else {
@@ -2101,6 +2184,15 @@ impl Sources<'_> {
                 "`{name}` is a resident plane of {rows} rows, not whole groups of 32"
             )));
         }
+        // **a release's `BF16` matrix a product reads is narrowed to its half copy at the load** (the prompt lever of
+        // 2026-12-16): the same bytes, so nothing more is held, and the `F16` products answer the `BF16` products' bits
+        // over it; the tables the gather reads (the word table, the per-layer token table) keep their `BF16` values
+        let kind =
+            if kind == Kind::Bf16 && name != "token_embd.weight" && name != GEMMA4_TABLE_SOURCE {
+                Kind::F16
+            } else {
+                kind
+            };
         let length = (rows * (columns / 256) * kernel_block_bytes(kind)) as u64;
         if source.destination_span != 0
             || source.destination_encoding != encoding
@@ -3513,7 +3605,16 @@ impl Gemma4Engine {
                     |source| source.name.clone(),
                 )
         })?;
+        let (narrowed, narrowed_bytes) = narrow_planes(
+            &mut runner,
+            weights.card,
+            &planes,
+            narrowing_scale(bf16_widen),
+        )?;
         if maxima.iter().any(Option::is_some) {
+            eprintln!(
+                "tenta-backend-amd gemma4_bf16_narrowed planes={narrowed} bytes={narrowed_bytes}"
+            );
             eprintln!(
                 "tenta-backend-amd gemma4_bf16_widening scale_bits={bf16_widen:#010x} largest_bits={:#06x} planes={} seconds={:.3}",
                 maxima.iter().flatten().max().copied().unwrap_or(0),
@@ -5032,7 +5133,7 @@ impl Gemma4Engine {
             accumulate: false,
             narrow_long: false,
         })?;
-        self.widen(&mut dispatch, dense.kind);
+        self.widen(&mut dispatch, plane);
         self.runner
             .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
         self.state_next(&product, false);
@@ -5040,13 +5141,21 @@ impl Gemma4Engine {
         self.dense(&dispatch)
     }
 
-    /// **A `BF16` product's widening** ([`Self::bf16_widen`]): its scale word where the engine writes one.
-    fn widen(&self, dispatch: &mut Dispatch, kind: Kind) {
-        if kind == Kind::Bf16 && self.bf16_widen != 0 {
-            dispatch.arguments.push((
-                super::product::BF16_SCALE_ARGUMENT,
-                u64::from(self.bf16_widen),
-            ));
+    /// **A `BF16` product's widening** ([`Self::bf16_widen`]): its scale word where the engine writes one; a narrowed
+    /// half copy's product ([`Plane::narrowed`]) takes the scale it was narrowed at, written whatever it is (a zero
+    /// word reads a file's own half values unscaled).
+    fn widen(&self, dispatch: &mut Dispatch, plane: Plane) {
+        let word = if plane.narrowed() {
+            narrowing_scale(self.bf16_widen)
+        } else if plane.kind == Kind::Bf16 {
+            self.bf16_widen
+        } else {
+            0
+        };
+        if word != 0 {
+            dispatch
+                .arguments
+                .push((super::product::BF16_SCALE_ARGUMENT, u64::from(word)));
         }
     }
 
@@ -5101,7 +5210,7 @@ impl Gemma4Engine {
                 vocabulary,
             ),
         };
-        self.widen(&mut dispatch, share.kind);
+        self.widen(&mut dispatch, plane);
         self.runner
             .name_next(|| format!("{:?}Share:{}x{}", plane.kind, share.rows, plane.columns));
         self.state_next(

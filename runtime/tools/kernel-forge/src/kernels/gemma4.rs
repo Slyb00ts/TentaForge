@@ -1563,6 +1563,12 @@ pub const INTERLEAVE_MEASURE: u32 = 2;
 /// Bytes of the `BF16` step the measuring mode reads: 256 values, moved in as thirty-two quads.
 pub const INTERLEAVE_MEASURE_STEP_BYTES: u32 = 512;
 
+/// The interleave's mode word that narrows a `BF16` plane to its half-precision copy in place ([`interleave`]).
+pub const INTERLEAVE_NARROW: u32 = 3;
+
+/// Where the narrowing mode reads its scale, `2^k`'s single-precision bits ([`interleave`]).
+pub const INTERLEAVE_SCALE_ARGUMENT: u32 = 0x1c;
+
 /// **A plane's rows copied into the interleaved layout, or as they lie** (`gemma4-interleave`): one workgroup a row `r`,
 /// one lane a step `k` of it, the step's `B` bytes moved by loads and stores alone, so every bit is kept: a `Q4_0` step
 /// (`B` = 144) as nine sixteen-byte quads, any other (`B` a whole number of [`INTERLEAVE_HALFWORD_RUN`] halfwords, a
@@ -1572,9 +1578,14 @@ pub const INTERLEAVE_MEASURE_STEP_BYTES: u32 = 512;
 /// **Mode two measures a `BF16` plane** ([`INTERLEAVE_MEASURE`], a 512-byte step, 2026-12-16): nothing is moved; each
 /// lane takes the packed sixteen-bit maximum of `|bits|` (the sign cleared) over its steps' values, a magnitude's order,
 /// and stores the dword at the destination's `4 · (64 · r + lane)`, so the host reads a plane's largest magnitude (and
-/// any infinity or NaN, past `0x7f80`) without reading the plane. Kernel arguments: the destination (`0x00`), the source
-/// (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`), the step's bytes `B` (`0x18`). A plane's bytes are below
-/// 2^32, and its steps below 2^24.
+/// any infinity or NaN, past `0x7f80`) without reading the plane. **Mode three narrows a `BF16` plane in place**
+/// ([`INTERLEAVE_NARROW`], the half copy of 2026-12-16): each 512-byte step of the resident `BF16` order (value `e` at
+/// `256h + 16g` in the lane order `0, 2, 1, 3, 4, 6, 5, 7`) becomes the `F16` product's row-major step, each value `w`
+/// written as `w · 2^k` narrowed toward zero, exactly the half value the `BF16` product forms in its tile (the same
+/// multiply, the same conversion, single-precision denormals flushed as that product's float mode flushes them), so the
+/// `F16` product over the copy at the same scale answers its bits. Kernel arguments: the destination (`0x00`), the
+/// source (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`), the step's bytes `B` (`0x18`), the narrowing's
+/// scale (`0x1c`). A plane's bytes are below 2^32, and its steps below 2^24.
 pub fn interleave() -> String {
     let mut out = Source::new(
         "gemma4_interleave_gfx1201_v1.s",
@@ -1586,6 +1597,10 @@ pub fn interleave() -> String {
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx2 s[8:9], s[0:1], 0x10");
     out.line("s_load_dword s16, s[0:1], 0x18");
+    out.comment("s18 the narrowing's scale");
+    out.line(&format!(
+        "s_load_dword s18, s[0:1], {INTERLEAVE_SCALE_ARGUMENT:#x}"
+    ));
     out.line("s_wait_kmcnt 0x0");
     out.comment("s10 the row; s11 its first step in the source; s12 its first step in the destination, s14 the steps");
     out.comment("between two of its steps there");
@@ -1626,6 +1641,8 @@ pub fn interleave() -> String {
     out.line("v_mul_u32_u24 v3, s16, v3");
     out.line(&format!("s_cmp_eq_u32 s9, {INTERLEAVE_MEASURE}"));
     out.line("s_cbranch_scc1 .Li_measure");
+    out.line(&format!("s_cmp_eq_u32 s9, {INTERLEAVE_NARROW}"));
+    out.line("s_cbranch_scc1 .Li_narrow");
     out.line(&format!("s_cmp_eq_u32 s16, {INTERLEAVE_STEP_BYTES}"));
     out.line("s_cbranch_scc0 .Li_halfwords");
     let quads = INTERLEAVE_STEP_BYTES / 16;
@@ -1696,6 +1713,44 @@ pub fn interleave() -> String {
     for word in 0..4 * quads {
         out.line(&format!("v_and_b32 v{0}, 0x7fff7fff, v{0}", 4 + word));
         out.line(&format!("v_pk_max_u16 v132, v132, v{}", 4 + word));
+    }
+    out.line("s_branch .Li_next");
+    out.comment("a BF16 step narrowed in place: single-precision denormals flushed, as the BF16 product's float mode");
+    out.label(".Li_narrow");
+    out.line("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 0");
+    for quad in 0..quads {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v2, s[6:7] offset:{}",
+            4 + 4 * quad,
+            7 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("s_wait_loadcnt 0x0");
+    for quad in 0..quads {
+        let word = 4 + 4 * quad;
+        out.comment("words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)");
+        for pair in [0, 2] {
+            let (first, second) = (word + pair, word + pair + 1);
+            out.line(&format!("v_lshlrev_b32 v134, 16, v{first}"));
+            out.line(&format!("v_lshlrev_b32 v135, 16, v{second}"));
+            out.line(&format!("v_and_b32 v136, 0xffff0000, v{first}"));
+            out.line(&format!("v_and_b32 v137, 0xffff0000, v{second}"));
+            for scratch in 134..138 {
+                out.line(&format!("v_mul_f32 v{scratch}, s18, v{scratch}"));
+            }
+            out.line(&format!("v_cvt_pk_rtz_f16_f32 v{first}, v134, v135"));
+            out.line(&format!("v_cvt_pk_rtz_f16_f32 v{second}, v136, v137"));
+        }
+    }
+    for quad in 0..quads {
+        let (group, half) = (quad % 16, quad / 16);
+        out.line(&format!(
+            "global_store_dwordx4 v3, v[{}:{}], s[4:5] offset:{}",
+            4 + 4 * quad,
+            7 + 4 * quad,
+            32 * group + 16 * half
+        ));
     }
     out.label(".Li_next");
     out.line("s_mov_b32 exec_lo, s15");

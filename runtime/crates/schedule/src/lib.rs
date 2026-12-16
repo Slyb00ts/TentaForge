@@ -37,6 +37,7 @@ pub mod imrope;
 pub mod manifest;
 pub mod mixed;
 pub mod pass;
+pub mod pipeline;
 pub mod plane;
 pub mod planner;
 pub mod qsa;

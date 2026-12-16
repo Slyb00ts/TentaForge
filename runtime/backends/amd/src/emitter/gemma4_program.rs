@@ -69,6 +69,10 @@ pub(crate) const GEMMA4_INTERLEAVE_HALFWORD_RUN: usize = 15;
 const GEMMA4_INTERLEAVE_MEASURE: u32 = 2;
 /// Bytes of the `BF16` step the measuring mode reads (kernel-forge's `INTERLEAVE_MEASURE_STEP_BYTES`).
 pub(crate) const GEMMA4_MEASURE_STEP_BYTES: usize = 512;
+/// The interleave's mode word that narrows a `BF16` plane to its half copy in place (kernel-forge's `INTERLEAVE_NARROW`).
+const GEMMA4_INTERLEAVE_NARROW: u32 = 3;
+/// Where the narrowing mode reads its scale (kernel-forge's `INTERLEAVE_SCALE_ARGUMENT`).
+const GEMMA4_INTERLEAVE_SCALE_ARGUMENT: usize = 28;
 /// The soft-cap's argument block: the row, the count and the cap's bits.
 const SOFT_CAP_KERNARG_BYTES: u16 = 16;
 /// The tiled attention's arguments: its seat records, the spread region ([`GEMMA4_SPREAD_REGION_BYTES`]) and its
@@ -1732,6 +1736,7 @@ pub(crate) struct InterleaveArguments {
     steps: u32,
     step_bytes: u32,
     mode: u32,
+    scale: u32,
 }
 
 impl InterleaveArguments {
@@ -1781,6 +1786,7 @@ impl InterleaveArguments {
             steps: size(steps)?,
             step_bytes: size(step_bytes)?,
             mode: u32::from(interleaved),
+            scale: 0,
         })
     }
 
@@ -1818,7 +1824,32 @@ impl InterleaveArguments {
             steps: size(steps)?,
             step_bytes: GEMMA4_MEASURE_STEP_BYTES as u32,
             mode: GEMMA4_INTERLEAVE_MEASURE,
+            scale: 0,
         })
+    }
+
+    /// **The narrowing of `rows` rows of `steps` `BF16` steps at `plane` to their half copy, in place** (the half copy
+    /// of 2026-12-16): each value `w` written as `w · 2^k` narrowed toward zero, `scale` the bits of `2^k`, in the `F16`
+    /// product's row-major step order, the half value the `BF16` product forms in its tile at the same scale.
+    ///
+    /// # Errors
+    /// No row or step, a scale that is not a power of two the product takes (`2^0` to `2^16`), or a run past the
+    /// program's offsets.
+    pub(crate) fn narrow(
+        plane: u64,
+        rows: u64,
+        steps: u64,
+        scale: u32,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if !(0x3f80_0000..=0x4780_0000).contains(&scale) || scale & 0x007f_ffff != 0 {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 narrowing at a scale that is not 2^0 to 2^16",
+            ));
+        }
+        let mut narrow = Self::measure(plane, plane, rows, steps)?;
+        narrow.mode = GEMMA4_INTERLEAVE_NARROW;
+        narrow.scale = scale;
+        Ok(narrow)
     }
 
     /// The dwords a measure stores: one a lane of every row's workgroup.
@@ -1833,6 +1864,7 @@ impl InterleaveArguments {
         put_u32(&mut block, 0x10, self.steps);
         put_u32(&mut block, 0x14, self.mode);
         put_u32(&mut block, 0x18, self.step_bytes);
+        put_u32(&mut block, GEMMA4_INTERLEAVE_SCALE_ARGUMENT, self.scale);
         block
     }
 

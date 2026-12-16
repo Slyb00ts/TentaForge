@@ -123,8 +123,9 @@ impl NvidiaStreamEngine {
     /// # Errors
     /// A driver refusal.
     pub(super) fn run_put(&mut self, rows: &[StepRow], shape: &PassShape, head: bool) -> R<()> {
-        // a decode pass is the one shape with an indexer reach of its own (`PassShape::decode`)
-        if shape.index_reach.is_some() && head {
+        // a decode pass is the one shape with an indexer reach of its own (`PassShape::decode`); a span's stage before the
+        // last replays its own graph too (its layers, no head: `launches` keeps the head to the last stage)
+        if shape.index_reach.is_some() && (head || !self.shape.last_stage()) {
             self.launch_decode(shape)?;
         } else {
             self.launches(shape, head)?;
@@ -482,7 +483,9 @@ impl NvidiaStreamEngine {
         let mut stream = Vec::with_capacity(rows.len() * hidden * branches * 4);
         let mut row_values = vec![0_f32; hidden];
         let mut row_bytes = Vec::with_capacity(hidden * 4);
-        for row in rows.iter().filter(|_| !self.behind_rows.get()) {
+        // a span's later stage reads its stream from the stage before (`stream::span`)
+        let embeds = !self.behind_rows.get() && self.shape.first_stage();
+        for row in rows.iter().filter(|_| embeds) {
             self.embedding_row(row.token, &mut row_values)?;
             row_bytes.clear();
             row_bytes.extend(row_values.iter().flat_map(|v| v.to_le_bytes()));
@@ -492,7 +495,9 @@ impl NvidiaStreamEngine {
         }
         let b = &self.buffers;
         if !self.behind_rows.get() {
-            self.put(&b.stream, &stream)?;
+            if embeds {
+                self.put(&b.stream, &stream)?;
+            }
             self.put(&b.table_rows, table_bytes)?;
             self.put(&b.ids, &le_words(rows.iter().map(|r| r.token)))?;
         }
@@ -543,7 +548,8 @@ impl NvidiaStreamEngine {
     /// in turn. Only the write before the n-gram layer (whose gate reads the stream) runs on its own.
     pub(super) fn launches(&self, s: &PassShape, head: bool) -> R<()> {
         let written = self.launch_layers(s, 0..self.layers.len())?;
-        self.launch_end(s, head, written)
+        // a span's stage before the last ends at its last layer's write: its stream is the next stage's input
+        self.launch_end(s, head && self.shape.last_stage(), written)
     }
 
     /// **The launches of `layers`** (each layer's n-gram layer, where it is the table's, its reads, its mixer and its
@@ -568,7 +574,8 @@ impl NvidiaStreamEngine {
                 });
         for index in layers {
             let layer = &self.layers[index];
-            if index == self.shape.table_layer {
+            // (`index` counts this engine's layers: a span's stage begins at the model's `stage_start`)
+            if index + self.shape.stage_start == self.shape.table_layer {
                 if let Some(y) = written.take() {
                     self.write(y, s.m)?;
                 }
@@ -630,6 +637,9 @@ impl NvidiaStreamEngine {
     /// # Errors
     /// [`NO_SIDE_ROWS`], naming the row.
     pub(crate) fn side_rows_of(&self, rows: &[StepRow]) -> R<Vec<u8>> {
+        if !self.shape.holds_table() {
+            return Ok(Vec::new());
+        }
         let staged = self
             .side_rows
             .lock()
@@ -1135,7 +1145,10 @@ impl NvidiaStreamEngine {
     /// the convolution over each seat's history added to the stream.
     fn ngram(&self, s: &PassShape) -> R<()> {
         let b = &self.buffers;
-        let g = &self.ngram;
+        let g = self
+            .ngram
+            .as_ref()
+            .ok_or("the n-gram layer is another stage's")?;
         // a verify pass's normed rows are its saved set's (the history a commit replays from)
         let normed_out = self.saved(s).map_or(&b.normed, |set| &set.normed);
         let (hidden, branches) = (self.shape.engine.hidden, self.shape.branches);
@@ -2289,7 +2302,10 @@ impl NvidiaStreamEngine {
     fn head(&self, s: &PassShape, written: Option<Planes<'_>>) -> R<()> {
         let b = &self.buffers;
         let hidden = self.shape.engine.hidden;
-        self.read(&self.final_mix, s.m, false, written)?;
+        let (Some(final_mix), Some(head)) = (&self.final_mix, &self.head) else {
+            return Err(EngineError("the head is the span's last stage's".into()));
+        };
+        self.read(final_mix, s.m, false, written)?;
         let last = if s.per > 1 {
             let n = s.seats * hidden;
             self.kernels.gather_last.launch(
@@ -2317,7 +2333,7 @@ impl NvidiaStreamEngine {
             s.seats,
         )?;
         self.q8(
-            &self.head.whole(),
+            &head.whole(),
             [Arg::Ptr(&b.last_codes), Arg::Ptr(&b.last_scale)],
             Arg::Ptr(&b.logits),
             s.seats,

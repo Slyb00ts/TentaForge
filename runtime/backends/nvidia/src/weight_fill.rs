@@ -1301,16 +1301,33 @@ impl Destination {
                 | WeightForm::Q6kTiles { .. }
                 | WeightForm::Q4_0Rows { .. }
                 | WeightForm::Q8CopyTiles { .. }
+                | WeightForm::Q8HalfTiles { .. }
                 | WeightForm::EncoderKquant { .. },
             ) => {
                 let row = self.transform.row_bytes().unwrap_or(1) as usize;
-                if row == 0 || !bytes.len().is_multiple_of(row) || !k.is_multiple_of(256) {
+                // a `Q8_0` row is whole 32-column blocks, a K-quant row whole 256-column steps
+                let step = if matches!(form, WeightForm::Q8HalfTiles { .. }) {
+                    32
+                } else {
+                    256
+                };
+                if row == 0 || !bytes.len().is_multiple_of(row) || !k.is_multiple_of(step) {
                     return Err(EngineError(format!(
-                        "{name} is not whole rows of whole 256-column steps"
+                        "{name} is not whole rows of whole {step}-column steps"
                     )));
                 }
-                let (data, scale, bias) =
-                    form.of_rows(Cow::Borrowed(bytes.as_slice()), bytes.len() / row)?;
+                // a `Q8_0` tile form's rows padded with zero rows to whole tiles of 16 (the gated residual's 260-row
+                // `down_inject`), as the placing's last run is
+                let count = bytes.len() / row;
+                let rows: Cow<'_, [u8]> = if step == 32 && !count.is_multiple_of(16) {
+                    let mut padded = bytes.clone();
+                    padded.resize(count.next_multiple_of(16) * row, 0);
+                    Cow::Owned(padded)
+                } else {
+                    Cow::Borrowed(bytes.as_slice())
+                };
+                let count = rows.len() / row;
+                let (data, scale, bias) = form.of_rows(rows, count)?;
                 (data, scale.map(Cow::Owned), bias.map(Cow::Owned))
             }
             (Pulled::F16 { bytes, .. }, WeightForm::Copy) => {

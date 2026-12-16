@@ -3552,6 +3552,103 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
     }
 }
 
+/// **The narrowing writes each `BF16` value as the half value the `BF16` product forms from it, and the measure reads a
+/// plane's largest magnitude** (the half copy of 2026-12-16): 64 rows of 15 resident `BF16` steps (the 12B's hidden
+/// width), values of every class the release could hold (single-precision denormals, values under half precision's
+/// normal range at the scale, normal values to about 200, both signs), measured and then narrowed in place at `2^8`
+/// (`GEMMA4_BF16_WIDEN`) and at a lowered `2^7` (a narrowed plane is never at `2^16`: its layers take `2^8` or less):
+/// every half bit for bit [`bf16_narrowed_half`] in the `F16` product's row-major
+/// step order, and the measure's largest `|bits|` the host's.
+///
+/// **Mutation caught:** the narrowing in the program's own float mode (single-precision denormals kept), a pair's words
+/// swapped, or a step's quad stored at its resident place.
+#[test]
+#[ignore = "opens /dev/kfd on card 0; a GPU process"]
+fn the_narrowing_writes_each_bf16_value_as_the_bf16_products_half_value() {
+    use super::gemma4::{GEMMA4_BF16_WIDEN, bf16_narrowed_half};
+    use tenta_execution_artifact::{BF16_STEP_BYTES, bf16_resident_offset};
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let (rows, steps) = (64_usize, 15_usize);
+    let value = |index: usize| -> u16 {
+        let random = (index as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(17);
+        let mantissa = (random & 0x7f) as u16;
+        let sign = ((random >> 7) & 1) as u16 * 0x8000;
+        // the class: a single-precision denormal, a value under 2^-22 (a half denormal at 2^8), or a normal one
+        // from 2^-12 to 2^7
+        let exponent = match (random >> 8) % 8 {
+            0 => 0,
+            1 => 100 + ((random >> 12) % 4) as u16,
+            _ => 115 + ((random >> 12) % 19) as u16,
+        };
+        sign | (exponent << 7) | mantissa
+    };
+    let count = rows * steps * 256;
+    let values: Vec<u16> = (0..count).map(value).collect();
+    let mut bytes = vec![0_u8; rows * steps * BF16_STEP_BYTES];
+    for unit in 0..rows * steps {
+        for element in 0..256 {
+            let at = unit * BF16_STEP_BYTES + bf16_resident_offset(element);
+            bytes[at..at + 2].copy_from_slice(&values[unit * 256 + element].to_le_bytes());
+        }
+    }
+    let largest = values
+        .iter()
+        .map(|bits| bits & 0x7fff)
+        .max()
+        .expect("values");
+    for scale in [GEMMA4_BF16_WIDEN, 0x4300_0000] {
+        let plane = buffer(&context, &bytes);
+        let words = MemoryBuffer::allocate(&context, (rows * 64 * 4) as u64, MemoryKind::HostData)
+            .expect("the words");
+        let measure =
+            InterleaveArguments::measure(words.va(), plane.va(), rows as u64, steps as u64)
+                .expect("the arguments");
+        run(
+            &mut runner,
+            Gemma4Kernel::Interleave,
+            measure.workgroups(),
+            &measure.kernarg(),
+        );
+        let mut read = vec![0_u8; measure.measured_words() * 4];
+        words.read(0, &mut read).expect("read");
+        let measured = read
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .map(|word| ((word & 0xffff) as u16).max((word >> 16) as u16))
+            .max()
+            .expect("words");
+        assert_eq!(measured, largest, "the measure");
+        let narrow = InterleaveArguments::narrow(plane.va(), rows as u64, steps as u64, scale)
+            .expect("the arguments");
+        run(
+            &mut runner,
+            Gemma4Kernel::Interleave,
+            narrow.workgroups(),
+            &narrow.kernarg(),
+        );
+        let mut got = vec![0_u8; bytes.len()];
+        plane.read(0, &mut got).expect("read");
+        let factor = f32::from_bits(scale);
+        let mut differing = 0_usize;
+        for (index, bits) in values.iter().enumerate() {
+            let at = 2 * index;
+            let half = u16::from_le_bytes([got[at], got[at + 1]]);
+            if half != bf16_narrowed_half(*bits, factor) {
+                differing += 1;
+            }
+        }
+        println!(
+            "gemma4_narrowing scale={factor} values={count} largest_bits={largest:#06x} differing={differing}"
+        );
+        assert_eq!(differing, 0, "at {factor}");
+    }
+}
+
 /// **The interleave moves every byte of a plane to the place `resident::interleaved` names, and copies as it lies in its
 /// other mode**: `Q4_0` planes of 144-byte steps (96 rows of 21 steps, the 31B's hidden width, and 64 rows of 84, its
 /// down product's) on the quads' road, and `Q6_K` planes of 210-byte steps (96 rows of 21, 64 of 15, the 12B's hidden

@@ -97,8 +97,10 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.refusal_reason = true;
     // A model run as a tensor group of 2 or 4 cards of this process (`plugin::span`, `plugin::composition`): the
     // span word, each rank's placement and ledger, the measured links and the composition. Group 23's layer span
-    // is refused; group 27 (members across processes) stays absent.
+    // answers the qwen4-exp stream alone; group 27 (members across processes) stays absent.
     capabilities.device_span = true;
+    // ABI 56: a span's working set priced stage by stage (`plan_stage_working_set`, the qwen4-exp stream)
+    capabilities.stage_working_set = true;
     capabilities.tensor_span = true;
     capabilities.tensor_composition = true;
     capabilities.prefix_transfer = true;

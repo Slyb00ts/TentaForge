@@ -5242,6 +5242,16 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_MEASURE_STEP_BYTES",
         },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_NARROW),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_NARROW",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_SCALE_ARGUMENT),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_SCALE_ARGUMENT",
+        },
         // The stream read's fold in the one-row `Q8_0` and BF16 products (`gemm_q8::stream_fold`): where it reads its
         // word and which operation each code names.
         HostConstant {

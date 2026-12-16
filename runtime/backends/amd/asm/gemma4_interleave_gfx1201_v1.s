@@ -9,6 +9,8 @@
         s_load_dwordx4 s[4:7], s[0:1], 0x0
         s_load_dwordx2 s[8:9], s[0:1], 0x10
         s_load_dword s16, s[0:1], 0x18
+        // s18 the narrowing's scale
+        s_load_dword s18, s[0:1], 0x1c
         s_wait_kmcnt 0x0
         // s10 the row; s11 its first step in the source; s12 its first step in the destination, s14 the steps
         // between two of its steps there
@@ -40,6 +42,8 @@
         v_mul_u32_u24 v3, s16, v3
         s_cmp_eq_u32 s9, 2
         s_cbranch_scc1 .Li_measure
+        s_cmp_eq_u32 s9, 3
+        s_cbranch_scc1 .Li_narrow
         s_cmp_eq_u32 s16, 144
         s_cbranch_scc0 .Li_halfwords
         global_load_dwordx4 v[4:7], v2, s[6:7] offset:0
@@ -394,6 +398,747 @@
         v_pk_max_u16 v132, v132, v130
         v_and_b32 v131, 0x7fff7fff, v131
         v_pk_max_u16 v132, v132, v131
+        s_branch .Li_next
+        // a BF16 step narrowed in place: single-precision denormals flushed, as the BF16 product's float mode
+.Li_narrow:
+        s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 0
+        global_load_dwordx4 v[4:7], v2, s[6:7] offset:0
+        global_load_dwordx4 v[8:11], v2, s[6:7] offset:16
+        global_load_dwordx4 v[12:15], v2, s[6:7] offset:32
+        global_load_dwordx4 v[16:19], v2, s[6:7] offset:48
+        global_load_dwordx4 v[20:23], v2, s[6:7] offset:64
+        global_load_dwordx4 v[24:27], v2, s[6:7] offset:80
+        global_load_dwordx4 v[28:31], v2, s[6:7] offset:96
+        global_load_dwordx4 v[32:35], v2, s[6:7] offset:112
+        global_load_dwordx4 v[36:39], v2, s[6:7] offset:128
+        global_load_dwordx4 v[40:43], v2, s[6:7] offset:144
+        global_load_dwordx4 v[44:47], v2, s[6:7] offset:160
+        global_load_dwordx4 v[48:51], v2, s[6:7] offset:176
+        global_load_dwordx4 v[52:55], v2, s[6:7] offset:192
+        global_load_dwordx4 v[56:59], v2, s[6:7] offset:208
+        global_load_dwordx4 v[60:63], v2, s[6:7] offset:224
+        global_load_dwordx4 v[64:67], v2, s[6:7] offset:240
+        global_load_dwordx4 v[68:71], v2, s[6:7] offset:256
+        global_load_dwordx4 v[72:75], v2, s[6:7] offset:272
+        global_load_dwordx4 v[76:79], v2, s[6:7] offset:288
+        global_load_dwordx4 v[80:83], v2, s[6:7] offset:304
+        global_load_dwordx4 v[84:87], v2, s[6:7] offset:320
+        global_load_dwordx4 v[88:91], v2, s[6:7] offset:336
+        global_load_dwordx4 v[92:95], v2, s[6:7] offset:352
+        global_load_dwordx4 v[96:99], v2, s[6:7] offset:368
+        global_load_dwordx4 v[100:103], v2, s[6:7] offset:384
+        global_load_dwordx4 v[104:107], v2, s[6:7] offset:400
+        global_load_dwordx4 v[108:111], v2, s[6:7] offset:416
+        global_load_dwordx4 v[112:115], v2, s[6:7] offset:432
+        global_load_dwordx4 v[116:119], v2, s[6:7] offset:448
+        global_load_dwordx4 v[120:123], v2, s[6:7] offset:464
+        global_load_dwordx4 v[124:127], v2, s[6:7] offset:480
+        global_load_dwordx4 v[128:131], v2, s[6:7] offset:496
+        s_wait_loadcnt 0x0
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v4
+        v_lshlrev_b32 v135, 16, v5
+        v_and_b32 v136, 0xffff0000, v4
+        v_and_b32 v137, 0xffff0000, v5
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v4, v134, v135
+        v_cvt_pk_rtz_f16_f32 v5, v136, v137
+        v_lshlrev_b32 v134, 16, v6
+        v_lshlrev_b32 v135, 16, v7
+        v_and_b32 v136, 0xffff0000, v6
+        v_and_b32 v137, 0xffff0000, v7
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v6, v134, v135
+        v_cvt_pk_rtz_f16_f32 v7, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v8
+        v_lshlrev_b32 v135, 16, v9
+        v_and_b32 v136, 0xffff0000, v8
+        v_and_b32 v137, 0xffff0000, v9
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v8, v134, v135
+        v_cvt_pk_rtz_f16_f32 v9, v136, v137
+        v_lshlrev_b32 v134, 16, v10
+        v_lshlrev_b32 v135, 16, v11
+        v_and_b32 v136, 0xffff0000, v10
+        v_and_b32 v137, 0xffff0000, v11
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v10, v134, v135
+        v_cvt_pk_rtz_f16_f32 v11, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v12
+        v_lshlrev_b32 v135, 16, v13
+        v_and_b32 v136, 0xffff0000, v12
+        v_and_b32 v137, 0xffff0000, v13
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v12, v134, v135
+        v_cvt_pk_rtz_f16_f32 v13, v136, v137
+        v_lshlrev_b32 v134, 16, v14
+        v_lshlrev_b32 v135, 16, v15
+        v_and_b32 v136, 0xffff0000, v14
+        v_and_b32 v137, 0xffff0000, v15
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v14, v134, v135
+        v_cvt_pk_rtz_f16_f32 v15, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v16
+        v_lshlrev_b32 v135, 16, v17
+        v_and_b32 v136, 0xffff0000, v16
+        v_and_b32 v137, 0xffff0000, v17
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v16, v134, v135
+        v_cvt_pk_rtz_f16_f32 v17, v136, v137
+        v_lshlrev_b32 v134, 16, v18
+        v_lshlrev_b32 v135, 16, v19
+        v_and_b32 v136, 0xffff0000, v18
+        v_and_b32 v137, 0xffff0000, v19
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v18, v134, v135
+        v_cvt_pk_rtz_f16_f32 v19, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v20
+        v_lshlrev_b32 v135, 16, v21
+        v_and_b32 v136, 0xffff0000, v20
+        v_and_b32 v137, 0xffff0000, v21
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v20, v134, v135
+        v_cvt_pk_rtz_f16_f32 v21, v136, v137
+        v_lshlrev_b32 v134, 16, v22
+        v_lshlrev_b32 v135, 16, v23
+        v_and_b32 v136, 0xffff0000, v22
+        v_and_b32 v137, 0xffff0000, v23
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v22, v134, v135
+        v_cvt_pk_rtz_f16_f32 v23, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v24
+        v_lshlrev_b32 v135, 16, v25
+        v_and_b32 v136, 0xffff0000, v24
+        v_and_b32 v137, 0xffff0000, v25
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v24, v134, v135
+        v_cvt_pk_rtz_f16_f32 v25, v136, v137
+        v_lshlrev_b32 v134, 16, v26
+        v_lshlrev_b32 v135, 16, v27
+        v_and_b32 v136, 0xffff0000, v26
+        v_and_b32 v137, 0xffff0000, v27
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v26, v134, v135
+        v_cvt_pk_rtz_f16_f32 v27, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v28
+        v_lshlrev_b32 v135, 16, v29
+        v_and_b32 v136, 0xffff0000, v28
+        v_and_b32 v137, 0xffff0000, v29
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v28, v134, v135
+        v_cvt_pk_rtz_f16_f32 v29, v136, v137
+        v_lshlrev_b32 v134, 16, v30
+        v_lshlrev_b32 v135, 16, v31
+        v_and_b32 v136, 0xffff0000, v30
+        v_and_b32 v137, 0xffff0000, v31
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v30, v134, v135
+        v_cvt_pk_rtz_f16_f32 v31, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v32
+        v_lshlrev_b32 v135, 16, v33
+        v_and_b32 v136, 0xffff0000, v32
+        v_and_b32 v137, 0xffff0000, v33
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v32, v134, v135
+        v_cvt_pk_rtz_f16_f32 v33, v136, v137
+        v_lshlrev_b32 v134, 16, v34
+        v_lshlrev_b32 v135, 16, v35
+        v_and_b32 v136, 0xffff0000, v34
+        v_and_b32 v137, 0xffff0000, v35
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v34, v134, v135
+        v_cvt_pk_rtz_f16_f32 v35, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v36
+        v_lshlrev_b32 v135, 16, v37
+        v_and_b32 v136, 0xffff0000, v36
+        v_and_b32 v137, 0xffff0000, v37
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v36, v134, v135
+        v_cvt_pk_rtz_f16_f32 v37, v136, v137
+        v_lshlrev_b32 v134, 16, v38
+        v_lshlrev_b32 v135, 16, v39
+        v_and_b32 v136, 0xffff0000, v38
+        v_and_b32 v137, 0xffff0000, v39
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v38, v134, v135
+        v_cvt_pk_rtz_f16_f32 v39, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v40
+        v_lshlrev_b32 v135, 16, v41
+        v_and_b32 v136, 0xffff0000, v40
+        v_and_b32 v137, 0xffff0000, v41
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v40, v134, v135
+        v_cvt_pk_rtz_f16_f32 v41, v136, v137
+        v_lshlrev_b32 v134, 16, v42
+        v_lshlrev_b32 v135, 16, v43
+        v_and_b32 v136, 0xffff0000, v42
+        v_and_b32 v137, 0xffff0000, v43
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v42, v134, v135
+        v_cvt_pk_rtz_f16_f32 v43, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v44
+        v_lshlrev_b32 v135, 16, v45
+        v_and_b32 v136, 0xffff0000, v44
+        v_and_b32 v137, 0xffff0000, v45
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v44, v134, v135
+        v_cvt_pk_rtz_f16_f32 v45, v136, v137
+        v_lshlrev_b32 v134, 16, v46
+        v_lshlrev_b32 v135, 16, v47
+        v_and_b32 v136, 0xffff0000, v46
+        v_and_b32 v137, 0xffff0000, v47
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v46, v134, v135
+        v_cvt_pk_rtz_f16_f32 v47, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v48
+        v_lshlrev_b32 v135, 16, v49
+        v_and_b32 v136, 0xffff0000, v48
+        v_and_b32 v137, 0xffff0000, v49
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v48, v134, v135
+        v_cvt_pk_rtz_f16_f32 v49, v136, v137
+        v_lshlrev_b32 v134, 16, v50
+        v_lshlrev_b32 v135, 16, v51
+        v_and_b32 v136, 0xffff0000, v50
+        v_and_b32 v137, 0xffff0000, v51
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v50, v134, v135
+        v_cvt_pk_rtz_f16_f32 v51, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v52
+        v_lshlrev_b32 v135, 16, v53
+        v_and_b32 v136, 0xffff0000, v52
+        v_and_b32 v137, 0xffff0000, v53
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v52, v134, v135
+        v_cvt_pk_rtz_f16_f32 v53, v136, v137
+        v_lshlrev_b32 v134, 16, v54
+        v_lshlrev_b32 v135, 16, v55
+        v_and_b32 v136, 0xffff0000, v54
+        v_and_b32 v137, 0xffff0000, v55
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v54, v134, v135
+        v_cvt_pk_rtz_f16_f32 v55, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v56
+        v_lshlrev_b32 v135, 16, v57
+        v_and_b32 v136, 0xffff0000, v56
+        v_and_b32 v137, 0xffff0000, v57
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v56, v134, v135
+        v_cvt_pk_rtz_f16_f32 v57, v136, v137
+        v_lshlrev_b32 v134, 16, v58
+        v_lshlrev_b32 v135, 16, v59
+        v_and_b32 v136, 0xffff0000, v58
+        v_and_b32 v137, 0xffff0000, v59
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v58, v134, v135
+        v_cvt_pk_rtz_f16_f32 v59, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v60
+        v_lshlrev_b32 v135, 16, v61
+        v_and_b32 v136, 0xffff0000, v60
+        v_and_b32 v137, 0xffff0000, v61
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v60, v134, v135
+        v_cvt_pk_rtz_f16_f32 v61, v136, v137
+        v_lshlrev_b32 v134, 16, v62
+        v_lshlrev_b32 v135, 16, v63
+        v_and_b32 v136, 0xffff0000, v62
+        v_and_b32 v137, 0xffff0000, v63
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v62, v134, v135
+        v_cvt_pk_rtz_f16_f32 v63, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v64
+        v_lshlrev_b32 v135, 16, v65
+        v_and_b32 v136, 0xffff0000, v64
+        v_and_b32 v137, 0xffff0000, v65
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v64, v134, v135
+        v_cvt_pk_rtz_f16_f32 v65, v136, v137
+        v_lshlrev_b32 v134, 16, v66
+        v_lshlrev_b32 v135, 16, v67
+        v_and_b32 v136, 0xffff0000, v66
+        v_and_b32 v137, 0xffff0000, v67
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v66, v134, v135
+        v_cvt_pk_rtz_f16_f32 v67, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v68
+        v_lshlrev_b32 v135, 16, v69
+        v_and_b32 v136, 0xffff0000, v68
+        v_and_b32 v137, 0xffff0000, v69
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v68, v134, v135
+        v_cvt_pk_rtz_f16_f32 v69, v136, v137
+        v_lshlrev_b32 v134, 16, v70
+        v_lshlrev_b32 v135, 16, v71
+        v_and_b32 v136, 0xffff0000, v70
+        v_and_b32 v137, 0xffff0000, v71
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v70, v134, v135
+        v_cvt_pk_rtz_f16_f32 v71, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v72
+        v_lshlrev_b32 v135, 16, v73
+        v_and_b32 v136, 0xffff0000, v72
+        v_and_b32 v137, 0xffff0000, v73
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v72, v134, v135
+        v_cvt_pk_rtz_f16_f32 v73, v136, v137
+        v_lshlrev_b32 v134, 16, v74
+        v_lshlrev_b32 v135, 16, v75
+        v_and_b32 v136, 0xffff0000, v74
+        v_and_b32 v137, 0xffff0000, v75
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v74, v134, v135
+        v_cvt_pk_rtz_f16_f32 v75, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v76
+        v_lshlrev_b32 v135, 16, v77
+        v_and_b32 v136, 0xffff0000, v76
+        v_and_b32 v137, 0xffff0000, v77
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v76, v134, v135
+        v_cvt_pk_rtz_f16_f32 v77, v136, v137
+        v_lshlrev_b32 v134, 16, v78
+        v_lshlrev_b32 v135, 16, v79
+        v_and_b32 v136, 0xffff0000, v78
+        v_and_b32 v137, 0xffff0000, v79
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v78, v134, v135
+        v_cvt_pk_rtz_f16_f32 v79, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v80
+        v_lshlrev_b32 v135, 16, v81
+        v_and_b32 v136, 0xffff0000, v80
+        v_and_b32 v137, 0xffff0000, v81
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v80, v134, v135
+        v_cvt_pk_rtz_f16_f32 v81, v136, v137
+        v_lshlrev_b32 v134, 16, v82
+        v_lshlrev_b32 v135, 16, v83
+        v_and_b32 v136, 0xffff0000, v82
+        v_and_b32 v137, 0xffff0000, v83
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v82, v134, v135
+        v_cvt_pk_rtz_f16_f32 v83, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v84
+        v_lshlrev_b32 v135, 16, v85
+        v_and_b32 v136, 0xffff0000, v84
+        v_and_b32 v137, 0xffff0000, v85
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v84, v134, v135
+        v_cvt_pk_rtz_f16_f32 v85, v136, v137
+        v_lshlrev_b32 v134, 16, v86
+        v_lshlrev_b32 v135, 16, v87
+        v_and_b32 v136, 0xffff0000, v86
+        v_and_b32 v137, 0xffff0000, v87
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v86, v134, v135
+        v_cvt_pk_rtz_f16_f32 v87, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v88
+        v_lshlrev_b32 v135, 16, v89
+        v_and_b32 v136, 0xffff0000, v88
+        v_and_b32 v137, 0xffff0000, v89
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v88, v134, v135
+        v_cvt_pk_rtz_f16_f32 v89, v136, v137
+        v_lshlrev_b32 v134, 16, v90
+        v_lshlrev_b32 v135, 16, v91
+        v_and_b32 v136, 0xffff0000, v90
+        v_and_b32 v137, 0xffff0000, v91
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v90, v134, v135
+        v_cvt_pk_rtz_f16_f32 v91, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v92
+        v_lshlrev_b32 v135, 16, v93
+        v_and_b32 v136, 0xffff0000, v92
+        v_and_b32 v137, 0xffff0000, v93
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v92, v134, v135
+        v_cvt_pk_rtz_f16_f32 v93, v136, v137
+        v_lshlrev_b32 v134, 16, v94
+        v_lshlrev_b32 v135, 16, v95
+        v_and_b32 v136, 0xffff0000, v94
+        v_and_b32 v137, 0xffff0000, v95
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v94, v134, v135
+        v_cvt_pk_rtz_f16_f32 v95, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v96
+        v_lshlrev_b32 v135, 16, v97
+        v_and_b32 v136, 0xffff0000, v96
+        v_and_b32 v137, 0xffff0000, v97
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v96, v134, v135
+        v_cvt_pk_rtz_f16_f32 v97, v136, v137
+        v_lshlrev_b32 v134, 16, v98
+        v_lshlrev_b32 v135, 16, v99
+        v_and_b32 v136, 0xffff0000, v98
+        v_and_b32 v137, 0xffff0000, v99
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v98, v134, v135
+        v_cvt_pk_rtz_f16_f32 v99, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v100
+        v_lshlrev_b32 v135, 16, v101
+        v_and_b32 v136, 0xffff0000, v100
+        v_and_b32 v137, 0xffff0000, v101
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v100, v134, v135
+        v_cvt_pk_rtz_f16_f32 v101, v136, v137
+        v_lshlrev_b32 v134, 16, v102
+        v_lshlrev_b32 v135, 16, v103
+        v_and_b32 v136, 0xffff0000, v102
+        v_and_b32 v137, 0xffff0000, v103
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v102, v134, v135
+        v_cvt_pk_rtz_f16_f32 v103, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v104
+        v_lshlrev_b32 v135, 16, v105
+        v_and_b32 v136, 0xffff0000, v104
+        v_and_b32 v137, 0xffff0000, v105
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v104, v134, v135
+        v_cvt_pk_rtz_f16_f32 v105, v136, v137
+        v_lshlrev_b32 v134, 16, v106
+        v_lshlrev_b32 v135, 16, v107
+        v_and_b32 v136, 0xffff0000, v106
+        v_and_b32 v137, 0xffff0000, v107
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v106, v134, v135
+        v_cvt_pk_rtz_f16_f32 v107, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v108
+        v_lshlrev_b32 v135, 16, v109
+        v_and_b32 v136, 0xffff0000, v108
+        v_and_b32 v137, 0xffff0000, v109
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v108, v134, v135
+        v_cvt_pk_rtz_f16_f32 v109, v136, v137
+        v_lshlrev_b32 v134, 16, v110
+        v_lshlrev_b32 v135, 16, v111
+        v_and_b32 v136, 0xffff0000, v110
+        v_and_b32 v137, 0xffff0000, v111
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v110, v134, v135
+        v_cvt_pk_rtz_f16_f32 v111, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v112
+        v_lshlrev_b32 v135, 16, v113
+        v_and_b32 v136, 0xffff0000, v112
+        v_and_b32 v137, 0xffff0000, v113
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v112, v134, v135
+        v_cvt_pk_rtz_f16_f32 v113, v136, v137
+        v_lshlrev_b32 v134, 16, v114
+        v_lshlrev_b32 v135, 16, v115
+        v_and_b32 v136, 0xffff0000, v114
+        v_and_b32 v137, 0xffff0000, v115
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v114, v134, v135
+        v_cvt_pk_rtz_f16_f32 v115, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v116
+        v_lshlrev_b32 v135, 16, v117
+        v_and_b32 v136, 0xffff0000, v116
+        v_and_b32 v137, 0xffff0000, v117
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v116, v134, v135
+        v_cvt_pk_rtz_f16_f32 v117, v136, v137
+        v_lshlrev_b32 v134, 16, v118
+        v_lshlrev_b32 v135, 16, v119
+        v_and_b32 v136, 0xffff0000, v118
+        v_and_b32 v137, 0xffff0000, v119
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v118, v134, v135
+        v_cvt_pk_rtz_f16_f32 v119, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v120
+        v_lshlrev_b32 v135, 16, v121
+        v_and_b32 v136, 0xffff0000, v120
+        v_and_b32 v137, 0xffff0000, v121
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v120, v134, v135
+        v_cvt_pk_rtz_f16_f32 v121, v136, v137
+        v_lshlrev_b32 v134, 16, v122
+        v_lshlrev_b32 v135, 16, v123
+        v_and_b32 v136, 0xffff0000, v122
+        v_and_b32 v137, 0xffff0000, v123
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v122, v134, v135
+        v_cvt_pk_rtz_f16_f32 v123, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v124
+        v_lshlrev_b32 v135, 16, v125
+        v_and_b32 v136, 0xffff0000, v124
+        v_and_b32 v137, 0xffff0000, v125
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v124, v134, v135
+        v_cvt_pk_rtz_f16_f32 v125, v136, v137
+        v_lshlrev_b32 v134, 16, v126
+        v_lshlrev_b32 v135, 16, v127
+        v_and_b32 v136, 0xffff0000, v126
+        v_and_b32 v137, 0xffff0000, v127
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v126, v134, v135
+        v_cvt_pk_rtz_f16_f32 v127, v136, v137
+        // words (0, 2) (1, 3) (4, 6) (5, 7) become (0, 1) (2, 3) (4, 5) (6, 7)
+        v_lshlrev_b32 v134, 16, v128
+        v_lshlrev_b32 v135, 16, v129
+        v_and_b32 v136, 0xffff0000, v128
+        v_and_b32 v137, 0xffff0000, v129
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v128, v134, v135
+        v_cvt_pk_rtz_f16_f32 v129, v136, v137
+        v_lshlrev_b32 v134, 16, v130
+        v_lshlrev_b32 v135, 16, v131
+        v_and_b32 v136, 0xffff0000, v130
+        v_and_b32 v137, 0xffff0000, v131
+        v_mul_f32 v134, s18, v134
+        v_mul_f32 v135, s18, v135
+        v_mul_f32 v136, s18, v136
+        v_mul_f32 v137, s18, v137
+        v_cvt_pk_rtz_f16_f32 v130, v134, v135
+        v_cvt_pk_rtz_f16_f32 v131, v136, v137
+        global_store_dwordx4 v3, v[4:7], s[4:5] offset:0
+        global_store_dwordx4 v3, v[8:11], s[4:5] offset:32
+        global_store_dwordx4 v3, v[12:15], s[4:5] offset:64
+        global_store_dwordx4 v3, v[16:19], s[4:5] offset:96
+        global_store_dwordx4 v3, v[20:23], s[4:5] offset:128
+        global_store_dwordx4 v3, v[24:27], s[4:5] offset:160
+        global_store_dwordx4 v3, v[28:31], s[4:5] offset:192
+        global_store_dwordx4 v3, v[32:35], s[4:5] offset:224
+        global_store_dwordx4 v3, v[36:39], s[4:5] offset:256
+        global_store_dwordx4 v3, v[40:43], s[4:5] offset:288
+        global_store_dwordx4 v3, v[44:47], s[4:5] offset:320
+        global_store_dwordx4 v3, v[48:51], s[4:5] offset:352
+        global_store_dwordx4 v3, v[52:55], s[4:5] offset:384
+        global_store_dwordx4 v3, v[56:59], s[4:5] offset:416
+        global_store_dwordx4 v3, v[60:63], s[4:5] offset:448
+        global_store_dwordx4 v3, v[64:67], s[4:5] offset:480
+        global_store_dwordx4 v3, v[68:71], s[4:5] offset:16
+        global_store_dwordx4 v3, v[72:75], s[4:5] offset:48
+        global_store_dwordx4 v3, v[76:79], s[4:5] offset:80
+        global_store_dwordx4 v3, v[80:83], s[4:5] offset:112
+        global_store_dwordx4 v3, v[84:87], s[4:5] offset:144
+        global_store_dwordx4 v3, v[88:91], s[4:5] offset:176
+        global_store_dwordx4 v3, v[92:95], s[4:5] offset:208
+        global_store_dwordx4 v3, v[96:99], s[4:5] offset:240
+        global_store_dwordx4 v3, v[100:103], s[4:5] offset:272
+        global_store_dwordx4 v3, v[104:107], s[4:5] offset:304
+        global_store_dwordx4 v3, v[108:111], s[4:5] offset:336
+        global_store_dwordx4 v3, v[112:115], s[4:5] offset:368
+        global_store_dwordx4 v3, v[116:119], s[4:5] offset:400
+        global_store_dwordx4 v3, v[120:123], s[4:5] offset:432
+        global_store_dwordx4 v3, v[124:127], s[4:5] offset:464
+        global_store_dwordx4 v3, v[128:131], s[4:5] offset:496
 .Li_next:
         s_mov_b32 exec_lo, s15
         v_add_nc_u32 v1, 64, v1

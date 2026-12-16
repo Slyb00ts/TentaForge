@@ -10619,6 +10619,25 @@ fn span_cards(
         held_weights = stages.iter().map(|(weights, _)| *weights).collect();
         stage_cached = stages.iter().map(|(_, cached)| *cached).collect();
     }
+    // **a span's pool within the table's reach** (ABI 74, as a tensor group's above): every stage numbers the one block
+    // count over its own few layers, so the count is cut at the blocks the model's reach addresses (four Qwen4 stages on
+    // NVIDIA fitted 145,550 blocks past a table of 131,072, refused at the load's begin)
+    let blocks = match first_reports
+        .as_ref()
+        .and_then(|reports| reports.models.first())
+        .map(|(block, _)| (block.most_pool_bytes, block.cache_layers))
+    {
+        Some((reach, cached)) if reach > 0 && !arguments.tensor_span && !ends.is_empty() => {
+            let within = reach / cached.saturating_mul(per_block).max(1);
+            if within < blocks {
+                println!(
+                    "tenta serve span p_cap=pool-reach reach={reach} blocks={within} blocks_were={blocks}"
+                );
+            }
+            blocks.min(within)
+        }
+        _ => blocks,
+    };
     Ok(SpanCards {
         ordinals,
         devices,
@@ -12564,7 +12583,7 @@ fn pool_fits_one_budget(arguments: &Arguments) -> io::Result<bool> {
 /// under one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups, non-AMD members across
 /// processes and backends without seat-lifecycle and one-budget-pool). Under one byte budget ([`one_budget_applies`]) the
 /// seats are ids, table bytes bounded by the passes' width and the operator's soft cap (and the CPU's workspace seats), and
-/// what a sequence holds is drawn from `P` (`tenta serve capacity=dynamic pool=one-budget id_bound=..`). On the three roads
+/// what a sequence holds is drawn from `P` (`tenta serve capacity=dynamic pool=one-budget id_bound=..`). On the four roads
 /// [`CountedException`] names the count is [`counted_slots`]'; any other road is refused by name before a report is read.
 ///
 /// The ceiling is internal: [`tenta_serving::slots::SLOT_CEILING`], or under a tensor group that compresses its exchange
@@ -12684,11 +12703,12 @@ fn server_seats(
 /// their span's plan or their load; several models beside `--span tensor` (off NVIDIA) or
 /// beside several cards off AMD ran on one card past the cards `--devices` named, and are refused here with the rest.
 const NO_SEAT_ROAD: &str = "tenta serve: this server is neither under one byte budget (one card, replicas, an AMD span \
-     by layers or tensor group, an AMD member) nor a counted exception (an NVIDIA tensor group, a member across processes \
-     not AMD's, a backend without seat-lifecycle and one-budget-pool): a span by layers is AMD's, a tensor group and a \
-     member need --span tensor and their cards, and several models run on one --devices card or as --span replicas";
+     by layers or tensor group, an AMD member) nor a counted exception (an NVIDIA tensor group or span by layers, a member \
+     across processes not AMD's, a backend without seat-lifecycle and one-budget-pool): a span by layers is AMD's and \
+     NVIDIA's, a tensor group and a member need --span tensor and their cards, and several models run on one --devices \
+     card or as --span replicas";
 
-/// **The three roads that still cut a workspace for a fixed seat count** (AMD's order of 2026-11-17: every road is under
+/// **The four roads that still cut a workspace for a fixed seat count** (AMD's order of 2026-11-17: every road is under
 /// one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups, non-AMD members across processes
 /// and backends without seat-lifecycle and one-budget-pool). Each goes with the change that puts it under one budget,
 /// and [`counted_slots`] with the last of them.
@@ -12697,6 +12717,9 @@ enum CountedException {
     /// `--span tensor` on NVIDIA: its backend refuses `POOL_ONE_BUDGET` beside a group by name (the 3090 session's
     /// "TP under one budget" removes it).
     NvidiaTensorGroup,
+    /// A span by layers on NVIDIA (`--devices` of several cards, no `--span`): its routed stream engine's stages are cut
+    /// outside the one budget, a fixed pool each (its backend refuses `POOL_ONE_BUDGET` beside a span by name).
+    NvidiaLayerSpan,
     /// `--member` on a backend other than AMD (AMD's members state their `P` and cut the least, 2026-11-16).
     MemberAcrossProcesses,
     /// A backend that does not declare both `seat-lifecycle` and `one-budget-pool` (ABI 41 and 50).
@@ -12704,7 +12727,7 @@ enum CountedException {
 }
 
 impl CountedException {
-    /// **The exception a server's road is**, or `None` where it is none of the three; `one_budget_backend` is whether the
+    /// **The exception a server's road is**, or `None` where it is none of the four; `one_budget_backend` is whether the
     /// backend declares both `seat-lifecycle` and `one-budget-pool`. Every road it names is one [`one_budget_applies`]
     /// refuses, so the fit is never reached beside one byte budget.
     fn of(arguments: &Arguments, one_budget_backend: bool) -> Option<Self> {
@@ -12717,6 +12740,13 @@ impl CountedException {
             && arguments.backend.is_nvidia()
         {
             Some(Self::NvidiaTensorGroup)
+        } else if !arguments.tensor_span
+            && arguments.devices.len() >= 2
+            && !arguments.replicas
+            && arguments.member.is_none()
+            && arguments.backend.is_nvidia()
+        {
+            Some(Self::NvidiaLayerSpan)
         } else {
             None
         }
@@ -12726,6 +12756,7 @@ impl CountedException {
     const fn word(self) -> &'static str {
         match self {
             Self::NvidiaTensorGroup => "nvidia-tensor-group",
+            Self::NvidiaLayerSpan => "nvidia-layer-span",
             Self::MemberAcrossProcesses => "member-across-processes",
             Self::BackendWithoutOneBudget => "backend-without-one-budget",
         }
@@ -12741,8 +12772,8 @@ impl CountedException {
 /// a count in an equal part of the card (or their own `@` budget) and the server cuts the least; a backend that hands seats
 /// out on demand clips it by the operator's soft cap, and one that provisions them at load refuses that cap by name.
 ///
-/// **Used by exactly three roads**, and deleted with the last of them: an NVIDIA tensor group, a member of a group across
-/// processes that is not AMD's, and a backend that does not declare both `seat-lifecycle` and `one-budget-pool`. Every line
+/// **Used by exactly four roads**, and deleted with the last of them: an NVIDIA tensor group, an NVIDIA span by layers, a
+/// member of a group across processes that is not AMD's, and a backend that does not declare both `seat-lifecycle` and `one-budget-pool`. Every line
 /// it prints names which (`tenta serve capacity=counted exception=<word> slots=N stopped=..`). The verify lanes are the
 /// plan's (`verify_lanes_request`): the slot-preserving lane search went with the count road.
 fn counted_slots(
@@ -35928,10 +35959,11 @@ fn one_budget_applies(",
         assert!(before_derivation.contains("if !on_demand && soft_cap.is_some() { return Err("));
     }
 
-    /// **The counted fit is reached by exactly three roads, and its start lines name the exception** (AMD's order of
+    /// **The counted fit is reached by exactly four roads, and its start lines name the exception** (AMD's order of
     /// 2026-11-17: every road is under one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups,
     /// non-AMD members across processes and backends without seat-lifecycle and one-budget-pool): one card, an AMD tensor
-    /// group and an AMD member are no exception; a member on another backend, an NVIDIA tensor group and any road of a
+    /// group and an AMD member are no exception; a member on another backend, an NVIDIA tensor group or span by layers and
+    /// any road of a
     /// backend without the two predicates are; `counted_slots` is called once, from `server_seats`, only once the one-budget
     /// rule has refused the server and an exception holds, and every capacity line it prints says
     /// `capacity=counted exception=<word>`.
@@ -35939,7 +35971,7 @@ fn one_budget_applies(",
     /// **Mutation caught:** an AMD member, an AMD tensor group or a one-card server counted; a member off AMD or an NVIDIA
     /// tensor group taken for one budget; the fit reached before the rule or without an exception; a line without its word.
     #[test]
-    fn the_counted_fit_is_reached_only_by_its_three_exceptions() {
+    fn the_counted_fit_is_reached_only_by_its_exceptions() {
         let parse = |line: &[&str]| parsed_arguments(words(line)).expect("the command line");
         let one =
             |backend: &str| parse(&["--backend", backend, "--model", "a=/srv/a.gguf", "serve"]);
@@ -35999,15 +36031,23 @@ fn one_budget_applies(",
                 Some(MemberAcrossProcesses)
             );
             assert_eq!(CountedException::of(&one("nvidia"), true), None);
+            let mut span = group("nvidia");
+            span.tensor_span = false;
+            assert_eq!(
+                CountedException::of(&span, true),
+                Some(CountedException::NvidiaLayerSpan)
+            );
         }
         assert_eq!(
             [
                 NvidiaTensorGroup.word(),
+                CountedException::NvidiaLayerSpan.word(),
                 MemberAcrossProcesses.word(),
                 BackendWithoutOneBudget.word()
             ],
             [
                 "nvidia-tensor-group",
+                "nvidia-layer-span",
                 "member-across-processes",
                 "backend-without-one-budget"
             ]

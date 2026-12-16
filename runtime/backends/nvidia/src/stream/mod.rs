@@ -40,6 +40,7 @@ pub(crate) mod dflash;
 mod graph;
 mod pool;
 mod serve;
+pub(crate) mod span;
 pub(crate) mod step;
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,10 @@ pub(crate) struct StreamEngineShape {
     /// The indexer's query heads and their width (its one key is as wide).
     pub(crate) index_heads: u32,
     pub(crate) index_width: u32,
+    /// **The layers this engine runs** (`stage_start..stage_end`): the whole model's on one card, a stage's range of a
+    /// span by layers (group 23). Every count below (the pages, the pool's arenas, the weights) is the range's.
+    pub(crate) stage_start: usize,
+    pub(crate) stage_end: usize,
 }
 
 impl StreamEngineShape {
@@ -228,6 +233,8 @@ impl StreamEngineShape {
             index_block: narrow(index_block)?,
             index_heads: narrow(index_heads)?,
             index_width: narrow(index_width)?,
+            stage_start: 0,
+            stage_end: engine.layers,
         };
         shape.admit()?;
         Ok(shape)
@@ -318,6 +325,56 @@ impl StreamEngineShape {
         self.index_blocks(max_blocks).div_ceil(32)
     }
 
+    /// **The shape of one stage of a span by layers**: the same model, running `layers` (a non-empty range inside it).
+    ///
+    /// # Errors
+    /// An empty range or one past the model's layers.
+    pub(crate) fn stage(self, layers: std::ops::Range<usize>) -> R<Self> {
+        if layers.is_empty() || layers.end > self.engine.layers {
+            return Err(EngineError(format!(
+                "a stage of layers {layers:?} of a model of {}",
+                self.engine.layers
+            )));
+        }
+        Ok(Self {
+            stage_start: layers.start,
+            stage_end: layers.end,
+            ..self
+        })
+    }
+
+    /// The layers this engine runs.
+    pub(crate) const fn stage_layers(&self) -> std::ops::Range<usize> {
+        self.stage_start..self.stage_end
+    }
+
+    /// Whether this engine runs the model's first layer (it embeds a pass's rows).
+    pub(crate) const fn first_stage(&self) -> bool {
+        self.stage_start == 0
+    }
+
+    /// Whether this engine runs the model's last layer (it holds the final mix and the head).
+    pub(crate) const fn last_stage(&self) -> bool {
+        self.stage_end == self.engine.layers
+    }
+
+    /// Whether this engine runs the n-gram layer (it holds the table's products and the seats' histories).
+    pub(crate) const fn holds_table(&self) -> bool {
+        self.stage_start <= self.table_layer && self.table_layer < self.stage_end
+    }
+
+    /// The QSA layers this engine runs.
+    pub(crate) fn stage_attention_layers(&self) -> usize {
+        self.stage_layers()
+            .filter(|layer| self.is_attention(*layer))
+            .count()
+    }
+
+    /// The GDN layers this engine runs.
+    pub(crate) fn stage_recurrent_layers(&self) -> usize {
+        self.stage_layers().len() - self.stage_attention_layers()
+    }
+
     /// Whether layer `layer` is a QSA layer (one in every `interval`, the last of each run).
     pub(crate) const fn is_attention(&self, layer: usize) -> bool {
         (layer + 1).is_multiple_of(self.engine.interval)
@@ -347,10 +404,13 @@ impl StreamEngineShape {
     /// Bytes of one seat's recurrent page: every GDN layer's state and convolution window, and the n-gram history.
     pub(crate) fn page_bytes(&self, format: recurrence::StateFormat) -> u64 {
         let e = &self.engine;
-        let recurrent = (e.layers - e.attention_layers()) as u64;
+        let recurrent = self.stage_recurrent_layers() as u64;
         recurrent * (crate::engine::state_page_bytes(e, format) as u64 + window_bytes(e))
-            + u64::from(self.history_rows()) * u64::from(self.stream_width()) * 4
-            + e.attention_layers() as u64 * self.index_ring_bytes()
+            + u64::from(self.holds_table())
+                * u64::from(self.history_rows())
+                * u64::from(self.stream_width())
+                * 4
+            + self.stage_attention_layers() as u64 * self.index_ring_bytes()
     }
 }
 
@@ -884,17 +944,19 @@ pub(crate) fn page_allocations(
     // `P` under the one budget alone (`cut.rs`)
     let pages = (limits.pages() + limits.verify_lanes) as u64;
     let mut sizes = Vec::new();
-    for layer in 0..e.layers {
+    for layer in shape.stage_layers() {
         if !shape.is_attention(layer) {
             sizes.push(pages * crate::engine::state_page_bytes(e, format) as u64);
             sizes.push(pages * window_bytes(e));
         }
     }
-    sizes.push(pages * u64::from(shape.history_rows()) * u64::from(shape.stream_width()) * 4);
+    if shape.holds_table() {
+        sizes.push(pages * u64::from(shape.history_rows()) * u64::from(shape.stream_width()) * 4);
+    }
     // the indexer's rings, one a QSA layer
     sizes.extend(std::iter::repeat_n(
         pages * shape.index_ring_bytes(),
-        e.attention_layers(),
+        shape.stage_attention_layers(),
     ));
     sizes
 }
@@ -969,9 +1031,64 @@ pub(crate) fn working_parts(
     let e = &shape.engine;
     tenta_pool_runtime::WorkingParts {
         pass_scratch: held::held_allocations(sizes, integrated),
-        host_resident_weights: u64::from(e.vocabulary) * u64::from(e.hidden) / 32
+        host_resident_weights: u64::from(shape.first_stage())
+            * u64::from(e.vocabulary)
+            * u64::from(e.hidden)
+            / 32
             * Q8_BLOCK_BYTES as u64,
         // a chained round's pinned staging, pick slots and turn pages (`stream::chain`)
+        host_held: chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape))
+            .iter()
+            .sum::<u64>()
+            + rotary_table_bytes(shape, limits),
+        ..tenta_pool_runtime::WorkingParts::default()
+    }
+}
+
+/// **A stage's working parts on a span by layers** (`span::NvidiaStreamSpan`, ABI 56 `plan_stage_working_set`): the
+/// stage's own engine (`shape` cut to its layers) outside the one budget, every step buffer mapped for good at the stage's
+/// widest word (a span takes no pass scratch record of `P`), and, on every stage but the first, its inbox of
+/// [`span::SPAN_HANDOFF_SLOTS`] hand-off slots of the widest word's stream rows as the exchange part.
+#[must_use]
+pub(crate) fn stage_working_parts(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+    state_value_bytes: u32,
+    integrated: bool,
+) -> tenta_pool_runtime::WorkingParts {
+    let format = if state_value_bytes == 2 {
+        recurrence::StateFormat::F16
+    } else {
+        recurrence::StateFormat::F32
+    };
+    let capacity = limits.logit_rows().min(STREAM_MAX_ROWS) as u64;
+    let (floor, _) = wide_rows(limits);
+    let wide = widest_pass_rows(shape).max(floor);
+    let mut sizes: Vec<u64> = step_sizes(shape, limits, wide)
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .collect();
+    sizes.extend([
+        crate::emitter::kernels::sampled_pick::PARAMS_BYTES as u64 * capacity,
+        crate::emitter::kernels::sampled_pick::SAMPLED_RECORD_BYTES as u64 * capacity,
+    ]);
+    sizes.extend(page_allocations(shape, limits, format));
+    sizes.extend(verify::verify_sizes(shape, limits));
+    sizes.extend(cut::cut_sizes(shape, limits, false));
+    let exchange = if shape.first_stage() {
+        Vec::new()
+    } else {
+        vec![(wide * shape.stream_width() as usize * 4) as u64; span::SPAN_HANDOFF_SLOTS]
+    };
+    let e = &shape.engine;
+    tenta_pool_runtime::WorkingParts {
+        pass_scratch: held::held_allocations(sizes, integrated),
+        exchange,
+        host_resident_weights: u64::from(shape.first_stage())
+            * u64::from(e.vocabulary)
+            * u64::from(e.hidden)
+            / 32
+            * Q8_BLOCK_BYTES as u64,
         host_held: chain::chain_pinned_pieces(shape, limits, side_row_bytes(shape))
             .iter()
             .sum::<u64>()
@@ -1001,10 +1118,10 @@ pub(crate) fn pool_allocations(
     let e = &shape.engine;
     let half = (e.kv_block_bytes_per_layer() / 2) as usize;
     let blocks = limits.pool_blocks.max(1);
-    let mut arenas = vec![(blocks, half); 2 * e.attention_layers()];
+    let mut arenas = vec![(blocks, half); 2 * shape.stage_attention_layers()];
     arenas.extend(std::iter::repeat_n(
         (blocks, shape.index_lane_bytes() as usize),
-        e.attention_layers(),
+        shape.stage_attention_layers(),
     ));
     arenas
 }
@@ -1242,10 +1359,12 @@ pub struct NvidiaStreamEngine {
     pub(crate) state_format: recurrence::StateFormat,
     pub(crate) kernels: Kernels,
     pub(crate) layers: Vec<StreamLayer>,
-    pub(crate) ngram: Ngram,
-    pub(crate) final_mix: Residual,
-    pub(crate) head: Q8,
-    /// The word table's `Q8_0` rows, decoded on the host into the step's stream.
+    /// The n-gram layer, on the engine that runs it (a span's stage may not).
+    pub(crate) ngram: Option<Ngram>,
+    /// The final mix and the head, on the engine that runs the last layer.
+    pub(crate) final_mix: Option<Residual>,
+    pub(crate) head: Option<Q8>,
+    /// The word table's `Q8_0` rows, decoded on the host into the step's stream (empty past a span's first stage).
     pub(crate) embedding: Vec<u8>,
     pub(crate) buffers: Buffers,
     /// **The pass scratch's growable step-buffer tails** ([`held::StepTails`]): the step buffers that follow a pass's rows
@@ -1352,8 +1471,19 @@ impl NvidiaStreamEngine {
         limits: EngineLimits,
         state_format: recurrence::StateFormat,
         one_budget: bool,
+        stage: Option<std::ops::Range<usize>>,
     ) -> R<EngineCut<Self>> {
         let shape = StreamEngineShape::of(engine, &metadata.shape)?;
+        // a span's stage (group 23) runs its range of the model's layers, under no one budget
+        let shape = match stage {
+            Some(layers) if one_budget => {
+                return Err(EngineError(format!(
+                    "a stage of layers {layers:?}: a span by layers runs outside the one budget"
+                )));
+            }
+            Some(layers) => shape.stage(layers)?,
+            None => shape,
+        };
         if state_format == recurrence::StateFormat::Bf16 {
             return Err(EngineError(
                 "the stream engine's prompt delta rule takes no BF16 state".into(),
@@ -1446,8 +1576,13 @@ impl NvidiaStreamEngine {
             StreamTensors::of_sources(&metadata.shape, StreamForm::LlamaCpp, &metadata.sources)
                 .and_then(|tensors| tensors.admit(&metadata.sources).map(|()| tensors))
                 .map_err(|refusal| EngineError(refusal.to_string()))?;
-        let mut layers = Vec::with_capacity(e.layers);
-        for (l, named) in tensors.layers.iter().enumerate() {
+        let mut layers = Vec::with_capacity(shape.stage_layers().len());
+        for (l, named) in tensors
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(l, _)| shape.stage_layers().contains(l))
+        {
             let residual = |namer: &mut Namer<'_>, r: &StreamResidualTensors| -> R<Residual> {
                 Ok(Residual {
                     norm: namer.vector(&r.norm.name, r.norm.values())?,
@@ -1493,7 +1628,7 @@ impl NvidiaStreamEngine {
                             .vector(&t.index_k_norm.name, u64::from(shape.index_width))?,
                         index_keys: pool::lane_arena(
                             card,
-                            pool[2 * e.attention_layers()],
+                            pool[2 * shape.stage_attention_layers()],
                             granule,
                             &mut lane_maps,
                         )?,
@@ -1566,53 +1701,69 @@ impl NvidiaStreamEngine {
         }
         let g = &tensors.ngram;
         let table_values = shape.table_values();
-        let ngram = Ngram {
-            key: namer.q8(&g.key.name, table_values, stream_width)?,
-            value: namer.q8(&g.value.name, table_values, hidden)?,
-            conv: namer.bf16_bytes(
-                &g.conv.name,
-                u64::from(shape.table_conv_kernel) * u64::from(stream_width),
-            )?,
-            norm_key: namer.vector(&g.norm_key.name, u64::from(stream_width))?,
-            norm_query: namer.vector(&g.norm_query.name, u64::from(stream_width))?,
-            norm_conv: namer.vector(&g.norm_conv.name, u64::from(stream_width))?,
-            history: pool::page_arena(
-                card,
-                (
-                    pages,
-                    shape.history_rows() as usize * stream_width as usize * 4,
-                ),
-                one_budget,
-                &mut page_maps,
-            )?,
+        let ngram = if !shape.holds_table() {
+            None
+        } else {
+            Some(Ngram {
+                key: namer.q8(&g.key.name, table_values, stream_width)?,
+                value: namer.q8(&g.value.name, table_values, hidden)?,
+                conv: namer.bf16_bytes(
+                    &g.conv.name,
+                    u64::from(shape.table_conv_kernel) * u64::from(stream_width),
+                )?,
+                norm_key: namer.vector(&g.norm_key.name, u64::from(stream_width))?,
+                norm_query: namer.vector(&g.norm_query.name, u64::from(stream_width))?,
+                norm_conv: namer.vector(&g.norm_conv.name, u64::from(stream_width))?,
+                history: pool::page_arena(
+                    card,
+                    (
+                        pages,
+                        shape.history_rows() as usize * stream_width as usize * 4,
+                    ),
+                    one_budget,
+                    &mut page_maps,
+                )?,
+            })
         };
         let m = &tensors.final_mix;
-        let final_mix = Residual {
-            norm: namer.vector(&m.norm.name, u64::from(stream_width))?,
-            down_inject: namer.product(&merged(&m.down_inject)?.name, stream_width, rank)?,
-            up: namer.product(&m.up.name, rank, stream_width)?,
-        };
-        let head = namer.q8(&tensors.head.name, hidden, e.vocabulary)?;
-        // the word table stays on the host: its `Q8_0` rows, decoded a row a step
-        let (k, vocabulary, _) = namer.record("token_embd.weight", &[Q8_0])?;
-        if k != hidden || vocabulary != e.vocabulary {
-            return Err(EngineError(format!(
-                "token_embd.weight is {vocabulary} rows of {k}, not {} of {hidden}",
-                e.vocabulary
-            )));
-        }
-        let embedding_row = hidden as usize / 32 * Q8_BLOCK_BYTES;
-        namer.fill.name_host(
-            "token_embd.weight",
-            embedding_row * vocabulary as usize,
+        let (final_mix, head) = if shape.last_stage() {
             (
-                WeightForm::Plain {
-                    step: 272,
-                    k: hidden,
-                },
-                Pull::Record,
-            ),
-        )?;
+                Some(Residual {
+                    norm: namer.vector(&m.norm.name, u64::from(stream_width))?,
+                    down_inject: namer.product(
+                        &merged(&m.down_inject)?.name,
+                        stream_width,
+                        rank,
+                    )?,
+                    up: namer.product(&m.up.name, rank, stream_width)?,
+                }),
+                Some(namer.q8(&tensors.head.name, hidden, e.vocabulary)?),
+            )
+        } else {
+            (None, None)
+        };
+        // the word table stays on the host: its `Q8_0` rows, decoded a row a step (by the first stage alone)
+        if shape.first_stage() {
+            let (k, vocabulary, _) = namer.record("token_embd.weight", &[Q8_0])?;
+            if k != hidden || vocabulary != e.vocabulary {
+                return Err(EngineError(format!(
+                    "token_embd.weight is {vocabulary} rows of {k}, not {} of {hidden}",
+                    e.vocabulary
+                )));
+            }
+            let embedding_row = hidden as usize / 32 * Q8_BLOCK_BYTES;
+            namer.fill.name_host(
+                "token_embd.weight",
+                embedding_row * vocabulary as usize,
+                (
+                    WeightForm::Plain {
+                        step: 272,
+                        k: hidden,
+                    },
+                    Pull::Record,
+                ),
+            )?;
+        }
         let kernels = Self::kernels(card, t, &shape, &limits, state_format)?;
         let (floor, wide) = wide_rows(&limits);
         let mut tails = held::StepTails::under(held::TailRule::WideGranules, floor, wide);
@@ -1640,9 +1791,12 @@ impl NvidiaStreamEngine {
         )?;
         let card = Arc::clone(card);
         Ok(EngineCut::new(fill, move |fill: &mut WeightFill| {
-            let embedding = fill
-                .take_host("token_embd.weight")
-                .ok_or("the word table was not placed")?;
+            let embedding = if shape.first_stage() {
+                fill.take_host("token_embd.weight")
+                    .ok_or("the word table was not placed")?
+            } else {
+                Vec::new()
+            };
             Ok(Self {
                 _card: card,
                 stream,
@@ -2180,10 +2334,12 @@ impl NvidiaStreamEngine {
                 parts.push((&gdn.window, window_bytes(e) as usize));
             }
         }
-        parts.push((
-            &self.ngram.history,
-            self.shape.history_rows() as usize * self.shape.stream_width() as usize * 4,
-        ));
+        if let Some(ngram) = &self.ngram {
+            parts.push((
+                &ngram.history,
+                self.shape.history_rows() as usize * self.shape.stream_width() as usize * 4,
+            ));
+        }
         // every QSA layer's ring of its open block's raw indexer keys: a seat restored or continued at a position inside
         // a block pools that block's earlier keys from it
         for layer in &self.layers {

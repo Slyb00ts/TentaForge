@@ -266,15 +266,15 @@ pub mod plugin {
         WorkingSetRepr, WorkspaceHandle, WorkspacePolicyRepr,
     };
     pub use tenta_device::plugin::repr::{
+        DEVICE_SPAN_MAX_STAGES, TENSOR_SPAN_MAX_RANKS, TensorCompositionRepr, TensorLinkRepr,
+        TensorMemberRepr, TensorPlacementQueryRepr, TensorPlacementRepr,
+    };
+    pub use tenta_device::plugin::repr::{
         PRECISION_PLAN_MAX_ROLES, PrecisionCapabilityRepr, PrecisionRoleRepr, admit_effective_plan,
         admit_precision_plan, precision_role,
     };
     pub use tenta_device::plugin::repr::{
         SYNTHESIS_ROWS_MAX, SynthesisAnswerRepr, SynthesisInput, VoiceInfoRepr,
-    };
-    pub use tenta_device::plugin::repr::{
-        TENSOR_SPAN_MAX_RANKS, TensorCompositionRepr, TensorLinkRepr, TensorMemberRepr,
-        TensorPlacementQueryRepr, TensorPlacementRepr,
     };
     pub use tenta_device::plugin::session::{
         AllocationFront, BackendFront, DeviceFront, EventRetentionPolicy, ExecutableFront,

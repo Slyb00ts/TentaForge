@@ -2738,6 +2738,15 @@ impl ResidentServing {
         let cards = session.composition().map_or(0, |composition| {
             composition.map_or(1, |composition| composition.ranks)
         });
+        // **the stages of a span by layers** (group 23): stage ledgers answer up to the last stage; one card's model and a
+        // tensor group (whose ranks answer theirs) count none
+        let stages = if cards == 1 {
+            1 + (1..tenta_serving::plugin::DEVICE_SPAN_MAX_STAGES as u32)
+                .take_while(|stage| session.stage_ledger(*stage).is_ok())
+                .count()
+        } else {
+            1
+        };
         let attestation = match session.attested_card() {
             Some(card) => abi_attestation_on(chosen, card)?,
             None => abi_attestation(chosen)?,
@@ -2776,7 +2785,7 @@ impl ResidentServing {
         // **The pass rules, built in one place** (ADR-0069 step 6 S6-1a): the driver reads its batched prefill call
         // and mixed rounds from them ([`seat_pool`]), the executor its drafter's verify widths and whether a mixed pass
         // feeds the drafter, here, before any request.
-        let (rules, mixed_line) = crate::backend::pass_rules(
+        let (mut rules, mixed_line) = crate::backend::pass_rules(
             chosen,
             crate::backend::PassFacts {
                 seats_rewind,
@@ -2789,6 +2798,9 @@ impl ResidentServing {
                 chunk_run,
             },
         );
+        rules.run_word = rules
+            .run_word
+            .max(crate::backend::span_run_word(chosen, stages));
         if let Ok(mut executor) = executor.try_borrow_mut() {
             executor.set_pass_rules(&rules);
             // `W` of a pool of rings: the rows of one seat's prompt word, the chunk the configuration cuts and the

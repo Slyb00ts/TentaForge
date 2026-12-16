@@ -117,6 +117,13 @@ impl<E: StepEngine> ServedModel<E> {
                 Ok(growth) => growth,
                 Err(refusal) => return (0, Some(refusal)),
             };
+            // a span by layers holds its wide rows for good and runs the run's passes in one call, its stages overlapped
+            if self.engine.runs_wide_runs() {
+                let widest = self.engine.wide_pass_rows().unwrap_or(floor);
+                if widest > floor {
+                    return self.joined_run(chunks, rows, floor, widest);
+                }
+            }
             match self.take_run_scratch(total, &writes, growth) {
                 Ok(true) => {
                     let widest = self.engine.wide_pass_rows().unwrap_or(floor);
@@ -309,6 +316,54 @@ impl<E: StepEngine> ServedModel<E> {
             )));
             let mut at = 0;
             let mut row = Vec::new();
+            // **a span by layers runs the whole run in one call**, its stages overlapping the passes (no pass makes its
+            // own room: a span holds no host store)
+            if served.engine.runs_wide_runs() && !per_pass {
+                let mut steps = Vec::with_capacity(passes.len());
+                for pass in &passes {
+                    let lens: Vec<usize> =
+                        pieces[pass.clone()].iter().map(|(len, _)| *len).collect();
+                    let width: usize = lens.iter().sum();
+                    let step = tokens[at..at + width]
+                        .iter()
+                        .zip(first + at..)
+                        .map(|(&token, position)| {
+                            Ok(StepRow {
+                                slot,
+                                token,
+                                position: u32::try_from(position)
+                                    .map_err(|_| NvidiaRefusal::TooLarge)?,
+                            })
+                        })
+                        .collect::<NvidiaResult<Vec<_>>>()?;
+                    at += width;
+                    steps.push((step, lens));
+                }
+                let all: Vec<StepRow> = steps
+                    .iter()
+                    .flat_map(|(step, _)| step.iter().copied())
+                    .collect();
+                let wide: Vec<crate::plugin::WidePass<'_>> = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(number, (step, lens))| crate::plugin::WidePass {
+                        rows: step,
+                        pieces: lens,
+                        headless: !(deciding && number + 1 == steps.len()),
+                    })
+                    .collect();
+                served.stepped(&all, false, |engine| engine.step_wide_run(&wide))?;
+                ran.set(true);
+                served.seats.set_held(seat, first + at);
+                if let Some(chunk) = passes.last().and_then(|pass| pieces[pass.end - 1].1) {
+                    completed.set(chunk as u64 + 1);
+                }
+                if deciding {
+                    let width = steps.last().map_or(0, |(step, _)| step.len());
+                    row = served.read_row(width - 1)?;
+                }
+                return Ok((row, marks));
+            }
             for (number, pass) in passes.iter().enumerate() {
                 let lens: Vec<usize> = pieces[pass.clone()].iter().map(|(len, _)| *len).collect();
                 let width: usize = lens.iter().sum();

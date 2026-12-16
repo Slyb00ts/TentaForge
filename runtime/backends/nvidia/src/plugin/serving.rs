@@ -145,6 +145,15 @@ type AdmittedDecode = (Vec<StepRow>, Vec<(usize, usize)>);
 
 /// What the step logic asks of the engine: [`Engine`]'s own four calls, so the tests run the same
 /// logic over a host fake.
+/// **One wide prompt pass of a chunk run** ([`StepEngine::step_wide_run`]): its rows, its pieces and whether no row of it is
+/// read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WidePass<'a> {
+    pub(crate) rows: &'a [StepRow],
+    pub(crate) pieces: &'a [usize],
+    pub(crate) headless: bool,
+}
+
 pub(crate) trait StepEngine {
     /// Writes seat `slot`'s block-table row.
     ///
@@ -237,6 +246,22 @@ pub(crate) trait StepEngine {
         _headless: bool,
     ) -> Result<(), EngineError> {
         Err(EngineError("this engine runs no wide prompt pass".into()))
+    }
+    /// **Whether the engine runs a chunk run's wide passes in one call** ([`Self::step_wide_run`]) over its wide rows held
+    /// for good (no pass scratch record taken for them): a span by layers, whose stages overlap the run's passes.
+    fn runs_wide_runs(&self) -> bool {
+        false
+    }
+    /// **A chunk run's wide passes in order**, each `(rows, pieces, headless)` as [`Self::step_wide`] takes it and every
+    /// pass's rows the bits of its own [`Self::step_wide`]: by default those calls one after another.
+    ///
+    /// # Errors
+    /// As [`Self::step_wide`]; the passes before the refused one ran.
+    fn step_wide_run(&mut self, passes: &[WidePass<'_>]) -> Result<(), EngineError> {
+        for pass in passes {
+            self.step_wide(pass.rows, pass.pieces, pass.headless)?;
+        }
+        Ok(())
     }
     /// **Maps the pass scratch for passes of `rows` rows**, all or nothing; `false` where `P` or the card cannot back it.
     ///

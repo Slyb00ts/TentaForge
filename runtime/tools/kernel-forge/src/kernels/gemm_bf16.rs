@@ -165,9 +165,15 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
             "s_load_dwordx2 s[38:39], s[0:1], {:#x}",
             super::gemm_q8::SLICE_ARGUMENT
         ));
-        out.comment("the widening's scale, 2^k's bits (zero for 2^16)");
-        out.line(&format!("s_load_dword s22, s[0:1], {SCALE_ARGUMENT:#x}"));
     }
+    if f16 {
+        out.comment(
+            "the narrowed copy's scale, 2^k's bits (zero for none: the file's own half values)",
+        );
+    } else {
+        out.comment("the widening's scale, 2^k's bits (zero for 2^16)");
+    }
+    out.line(&format!("s_load_dword s22, s[0:1], {SCALE_ARGUMENT:#x}"));
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
@@ -382,11 +388,19 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     out.line("s_add_u32 s21, s21, 1");
     out.line("s_cmp_lt_u32 s21, s10");
     out.line("s_cbranch_scc1 .Lsuperblock");
-    if !f16 {
+    if f16 {
+        out.comment("a copy narrowed from BF16 at 2^k gives its 2^-k back, exactly as the BF16 form does; zero none");
+        out.line("s_cmp_eq_u32 s22, 0");
+        out.line("s_cbranch_scc1 .Lunscaled");
+        out.line(&format!("s_sub_u32 s23, {INVERSE:#010x}, s22"));
+    } else {
         out.comment("the 2^k the weights carried, taken back");
     }
-    for index in (0..8 * ROW_TILES * TOKEN_TILES).filter(|_| !f16) {
+    for index in 0..8 * ROW_TILES * TOKEN_TILES {
         out.line(&format!("v_mul_f32 v{0}, s23, v{0}", acc + index));
+    }
+    if f16 {
+        out.label(".Lunscaled");
     }
     out.comment("the result, token major");
     if flat {

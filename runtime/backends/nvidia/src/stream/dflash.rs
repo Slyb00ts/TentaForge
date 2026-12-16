@@ -113,6 +113,16 @@ impl NvidiaStreamEngine {
     /// A drafter this program does not draft beside (by name), or a driver refusal.
     pub(crate) fn attach_shared_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
         let e = &self.shape.engine;
+        let Some(head) = self
+            .head
+            .as_ref()
+            .filter(|_| self.shape.first_stage() && self.shape.last_stage())
+        else {
+            return Err(EngineError(
+                "a span by layers drafts with no drafter: the drafter reads the whole program"
+                    .into(),
+            ));
+        };
         if shape.selector.is_none() || !shape.every_layer_slides() {
             return Err(EngineError(
                 "the stream engine drafts with a DFlash 2 drafter whose every layer slides and that selects its paths"
@@ -121,8 +131,8 @@ impl NvidiaStreamEngine {
         }
         if shape.model_dim != e.hidden as usize
             || shape.vocabulary != e.vocabulary
-            || self.head.n != e.vocabulary
-            || self.head.k != e.hidden
+            || head.n != e.vocabulary
+            || head.k != e.hidden
             || shape
                 .target_layers
                 .iter()
@@ -339,15 +349,19 @@ impl NvidiaStreamEngine {
         let read = (drafting.len() * want) as u32;
         let normed = drafter.norm_proposals(stream, read)?;
         let logits = drafter.logits()?;
+        let head = self
+            .head
+            .as_ref()
+            .ok_or_else(|| EngineError("the head is the span's last stage's".into()))?;
         self.quantise(
             Arg::Ptr(normed),
             &child.head_codes,
             &child.head_scale,
-            self.head.k,
+            head.k,
             read,
         )?;
         self.q8(
-            &self.head.whole(),
+            &head.whole(),
             [Arg::Ptr(&child.head_codes), Arg::Ptr(&child.head_scale)],
             Arg::Ptr(logits),
             read,

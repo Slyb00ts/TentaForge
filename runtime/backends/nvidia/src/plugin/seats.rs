@@ -2189,7 +2189,7 @@ pub(crate) fn tower_placement_ledger(
 }
 
 /// The ledger of `weights`, a pool of `(block bytes, blocks)` and a working set, against what the card says.
-fn ledger_of(
+pub(crate) fn ledger_of(
     (block_bytes, blocks): (u64, u64),
     working: u64,
     weights: u64,
