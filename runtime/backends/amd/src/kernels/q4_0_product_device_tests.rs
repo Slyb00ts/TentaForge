@@ -1,6 +1,6 @@
 // =============================================================================
 // File: q4_0_product_device_tests.rs
-// Description: The Q4_0 and F16 products (the Q4_K and BF16 program bodies over the file's own blocks and rows) on the card: every tile the product table chooses answers each row's bits, a row alone equal to every wider pass, within the stated bound of an exact reference over Gemma 4 E2B's shapes; and its tied Q6_K head's rows the same bits at every count of rows read.
+// Description: The Q4_0, Q4_K and F16 products (the Q4_K and BF16 program bodies over the file's own blocks and rows) on the card: every tile the product table chooses answers each row's bits, a row alone equal to every wider pass, within the stated bound of an exact reference over Gemma 4 E2B's shapes; and its tied Q6_K head's rows the same bits at every count of rows read.
 // Example: cargo test -p tenta-backend-amd --release --lib q4_0_product -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -142,15 +142,34 @@ fn dispatch(
     .expect("a whole tile")
 }
 
-/// A plane's four tiles: (program, tokens a tile, rows a workgroup).
-fn tiles_of(kind: Kind) -> [(Program, usize, usize); 4] {
+/// A plane's tiles: (program, tokens a tile, rows a workgroup).
+fn tiles_of(kind: Kind) -> Vec<(Program, usize, usize)> {
     use super::qwen::{
         GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_F16_WIDE_TOKENS_PER_TILE,
         GEMM_MICRO_TOKENS_PER_TILE, GEMM_NARROW_TOKENS_PER_TILE, GEMM_Q4_NARROW_ROWS_PER_GROUP,
         GEMM_Q4_ROWS_PER_GROUP, GEMM_Q4_TOKENS_PER_TILE, GEMM_Q40_WIDE_TOKENS_PER_TILE,
     };
+    if kind == Kind::Q4 {
+        return vec![
+            (
+                Program::Q4GemmF16T16,
+                GEMM_MICRO_TOKENS_PER_TILE,
+                GEMM_Q4_NARROW_ROWS_PER_GROUP,
+            ),
+            (
+                Program::Q4GemmF16T32,
+                GEMM_NARROW_TOKENS_PER_TILE,
+                GEMM_Q4_NARROW_ROWS_PER_GROUP,
+            ),
+            (
+                Program::Q4GemmF16,
+                GEMM_Q4_TOKENS_PER_TILE,
+                GEMM_Q4_ROWS_PER_GROUP,
+            ),
+        ];
+    }
     if kind == Kind::F16 {
-        return [
+        return vec![
             (
                 Program::F16GemmF16T16,
                 GEMM_MICRO_TOKENS_PER_TILE,
@@ -173,7 +192,7 @@ fn tiles_of(kind: Kind) -> [(Program, usize, usize); 4] {
             ),
         ];
     }
-    [
+    vec![
         (
             Program::Q40GemmF16T16,
             GEMM_MICRO_TOKENS_PER_TILE,
@@ -419,6 +438,251 @@ fn an_interleaved_q4_0_plane_answers_the_row_major_planes_bits_in_every_program(
         );
         assert_eq!(differing, 0, "{name}");
         assert_eq!(tiles_differing, 0, "{name}: a forced tile");
+    }
+}
+
+/// Qwen3.8 27B's `Q4_K` products: (name, output rows, input columns).
+const Q4_K_SHAPES: [(&str, usize, usize); 5] = [
+    ("gate and up", 17_408, 5_120),
+    ("down", 5_120, 17_408),
+    ("attention output", 5_120, 6_144),
+    ("key", 1_024, 5_120),
+    ("small", 1_024, 512),
+];
+
+/// A row-major `Q4_K` plane as the file stores it: each 256-value super-block a small positive half `d` and `dmin`,
+/// twelve mixed bytes of six-bit scales and minimums and 128 mixed code bytes.
+fn q4_k_plane_bytes(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
+    let blocks = rows * columns / 256;
+    let mut bytes = vec![0_u8; blocks * 144];
+    for (index, block) in bytes.chunks_mut(144).enumerate() {
+        let d = 0.0002 + (mix(seed, 2 * index) % 1_000) as f32 * 0.000_002;
+        let dmin = 0.0001 + (mix(seed, 2 * index + 1) % 1_000) as f32 * 0.000_002;
+        block[0..2].copy_from_slice(&half_bits(d).to_le_bytes());
+        block[2..4].copy_from_slice(&half_bits(dmin).to_le_bytes());
+        for (at, byte) in block[4..].iter_mut().enumerate() {
+            *byte = mix(seed ^ 0x4b, index * 144 + at) as u8;
+        }
+    }
+    bytes
+}
+
+/// The weight of `row`, `column` of a `Q4_K` plane as the operand holds it: `f16(q · s + m)`, one rounding, with the
+/// sub-block's `s = f16(d · sc)` and `m = f16(−dmin · mn)` (`get_scale_min_k4`'s fields).
+fn q4_k_weight(bytes: &[u8], columns: usize, row: usize, column: usize) -> f64 {
+    let at = (row * columns + column) / 256 * 144;
+    let block = &bytes[at..at + 144];
+    let d = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let q = &block[4..16];
+    let within = column % 256;
+    let sub = within / 32;
+    let (sc, mn) = if sub < 4 {
+        (q[sub] & 63, q[sub + 4] & 63)
+    } else {
+        (
+            (q[sub + 4] & 15) | ((q[sub - 4] >> 6) << 4),
+            (q[sub + 4] >> 4) | ((q[sub] >> 6) << 4),
+        )
+    };
+    let s = f64::from(tenta_quant::fp16_to_f32(half_bits(d * f32::from(sc))));
+    let m = f64::from(tenta_quant::fp16_to_f32(half_bits(-dmin * f32::from(mn))));
+    let pair = within / 64;
+    let byte = block[16 + 32 * pair + within % 32];
+    let code = if within % 64 < 32 {
+        byte & 15
+    } else {
+        byte >> 4
+    };
+    let exact = f64::from(code) * s + m;
+    f64::from(tenta_quant::fp16_to_f32(half_bits(exact as f32)))
+}
+
+/// **Every `Q4_K` tile answers a row's bits, alone and in every wider pass, row-major and interleaved, within 2^-16 of
+/// the sum of the terms' magnitudes of the exact reference** (2026-12-16): Qwen3.8 27B's `Q4_K` shapes through the
+/// product table at 16, 32, 64, 128 and 256 tokens, and the three tiles (`T16`, `T32` and the wide tile) each forced over
+/// the 256 tokens, every pass's rows the bits of the table's 256-token pass over the row-major plane; the same over the
+/// plane laid out by `resident::interleaved` at a group shift of five. A row's contraction runs in the same order in
+/// every tile and both layouts, so the table may choose a `Q4_K` plane's tile by its width.
+///
+/// **Mutation caught.** The upper sub-blocks' scale built from the minimum's nibble, or a sub-block's scale and minimum
+/// swapped, moves every product past the bound; a tile that sums a chunk out of order moves its rows off the table's.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn every_q4_k_tile_answers_a_rows_bits_alone_in_a_batch_and_interleaved() {
+    use super::resident::{INTERLEAVE, interleaved};
+    const BOUND: f64 = 1.0 / (1 << 16) as f64;
+    const WAVE: usize = 256;
+    const SHIFT: u32 = INTERLEAVE.trailing_zeros();
+    let block = kernel_block_bytes(Kind::Q4);
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, rows, columns)) in Q4_K_SHAPES.into_iter().enumerate() {
+        let seed = 0x4b_0000 + shape as u64;
+        let bytes = q4_k_plane_bytes(rows, columns, seed);
+        let steps = columns / 256;
+        let mut laid = vec![0_u8; bytes.len()];
+        for row in 0..rows {
+            for step in 0..steps {
+                let from = (row * steps + step) * block;
+                let to = interleaved(row, step, steps, block);
+                laid[to..to + block].copy_from_slice(&bytes[from..from + block]);
+            }
+        }
+        let row_major = upload(&runner, &bytes);
+        let grouped = upload(&runner, &laid);
+        let plane = Plane::row_major(0, rows, columns, Kind::Q4, block);
+        let mut shifted = plane;
+        shifted.group_shift = SHIFT;
+        let input: Vec<f32> = (0..WAVE * columns)
+            .map(|index| pseudo_random(seed ^ 0x33, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((WAVE * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, WAVE),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let widest = runner
+            .allocate_device((WAVE * rows * 4) as u64)
+            .expect("a buffer");
+        let table = dispatch(plane, &row_major, &tile, &widest, WAVE);
+        let chosen = table.program;
+        let passes = vec![table; 16];
+        let took = runner.submit(&passes).expect("the widest pass runs") / 16;
+        let widest = widest.read_f32(0, WAVE * rows).expect("read");
+        let mut worst = 0.0_f64;
+        for token in (0..WAVE).step_by(11) {
+            for row in (0..rows).step_by(97) {
+                let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+                for column in 0..columns {
+                    let a = f64::from(tenta_quant::fp16_to_f32(half_bits(
+                        input[token * columns + column],
+                    )));
+                    let term = a * q4_k_weight(&bytes, columns, row, column);
+                    sum += term;
+                    magnitude += term.abs();
+                }
+                let got = f64::from(widest[token * rows + row]);
+                worst = worst.max((got - sum).abs() / magnitude);
+            }
+        }
+        let (mut differing, mut tiles_differing) = (0_usize, 0_usize);
+        for (weights, laid_plane, shift) in [(&row_major, plane, 0), (&grouped, shifted, SHIFT)] {
+            for tokens in [16_usize, 32, 64, 128, 256] {
+                let output = runner
+                    .allocate_device((WAVE * rows * 4) as u64)
+                    .expect("a buffer");
+                runner
+                    .submit(&[dispatch(laid_plane, weights, &tile, &output, tokens)])
+                    .expect("the pass runs");
+                let got = output.read_f32(0, tokens * rows).expect("read");
+                differing += got
+                    .iter()
+                    .zip(&widest)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+            }
+            for (program, tokens_per_tile, rows_per_group) in tiles_of(Kind::Q4) {
+                let output = runner
+                    .allocate_device((WAVE * rows * 4) as u64)
+                    .expect("a buffer");
+                let mut pass = dispatch(laid_plane, weights, &tile, &output, WAVE);
+                let token_tiles = WAVE / tokens_per_tile;
+                pass.program = program;
+                pass.workgroups = (rows / rows_per_group * token_tiles) as u32;
+                pass.arguments = gemm_arguments(
+                    output.va(),
+                    weights.va(),
+                    tile.va(),
+                    rows,
+                    columns,
+                    token_tiles,
+                    0,
+                    false,
+                    shift,
+                );
+                runner.submit(&[pass]).expect("the pass runs");
+                let got = output.read_f32(0, WAVE * rows).expect("read");
+                tiles_differing += got
+                    .iter()
+                    .zip(&widest)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+            }
+        }
+        println!(
+            "q4_k_product shape=\"{name}\" rows={rows} columns={columns} chosen={chosen:?} worst_relative={worst:.3e} \
+             alone_against_batch={differing} tiles_against_the_table={tiles_differing} widest_us={:.1}",
+            took.as_secs_f64() * 1e6
+        );
+        assert!(worst <= BOUND, "{name}: worst {worst:e}");
+        assert_eq!(differing, 0, "{name}");
+        assert_eq!(tiles_differing, 0, "{name}: a forced tile");
+    }
+}
+
+/// **The `Q4_K` tiles priced over Qwen3.8 27B's prompt shapes** (a diagnostic, never a gate): each forced tile over a
+/// 256-token pass, sixteen passes a submission, beside the same shapes' `F16` tiles (2026-12-16: the 64-token `Q4_K`
+/// tile ran the gate and up plane at 368 us, about 124 TFLOPs, ahead of every `F16` tile; a 128-token tile staged
+/// through local memory took 407 us, and 370 us with its unpack removed, so the unpack was not what bounds it).
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+fn the_q4_k_tiles_priced_over_qwen_prompt_shapes() {
+    const WAVE: usize = 256;
+    let block = kernel_block_bytes(Kind::Q4);
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, rows, columns), kind) in Q4_K_SHAPES
+        .into_iter()
+        .enumerate()
+        .flat_map(|(shape, at)| [(shape, at, Kind::Q4), (shape, at, Kind::F16)])
+    {
+        // (the same shapes' `F16` tiles: the products' time with no unpack at all)
+        let bytes = if kind == Kind::Q4 {
+            q4_k_plane_bytes(rows, columns, 0x4c_0000 + shape as u64)
+        } else {
+            plane_bytes(kind, rows, columns, 0x4c_0000 + shape as u64)
+        };
+        let weights = upload(&runner, &bytes);
+        let block = if kind == Kind::Q4 {
+            block
+        } else {
+            kernel_block_bytes(kind)
+        };
+        let plane = Plane::row_major(0, rows, columns, kind, block);
+        let tile = runner
+            .allocate_device((WAVE * columns * 2) as u64)
+            .expect("a buffer");
+        let output = runner
+            .allocate_device((WAVE * rows * 4) as u64)
+            .expect("a buffer");
+        let mut line =
+            format!("q4_k_price shape=\"{name}\" kind={kind:?} rows={rows} columns={columns}");
+        for (program, tokens_per_tile, rows_per_group) in tiles_of(kind) {
+            let mut pass = dispatch(plane, &weights, &tile, &output, WAVE);
+            let token_tiles = WAVE / tokens_per_tile;
+            pass.program = program;
+            pass.workgroups = (rows / rows_per_group * token_tiles) as u32;
+            pass.arguments = gemm_arguments(
+                output.va(),
+                weights.va(),
+                tile.va(),
+                rows,
+                columns,
+                token_tiles,
+                0,
+                false,
+                0,
+            );
+            let took = runner.submit(&vec![pass; 16]).expect("the passes run") / 16;
+            line.push_str(&format!(" {program:?}={:.1}us", took.as_secs_f64() * 1e6));
+        }
+        println!("{line}");
     }
 }
 
