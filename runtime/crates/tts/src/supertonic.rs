@@ -16,7 +16,7 @@
 //! beyond the real ids and frames are zero; on the GB10 a text answered the same bits in either text bucket (the note of 2026-12-03).
 //!
 //! **The prior.** Element `c * frames + l` of the prior is [`crate::noise::normal`] `(seed, draw, c * frames + l)`: a function of the seed, the draw (the
-//! first is stream 0; a paced chunk that ends loud is spoken again over stream 1) and of the real frame count alone, not of the bucket, so the same
+//! stream a chunk is spoken with, 0) and of the real frame count alone, not of the bucket, so the same
 //! sentence draws the same prior whichever bucket holds it.
 
 use crate::config::{ConfigJson, parse_json};
@@ -96,8 +96,8 @@ pub struct VoiceStyle {
     /// `[1, 8, 16]`, row-major.
     pub dp: Vec<f32>,
     /// The pace the style is spoken at, as a multiple of the model's own: 1.0 for a style file, a built-in style's is its row's of
-    /// [`BUILT_IN_STYLES`]. [`synthesize`] asks it of the graphs with [`PACE_SPARE_SECONDS`] to spare, and speaks a chunk that still ends
-    /// while it sounds again ([`PACED_DRAWS`], then the model's pace shortened by [`crate::timescale::hasten`]).
+    /// [`BUILT_IN_STYLES`]. [`synthesize`] speaks every chunk at the model's pace and shortens a paced style's audio by it
+    /// ([`crate::timescale::hasten`]).
     pub pace: f32,
 }
 
@@ -162,13 +162,12 @@ impl VoiceStyle {
 pub const DEFAULT_VOICE: &str = "jarvis";
 
 /// **The styles built into the engine**, by name, as the text of their file, and with the pace each is spoken at: a bundle's own styles are
-/// read beside them. One today, the owner's Jarvis style (`data/supertonic/jarvis.json`, its two tensors and nothing else), spoken at 1.2
-/// times the model's pace (owner, 2026-11-28, 1.5 after hearing it at the model's; lowered to 1.2 on 2026-12-17, after long Polish answers
-/// came out rushed and clipped at 1.5).
+/// read beside them. One today, the owner's Jarvis style (`data/supertonic/jarvis.json`, its two tensors and nothing else), spoken at 1.3
+/// times the model's pace (owner, 2026-12-17, by ear among 1.2, 1.3 and 1.4; it was 1.5 from 2026-11-28).
 pub const BUILT_IN_STYLES: [(&str, &str, f32); 1] = [(
     DEFAULT_VOICE,
     include_str!("../data/supertonic/jarvis.json"),
-    1.2,
+    1.3,
 )];
 
 impl VoiceStyle {
@@ -482,35 +481,6 @@ pub trait GraphRunner {
     ) -> Result<Vec<f32>, TtsRefusal>;
 }
 
-/// **The time a paced chunk is given past its own duration.** Asked to speak faster than it was tuned for, the model fills its whole window and
-/// is cut at the window's end while it still sounds; with this to spare most chunks end before the cut (measured, and the owner's choice by
-/// ear: `evidence/TF-P02-082/built-in-voice-20261128.md`).
-pub const PACE_SPARE_SECONDS: f32 = 0.3;
-/// **The draws of the noise a paced chunk is spoken with** before it is spoken at the model's pace: which chunks end loud moves with the noise,
-/// so the next draw usually ends quiet. A draw is a stream of the request's own seed, so the answer is still the request's alone.
-pub const PACED_DRAWS: u32 = 2;
-/// The stretch at a chunk's end that is weighed: 50 ms.
-const END_SAMPLES: usize = SAMPLE_RATE as usize * 50 / 1_000;
-/// A chunk ends loud where its last stretch holds more than this share of the chunk's own level (at the model's pace a chunk's end holds at
-/// most 4 % of it, a cut word 10 to 110 %).
-const LOUD_END: f64 = 0.1;
-
-/// Whether a chunk's audio ends while it still sounds: the level (root mean square) of its last [`END_SAMPLES`] against the whole chunk's.
-#[must_use]
-pub fn ends_loud(samples: &[f32]) -> bool {
-    let level = |part: &[f32]| -> f64 {
-        if part.is_empty() {
-            return 0.0;
-        }
-        let squares: f64 = part.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-        (squares / part.len() as f64).sqrt()
-    };
-    let end = samples
-        .get(samples.len().saturating_sub(END_SAMPLES)..)
-        .unwrap_or(&[]);
-    level(end) > LOUD_END * level(samples)
-}
-
 /// The knobs of one synthesis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SynthesisOptions {
@@ -541,17 +511,14 @@ impl Default for SynthesisOptions {
 /// The audio of one chunk and how it was made.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Synthesis {
-    /// Mono samples at [`SAMPLE_RATE`], cut to the time asked (and shortened by the style's pace where the chunk was spoken at the model's).
+    /// Mono samples at [`SAMPLE_RATE`], cut to the time asked and shortened by the style's pace.
     pub samples: Vec<f32>,
-    /// The time the graphs were asked for: the duration the predictor gave, divided by the speed, and for a paced chunk by the pace, with the
-    /// spare time.
+    /// The time the graphs were asked for: the duration the predictor gave, divided by the speed.
     pub seconds: f32,
     /// The latent frames the duration needs.
     pub frames: usize,
     /// The bucket the estimator and the vocoder ran at.
     pub bucket: usize,
-    /// The times the flow and the vocoder ran: more than one where a paced chunk ended loud.
-    pub flows: usize,
 }
 
 /// The prior: `[1, 144, bucket]` row-major, element `(c, l)` for `l < frames` the Philox normal of index `c * frames + l` in the seed's stream
@@ -613,17 +580,16 @@ struct Encoded {
     min_bucket: usize,
 }
 
-/// **The flow and the vocoder over one draw of the noise**: `seconds` of audio, cut to that time.
+/// **The flow and the vocoder over the seed's noise**: `seconds` of audio, cut to that time.
 fn speak<R: GraphRunner>(
     runner: &mut R,
     encoded: &Encoded,
     options: &SynthesisOptions,
     seconds: f32,
-    draw: u32,
 ) -> Result<Synthesis, TtsRefusal> {
     let (frames, bucket) = frames_and_bucket(seconds, encoded.min_bucket)?;
     let mask = Tensor::floats(&[1, 1, bucket as u64], latent_mask(frames, bucket));
-    let mut latent = prior(options.seed, draw, frames, bucket);
+    let mut latent = prior(options.seed, 0, frames, bucket);
     let latent_len = LATENT_CHANNELS * bucket;
     for step in 0..options.steps {
         let noisy = Tensor::floats(&[1, LATENT_CHANNELS as u64, bucket as u64], latent);
@@ -665,16 +631,14 @@ fn speak<R: GraphRunner>(
         seconds,
         frames,
         bucket,
-        flows: 1,
     })
 }
 
 /// Synthesises one chunk of text.
 ///
-/// A style of the model's pace is one flow. **A style with a pace of its own** is asked of the graphs at that pace with
-/// [`PACE_SPARE_SECONDS`] to spare; a chunk that ends while it still sounds ([`ends_loud`]) is spoken again over the next draw of the noise,
-/// [`PACED_DRAWS`] in all, and then at the model's pace, where a chunk ends quiet, its audio shortened by the pace
-/// ([`crate::timescale::hasten`]). The answer is a function of the request alone: each draw is a stream of its seed.
+/// Every chunk is spoken at the model's pace, where it ends quiet. **A style with a pace of its own** has that audio shortened by the pace
+/// ([`crate::timescale::hasten`]): asked of the graphs instead, the model fills the shorter window and its last word is cut at the window's
+/// end (`evidence/TF-P02-082/built-in-voice-20261128.md`). The answer is a function of the request alone.
 ///
 /// # Errors
 /// A text the voice cannot read, a duration past the largest bucket, a graph the backend refuses, or an output that is the wrong size or not finite.
@@ -704,7 +668,7 @@ pub fn synthesize<R: GraphRunner>(
     let style_dp = Tensor::floats(&[1, 8, 16], style.dp.clone());
     let style_ttl = Tensor::floats(&[1, 50, 256], style.ttl.clone());
 
-    // 1. the duration: at the model's pace, and at the style's own with the spare time
+    // 1. the duration, at the model's pace
     let duration = runner.run(
         Graph::DurationPredictor,
         text_shape,
@@ -712,15 +676,7 @@ pub fn synthesize<R: GraphRunner>(
     )?;
     finite(&duration, "the duration", 1)?;
     let unhurried = duration.first().copied().unwrap_or(0.0) / options.speed;
-    let paced = style.pace.is_finite() && style.pace > 1.0;
-    let first = if paced && unhurried > 0.0 {
-        unhurried / style.pace + PACE_SPARE_SECONDS
-    } else {
-        unhurried
-    };
-    // a paced chunk has to fit at the model's pace too, where its last way is spoken: a text is split by its length, never by its noise
     frames_and_bucket(unhurried, min_bucket)?;
-    frames_and_bucket(first, min_bucket)?;
 
     // 2. the text encoding
     let embedding = runner.run(
@@ -737,24 +693,10 @@ pub fn synthesize<R: GraphRunner>(
         min_bucket,
     };
 
-    // 3. the flow and the audio
-    if !paced {
-        return speak(runner, &encoded, options, unhurried, 0);
-    }
-    for draw in 0..PACED_DRAWS {
-        let spoken = speak(runner, &encoded, options, first, draw)?;
-        if !ends_loud(&spoken.samples) {
-            return Ok(Synthesis {
-                flows: draw as usize + 1,
-                ..spoken
-            });
-        }
-    }
-    // every draw at the pace ended loud: the model's pace, where a chunk ends quiet, and the audio shortened
-    let spoken = speak(runner, &encoded, options, unhurried, 0)?;
+    // 3. the flow and the audio, shortened by the style's pace (`hasten` answers a pace of one or less, or no number, as it is)
+    let spoken = speak(runner, &encoded, options, unhurried)?;
     Ok(Synthesis {
         samples: hasten(&spoken.samples, SAMPLE_RATE, style.pace),
-        flows: PACED_DRAWS as usize + 1,
         ..spoken
     })
 }
@@ -976,8 +918,6 @@ mod tests {
         seconds: f32,
         calls: Vec<(Graph, CallShape, Vec<Vec<u64>>)>,
         steps_seen: Vec<(f32, f32)>,
-        /// The vocoder calls still to answer audio that sounds to its very end.
-        loud: usize,
     }
 
     impl GraphRunner for Fake {
@@ -1010,10 +950,6 @@ mod tests {
                     let TensorData::F32(latent) = &inputs[0].data else {
                         return refuse("a latent that is not floats");
                     };
-                    if self.loud > 0 {
-                        self.loud -= 1;
-                        return Ok(vec![0.3; bucket * SAMPLES_PER_FRAME]);
-                    }
                     // one sample per latent element of channel 0: the first frame values, then zeros
                     let mut wav = vec![0.0; bucket * SAMPLES_PER_FRAME];
                     for (k, slot) in wav.iter_mut().enumerate().take(bucket) {
@@ -1030,7 +966,6 @@ mod tests {
             seconds,
             calls: Vec::new(),
             steps_seen: Vec::new(),
-            loud: 0,
         }
     }
 
@@ -1171,7 +1106,7 @@ mod tests {
     }
 
     /// **Every call a synthesis asks is a loaded shape**: texts of 1, 128, 129 and 256 ids, durations from 1 to 17 s, at the model's pace and at a
-    /// faster one (two draws and the last way), each call's shape is one of its graph's [`CallShape::loads`].
+    /// faster one, each call's shape is one of its graph's [`CallShape::loads`].
     ///
     /// **Mutations (run):** the text bucket's floor not applied; the long bucket's estimator loaded from a higher floor.
     #[test]
@@ -1185,9 +1120,8 @@ mod tests {
                 Ok(ids.max(6))
             );
             for seconds in [1.0_f32, 5.0, 9.0, 13.0, 17.0] {
-                for (pace, loud) in [(1.0_f32, 0_usize), (1.5, 0), (1.5, PACED_DRAWS as usize)] {
+                for pace in [1.0_f32, 1.5] {
                     let mut runner = fake(seconds);
-                    runner.loud = loud;
                     let options = SynthesisOptions {
                         language: english,
                         ..SynthesisOptions::default()
@@ -1272,128 +1206,42 @@ mod tests {
         assert!(mean.abs() < 0.05, "mean {mean}");
     }
 
-    /// **A style's own pace is asked of the graphs with time to spare, and a chunk that ends loud is spoken again**: over the next draw of
-    /// the noise, then at the model's pace with its audio shortened.
+    /// **A style's own pace shortens the audio the model spoke at its own pace**: the same calls and the same time asked as the model's pace,
+    /// the samples shortened by the pace; a pace that is no number, or not above one, is the model's pace.
     ///
-    /// **Mutations (run):** the pace not divided into the time asked; the spare time left out; an end never weighed (`ends_loud` answering
-    /// no); the second draw reading the first's stream; the shortening left out of the last way.
+    /// **Mutation (run):** the pace divided into the time asked of the graphs: the time and the frames differ from the plain answer.
     #[test]
-    fn a_styles_pace_is_asked_with_time_to_spare_and_a_loud_end_is_spoken_again() {
+    fn a_styles_pace_shortens_the_audio_spoken_at_the_models_pace() {
         let options = SynthesisOptions {
             seed: 3,
             ..SynthesisOptions::default()
         };
-        let faster = VoiceStyle {
-            pace: 1.5,
-            ..style()
-        };
-        let speak = |style: &VoiceStyle, loud: usize| {
+        let speak = |style: &VoiceStyle| {
             let mut runner = fake(5.0);
-            runner.loud = loud;
             let out = synthesize(&mut runner, &indexer(), style, "hello there", &options)
                 .unwrap_or_else(|e| panic!("{e}"));
-            let flows = runner
-                .calls
-                .iter()
-                .filter(|call| call.0 == Graph::Vocoder)
-                .count();
-            let texts = runner
-                .calls
-                .iter()
-                .filter(|call| call.0 == Graph::TextEncoder)
-                .count();
-            assert_eq!((out.flows, texts), (flows, 1));
-            assert_eq!(runner.steps_seen.len(), flows * DEFAULT_STEPS);
-            out
+            (out, runner.calls.len())
         };
-        let plain = speak(&style(), 0);
-        assert_eq!(plain.flows, 1);
-
-        // the pace, with the spare time: one flow where the chunk ends quiet
-        let asked = 5.0 / DEFAULT_SPEED / 1.5 + PACE_SPARE_SECONDS;
-        let paced = speak(&faster, 0);
-        assert_eq!((paced.flows, paced.seconds), (1, asked));
-        assert_eq!(paced.frames, latent_frames(asked));
+        let (plain, plain_calls) = speak(&style());
+        let (paced, paced_calls) = speak(&VoiceStyle {
+            pace: 1.5,
+            ..style()
+        });
+        assert_eq!(paced_calls, plain_calls);
         assert_eq!(
-            paced.samples.len(),
-            (f64::from(asked) * f64::from(SAMPLE_RATE)) as usize
-        );
-        assert_eq!(
-            &paced.samples[..10],
-            &prior(3, 0, paced.frames, paced.bucket)[..10]
-        );
-
-        // a loud end: the next draw of the noise, the same time
-        let again = speak(&faster, 1);
-        assert_eq!((again.flows, again.seconds), (2, asked));
-        assert_eq!(
-            &again.samples[..10],
-            &prior(3, 1, again.frames, again.bucket)[..10]
-        );
-        assert_ne!(&again.samples[..10], &paced.samples[..10]);
-
-        // every draw loud: the model's pace, shortened
-        let last = speak(&faster, PACED_DRAWS as usize);
-        assert_eq!(last.flows, PACED_DRAWS as usize + 1);
-        assert_eq!(
-            (last.frames, last.bucket, last.seconds),
+            (paced.frames, paced.bucket, paced.seconds),
             (plain.frames, plain.bucket, plain.seconds)
         );
         let expected = (plain.samples.len() as f64 / 1.5).round() as usize;
         assert!(
-            last.samples.len().abs_diff(expected) <= 1_322,
+            paced.samples.len().abs_diff(expected) <= 1_322,
             "{} of {expected}",
-            last.samples.len()
+            paced.samples.len()
         );
-
-        // a pace that is no number, or the model's, is the model's pace: one flow, the plain answer
         for pace in [f32::NAN, 1.0, 0.5] {
-            let same = speak(&VoiceStyle { pace, ..style() }, 0);
+            let (same, _) = speak(&VoiceStyle { pace, ..style() });
             assert_eq!(same, plain, "{pace}");
         }
-    }
-
-    /// **A paced chunk that does not fit at the model's pace is refused before anything is spoken**, whatever its paced time fits: its last
-    /// way is spoken there, and a text is split by its length, never by how its noise fell.
-    ///
-    /// **Mutation (run):** the model's pace not checked first: the chunk is spoken.
-    #[test]
-    fn a_paced_chunk_has_to_fit_at_the_models_pace() {
-        // 20 s of the predictor is 19.0 s at the model's pace (past the 17.8 s of the largest bucket) and 13.0 s at the style's
-        let faster = VoiceStyle {
-            pace: 1.5,
-            ..style()
-        };
-        let mut runner = fake(20.0);
-        let refused = synthesize(
-            &mut runner,
-            &indexer(),
-            &faster,
-            "hello there",
-            &SynthesisOptions::default(),
-        );
-        assert!(
-            refused.is_err_and(|e| e.to_string().contains("the largest bucket")),
-            "spoken"
-        );
-        assert_eq!(runner.calls.len(), 1);
-    }
-
-    /// **A chunk ends loud where its last 50 ms hold more than a tenth of its own level.**
-    ///
-    /// **Mutation (run):** the end weighed against nothing (any sound at the end is loud): the quiet tail fails.
-    #[test]
-    fn an_end_is_weighed_against_its_chunk() {
-        let rate = SAMPLE_RATE as usize;
-        let mut chunk = vec![0.3_f32; rate];
-        assert!(ends_loud(&chunk));
-        // a tail at a twentieth of the level is the model's own quiet end
-        chunk.extend(std::iter::repeat_n(0.01, rate / 10));
-        assert!(!ends_loud(&chunk));
-        chunk.extend(std::iter::repeat_n(0.1, rate / 10));
-        assert!(ends_loud(&chunk));
-        assert!(!ends_loud(&vec![0.0; rate]));
-        assert!(!ends_loud(&[]));
     }
 
     #[test]
@@ -1529,7 +1377,7 @@ mod tests {
         assert_eq!(digest(&style.ttl), 0x0bed_032b_fdcc_0143);
         assert_eq!(digest(&style.dp), 0x4ba7_7fd3_6e6b_e062);
         // the owner's pace for it; a style read from a file is spoken at the model's; every row's pace is one the shortening is tested at
-        assert_eq!(style.pace, 1.2);
+        assert_eq!(style.pace, 1.3);
         assert!(
             BUILT_IN_STYLES
                 .iter()
