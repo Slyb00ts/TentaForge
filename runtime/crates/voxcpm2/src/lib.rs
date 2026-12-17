@@ -22,6 +22,7 @@
 
 use tenta_tts::TtsRefusal;
 
+pub mod normalize;
 pub mod oracle;
 pub mod reference;
 pub mod resident;

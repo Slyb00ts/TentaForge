@@ -19,7 +19,7 @@ use crate::voxcpm2::{
 use tenta_tts::voxcpm2::flow;
 use tenta_tts::voxcpm2::layout::{SpeechPrompt, Voice};
 use tenta_voxcpm2::oracle::{FlowRequest, Oracle};
-use tenta_voxcpm2::reference::{ReferenceCase, error};
+use tenta_voxcpm2::reference::{ReferenceCase, error, frame_major};
 use tenta_voxcpm2::resident::{GROUP_SHIFT, ResidentArena, ResidentForm};
 use tenta_voxcpm2::shape::{StackShape, VoxShape};
 use tenta_voxcpm2::weights::GgufTensors;
@@ -62,6 +62,8 @@ fn dims(shape: &VoxShape) -> VoxDims {
         fsq_scale: shape.fsq_scale,
         rope_theta: shape.rope_theta,
         vae: shape.vae.clone(),
+        encoder_dim: shape.vae_encoder_dim,
+        encoder_rates: shape.vae_encoder_rates.clone(),
         sr_bucket: shape.sr_bucket(),
         sr_buckets: shape.sr_boundaries.len() + 1,
         max_positions: shape.max_length,
@@ -157,7 +159,7 @@ fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
         .expect("the prompt's pass");
     eprintln!(
         "prompt of {} positions in {:.1} ms",
-        ids.len(),
+        prompt.positions.len(),
         started.elapsed().as_secs_f64() * 1e3
     );
     let (lm, residual) = engine.hidden_rows(slot).expect("the rows");
@@ -385,4 +387,62 @@ fn voxcpm2_round_time() {
             engine.release(seat);
         }
     }
+}
+
+#[test]
+#[ignore = "reads the voxcpm2 release and upstream's dump; runs on the Apple GPU"]
+fn voxcpm2_encodes_a_reference_as_the_oracle() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine) = engine(
+        device,
+        VoxRoom {
+            seats: 1,
+            positions: 64,
+        },
+    );
+    let oracle = Oracle::load(release()).expect("the oracle");
+    // a recording: upstream's patches of the station sentence decoded, every third sample of 48 kHz (16 kHz)
+    let case = station();
+    let mut vae = oracle.new_decoder_state();
+    let mut samples = Vec::new();
+    for patch in 0.. {
+        let latents = case.floats(&format!("p{patch:04}.patch"));
+        if latents.is_empty() {
+            break;
+        }
+        let latents = frame_major(&latents, shape.patch_frames);
+        samples.extend(
+            oracle
+                .decode_patch(&latents, &mut vae)
+                .into_iter()
+                .step_by(3),
+        );
+    }
+    let unit = shape.reference_patch_samples();
+    samples.truncate(samples.len() / unit * unit);
+    let expected = oracle.encode_reference(&samples, false);
+    let started = Instant::now();
+    let latents = engine
+        .encode_reference(device, &samples)
+        .expect("the reference's latents");
+    let elapsed = started.elapsed().as_secs_f64();
+    let again = engine.encode_reference(device, &samples).expect("again");
+    let latent_error = error(&latents, &expected);
+    eprintln!(
+        "{} samples ({:.2} s) to {} latent frames in {:.1} ms; against the oracle {latent_error:.2e}",
+        samples.len(),
+        samples.len() as f64 / 16_000.0,
+        latents.len() / shape.latent_width,
+        elapsed * 1e3
+    );
+    assert_eq!(latents.len(), expected.len());
+    assert!(latent_error < 1e-3, "the encoder's latents");
+    assert!(
+        latents
+            .iter()
+            .zip(&again)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "a function of the samples"
+    );
 }

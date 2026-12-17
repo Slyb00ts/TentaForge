@@ -92,6 +92,9 @@ pub(crate) struct VoxDims {
     pub fsq_scale: f32,
     pub rope_theta: f32,
     pub vae: VaeShape,
+    /// The VAE encoder's first width and its blocks' strides (a reference's patch is `frames · Π rates` samples).
+    pub encoder_dim: usize,
+    pub encoder_rates: Vec<usize>,
     /// The sample-rate condition's bucket and the buckets of its tables.
     pub sr_bucket: usize,
     pub sr_buckets: usize,
@@ -227,6 +230,34 @@ struct VaePlanes {
     last_channels: usize,
 }
 
+/// A strided causal convolution of the VAE encoder, run as gathered rows (`vox_im2col`) through the f32 product: its
+/// weight `outputs × row`, a row's taps input-major and zero past `inputs · kernel`.
+#[derive(Clone, Copy)]
+struct Conv {
+    weight: Floats,
+    bias: Floats,
+    inputs: usize,
+    outputs: usize,
+    kernel: usize,
+    stride: usize,
+    pad: usize,
+    row: usize,
+}
+
+struct DownPlanes {
+    channels: usize,
+    units: Vec<UnitPlanes>,
+    alpha: Floats,
+    down: Conv,
+}
+
+/// **The VAE encoder**, which makes a reference recording's latents.
+struct ReferencePlanes {
+    first: Conv,
+    blocks: Vec<DownPlanes>,
+    mu: Conv,
+}
+
 struct Planes {
     embed: Product,
     base: StackPlanes,
@@ -251,6 +282,7 @@ struct Planes {
     /// `delta_time_mlp(sin(0))`, which every time row adds.
     time_delta: Floats,
     vae: VaePlanes,
+    reference: ReferencePlanes,
 }
 
 struct Pipes {
@@ -267,6 +299,7 @@ struct Pipes {
     depthwise: MetalPipeline,
     keep_context: MetalPipeline,
     up_gather: MetalPipeline,
+    im2col: MetalPipeline,
     last: MetalPipeline,
     gemm: MetalPipeline,
 }
@@ -305,7 +338,13 @@ const TIME: usize = 29;
 /// Two buffers a kernel binds for an output it is told not to write.
 const NOWHERE_F: usize = 30;
 const NOWHERE_H: usize = 31;
-const SLOTS: usize = 32;
+/// The reference encoder's activations, its gathered rows and its zero left contexts, grown to a call's recording.
+const ENC_A: usize = 32;
+const ENC_B: usize = 33;
+const ENC_C: usize = 34;
+const ENC_G: usize = 35;
+const ENC_ZERO: usize = 36;
+const SLOTS: usize = 37;
 
 /// A binding of a dispatch, in its kernel's buffer order: a slot, a byte offset and a length (zero: the rest of the
 /// buffer from the offset).
@@ -803,6 +842,93 @@ fn vae_planes(
     })
 }
 
+/// A dense causal convolution `{stem}` (weight-normed, PyTorch's `outputs × inputs × kernel`), its rows padded with
+/// zeros to the f32 product's whole 32-wide steps.
+#[allow(clippy::too_many_arguments)]
+fn conv(
+    look: &Lookup<'_>,
+    derived: &mut Derived,
+    stem: &str,
+    (outputs, inputs, kernel): (usize, usize, usize),
+    stride: usize,
+    pad: usize,
+) -> Result<Conv, MetalError> {
+    let taps = inputs * kernel;
+    let row = taps.next_multiple_of(32);
+    let folded = look.folded(stem, outputs, taps)?;
+    let mut padded = vec![0.0; outputs * row];
+    for (to, from) in padded.chunks_exact_mut(row).zip(folded.chunks_exact(taps)) {
+        to[..taps].copy_from_slice(from);
+    }
+    Ok(Conv {
+        weight: derived.push(&padded),
+        bias: look.floats(&format!("{stem}.bias"), outputs)?,
+        inputs,
+        outputs,
+        kernel,
+        stride,
+        pad,
+        row,
+    })
+}
+
+fn reference_planes(
+    look: &Lookup<'_>,
+    derived: &mut Derived,
+    dims: &VoxDims,
+) -> Result<ReferencePlanes, MetalError> {
+    let mut channels = dims.encoder_dim;
+    let first = conv(
+        look,
+        derived,
+        "vae.enc.conv0",
+        (channels, 1, KERNEL),
+        1,
+        KERNEL - 1,
+    )?;
+    let mut blocks = Vec::new();
+    for (index, stride) in dims.encoder_rates.iter().copied().enumerate() {
+        let stem = format!("vae.enc.blk.{index}");
+        let mut units = Vec::new();
+        for (unit, dilation) in DILATIONS.iter().copied().enumerate() {
+            let u = format!("{stem}.res.{unit}");
+            units.push(UnitPlanes {
+                alpha_in: look.floats(&format!("{u}.0.alpha"), channels)?,
+                dw: derived.push(&look.folded(&format!("{u}.1"), channels, KERNEL)?),
+                dw_bias: look.floats(&format!("{u}.1.bias"), channels)?,
+                alpha_mid: look.floats(&format!("{u}.2.alpha"), channels)?,
+                mix: derived.push(&look.folded(&format!("{u}.3"), channels, channels)?),
+                mix_bias: look.floats(&format!("{u}.3.bias"), channels)?,
+                dilation,
+                context: 0,
+            });
+        }
+        blocks.push(DownPlanes {
+            channels,
+            units,
+            alpha: look.floats(&format!("{stem}.sub.3.alpha"), channels)?,
+            down: conv(
+                look,
+                derived,
+                &format!("{stem}.sub.4"),
+                (2 * channels, channels, 2 * stride),
+                stride,
+                stride,
+            )?,
+        });
+        channels *= 2;
+    }
+    let mu = conv(
+        look,
+        derived,
+        "vae.enc.fc_mu",
+        (dims.vae.latent_dim, channels, 3),
+        1,
+        2,
+    )?;
+    Ok(ReferencePlanes { first, blocks, mu })
+}
+
 impl VoxEngine {
     /// **Builds the engine** over `arena` (the release's planes, as `planes` places them) for `room`.
     ///
@@ -836,6 +962,13 @@ impl VoxEngine {
         let (offsets, record) = context_offsets(&dims);
         let vae = vae_planes(&look, &mut derived, &dims, &offsets)?;
         let time_delta = derived.push(&vec![0.0; local]);
+        let reference = reference_planes(&look, &mut derived, &dims)?;
+        let reference_widest = reference
+            .blocks
+            .iter()
+            .map(|b| b.channels)
+            .max()
+            .unwrap_or(1);
         let planes = Planes {
             embed: look.product("tslm.token_embd.weight")?,
             base: stack_planes(&look, &dims.base)?,
@@ -862,6 +995,7 @@ impl VoxEngine {
             ],
             time_delta,
             vae,
+            reference,
         };
         let dt = [
             linear(&look, "locdit.dt_mlp.0", local)?,
@@ -888,6 +1022,7 @@ impl VoxEngine {
             depthwise: pipe("vox_depthwise")?,
             keep_context: pipe("vox_keep_context")?,
             up_gather: pipe("vox_up_gather")?,
+            im2col: pipe("vox_im2col")?,
             last: pipe("vox_last")?,
             gemm: pipe("vox_gemm")?,
         };
@@ -943,6 +1078,11 @@ impl VoxEngine {
             seats * flow::MAX_STEPS as usize * local * 4,
             16,
             16,
+            16,
+            16,
+            16,
+            16,
+            (KERNEL - 1) * DILATIONS.iter().max().copied().unwrap_or(1) * reference_widest * 4,
         ];
         let mut set = Vec::with_capacity(SLOTS);
         set.push(arena);
@@ -1104,6 +1244,117 @@ impl VoxEngine {
             self.floats_from(STATE, base, lm)?,
             self.floats_from(STATE, base + lm, lm)?,
         ))
+    }
+
+    /// Grows the buffer of `slot` to hold `bytes`.
+    fn ensure(
+        &mut self,
+        device: &MetalDevice,
+        slot: usize,
+        bytes: usize,
+    ) -> Result<(), MetalError> {
+        let held = self.set.get(slot).map_or(0, MetalBuffer::byte_len);
+        if held < bytes {
+            let buffer = device.allocate(bytes)?;
+            *self
+                .set
+                .get_mut(slot)
+                .ok_or_else(|| invalid("no such buffer"))? = buffer;
+        }
+        Ok(())
+    }
+
+    /// **A reference recording's latents** (`encode_reference`): `samples` at the reference rate, a whole number of the
+    /// reference's patches, through the VAE encoder; `patch_frames × latent` floats a patch, frame-major. A function of the
+    /// samples alone.
+    ///
+    /// # Errors
+    ///
+    /// No samples or not whole patches; memory refused; a device error.
+    pub(crate) fn encode_reference(
+        &mut self,
+        device: &MetalDevice,
+        samples: &[f32],
+    ) -> Result<Vec<f32>, MetalError> {
+        let hop: usize = self.dims.encoder_rates.iter().product();
+        let unit = self.dims.frames * hop;
+        if samples.is_empty() || !samples.len().is_multiple_of(unit) {
+            return Err(invalid(format!(
+                "a reference of {} samples is not whole patches of {unit}",
+                samples.len()
+            )));
+        }
+        let n = samples.len();
+        // every stage's activations and gathered rows
+        let reference = &self.planes.reference;
+        let mut activations = n * reference.first.outputs;
+        let mut gathered = n * reference.first.row;
+        let mut frames = n;
+        for block in &reference.blocks {
+            activations = activations.max(frames * block.channels);
+            frames /= block.down.stride;
+            gathered = gathered.max(frames * block.down.row);
+            activations = activations.max(frames * block.down.outputs);
+        }
+        gathered = gathered.max(frames * reference.mu.row);
+        let latent_frames = frames;
+        for slot in [ENC_A, ENC_B, ENC_C] {
+            self.ensure(device, slot, activations.max(n) * 4)?;
+        }
+        self.ensure(device, ENC_G, gathered * 4)?;
+        self.floats_into(ENC_A, 0, samples)?;
+        let mut uploads = Uploads::default();
+        let bases = uploads.u32s(&[0]);
+        self.upload(&uploads)?;
+        let planes = &self.planes;
+        let Self {
+            set,
+            kernels,
+            pipes,
+            ..
+        } = self;
+        let g = Gpu { kernels, pipes };
+        let reference = &planes.reference;
+        let mut batch = device.batch(set)?;
+        g.conv(&mut batch, &reference.first, (ENC_A, ENC_B), n, None)?;
+        let (mut x, mut spare) = (ENC_B, ENC_A);
+        let mut frames = n;
+        for block in &reference.blocks {
+            let channels = block.channels;
+            for unit in &block.units {
+                g.depthwise(
+                    &mut batch,
+                    (x, ENC_C, ENC_ZERO),
+                    bases,
+                    (channels, frames, unit.dilation, 0),
+                    (unit.dw, unit.dw_bias),
+                    (Some(unit.alpha_in), Some(unit.alpha_mid)),
+                    1,
+                )?;
+                g.gemm(
+                    &mut batch,
+                    ENC_C,
+                    unit.mix,
+                    unit.mix_bias,
+                    x,
+                    (frames, channels, channels),
+                    true,
+                    channels,
+                )?;
+            }
+            g.conv(
+                &mut batch,
+                &block.down,
+                (x, spare),
+                frames,
+                Some(block.alpha),
+            )?;
+            frames /= block.down.stride;
+            std::mem::swap(&mut x, &mut spare);
+        }
+        g.conv(&mut batch, &reference.mu, (x, spare), frames, None)?;
+        batch.finish()?;
+        self.floats_from(spare, 0, latent_frames * self.dims.vae.latent_dim)
     }
 
     /// Releases a seat slot.
@@ -2424,8 +2675,7 @@ impl<'a> Gpu<'a> {
     fn depthwise(
         &self,
         batch: &mut MetalBatch<'a>,
-        x: usize,
-        out: usize,
+        (x, out, state): (usize, usize, usize),
         bases: usize,
         (channels, frames, dilation, offset): (usize, usize, usize, usize),
         (weight, bias): (Floats, Floats),
@@ -2438,7 +2688,7 @@ impl<'a> Gpu<'a> {
             [
                 read(x),
                 records(bases),
-                read(STATE),
+                read(state),
                 floats_read(weight),
                 floats_read(bias),
                 floats_read(alpha_in.unwrap_or(bias)),
@@ -2459,6 +2709,50 @@ impl<'a> Gpu<'a> {
         )
     }
 
+    /// A strided causal convolution over `frames` frames of `io.0`: its gathered rows (Snake by `alpha` first where
+    /// given) into [`ENC_G`], then the product into `io.1`.
+    fn conv(
+        &self,
+        batch: &mut MetalBatch<'a>,
+        conv: &Conv,
+        io: (usize, usize),
+        frames: usize,
+        alpha: Option<Floats>,
+    ) -> Result<(), MetalError> {
+        let out_frames = (conv.pad + frames - conv.kernel) / conv.stride + 1;
+        dispatch(
+            batch,
+            &self.pipes.im2col,
+            [
+                read(io.0),
+                floats_read(alpha.unwrap_or(conv.bias)),
+                write(ENC_G),
+            ],
+            &[
+                narrow(conv.inputs)?,
+                narrow(frames)?,
+                narrow(conv.kernel)?,
+                narrow(conv.stride)?,
+                narrow(conv.pad)?,
+                narrow(out_frames)?,
+                u32::from(alpha.is_some()),
+                narrow(conv.row)?,
+            ],
+            [conv.row.div_ceil(256), out_frames, 1],
+            [256, 1, 1],
+        )?;
+        self.gemm(
+            batch,
+            ENC_G,
+            conv.weight,
+            conv.bias,
+            io.1,
+            (out_frames, conv.outputs, conv.row),
+            false,
+            conv.outputs,
+        )
+    }
+
     /// **The VAE decoder** over every seat's patch in [`XLAT`] (frame-major): its samples in [`SAMPLES`], each seat's
     /// contexts advanced.
     fn decode(
@@ -2475,8 +2769,7 @@ impl<'a> Gpu<'a> {
         let mut frames = dims.frames;
         self.depthwise(
             batch,
-            XLAT,
-            V1,
+            (XLAT, V1, STATE),
             bases,
             (latent, frames, 1, vae.first_context),
             (vae.first, vae.first_bias),
@@ -2549,8 +2842,7 @@ impl<'a> Gpu<'a> {
             for unit in &block.units {
                 self.depthwise(
                     batch,
-                    next,
-                    V3,
+                    (next, V3, STATE),
                     bases,
                     (outputs, frames, unit.dilation, unit.context),
                     (unit.dw, unit.dw_bias),
