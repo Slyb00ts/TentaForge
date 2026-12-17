@@ -71,34 +71,35 @@ use super::{
     Mxfp4GemmF16T256GluKernelIr, Mxfp4GemmF16T256KernelIr, Mxfp4W4a8R32T16KernelIr,
     Mxfp4W4a8R64T16KernelIr, Mxfp4W4a8R64T64KernelIr, Mxfp4W4a8T256KernelIr,
     NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr, Nvfp4GemmF16T1KernelIr, Nvfp4GemmF16T16KernelIr,
-    Nvfp4GemmF16T32KernelIr, Nvfp4GemmF16T256KernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr,
-    PrefillQuantizeKernelIr, ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr,
-    Q4GemmF16ExpertsKernelIr, Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr,
-    Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr,
-    Q4GemvC2KernelIr, Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr,
-    Q4LoneRowKernelIr, Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr,
-    Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr,
-    Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr,
-    Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
-    Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
-    Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40GemmF16T128KernelIr,
-    Q40W4a8T256KernelIr, QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr,
-    RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr,
-    RmsRowsKernelIr, RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr,
-    RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr,
-    RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr,
-    SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
-    SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
-    StampKernelIr, StreamKernelIr, SyncProbeKernelIr, TrProbeKernelIr, W4a8KernelIr,
-    WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr,
-    argmax_pick_program, attention_decode_fused_fp8_h4_program,
-    attention_decode_fused_fp8_h8_program, attention_decode_fused_fp8_h12_program,
-    attention_decode_fused_fp8_h16_program, attention_decode_fused_fp8_program,
-    attention_decode_fused_h4_program, attention_decode_fused_h8_program,
-    attention_decode_fused_h12_program, attention_decode_fused_h16_program,
-    attention_decode_fused_program, attention_decode_int4_keys_fp8_values_program,
-    attention_decode_int4_keys_program, attention_decode_mha128_h4_program,
-    attention_decode_mha128_h8_program, attention_decode_mha128_program, attention_decode_program,
+    Nvfp4GemmF16T32KernelIr, Nvfp4GemmF16T256KernelIr, PhaseKernelIr, PrefillHalfKernelIr,
+    PrefillHalfMxKernelIr, PrefillQuantizeKernelIr, ProofKernelIr, Q4DecodeKernelIr,
+    Q4GemmF16ExpertsGluT1KernelIr, Q4GemmF16ExpertsKernelIr, Q4GemmF16ExpertsT1KernelIr,
+    Q4GemmF16KernelIr, Q4GemmF16T1KernelIr, Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr,
+    Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr, Q4GemvC2KernelIr, Q4GemvF16C2KernelIr,
+    Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr, Q4LoneRowKernelIr, Q5GemmF16KernelIr,
+    Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr, Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr,
+    Q6GemmF16KernelIr, Q6GemmF16T1KernelIr, Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr,
+    Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr, Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr,
+    Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr, Q8GemmF16T32KernelIr, Q8GemvF16KernelIr,
+    Q8QuantizeKernelIr, Q40GemmF16KernelIr, Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr,
+    Q40GemmF16T32KernelIr, Q40GemmF16T128KernelIr, Q40W4a8T256KernelIr, QsaIndexPrepKernelIr,
+    QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr, RmsBatchedKernelIr,
+    RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr, RmsRowsKernelIr, RmsRowsSigmoidKernelIr,
+    RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr, RotaryHalfKernelIr,
+    RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr, RotaryPairsTableKernelIr,
+    RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr, SigmoidGateHalfMxKernelIr,
+    SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr, SiluHalfFlatMxKernelIr, SiluHalfKernelIr,
+    SiluHalfMxKernelIr, SpeculativePickKernelIr, StampKernelIr, StreamKernelIr, SyncProbeKernelIr,
+    TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr,
+    WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
+    attention_decode_fused_fp8_h4_program, attention_decode_fused_fp8_h8_program,
+    attention_decode_fused_fp8_h12_program, attention_decode_fused_fp8_h16_program,
+    attention_decode_fused_fp8_program, attention_decode_fused_h4_program,
+    attention_decode_fused_h8_program, attention_decode_fused_h12_program,
+    attention_decode_fused_h16_program, attention_decode_fused_program,
+    attention_decode_int4_keys_fp8_values_program, attention_decode_int4_keys_program,
+    attention_decode_mha128_h4_program, attention_decode_mha128_h8_program,
+    attention_decode_mha128_program, attention_decode_program,
     attention_decode_rows_fp8_h4_program, attention_decode_rows_fp8_h8_program,
     attention_decode_rows_fp8_h12_program, attention_decode_rows_fp8_h16_program,
     attention_decode_rows_fp8_program, attention_decode_rows_h4_program,
@@ -190,6 +191,9 @@ use super::{
     mxfp4_w4a8_r64_t16_program, mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program,
     nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
     nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
+    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
+    phase_moe_route_partials_e256_program, phase_q4_gemm_f16_experts_glu_t1_program,
+    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phases_program,
     prefill_half_mx_program, prefill_half_program, prefill_quantize_program, proof_program,
     q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program,
     q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program, q4_0_w4a8_t256_program,
@@ -296,6 +300,8 @@ use crate::descriptor::KernelDescriptor;
 pub(crate) const IMAGE_BYTES: usize = 33_280;
 const DESCRIPTOR_OFFSET: usize = 256;
 const CODE_OFFSET: usize = 512;
+/// **How far a module's code lies past its descriptor**: where a body the persistent program calls begins.
+pub(crate) const CODE_PAST_DESCRIPTOR: u64 = (CODE_OFFSET - DESCRIPTOR_OFFSET) as u64;
 const CODE_BYTES: usize = 32_768;
 const S_CODE_END: [u8; 4] = [0x00, 0x00, 0x9f, 0xbf];
 
@@ -953,6 +959,35 @@ pub(super) fn build_exchange_flags(emitter: Emitter) -> Result<NativeModule, Emi
 
 pub(super) fn build_sync_probe(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, sync_probe_spec())
+}
+pub(super) fn build_phase_exchange_flags(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_exchange_flags_spec())
+}
+pub(super) fn build_phases(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phases_spec())
+}
+pub(super) fn build_phase_q8_gemm_f16_t1(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_q8_gemm_f16_t1_spec())
+}
+pub(super) fn build_phase_moe_route_partials_e256(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_moe_route_partials_e256_spec())
+}
+pub(super) fn build_phase_moe_route_e256_shared(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_moe_route_e256_shared_spec())
+}
+pub(super) fn build_phase_q4_gemm_f16_experts_glu_t1(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_q4_gemm_f16_experts_glu_t1_spec())
+}
+pub(super) fn build_phase_q4_gemm_f16_experts_t1(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_q4_gemm_f16_experts_t1_spec())
 }
 
 pub(super) fn build_moe_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -4566,6 +4601,90 @@ fn copy_columns_spec() -> ModuleSpec {
 }
 
 /// The persistent-kernel road's stage 0 probe (a diagnostic's). Highest `v7`, so the granule is zero.
+/// **The persistent program** (TF-P02-140 stage 1, `kernel-forge`'s `phases`). Its granule is asserted against the source by `kernel-forge --check`.
+fn phases_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phases-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASES.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0017,
+        source_bytes: PhaseKernelIr::PHASES.canonical_bytes(),
+        program: phases_program().to_vec(),
+    }
+}
+
+/// **`Q8GemmF16T1` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_q8_gemm_f16_t1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-q8-gemm-f16-t1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_Q8_GEMM_F16_T1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000d,
+        source_bytes: PhaseKernelIr::PHASE_Q8_GEMM_F16_T1.canonical_bytes(),
+        program: phase_q8_gemm_f16_t1_program().to_vec(),
+    }
+}
+
+/// **`MoeRoutePartialsE256` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_moe_route_partials_e256_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-moe-route-partials-e256-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_MOE_ROUTE_PARTIALS_E256.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00f_0016,
+        source_bytes: PhaseKernelIr::PHASE_MOE_ROUTE_PARTIALS_E256.canonical_bytes(),
+        program: phase_moe_route_partials_e256_program().to_vec(),
+    }
+}
+
+/// **`MoeRouteE256Shared` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_moe_route_e256_shared_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-moe-route-e256-shared-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_MOE_ROUTE_E256_SHARED.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00f_0008,
+        source_bytes: PhaseKernelIr::PHASE_MOE_ROUTE_E256_SHARED.canonical_bytes(),
+        program: phase_moe_route_e256_shared_program().to_vec(),
+    }
+}
+
+/// **`Q4GemmF16ExpertsGluT1` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_q4_gemm_f16_experts_glu_t1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-q4-gemm-f16-experts-glu-t1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_Q4_GEMM_F16_EXPERTS_GLU_T1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0015,
+        source_bytes: PhaseKernelIr::PHASE_Q4_GEMM_F16_EXPERTS_GLU_T1.canonical_bytes(),
+        program: phase_q4_gemm_f16_experts_glu_t1_program().to_vec(),
+    }
+}
+
+/// **`Q4GemmF16ExpertsT1` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_q4_gemm_f16_experts_t1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-q4-gemm-f16-experts-t1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_Q4_GEMM_F16_EXPERTS_T1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0015,
+        source_bytes: PhaseKernelIr::PHASE_Q4_GEMM_F16_EXPERTS_T1.canonical_bytes(),
+        program: phase_q4_gemm_f16_experts_t1_program().to_vec(),
+    }
+}
+
+/// **`ExchangeFlags` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_exchange_flags_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-exchange-flags-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_EXCHANGE_FLAGS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0000,
+        source_bytes: PhaseKernelIr::PHASE_EXCHANGE_FLAGS.canonical_bytes(),
+        program: phase_exchange_flags_program().to_vec(),
+    }
+}
+
 fn sync_probe_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-sync-probe-v1",
@@ -8332,6 +8451,15 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-copy-columns-v1" => Ok(copy_columns_spec()),
         "gfx1201-exchange-flags-v1" => Ok(exchange_flags_spec()),
         "gfx1201-sync-probe-v1" => Ok(sync_probe_spec()),
+        "gfx1201-phase-exchange-flags-v1" => Ok(phase_exchange_flags_spec()),
+        "gfx1201-phases-v1" => Ok(phases_spec()),
+        "gfx1201-phase-q8-gemm-f16-t1-v1" => Ok(phase_q8_gemm_f16_t1_spec()),
+        "gfx1201-phase-moe-route-partials-e256-v1" => Ok(phase_moe_route_partials_e256_spec()),
+        "gfx1201-phase-moe-route-e256-shared-v1" => Ok(phase_moe_route_e256_shared_spec()),
+        "gfx1201-phase-q4-gemm-f16-experts-glu-t1-v1" => {
+            Ok(phase_q4_gemm_f16_experts_glu_t1_spec())
+        }
+        "gfx1201-phase-q4-gemm-f16-experts-t1-v1" => Ok(phase_q4_gemm_f16_experts_t1_spec()),
         "gfx1201-moe-route-v1" => Ok(moe_route_spec()),
         "gfx1201-moe-route-e256-shared-v1" => Ok(moe_route_e256_shared_spec()),
         "gfx1201-moe-route-partials-e256-v1" => Ok(moe_route_partials_e256_spec()),

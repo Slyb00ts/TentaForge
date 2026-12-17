@@ -87,6 +87,11 @@ pub const KERNARG_BLOCK: usize = 192;
 /// eight sums and the walk's four pointers a lane of its two waves, a dword apart by 256 bytes.
 pub const Q4_EXPERTS_GLU_GROUP_SEGMENT: u32 = 3_072;
 
+/// **The persistent program's local memory** (`kernel-forge`'s `phases::GROUP_SEGMENT`): eight pairs of waves' share of
+/// the expert GLU's spill, which also holds the router's whole segment.
+pub const PHASES_GROUP_SEGMENT: u32 = 8 * Q4_EXPERTS_GLU_GROUP_SEGMENT;
+const _: () = assert!(PHASES_GROUP_SEGMENT >= MOE_ROUTE_E256_GROUP_SEGMENT);
+
 /// **Bytes one program's code object is given in the shared buffer.**
 ///
 /// A slot rather than a packed offset: `Program::index` is the slot, so a program's descriptor is
@@ -172,7 +177,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 172 * 65_536;
+pub const CODE_BYTES: u64 = 176 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -998,6 +1003,20 @@ pub enum Program {
     /// one-way flag ping-pong between two cards' uncached words, or a barrier over every resident workgroup of a grid,
     /// each timed by the device's real-time clock across its rounds; no served plan names it.
     SyncProbe,
+    /// **The persistent program** (TF-P02-140 stage 1, `kernel-forge`'s `phases`): one grid of resident workgroups walks a phase table, each phase a launched program's body called in place over that program's workgroups, a grid barrier where the launched plan waited.
+    Phases,
+    /// **`Q8GemmF16T1` as a body [`Self::Phases`] calls**: never launched.
+    PhaseQ8GemmF16T1,
+    /// **`MoeRoutePartialsE256` as a body [`Self::Phases`] calls**: never launched.
+    PhaseMoeRoutePartialsE256,
+    /// **`MoeRouteE256Shared` as a body [`Self::Phases`] calls**: never launched.
+    PhaseMoeRouteE256Shared,
+    /// **`Q4GemmF16ExpertsGluT1` as a body [`Self::Phases`] calls**: never launched.
+    PhaseQ4GemmF16ExpertsGluT1,
+    /// **`Q4GemmF16ExpertsT1` as a body [`Self::Phases`] calls**: never launched.
+    PhaseQ4GemmF16ExpertsT1,
+    /// **`ExchangeFlags` as a body [`Self::Phases`] calls**: never launched.
+    PhaseExchangeFlags,
     /// **The routed feed-forward's router** (OLMoE, ADR-0066): one workgroup a row, the sixty-four
     /// logits as ADR-0066's product, the top eight by the selection order (NaN below every number,
     /// equal values by ascending index) in ascending expert index, and their weights
@@ -1030,7 +1049,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 305;
+    pub const COUNT: usize = 312;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1329,6 +1348,13 @@ impl Program {
         Self::CopyColumns,
         Self::ExchangeFlags,
         Self::SyncProbe,
+        Self::Phases,
+        Self::PhaseQ8GemmF16T1,
+        Self::PhaseMoeRoutePartialsE256,
+        Self::PhaseMoeRouteE256Shared,
+        Self::PhaseQ4GemmF16ExpertsGluT1,
+        Self::PhaseQ4GemmF16ExpertsT1,
+        Self::PhaseExchangeFlags,
         Self::MoeRoute,
         Self::MoeRouteE256Shared,
         Self::MoeRoutePartialsE256,
@@ -1588,6 +1614,13 @@ impl Program {
             Self::CopyColumns => "emit_copy_columns",
             Self::ExchangeFlags => "emit_exchange_flags",
             Self::SyncProbe => "emit_sync_probe",
+            Self::Phases => "emit_phases",
+            Self::PhaseQ8GemmF16T1 => "emit_phase_q8_gemm_f16_t1",
+            Self::PhaseMoeRoutePartialsE256 => "emit_phase_moe_route_partials_e256",
+            Self::PhaseMoeRouteE256Shared => "emit_phase_moe_route_e256_shared",
+            Self::PhaseQ4GemmF16ExpertsGluT1 => "emit_phase_q4_gemm_f16_experts_glu_t1",
+            Self::PhaseQ4GemmF16ExpertsT1 => "emit_phase_q4_gemm_f16_experts_t1",
+            Self::PhaseExchangeFlags => "emit_phase_exchange_flags",
             Self::MoeRoute => "emit_moe_route",
             Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
             Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
@@ -1945,6 +1978,13 @@ impl Program {
             Self::CopyColumns => emitter.emit_copy_columns(),
             Self::ExchangeFlags => emitter.emit_exchange_flags(),
             Self::SyncProbe => emitter.emit_sync_probe(),
+            Self::Phases => emitter.emit_phases(),
+            Self::PhaseQ8GemmF16T1 => emitter.emit_phase_q8_gemm_f16_t1(),
+            Self::PhaseMoeRoutePartialsE256 => emitter.emit_phase_moe_route_partials_e256(),
+            Self::PhaseMoeRouteE256Shared => emitter.emit_phase_moe_route_e256_shared(),
+            Self::PhaseQ4GemmF16ExpertsGluT1 => emitter.emit_phase_q4_gemm_f16_experts_glu_t1(),
+            Self::PhaseQ4GemmF16ExpertsT1 => emitter.emit_phase_q4_gemm_f16_experts_t1(),
+            Self::PhaseExchangeFlags => emitter.emit_phase_exchange_flags(),
             Self::MoeRoute => emitter.emit_moe_route(),
             Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
             Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
@@ -2310,6 +2350,15 @@ impl Program {
             Self::CopyColumns => Some("copy_columns_gfx1201_v1.s"),
             Self::ExchangeFlags => Some("exchange_flags_gfx1201_v1.s"),
             Self::SyncProbe => Some("sync_probe_gfx1201_v1.s"),
+            Self::Phases => Some("phases_gfx1201_v1.s"),
+            Self::PhaseQ8GemmF16T1 => Some("phase_q8_gemm_f16_t1_gfx1201_v1.s"),
+            Self::PhaseMoeRoutePartialsE256 => Some("phase_moe_route_partials_e256_gfx1201_v1.s"),
+            Self::PhaseMoeRouteE256Shared => Some("phase_moe_route_e256_shared_gfx1201_v1.s"),
+            Self::PhaseQ4GemmF16ExpertsGluT1 => {
+                Some("phase_q4_gemm_f16_experts_glu_t1_gfx1201_v1.s")
+            }
+            Self::PhaseQ4GemmF16ExpertsT1 => Some("phase_q4_gemm_f16_experts_t1_gfx1201_v1.s"),
+            Self::PhaseExchangeFlags => Some("phase_exchange_flags_gfx1201_v1.s"),
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
             Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
             Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
@@ -2672,6 +2721,13 @@ impl Program {
             Self::CopyColumns => COPY_THREADS as u16,
             Self::ExchangeFlags => 32,
             Self::SyncProbe => 32,
+            Self::Phases => 512,
+            Self::PhaseQ8GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::PhaseMoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
+            Self::PhaseMoeRouteE256Shared => MOE_ROUTE_THREADS,
+            Self::PhaseQ4GemmF16ExpertsGluT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::PhaseQ4GemmF16ExpertsT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::PhaseExchangeFlags => 32,
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
             Self::MoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
@@ -2992,7 +3048,14 @@ impl Program {
             | Self::AttentionFlashH128x32H8
             | Self::CopyColumns
             | Self::ExchangeFlags
-            | Self::SyncProbe => 0,
+            | Self::SyncProbe
+            | Self::PhaseQ8GemmF16T1
+            | Self::PhaseMoeRoutePartialsE256
+            | Self::PhaseQ4GemmF16ExpertsT1
+            | Self::PhaseExchangeFlags => 0,
+            Self::Phases => PHASES_GROUP_SEGMENT,
+            Self::PhaseMoeRouteE256Shared => MOE_ROUTE_E256_GROUP_SEGMENT,
+            Self::PhaseQ4GemmF16ExpertsGluT1 => Q4_EXPERTS_GLU_GROUP_SEGMENT,
             Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {
                 ATTENTION_DECODE_GROUP_SEGMENT
             }

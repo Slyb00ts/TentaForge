@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 237] = [
+pub const COMPARED_ELSEWHERE: [&str; 244] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -410,6 +410,16 @@ pub const COMPARED_ELSEWHERE: [&str; 237] = [
     // `kernels::sync_probe_device_tests` (the persistent-kernel road's stage 0, a diagnostic's program): its rounds
     // and times, printed; no served plan names it.
     "SyncProbe",
+    // `plugin::qwen4_card_tests::qwen4_phases_answer_the_launches_bits*` (TF-P02-140 stage 1): the routed block's
+    // one-row phases walked by the persistent program, the pair's exchange its last phase, bit for bit as the launched
+    // and gated road, on one card and on a pair's ranks.
+    "Phases",
+    "PhaseQ8GemmF16T1",
+    "PhaseMoeRoutePartialsE256",
+    "PhaseMoeRouteE256Shared",
+    "PhaseQ4GemmF16ExpertsGluT1",
+    "PhaseQ4GemmF16ExpertsT1",
+    "PhaseExchangeFlags",
     // `kernels::routed_experts_device_tests` (ADR-0066, the routed feed-forward): the router's
     // experts and weights bit for bit `tenta_reference::olmoe::route` on OLMoE's layer-0 router and
     // on hostile logits; the sort against a host counting sort; a row's expert outputs bit for bit
@@ -1110,6 +1120,8 @@ pub struct DispatchRunner {
     /// **The lane a tensor group's chained pass publishes its segments on**
     /// ([`Self::select_lane`]); `None` for every other plan.
     lane: Option<usize>,
+    /// **The phase tables of this runner's arena** (TF-P02-140 stage 1): the tail past the plans' blocks.
+    phase_store: super::phases::PhaseStore,
 }
 
 /// **The argument lanes a chained greedy step alternates between** (ABI 44 group 41): one a pass
@@ -1125,6 +1137,7 @@ struct ChainLane {
     kernarg_va: u64,
     written: Vec<u8>,
     signal: CompletionSignal,
+    phase_store: super::phases::PhaseStore,
 }
 
 impl Drop for DispatchRunner {
@@ -1233,7 +1246,11 @@ fn write_changed_blocks(
 }
 
 /// The argument arena of one runner: a block for each dispatch one submission may carry.
-pub const KERNARG_ARENA_BYTES: u64 = (MAX_DISPATCHES * KERNARG_BLOCK) as u64;
+pub const KERNARG_ARENA_BYTES: u64 =
+    (MAX_DISPATCHES * KERNARG_BLOCK + super::phases::PHASE_TABLE_BYTES) as u64;
+/// **Where a runner's phase tables start in its arena** (TF-P02-140 stage 1, [`super::phases::PhaseStore`]): past
+/// every plan's argument blocks.
+const PHASE_TABLES_AT: usize = MAX_DISPATCHES * KERNARG_BLOCK;
 
 impl DispatchRunner {
     /// **Where the argument arena is cut**: the card's own memory.
@@ -1284,6 +1301,7 @@ impl DispatchRunner {
             kernarg_va,
             written: Vec::new(),
             signal,
+            phase_store: super::phases::PhaseStore::default(),
         });
         Ok(())
     }
@@ -1331,6 +1349,7 @@ impl DispatchRunner {
         std::mem::swap(&mut self.kernarg_va, &mut lane.kernarg_va);
         std::mem::swap(&mut self.written, &mut lane.written);
         std::mem::swap(&mut self.signal, &mut lane.signal);
+        std::mem::swap(&mut self.phase_store, &mut lane.phase_store);
         true
     }
 
@@ -1520,6 +1539,7 @@ impl DispatchRunner {
             chained: [None; CHAIN_LANES],
             chained_outcome: [None, None],
             lane: None,
+            phase_store: super::phases::PhaseStore::default(),
         })
     }
 
@@ -1800,6 +1820,8 @@ impl DispatchRunner {
         block: usize,
         completion: bool,
     ) -> io::Result<u64> {
+        let folded = self.fold_phases(plan)?;
+        let plan = folded.as_deref().unwrap_or(plan);
         self.finish_pending()?;
         self.settle_behind(block, plan.len())?;
         if plan.is_empty() || plan.len() > MAX_DISPATCHES {
@@ -1810,7 +1832,7 @@ impl DispatchRunner {
         }
         let base = block
             .checked_mul(KERNARG_BLOCK)
-            .filter(|base| base + plan.len() * KERNARG_BLOCK <= KERNARG_ARENA_BYTES as usize)
+            .filter(|base| base + plan.len() * KERNARG_BLOCK <= PHASE_TABLES_AT)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1975,6 +1997,8 @@ impl DispatchRunner {
         handoff: &[u64],
         completion: bool,
     ) -> io::Result<u64> {
+        let folded = self.fold_phases(plan)?;
+        let plan = folded.as_deref().unwrap_or(plan);
         self.settle_behind(block, plan.len())?;
         // **a segment's turns to the host** ([`Self::turn_to_host_after`], ABI 79 on a tensor group): taken by this
         // segment, every turn before its last dispatch
@@ -1996,7 +2020,7 @@ impl DispatchRunner {
         }
         let base = block
             .checked_mul(KERNARG_BLOCK)
-            .filter(|base| base + plan.len() * KERNARG_BLOCK <= KERNARG_ARENA_BYTES as usize)
+            .filter(|base| base + plan.len() * KERNARG_BLOCK <= PHASE_TABLES_AT)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2200,6 +2224,51 @@ impl DispatchRunner {
         }
     }
 
+    /// **A plan's routed blocks folded into persistent dispatches** (TF-P02-140 stage 1, [`super::phases::fold`]),
+    /// their tables placed in this runner's store and the next submission's turns moved with their dispatches;
+    /// `None` where the plan holds none or a new table finds no room in the store (the plan then
+    /// runs its launches, the same bits).
+    fn fold_phases(&mut self, plan: &[Dispatch]) -> io::Result<Option<Vec<Dispatch>>> {
+        let Some((mut folded, landed)) = super::phases::fold(plan) else {
+            return Ok(None);
+        };
+        for dispatch in &mut folded {
+            if dispatch.program != Program::Phases {
+                continue;
+            }
+            let descriptor_vas = &self.descriptor_vas;
+            let kernargs = &mut self.kernargs;
+            let Some(placed) = self.phase_store.place(
+                dispatch,
+                (PHASE_TABLES_AT, self.kernarg_va + PHASE_TABLES_AT as u64),
+                |index| {
+                    descriptor_vas
+                        .get(index)
+                        .map(|&descriptor| descriptor + crate::emitter::CODE_PAST_DESCRIPTOR)
+                },
+                |at, bytes| kernargs.write(at, bytes),
+            )?
+            else {
+                return Ok(None);
+            };
+            *dispatch = placed;
+            #[cfg(test)]
+            super::phases::FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut last = None;
+        for turn in &mut self.turns {
+            turn.after = landed[turn.after];
+            if last.is_some_and(|last| last >= turn.after) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "two turns to the host inside one persistent dispatch",
+                ));
+            }
+            last = Some(turn.after);
+        }
+        Ok(Some(folded))
+    }
+
     /// **Settles the plan [`Self::enqueue_behind`] left on the queue** before a plan of `blocks`
     /// argument blocks from `block` is written (TF-P02-095 S19): a plan that reaches the blocks it
     /// keeps waits for it to have finished ([`Self::wait_behind`]); any other plan leaves it, since
@@ -2257,6 +2326,8 @@ impl DispatchRunner {
     /// its own completion signal, which [`Self::wait_behind`] waits for. A plan run ahead
     /// ([`Self::leave_pending`]) stays pending, so its reader waits for it alone.
     pub(crate) fn enqueue_behind(&mut self, plan: &[Dispatch]) -> io::Result<()> {
+        let folded = self.fold_phases(plan)?;
+        let plan = folded.as_deref().unwrap_or(plan);
         if plan.is_empty() || plan.len() > BEHIND_BLOCKS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2385,6 +2456,8 @@ impl DispatchRunner {
     /// **[`Self::submit_begin`] past its waits**: the blocks written into the runner's arena, its
     /// signal armed, the packets published and committed, and the handoff announced.
     fn publish(&mut self, plan: &[Dispatch]) -> io::Result<SubmittedPlan> {
+        let folded = self.fold_phases(plan)?;
+        let plan = folded.as_deref().unwrap_or(plan);
         if plan.is_empty() || plan.len() > MAX_DISPATCHES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

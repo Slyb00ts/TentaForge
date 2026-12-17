@@ -72,9 +72,10 @@
 use super::*;
 use crate::kernels::group::frame::{leaf_form, pack_bf16, tree_add, tree_forms};
 use crate::kernels::group::{
-    Compressed, ExchangeMap, Gate, GroupCards, MAX_GROUP_CARDS, ReceiveSlots, SIGNAL_KIND_USER,
-    SIGNAL_STRIDE, TensorMeeting, TensorPeer, TensorRank, TwoShot, admit_cards, keep_mapped,
-    other_cards, pass_word, signal_bank, slot_parity, tree_addresses,
+    Compressed, ExchangeMap, FLAGS_RAISE, FLAGS_WAIT, FlagBlock, FlagRoad, Gate, GroupCards,
+    MAX_GROUP_CARDS, ReceiveSlots, SIGNAL_KIND_USER, SIGNAL_STRIDE, TensorMeeting, TensorPeer,
+    TensorRank, TwoShot, admit_cards, keep_mapped, other_cards, pass_word, signal_bank,
+    slot_parity, tree_addresses,
 };
 use crate::kernels::remote::{LOGITS_REGION, RemoteCuts, RemoteSide};
 use crate::kernels::split::{BLOCK_COLUMNS, row_run, row_run_row_major, shard_tensor, tile_rows};
@@ -730,6 +731,10 @@ pub(super) struct TensorState {
     /// Whether this card answers the rows: the first rank this process runs (rank zero in one
     /// process; a member's first rank across plugin instances, which every member answers alike).
     answers: bool,
+    /// **This card's flag block** (`tenta_tensor_parallel::flags`): the in-kernel handoff of a segment that ends in the
+    /// persistent program's routed block (`crate::kernels::phases`); `None` for a group with a remote rank, whose
+    /// handoffs cross the link.
+    flag_block: Option<Arc<FlagBlock>>,
 }
 
 /// **A grid card's place in its key-head group's merge exchange** (ADR-0049 slice S24-8): the
@@ -901,6 +906,13 @@ pub(super) struct TensorStep {
     /// **A split drafter's pass** ([`Self::draft_frame`]): its segments are published as the drafter planned them, none
     /// of the target pass's rewrites applied (they name the target's programs and buffers).
     raw: bool,
+    /// **The card's flag block where this pass hands off in the kernel** (`tenta_tensor_parallel::flags`, the
+    /// persistent program's stage 1 of 2026-12-17): a one-shot, uncompressed group in one process with no grid and no
+    /// trace; a segment that ends in the routed block the runner folds ends with the raise-and-wait, the persistent
+    /// dispatch's last phase, and the next segment opens behind no gate.
+    flag_block: Option<Arc<FlagBlock>>,
+    /// The exchanges this pass has handed off in the kernel, committed to the block once its last segment is published.
+    flags_cut: u32,
 }
 
 /// **The sum an all-reduce ended with**, as the dispatch that adds it and where that dispatch stands in
@@ -2090,11 +2102,19 @@ impl ScheduleEngine {
             group,
             cards,
         )?;
+        // **the in-kernel handoff's block** (`tenta_tensor_parallel::flags`), mapped into every card of the group this
+        // process runs; a group with a remote rank hands off through the link
+        let flag_block = if cards.any_remote() {
+            None
+        } else {
+            Some(Arc::new(FlagBlock::open(&context, group, cards)?))
+        };
         let answer = TensorPeer {
             rank: group.rank(),
             signals: signals.va(),
-            // the hybrid hands off through its signals (the flags measured no faster here)
-            flags: 0,
+            // the routed block's exchange hands off through the flags inside the persistent program; every other
+            // through its signals (the flags launched alone measured no faster here)
+            flags: flag_block.as_ref().map_or(0, |block| block.va()),
             received: received.addresses(),
             roads: received.roads(),
             logits: head.as_ref().map_or(0, |(half, _)| half.logits),
@@ -2147,6 +2167,7 @@ impl ScheduleEngine {
             exchange: ExchangeChoice::unmeasured(group.ranks()),
             remote,
             answers,
+            flag_block,
         });
         // **a group over a grid reads the host store in place**; a member of a group across plugin
         // instances keeps its ring: a copy into a reused bank waits on this card's own handoff
@@ -2656,9 +2677,24 @@ impl ScheduleEngine {
                 },
             )?))
         };
+        // the peers' flag blocks into this card's table, where every card answered one on the peer road
+        if let (Some(block), Some(road)) = (state.flag_block.as_ref(), map.flags()) {
+            block.set_peers(road);
+        }
         state.map = Some(Arc::new(map));
         state.meeting = Some(meeting);
         Ok(())
+    }
+
+    /// **The group's fence by name where a flag wait of this card failed** (`tenta_tensor_parallel::flags`): a wait
+    /// that outlasted its budget or read a failed peer's record; `None` while none stands.
+    pub(super) fn tensor_flag_refusal(&self) -> Option<io::Error> {
+        let state = self.tensor.as_ref()?;
+        state
+            .flag_block
+            .as_ref()?
+            .refusal(state.group.rank())
+            .map(io::Error::other)
     }
 
     /// **Why this card cannot run a chained greedy pass of its group now** (ABI 44 group 41);
@@ -2840,6 +2876,10 @@ impl ScheduleEngine {
                 CHAIN_BANKS * bank_signals(state.layers.len(), state.grid.is_some(), true),
                 state.meeting.as_deref(),
             );
+            // **every peer's flag wait ends on this card's failure record** (`tenta_tensor_parallel::flags`)
+            if let Some(block) = state.flag_block.as_ref() {
+                block.break_up(state.group.rank());
+            }
             // **A member releases every remote peer too** (ABI 25): its own proxies lowered, every
             // remote rank told, the link broken, so no queue or thread anywhere waits on this card
             if let Some(remote) = state.remote.as_ref() {
@@ -3068,6 +3108,25 @@ impl ScheduleEngine {
             }
             None => None,
         };
+        // a flag wait that failed fenced the group: no pass meets behind it
+        if let Some(refusal) = state
+            .flag_block
+            .as_ref()
+            .and_then(|block| block.refusal(state.group.rank()))
+        {
+            return Err(io::Error::other(refusal));
+        }
+        // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): every rank decides it alike from the group's
+        // choices, and each segment alike from its plan (`TensorStep::cut`)
+        let compress = compresses_exchange(width, exchange_fp8);
+        let flag_block = state.flag_block.clone().filter(|_| {
+            map.flags().is_some()
+                && algorithm == ExchangeAlgorithm::OneShot
+                && !compress
+                && state.grid.is_none()
+                && state.remote.is_none()
+                && trace_gate.is_none()
+        });
         // every member runs this pass at this width: a member that would run another is refused
         meeting.wait_word(pass_word(width))?;
         crate::kernels::group::count_frame(state.group.rank(), &mut state.frames)?;
@@ -3125,7 +3184,7 @@ impl ScheduleEngine {
                 }
                 w4a8
             },
-            compress: compresses_exchange(width, exchange_fp8),
+            compress,
             bf16: precision.exchange_bf16_runs_on(ranks),
             cuts: trace_gate.map(|_| Vec::new()),
             algorithm,
@@ -3137,6 +3196,8 @@ impl ScheduleEngine {
             ring_ready: None,
             ring_cuts: None,
             raw: false,
+            flag_block,
+            flags_cut: 0,
         }))
     }
 }
@@ -3317,9 +3378,29 @@ impl TensorStep {
     ) -> io::Result<()> {
         self.shape_segment(plan)?;
         self.place_turn(runner, plan)?;
+        // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): a segment that ends in the routed block the
+        // runner folds into the persistent program ends with the dispatch that raises this card's count on every peer
+        // and waits until every peer's has landed here, the persistent dispatch's last phase, so the next segment
+        // opens behind no gate; the handoff signal is lowered still where the KV ring's copy queue waits on it
+        let flagged = self
+            .flag_road()
+            .filter(|_| crate::kernels::phases::ends_in_a_fold(plan))
+            .map(|road| {
+                let count = self.flag_block.as_ref().map_or(0, |block| {
+                    block.issued().wrapping_add(self.flags_cut).wrapping_add(1)
+                });
+                road.dispatch(count, FLAGS_RAISE | FLAGS_WAIT)
+            });
+        let in_kernel = flagged.is_some();
+        if let Some(handoff) = flagged {
+            plan.push(handoff);
+            self.flags_cut += 1;
+            #[cfg(test)]
+            crate::kernels::phases::HANDED_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let (gate, handoff) = (
             self.pending_gate.take(),
-            Some(self.map.out_signals[exchange]),
+            (!in_kernel || self.ring_cuts.is_some()).then(|| self.map.out_signals[exchange]),
         );
         if let Some(cuts) = self.cuts.as_mut() {
             let mut names: Vec<String> = plan.iter().map(|d| d.program.name()).collect();
@@ -3364,8 +3445,21 @@ impl TensorStep {
         self.slot_cuts += 1;
         self.head_cut |= exchange == self.head_exchange;
         plan.clear();
-        self.pending_gate = Some(Gate::Exchange(exchange));
+        self.pending_gate = (!in_kernel).then_some(Gate::Exchange(exchange));
         Ok(())
+    }
+
+    /// **The in-kernel handoff of this pass**: the map's flag road where the pass hands off through the flags.
+    fn flag_road(&self) -> Option<&FlagRoad> {
+        self.flag_block.as_ref().and(self.map.flags())
+    }
+
+    /// **Commits the exchanges this pass handed off in the kernel** once its last segment is published: a pass cut
+    /// but discarded commits none, so no count runs ahead of the peers'.
+    fn commit_flags(&mut self) {
+        if let Some(block) = self.flag_block.as_ref() {
+            block.commit(std::mem::take(&mut self.flags_cut));
+        }
     }
 
     /// **Whether this card's pass may run in the flat form** ([`super::FLAT_ROWS_MOST`]): its
@@ -4311,6 +4405,8 @@ impl TensorStep {
             self.width,
         )?;
         let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true)?;
+        // a lane is published on the card's one queue: its exchanges count on with the plain passes'
+        self.commit_flags();
         self.next_block += last.len();
         Ok((submitted, slot_exchanges(self.slot_cuts, self.head_cut)))
     }
@@ -4356,6 +4452,7 @@ impl TensorStep {
             remote.check(&last)?;
         }
         let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true)?;
+        self.commit_flags();
         // what was published, after the rewrites, as `cut` counts it
         self.next_block += last.len();
         let published = self.begun.elapsed();
@@ -4364,6 +4461,14 @@ impl TensorStep {
             _ => None,
         };
         runner.wait_enqueued(submitted, Duration::from_secs(120))?;
+        // a wait that outlasted its budget or read a failed peer's record left this card's: the group is fenced
+        if let Some(refusal) = self
+            .flag_block
+            .as_ref()
+            .and_then(|block| block.refusal(self.rank))
+        {
+            return Err(io::Error::other(refusal));
+        }
         if let Some(line) = traced {
             eprintln!(
                 "{line} final_us={}",
@@ -4621,6 +4726,8 @@ mod head_tests {
         TensorStep {
             remote: None,
             raw: false,
+            flag_block: None,
+            flags_cut: 0,
             ring_ready: None,
             ring_cuts: None,
             head_exchange: 2,
@@ -6108,6 +6215,8 @@ mod tree_tests {
         TensorStep {
             remote: None,
             raw: false,
+            flag_block: None,
+            flags_cut: 0,
             ring_ready: None,
             ring_cuts: None,
             head_exchange: 2,

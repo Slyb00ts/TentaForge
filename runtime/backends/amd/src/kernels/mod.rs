@@ -50,6 +50,7 @@ pub mod group;
 pub mod int4_attention;
 pub mod kv_ring;
 pub mod pass_hist;
+pub(crate) mod phases;
 pub(crate) mod piper;
 #[cfg(test)]
 mod piper_device_tests;

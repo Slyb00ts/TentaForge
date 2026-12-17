@@ -328,6 +328,13 @@ mod nvfp4_gemm_f16_t16;
 mod nvfp4_gemm_f16_t256;
 mod nvfp4_gemm_f16_t32;
 mod object;
+mod phase_exchange_flags;
+mod phase_moe_route_e256_shared;
+mod phase_moe_route_partials_e256;
+mod phase_q4_gemm_f16_experts_glu_t1;
+mod phase_q4_gemm_f16_experts_t1;
+mod phase_q8_gemm_f16_t1;
+mod phases;
 mod post_norm_attention;
 mod post_norm_layer_norm;
 mod post_norm_linear_narrow;
@@ -452,7 +459,7 @@ mod wmma_rate_fp8;
 mod wmma_throughput;
 
 pub use hash::sha256;
-pub(crate) use object::IMAGE_BYTES;
+pub(crate) use object::{CODE_PAST_DESCRIPTOR, IMAGE_BYTES};
 pub use object::{EmitterManifest, NativeModule, RelocationRecord};
 pub use q4::Q4DecodeStep;
 
@@ -657,6 +664,13 @@ pub enum Instruction {
     CopyColumnsProgram,
     ExchangeFlagsProgram,
     SyncProbeProgram,
+    PhaseExchangeFlagsProgram,
+    PhasesProgram,
+    PhaseQ8GemmF16T1Program,
+    PhaseMoeRoutePartialsE256Program,
+    PhaseMoeRouteE256SharedProgram,
+    PhaseQ4GemmF16ExpertsGluT1Program,
+    PhaseQ4GemmF16ExpertsT1Program,
     MoeRouteProgram,
     MoeRouteE256SharedProgram,
     MoeRoutePartialsE256Program,
@@ -1144,6 +1158,61 @@ impl SyncProbeKernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.sync.probe.v1");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+/// **The persistent program road's kernels** (TF-P02-140 stage 1): the driver and the bodies it calls, each named by
+/// its own tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhaseKernelIr {
+    pub tag: [u8; 16],
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl PhaseKernelIr {
+    pub const PHASE_EXCHANGE_FLAGS: Self = Self {
+        tag: *b"tf.phase.xflg.v1",
+        workgroup_size: 32,
+        kernarg_bytes: 24,
+    };
+    pub const PHASES: Self = Self {
+        tag: *b"tf.phases.drv.v1",
+        workgroup_size: 512,
+        kernarg_bytes: 16,
+    };
+    pub const PHASE_Q8_GEMM_F16_T1: Self = Self {
+        tag: *b"tf.phase.q8t1.v1",
+        workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_MOE_ROUTE_PARTIALS_E256: Self = Self {
+        tag: *b"tf.phase.rtpt.v1",
+        workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_MOE_ROUTE_E256_SHARED: Self = Self {
+        tag: *b"tf.phase.rt256v1",
+        workgroup_size: 512,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_Q4_GEMM_F16_EXPERTS_GLU_T1: Self = Self {
+        tag: *b"tf.phase.q4gl.v1",
+        workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_Q4_GEMM_F16_EXPERTS_T1: Self = Self {
+        tag: *b"tf.phase.q4dn.v1",
+        workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(&self.tag);
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -7742,6 +7811,34 @@ impl Emitter {
                 output.extend_from_slice(&sync_probe::program());
                 return Ok(());
             }
+            Instruction::PhaseExchangeFlagsProgram => {
+                output.extend_from_slice(&phase_exchange_flags::program());
+                return Ok(());
+            }
+            Instruction::PhasesProgram => {
+                output.extend_from_slice(&phases::program());
+                return Ok(());
+            }
+            Instruction::PhaseQ8GemmF16T1Program => {
+                output.extend_from_slice(&phase_q8_gemm_f16_t1::program());
+                return Ok(());
+            }
+            Instruction::PhaseMoeRoutePartialsE256Program => {
+                output.extend_from_slice(&phase_moe_route_partials_e256::program());
+                return Ok(());
+            }
+            Instruction::PhaseMoeRouteE256SharedProgram => {
+                output.extend_from_slice(&phase_moe_route_e256_shared::program());
+                return Ok(());
+            }
+            Instruction::PhaseQ4GemmF16ExpertsGluT1Program => {
+                output.extend_from_slice(&phase_q4_gemm_f16_experts_glu_t1::program());
+                return Ok(());
+            }
+            Instruction::PhaseQ4GemmF16ExpertsT1Program => {
+                output.extend_from_slice(&phase_q4_gemm_f16_experts_t1::program());
+                return Ok(());
+            }
             Instruction::MoeRouteProgram => {
                 output.extend_from_slice(&moe_route::program());
                 return Ok(());
@@ -9583,6 +9680,34 @@ impl Emitter {
 
     pub fn emit_sync_probe(self) -> Result<NativeModule, EmitterError> {
         object::build_sync_probe(self)
+    }
+
+    pub fn emit_phase_exchange_flags(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_exchange_flags(self)
+    }
+
+    pub fn emit_phases(self) -> Result<NativeModule, EmitterError> {
+        object::build_phases(self)
+    }
+
+    pub fn emit_phase_q8_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_q8_gemm_f16_t1(self)
+    }
+
+    pub fn emit_phase_moe_route_partials_e256(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_moe_route_partials_e256(self)
+    }
+
+    pub fn emit_phase_moe_route_e256_shared(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_moe_route_e256_shared(self)
+    }
+
+    pub fn emit_phase_q4_gemm_f16_experts_glu_t1(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_q4_gemm_f16_experts_glu_t1(self)
+    }
+
+    pub fn emit_phase_q4_gemm_f16_experts_t1(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_q4_gemm_f16_experts_t1(self)
     }
 
     pub fn emit_moe_route(self) -> Result<NativeModule, EmitterError> {
@@ -11601,6 +11726,34 @@ fn exchange_flags_program() -> [Instruction; 1] {
 
 fn sync_probe_program() -> [Instruction; 1] {
     [Instruction::SyncProbeProgram]
+}
+
+fn phase_exchange_flags_program() -> [Instruction; 1] {
+    [Instruction::PhaseExchangeFlagsProgram]
+}
+
+fn phases_program() -> [Instruction; 1] {
+    [Instruction::PhasesProgram]
+}
+
+fn phase_q8_gemm_f16_t1_program() -> [Instruction; 1] {
+    [Instruction::PhaseQ8GemmF16T1Program]
+}
+
+fn phase_moe_route_partials_e256_program() -> [Instruction; 1] {
+    [Instruction::PhaseMoeRoutePartialsE256Program]
+}
+
+fn phase_moe_route_e256_shared_program() -> [Instruction; 1] {
+    [Instruction::PhaseMoeRouteE256SharedProgram]
+}
+
+fn phase_q4_gemm_f16_experts_glu_t1_program() -> [Instruction; 1] {
+    [Instruction::PhaseQ4GemmF16ExpertsGluT1Program]
+}
+
+fn phase_q4_gemm_f16_experts_t1_program() -> [Instruction; 1] {
+    [Instruction::PhaseQ4GemmF16ExpertsT1Program]
 }
 
 fn moe_route_program() -> [Instruction; 1] {

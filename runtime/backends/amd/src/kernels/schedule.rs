@@ -6671,6 +6671,13 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::CopyColumns
         | Program::ExchangeFlags
         | Program::SyncProbe
+        | Program::Phases
+        | Program::PhaseQ8GemmF16T1
+        | Program::PhaseMoeRoutePartialsE256
+        | Program::PhaseMoeRouteE256Shared
+        | Program::PhaseQ4GemmF16ExpertsGluT1
+        | Program::PhaseQ4GemmF16ExpertsT1
+        | Program::PhaseExchangeFlags
         | Program::F32Add
         | Program::GatedSiluQ8
         | Program::Q8Quantize
@@ -18167,7 +18174,8 @@ impl ScheduleEngine {
                 io::ErrorKind::InvalidInput,
                 "a chained pass whose side rows were never staged behind it",
             )),
-            (None, Ok(_)) => None,
+            // a flag wait of the pass that outlasted its budget or read a failed peer's record fenced the group
+            (None, Ok(_)) => self.tensor_flag_refusal(),
         };
         if let Some(error) = failure {
             settle_folds(&mut self.state_positions, &pass.folds, false);

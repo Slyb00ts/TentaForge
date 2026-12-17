@@ -1052,6 +1052,99 @@ fn qwen4_rows_under_the_acquire_walk_are_the_rows_with_every_acquire_kept() {
     executor::reset();
 }
 
+/// Lone decode steps the persistent program's test compares.
+const PHASE_STEPS: usize = 48;
+
+/// **A lone row's routed blocks run as one persistent dispatch answer their seven launches bit for bit** (TF-P02-140
+/// stage 1, `kernels::phases`): seat 0's prompt is prefilled, then stepped [`PHASE_STEPS`] greedy tokens alone (the
+/// one-row plan, whose routed blocks the runner folds), every row's bits kept: once with every run launched
+/// (`phases::LAUNCHES_ONLY`), once folded, on the same tokens. Every row must agree, the folded run must have folded,
+/// and its tables must be written in its first step and reused after (a step's tables repeat). The two runs' step
+/// times are printed (a diagnostic, not a gate figure).
+///
+/// **Mutation caught:** a body called over another launch's workgroups or argument block, a phase run before the one it
+/// waits for (a missing grid barrier), a scalar line read stale across a barrier, a narrow body's local memory shared
+/// between two pairs of waves, a body under the other denormal mode.
+fn phases_bits(pair: bool) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load_on(None, 2_048, &QUESTIONS, pair) else {
+        return;
+    };
+    let length = loaded.prompts[0].len();
+    let run = |loaded: &mut Loaded, tokens: Option<&[u32]>| -> (Vec<u64>, Vec<u32>, f64, usize) {
+        let rows = loaded.prompts_packed(&[0]);
+        let mut digests = vec![digest(&rows[0])];
+        let mut picked = vec![argmax(&rows[0])];
+        let mut tables_after_first = 0;
+        let began = std::time::Instant::now();
+        for step in 0..PHASE_STEPS {
+            let token = tokens.map_or(picked[step], |tokens| tokens[step]);
+            let rows = loaded.steps(&[(0, token, (length + step) as u64)]);
+            assert!(
+                rows[0].iter().all(|value| value.is_finite()),
+                "a row of numbers"
+            );
+            digests.push(digest(&rows[0]));
+            picked.push(argmax(&rows[0]));
+            if step == 0 {
+                tables_after_first = crate::kernels::phases::TABLES_WRITTEN
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let step_ms = began.elapsed().as_secs_f64() * 1e3 / PHASE_STEPS as f64;
+        (digests, picked, step_ms, tables_after_first)
+    };
+    crate::kernels::phases::LAUNCHES_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (launched, tokens, launched_ms, _) = run(&mut loaded, None);
+    crate::kernels::phases::LAUNCHES_ONLY.store(false, std::sync::atomic::Ordering::Relaxed);
+    let handed_off =
+        || crate::kernels::phases::HANDED_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    let launched_handoffs = handed_off();
+    let folded_before = crate::kernels::phases::FOLDED.load(std::sync::atomic::Ordering::Relaxed);
+    let (folded, _, folded_ms, tables_after_first) = run(&mut loaded, Some(&tokens));
+    let folds =
+        crate::kernels::phases::FOLDED.load(std::sync::atomic::Ordering::Relaxed) - folded_before;
+    let handoffs = handed_off() - launched_handoffs;
+    let tables = crate::kernels::phases::TABLES_WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
+    let differing = launched.iter().zip(&folded).filter(|(a, b)| a != b).count();
+    println!(
+        "qwen4 phases pair={pair} rows={} differing={differing} folds={folds} in_kernel_handoffs={handoffs} \
+         tables={tables} \
+         tables_after_first_step={tables_after_first} step_ms launched={launched_ms:.3} folded={folded_ms:.3} \
+         tokens={:?}",
+        launched.len(),
+        &tokens[..16]
+    );
+    assert!(folds > 0, "the lone steps' routed blocks folded");
+    // the launched road hands off behind its gates alone; a folded pair's routed exchanges in the kernel
+    assert_eq!(
+        launched_handoffs, 0,
+        "a launched road handed off in the kernel"
+    );
+    assert_eq!(
+        handoffs > 0,
+        pair,
+        "a pair's routed exchanges hand off in the kernel, one card's none"
+    );
+    assert_eq!(tables, tables_after_first, "a step's tables are reused");
+    assert_eq!(differing, 0, "a folded row differs from its launched row");
+    drop(loaded);
+    executor::reset();
+}
+
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_phases_answer_the_launches_bits() {
+    phases_bits(false);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
+fn qwen4_phases_answer_the_launches_bits_on_a_pair() {
+    phases_bits(true);
+}
+
 /// Greedy picks a prompt makes on the card before the oracle checks them.
 const ORACLE_PICKS: usize = 16;
 

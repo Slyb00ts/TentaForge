@@ -786,6 +786,31 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "exchange_flags_gfx1201_v1.s",
         ),
         "sync-probe" => (kernels::sync_probe::write(), "sync_probe_gfx1201_v1.s"),
+        "phases" => (kernels::phases::driver(), "phases_gfx1201_v1.s"),
+        "phase-q8-gemm-f16-t1" => (
+            kernels::phases::called(kernels::phases::Body::Q8T1),
+            kernels::phases::Body::Q8T1.file(),
+        ),
+        "phase-moe-route-partials-e256" => (
+            kernels::phases::called(kernels::phases::Body::RoutePartials),
+            kernels::phases::Body::RoutePartials.file(),
+        ),
+        "phase-moe-route-e256-shared" => (
+            kernels::phases::called(kernels::phases::Body::Route),
+            kernels::phases::Body::Route.file(),
+        ),
+        "phase-q4-gemm-f16-experts-glu-t1" => (
+            kernels::phases::called(kernels::phases::Body::ExpertsGlu),
+            kernels::phases::Body::ExpertsGlu.file(),
+        ),
+        "phase-q4-gemm-f16-experts-t1" => (
+            kernels::phases::called(kernels::phases::Body::ExpertsDown),
+            kernels::phases::Body::ExpertsDown.file(),
+        ),
+        "phase-exchange-flags" => (
+            kernels::phases::called(kernels::phases::Body::ExchangeFlags),
+            kernels::phases::Body::ExchangeFlags.file(),
+        ),
         "copy-columns" => (
             kernels::copy_flat::write_columns(),
             "copy_columns_gfx1201_v1.s",
@@ -1450,6 +1475,22 @@ const EVERY: &[(&str, &str)] = &[
     ("copy-columns", "copy_columns"),
     ("exchange-flags", "exchange_flags"),
     ("sync-probe", "sync_probe"),
+    ("phases", "phases"),
+    ("phase-q8-gemm-f16-t1", "phase_q8_gemm_f16_t1"),
+    (
+        "phase-moe-route-partials-e256",
+        "phase_moe_route_partials_e256",
+    ),
+    ("phase-moe-route-e256-shared", "phase_moe_route_e256_shared"),
+    (
+        "phase-q4-gemm-f16-experts-glu-t1",
+        "phase_q4_gemm_f16_experts_glu_t1",
+    ),
+    (
+        "phase-q4-gemm-f16-experts-t1",
+        "phase_q4_gemm_f16_experts_t1",
+    ),
+    ("phase-exchange-flags", "phase_exchange_flags"),
     ("rotary-half", "rotary_half"),
     ("rotary-int4", "rotary_int4"),
     ("rotary-partial", "rotary_partial"),
@@ -2839,6 +2880,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "FOLD_GROUP_ROWS",
     },
     HostGeometry {
+        source: "phase_q8_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/stream_layer.rs",
+        constant: "FOLD_GROUP_ROWS",
+    },
+    HostGeometry {
         source: "bf16_gemm_f16_t1_gfx1201_v1.s",
         instruction: "s_mul_i32 s17, s16,",
         shift: false,
@@ -2854,7 +2902,21 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "Q4_ONE_ROW_PRODUCT_ROWS",
     },
     HostGeometry {
+        source: "phase_q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/routed.rs",
+        constant: "Q4_ONE_ROW_PRODUCT_ROWS",
+    },
+    HostGeometry {
         source: "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "phase_q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -2869,7 +2931,21 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "Q4_ONE_ROW_PRODUCT_ROWS",
     },
     HostGeometry {
+        source: "phase_q4_gemm_f16_experts_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/routed.rs",
+        constant: "Q4_ONE_ROW_PRODUCT_ROWS",
+    },
+    HostGeometry {
         source: "q4_gemm_f16_experts_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "phase_q4_gemm_f16_experts_t1_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -3065,6 +3141,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q8_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "RESIDENT_ROW_GROUP",
+    },
+    HostGeometry {
+        source: "phase_q8_gemm_f16_t1_gfx1201_v1.s",
         instruction: "s_mul_i32 s17, s16,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
