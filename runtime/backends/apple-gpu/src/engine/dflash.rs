@@ -95,6 +95,12 @@ impl DraftGate {
 }
 
 impl DenseEngine {
+    /// **Where the prompt of `seat`'s next prefill call ends** (ABI 48): the drafter's follows skip the rows its ring
+    /// will not hold by then ([`DflashDrive::dflash_note_prompt_end`]).
+    pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
+        self.dflash_note_prompt_end(seat, prompt_end);
+    }
+
     /// Whether the drafter's context follows the passes now: under the Llama-family program, live seats do not outnumber
     /// [`DFLASH_LIVE_SEATS_MOST`]; under Gemma 4's, always (its short passes plan their follows in the stash, so a wide
     /// batch keeps drafting).

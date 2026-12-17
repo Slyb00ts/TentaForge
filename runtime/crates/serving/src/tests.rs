@@ -3055,6 +3055,8 @@ struct ScriptedSteps {
     break_even: Option<crate::concurrent::DraftBreakEven>,
     /// Every `stop_drafting` (`false`) and `resume_drafting` (`true`), as the seat and which.
     drafting_told: Vec<(u32, bool)>,
+    /// Every `let_go_drafting` (ABI 86), as the seat the device was told the gate let go.
+    let_go_told: Vec<u32>,
     /// Every `imported_tokens`, as the seat and the tokens it was told it stands at.
     imported: Vec<(u32, Vec<u32>)>,
     /// How many times the runtime asked for a coordinated probe ([`ModelStepExecutor::reprobe`]).
@@ -3614,6 +3616,7 @@ impl ScriptedSteps {
             opened: Vec::new(),
             break_even: None,
             drafting_told: Vec::new(),
+            let_go_told: Vec::new(),
             imported: Vec::new(),
             reprobes: 0,
             round_clock_restarts: 0,
@@ -4796,6 +4799,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn resume_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
         self.drafting_told.push((slot.get(), true));
+    }
+
+    fn let_go_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
+        self.let_go_told.push(slot.get());
     }
 
     fn imported_tokens(&mut self, slot: tenta_executor::slot::RequestSlotId, tokens: &[u32]) {

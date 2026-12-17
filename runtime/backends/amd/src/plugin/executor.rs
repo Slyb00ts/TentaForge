@@ -5069,6 +5069,13 @@ impl AmdBackend {
         Ok(0)
     }
 
+    /// **ABI 86's `let_go_drafting`**: the seat admitted as every group 22 word's, then its model's drafters let it go
+    /// (the resident model's `let_go_drafting`).
+    pub fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> AmdPluginResult<()> {
+        let model_raw = self.admit_seat(seat, GroupFunction::LetGoDrafting)?;
+        self.resident_model(model_raw)?.let_go_drafting(seat.slot)
+    }
+
     /// **ABI 20 group 22's `commit_verified`**: each named seat keeps the first `kept` positions of
     /// its verified run.
     pub fn commit_verified(

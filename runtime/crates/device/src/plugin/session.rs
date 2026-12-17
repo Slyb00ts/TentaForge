@@ -3447,6 +3447,14 @@ impl ExecutionFront {
         })
     }
 
+    /// **The host's gate let the request on `seat` go (ABI 86, group 22)**: see
+    /// [`crate::plugin::hosting::TrustedModelTransport::let_go_drafting`].
+    pub fn let_go_drafting(&self, seat: &crate::plugin::repr::SeatContextRepr) -> PluginResult<()> {
+        self.session.call(GroupFunction::LetGoDrafting, |adapter| {
+            adapter.let_go_drafting(seat)
+        })
+    }
+
     /// **Pairs a vision tower model with a text model (ABI 38, `tower-attachment`)**, slot for
     /// slot of their workspaces: text seat `s` reads the image rows `encode_features` left in tower
     /// seat `s`. A tower context with a null model detaches.

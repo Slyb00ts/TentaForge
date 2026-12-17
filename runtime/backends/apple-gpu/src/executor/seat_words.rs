@@ -1649,6 +1649,7 @@ impl AppleBackend {
                 }
                 let mut runs: Vec<(usize, usize, &[u32], crate::platform::Pick)> =
                     Vec::with_capacity(members.len());
+                let mut noted: Vec<usize> = Vec::with_capacity(members.len());
                 for member in members {
                     let chunk = &chunks[*member];
                     let pick = match destinations[*member].as_deref() {
@@ -1656,6 +1657,21 @@ impl AppleBackend {
                         Some(_) => crate::platform::Pick::Logits,
                         None => crate::platform::Pick::Nothing,
                     };
+                    // ABI 48: each run's prompt end, so the drafter's follows skip the rows its window will not hold
+                    // (cleared once the call answers)
+                    let member_slot = match slot(chunk.slot) {
+                        Ok(member_slot) => member_slot,
+                        Err(refusal) => {
+                            for seat in noted {
+                                engine.engine.note_prompt_end(seat, None);
+                            }
+                            return Err(PrefillRowsFailure::Partial(refusal));
+                        }
+                    };
+                    engine
+                        .engine
+                        .note_prompt_end(member_slot, usize::try_from(chunk.prompt_end).ok());
+                    noted.push(member_slot);
                     runs.push((
                         slot(chunk.slot).map_err(PrefillRowsFailure::Partial)?,
                         usize::try_from(chunk.first)
@@ -1672,6 +1688,9 @@ impl AppleBackend {
                     .step_prompts(&device_record.device, arena, &runs);
                 engine.engine.set_prompt_rows(false);
                 engine.engine.set_prompt_cut(None);
+                for seat in noted {
+                    engine.engine.note_prompt_end(seat, None);
+                }
                 let answers = answers.map_err(|refusal| failed(moved, refusal))?;
                 moved = true;
                 let mut targets: Vec<&mut SeatAnswer<'_>> = members
@@ -1756,6 +1775,8 @@ impl AppleBackend {
             };
             engine.engine.set_prompt_rows(false);
             engine.engine.set_prompt_cut(None);
+            // the note of where the prompt ends is this call's alone, whatever it answered
+            engine.engine.note_prompt_end(index, None);
             let answers = answers.map_err(|refusal| failed(moved, refusal))?;
             moved = true;
             if let Some(destination) = destination {
@@ -1981,6 +2002,14 @@ impl AppleBackend {
     pub fn verify_call_rows(&mut self, seat: &SeatContextRepr) -> AppleResult<u64> {
         self.admit_seat(seat, GroupFunction::VerifyCallRows)?;
         Ok(0)
+    }
+
+    /// **ABI 86's `let_go_drafting`**: the seat admitted as every group 22 word's, then `OK` with no effect yet: the
+    /// drafters let the seat go by their idle rule (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`) until this
+    /// backend adopts the word.
+    pub fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> AppleResult<()> {
+        self.admit_seat(seat, GroupFunction::LetGoDrafting)?;
+        Ok(())
     }
 
     /// **Ends each named seat's verify keeping a prefix of its rows** (ABI 20 group 22).

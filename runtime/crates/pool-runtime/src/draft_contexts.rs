@@ -293,6 +293,38 @@ impl LongVerdict {
     }
 }
 
+/// **The leading rows of a prompt run no drafter reads** (ABI 48, the ring's window at the prompt's end): of a run of
+/// `length` positions from `first` in a prompt ending at `prompt_end`, those below `prompt_end - ring`. A drafter whose
+/// context window holds the `ring` positions before the end of its last write holds, once the prompt's last write ends
+/// at `prompt_end`, nothing below that bound, whatever the chunks were; a drafted round reads that window only after the
+/// prompt ends. So such a row's projection and append may be skipped, its bookkeeping (where its seat's context stands,
+/// its window's base and slides) moved as an append moves it, and the window at the prompt's end and every proposal
+/// after it are the bits of a follow that wrote every row. A prompt cut short of `prompt_end` (a cancelled request, a
+/// seat set back) costs only acceptance: the target's verify decides every token. The one rule every backend's capture
+/// skips by; a backend decides only how it skips (a whole pass, [`ring_passes_over`], or the leading rows of a follow).
+#[must_use]
+pub const fn unread_rows(first: usize, length: usize, prompt_end: usize, ring: usize) -> usize {
+    let Some(bound) = prompt_end.checked_sub(ring) else {
+        return 0;
+    };
+    let unread = bound.saturating_sub(first);
+    if unread < length { unread } else { length }
+}
+
+/// **Whether a prompt run may be passed over whole**: it ends at least `ring` positions before `prompt_end`, so every
+/// row of a run of any rows is one no drafter reads ([`unread_rows`] answers its length), and a run of none stands
+/// below the window too.
+#[must_use]
+pub const fn ring_passes_over(first: usize, length: usize, prompt_end: usize, ring: usize) -> bool {
+    match first.checked_add(length) {
+        Some(end) => match end.checked_add(ring) {
+            Some(reach) => reach <= prompt_end,
+            None => false,
+        },
+        None => false,
+    }
+}
+
 /// **A seat's feed note**: whether it asked a draft since its last pass, whether it was drafting (it asked before the last
 /// pass), and the counted passes in a row it has not asked ([`after_pass`]).
 pub type FeedNote = (bool, bool, u32);
@@ -329,6 +361,20 @@ pub fn note_asked(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
     }
     if let Some((noted, _, _)) = notes.get_mut(seat) {
         *noted = true;
+    }
+}
+
+/// **Notes in `notes` that the host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`, 2026-12-17): its idle
+/// passes stand at [`DRAFTER_IDLE_PASSES`] and its ask is cleared, so no pass feeds it from this call on and the next pass
+/// that carries it lets its context go, as the idle rule did only after its count; a run from position zero (the seat's
+/// next request) starts it again. The notes are cut for `seats` seats first, as [`note_asked`] cuts them.
+pub fn note_let_go(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
+    if notes.len() != seats {
+        *notes = vec![(false, false, 0); seats];
+    }
+    if let Some(note) = notes.get_mut(seat) {
+        note.0 = false;
+        note.2 = note.2.max(DRAFTER_IDLE_PASSES);
     }
 }
 
@@ -1913,6 +1959,17 @@ impl DraftContexts {
         gone
     }
 
+    /// **The host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`, 2026-12-17): it asks no draft for the seat
+    /// again in its request, so its feed note stands idle ([`note_let_go`]) and its context goes now ([`Self::let_go`]),
+    /// where it waited out [`DRAFTER_IDLE_PASSES`] fed passes and held every chained step back while its last ask was
+    /// within a block. A seat a copy in flight pins is let go by the next pass that carries it ([`Self::note_pass`]).
+    /// Answers whether it held a context it let go now.
+    pub fn let_go_for_good(&mut self, seat: usize) -> bool {
+        let seats = self.seats();
+        note_let_go(&mut self.feed, seats, seat);
+        self.let_go(&[seat]) > 0
+    }
+
     /// **`seat`'s request drafts nothing** (the 3090's 32K prompt of 2026-12-11, refused 400 for the eight blocks its
     /// drafter's context lacked on an idle card where its key/value blocks went to the host store): a drafter's context
     /// never costs a request its promise, as its ring never does. The seat's context goes ([`Self::let_go`]'s rule: it
@@ -2833,6 +2890,46 @@ mod tests {
         assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false).len(), 1);
         assert_eq!(contexts.held(0), None, "the idle seat kept its context");
         assert_eq!(contexts.held(1), Some(23), "the asking seat was let go");
+    }
+
+    /// **A seat the host's gate let go goes at once** (ABI 86, [`DraftContexts::let_go_for_good`]): its context goes, it
+    /// feeds nothing and holds no chained step back though it asked a draft a step ago, the other seat keeps its context,
+    /// a seat a copy in flight pins feeds nothing at once and goes at the next pass that carries it once unpinned, and a
+    /// run from position zero (its next request) starts a context again.
+    ///
+    /// **Mutation caught:** a let-go that only marks the note (the context kept, the chain still held back), one that lets
+    /// a pinned seat's context go under its copy, or a note left feeding.
+    #[test]
+    fn a_seat_the_host_let_go_goes_at_once() {
+        let mut contexts = DraftContexts::new(3, 4096, 1024).unwrap();
+        let mut write = no_write();
+        for seat in 0..3 {
+            let runs = contexts.plan_append(&[(seat, 0, 23, 0)], &mut write);
+            contexts.appended(&runs);
+        }
+        let _ = contexts.plan_draft(&[(1, 23, 5)], 3, &mut write);
+        contexts.note_pass(&[(0, 1), (1, 1), (2, 1)], false);
+        assert!(contexts.feeds(1));
+        assert!(contexts.let_go_for_good(1));
+        assert_eq!(contexts.held(1), None, "the seat let go kept its context");
+        assert!(!contexts.feeds(1));
+        assert_eq!(contexts.chain_refusal(1, 24, 0), None);
+        assert_eq!(contexts.held(0), Some(23), "another seat was let go");
+        assert!(contexts.feeds(0));
+        // a pinned seat keeps its context under its copy, feeds nothing, and goes at the next pass once unpinned
+        contexts.pin_seat(2, true);
+        assert!(!contexts.let_go_for_good(2));
+        assert_eq!(contexts.held(2), Some(23));
+        assert!(!contexts.feeds(2));
+        contexts.pin_seat(2, false);
+        assert_eq!(contexts.note_pass(&[(0, 1), (2, 1)], false), vec![2]);
+        assert_eq!(contexts.held(2), None);
+        assert_eq!(contexts.held(0), Some(23));
+        // its next request starts a context from position zero
+        let runs = contexts.plan_append(&[(1, 0, 17, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(1), Some(17));
+        assert!(contexts.feeds(1));
     }
 
     /// **A lone seat let go after asking nothing at a long length keeps that length: a prompt past it builds no context
@@ -3869,5 +3966,50 @@ mod tests {
         lane.release(3);
         assert_eq!(lane.row_of(5, 1_000, Some(1_000), true), Some(0));
         assert_eq!(pass_capture_rows(1_024), 2 * 1_024 + PARKED_ROWS);
+    }
+
+    /// **The rows no drafter reads are those below the ring's window at the prompt's end**, and a run is passed over
+    /// whole exactly where it ends a ring before that end (the rule AMD's, NVIDIA's and the Apple GPU's captures held
+    /// before it was shared).
+    #[test]
+    fn a_prompts_unread_rows_lie_below_its_rings_window() {
+        // a prompt of 10,165 positions under a ring of 4,096: the window starts at 6,069
+        assert_eq!(unread_rows(0, 256, 10_165, 4_096), 256);
+        assert_eq!(unread_rows(5_888, 256, 10_165, 4_096), 181);
+        assert_eq!(unread_rows(6_069, 256, 10_165, 4_096), 0);
+        assert_eq!(unread_rows(9_984, 181, 10_165, 4_096), 0);
+        // a prompt shorter than the ring reads every row
+        assert_eq!(unread_rows(0, 256, 1_214, 4_096), 0);
+        assert_eq!(unread_rows(0, 0, 4_096, 4_096), 0);
+        for (first, length, end, ring) in [
+            (0, 256, 10_165, 4_096),
+            (5_813, 256, 10_165, 4_096),
+            (5_812, 256, 10_165, 4_096),
+            (0, 0, 4_095, 4_096),
+            (0, 0, 4_096, 4_096),
+            (1, 0, 4_096, 4_096),
+            (4_000, 0, 4_096, 4_096),
+            (1, 3, 4_100, 4_096),
+            (usize::MAX, 1, usize::MAX, 0),
+            (usize::MAX - 4, 4, usize::MAX, 4),
+        ] {
+            let before = first
+                .checked_add(length)
+                .and_then(|reach| reach.checked_add(ring))
+                .is_some_and(|reach| reach <= end);
+            assert_eq!(
+                ring_passes_over(first, length, end, ring),
+                before,
+                "{first} {length} {end} {ring}"
+            );
+            // a run of rows is passed over exactly where every row is unread
+            if length > 0 {
+                assert_eq!(
+                    before,
+                    unread_rows(first, length, end, ring) == length,
+                    "{first} {length} {end} {ring}"
+                );
+            }
+        }
     }
 }

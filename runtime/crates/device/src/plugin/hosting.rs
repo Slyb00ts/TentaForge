@@ -1214,6 +1214,13 @@ pub trait TrustedModelTransport {
     /// it before crossing; a model never asked is held to the default.
     fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64>;
 
+    /// **The host's gate let the request on `seat` go** (ABI 86, group 22): it asks no draft for the seat again in its
+    /// request, and the backend feeds its drafter nothing for the seat, lets its context go and keeps no rule of a seat
+    /// that may draft for it, until the seat's next request starts at position zero. Admitted as a seat word whose
+    /// workspace this caller owns; a live ticket on the seat refuses nothing (the backend lets a step in flight go at
+    /// its next pass boundary). `OK` with no effect where no drafter is attached.
+    fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()>;
+
     // ---- a loaded tensor graph on caller-owned tensors (ADR-0045, group 21) --------------------
 
     /// **Begins a group-13 load of a specialised graph** in place of `begin_model_load`.
@@ -8737,6 +8744,29 @@ impl TrustedModelTransport for InProcessAdapter {
             out,
         })?;
         self.settle_crossed(crossing.cross())
+    }
+
+    fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()> {
+        let function = GroupFunction::LetGoDrafting;
+        // a seat word without the live-ticket rule: the word changes no row of a step in flight, whose seat the
+        // backend lets go at its next pass boundary (ABI 86)
+        self.require_cleanup(function)?;
+        seat.admit(function)?;
+        self.admit_seat_owner(
+            seat.model,
+            seat.workspace,
+            seat.security,
+            seat.device_incarnation,
+            function,
+        )?;
+        let let_go = self
+            .speculative_verify_table()?
+            .let_go_drafting
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        match ffi::call(function, || let_go(seat)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.fenced_if_uncertain(error)),
+        }
     }
 
     fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64> {

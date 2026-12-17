@@ -7280,6 +7280,28 @@ impl LoadedModel {
         answered
     }
 
+    /// **The host's gate let `slot`'s request go** (ABI 86 group 22, `let_go_drafting`): on every card of the model (a
+    /// group's ranks each hold a share of Gemma 4's drafter), the mixed engine's feed note and shared drafter and Gemma 4's
+    /// drafter let the seat go now. Nothing where no drafter is attached.
+    pub fn let_go_drafting(&mut self, slot: u32) -> AmdPluginResult<()> {
+        let seat = self.seat_of(slot)?.index();
+        for stage in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            match stage {
+                ResidentEngine::Mixed(engine) => engine.let_go_drafting(seat),
+                ResidentEngine::Dense(engine) => {
+                    if let Some(drafter) = engine
+                        .gemma4_program_mut()
+                        .and_then(|program| program.dflash_mut())
+                    {
+                        drafter.let_go_for_good(seat);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// **Stops (or resumes) the drafts run ahead of verify passes on every card** (ABI 46): a pass
     /// whose tokens the host chooses from its rows leaves selection words that are not its commits.
     pub(crate) fn set_ahead_off(&mut self, off: bool) {

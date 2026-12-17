@@ -2965,6 +2965,17 @@ mod imp {
             self.vocabulary()
         }
 
+        /// Tests: the width of the residual a drafter's taps read (zero with no text engine).
+        #[cfg(test)]
+        pub(crate) fn dflash_hidden(&self) -> usize {
+            use crate::hybrid::DrafterHost as _;
+            match self {
+                Self::Dense(engine) => engine.drafter_widths().hidden,
+                Self::Hybrid(engine) => engine.drafter_widths().hidden,
+                _ => 0,
+            }
+        }
+
         /// **Marks the passes that follow as a prompt chunk's** (a group 31/33 chunk not marked a decode row) or not: the
         /// dense and the hybrid engine's W8A8 product reads it (`prompt_rows`); no other engine has a prompt product
         /// that a short pass would leave.
@@ -3070,11 +3081,14 @@ mod imp {
             }
         }
 
-        /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a
-        /// hybrid engine's drafter passes over the passes its window will not hold by then.
+        /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a drafter skips
+        /// the rows its window will not hold by then (a hybrid engine's whole passes, either engine's follows' leading
+        /// rows).
         pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
-            if let Self::Hybrid(engine) = self {
-                engine.note_prompt_end(seat, prompt_end);
+            match self {
+                Self::Dense(engine) => engine.note_prompt_end(seat, prompt_end),
+                Self::Hybrid(engine) => engine.note_prompt_end(seat, prompt_end),
+                _ => {}
             }
         }
 

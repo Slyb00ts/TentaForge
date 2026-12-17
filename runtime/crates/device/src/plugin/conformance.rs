@@ -381,11 +381,16 @@ pub enum ConformanceCheck {
     /// and without a fence, and asked for a well-formed list answers what the bare shape does, in both hosting modes.
     /// That refusal is the adapter's, as check 62's is.
     ShapeSuppressedTokensAreAdmitted,
+    /// **Check 68 (ABI 86): a seat let go is admitted as a seat word.** With `model-artifact-load`,
+    /// `model-execution-state` and `speculative-verify` declared (in process and over the bridge, which carries the
+    /// word), `let_go_drafting` refuses a seat context naming no workspace, never fencing; with any undeclared the host
+    /// refuses it as an undeclared capability.
+    LetGoDraftingIsAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 68] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -501,6 +506,8 @@ impl ConformanceCheck {
         Self::VerifyCallRowsFollowDeclaration,
         // Check 67, appended in its turn (ABI 85).
         Self::ShapeSuppressedTokensAreAdmitted,
+        // Check 68, appended in its turn (ABI 86).
+        Self::LetGoDraftingIsAdmitted,
     ];
 
     #[must_use]
@@ -589,6 +596,7 @@ impl ConformanceCheck {
             Self::SideRowsBehindFollowDeclaration => "side-rows-behind-follow-declaration",
             Self::VerifyCallRowsFollowDeclaration => "verify-call-rows-follow-declaration",
             Self::ShapeSuppressedTokensAreAdmitted => "shape-suppressed-tokens-are-admitted",
+            Self::LetGoDraftingIsAdmitted => "let-go-drafting-is-admitted",
         }
     }
 
@@ -971,6 +979,13 @@ impl ConformanceCheck {
                  without a fence, which is the hosting mode's admission, never the backend's. Each backend masks the \
                  words out of its head's rows behind the product, and the Apple GPU holds a served text of a file that \
                  names them to llama.cpp's (ADR-0013 amendment of 2026-12-17 on suppressed words).",
+            ),
+            Self::LetGoDraftingIsAdmitted => Some(
+                "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
+                 no model, so the word is refused for its seat before the backend is reached. What IS checked: that it \
+                 follows the declaration, that the bridge carries it, and that nothing fences. The serving crate's tests \
+                 hold the host's call at the gate's let-go, and each backend that drafts holds its served texts with a \
+                 seat let go to its own (ADR-0013 amendment of 2026-12-17 on a seat let go).",
             ),
             Self::ShapeLayerKindsAreAdmitted => Some(
                 "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
@@ -10088,6 +10103,32 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::ShapeSuppressedTokensAreAdmitted,
         outcome: suppressed_outcome,
+        not_applicable: None,
+    });
+    // **Check 68 (ABI 86)**: the word on a seat context naming no workspace.
+    let let_go_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let answer = adapter.let_go_drafting(&seat).map(|()| 0);
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::SpeculativeVerify.bit());
+        serving_support_follows_declaration(
+            expected_predicates & mask == mask,
+            &answer,
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::LetGoDraftingIsAdmitted,
+        outcome: let_go_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

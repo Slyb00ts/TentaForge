@@ -13953,7 +13953,33 @@ pub fn speculative_verify_table() -> crate::plugin::api::SpeculativeVerifyApi {
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
+        let_go_drafting: Some(let_go_drafting),
     }
+}
+
+/// **The fixture's seat let go** (ABI 86): it feeds no drafter, so a seat it holds is let go with no effect.
+extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::LetGoDrafting;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let context = match seat_context(seat, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let state = state();
+        if let Err(status) = admitted_workspace(
+            &state,
+            context.model,
+            context.workspace,
+            context.security,
+            context.device_incarnation,
+        ) {
+            return status;
+        }
+        Status::OK
+    })
 }
 
 /// **The fixture's verify-call rows** (ABI 84): zero, the default, for a workspace it holds.

@@ -2630,7 +2630,18 @@ pub fn speculative_verify_table() -> SpeculativeVerifyApi {
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
+        let_go_drafting: Some(let_go_drafting),
     }
+}
+
+/// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go (`AppleBackend::let_go_drafting`).
+extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        finish_unit(executor::backend().let_go_drafting(&seat))
+    })
 }
 
 /// **ABI 84 `verify_call_rows`**: zero, the default rows a verify call takes, for a workspace the executor admits as every

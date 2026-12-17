@@ -1804,7 +1804,7 @@ impl DenseEngine {
             self.pool
                 .prompt_completed(failure.is_none() && matches!(answer, Some(Ok(_))));
         }
-        // the last follow completes while the scratch still keeps what it read
+        // the last follow stays on the device: what it reads is the drafter's own, the capture held until it settles
         self.dflash_follow_behind(device, seat, false);
         if !held_before {
             self.scratch.hold_dropped(false);

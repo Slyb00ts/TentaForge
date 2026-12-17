@@ -2907,6 +2907,14 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// greedy step. The default keeps the seat as it was, as [`Self::stop_drafting`]'s does.
     fn resume_drafting(&mut self, _slot: RequestSlotId) {}
 
+    /// **Tells the executor that the gate let the request on `slot` go** (ABI 86, 2026-12-17): the seat drafts nothing
+    /// more in its request ([`SpeculationTally::let_go`]), so the device is told at once (group 22's `let_go_drafting`)
+    /// and stops feeding the seat's rows to its drafter and holding its steps off the chain for a draft, where it
+    /// waited out its idle count before (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`). Called beside
+    /// [`Self::stop_drafting`] where the let-go is for good, never for a hold that may resume. The default tells
+    /// nothing: the device's idle rule lets the seat go as it did.
+    fn let_go_drafting(&mut self, _slot: RequestSlotId) {}
+
     /// **Where the attached drafter's drafts stop paying** (`BackendRules::draft_break_even`, read by
     /// [`ExecutorFlowRuntime::speculating`]), `None` with no drafter attached or no row measured.
     fn draft_break_even(&self) -> Option<DraftBreakEven> {
@@ -12823,6 +12831,26 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
     }
 
+    fn let_go_drafting(&mut self, slot: RequestSlotId) {
+        if !self.drafter_attached || self.validate_slot(slot).is_err() {
+            return;
+        }
+        let Ok(seat) = self.seat_context(slot) else {
+            return;
+        };
+        // (a refusal changes nothing the host reads: the device's idle rule lets the seat go after its count, as it did
+        // before the word)
+        let answer = self.resources.execution().let_go_drafting(&seat);
+        if gate_trace() {
+            eprintln!(
+                "tenta drafter_let_go slot={slot:?} answer={}",
+                answer
+                    .as_ref()
+                    .map_or_else(|refusal| format!("{refusal:?}"), |()| "ok".to_owned())
+            );
+        }
+    }
+
     fn resume_drafting(&mut self, slot: RequestSlotId) {
         // the seat's chained step in flight is settled first (the review of cda89ea68, Medium 1): on a seat that cannot
         // rewind it is adopted, so the seat's next word takes its pick as the step it ran, and a verify the seat now
@@ -18615,6 +18643,7 @@ impl ExecutorBackend {
             {
                 if speculation.tally.let_go_alone(self.slot) {
                     executor.stop_drafting(self.slot);
+                    executor.let_go_drafting(self.slot);
                     speculation.tally.lone_chained.set(None);
                     if gate_trace() {
                         eprintln!("tenta lone_gate let_go slot={:?}", self.slot);
@@ -32435,6 +32464,10 @@ impl FlowRuntime for ExecutorFlowRuntime {
                         for slot in turn.held.iter().chain(&turn.let_go) {
                             executor.stop_drafting(*slot);
                         }
+                        // (the probe let go drafts nothing more in its request: the device is told, the held seats not)
+                        if let Some(slot) = turn.let_go {
+                            executor.let_go_drafting(slot);
+                        }
                         for slot in &turn.released {
                             executor.resume_drafting(*slot);
                         }
@@ -32948,6 +32981,7 @@ impl ExecutorFlowRuntime {
                 if let Ok(mut executor) = self.executor.try_borrow_mut() {
                     for slot in let_go {
                         executor.stop_drafting(slot);
+                        executor.let_go_drafting(slot);
                     }
                 }
             }

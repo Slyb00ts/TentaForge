@@ -3497,7 +3497,24 @@ pub(crate) fn speculative_verify_table() -> SpeculativeVerifyApi {
         attach_drafter: Some(attach_drafter),
         draft: Some(draft),
         verify_call_rows: Some(verify_call_rows),
+        let_go_drafting: Some(let_go_drafting),
     }
+}
+
+/// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go. The seat is admitted as every group 22 word's
+/// and the word answers `OK` with no effect yet: the drafter lets the seat go by its idle rule
+/// (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`) until this backend adopts the word.
+extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        finish_unit(with_seat(
+            &seat,
+            GroupFunction::LetGoDrafting,
+            |_, _| Ok(()),
+        ))
+    })
 }
 
 /// **The rows one verify call of the model takes** (ABI 84, group 22): zero, the default, but on Gemma 4's dense program

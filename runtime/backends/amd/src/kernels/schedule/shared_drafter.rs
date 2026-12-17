@@ -490,6 +490,18 @@ impl ScheduleEngine {
     /// blocks go back to the drafter's free lists, and the extents that leaves spare are the room roads' to give back
     /// ([`Self::give_back_shared_drafter_extents`]), as Gemma 4's are on the dense engine. The seat drafts nothing until a
     /// run from position zero starts it again.
+    /// **The host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`): its feed note stands idle
+    /// (`draft_contexts::note_let_go`), so no pass feeds the hybrid drafter or the shared one its rows and none chains
+    /// behind a tail that feeds them, and the shared drafter lets its context go now (`Gemma4Drafter::let_go_for_good`);
+    /// the hybrid drafter forgets it at the next pass that carries it, as it forgets a seat past its idle passes.
+    pub(crate) fn let_go_drafting(&mut self, seat: usize) {
+        let seats = self.seats();
+        tenta_pool_runtime::draft_contexts::note_let_go(&mut self.asked, seats, seat);
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.let_go_for_good(seat);
+        }
+    }
+
     pub(crate) fn shared_drafter_release(&mut self, seat: usize) {
         if let Some(drafter) = self.shared_drafter.as_deref_mut() {
             drafter.release(seat);

@@ -11581,6 +11581,89 @@ fn qwen38_27b_dflash_passes_over_what_its_ring_will_not_hold_at_the_prompts_end(
     assert_eq!(passed, whole, "passing over changed the drafts");
 }
 
+/// **A seat's prompt end is its prefill call's alone** (the review of 41714fdc0, its High; ABI 48): Gemma 4 E2B with a
+/// synthetic DFlash drafter whose ring holds 256 positions. Seat 0 first takes a prompt of 1,000 tokens through the
+/// `prefill_rows` word, told it ends at 1,000, so its follows skip the rows below 744; then, as a released and reacquired
+/// seat, a prompt of 128 tokens from position zero through `TFS2`, which names no prompt end. That prompt's rows are
+/// all followed, and the drafts after it, and the target's token, are those of a fresh seat given the same 128 tokens.
+///
+/// **Mutation.** Keep a call's note past it (`note_prompt_end(index, None)` left out of `seat_words`): the reused
+/// seat's 128 rows are taken as below the first prompt's window, skipped, and its drafts read the ring's stale rows.
+#[test]
+#[ignore = "needs the Metal device and bench/gemma-4-E2B_q4_0-it.gguf of the test models"]
+fn a_gemma4_seats_prompt_end_is_its_calls_alone() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let run = |reused: bool| -> (Vec<Vec<u32>>, u32) {
+        executor::reset();
+        let path =
+            PathBuf::from(tenta_test_models::path("")).join("bench/gemma-4-E2B_q4_0-it.gguf");
+        assert!(path.is_file(), "the test needs {}", path.display());
+        let mut stepping = Stepping::open_seated(
+            &path,
+            Seating::Bound {
+                seats: 2,
+                pool_positions: 2048,
+            },
+        );
+        let model = stepping.seat(0).model.0.raw;
+        let (vocabulary, hidden) = executor::backend()
+            .with_engine(model, |engine, _, _| {
+                (engine.dflash_vocabulary(), engine.dflash_hidden())
+            })
+            .expect("an engine");
+        let (shape, image) = synthetic_dflash_of(vocabulary, SyntheticHead::Finite, hidden);
+        executor::backend()
+            .with_engine(model, |engine, device, _| {
+                engine.attach_dflash_ring(device, &image, &shape, 256, 128)
+            })
+            .expect("an engine")
+            .expect("the drafter attaches to an empty engine");
+        if reused {
+            const FIRST: usize = 1000;
+            let first: Vec<u32> = (0..FIRST as u32)
+                .map(|index| 100 + (index * 11) % 5000)
+                .collect();
+            for (index, chunk) in first.chunks(128).enumerate() {
+                let at = (index * 128) as u64;
+                let last = (index + 1) * 128 >= FIRST;
+                let mut call = vec![(0, last, at, chunk.to_vec())];
+                if !last {
+                    call.push((1, true, 0, vec![7]));
+                }
+                stepping
+                    .prefill_rows_ending(&call, &[Some(FIRST as u64)])
+                    .unwrap_or_else(|why| panic!("the first prompt's chunk {index}: {why:?}"));
+            }
+        }
+        let prompt: Vec<u32> = (0..128_u32).map(|index| 300 + (index * 7) % 4000).collect();
+        let (event, token, _) = stepping
+            .seat_row(0, 0, &prompt, 9700)
+            .expect("the second prompt");
+        stepping
+            .adapter
+            .wait_event(event, u64::MAX)
+            .expect("waited");
+        let drafted = executor::backend()
+            .with_engine(model, |engine, device, arena| {
+                engine.dflash_batch(device, arena, &[(0, token)], 7)
+            })
+            .expect("an engine")
+            .expect("a draft");
+        (drafted, token)
+    };
+    let (fresh, fresh_token) = run(false);
+    let (reused, reused_token) = run(true);
+    assert_eq!(reused_token, fresh_token, "the target answers alike");
+    assert!(fresh.iter().all(|tokens| tokens.len() == 7), "{fresh:?}");
+    assert_eq!(
+        reused, fresh,
+        "the reused seat's drafts read another prompt's end"
+    );
+}
+
 /// **DFlash's rings are a pool, and which ring a seat holds moves no bit** (TF-P02-104, 2026-11-14):
 /// three seats over a pool of two rings. Seats 0 and 1 take the two rings with their prompts; seat 2's
 /// prompt finds the pool dry (both were followed just now) and is not followed, so it cannot draft.

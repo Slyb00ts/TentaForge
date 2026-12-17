@@ -727,7 +727,17 @@ use std::fmt;
 /// reads the masked row, as llama.cpp's logit bias does. `ModelShapeRepr` grows 448 -> 520 and the load snapshot 1080 ->
 /// 1152; the bridge carries the block; conformance check 67 `shape-suppressed-tokens-are-admitted` (67 checks), 138
 /// opcodes; ABI 84 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 85;
+///
+/// Version 86 (ADR-0013 amendment of 2026-12-17 on a seat let go) appends to group 22 the word `let_go_drafting`
+/// (id 385), mandatory with the group: the host's gate let the request on a seat go, so it asks no draft for it again in
+/// that request, and the device stops feeding the seat's rows to its drafter, lets the seat's context go and keeps no
+/// rule of a seat that may draft for it (a chained step held back, a chain broken once a draft block) from that call, not
+/// after its own idle count; `OK` with no effect where no drafter is attached, a step in flight let go at the next pass
+/// boundary. Admitted as a seat word, a live ticket on the seat refusing nothing. `SpeculativeVerifyApi` grows 48 -> 56
+/// and its wrapper 56 -> 64, so `PluginTables` grows 2456 -> 2464 and every group after 22 moves by 8; the bridge carries
+/// the word (opcode 139); conformance check 68 `let-go-drafting-is-admitted` (68 checks), 139 opcodes; ABI 85 is refused
+/// by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 86;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -44,6 +44,8 @@ struct Laned {
     lone_refused: usize,
     /// Every draft the executor was asked for.
     draft_asks: usize,
+    /// Every seat the device was told the gate let go (`let_go_drafting`, ABI 86).
+    let_go_told: Vec<u32>,
     /// The runtime's counters.
     counts: Option<SpeculationCounts>,
     /// Why each request did not speculate, by slot.
@@ -157,6 +159,7 @@ fn laned(scripts: &[Vec<u32>], wrong: &[usize], setup: &Setup, speculating: bool
             .collect(),
         lone_refused: steps.lone_refused,
         draft_asks: steps.draft_limits.len(),
+        let_go_told: steps.let_go_told.clone(),
         counts: world.runtime.speculation_counts(),
         off_reasons,
     }
@@ -734,8 +737,13 @@ fn the_runs_that_fit_are_read_off_the_bytes() {
 /// beside six plain rows; a seat any rounds leave plain eight times in a row is let go too. Every answer is speculation
 /// off's.
 ///
+/// **The device is told each seat let go at once** (ABI 86, `let_go_drafting`): once a seat, the seats the counter
+/// counts, and none where nothing was let go; a seat never told would wait out the device's idle count, its rows fed to
+/// the drafter and its steps held off the chain.
+///
 /// **Mutation.** Price every seat at a yield of one in `round_gate`: the six seats are given drafts, none is let go,
-/// and the let-go assertion fails.
+/// and the let-go assertion fails. Drop the gate's `let_go_drafting` beside its `stop_drafting`: the told seats fall
+/// short of the count and this fails.
 #[test]
 fn the_gate_lets_go_of_seats_that_propose_nothing() {
     let scripts: Vec<Vec<u32>> = (0..8).map(|seat| script(seat, 120)).collect();
@@ -792,6 +800,21 @@ fn the_gate_lets_go_of_seats_that_propose_nothing() {
         let_go(&mixed) >= 6,
         "two rings of eight: {} seats let go",
         let_go(&mixed)
+    );
+    assert!(all.let_go_told.is_empty(), "{:?}", all.let_go_told);
+    let mut told = mixed.let_go_told.clone();
+    told.sort_unstable();
+    told.dedup();
+    assert_eq!(
+        told.len(),
+        mixed.let_go_told.len(),
+        "a seat told twice: {:?}",
+        mixed.let_go_told
+    );
+    assert_eq!(
+        told.len() as u64,
+        let_go(&mixed),
+        "the device was not told every seat let go: {told:?}"
     );
 }
 

@@ -1100,6 +1100,14 @@ api_table! {
     /// for as long as it is loaded; the host asks it once a model and holds every verify word to it before crossing. A
     /// verify row's bits stay the row its plain step answers, at any width the answer allows.
     ///
+    /// **ABI 86: `let_go_drafting`**, mandatory with the group: the host's gate let the request on the seat its context
+    /// names go (`slot` the seat): it asks no draft for that seat again in its request. From the call on the backend
+    /// feeds the seat's rows to no drafter, lets the seat's drafter context go and keeps no rule of a seat that may draft
+    /// for it (a chained step it held back for a draft, a chain it broke for one), until the seat's next request starts
+    /// at position zero. A seat whose step is in flight is let go at the backend's next pass boundary, never inside that
+    /// step; the word reads no ticket and changes no row of any step. `OK` with no effect where no drafter is attached
+    /// or the seat holds no context; a `draft` naming the seat afterwards writes nothing.
+    ///
     /// **Complete on return**, as group 17 is: no event is minted and no token is an authorization.
     SpeculativeVerifyApi, "SpeculativeVerifyApi", FunctionGroup::SpeculativeVerify, {
         verify_rows: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<VerifyRunRepr>, SliceRepr<MutSliceRepr<f32>>, *mut u64) -> Status => GroupFunction::VerifyRows,
@@ -1107,6 +1115,7 @@ api_table! {
         attach_drafter: extern "C" fn(*const SeatContextRepr, *const SeatContextRepr) -> Status => GroupFunction::AttachDrafter,
         draft: extern "C" fn(ExecutableHandle, *const SeatContextRepr, u32, MutSliceRepr<u32>, *mut u64) -> Status => GroupFunction::Draft,
         verify_call_rows: extern "C" fn(*const SeatContextRepr, *mut u64) -> Status => GroupFunction::VerifyCallRows,
+        let_go_drafting: extern "C" fn(*const SeatContextRepr) -> Status => GroupFunction::LetGoDrafting,
     }
 }
 

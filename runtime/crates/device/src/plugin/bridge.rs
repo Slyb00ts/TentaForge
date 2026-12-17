@@ -334,6 +334,8 @@ pub enum Opcode {
     StageSideRows = 137,
     // ABI 84's verify-call rows: a workspace context; its reply the worker's admitted answer (a `u64`).
     VerifyCallRows = 138,
+    // ABI 86's seat let go: a seat context; its reply nothing.
+    LetGoDrafting = 139,
 }
 
 /// Maximum encoded payload, excluding the four-byte frame prefix.
@@ -777,7 +779,7 @@ pub(crate) fn checked_frame_length(current: usize, additional: usize) -> PluginR
 }
 
 impl Opcode {
-    const ALL: [Opcode; 138] = [
+    const ALL: [Opcode; 139] = [
         Opcode::Create,
         Opcode::Destroy,
         Opcode::OpenDevice,
@@ -916,6 +918,7 @@ impl Opcode {
         Opcode::SetDiskDirectory,
         Opcode::StageSideRows,
         Opcode::VerifyCallRows,
+        Opcode::LetGoDrafting,
     ];
 
     fn from_raw(raw: u32) -> PluginResult<Self> {
@@ -1078,6 +1081,7 @@ impl Opcode {
             Self::SetDiskDirectory => Some(GroupFunction::SetDiskDirectory),
             Self::StageSideRows => Some(GroupFunction::StageSideRows),
             Self::VerifyCallRows => Some(GroupFunction::VerifyCallRows),
+            Self::LetGoDrafting => Some(GroupFunction::LetGoDrafting),
         }
     }
 }
@@ -5295,6 +5299,7 @@ fn function_bearing_refusal(opcode: Opcode) -> bool {
             | Opcode::SetDiskDirectory
             | Opcode::StageSideRows
             | Opcode::VerifyCallRows
+            | Opcode::LetGoDrafting
     )
 }
 
@@ -11003,6 +11008,15 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
     /// which holds no more than [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`] vocabulary-wide rows, so a
     /// worker-hosted model takes the default whatever its plugin answers. An answer outside the word's bounds is the
     /// worker's broken bound and loses the bridge.
+    fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()> {
+        let function = GroupFunction::LetGoDrafting;
+        self.admit_seat(seat, function)?;
+        let mut encoder = Encoder::with_opcode(Opcode::LetGoDrafting);
+        seat.encode(&mut encoder);
+        let _: Unit = self.call(Opcode::LetGoDrafting, encoder)?;
+        Ok(())
+    }
+
     fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64> {
         let function = GroupFunction::VerifyCallRows;
         self.admit_local(function)?;
@@ -12801,7 +12815,7 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
             decoder.u32()?;
             decoder.usize()?;
         }
-        Opcode::VerifyCallRows => {
+        Opcode::VerifyCallRows | Opcode::LetGoDrafting => {
             SeatContextRepr::decode(decoder)?;
         }
         Opcode::RunGraph => {
@@ -15505,6 +15519,13 @@ fn dispatch(
             adapter
                 .draft(executable, &seat, last_token, &mut tokens)
                 .and_then(|written| encode_reply_into(reply, &DraftMessage { written, tokens }))
+        }
+        Opcode::LetGoDrafting => {
+            let seat = SeatContextRepr::decode(decoder)?;
+            decoder.expect_end()?;
+            adapter
+                .let_go_drafting(&seat)
+                .and_then(|()| encode_reply_into(reply, &Unit))
         }
         Opcode::VerifyCallRows => {
             let workspace = SeatContextRepr::decode(decoder)?;

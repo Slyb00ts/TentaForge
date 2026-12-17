@@ -290,6 +290,9 @@ pub(crate) struct DflashState {
     quiet: Vec<usize>,
     /// **The follows planned and not yet run** ([`DflashPending`]): `held` already counts them.
     pending: DflashPending,
+    /// **Where the prompt of each seat's last prefill call ends** (ABI 48, [`DflashDrive::dflash_note_prompt_end`]): a
+    /// row a follow plans below the ring's window at that end is one no draft reads ([`DflashPending`]'s `unread`).
+    prompt_ends: Vec<Option<usize>>,
     /// **Each seat's feed note** (`tenta_pool_runtime::draft_contexts::FeedNote`, the shared idle rule AMD's drafters keep):
     /// asked since its last pass, and the decode passes in a row it asked no draft. A seat held plain
     /// [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes is let go
@@ -312,6 +315,9 @@ pub(crate) struct DflashState {
     /// last draft pass held, a buffer each (tests).
     #[cfg(test)]
     pub(crate) made: [Vec<u64>; 2],
+    /// The rows follows skipped as read by no draft (tests, ABI 48).
+    #[cfg(test)]
+    pub(crate) skipped: usize,
 }
 
 impl DflashState {
@@ -498,7 +504,8 @@ pub(crate) use crate::dspine::DFLASH_STASH_ROWS;
 
 /// **A DFlash context follow planned and not yet run**: per stash row its seat (`usize::MAX`
 /// none), logical position, the ring base it was placed under and its rotary position; each seat's
-/// end; the slides `(seat, shift, kept, base made)` first.
+/// end; the slides `(seat, shift, kept, base made, first kept row copied)` first (a slide copies no row below the ring's
+/// window at its prompt's end, which no follow need have written).
 #[derive(Default)]
 pub(crate) struct DflashPending {
     pub(crate) rows: usize,
@@ -506,8 +513,11 @@ pub(crate) struct DflashPending {
     logical: Vec<usize>,
     base_at: Vec<usize>,
     positions: Vec<u32>,
+    /// **Rows no drafter reads** (`tenta_pool_runtime::draft_contexts::unread_rows`, ABI 48): below the ring's window at
+    /// their prompt's end, so a follow may skip their projection and append.
+    unread: Vec<bool>,
     pub(crate) end: Vec<Option<usize>>,
-    slides: Vec<(usize, usize, usize, usize)>,
+    slides: Vec<(usize, usize, usize, usize, usize)>,
 }
 
 impl DflashPending {
@@ -526,6 +536,7 @@ impl DflashPending {
             self.logical.resize(rows, 0);
             self.base_at.resize(rows, 0);
             self.positions.resize(rows, 0);
+            self.unread.resize(rows, false);
         }
         self.rows = self.rows.max(rows);
     }
@@ -550,6 +561,27 @@ pub(crate) enum DflashCost {
 
 /// Draft passes a seat may go without asking before it is no longer fed ahead.
 const QUIET_ROUNDS: usize = 16;
+
+/// **The leading rows of a follow of `total` rows it skips**, `lead` of them read by no draft (ABI 48): all of them
+/// where every row is unread and no slide rides the follow; otherwise whole tiles of 64 rows, keeping at least the rows
+/// that take the matrix tile ([`crate::kernels::MPP_MIN_TOKENS`]) where the follow took it, so every row left runs the
+/// product it ran unskipped (a follow shorter than that skips nothing).
+pub(crate) const fn follow_skip(lead: usize, total: usize, slides: bool) -> usize {
+    const TILE: usize = 64;
+    let floor = crate::kernels::MPP_MIN_TOKENS as usize;
+    if lead >= total && !slides {
+        return total;
+    }
+    if total < floor {
+        return 0;
+    }
+    let most = if lead < total - floor {
+        lead
+    } else {
+        total - floor
+    };
+    most / TILE * TILE
+}
 
 /// One run the context follows: the seat, the position its rows start at, how many rows, and the
 /// first row of the pass's captured rows.
@@ -723,6 +755,20 @@ pub(crate) trait DflashDrive: DrafterHost {
         Some(bytes)
     }
 
+    /// **Where the prompt of `seat`'s prefill call ends** (ABI 48, `prompt_end`, none unknown): the rows a follow of that
+    /// call plans below the ring's window there are skipped ([`DflashPending`]'s `unread`, fixed when the rows are
+    /// planned). The note is the call's alone: the executor notes it before the call and clears it (`None`) once the call
+    /// answers, refused or not, and a reset seat drops it, so a step that names no prompt end (a decode, another entry's
+    /// prompt) never reads an earlier request's.
+    fn dflash_note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            if state.prompt_ends.len() <= seat {
+                state.prompt_ends.resize(seat + 1, None);
+            }
+            state.prompt_ends[seat] = prompt_end;
+        }
+    }
+
     /// **Waits for a follow committed behind a pipelined prompt's pass** ([`DflashState`]'s `follow_flight`): one that
     /// failed leaves the contexts of the seats it wrote unknown (`follow_seats`; the drafter only ever costs speed).
     fn dflash_settle(&mut self) {
@@ -748,20 +794,25 @@ pub(crate) trait DflashDrive: DrafterHost {
         }
     }
 
-    /// **A pipelined prompt's follows go behind its passes** (`on`) or are waited for again (off, settling the last):
-    /// `seat`'s ring is made first, while no pass is on the device, since a follow behind the passes makes none.
+    /// **A pipelined prompt's follows go behind its passes** (`on`) or no longer (off): `seat`'s ring is made first, while
+    /// no pass is on the device, since a follow behind the passes makes none.
+    ///
+    /// Neither end waits for a follow (2026-12-17). At the start the follows planned in the stash are committed ahead
+    /// of the first pass, so the first follow behind a pass settles them with that pass already on the device; a follow
+    /// flushed behind the first pass would be settled by the next follow, holding the host on that pass while the one
+    /// after it is not yet encoded. At the end the last follow stays on the device: whatever next touches what it reads
+    /// settles it first (`take_rings`, the draft, a ring given back), so the first token never waits for it (Gemma 4
+    /// 12B's 1K prompt paid 2.8 ms for the stash's follow and 1.8 ms for the last one).
     fn dflash_follow_behind(&mut self, device: &MetalDevice, seat: usize, on: bool) {
         if self.dflash_slot().is_none() {
             return;
         }
         if on {
             self.dflash_make_rings_for(device, &[seat]);
+            self.dflash_flush(device);
         }
         if let Some(state) = self.dflash_slot_mut().as_mut() {
             state.behind = on;
-        }
-        if !on {
-            self.dflash_settle();
         }
     }
 
@@ -775,14 +826,13 @@ pub(crate) trait DflashDrive: DrafterHost {
     /// every step ran. A DSpine drafter keeps its own rule.
     fn dflash_note_pass(&mut self, runs: &[(usize, usize, usize, usize)]) {
         let seats = self.drafter_seats();
-        // a ring given back may be one a follow on the device reads
-        self.dflash_settle();
         let Some(state) = self.dflash_slot_mut().as_mut() else {
             return;
         };
         if state.feed.len() != seats {
             state.feed = vec![(false, false, 0); seats];
         }
+        let mut lets_go = Vec::new();
         for &(seat, first, count, _) in runs {
             let Some(note) = state.feed.get_mut(seat) else {
                 continue;
@@ -793,18 +843,31 @@ pub(crate) trait DflashDrive: DrafterHost {
                 *note = (false, false, 0);
             }
             *note = tenta_pool_runtime::draft_contexts::after_pass(*note, count, false);
-            let idle = note.2;
-            if idle >= tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES
+            if note.2 >= tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES
                 && state.held_at(seat).is_some()
             {
-                state.forget(seat);
-                state.give_ring(seat);
-                if let Some(drafting) = state.drafting.get_mut(seat) {
-                    *drafting = false;
-                }
-                if let Some(slot) = state.prefetched.get_mut(seat) {
-                    *slot = None;
-                }
+                lets_go.push(seat);
+            }
+        }
+        if lets_go.is_empty() {
+            return;
+        }
+        // **a ring given back may be one a follow on the device reads**: settled only then (2026-12-17). A wait at every
+        // pass held the host on a follow queued behind the pass before, so the next pass went on the device only once
+        // the host had encoded it after that wait, a bubble of a pass's encoding a pass of a pipelined prompt (Gemma 4
+        // 12B's 1K prompt 1.9 % slower with its drafter attached)
+        self.dflash_settle();
+        let Some(state) = self.dflash_slot_mut().as_mut() else {
+            return;
+        };
+        for seat in lets_go {
+            state.forget(seat);
+            state.give_ring(seat);
+            if let Some(drafting) = state.drafting.get_mut(seat) {
+                *drafting = false;
+            }
+            if let Some(slot) = state.prefetched.get_mut(seat) {
+                *slot = None;
             }
         }
     }
@@ -1014,6 +1077,7 @@ pub(crate) trait DflashDrive: DrafterHost {
             stash,
             stash_off: false,
             follow_flight: None,
+            prompt_ends: Vec::new(),
             follow_seats: Vec::new(),
             follow_capture: None,
             capture_spare,
@@ -1023,6 +1087,8 @@ pub(crate) trait DflashDrive: DrafterHost {
             pass_buffers,
             #[cfg(test)]
             made: Default::default(),
+            #[cfg(test)]
+            skipped: 0,
         }));
         Ok(())
     }
@@ -1157,6 +1223,9 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
             if let Some(drafting) = state.drafting.get_mut(seat) {
                 *drafting = false;
+            }
+            if let Some(end) = state.prompt_ends.get_mut(seat) {
+                *end = None;
             }
         }
     }
@@ -1793,15 +1862,35 @@ pub(crate) trait DflashDrive: DrafterHost {
                     "position",
                 )?);
             }
+            // the positions below the ring's window at the prompt's end (the shared rule): the run's leading rows there,
+            // and the kept rows of a slide there, are read by no draft
+            let unread_below = |first: usize, count: usize| {
+                self.dflash_slot().as_ref().map_or(0, |state| {
+                    state
+                        .prompt_ends
+                        .get(run.seat)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |prompt_end| {
+                            tenta_pool_runtime::draft_contexts::unread_rows(
+                                first, count, prompt_end, state.ring,
+                            )
+                        })
+                })
+            };
             if let Some((shift, kept)) = slide {
-                plan.slides.push((run.seat, shift, kept, base));
+                // the kept rows stand at `base..base + kept` once slid
+                plan.slides
+                    .push((run.seat, shift, kept, base, unread_below(base, kept)));
             }
+            let unread = unread_below(run.first, run.count);
             for (offset, position) in positions.into_iter().enumerate() {
                 let row = at + run.row + offset;
                 plan.seats[row] = run.seat;
                 plan.logical[row] = run.first + offset;
                 plan.base_at[row] = base;
                 plan.positions[row] = position;
+                plan.unread[row] = offset < unread;
             }
             if let Some(state) = self.dflash_slot_mut().as_mut() {
                 state.held[run.seat] = Some(end);
@@ -1864,11 +1953,13 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
         }
         // A slide is of the ring its seat holds now, by that ring's index.
-        let slides: Vec<(usize, usize, usize)> = plan
+        let slides: Vec<(usize, usize, usize, usize)> = plan
             .slides
             .iter()
-            .filter(|(seat, _, _, base)| state.base.get(*seat) == Some(base))
-            .filter_map(|&(seat, shift, kept, _)| Some((state.ring_index(seat)?, shift, kept)))
+            .filter(|(seat, _, _, base, _)| state.base.get(*seat) == Some(base))
+            .filter_map(|&(seat, shift, kept, _, from)| {
+                Some((state.ring_index(seat)?, shift, kept, from))
+            })
             .collect();
         if let Some(state) = self.dflash_slot_mut().as_mut() {
             for seat in ringless {
@@ -1877,6 +1968,26 @@ pub(crate) trait DflashDrive: DrafterHost {
                 }
             }
         }
+        // **the leading rows no draft reads are skipped** (ABI 48, `tenta_pool_runtime::draft_contexts::unread_rows`):
+        // their appends land nowhere and the rows after them take the products they took (a whole tile's rows left
+        // out, and as many rows as take the matrix tile kept)
+        let skip = follow_skip(
+            plan.unread
+                .iter()
+                .take(total)
+                .take_while(|unread| **unread)
+                .count(),
+            total,
+            !slides.is_empty(),
+        );
+        for target in targets.iter_mut().take(skip) {
+            *target = u32::MAX;
+        }
+        #[cfg(test)]
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            state.skipped += skip;
+        }
+        let any = any && targets.iter().any(|target| *target != u32::MAX);
         if !any && slides.is_empty() {
             return (Ok(()), Some(captured));
         }
@@ -1894,10 +2005,10 @@ pub(crate) trait DflashDrive: DrafterHost {
         let outcome = self.dflash_follow_device(
             device,
             &mut held,
-            (stride, from),
-            total,
-            &targets,
-            &plan.positions,
+            (stride, from + skip),
+            total - skip,
+            &targets[skip..],
+            &plan.positions[skip..],
             &slides,
         );
         // (a follow left on the device is the one just encoded: the encode settled any before it)
@@ -1918,7 +2029,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         total: usize,
         targets: &[u32],
         positions: &[u32],
-        slides: &[(usize, usize, usize)],
+        slides: &[(usize, usize, usize, usize)],
     ) -> AppleResult<()> {
         let (shape, layers, window) = {
             let state = self
@@ -2001,13 +2112,14 @@ pub(crate) trait DflashDrive: DrafterHost {
             let residual = ElementwiseShape::new(narrow(d * total, "residual")?)?;
             let copy_words = narrow(d * total, "capture")?;
             let mut batch = device.batch(&mut set)?;
-            for &(ring_index, shift, kept) in slides {
+            // (the kept rows from `from`: those before it are below the window at their prompt's end)
+            for &(ring_index, shift, kept, from) in slides {
                 let row_bytes = kv * 2;
-                let bytes = kept * row_bytes;
+                let bytes = kept.saturating_sub(from) * row_bytes;
                 if bytes == 0 || !bytes.is_multiple_of(4) {
                     continue;
                 }
-                let seat_at = ring_index * window * row_bytes;
+                let seat_at = (ring_index * window + from) * row_bytes;
                 let source_at = seat_at + shift * row_bytes;
                 let words = narrow(bytes / 4, "slide")?;
                 for ring in (0..layers).flat_map(|layer| [layer, layers + layer]) {
@@ -3065,6 +3177,7 @@ impl HybridEngine {
     /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48).
     pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
         self.prompt_end = prompt_end.map(|end| (seat, end));
+        self.dflash_note_prompt_end(seat, prompt_end);
     }
 
     /// **Whether the attached drafter may pass over a prompt pass** of `count` positions of `seat`
@@ -3087,10 +3200,7 @@ impl HybridEngine {
             return false;
         };
         held == Some(first)
-            && first
-                .checked_add(count)
-                .and_then(|end| end.checked_add(ring))
-                .is_some_and(|reach| reach <= prompt_end)
+            && tenta_pool_runtime::draft_contexts::ring_passes_over(first, count, prompt_end, ring)
     }
 
     /// **A prompt pass the drafter passes over** (ABI 48): its ring bookkeeping moves as a follow

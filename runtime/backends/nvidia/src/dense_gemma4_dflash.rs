@@ -3407,10 +3407,10 @@ impl super::super::DenseEngine {
             .collect();
         // the windows' picks joined in order: the whole row's pick, bit for bit
         let picked: Vec<u32> = greedy_pick::join_picks(&parts, &bases, read as usize)
-            .iter()
-            .map(|[token, ..]| *token)
+            .into_iter()
+            .map(proposed_word)
             .collect();
-        // a row with no number (a NaN) picks no token: the draft ends before it
+        // a row with no number above negative infinity picks no token: the draft ends before it
         let answers: Vec<Vec<u32>> = (0..requests)
             .map(|slot| {
                 picked
@@ -3431,6 +3431,14 @@ impl super::super::DenseEngine {
         }
         Ok(answers)
     }
+}
+
+/// **The word a draft row's joined pick proposes** (`greedy_pick::join_picks`' record): its token, or none (`u32::MAX`)
+/// where the row held no logit above negative infinity. Such a row's pick names the first word at negative infinity, which
+/// is a word the mask wrote there (`dflash_mask_words_f32`) where every other logit is `NaN` or negative infinity: the
+/// drafter would propose a word it never proposes (Astra on AMD's mask, 2026-12-17). The seat's draft ends before it.
+fn proposed_word([token, candidates, ..]: [u32; 4]) -> u32 {
+    if candidates == 0 { u32::MAX } else { token }
 }
 
 /// **`nvidia-drafter-trace`'s tap line** (diagnostic): the pass's `words` `f32` values of target layer `ordinal`'s
@@ -3530,6 +3538,61 @@ mod tests {
     use super::*;
     use crate::driver::Driver;
     use crate::emitter::kernels::q8_gemm;
+
+    /// **A degenerate draft row proposes nothing** ([`proposed_word`], Astra on AMD's mask, 2026-12-17): the row masked as
+    /// `dflash_mask_words_f32` masks it (negative infinity at each listed word unless it holds a `NaN`), picked a window at
+    /// a time by the pick rule and joined. Where every unmasked logit is `NaN` or negative infinity the join names a masked
+    /// word (word 0, or the first masked word of a later window), and the draft ends there instead; an all-`NaN` row and a
+    /// row with a number propose as before, never a masked word.
+    #[test]
+    fn a_draft_row_with_no_number_proposes_no_masked_word() {
+        const WINDOW: usize = 4;
+        let propose = |row: &[f32], masked: &[usize]| {
+            let row: Vec<f32> = row
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if masked.contains(&i) && !v.is_nan() {
+                        f32::NEG_INFINITY
+                    } else {
+                        *v
+                    }
+                })
+                .collect();
+            let parts: Vec<Vec<[u32; 4]>> = row
+                .chunks(WINDOW)
+                .map(|window| {
+                    let (token, count, bits) = greedy_pick::greedy_pick_reference(window);
+                    vec![[token, count, bits, 0]]
+                })
+                .collect();
+            let bases: Vec<u32> = (0..parts.len()).map(|w| (w * WINDOW) as u32).collect();
+            let joined = greedy_pick::join_picks(&parts, &bases, 1)[0];
+            (joined[0], proposed_word(joined))
+        };
+        let (nan, ninf) = (f32::NAN, f32::NEG_INFINITY);
+        // word 0 masked, every other logit negative infinity or NaN: the join names word 0, the draft proposes nothing
+        assert_eq!(
+            propose(&[2.0, ninf, ninf, ninf, ninf, ninf, ninf, ninf], &[0]),
+            (0, u32::MAX)
+        );
+        assert_eq!(
+            propose(&[2.0, nan, nan, nan, nan, nan, nan, nan], &[0]),
+            (0, u32::MAX)
+        );
+        // the first masked word of a later window
+        assert_eq!(
+            propose(&[nan, nan, nan, nan, nan, 1.0, nan, nan], &[5]),
+            (5, u32::MAX)
+        );
+        // an all-NaN row (its masked words keep their NaN) names no token either way
+        assert_eq!(propose(&[nan; 8], &[0, 5]), (u32::MAX, u32::MAX));
+        // a row with a number proposes it, never the masked word that held the largest logit
+        assert_eq!(
+            propose(&[9.0, ninf, nan, ninf, ninf, 0.5, ninf, nan], &[0]),
+            (5, 5)
+        );
+    }
 
     /// **A draft's head window is as wide as the logits buffer holds its rows** ([`head_window`]): a lone draft of fifteen
     /// rows reads Gemma 4's vocabulary in four windows of 65,536 words, a full pass of eight drafts at the buffer's

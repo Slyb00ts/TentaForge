@@ -703,16 +703,11 @@ pub(crate) enum WindowRefusal {
 /// least `capacity` positions before `prompt_end`. A window of `capacity` positions holds at most
 /// the `capacity` positions before the end of the last write ([`window_base`]), and the prompt's
 /// last write ends at `prompt_end`, so the window there starts at or past `prompt_end - capacity`
-/// whatever the chunks were and nothing of such a run is in it.
+/// whatever the chunks were and nothing of such a run is in it: the shared rule
+/// (`tenta_pool_runtime::draft_contexts::ring_passes_over`).
 #[must_use]
 pub const fn passes_over(first: usize, length: usize, prompt_end: usize, capacity: usize) -> bool {
-    match first.checked_add(length) {
-        Some(end) => match end.checked_add(capacity) {
-            Some(reach) => reach <= prompt_end,
-            None => false,
-        },
-        None => false,
-    }
+    tenta_pool_runtime::draft_contexts::ring_passes_over(first, length, prompt_end, capacity)
 }
 
 /// **Where a seat's drafter rows are copied from or to**: the bytes a seat's region spans in each

@@ -1475,6 +1475,157 @@ fn a_drafted_gemma4_prompt_on_the_pipelined_road_follows_as_pass_by_pass() {
     );
 }
 
+/// **A drafted prompt's follows skip the rows no draft reads and leave the drafter as it was** (ABI 48, the shared
+/// `tenta_pool_runtime::draft_contexts::unread_rows`): with the prompt's end noted, the rows below the ring's window at
+/// that end are neither projected nor appended, on the pipelined road and pass by pass, and the context the drafter
+/// holds after the prompt (its length and its live keys and values) and after a short decode tail, the prompt's last
+/// row and the drafter's proposals are the bits of the same prompt with no end noted, whose follows write every row.
+///
+/// **Mutation.** Mark a row unread one ring too late (`unread_rows` over `prompt_end + ring`), or let a skip break a
+/// tile's rows (`follow_skip` without its whole tiles): the live keys and values or a proposal differ, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_drafted_gemma4_prompts_unread_rows_are_skipped_bit_for_bit() {
+    use crate::hybrid::DflashDrive as _;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let length = 13 * PASS + 77;
+    let tokens = prompt(97, length);
+    let tail = prompt(103, 4)[1..].to_vec();
+    let anchor = prompt(98, 2)[1];
+    let window = (length + 64).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    assert!(
+        length > crate::dspine::DFLASH_RING + 2 * PASS,
+        "the prompt leaves rows below the ring's window"
+    );
+    let road = |pipelined: bool, noted: bool| {
+        let (mut engine, weights) = load(device, image, 1, window);
+        let arena = arena(&weights);
+        engine
+            .attach_dflash_image(
+                device,
+                crate::hybrid::DflashImage::Bytes(&drafter_image),
+                &drafter_shape,
+            )
+            .expect("the drafter attached");
+        let end = noted.then_some(length);
+        let last = if pipelined {
+            engine.note_prompt_end(0, end);
+            prompt_from(
+                &mut engine,
+                device,
+                &arena,
+                0,
+                0,
+                &tokens,
+                PASS,
+                Pick::Logits,
+            )
+            .expect("the prompt in one call")
+        } else {
+            let pieces: Vec<&[u32]> = tokens.chunks(PASS).collect();
+            let mut answers = None;
+            for (index, piece) in pieces.iter().enumerate() {
+                let pick = if index + 1 == pieces.len() {
+                    Pick::Logits
+                } else {
+                    Pick::Nothing
+                };
+                engine.note_prompt_end(0, end);
+                answers = Some(
+                    prompt_from(
+                        &mut engine,
+                        device,
+                        &arena,
+                        0,
+                        index * PASS,
+                        piece,
+                        PASS,
+                        pick,
+                    )
+                    .expect("a pass of the prompt"),
+                );
+            }
+            answers.expect("a pass")
+        };
+        let held = engine
+            .dflash_slot()
+            .as_ref()
+            .and_then(|state| state.held_at(0));
+        let prompt_context = engine.dflash_context_of(device, 0);
+        for &token in &tail {
+            engine
+                .step(device, &arena, 0, &[token], Pick::Logits)
+                .expect("a decode step");
+        }
+        let tail_context = engine.dflash_context_of(device, 0);
+        let proposals = engine
+            .dflash_draft(
+                device,
+                &arena,
+                &[crate::hybrid::DflashRequest { seat: 0, anchor }],
+                7,
+            )
+            .expect("the drafter's proposals");
+        let skipped = engine
+            .dflash_slot()
+            .as_ref()
+            .map_or(0, |state| state.skipped);
+        (
+            (
+                bits(&last.rows),
+                held,
+                proposals,
+                prompt_context,
+                tail_context,
+            ),
+            skipped,
+        )
+    };
+    let (whole, whole_skipped) = road(true, false);
+    assert_eq!(whole_skipped, 0, "a prompt with no end noted skipped rows");
+    assert!(
+        whole.3.is_some() && whole.4.is_some(),
+        "the context is not held"
+    );
+    assert_eq!(whole.1, Some(length), "the context stops short");
+    assert!(!whole.2[0].is_empty(), "the drafter proposes nothing");
+    for pipelined in [true, false] {
+        let (skipping, skipped) = road(pipelined, true);
+        assert!(
+            skipping.3 == whole.3,
+            "the keys and values after the prompt differ (pipelined {pipelined})"
+        );
+        assert!(
+            skipping.4 == whole.4,
+            "the keys and values after the decode tail differ (pipelined {pipelined})"
+        );
+        assert_eq!(
+            skipping.1, whole.1,
+            "the context's length (pipelined {pipelined})"
+        );
+        assert!(
+            skipping.0 == whole.0,
+            "the prompt's last row differs (pipelined {pipelined})"
+        );
+        assert_eq!(
+            skipping.2, whole.2,
+            "the drafter's proposals differ (pipelined {pipelined})"
+        );
+        let bound = length - crate::dspine::DFLASH_RING;
+        assert!(
+            skipped > 0 && skipped <= bound,
+            "{skipped} rows skipped of the {bound} below the window (pipelined {pipelined})"
+        );
+    }
+}
+
 /// **A seat let go by the idle rule and restarted in place from position zero is fed again** (the review of 9869e6691,
 /// its second High): its feed note starts over with its run from zero, so the restarted prompt's second pass captures,
 /// the context reaches the prompt's end and the drafter drafts for it.

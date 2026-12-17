@@ -333,11 +333,24 @@ impl<E: StepEngine> ServedModel<E> {
                     }
                     // the vocabulary head runs only if some chunk of the pass decides
                     let headless = !group.members.iter().any(|at| destination[*at].is_some());
-                    // a pass every run of which ends a ring before its prompt's end is passed over by the drafter
+                    // a pass every run of which ends a ring before its prompt's end is passed over by the drafter (the
+                    // shared rule, `tenta_pool_runtime::draft_contexts::ring_passes_over`)
                     let over = group.members.iter().all(|at| {
                         let chunk = &chunks[*at];
-                        chunk.first + group.len as u64 + crate::engine::DFLASH_RING_POSITIONS as u64
-                            <= chunk.prompt_end
+                        match (
+                            usize::try_from(chunk.first),
+                            usize::try_from(chunk.prompt_end),
+                        ) {
+                            (Ok(first), Ok(end)) => {
+                                tenta_pool_runtime::draft_contexts::ring_passes_over(
+                                    first,
+                                    group.len,
+                                    end,
+                                    crate::engine::DFLASH_RING_POSITIONS,
+                                )
+                            }
+                            _ => false,
+                        }
                     });
                     served.engine.pass_over_drafter(over);
                     // decode rows step as the decode word does; every other chunk is prompt rows
