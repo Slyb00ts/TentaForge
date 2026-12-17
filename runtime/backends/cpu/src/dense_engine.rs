@@ -130,6 +130,8 @@ pub(crate) struct DenseProgram {
     kv_layers: usize,
     head: PlaneRef,
     output_norm: Vec<f32>,
+    /// **The words no row answers** (ABI 85): set to negative infinity in every logits row a call writes.
+    suppressed: Vec<u32>,
     embedding_offset: usize,
     embedding_row_bytes: usize,
     pub(crate) vocabulary: usize,
@@ -253,7 +255,25 @@ impl DenseSeat {
     }
 }
 
+/// **The suppressed words out of `row`** (ABI 85, `decisions/ADR-0013-amendment-2026-12-17-suppressed-tokens.md`): each
+/// named element set to negative infinity, a NaN kept (so a row with no number still picks no token), an id past the row
+/// ignored.
+pub(crate) fn suppress_words(row: &mut [f32], ids: &[u32]) {
+    for id in ids {
+        if let Some(value) = row.get_mut(*id as usize)
+            && !value.is_nan()
+        {
+            *value = f32::NEG_INFINITY;
+        }
+    }
+}
+
 impl DenseProgram {
+    /// **The words no row of this program answers** (ABI 85), from the snapshot's shape.
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) {
+        self.suppressed = ids.to_vec();
+    }
+
     /// The program of a dense manifest.
     pub(crate) fn new(metadata: &ResidentMetadata, constants: &[u8]) -> io::Result<Self> {
         if metadata.gemma4.is_some() {
@@ -343,6 +363,7 @@ impl DenseProgram {
             // the program built here is exact (the contract's, what the engine tests read); the load's plan decides the mode a served decoder runs in, the integer one by default (`dense_resident::seal`)
             compute: Compute::Exact,
             parts: std::sync::Mutex::new(Vec::new()),
+            suppressed: Vec::new(),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
             gemma4: None,
             #[cfg(feature = "drift-control")]
@@ -622,6 +643,12 @@ impl DenseProgram {
                 budget -= take;
             }
             if wave.is_empty() {
+                // every row written, the suppressed words out of it (ABI 85)
+                for run in runs.iter_mut() {
+                    if let Some(row) = run.logits.as_deref_mut() {
+                        suppress_words(row, &self.suppressed);
+                    }
+                }
                 return Ok(());
             }
             self.wave(weights, runs, &wave)?;
@@ -1377,6 +1404,46 @@ fn flip_drawn(values: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The suppressed words leave no pick** (ABI 85, ADR-0013 amendment of 2026-12-17): a row whose only number is a
+    /// suppressed word's picks nothing (no candidate, greedy or sampled), a row of nothing but NaN still names no token,
+    /// an id past the row is ignored, and every other element keeps its bits.
+    ///
+    /// **Mutation.** Overwrite a NaN, or skip the mask: this fails.
+    #[test]
+    fn the_suppressed_words_leave_no_pick() {
+        use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+        let mut row = vec![f32::NEG_INFINITY; 16];
+        row[5] = 3.5;
+        suppress_words(&mut row, &[5, 40]);
+        assert!(row.iter().all(|value| *value == f32::NEG_INFINITY));
+        assert_eq!(GreedyPickRepr::of_row(&row).candidates, 0);
+        let params = SamplingParamsRepr {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            soft_cap: 0.0,
+            seed: 7,
+            position: 0,
+        };
+        assert_eq!(SampledPickRepr::of_row(&row, &params).candidates, 0);
+        let mut nan = vec![f32::NAN; 16];
+        suppress_words(&mut nan, &[5]);
+        assert!(nan.iter().all(|value| value.is_nan()));
+        assert_eq!(
+            GreedyPickRepr::of_row(&nan).token,
+            GreedyPickRepr::NONE_TOKEN
+        );
+        let mut kept: Vec<f32> = (0..16).map(|index| index as f32 - 4.0).collect();
+        let before = kept.clone();
+        suppress_words(&mut kept, &[15, 3]);
+        assert_eq!(GreedyPickRepr::of_row(&kept).token, 14);
+        for (index, (after, was)) in kept.iter().zip(&before).enumerate() {
+            if index != 15 && index != 3 {
+                assert_eq!(after.to_bits(), was.to_bits());
+            }
+        }
+    }
     use tenta_reference::bielik::{BielikShape, rank_logits, whole_model_logits};
     use tenta_reference::gguf::ReferenceGguf;
 
@@ -1586,6 +1653,7 @@ mod tests {
             isa: Isa::detect(),
             compute: Compute::Exact,
             parts: std::sync::Mutex::new(Vec::new()),
+            suppressed: Vec::new(),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
             gemma4: None,
             #[cfg(feature = "drift-control")]

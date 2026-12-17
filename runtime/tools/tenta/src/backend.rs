@@ -619,6 +619,11 @@ pub(crate) fn drafter_round(backend: Backend, id: &str) -> Option<DrafterRound> 
 ///   against 99 to 102 on the sequence-sliced pair, its first token 1 to 5 % and 7 to 10 % later
 ///   (`evidence/TF-P02-104/nvidia-gemma4-12b-drafter-sm86-20261216.md`). The lone gate holds such a request plain only
 ///   after its judging rounds and probes, and no gate takes back the drafter's capture in the prompt pass.
+///
+/// The Apple GPU's row was deleted on 2026-12-17 (the coordinator's decision): with every follow behind its pass, the
+/// same drafter over the same file drafts one client's 1K decode at 83.4 against 63.5 tokens a second over HTTP on the
+/// M5 Max, eight clients level (147.3 against 147.5 in aggregate), the prompts 1.1 % (10K) and 1.8 % (1K) behind
+/// (`evidence/TF-P02-104/apple-gemma4-12b-drafter-20261217.md`, section 3).
 const DRAFTERS_WRITTEN_ONLY: &[(&str, &str)] =
     &[("nvidia", tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH)];
 
@@ -2380,7 +2385,10 @@ pub(crate) fn mixed_pass_spans_cards(backend: Backend) -> bool {
 /// run fell from 2,578 to 1,354 t/s at 2K, `evidence/TF-P02-140/gb10-tenta-qwen4-dflash2-cells-20261210.md`). Elsewhere a
 /// drafter keeps a lone prompt off the run (NVIDIA's dense engine among them). The Apple GPU's Metal Stream program feeds
 /// it too (TF-P02-140): its taps are captured inside each pass of the run, a wide pass's followed in windows of the
-/// prompt pass.
+/// prompt pass; and so does its dense engine, a shape with no recurrence (2026-12-17): a joined run's passes are its
+/// words' passes, each followed from its own capture, Gemma 4's behind its pipelined passes
+/// (`a_drafted_gemma4_prompt_on_the_pipelined_road_follows_as_pass_by_pass`; off the run a drafted 10K prompt of Gemma 4
+/// 12B was 2 % slower than one with no drafter, every chunk its own word).
 pub(crate) const fn chunk_run_feeds_drafter(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -2390,7 +2398,7 @@ pub(crate) const fn chunk_run_feeds_drafter(
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => shape.stream.stream_present == 1,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => shape.stream.stream_present == 1,
+        Backend::AppleGpu => shape.stream.stream_present == 1 || shape.recurrence_present == 0,
         _ => {
             let _ = shape;
             false
@@ -3938,6 +3946,14 @@ fn apple_drafter_stashes(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool 
     shape.recurrence_present != 0 || shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE
 }
 
+/// **Whether an Apple GPU target's drafter follows go behind its passes**, a second capture made at the attach for them:
+/// the dense engine's (a target with no recurrence: Gemma 4's program and the Llama family's alike,
+/// `DrafterHost::drafter_follows_behind`), whatever its seats and whether its rings are records of `P`.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+fn apple_drafter_follows_behind(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
+    shape.recurrence_present == 0
+}
+
 /// **The widest pass a target that cuts its prompt passes by layers captures a DFlash drafter's taps over** (ABI 80; the
 /// drafter's segments capture into a second capture, made at the attach): a Metal Stream program target (TF-P02-140,
 /// a shape that states a stream) at the wide word the start `offered` its seats (`prompt-pass` `parameters[2]`,
@@ -3970,7 +3986,7 @@ fn dflash_apple_device_bytes(
     shape: &tenta_serving::dflash::DFlashShape,
     seats: usize,
     rings_charged: bool,
-    (target_recurrent, stream_rows): (bool, Option<usize>),
+    (stashes, behind, stream_rows): (bool, bool, Option<usize>),
 ) -> std::io::Result<u64> {
     let card_part = tenta_serving::dflash::device_image_bytes(shape).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
@@ -3994,7 +4010,9 @@ fn dflash_apple_device_bytes(
             shape,
             seats,
             prefill_chunk_tokens(),
-            target_recurrent,
+            stashes,
+            // the dense engine's follows go behind its passes, a second capture held for them
+            behind,
         ))
         // a target that cuts its prompt passes by layers: the capture at its wide word (a Stream program's, TF-P02-140)
         // and the cut pass's own (ABI 80; Gemma 4's program of the dense engine too)
@@ -4192,6 +4210,7 @@ pub(crate) fn drafter_device_bytes(
                     false,
                     (
                         apple_drafter_stashes(target.shape),
+                        apple_drafter_follows_behind(target.shape),
                         apple_cut_capture_rows(
                             target.shape,
                             crate::precision::planned_prompt_word(),
@@ -4263,6 +4282,7 @@ pub(crate) fn drafter_device_bytes(
                 true,
                 (
                     apple_drafter_stashes(target.shape),
+                    apple_drafter_follows_behind(target.shape),
                     apple_cut_capture_rows(target.shape, crate::precision::planned_prompt_word()),
                 ),
             )))
@@ -4352,13 +4372,15 @@ pub(crate) fn serving_drafters(
         // Gemma 4 31B drafts by default here too, inside Gemma's program of the dense engine (ADR-0016 amendment of
         // 2026-12-07); the catalogue matches it to the 31B's classes alone. **Qwen4 35B-A3B drafts with its DFlash 2
         // drafter beside the Metal Stream program** (TF-P02-140), its taps captured inside every pass; the catalogue
-        // matches it to its own classes alone
+        // matches it to its own classes alone. **Gemma 4 12B drafts with z-lab's drafter** here too, its head masking the
+        // words a draft never proposes (ADR-0016 amendment of 2026-12-16)
         return &[
             SERVING_DSPINE_STOCK,
             SERVING_DSPINE,
             SERVING_BIELIK_DFLASH[0],
             SERVING_BIELIK_DFLASH[1],
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+            tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
             tenta_serving::dflash::SERVING_QWEN4_DFLASH,
             SERVING_DEFAULT,
         ];
@@ -6632,6 +6654,7 @@ pub(crate) mod drafter_sizing_tests {
             moe: tenta_serving::plugin::MoeShapeRepr::NONE,
             stream: tenta_serving::plugin::StreamShapeRepr::NONE,
             kv_layout: tenta_serving::plugin::KvLayoutRepr::NONE,
+            suppressed: tenta_serving::plugin::SuppressedTokensRepr::NONE,
         }
     }
 
@@ -7453,7 +7476,7 @@ pub(crate) mod drafter_sizing_tests {
                 &shape,
                 8,
                 false,
-                (true, apple_cut_capture_rows(target, offered)),
+                (true, false, apple_cut_capture_rows(target, offered)),
             )
             .expect("a plan")
         };
@@ -7473,6 +7496,30 @@ pub(crate) mod drafter_sizing_tests {
             tap(pass)
         );
         assert_eq!(price(&stream, None), price(&hybrid, None) + tap(pass));
+        // Gemma 4's program: the production flags plan its stash, the second capture its follows behind the passes
+        // hold (made at the attach at every seat count and under the one byte budget) and its cut capture
+        let flags = |target| {
+            (
+                apple_drafter_stashes(target),
+                apple_drafter_follows_behind(target),
+                apple_cut_capture_rows(target, word),
+            )
+        };
+        assert_eq!(flags(&gemma4), (true, true, Some(0)));
+        assert_eq!(flags(&hybrid), (true, false, None));
+        let spare = apple_dspine::dflash_behind_capture_bytes(&shape, prefill_chunk_tokens());
+        assert_eq!(spare, tap(pass));
+        for (seats, charged) in [(1, false), (8, false), (8, true), (128, false)] {
+            let gemma =
+                dflash_apple_device_bytes(&shape, seats, charged, flags(&gemma4)).expect("a plan");
+            let hybrid_price =
+                dflash_apple_device_bytes(&shape, seats, charged, flags(&hybrid)).expect("a plan");
+            assert_eq!(
+                gemma,
+                hybrid_price + spare + tap(pass),
+                "{seats} seats, rings {charged}"
+            );
+        }
         assert!(chunk_run_feeds_drafter(Backend::AppleGpu, &stream));
         assert!(!chunk_run_feeds_drafter(Backend::AppleGpu, &hybrid));
         // a Stream program's verify keeps no partials past the target's own, whatever the window (its attention's are
@@ -8008,17 +8055,20 @@ pub(crate) mod drafter_sizing_tests {
                 },
                 "{seats} seats"
             );
-            let plan = dflash_apple_device_bytes(&shape, seats as usize, true, (true, None))
+            let plan = dflash_apple_device_bytes(&shape, seats as usize, true, (true, false, None))
                 .expect("a plan");
             assert_eq!(plan, held + working, "{seats} seats");
             // under the one byte budget the rings are records of `P`: the fixed part alone
-            let fixed = dflash_apple_device_bytes(&shape, seats as usize, false, (true, None))
-                .expect("a plan");
+            let fixed =
+                dflash_apple_device_bytes(&shape, seats as usize, false, (true, false, None))
+                    .expect("a plan");
             assert_eq!(fixed, held - ring + working, "{seats} seats");
-            // a dense target's follows run at once: no stash
-            let dense = dflash_apple_device_bytes(&shape, seats as usize, false, (false, None))
-                .expect("a plan");
-            assert_eq!(dense, fixed - STASH, "{seats} seats");
+            // a dense target plans no stash, and holds a second capture for the follow behind its pass (the five taps of
+            // the 256-row pass, 26,214,400 B)
+            let dense =
+                dflash_apple_device_bytes(&shape, seats as usize, false, (false, true, None))
+                    .expect("a plan");
+            assert_eq!(dense, fixed - STASH + 5 * 256 * 5120 * 4, "{seats} seats");
         }
     }
 
@@ -8773,6 +8823,25 @@ mod pass_rules_tests {
                 rules.chunk_run, ruled,
                 "{backend:?} {declared} {rewinds} {drafter}"
             );
+        }
+        // **the Apple GPU's run feeds a drafter on the Stream program and the dense engine**: a shape with no recurrence
+        // runs drafted, a hybrid's stays off the run
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let mut dense = shape;
+            dense.recurrence_present = 0;
+            for (shape, ruled) in [(&shape, false), (&dense, true)] {
+                let facts = PassFacts {
+                    chunk_run: true,
+                    ..hybrid(shape, DrafterTable::DFlash { devices: 1 })
+                };
+                let (rules, _) = compose_pass_rules(Backend::AppleGpu, facts, fixed());
+                assert_eq!(
+                    rules.chunk_run, ruled,
+                    "apple-gpu recurrence {}",
+                    shape.recurrence_present
+                );
+            }
         }
         // **NVIDIA's run feeds a drafter on the Stream engine alone**: a routed stream shape's drafted prompt runs; any
         // other shape's (the dense engine's Gemma 4, the hybrid engine) stays off the run

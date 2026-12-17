@@ -262,8 +262,8 @@ pub mod plugin {
         KvLayoutRepr, ModelArtifactLoadCapabilityRepr, ModelHandle, ModelShapeRepr,
         ModelSnapshotRepr, MoeShapeRepr, PlacementCapabilitiesRepr, PlacementLedgerRepr,
         PlacementReportRepr, ProfileRefRepr, RefusalReasonRepr, SeatCapacityRepr, SeatContextRepr,
-        SecurityEnvelope, SliceRepr, StreamShapeRepr, StreamingWindowRepr, WeightTiersRepr,
-        WorkingSetRepr, WorkspaceHandle, WorkspacePolicyRepr,
+        SecurityEnvelope, SliceRepr, StreamShapeRepr, StreamingWindowRepr, SuppressedTokensRepr,
+        WeightTiersRepr, WorkingSetRepr, WorkspaceHandle, WorkspacePolicyRepr,
     };
     pub use tenta_device::plugin::repr::{
         DEVICE_SPAN_MAX_STAGES, TENSOR_SPAN_MAX_RANKS, TensorCompositionRepr, TensorLinkRepr,

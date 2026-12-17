@@ -98,7 +98,7 @@ impl TensorGroup<NvidiaStreamEngine> {
         cards: &[Arc<Card>],
         metadata: &ResidentMetadata,
         engine: &EngineShape,
-        (limits, state_format): (EngineLimits, StateFormat),
+        (limits, state_format, kv_e4m3): (EngineLimits, StateFormat, bool),
         wanted: Option<exchange::ExchangeWire>,
         pull: &mut dyn FnMut(&RankCut, &str, Pull) -> R<Pulled>,
     ) -> R<Self> {
@@ -116,7 +116,7 @@ impl TensorGroup<NvidiaStreamEngine> {
                 engine,
                 limits,
                 state_format,
-                false,
+                (false, kv_e4m3),
                 None,
                 Some(&cut),
             )?
@@ -202,6 +202,17 @@ impl TensorGroup<NvidiaStreamEngine> {
     /// Each rank's engine, in rank order (a test reads them).
     pub(crate) fn rank_engines(&self) -> &[NvidiaStreamEngine] {
         &self.ranks
+    }
+
+    /// **The width every rank's attention accumulates in**, `None` where two ranks differ.
+    pub(crate) fn stream_split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        let first = self.ranks.first()?.split_accumulate()?;
+        self.ranks
+            .iter()
+            .all(|rank| rank.split_accumulate() == Some(first))
+            .then_some(first)
     }
 }
 

@@ -1429,6 +1429,9 @@ pub(crate) struct Gemma4Engine {
     /// **This rank's share of the split head** ([`HeadSplit`]), set once the group connects; `None` on one card, a
     /// group that keeps its head whole, or a group with a remote rank.
     head_split: Option<HeadSplit>,
+    /// **The words no pick answers** (ABI 85): masked out of the head's whole rows right behind it (a split head's
+    /// behind its exchange's cut), `None` for a model that suppresses nothing.
+    suppressed: Option<super::suppressed::SuppressedWords>,
     /// The per-layer input, `None` for a model that has none.
     per_layer_input: Option<PerLayerInput>,
     constants: MemoryBuffer,
@@ -3753,6 +3756,7 @@ impl Gemma4Engine {
             weights,
             staging,
             head_split: None,
+            suppressed: None,
             per_layer_input,
             constants: on_card,
             figures,
@@ -4914,6 +4918,11 @@ impl Gemma4Engine {
         }
     }
 
+    /// **The words no pick of this model answers** (ABI 85), their list on this engine's card.
+    pub(crate) fn set_suppressed(&mut self, words: Option<super::suppressed::SuppressedWords>) {
+        self.suppressed = words;
+    }
+
     fn push(&mut self, kernel: Gemma4Kernel, workgroups: u32, kernarg: &[u8]) -> io::Result<()> {
         if std::mem::take(&mut self.next_beside) {
             self.runner.push_beside(kernel, workgroups, kernarg)
@@ -6016,6 +6025,14 @@ impl Gemma4Engine {
                 head
             }
         };
+        // the suppressed words out of every row (ABI 85), before any cap, pick or copy reads them
+        if let Some(mask) = self
+            .suppressed
+            .as_ref()
+            .map(|words| words.mask(head, read, vocabulary))
+        {
+            self.dense(&mask)?;
+        }
         // the picks on the card, beside one another behind the head: a row's word and its record
         let picks = draws.iter().filter(|draw| **draw != RowDraw::Row).count();
         if picks > PICK_RECORDS {

@@ -3686,6 +3686,7 @@ fn cut_engine(
     // the pass's kept scratch is cut with the engine, at the plan's pass (the memory contract's C1.3 and C6)
     engine.cut_pass_scratch(device, &placement::shape_repr(&model.metadata.shape), pass)?;
     engine.set_ring_word(ring_word)?;
+    engine.set_suppressed(device, &model.suppressed)?;
     engine.touch_arena(device, &model.arena)?;
     let mut engine = with_prompt_int8(engine, model)?;
     // **The key/value disk tier at pool set-up** (role 21, ADR-0069 B3): where the plan names it, the pool's store and

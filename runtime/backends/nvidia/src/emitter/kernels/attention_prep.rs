@@ -30,9 +30,29 @@ pub const HEAD_WIDTH: u32 = 256;
 ///
 /// # Errors
 /// Only a builder error.
-#[allow(clippy::too_many_lines)]
 pub fn attention_prep_f16(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "attention_prep_f16")?;
+    attention_prep(target, false)
+}
+
+/// Builds `attention_prep_e4m3` for `target`: [`attention_prep_f16`] over pools of E4M3 codes, a byte an element in
+/// the same `[block][kv_head][slot][256]` layout ([`super::kv_e4m3::block_bytes`]), each element the code of
+/// `x / scale` under its layer's static scale ([`super::kv_e4m3::kv_code`], as `kv_append_e4m3` writes it), the
+/// scales `k_scale, v_scale` appended after `eps`. Every other output has the f16 kernel's bits.
+///
+/// # Errors
+/// Only a builder error.
+pub fn attention_prep_e4m3(target: Target) -> Result<PtxKernel, EmitError> {
+    attention_prep(target, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn attention_prep(target: Target, codes: bool) -> Result<PtxKernel, EmitError> {
+    let name = if codes {
+        "attention_prep_e4m3"
+    } else {
+        "attention_prep_f16"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([256, 1, 1])?;
     // 32 bytes of warp sums, then the normed head
     k.shared(32 + 4 * HEAD_WIDTH, 0);
@@ -63,6 +83,10 @@ pub fn attention_prep_f16(target: Target) -> Result<PtxKernel, EmitError> {
         k.param(name, ArgKind::U32)?;
     }
     k.param("eps", ArgKind::F32)?;
+    if codes {
+        k.param("k_scale", ArgKind::F32)?;
+        k.param("v_scale", ArgKind::F32)?;
+    }
     let (qfull, qrow, qgate, kproj, vproj) = (
         k.ld_param("qfull")?,
         k.ld_param("qrow")?,
@@ -90,6 +114,11 @@ pub fn attention_prep_f16(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("max_blocks")?,
     );
     let eps = k.ld_param("eps")?;
+    let scales = if codes {
+        Some((k.ld_param("k_scale")?, k.ld_param("v_scale")?))
+    } else {
+        None
+    };
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -261,6 +290,31 @@ pub fn attention_prep_f16(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {idx}, {blk}, {kvh}, {j};"));
     k.line(format!("mad.lo.u32 {idx}, {idx}, {bp}, {slot};"));
     k.line(format!("mul.wide.u32 {b2}, {idx}, {HEAD_WIDTH};"));
+    if let Some((k_scale, v_scale)) = scales {
+        // a byte an element: the code of `x / scale` of the value, the key's first element and its rotated partner
+        let (q, code) = (f(&mut k), r(&mut k));
+        k.line(format!("mad.lo.u32 {e}, {row}, {HEAD_WIDTH}, {tid};"));
+        k.line(format!("mad.wide.u32 {a}, {e}, 4, {vproj};"));
+        k.line(format!("ld.global.f32 {v}, [{a}];"));
+        k.line(format!("div.rn.f32 {q}, {v}, {v_scale};"));
+        super::kv_e4m3::emit_e4m3_encode(&mut k, code, q);
+        k.line(format!("cvt.u64.u32 {ofs}, {tid};"));
+        k.line(format!("add.u64 {a}, {b2}, {ofs};"));
+        k.line(format!("add.u64 {a}, {a}, {v_pool};"));
+        k.line(format!("st.global.u8 [{a}], {code};"));
+        k.line(format!("div.rn.f32 {q}, {first}, {k_scale};"));
+        super::kv_e4m3::emit_e4m3_encode(&mut k, code, q);
+        k.line(format!("add.u64 {a}, {b2}, {ofs};"));
+        k.line(format!("add.u64 {a}, {a}, {k_pool};"));
+        k.line(format!("@{writes} st.global.u8 [{a}], {code};"));
+        k.line(format!("div.rn.f32 {q}, {o_hi}, {k_scale};"));
+        super::kv_e4m3::emit_e4m3_encode(&mut k, code, q);
+        k.line(format!("cvt.u64.u32 {ofs}, {half};"));
+        k.line(format!("add.u64 {a}, {a}, {ofs};"));
+        k.line(format!("@{rotates} st.global.u8 [{a}], {code};"));
+        k.line("ret;");
+        return k.finish();
+    }
     k.line(format!("shl.b64 {b2}, {b2}, 1;"));
     // the value of this thread's element
     k.line(format!("mad.lo.u32 {e}, {row}, {HEAD_WIDTH}, {tid};"));
@@ -305,6 +359,11 @@ mod tests {
             assert_eq!(kernel.descriptor.name, "attention_prep_f16");
             assert_eq!(kernel.descriptor.args.len(), 19);
             assert_eq!(kernel.descriptor.bounds.exact_block, Some([256, 1, 1]));
+            let codes = attention_prep_e4m3(target).unwrap();
+            assert_eq!(codes.descriptor.name, "attention_prep_e4m3");
+            assert_eq!(codes.descriptor.args.len(), 21);
+            assert!(codes.image.text().contains("st.global.u8"));
+            assert!(!codes.image.text().contains("st.global.b16"));
         }
     }
 

@@ -494,7 +494,8 @@ impl TensorGroup<DenseEngine> {
     /// its spans read from `source`, cut by `model` (the rule's reading of its manifest). Each rank in turn is cut by
     /// [`Gemma4RankCut::of`], its engine cut by [`DenseEngine::cut_gemma4`] at its place in the group and filled from its
     /// pieces, then held to the rule's ranges; its loaded bytes are the rule's figure for it. The exchange carries the
-    /// wire [`exchange::wire_for`] answers for `wanted` (`None`: the default).
+    /// wire [`exchange::wire_for`] answers for `wanted` (`None`: the default). Every rank's pools hold E4M3 codes where
+    /// `codes` (the plan's cache, ADR-0050 amendment of 2026-12-15), as one card's do.
     ///
     /// # Errors
     /// What [`Gemma4RankCut::of`] refuses (a layer the rule keeps whole, an unaligned share, other lanes, each by name),
@@ -506,6 +507,7 @@ impl TensorGroup<DenseEngine> {
         model: &ShardModel,
         limits: EngineLimits,
         wanted: Option<exchange::ExchangeWire>,
+        codes: bool,
     ) -> R<Self> {
         let block = metadata
             .gemma4
@@ -541,7 +543,7 @@ impl TensorGroup<DenseEngine> {
                 Some(place),
                 // a rank computes its shard of the release's own matrices: no load-time copy
                 0,
-                (false, false),
+                (false, codes),
             )?
             .filled_with(&mut |name, _| {
                 cut.pull(metadata, name, source, &mut held)
@@ -564,9 +566,10 @@ impl TensorGroup<DenseEngine> {
         source: &dyn Gemma4Source,
         limits: EngineLimits,
         wanted: Option<exchange::ExchangeWire>,
+        codes: bool,
     ) -> R<Self> {
         let model = gemma4_model(metadata)?;
-        Self::from_gemma4(cards, metadata, source, &model, limits, wanted)
+        Self::from_gemma4(cards, metadata, source, &model, limits, wanted, codes)
     }
 }
 

@@ -108,29 +108,29 @@ pub(crate) struct SliceAttention<'a> {
 /// A kernel the emitter refuses for the width, or one the card does not load.
 pub(crate) fn selected_flash_decode(
     card: &std::sync::Arc<crate::driver::Card>,
-    head_dim: u32,
+    (head_dim, codes): (u32, bool),
     plan: super::FlashDecodePlan,
     keep: &mut Vec<std::sync::Arc<crate::driver::LoadedModule>>,
 ) -> R<FlashDecode> {
     let (t, a) = (plan.target, plan.accumulate);
+    let tile = paged_flash_decode::flash_split_rule(t).selected_prompt.tile;
     let mut load = |kernel| super::load_kernel(card, super::e(kernel)?, keep);
     Ok(FlashDecode {
-        decode: load(paged_flash_decode::paged_flash_decode_split_selected_f16(
-            t, head_dim, a,
-        ))?,
+        decode: load(if codes {
+            paged_flash_decode::paged_flash_decode_split_selected_e4m3(t, head_dim, a)
+        } else {
+            paged_flash_decode::paged_flash_decode_split_selected_f16(t, head_dim, a)
+        })?,
         combine: load(paged_flash_split::paged_flash_combine_f32(t, head_dim, a))?,
         combine_gated: Some(load(paged_flash_split::paged_flash_combine_gated_f32(
             t, head_dim, a,
         ))?),
         combine_quantized: None,
-        prompt_tiles: Some(load(
-            paged_flash_split::paged_flash_prompt_split_selected_f16(
-                t,
-                head_dim,
-                a,
-                paged_flash_decode::flash_split_rule(t).selected_prompt.tile,
-            ),
-        )?),
+        prompt_tiles: Some(load(if codes {
+            paged_flash_split::paged_flash_prompt_split_selected_e4m3(t, head_dim, a, tile)
+        } else {
+            paged_flash_split::paged_flash_prompt_split_selected_f16(t, head_dim, a, tile)
+        })?),
         stacked: None,
         multiprocessors: card.info().multiprocessors,
         plan,
@@ -940,9 +940,14 @@ impl PassAttention<'_> {
                             most,
                         )
                         .map(|launch| {
-                            launch.over_elements(
+                            launch.over_elements_selected(
                                 head_dim,
-                                self.place.map_or(2, |place| place.element_bytes),
+                                // a pool of codes, windowed or under its layer's static scales, a byte an element
+                                self.place.map_or(
+                                    if self.cache_scales.is_some() { 1 } else { 2 },
+                                    |place| place.element_bytes,
+                                ),
+                                self.select.is_some(),
                             )
                         })
                         .ok_or("paged flash split launch")

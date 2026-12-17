@@ -271,6 +271,7 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
         moe: tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
         stream: tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
         kv_layout: tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+        suppressed: tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
     }
 }
 

@@ -1081,7 +1081,7 @@ impl PoolEngine for NvidiaStreamEngine {
 
     /// A key or a value pool's block (the first arena's).
     fn pool_block_size(&self) -> usize {
-        (self.shape.engine.kv_block_bytes_per_layer() / 2) as usize
+        self.shape.kv_half_bytes() as usize
     }
 
     /// A key or a value pool's block, or past them a lane's (mapped whole, [`lane_arena`], outside the extents' maps, but

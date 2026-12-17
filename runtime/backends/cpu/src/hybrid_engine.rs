@@ -452,6 +452,8 @@ pub(crate) struct HybridProgram {
     pub head: HybridPlane,
     pub output_norm: usize,
     pub vectors: Vec<f32>,
+    /// **The words no row answers** (ABI 85): set to negative infinity in every logits row a call writes.
+    pub suppressed: Vec<u32>,
     pub epsilon: f32,
     pub rope_base: f32,
     /// The declared interval, held at the seal; the layers' mixers are what a step reads.
@@ -754,6 +756,7 @@ impl HybridProgram {
         drop(plan.vector_values);
         Ok(Self {
             parts: std::sync::Mutex::new(Vec::new()),
+            suppressed: Vec::new(),
             widths,
             layers,
             embedding,
@@ -1065,6 +1068,7 @@ mod tests {
         // 24 layers, 6 of them attention (every fourth)
         let program = HybridProgram {
             parts: std::sync::Mutex::new(Vec::new()),
+            suppressed: Vec::new(),
             widths: SMALL,
             layers: Vec::new(),
             embedding: HybridPlane {

@@ -5,8 +5,10 @@
 //              pool and once with the E4M3 pool, and the logits of every position are compared: mean negative
 //              log-likelihood of the text's next token under each cache (the perplexity), the mean KL divergence
 //              exact -> E4M3 over the softmax, the largest logit difference, and how often the top-1 token agrees.
-//              Diagnostic harness, not the serving path.
-// Example: cargo run --release -p tenta-backend-nvidia --example engine_kv_quality -- <gguf> <ids.json> medium,long
+//              Diagnostic harness, not the serving path. A fourth argument names a second file whose layers' cache scales
+//              (`blk.N.attn_{k,v}.cache_scale`) the E4M3 pool reads in place of the model file's: a release's declared
+//              scales over the weights of a file of the same architecture this loader reads.
+// Example: cargo run --release -p tenta-backend-nvidia --example engine_kv_quality -- <gguf> <ids.json> medium,long [<scales gguf>]
 // =============================================================================
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -16,9 +18,69 @@ mod real {
     use tenta_backend_nvidia::{
         driver::Driver,
         emitter::kernels::recurrence::StateFormat,
-        engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, GgufSource, StepRow},
+        engine::{
+            AffineWeight, Bf16Weight, CUDA_POOL_BLOCK_POSITIONS, Engine, EngineError, EngineLimits,
+            Fp8Weight, GgufSource, KQuantWeight, Mxfp4Weight, Nvfp4Weight, Q8Weight, StepRow,
+            WeightKind, WeightSource,
+        },
         loader::GgufFile,
     };
+
+    /// The model file's weights with another file's cache scales.
+    struct ScalesFrom<'a> {
+        model: GgufSource<'a>,
+        scales: GgufSource<'a>,
+    }
+
+    type E<T> = Result<T, EngineError>;
+
+    impl WeightSource for ScalesFrom<'_> {
+        fn mxfp4(&mut self, name: &str) -> E<Mxfp4Weight> {
+            self.model.mxfp4(name)
+        }
+        fn kind(&mut self, name: &str) -> E<WeightKind> {
+            self.model.kind(name)
+        }
+        fn dims(&mut self, name: &str) -> E<(u32, u32)> {
+            self.model.dims(name)
+        }
+        fn affine_shape(&mut self, name: &str) -> E<(u32, u32, u32)> {
+            self.model.affine_shape(name)
+        }
+        fn nvfp4_scale2(&mut self, name: &str) -> E<f32> {
+            self.model.nvfp4_scale2(name)
+        }
+        fn nvfp4(&mut self, name: &str) -> E<Nvfp4Weight> {
+            self.model.nvfp4(name)
+        }
+        fn q8(&mut self, name: &str) -> E<Q8Weight> {
+            self.model.q8(name)
+        }
+        fn fp8(&mut self, name: &str) -> E<Fp8Weight> {
+            self.model.fp8(name)
+        }
+        fn bf16_matrix(&mut self, name: &str) -> E<Bf16Weight> {
+            self.model.bf16_matrix(name)
+        }
+        fn is_affine(&mut self, name: &str) -> E<bool> {
+            self.model.is_affine(name)
+        }
+        fn affine(&mut self, name: &str) -> E<AffineWeight> {
+            self.model.affine(name)
+        }
+        fn kquant(&mut self, name: &str) -> E<KQuantWeight> {
+            self.model.kquant(name)
+        }
+        fn bf16(&mut self, name: &str) -> E<Vec<u8>> {
+            self.model.bf16(name)
+        }
+        fn f32s(&mut self, name: &str) -> E<Vec<u8>> {
+            self.model.f32s(name)
+        }
+        fn scalar(&mut self, name: &str) -> E<Option<f32>> {
+            self.scales.scalar(name)
+        }
+    }
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -45,7 +107,7 @@ mod real {
     }
 
     /// The logits of every position `0..tokens.len() - 1` (the distribution of the next token), one token a step.
-    fn forced(e4m3: bool, gguf: &str, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+    fn forced(e4m3: bool, gguf: &str, scales: Option<&str>, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
         let max_blocks = tokens.len().div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize) + 1;
         let limits = EngineLimits {
             seats: 1,
@@ -60,10 +122,18 @@ mod real {
         let driver = Driver::load()?;
         let card = driver.open(0)?;
         let shape = Engine::shape_of(&file)?;
+        let mut scales_file = scales.map(GgufFile::open).transpose()?;
+        let mut source: Box<dyn WeightSource + '_> = match scales_file.as_mut() {
+            Some(scales) => Box::new(ScalesFrom {
+                model: GgufSource(&mut file),
+                scales: GgufSource(scales),
+            }),
+            None => Box::new(GgufSource(&mut file)),
+        };
         let mut engine = Engine::from_source_in_kv(
             &card,
             &shape,
-            &mut GgufSource(&mut file),
+            source.as_mut(),
             limits,
             env::var("ENGINE_KV_LAYERS")
                 .ok()
@@ -94,13 +164,16 @@ mod real {
     pub fn main() -> R<()> {
         let args: Vec<String> = env::args().collect();
         if args.len() < 4 {
-            return Err("engine_kv_quality <gguf> <ids.json> <name,name,...>".into());
+            return Err(
+                "engine_kv_quality <gguf> <ids.json> <name,name,...> [<scales gguf>]".into(),
+            );
         }
+        let scales = args.get(4).map(String::as_str);
         let text = std::fs::read_to_string(&args[2])?;
         for name in args[3].split(',') {
             let tokens = numbers_after(&text, name).ok_or("no such prompt")?;
-            let exact = forced(false, &args[1], &tokens)?;
-            let e4m3 = forced(true, &args[1], &tokens)?;
+            let exact = forced(false, &args[1], scales, &tokens)?;
+            let e4m3 = forced(true, &args[1], scales, &tokens)?;
             let n = exact.len();
             let (mut nll_exact, mut nll_e4m3, mut kl, mut worst, mut agree) =
                 (0.0, 0.0, 0.0, 0.0f32, 0);

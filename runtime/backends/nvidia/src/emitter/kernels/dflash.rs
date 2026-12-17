@@ -17,7 +17,7 @@
 //! weight is `scale * code`, exact in `f32`.
 
 use super::elementwise::emit_exp;
-use crate::emitter::{EmitError, KernelBuilder, PtxKernel, RegClass};
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Rows of an interleave group.
@@ -28,13 +28,8 @@ pub const Q8_STEP_COLUMNS: u32 = 256;
 const Q8_STEP_ROW_BYTES: u32 = 272;
 /// Bytes of a step of a whole group.
 const Q8_GROUP_STEP_BYTES: u32 = Q8_GROUP_ROWS * Q8_STEP_ROW_BYTES;
-/// Words of a step row, and the shared tile's stride in words (odd, so the lanes' rows meet different banks).
-const Q8_ROW_WORDS: u32 = Q8_STEP_ROW_BYTES / 4;
-const Q8_TILE_STRIDE_WORDS: u32 = Q8_ROW_WORDS + 1;
 /// Tokens a block of `q8_step_gemm` computes.
 pub const Q8_TOKEN_TILE: u32 = 64;
-/// Bytes of the weight tile.
-const Q8_W_TILE_BYTES: u32 = Q8_GROUP_ROWS * Q8_TILE_STRIDE_WORDS * 4;
 
 /// Threads of a `q8_step_gemm` block: four warps, a lane two rows (one of each group of the block), a warp sixteen tokens.
 const Q8_THREADS: u32 = 128;
@@ -334,25 +329,50 @@ pub fn q8_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
 
 /// Tokens a block of `q8_step_gemm_small` computes.
 pub const Q8_SMALL_TOKENS: u32 = 8;
-/// Bytes of the small kernel's activation tile: 8 tokens of one step.
-const Q8_SMALL_X_BYTES: u32 = Q8_SMALL_TOKENS * Q8_STEP_COLUMNS * 4;
+/// Groups of 32 rows from which `q8_step_gemm_small` runs paired (a lane computing row `l` of two consecutive groups,
+/// so an activation read from shared memory feeds both): a matrix of fewer groups runs a row a lane, twice the blocks
+/// (the drafters' key and value projections of 1,024 rows; on a 3090 the paired form takes 15 % longer there and 23 to
+/// 38 % less over the drafters' wider products).
+pub const Q8_SMALL_PAIRED_GROUPS: u32 = 64;
 
-/// Builds `q8_step_gemm_small`: `q8_step_gemm` for up to eight tokens a block, with the contraction split over the
-/// block's eight warps (warp `w` takes the 32-column block `w` of every step, lane `l` the row `l` of the group), so a
-/// block of eight tokens keeps all 256 threads on weights it reads once. A warp's partial for a token is the `fma`
-/// chain over the steps ascending and its block's 32 columns ascending; the output is the eight partials added in warp
-/// order. The next step's weight and activation tiles are copied into the second shared buffer (`cp.async`) while the
-/// current step is computed.
+/// Whether `q8_step_gemm_small`'s product of `n` rows runs paired (the kernel built with `paired`), a function of the
+/// matrix alone.
+#[must_use]
+pub const fn q8_small_paired(n: u32) -> bool {
+    n / Q8_GROUP_ROWS >= Q8_SMALL_PAIRED_GROUPS
+}
+/// Bytes of a warp's activation slice of a step: its block's 32 columns of every token of the tile.
+const Q8_SMALL_SLICE_BYTES: u32 = Q8_SMALL_TOKENS * 32 * 4;
+/// Bytes of the small kernel's shared memory: two slices a warp (the step computed and the next), then the eight warps'
+/// partials of every token and row of the block.
+const Q8_SMALL_SHARED_BYTES: u32 = 2 * 8 * Q8_SMALL_SLICE_BYTES;
+const Q8_SMALL_PARTIAL_BYTES: u32 = 8 * Q8_SMALL_TOKENS * Q8_GROUP_ROWS * 2 * 4;
+
+/// Builds `q8_step_gemm_small`: `q8_step_gemm` for up to [`Q8_SMALL_TOKENS`] tokens a block, with the contraction split
+/// over the block's eight warps (warp `w` takes the 32-column block `w` of every step, lane `l` the row `l` of each of
+/// the block's groups: one, or two `paired`, see [`Q8_SMALL_PAIRED_GROUPS`]). A
+/// lane reads its rows' scale and 32 codes of the step straight from the image (the lanes' 32-byte pieces are whole
+/// sectors) one step ahead of the one it computes, and a warp copies its own block's activations of every token into
+/// its own two shared slices (`cp.async`, the next step's while this one is computed), so only the warp waits on them
+/// and no barrier of the block stands between steps; a code becomes its float as `(2^23 + u) - (2^23 + 128)` over its
+/// stored byte `u`, the integer's own value. A warp's partial for a token and row is the `fma` chain over the steps
+/// ascending and its block's 32 columns ascending; the output is the eight partials added in warp order to zero.
 ///
-/// Launch ([`q8_small_launch_config`]): block `(256, 1, 1)`, grid `(ceil(m / 8), n / 32, 1)` (token tiles fastest, so
-/// the blocks that read one weight tile run together).
+/// Launch ([`q8_small_launch_config`]): block `(256, 1, 1)`, grid `(ceil(m / tokens), ceil(n / (32 * lane rows)), 1)`
+/// (token tiles fastest, so the blocks that read one group's weights run together).
 ///
 /// # Errors
 /// Only a builder error.
-pub fn q8_step_gemm_small(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "q8_step_gemm_small")?;
+pub fn q8_step_gemm_small(target: Target, paired: bool) -> Result<PtxKernel, EmitError> {
+    let name = if paired {
+        "q8_step_gemm_small_paired"
+    } else {
+        "q8_step_gemm_small"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([256, 1, 1])?;
-    k.shared(2 * (Q8_W_TILE_BYTES + Q8_SMALL_X_BYTES), 0);
+    k.min_ctas(2);
+    k.shared(Q8_SMALL_SHARED_BYTES.max(Q8_SMALL_PARTIAL_BYTES), 0);
     for name in ["w", "x", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -364,17 +384,8 @@ pub fn q8_step_gemm_small(target: Target) -> Result<PtxKernel, EmitError> {
     let r = |b: &mut KernelBuilder| b.reg(RegClass::B32);
     let rd = |b: &mut KernelBuilder| b.reg(RegClass::B64);
     let f = |b: &mut KernelBuilder| b.reg(RegClass::F32);
-    let (tid, lane, warp, group, tb, steps, step, current) = (
+    let (tid, lane, warp, tb, steps, step, tmp, tok, last, magic, groups) = (
         r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-    );
-    let (sbase, sx, tmp, tmp2, widx, row, wi, tok, c4, xr) = (
         r(&mut k),
         r(&mut k),
         r(&mut k),
@@ -386,193 +397,254 @@ pub fn q8_step_gemm_small(target: Target) -> Result<PtxKernel, EmitError> {
         r(&mut k),
         r(&mut k),
     );
-    let (source_bytes, fetch) = (r(&mut k), r(&mut k));
-    let (gw, ga, gx, gout) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
+    let (slice, dst, buffer, sbase, xs, first) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (wide, gout) = (rd(&mut k), rd(&mut k));
     let (past, more, ahead) = (
         k.reg(RegClass::Pred),
         k.reg(RegClass::Pred),
         k.reg(RegClass::Pred),
     );
-    let acc: Vec<_> = (0..8).map(|_| f(&mut k)).collect();
+    let tokens = Q8_SMALL_TOKENS as usize;
+    let lane_rows: usize = if paired { 2 } else { 1 };
+    let block_rows = Q8_GROUP_ROWS * lane_rows as u32;
+    // acc[r][t]: row r of the lane, token t
+    let acc: Vec<Vec<_>> = (0..lane_rows)
+        .map(|_| (0..tokens).map(|_| f(&mut k)).collect())
+        .collect();
+    let xp: Vec<_> = (0..tokens / 4).map(|_| rd(&mut k)).collect();
+    // per row of the lane: its scale pointer, its codes pointer, the step's codes and scale, the next step's
+    let gw: Vec<_> = (0..lane_rows).map(|_| rd(&mut k)).collect();
+    let gc: Vec<_> = (0..lane_rows).map(|_| rd(&mut k)).collect();
+    let codes: Vec<Vec<_>> = (0..lane_rows)
+        .map(|_| (0..8).map(|_| r(&mut k)).collect())
+        .collect();
+    let next: Vec<Vec<_>> = (0..lane_rows)
+        .map(|_| (0..8).map(|_| r(&mut k)).collect())
+        .collect();
+    let halves: Vec<_> = (0..lane_rows).map(|_| k.reg(RegClass::B16)).collect();
+    let next_halves: Vec<_> = (0..lane_rows).map(|_| k.reg(RegClass::B16)).collect();
+    let scales: Vec<_> = (0..lane_rows).map(|_| f(&mut k)).collect();
     k.line(format!("setp.eq.u32 {past}, {m}, 0;"));
+    k.line(format!("@{past} ret;"));
+    k.line(format!("shr.u32 {steps}, {kk}, 8;"));
+    k.line(format!("setp.eq.u32 {past}, {steps}, 0;"));
     k.line(format!("@{past} ret;"));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {warp}, {tid}, 5;"));
     k.line(format!("mov.u32 {tb}, %ctaid.x;"));
-    k.line(format!("shl.b32 {tb}, {tb}, 3;"));
-    k.line(format!("mov.u32 {group}, %ctaid.y;"));
-    k.line(format!("shr.u32 {steps}, {kk}, 8;"));
-    k.line(format!("setp.eq.u32 {past}, {steps}, 0;"));
-    k.line(format!("@{past} ret;"));
-    k.line(format!("mov.u32 {sbase}, smem;"));
-    // the activation buffers follow the two weight buffers
-    k.line(format!("add.u32 {sx}, {sbase}, {};", 2 * Q8_W_TILE_BYTES));
-    for a in &acc {
-        k.line(format!("mov.b32 {a}, 0f00000000;"));
-    }
-    k.line(format!("mul.lo.u32 {tmp}, {group}, {steps};"));
-    k.line(format!(
-        "mad.wide.u32 {gw}, {tmp}, {Q8_GROUP_STEP_BYTES}, {w};"
-    ));
-    k.line(format!("mov.u32 {step}, 0;"));
-    k.line(format!("mov.u32 {current}, 0;"));
-    // copies step `step` of the block's weights and activations into buffer `buffer` (a register of 0 or 1), for the
-    // threads whose predicate `ahead` holds
-    let wtotal = Q8_GROUP_ROWS * Q8_ROW_WORDS;
-    let stage = |k: &mut KernelBuilder, buffer: &str| {
-        for j in 0..wtotal.div_ceil(256) {
-            k.line(format!("add.u32 {widx}, {tid}, {};", 256 * j));
-            k.line(format!(
-                "setp.lt.and.u32 {more}, {widx}, {wtotal}, {ahead};"
-            ));
-            k.line(format!("div.u32 {row}, {widx}, {Q8_ROW_WORDS};"));
-            k.line(format!("mul.lo.u32 {tmp}, {row}, {Q8_ROW_WORDS};"));
-            k.line(format!("sub.u32 {wi}, {widx}, {tmp};"));
-            k.line(format!("mad.wide.u32 {ga}, {widx}, 4, {gw};"));
-            k.line(format!(
-                "mad.lo.u32 {tmp}, {row}, {Q8_TILE_STRIDE_WORDS}, {wi};"
-            ));
-            k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
-            k.line(format!(
-                "mad.lo.u32 {tmp}, {buffer}, {Q8_W_TILE_BYTES}, {tmp};"
-            ));
-            k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
-            k.line(format!(
-                "@{more} cp.async.ca.shared.global [{tmp}], [{ga}], 4;"
-            ));
+    k.line(format!("mul.lo.u32 {tb}, {tb}, {tokens};"));
+    k.line(format!("mov.b32 {magic}, 0x4B000000;"));
+    k.line(format!("shr.u32 {groups}, {n}, 5;"));
+    k.line(format!("sub.u32 {groups}, {groups}, 1;"));
+    // the block's first group
+    k.line(format!("mov.u32 {first}, %ctaid.y;"));
+    k.line(format!("mul.lo.u32 {first}, {first}, {lane_rows};"));
+    for row in &acc {
+        for a in row {
+            k.line(format!("mov.b32 {a}, 0f00000000;"));
         }
-        // 8 tokens x 256 columns of the step, 512 pieces of four: tokens past `m` are zero
-        for j in 0..2u32 {
-            k.line(format!("add.u32 {widx}, {tid}, {};", 256 * j));
-            k.line(format!("shr.u32 {tok}, {widx}, 6;"));
-            k.line(format!("and.b32 {c4}, {widx}, 63;"));
-            k.line(format!("add.u32 {xr}, {tb}, {tok};"));
-            k.line(format!("setp.lt.u32 {more}, {xr}, {m};"));
-            k.line(format!("selp.u32 {source_bytes}, 16, 0, {more};"));
-            k.line(format!("mul.lo.u32 {tmp}, {xr}, {kk};"));
-            k.line(format!("shl.b32 {tmp2}, {step}, 8;"));
-            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            k.line(format!("shl.b32 {tmp2}, {c4}, 2;"));
-            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            k.line(format!("mad.wide.u32 {gx}, {tmp}, 4, {x};"));
-            k.line(format!("@!{more} mov.b64 {gx}, {x};"));
-            k.line(format!("shl.b32 {tmp}, {widx}, 4;"));
+    }
+    // the lane's row of each group's first step: its scale at 2 * warp, its block's codes at 16 + 32 * warp (a group
+    // past the image reads the last group's)
+    for (i, (pw, pc)) in gw.iter().zip(&gc).enumerate() {
+        k.line(format!("add.u32 {tmp}, {first}, {i};"));
+        k.line(format!("min.u32 {tmp}, {tmp}, {groups};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {steps};"));
+        k.line(format!(
+            "mad.wide.u32 {pw}, {tmp}, {Q8_GROUP_STEP_BYTES}, {w};"
+        ));
+        k.line(format!("mul.lo.u32 {tmp}, {lane}, {Q8_STEP_ROW_BYTES};"));
+        k.line(format!("mad.lo.u32 {tmp}, {warp}, 2, {tmp};"));
+        k.line(format!("cvt.u64.u32 {wide}, {tmp};"));
+        k.line(format!("add.u64 {pw}, {pw}, {wide};"));
+        k.line(format!("mul.lo.u32 {tmp}, {warp}, 30;"));
+        k.line(format!("cvt.u64.u32 {wide}, {tmp};"));
+        k.line(format!("add.u64 {pc}, {pw}, {wide};"));
+    }
+    // the warp's slice: the tile's tokens of 32 columns, pieces of 16 bytes, lane `l` copying pieces `l + 32 i` (token
+    // `l / 8 + 4 i`, columns `4 (l % 8)`), a token past `m` reading the last token's
+    k.line(format!("sub.u32 {last}, {m}, 1;"));
+    for (i, p) in xp.iter().enumerate() {
+        k.line(format!("shr.u32 {tok}, {lane}, 3;"));
+        k.line(format!("add.u32 {tok}, {tok}, {tb};"));
+        k.line(format!("add.u32 {tok}, {tok}, {};", 4 * i));
+        k.line(format!("min.u32 {tok}, {tok}, {last};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tok}, {kk};"));
+        k.line(format!("mad.lo.u32 {tmp}, {warp}, 32, {tmp};"));
+        k.line(format!("and.b32 {dst}, {lane}, 7;"));
+        k.line(format!("mad.lo.u32 {tmp}, {dst}, 4, {tmp};"));
+        k.line(format!("mad.wide.u32 {p}, {tmp}, 4, {x};"));
+    }
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!(
+        "mad.lo.u32 {slice}, {warp}, {}, {sbase};",
+        2 * Q8_SMALL_SLICE_BYTES
+    ));
+    k.line(format!("shl.b32 {dst}, {lane}, 4;"));
+    k.line(format!("add.u32 {dst}, {dst}, {slice};"));
+    let copy = |k: &mut KernelBuilder, at: &Reg, pred: Option<&Reg>| {
+        let guard = pred.map(|p| format!("@{p} ")).unwrap_or_default();
+        for (i, p) in xp.iter().enumerate() {
             k.line(format!(
-                "mad.lo.u32 {tmp}, {buffer}, {Q8_SMALL_X_BYTES}, {tmp};"
-            ));
-            k.line(format!("add.u32 {tmp}, {tmp}, {sx};"));
-            k.line(format!(
-                "@{ahead} cp.async.cg.shared.global [{tmp}], [{gx}], 16, {source_bytes};"
+                "{guard}cp.async.cg.shared.global [{at}+{}], [{p}], 16;",
+                512 * i
             ));
         }
         k.line("cp.async.commit_group;");
     };
-    k.line(format!("setp.ne.u32 {ahead}, {steps}, 0;"));
-    stage(&mut k, &current.to_string());
+    let load =
+        |k: &mut KernelBuilder, into: &[Vec<Reg>], half: &[Reg], at: u32, pred: Option<&Reg>| {
+            let guard = pred.map(|p| format!("@{p} ")).unwrap_or_default();
+            for i in 0..lane_rows {
+                k.line(format!(
+                    "{guard}ld.global.nc.u16 {}, [{}+{at}];",
+                    half[i], gw[i]
+                ));
+                for h in 0..2usize {
+                    k.line(format!(
+                        "{guard}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{}+{}];",
+                        into[i][4 * h],
+                        into[i][4 * h + 1],
+                        into[i][4 * h + 2],
+                        into[i][4 * h + 3],
+                        gc[i],
+                        at + 16 + 16 * h as u32
+                    ));
+                }
+            }
+        };
+    k.line(format!("mov.u32 {buffer}, 0;"));
+    copy(&mut k, &dst, None);
+    load(&mut k, &codes, &halves, 0, None);
+    k.line(format!("mov.u32 {step}, 0;"));
     k.label("STEP")?;
-    // the next step into the other buffer, then wait for this step's
     k.line(format!("add.u32 {step}, {step}, 1;"));
     k.line(format!("setp.lt.u32 {ahead}, {step}, {steps};"));
-    k.line(format!("add.u64 {gw}, {gw}, {Q8_GROUP_STEP_BYTES};"));
-    k.line(format!("xor.b32 {fetch}, {current}, 1;"));
-    stage(&mut k, &fetch.to_string());
-    k.line(format!("sub.u32 {step}, {step}, 1;"));
-    k.line("cp.async.wait_group 1;");
-    k.line("bar.sync 0;");
-    // compute: lane = row, warp = the 32-column block of the step
-    let (wrow, scale, scale_half, w4, code) = (
-        r(&mut k),
-        f(&mut k),
-        k.reg(RegClass::B16),
-        r(&mut k),
-        r(&mut k),
+    load(
+        &mut k,
+        &next,
+        &next_halves,
+        Q8_GROUP_STEP_BYTES,
+        Some(&ahead),
     );
+    // the next step's slice into the other buffer, then wait for this step's
+    for p in &xp {
+        k.line(format!("add.u64 {p}, {p}, {};", Q8_STEP_COLUMNS * 4));
+    }
+    k.line(format!("xor.b32 {tmp}, {buffer}, 1;"));
+    k.line(format!(
+        "mad.lo.u32 {tmp}, {tmp}, {Q8_SMALL_SLICE_BYTES}, {dst};"
+    ));
+    copy(&mut k, &tmp, Some(&ahead));
+    k.line("cp.async.wait_group 1;");
+    k.line("bar.warp.sync 0xffffffff;");
+    k.line(format!(
+        "mad.lo.u32 {xs}, {buffer}, {Q8_SMALL_SLICE_BYTES}, {slice};"
+    ));
+    for (sc, h) in scales.iter().zip(&halves) {
+        k.line(format!("cvt.f32.f16 {sc}, {h};"));
+    }
+    let wfs: Vec<Vec<_>> = (0..lane_rows)
+        .map(|_| (0..4).map(|_| f(&mut k)).collect())
+        .collect();
     let (v0, v1, v2, v3) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k));
-    let wfs: Vec<_> = (0..4).map(|_| f(&mut k)).collect();
-    k.line(format!(
-        "mul.lo.u32 {wrow}, {lane}, {};",
-        Q8_TILE_STRIDE_WORDS * 4
-    ));
-    k.line(format!("add.u32 {wrow}, {wrow}, {sbase};"));
-    k.line(format!(
-        "mad.lo.u32 {wrow}, {current}, {Q8_W_TILE_BYTES}, {wrow};"
-    ));
-    // the warp's scale (block `warp`) and its eight groups of four codes
-    k.line(format!("shl.b32 {tmp}, {warp}, 1;"));
-    k.line(format!("add.u32 {tmp}, {tmp}, {wrow};"));
-    k.line(format!("ld.shared.u16 {scale_half}, [{tmp}];"));
-    k.line(format!("cvt.f32.f16 {scale}, {scale_half};"));
-    k.line(format!("shl.b32 {tmp}, {warp}, 5;"));
-    k.line(format!("add.u32 {tmp}, {tmp}, {wrow};"));
-    k.line(format!("add.u32 {tmp}, {tmp}, 16;"));
-    // x column of this warp's block in the tile: warp * 32 columns
-    k.line(format!("shl.b32 {tmp2}, {warp}, 7;"));
-    k.line(format!("add.u32 {tmp2}, {tmp2}, {sx};"));
-    k.line(format!(
-        "mad.lo.u32 {tmp2}, {current}, {Q8_SMALL_X_BYTES}, {tmp2};"
-    ));
-    for q in 0..8u32 {
-        k.line(format!("ld.shared.u32 {w4}, [{tmp}+{}];", q * 4));
-        k.line(format!("xor.b32 {w4}, {w4}, 0x80808080;"));
-        for (i, wf) in wfs.iter().enumerate() {
-            k.line(format!("bfe.s32 {code}, {w4}, {}, 8;", 8 * i));
-            k.line(format!("cvt.rn.f32.s32 {wf}, {code};"));
-            k.line(format!("mul.rn.f32 {wf}, {wf}, {scale};"));
-        }
-        for t in 0..8u32 {
-            k.line(format!(
-                "ld.shared.v4.f32 {{{},{},{},{}}}, [{tmp2}+{}];",
-                v0,
-                v1,
-                v2,
-                v3,
-                t * Q8_STEP_COLUMNS * 4 + q * 16
-            ));
-            for (wf, val) in wfs.iter().zip([v0, v1, v2, v3]) {
+    for q in 0..8usize {
+        // byte i of the word over 2^23, less 2^23 + 128: the code, exactly, then its weight
+        for ((row_wfs, row_codes), sc) in wfs.iter().zip(&codes).zip(&scales) {
+            for (j, wf) in row_wfs.iter().enumerate() {
                 k.line(format!(
-                    "fma.rn.f32 {}, {wf}, {val}, {};",
-                    acc[t as usize], acc[t as usize]
+                    "prmt.b32 {tmp}, {}, {magic}, {};",
+                    row_codes[q],
+                    0x7540 + j
                 ));
+                k.line(format!("mov.b32 {wf}, {tmp};"));
+                k.line(format!("sub.rn.f32 {wf}, {wf}, 0f4B000080;"));
+                k.line(format!("mul.rn.f32 {wf}, {wf}, {sc};"));
+            }
+        }
+        for t in 0..tokens {
+            k.line(format!(
+                "ld.shared.v4.f32 {{{v0},{v1},{v2},{v3}}}, [{xs}+{}];",
+                t * 128 + q * 16
+            ));
+            for (row_wfs, row_acc) in wfs.iter().zip(&acc) {
+                let a = &row_acc[t];
+                for (wf, val) in row_wfs.iter().zip([v0, v1, v2, v3]) {
+                    k.line(format!("fma.rn.f32 {a}, {wf}, {val}, {a};"));
+                }
             }
         }
     }
+    // every lane is past this slice before the copy two steps on lands in it
+    k.line("bar.warp.sync 0xffffffff;");
+    k.line(format!("xor.b32 {buffer}, {buffer}, 1;"));
+    for i in 0..lane_rows {
+        k.line(format!(
+            "add.u64 {}, {}, {Q8_GROUP_STEP_BYTES};",
+            gw[i], gw[i]
+        ));
+        k.line(format!(
+            "add.u64 {}, {}, {Q8_GROUP_STEP_BYTES};",
+            gc[i], gc[i]
+        ));
+        for (c, nx) in codes[i].iter().zip(&next[i]) {
+            k.line(format!("mov.b32 {c}, {nx};"));
+        }
+        k.line(format!("mov.b16 {}, {};", halves[i], next_halves[i]));
+    }
+    k.line(format!("@{ahead} bra STEP;"));
+    // the slices are free once every warp is past its last step; partial of warp w, token t, block row b at
+    // (w * tokens + t) * block_rows + b
     k.line("bar.sync 0;");
-    k.line(format!("xor.b32 {current}, {current}, 1;"));
-    k.line(format!("add.u32 {step}, {step}, 1;"));
-    k.line(format!("setp.lt.u32 {more}, {step}, {steps};"));
-    k.line(format!("@{more} bra STEP;"));
-    // the eight warps' partials of each token, added in warp order: thread (warp w, lane l) finishes token w of row l
-    for t in 0..8u32 {
-        k.line(format!("mad.lo.u32 {tmp}, {warp}, 8, {t};"));
-        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 32, {lane};"));
-        k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
-        k.line(format!("add.u32 {tmp}, {tmp}, {sx};"));
-        k.line(format!("st.shared.f32 [{tmp}], {};", acc[t as usize]));
+    for (i, row) in acc.iter().enumerate() {
+        for (t, a) in row.iter().enumerate() {
+            k.line(format!("mad.lo.u32 {tmp}, {warp}, {tokens}, {t};"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {block_rows}, {lane};"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {};", 32 * i));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
+            k.line(format!("st.shared.f32 [{tmp}], {a};"));
+        }
     }
     k.line("bar.sync 0;");
+    // output o = tid + 256 j of the block (token o / block_rows, block row o % block_rows): its eight partials added in
+    // warp order
     let total = f(&mut k);
-    k.line(format!("mov.b32 {total}, 0f00000000;"));
-    for ws in 0..8u32 {
-        // partial of warp ws for token `warp` and row `lane`
-        k.line(format!("mad.lo.u32 {tmp}, {warp}, 32, {lane};"));
-        k.line(format!("add.u32 {tmp}, {tmp}, {};", ws * 8 * 32));
-        k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
-        k.line(format!("add.u32 {tmp}, {tmp}, {sx};"));
-        k.line(format!("ld.shared.f32 {v0}, [{tmp}];"));
-        k.line(format!("add.rn.f32 {total}, {total}, {v0};"));
+    let outputs = tokens as u32 * block_rows;
+    for j in 0..outputs / 256 {
+        k.line(format!("add.u32 {dst}, {tid}, {};", 256 * j));
+        k.line(format!("mov.b32 {total}, 0f00000000;"));
+        for ws in 0..8u32 {
+            k.line(format!("add.u32 {tmp}, {dst}, {};", ws * outputs));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
+            k.line(format!("ld.shared.f32 {v0}, [{tmp}];"));
+            k.line(format!("add.rn.f32 {total}, {total}, {v0};"));
+        }
+        k.line(format!("div.u32 {tok}, {dst}, {block_rows};"));
+        k.line(format!("rem.u32 {xs}, {dst}, {block_rows};"));
+        k.line(format!("add.u32 {tok}, {tok}, {tb};"));
+        k.line(format!("mad.lo.u32 {xs}, {first}, 32, {xs};"));
+        k.line(format!("setp.lt.u32 {more}, {tok}, {m};"));
+        k.line(format!("setp.lt.and.u32 {more}, {xs}, {n}, {more};"));
+        k.line(format!("mad.lo.u32 {tmp}, {tok}, {n}, {xs};"));
+        k.line(format!("mad.wide.u32 {gout}, {tmp}, 4, {out};"));
+        k.line(format!("@{more} st.global.f32 [{gout}], {total};"));
     }
-    k.line(format!("add.u32 {tok}, {tb}, {warp};"));
-    k.line(format!("setp.lt.u32 {more}, {tok}, {m};"));
-    k.line(format!("mad.lo.u32 {row}, {group}, 32, {lane};"));
-    k.line(format!("mad.lo.u32 {tmp}, {tok}, {n}, {row};"));
-    k.line(format!("mad.wide.u32 {gout}, {tmp}, 4, {out};"));
-    k.line(format!("@{more} st.global.f32 [{gout}], {total};"));
     k.line("ret;");
     k.finish()
 }
 
-/// The launch of `q8_step_gemm_small` for an image of `n` rows of `k` columns and `m` tokens.
+/// The launch of `q8_step_gemm_small` for an image of `n` rows of `k` columns and `m` tokens, of the kernel built with
+/// [`q8_small_paired`]`(n)`.
 #[must_use]
 pub fn q8_small_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
     (k > 0
@@ -581,7 +653,11 @@ pub fn q8_small_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
         && n.is_multiple_of(Q8_GROUP_ROWS)
         && m > 0)
         .then(|| LaunchConfig {
-            grid: [m.div_ceil(Q8_SMALL_TOKENS), n / Q8_GROUP_ROWS, 1],
+            grid: [
+                m.div_ceil(Q8_SMALL_TOKENS),
+                (n / Q8_GROUP_ROWS).div_ceil(if q8_small_paired(n) { 2 } else { 1 }),
+                1,
+            ],
             block: [256, 1, 1],
             dynamic_shared_bytes: 0,
         })
@@ -1783,7 +1859,9 @@ mod tests {
     fn the_kernels_build_and_the_launches_cover_their_shapes() {
         for kernel in [
             q8_step_gemm(Target::Sm121a),
-            q8_step_gemm_small(Target::Sm121a),
+            q8_step_gemm_small(Target::Sm121a, false),
+            q8_step_gemm_small(Target::Sm121a, true),
+            q8_step_gemm_small(Target::Sm86, true),
             dflash_conv_f32(Target::Sm121a),
             dflash_append_f16(Target::Sm121a),
             dflash_append_many_f16(Target::Sm121a),

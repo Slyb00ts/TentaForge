@@ -591,6 +591,7 @@ pub(crate) fn resident_load_snapshot(
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+        suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
     };
     Ok(ModelSnapshotRepr {
         struct_size: std::mem::size_of::<ModelSnapshotRepr>(),

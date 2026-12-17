@@ -849,6 +849,7 @@ pub(super) fn release_parts(
             &mut metadata,
         )?);
     }
+    sources.extend(super::release_suppressed_tokens(directory, &mut metadata)?);
     let (tensors, files) = lay_out(placed, shards);
     Ok(ReleaseParts {
         sources,

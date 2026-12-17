@@ -85,6 +85,7 @@ pub mod split;
 pub mod stage;
 pub(crate) mod stamp;
 pub mod stream;
+pub(crate) mod suppressed;
 /// The W4A8 int8 expert product's programs on their own runner (TF-P02-138 F3a; not serving yet).
 pub mod w4a8;
 /// The diagnostic stamps' restart (TF-P02-127): see [`stamp::restart`].

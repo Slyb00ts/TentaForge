@@ -2872,6 +2872,23 @@ mod imp {
             }
         }
 
+        /// **The tokens no pick of the model's rows answers** (ABI 85, the load snapshot's): the dense and hybrid
+        /// engines (the Stream program's among them) mask them out of every row their head answers; the speech and
+        /// encoder engines answer no row of a decoder's vocabulary.
+        pub(crate) fn set_suppressed(
+            &mut self,
+            device: &PlatformDevice,
+            suppressed: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            let list = crate::engine::picks::SuppressedList::of(device.metal(), suppressed)?;
+            match self {
+                Self::Dense(engine) => engine.suppressed = list,
+                Self::Hybrid(engine) => engine.suppressed = list,
+                _ => {}
+            }
+            Ok(())
+        }
+
         /// **Cuts a ring pool's rings for the policy's prompt word of `word` rows** (ADR-0069 amendment of 2026-12-05,
         /// decision 4: `W`); nothing on every other pool.
         pub(crate) fn set_ring_word(&mut self, word: usize) -> crate::refusal::AppleResult<()> {
@@ -3869,6 +3886,14 @@ mod imp {
             _chunk: u64,
         ) -> crate::refusal::AppleResult<()> {
             match *device {}
+        }
+
+        pub(crate) fn set_suppressed(
+            &mut self,
+            _device: &PlatformDevice,
+            _suppressed: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
         }
 
         pub(crate) fn set_ring_word(&mut self, _word: usize) -> crate::refusal::AppleResult<()> {

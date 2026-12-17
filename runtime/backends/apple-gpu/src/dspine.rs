@@ -501,7 +501,8 @@ pub fn dflash_draft_buffer_bytes(
         hidden.max(qw) * rows * 2,
         d * compact * 4,
         vocabulary * compact * 4,
-        compact * 4,
+        // the picks' whole records (token, words above negative infinity, bits, zero)
+        compact * 16,
         compact * rank * 4,
         compact * 4,
     ]);
@@ -557,13 +558,15 @@ pub fn dflash_working_bytes(shape: &DFlashShape, seats: usize, chunk: usize) -> 
 /// the target `stashes`: the hybrid engine plans its short passes' follows, the dense engine follows each pass at once
 /// and cuts none) and its passes' buffers at their widest ([`dflash_working_bytes`]). The host adds the image's card part and the host
 /// tables, and the rings where they are no records of `P` ([`dflash_ring_bytes`]). The 384 MiB allowance this list
-/// replaced over-counted the published Bielik drafter by 0.33 GB.
+/// replaced over-counted the published Bielik drafter by 0.33 GB. A target whose follows go behind its passes (`behind`,
+/// the dense engine's) holds a second capture ([`dflash_behind_capture_bytes`]).
 #[must_use]
 pub fn dflash_fixed_past_image_bytes(
     shape: &DFlashShape,
     seats: usize,
     chunk: usize,
     stashes: bool,
+    behind: bool,
 ) -> u64 {
     let stage = (DFLASH_KEPT * shape.kv_width() * 2)
         .max(4)
@@ -573,9 +576,26 @@ pub fn dflash_fixed_past_image_bytes(
     } else {
         0
     };
+    let spare = if behind {
+        dflash_behind_capture_bytes(shape, chunk)
+    } else {
+        0
+    };
     stage
         .saturating_add(stash)
+        .saturating_add(spare)
         .saturating_add(dflash_working_bytes(shape, seats, chunk))
+}
+
+/// **The second capture of a target whose follows go behind its passes** (the dense engine's, 2026-12-17), in whole
+/// pages: the prompt pass's rows, as the capture the target's scratch keeps; the scratch takes it while the follow on the
+/// device holds the other.
+#[must_use]
+pub fn dflash_behind_capture_bytes(shape: &DFlashShape, chunk: usize) -> u64 {
+    let pass = crate::placement::pass_rows(chunk as u64) as usize;
+    dflash_capture_bytes(shape, pass)
+        .max(4)
+        .next_multiple_of(BUFFER_PAGE) as u64
 }
 
 /// **What a DFlash drafter's taps take past [`dflash_fixed_past_image_bytes`] beside a target that cuts its prompt passes

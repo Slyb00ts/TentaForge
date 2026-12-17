@@ -1212,6 +1212,7 @@ fn snapshot_repr(
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         },
         pinned_model_hash: ContentHashRepr::of(snapshot.model_pin())?,
         pinned_processors_hash: ContentHashRepr::of(snapshot.processors_pin())?,
@@ -4248,10 +4249,17 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
         } else {
             0
         };
+        // the second capture a dense target's follows behind its passes hold, made at the attach (the review of
+        // 322714ac3, its first Medium)
+        let spare = if shape.recurrence_present == 0 {
+            buffer_page(crate::dspine::dflash_capture_bytes(&drafter_shape, pass))
+        } else {
+            0
+        };
         // the passes' own buffers and the capture at the widest pass, made at the attach as the charge prices them
         let working = crate::dspine::dflash_working_bytes(&drafter_shape, seats as usize, pass);
         let attach_gap = i128::from(attached)
-            - i128::from(buffer_page(image.len()) + stage + ring + stash + working);
+            - i128::from(buffer_page(image.len()) + stage + ring + stash + spare + working);
         eprintln!(
             "{} drafter_attach allocated={attached} image={} stage={stage} ring_record={ring} working={working} \
              gap={attach_gap}",
@@ -4367,7 +4375,7 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
             "{} drafter_passes follow={follow_peak} draft={draft_peak} stash={stash} stage={stage_held} \
              working_price={working_price} fixed_past_image={}",
             path.display(),
-            dflash_fixed_past_image_bytes(&drafter_shape, seats as usize, pass, stashes),
+            dflash_fixed_past_image_bytes(&drafter_shape, seats as usize, pass, stashes, !stashes),
         );
         assert_eq!(stage_held, stage);
         // the hybrid engine plans a short pass's follow in the stash; the dense engine follows at once and cuts none
@@ -4398,8 +4406,15 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
             "a drafter pass held more than the price"
         );
         assert_eq!(
-            dflash_fixed_past_image_bytes(&drafter_shape, seats as usize, pass, stashes),
-            stage + stash + working_price
+            dflash_fixed_past_image_bytes(&drafter_shape, seats as usize, pass, stashes, !stashes),
+            stage
+                + stash
+                + working_price
+                + if stashes {
+                    0
+                } else {
+                    crate::dspine::dflash_behind_capture_bytes(&drafter_shape, pass)
+                }
         );
         // **the detach gives back what the drafter grew** (the review of 2026-12-04: a drafter given back at a start that
         // could not hold it left its capture and its verifies' partials on the device, charged to nothing): the kept
@@ -12013,7 +12028,7 @@ fn qwen35_a_dflash_drafter_makes_what_its_price_lists() {
     // the capture is the target's scratch role, whose placeholder page the target's own price holds
     assert_eq!(working, follow_peak + draft_peak - page(4));
     assert_eq!(
-        dflash_fixed_past_image_bytes(&shape, seats as usize, pass, true),
+        dflash_fixed_past_image_bytes(&shape, seats as usize, pass, true, false),
         stage + stash + working
     );
 

@@ -399,6 +399,7 @@ impl VoiceArtifact {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         };
         Ok(ModelSnapshotRepr {
             struct_size: std::mem::size_of::<ModelSnapshotRepr>(),

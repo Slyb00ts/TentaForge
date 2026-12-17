@@ -2199,7 +2199,24 @@ impl HybridProgram {
             .map_err(|refusal| invalid(refusal.to_string()))
     }
 
+    /// [`Self::runs_unmasked`], every row it wrote with the suppressed words out (ABI 85).
     fn runs_with(
+        &self,
+        options: StepOptions,
+        weights: &[u8],
+        runs: &mut [SeatRun<'_>],
+        observe: Observer<'_>,
+    ) -> io::Result<()> {
+        self.runs_unmasked(options, weights, runs, observe)?;
+        for run in runs.iter_mut() {
+            if let Some(row) = run.logits.as_deref_mut() {
+                crate::dense_engine::suppress_words(row, &self.suppressed);
+            }
+        }
+        Ok(())
+    }
+
+    fn runs_unmasked(
         &self,
         options: StepOptions,
         weights: &[u8],

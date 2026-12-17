@@ -43,7 +43,7 @@ use tenta_device::plugin::repr::{
     GreedyPickRepr, KvBlockBytesRepr, KvLayoutRepr, ModelHandle, ModelShapeRepr, MoeShapeRepr,
     MutSliceRepr, OperationAttemptKeyRepr, ProfileRefRepr, RefusalReasonRepr, SeatContextRepr,
     SecurityEnvelope, SliceRepr, StateRepresentationRequirementRepr, StreamShapeRepr,
-    WorkspaceHandle,
+    SuppressedTokensRepr, WorkspaceHandle,
 };
 use tenta_device::plugin::status::Status;
 use tenta_device::plugin::version::PLUGIN_ABI_VERSION;
@@ -1217,6 +1217,7 @@ fn refusing_shape() -> ModelShapeRepr {
         moe: MoeShapeRepr::NONE,
         stream: StreamShapeRepr::NONE,
         kv_layout: KvLayoutRepr::NONE,
+        suppressed: SuppressedTokensRepr::NONE,
     }
 }
 

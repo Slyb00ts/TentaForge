@@ -546,6 +546,11 @@ impl TensorGroup<Engine> {
 }
 
 impl<E: GroupRank> TensorGroup<E> {
+    /// **Every rank, in rank order**, for a setting each rank takes on its own card (the suppressed tokens' mask, ABI 85).
+    pub(crate) fn ranks_mut(&mut self) -> &mut [E] {
+        &mut self.ranks
+    }
+
     /// The group of `ranks` (each rank's engine and the weight bytes it read), whole model `shape`, carrying `wire`.
     fn of(shape: EngineShape, ranks: Vec<(E, u64)>, wire: exchange::ExchangeWire) -> Self {
         let (ranks, loaded): (Vec<E>, Vec<u64>) = ranks.into_iter().unzip();

@@ -2312,6 +2312,8 @@ pub(crate) fn seal(
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+            // the resident metadata states no suppressed tokens (ABI 85): they are the load snapshot's alone
+            suppressed: record.snapshot.shape.suppressed,
         };
         if record.snapshot.shape != actual_shape {
             return Err(CpuResidentError::invalid(
@@ -3077,6 +3079,7 @@ pub(crate) fn install_hybrid_for_test(
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+        suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
     };
     let snapshot = ModelSnapshotRepr {
         struct_size: std::mem::size_of::<ModelSnapshotRepr>(),

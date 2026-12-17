@@ -236,6 +236,24 @@ struct Product<'w> {
 
 /// The drafter and its seats, attached to an engine.
 pub(crate) struct DflashState {
+    /// **A follow committed behind a pipelined prompt's pass and not yet waited for** (2026-12-17): its command buffers
+    /// read the rings, the follow's own buffers, the capture and the weights, so it is settled
+    /// ([`DflashDrive::dflash_settle`]) before any of them is written by the host, taken into another set, grown or
+    /// dropped. The first field, so a state dropped with one in flight waits for it before anything it reads goes.
+    follow_flight: Option<crate::device::MetalInFlight>,
+    /// **The seats the follow in flight writes** (its rows' seats and the seats whose rings it slides): only their contexts
+    /// are unknown where it fails (the review of 9869e6691, its third High).
+    follow_seats: Vec<usize>,
+    /// **The capture the follow in flight reads**, held here until it is settled: the target's scratch never drops or
+    /// reuses it while the device reads it.
+    follow_capture: Option<MetalBuffer>,
+    /// **The second capture** ([`DrafterHost::drafter_follows_behind`]): the target's scratch takes it while the follow in
+    /// flight holds the other, and a settled follow's capture becomes the spare.
+    capture_spare: Option<MetalBuffer>,
+    /// **Follows are committed behind the passes, not waited for** (a pipelined prompt, [`DflashDrive::dflash_follow_behind`]):
+    /// no ring is made or reclaimed then (a seat with none is not followed), since passes that read the target's cache are
+    /// on the device.
+    behind: bool,
     weights: DflashWeights,
     /// Per drafter layer: the pool's rings, `rings` of them, `DFLASH_RING` rows of the key-value width
     /// each; a seat's ring is the one it holds ([`Self::ring_of`]).
@@ -275,7 +293,7 @@ pub(crate) struct DflashState {
     /// **Each seat's feed note** (`tenta_pool_runtime::draft_contexts::FeedNote`, the shared idle rule AMD's drafters keep):
     /// asked since its last pass, and the decode passes in a row it asked no draft. A seat held plain
     /// [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes is let go
-    /// ([`HybridEngine::dflash_note_pass`]), so a pass of seats every one of which is let go captures nothing.
+    /// ([`DflashDrive::dflash_note_pass`]), so a pass of seats every one of which is let go captures nothing.
     feed: Vec<tenta_pool_runtime::draft_contexts::FeedNote>,
     /// The rows short passes captured for the planned follows ([`DFLASH_STASH_ROWS`] a target
     /// layer), cut at the first such pass; `None` before it and while a pass holds it.
@@ -585,6 +603,13 @@ pub(crate) trait DrafterHost {
     /// Whether the target's short passes plan their follows in the drafter's stash (the hybrid engine's; a dense target's
     /// follows run at once).
     fn drafter_stashes(&self) -> bool;
+    /// **Whether every follow is committed behind its pass, not waited for** (2026-12-17; the dense engine's): a follow
+    /// left on the device holds its capture until it is settled ([`DflashDrive::dflash_settle`]), and a second capture
+    /// made at the attach takes its place in the target's scratch meanwhile. Elsewhere only a pipelined prompt's follows
+    /// go behind ([`DflashDrive::dflash_follow_behind`]).
+    fn drafter_follows_behind(&self) -> bool {
+        false
+    }
     /// Gives a capture the follow has read back to the target's scratch.
     fn drafter_keep_capture(&mut self, buffer: MetalBuffer);
     /// **The rows the target's widest pass captures** (the capture kept from the attach): the prompt pass's, and on the
@@ -653,6 +678,145 @@ pub(crate) trait DrafterHost {
 
 /// **The drafter's context and draft passes**, the same on every engine that hosts one.
 pub(crate) trait DflashDrive: DrafterHost {
+    /// **`seat`'s drafter context holds no position at or past `position`** (a pipelined prompt whose pass failed, its
+    /// seat set back to the passes before it; the review of 9869e6691, its Medium): the planned follows run and every
+    /// follow on the device settled, a context reaching past `position` is cut back to it where its ring still holds
+    /// `position` (the rows below it are the completed passes' follows, the rows past it rewritten by the prompt resumed),
+    /// and forgotten where it does not.
+    fn dflash_hold_at_most(&mut self, device: &MetalDevice, seat: usize, position: usize) {
+        self.dflash_flush(device);
+        self.dflash_settle();
+        let Some(state) = self.dflash_slot_mut().as_mut() else {
+            return;
+        };
+        let Some(held) = state.held_at(seat) else {
+            return;
+        };
+        if held <= position {
+            return;
+        }
+        let base = state.base.get(seat).copied().unwrap_or(usize::MAX);
+        if base <= position {
+            state.held[seat] = Some(position);
+        } else {
+            state.forget(seat);
+        }
+    }
+
+    /// **Tests: `seat`'s drafter context as its ring holds it** (the planned follows run first and every follow on the
+    /// device settled): each layer's key rows, then each layer's value rows, from the ring's base up to what the seat
+    /// holds; `None` for a seat no ring holds.
+    #[cfg(test)]
+    fn dflash_context_of(&mut self, device: &MetalDevice, seat: usize) -> Option<Vec<u8>> {
+        self.dflash_flush(device);
+        self.dflash_settle();
+        let state = self.dflash_slot().as_ref()?;
+        let ring = state.ring_index(seat)?;
+        let held = state.held.get(seat).copied().flatten()?;
+        let base = *state.base.get(seat)?;
+        let row = state.weights.shape.kv_width() * 2;
+        let (at, length) = (ring * state.ring * row, (held - base) * row);
+        let mut bytes = Vec::with_capacity(2 * state.keys.len() * length);
+        for buffer in state.keys.iter().chain(&state.values) {
+            bytes.extend_from_slice(buffer.as_bytes().get(at..at + length)?);
+        }
+        Some(bytes)
+    }
+
+    /// **Waits for a follow committed behind a pipelined prompt's pass** ([`DflashState`]'s `follow_flight`): one that
+    /// failed leaves the contexts of the seats it wrote unknown (`follow_seats`; the drafter only ever costs speed).
+    fn dflash_settle(&mut self) {
+        let Some(flight) = self
+            .dflash_slot_mut()
+            .as_mut()
+            .and_then(|state| state.follow_flight.take())
+        else {
+            return;
+        };
+        let failed = flight.finish().is_err();
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            // the capture it read is the spare now
+            if let Some(capture) = state.follow_capture.take() {
+                state.capture_spare = Some(capture);
+            }
+            let seats = std::mem::take(&mut state.follow_seats);
+            if failed {
+                for seat in seats {
+                    state.forget(seat);
+                }
+            }
+        }
+    }
+
+    /// **A pipelined prompt's follows go behind its passes** (`on`) or are waited for again (off, settling the last):
+    /// `seat`'s ring is made first, while no pass is on the device, since a follow behind the passes makes none.
+    fn dflash_follow_behind(&mut self, device: &MetalDevice, seat: usize, on: bool) {
+        if self.dflash_slot().is_none() {
+            return;
+        }
+        if on {
+            self.dflash_make_rings_for(device, &[seat]);
+        }
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            state.behind = on;
+        }
+        if !on {
+            self.dflash_settle();
+        }
+    }
+
+    /// **A pass carried `runs`** (`(seat, first, count, row)`): each seat's feed note moves
+    /// (`tenta_pool_runtime::draft_contexts::after_pass`: an ask clears its idle passes, a one-row run counts one), and a
+    /// seat that went [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes without asking a draft is
+    /// let go: the host's gate held it plain, so its context is forgotten and its ring given back. Its follows still planned
+    /// are never run (the follow writes no row of a seat that holds nothing, and runs nothing where no row is written), and
+    /// a pass none of whose seats feeds captures no tap ([`Self::dflash_pass_feeds`]); either engine's passes keep it. A seat that is still fed keeps
+    /// every row: its follows run before its next draft (`dflash_draft`'s flush), bit for bit the follows a seat that asked
+    /// every step ran. A DSpine drafter keeps its own rule.
+    fn dflash_note_pass(&mut self, runs: &[(usize, usize, usize, usize)]) {
+        let seats = self.drafter_seats();
+        // a ring given back may be one a follow on the device reads
+        self.dflash_settle();
+        let Some(state) = self.dflash_slot_mut().as_mut() else {
+            return;
+        };
+        if state.feed.len() != seats {
+            state.feed = vec![(false, false, 0); seats];
+        }
+        for &(seat, first, count, _) in runs {
+            let Some(note) = state.feed.get_mut(seat) else {
+                continue;
+            };
+            // **a run from zero starts the seat's context again, its idle passes with it** (the review of 9869e6691, its
+            // second High): an in-place restart of a seat let go is fed again, so its next chunk captures
+            if first == 0 {
+                *note = (false, false, 0);
+            }
+            *note = tenta_pool_runtime::draft_contexts::after_pass(*note, count, false);
+            let idle = note.2;
+            if idle >= tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES
+                && state.held_at(seat).is_some()
+            {
+                state.forget(seat);
+                state.give_ring(seat);
+                if let Some(drafting) = state.drafting.get_mut(seat) {
+                    *drafting = false;
+                }
+                if let Some(slot) = state.prefetched.get_mut(seat) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// **Whether a pass of `runs` (`(seat, first)`) feeds the attached DFlash drafter**: one of its seats does
+    /// ([`DflashState::feeds`]); a pass none of whose seats does captures no tap. Any other drafter, or none, answers yes.
+    fn dflash_pass_feeds(&self, mut runs: impl Iterator<Item = (usize, usize)>) -> bool {
+        self.dflash_slot()
+            .as_ref()
+            .is_none_or(|state| runs.any(|(seat, first)| state.feeds(seat, first)))
+    }
+
     /// **Attaches the drafter from its image's bytes**: every seat must hold nothing, and the
     /// shape must be this target's.
     fn attach_dflash_image(
@@ -808,6 +972,13 @@ pub(crate) trait DflashDrive: DrafterHost {
         } else {
             None
         };
+        // the second capture of a target whose follows go behind its passes (priced with the drafter,
+        // `crate::dspine::dflash_fixed_past_image_bytes`)
+        let capture_spare = if self.drafter_follows_behind() {
+            Some(device.allocate(capture_bytes.max(4))?)
+        } else {
+            None
+        };
         // the planned follows' stash where the target plans them, priced with the drafter
         let stash = if self.drafter_stashes() {
             Some(device.allocate(
@@ -842,6 +1013,11 @@ pub(crate) trait DflashDrive: DrafterHost {
             feed: vec![(false, false, 0); seats],
             stash,
             stash_off: false,
+            follow_flight: None,
+            follow_seats: Vec::new(),
+            follow_capture: None,
+            capture_spare,
+            behind: false,
             #[cfg(test)]
             cost: DflashCost::Whole,
             pass_buffers,
@@ -874,6 +1050,15 @@ pub(crate) trait DflashDrive: DrafterHost {
     /// charged to the pool's budget as a record. A growth the budget or the device cannot hold cuts
     /// nothing, and the seats it was for are not followed. Nothing to do where every ring is cut.
     fn dflash_make_rings_for(&mut self, device: &MetalDevice, seats: &[usize]) {
+        // (a pipelined prompt's follows make no ring: passes reading the target's cache are on the device)
+        if self
+            .dflash_slot()
+            .as_ref()
+            .is_some_and(|state| state.behind)
+        {
+            return;
+        }
+        self.dflash_settle();
         let Some(state) = self.dflash_slot().as_ref() else {
             return;
         };
@@ -950,6 +1135,9 @@ pub(crate) trait DflashDrive: DrafterHost {
     /// Forgets everything the drafter knows of `seat`; it holds nothing again, and its ring goes
     /// back to the pool.
     fn dflash_reset(&mut self, seat: usize) {
+        // a follow still on the device writes the seat's ring and, failed, would forget the seat once it is reset or
+        // taken by another: it is settled before the ring goes back
+        self.dflash_settle();
         if let Some(state) = self.dflash_slot_mut().as_mut() {
             state.give_ring(seat);
             if let Some(note) = state.feed.get_mut(seat) {
@@ -1002,6 +1190,8 @@ pub(crate) trait DflashDrive: DrafterHost {
         anchor: u32,
         want: usize,
     ) -> AppleResult<Vec<u32>> {
+        // a follow that failed forgets its seats: settled before the seat's position or its proposals made ahead are read
+        self.dflash_settle();
         let position = self.drafter_held(seat);
         let seats = self.drafter_seats();
         {
@@ -1162,6 +1352,8 @@ pub(crate) trait DflashDrive: DrafterHost {
     /// The seats' rings, taken out of the state to sit in a command buffer's set: every layer's
     /// keys, then every layer's values, then the slide's stage.
     fn take_rings(&mut self) -> AppleResult<Vec<MetalBuffer>> {
+        // a follow still on the device holds them
+        self.dflash_settle();
         let state = self
             .dflash_slot_mut()
             .as_mut()
@@ -1278,9 +1470,24 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
             from = to;
         }
-        // the capture goes back to the target's scratch, kept from pass to pass (the drafter's charge prices it)
+        // the capture goes back to the target's scratch, kept from pass to pass (the drafter's charge prices it); one a
+        // follow left on the device reads stays with the drafter until it is settled, the spare in its place
         if let Some(buffer) = held {
-            self.drafter_keep_capture(buffer);
+            let in_flight = self.dflash_slot().as_ref().is_some_and(|state| {
+                state.follow_flight.is_some() && state.follow_capture.is_none()
+            });
+            let spare = if in_flight {
+                self.dflash_slot_mut().as_mut().map(|state| {
+                    state.follow_capture = Some(buffer);
+                    state.capture_spare.take()
+                })
+            } else {
+                self.drafter_keep_capture(buffer);
+                None
+            };
+            if let Some(Some(spare)) = spare {
+                self.drafter_keep_capture(spare);
+            }
         }
         outcome
     }
@@ -1673,6 +1880,16 @@ pub(crate) trait DflashDrive: DrafterHost {
         if !any && slides.is_empty() {
             return (Ok(()), Some(captured));
         }
+        // the seats this follow writes: its rows' and those whose rings it slides
+        let mut written: Vec<usize> = plan
+            .seats
+            .iter()
+            .copied()
+            .filter(|&seat| seat != usize::MAX)
+            .chain(plan.slides.iter().map(|&(seat, ..)| seat))
+            .collect();
+        written.sort_unstable();
+        written.dedup();
         let mut held = Some(captured);
         let outcome = self.dflash_follow_device(
             device,
@@ -1683,6 +1900,12 @@ pub(crate) trait DflashDrive: DrafterHost {
             &plan.positions,
             &slides,
         );
+        // (a follow left on the device is the one just encoded: the encode settled any before it)
+        if let Some(state) = self.dflash_slot_mut().as_mut()
+            && state.follow_flight.is_some()
+        {
+            state.follow_seats = written;
+        }
         (outcome, held)
     }
 
@@ -1723,7 +1946,10 @@ pub(crate) trait DflashDrive: DrafterHost {
         {
             return Err(AppleRefusal::OutOfRange);
         }
-        self.drafter_set_rows_mode(true);
+        // a prompt chunk's follow runs the matrix tile (2026-12-17): the decode kernel reads the drafter's weights once
+        // every sixteen rows, which cost Gemma 4 12B's 10K prompt 5 % with its drafter on; a short follow takes the
+        // decode kernel by its own row count, and no follow's rows are exact (the target's verify decides every token)
+        self.drafter_set_rows_mode(false);
         let mut set = self.take_rings()?;
         let ring_slots = set.len();
         let stage_slot = ring_slots - 1;
@@ -1884,8 +2110,21 @@ pub(crate) trait DflashDrive: DrafterHost {
                     )
                 })?;
             }
+            if state.behind || this.drafter_follows_behind() {
+                // SAFETY: every buffer of the set goes back to the state (rings, the follow's own) or to the caller (the
+                // capture, which the scratch keeps through a pipelined prompt), the weights are the state's, and none is
+                // written by the host, taken, grown or dropped before `dflash_settle` waits for it (`follow_flight`'s doc)
+                #[allow(unsafe_code)]
+                let flight = unsafe { batch.detach() };
+                return Ok(Some(flight));
+            }
             batch.finish()?;
-            Ok(())
+            Ok(None)
+        });
+        let outcome = outcome.map(|flight| {
+            if let Some(state) = self.dflash_slot_mut().as_mut() {
+                state.follow_flight = flight;
+            }
         });
         // Back to their seats, appended to or not; the follow's own buffers kept; the captured buffer back to the
         // caller.
@@ -1906,8 +2145,10 @@ pub(crate) trait DflashDrive: DrafterHost {
         requests: &[DflashRequest],
         want: usize,
     ) -> AppleResult<Vec<Vec<u32>>> {
-        // A draft reads the rings: the planned follows run first.
+        // A draft reads the rings: the planned follows run first, and every follow is settled before the seats' eligibility
+        // and ring placement are read (a failed one forgets its seats).
         self.dflash_flush(device);
+        self.dflash_settle();
         let (shape, layers, window) = {
             let state = self
                 .dflash_slot()
@@ -2093,7 +2334,8 @@ pub(crate) trait DflashDrive: DrafterHost {
             let pick = PickShape::new(
                 narrow(compact_rows, "proposal rows")?,
                 narrow(widths.vocabulary, "vocabulary")?,
-                PickRecord::Token,
+                // the whole record: its count of words above negative infinity ends a draft at a row with no candidate
+                PickRecord::Whole,
             )?;
             let convolutions = shape.has_convolutions();
             let groups = narrow(d / shape.conv_group.max(1), "convolution groups")?;
@@ -2439,7 +2681,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                 })?;
             }
             // Each proposal is its row's greedy pick (`GreedyPickRepr::of_row`); a row of nothing
-            // but NaN names no token, and its draft ends there.
+            // but NaN names no token, and a row with no word above negative infinity (every word NaN, masked or
+            // `-inf`) none worth proposing: its draft ends there.
             if shape.selector.is_none() {
                 batch.encode(move |set| {
                     let ([logits, indices], [out]) =
@@ -2735,26 +2978,14 @@ impl HybridEngine {
         self.dspine_planned_rows() + self.dflash.as_ref().map_or(0, |state| state.pending.rows)
     }
 
-    /// **Tests: `seat`'s drafter context as its ring holds it** (the planned follows run first): each layer's key rows,
-    /// then each layer's value rows, from the ring's base up to what the seat holds; `None` for a seat no ring holds.
+    /// **Tests: `seat`'s drafter context as its ring holds it** ([`DflashDrive::dflash_context_of`]).
     #[cfg(test)]
     pub(crate) fn dflash_context_bytes(
         &mut self,
         device: &MetalDevice,
         seat: usize,
     ) -> Option<Vec<u8>> {
-        self.dflash_flush(device);
-        let state = self.dflash.as_ref()?;
-        let ring = state.ring_index(seat)?;
-        let held = state.held.get(seat).copied().flatten()?;
-        let base = *state.base.get(seat)?;
-        let row = state.weights.shape.kv_width() * 2;
-        let (at, length) = (ring * state.ring * row, (held - base) * row);
-        let mut bytes = Vec::with_capacity(2 * state.keys.len() * length);
-        for buffer in state.keys.iter().chain(&state.values) {
-            bytes.extend_from_slice(buffer.as_bytes().get(at..at + length)?);
-        }
-        Some(bytes)
+        self.dflash_context_of(device, seat)
     }
 
     /// Tests: the ring of the DFlash pool `seat` holds, how many rings the pool has, and the
@@ -2905,51 +3136,6 @@ impl HybridEngine {
         }
     }
 
-    /// **A pass carried `runs`** (`(seat, first, count, row)`): each seat's feed note moves
-    /// (`tenta_pool_runtime::draft_contexts::after_pass`: an ask clears its idle passes, a one-row run counts one), and a
-    /// seat that went [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes without asking a draft is
-    /// let go: the host's gate held it plain, so its context is forgotten and its ring given back. Its follows still planned
-    /// are never run (the follow writes no row of a seat that holds nothing, and runs nothing where no row is written), and
-    /// a pass none of whose seats feeds captures no tap (`HybridEngine::dflash_pass_feeds`). A seat that is still fed keeps
-    /// every row: its follows run before its next draft (`dflash_draft`'s flush), bit for bit the follows a seat that asked
-    /// every step ran. A DSpine drafter keeps its own rule.
-    pub(super) fn dflash_note_pass(&mut self, runs: &[(usize, usize, usize, usize)]) {
-        let seats = self.drafter_seats();
-        let Some(state) = self.dflash.as_mut() else {
-            return;
-        };
-        if state.feed.len() != seats {
-            state.feed = vec![(false, false, 0); seats];
-        }
-        for &(seat, _, count, _) in runs {
-            let Some(note) = state.feed.get_mut(seat) else {
-                continue;
-            };
-            *note = tenta_pool_runtime::draft_contexts::after_pass(*note, count, false);
-            let idle = note.2;
-            if idle >= tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES
-                && state.held_at(seat).is_some()
-            {
-                state.forget(seat);
-                state.give_ring(seat);
-                if let Some(drafting) = state.drafting.get_mut(seat) {
-                    *drafting = false;
-                }
-                if let Some(slot) = state.prefetched.get_mut(seat) {
-                    *slot = None;
-                }
-            }
-        }
-    }
-
-    /// **Whether a pass of `runs` (`(seat, first)`) feeds the attached DFlash drafter**: one of its seats does
-    /// ([`DflashState::feeds`]); a pass none of whose seats does captures no tap. Any other drafter, or none, answers yes.
-    pub(super) fn dflash_pass_feeds(&self, mut runs: impl Iterator<Item = (usize, usize)>) -> bool {
-        self.dflash
-            .as_ref()
-            .is_none_or(|state| runs.any(|(seat, first)| state.feeds(seat, first)))
-    }
-
     /// **Lets the attached DFlash drafter's context follow a chained round just enqueued** (2026-12-15), `runs` as
     /// [`Self::follow_drafter`]'s: the seats' feed notes move, and a round whose taps went to the stash has its follows
     /// planned with no wait ([`Self::dflash_follow_stashed_waiting`]), run with the passes planned beside them once the
@@ -3025,22 +3211,34 @@ impl HybridEngine {
     }
 }
 
-/// **Each request's proposals from the picks' token words** (`want` a request, in request order):
-/// a request's tokens up to its first row whose logits held no number
-/// (`GreedyPickRepr::NONE_TOKEN`), which ends its draft; nothing past it is proposed.
-fn proposals_of(tokens: &[u8], want: usize, requests: usize) -> Vec<Vec<u32>> {
-    tokens
-        .as_chunks::<4>()
+/// **Each request's proposals from the picks' whole records** (`want` a request, in request order; a record is the
+/// token, its row's count of words above negative infinity, the value's bits and a zero word): a request's tokens up to
+/// its first row that names no token (`GreedyPickRepr::NONE_TOKEN`, a row of nothing but NaN) or has no word above
+/// negative infinity (every other word NaN, masked or `-inf`: its pick is the first such word, which may be a word the
+/// mask wrote out), which ends its draft; nothing past it is proposed.
+pub(crate) fn proposals_of(records: &[u8], want: usize, requests: usize) -> Vec<Vec<u32>> {
+    records
+        .as_chunks::<16>()
         .0
         .chunks(want.max(1))
         .take(requests)
-        .map(|words| {
-            words
-                .iter()
-                .map(|word| u32::from_le_bytes(*word))
-                .take_while(|token| {
-                    *token != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN
+        .map(|rows| {
+            rows.iter()
+                .map(|record| {
+                    let word = |at: usize| {
+                        u32::from_le_bytes([
+                            record[at],
+                            record[at + 1],
+                            record[at + 2],
+                            record[at + 3],
+                        ])
+                    };
+                    (word(0), word(4))
                 })
+                .take_while(|&(token, above)| {
+                    token != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN && above > 0
+                })
+                .map(|(token, _)| token)
                 .collect()
         })
         .collect()
@@ -3120,6 +3318,10 @@ fn walk_paths(
                 .collect();
             let mut best: Option<(f32, u32)> = None;
             for k in 0..SELECTOR_TOP_K {
+                // a candidate at negative infinity is a masked word or the top list's filler (word 0), never one
+                if values[row * SELECTOR_TOP_K + k] == f32::NEG_INFINITY {
+                    continue;
+                }
                 let candidate = indices[row * SELECTOR_TOP_K + k];
                 let mut pairwise = 0.0_f32;
                 for (r, weight) in weighted.iter().enumerate() {
@@ -3130,10 +3332,12 @@ fn walk_paths(
                     best = Some((score, candidate));
                 }
             }
-            if let Some((_, chosen)) = best {
-                path.push(chosen);
-                previous = chosen;
-            }
+            // a row with no candidate ends the path: nothing past it is proposed
+            let Some((_, chosen)) = best else {
+                break;
+            };
+            path.push(chosen);
+            previous = chosen;
         }
         paths.push(path);
     }
@@ -3144,17 +3348,28 @@ fn walk_paths(
 mod selector_tests {
     use super::*;
 
-    /// **A DFlash request's proposals end at its first row that names no token** (a row of
-    /// nothing but NaN picks `GreedyPickRepr::NONE_TOKEN`): nothing past it is proposed, no token
-    /// is made up for it, and the other requests keep their own whole drafts.
+    /// **A DFlash request's proposals end at its first row that names no token** (a row of nothing but NaN picks
+    /// `GreedyPickRepr::NONE_TOKEN`) **or has no word above negative infinity** (word 0 masked beside nothing but NaN or
+    /// `-inf`: the pick names word 0 with a count of zero): nothing past it is proposed, no token is made up for it,
+    /// and the other requests keep their own whole drafts.
     ///
-    /// **Mutation.** Propose token 0 (or skip over) a no-token row, or read past a request's
-    /// own `want` rows: this fails.
+    /// **Mutation.** Propose token 0 (or skip over) a no-token row, propose a row with no candidate, or read past a
+    /// request's own `want` rows: this fails.
     #[test]
     fn a_dflash_draft_ends_at_its_first_row_that_names_no_token() {
         let none = tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN;
-        let words: [u32; 12] = [5, 6, 7, 8, 9, none, 10, 11, none, 12, 13, 14];
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let records = |words: &[(u32, u32)]| -> Vec<u8> {
+            words
+                .iter()
+                .flat_map(|&(token, above)| [token, above, 0, 0])
+                .flat_map(u32::to_le_bytes)
+                .collect()
+        };
+        let words: Vec<(u32, u32)> = [5, 6, 7, 8, 9, none, 10, 11, none, 12, 13, 14]
+            .iter()
+            .map(|&token| (token, u32::from(token != none)))
+            .collect();
+        let bytes = records(&words);
         assert_eq!(
             proposals_of(&bytes, 4, 3),
             vec![vec![5, 6, 7, 8], vec![9], Vec::<u32>::new()],
@@ -3165,8 +3380,15 @@ mod selector_tests {
             vec![vec![5, 6, 7], vec![8, 9], vec![10, 11], vec![12, 13, 14]]
         );
         assert_eq!(
-            proposals_of(&bytes[..4 * 6], 6, 1),
+            proposals_of(&bytes[..16 * 6], 6, 1),
             vec![vec![5, 6, 7, 8, 9]]
+        );
+        // a row whose pick names word 0 with nothing above negative infinity (the masked word 0) ends its draft
+        let degenerate = records(&[(5, 9), (0, 0), (7, 9), (0, 0), (8, 3), (9, 3)]);
+        assert_eq!(
+            proposals_of(&degenerate, 3, 2),
+            vec![vec![5], vec![]],
+            "cut at the row with no candidate"
         );
     }
 

@@ -807,6 +807,15 @@ pub fn gemma4_head_prep_sliced_f32(target: Target, head: u32) -> Result<PtxKerne
     build_gemma4_head_prep(target, head, true, (false, false), true)
 }
 
+/// Builds `gemma4_head_prep_h{256,512}_f32_fp8_slc`: [`gemma4_head_prep_sliced_f32`] over a pool of E4M3 codes, each
+/// element written as [`gemma4_head_prep_fp8`] writes it, at the slice's compact place.
+///
+/// # Errors
+/// As [`gemma4_head_prep_f32`].
+pub fn gemma4_head_prep_sliced_fp8(target: Target, head: u32) -> Result<PtxKernel, EmitError> {
+    build_gemma4_head_prep(target, head, true, (false, true), true)
+}
+
 /// Builds `gemma4_head_prep_h{256,512}[_shared]_bf16`: [`gemma4_head_prep_f32`] reading BF16 query, key and value rows
 /// (2 bytes an element, widened to `f32` before the norm and rotary, gains and angles still `f32`, outputs `f16`).
 ///
@@ -834,11 +843,6 @@ pub fn gemma4_head_prep_fp8(
     head: u32,
     bf16_in: bool,
 ) -> Result<PtxKernel, EmitError> {
-    if target != Target::Sm121a {
-        return Err(EmitError::BadOperand(
-            "Gemma 4's E4M3 pool is written on sm_121a alone",
-        ));
-    }
     build_gemma4_head_prep(target, head, true, (bf16_in, true), false)
 }
 
@@ -853,9 +857,9 @@ fn build_gemma4_head_prep(
     if head != 256 && head != 512 {
         return Err(EmitError::BadOperand("a Gemma 4 head of 256 or 512 values"));
     }
-    if sliced && (!owning || codes) {
+    if sliced && !owning {
         return Err(EmitError::BadOperand(
-            "a slice's head preparation is an owning layer's over a half pool",
+            "a slice's head preparation is an owning layer's",
         ));
     }
     let name = format!(
@@ -1127,7 +1131,15 @@ fn build_gemma4_head_prep(
                 ));
                 super::kv_e4m3::emit_e4m3_encode(&mut k, code, scaled);
                 k.line(format!("mad.wide.u32 {out}, {element}, 1, {place};"));
-                k.line(format!("@!{is_query} st.global.u8 [{out}], {code};"));
+                if let Some(writes) = writes {
+                    // (a query block never reaches the place: `writes` keeps the pool's rows of another slice)
+                    let store = k.reg(RegClass::Pred);
+                    k.line(format!("not.pred {store}, {is_query};"));
+                    k.line(format!("and.pred {store}, {store}, {writes};"));
+                    k.line(format!("@{store} st.global.u8 [{out}], {code};"));
+                } else {
+                    k.line(format!("@!{is_query} st.global.u8 [{out}], {code};"));
+                }
             }
             Some(place) => {
                 k.line(format!("mad.wide.u32 {out}, {element}, 2, {place};"));

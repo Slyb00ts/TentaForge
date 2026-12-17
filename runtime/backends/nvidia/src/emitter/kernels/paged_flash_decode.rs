@@ -333,10 +333,11 @@ pub fn paged_flash_decode_split_f16(
 }
 
 /// Builds `paged_flash_decode_split_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim`
-/// code bytes (no scale, ADR-0050 amendment of 2026-12-16); a staged element is the code's value (decoded with
-/// integers, portable PTX: the sm_86 profile has no E4M3 conversion) times the layer's static `k_scale` or `v_scale`
-/// (the launch's last words) in `f32`, rounded to nearest-even `f16`, so everything after the staging is the `f16` kernel's. The keys and values are staged
-/// together and synchronously (no copy engine path).
+/// code bytes (no scale, ADR-0050 amendment of 2026-12-16); a staged element is the code's value (placed with integers
+/// on the portable profile, which has no E4M3 conversion) times the power of two of the layer's static `k_scale` or
+/// `v_scale` (the launch's last words), exact, the rest of each scale folded into the score scale and the record columns
+/// ([`super::paged_flash::ScaleFold`], decision A of 2026-12-17). The keys and values are staged together and
+/// synchronously (no copy engine path).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -421,6 +422,25 @@ pub fn paged_flash_decode_split_windowed_sliced_f16(
     )
 }
 
+/// Builds `paged_flash_decode_split_fp8_d{head_dim}{_acc16}{_hrec}_win_slc`: [`paged_flash_decode_split_windowed_sliced_f16`]
+/// over the plain E4M3 pool, as [`paged_flash_decode_split_windowed_fp8`] reads it.
+///
+/// # Errors
+/// As [`paged_flash_decode_split_windowed_fp8`].
+pub fn paged_flash_decode_split_windowed_sliced_fp8(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    decode_split_built(
+        target,
+        head_dim,
+        (false, accumulate, true),
+        RecordColumns::of(accumulate),
+        (false, false, true, true),
+    )
+}
+
 /// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_decode_split_f16`] reading a
 /// selection of each row's key blocks (Qwen4-35B-A3B's sparse attention). Its parameters are that kernel's, then `select`
 /// (one `u32` word a bit of 32 blocks of [`super::paged_flash_split::SELECTION_BLOCK_POSITIONS`] positions,
@@ -444,6 +464,30 @@ pub fn paged_flash_decode_split_selected_f16(
         target,
         head_dim,
         false,
+        accumulate,
+        false,
+        RecordColumns::of(accumulate),
+        true,
+    )
+}
+
+/// Builds `paged_flash_decode_split_e4m3_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_decode_split_selected_f16`] over
+/// the scaled E4M3 pool ([`paged_flash_decode_split_e4m3`]: its parameters, then the layer's `k_scale` and `v_scale`
+/// last), a code widened as that kernel widens it and the scales folded out of the tile (decision A of 2026-12-17). A
+/// position the row leaves out is zero-filled in its load and scores `-inf`; a tile the row attends no position of is
+/// skipped. The `Stream` engine's `--kv-cache fp8`.
+///
+/// # Errors
+/// As [`paged_flash_decode_split_selected_f16`].
+pub fn paged_flash_decode_split_selected_e4m3(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_decode_split(
+        target,
+        head_dim,
+        true,
         accumulate,
         false,
         RecordColumns::of(accumulate),
@@ -503,20 +547,21 @@ pub fn paged_flash_decode_split_stacked_f16(
 /// Builds `paged_flash_decode_split_fp8_d{head_dim}_win`: [`paged_flash_decode_split_windowed_f16`] over the plain E4M3
 /// pool ([`CodePiece`]: a byte an element, no scale, a key stored as the code of 16 times it). Its parameters are that
 /// kernel's, the pitch and offsets in elements, which are bytes here; the copies are eight codes, 8-byte aligned. A row
-/// answers the half-precision kernel's bits over a cache holding the widened numbers. `sm_121a` alone, with `f32`
-/// accumulators.
+/// answers the half-precision kernel's bits over a cache holding the widened numbers, under `accumulate` (its records
+/// the accumulation's own columns), on every target.
 ///
 /// # Errors
-/// [`EmitError::BadOperand`] off `sm_121a`, for a head width the kernel is not built for, or a builder error.
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
 pub fn paged_flash_decode_split_windowed_fp8(
     target: Target,
     head_dim: u32,
+    accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
     decode_split_built(
         target,
         head_dim,
-        (false, AttentionAccumulate::F32, true),
-        RecordColumns::F32,
+        (false, accumulate, true),
+        RecordColumns::of(accumulate),
         (false, false, true, false),
     )
 }
@@ -529,12 +574,13 @@ pub fn paged_flash_decode_split_windowed_fp8(
 pub fn paged_flash_decode_split_stacked_fp8(
     target: Target,
     head_dim: u32,
+    accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
     decode_split_built(
         target,
         head_dim,
-        (false, AttentionAccumulate::F32, true),
-        RecordColumns::F32,
+        (false, accumulate, true),
+        RecordColumns::of(accumulate),
         (false, true, true, false),
     )
 }
@@ -571,20 +617,14 @@ fn decode_split_built(
     record: RecordColumns,
     (selected, stacked, codes, sliced): (bool, bool, bool, bool),
 ) -> Result<PtxKernel, EmitError> {
-    if sliced && (!windowed || e4m3 || codes || selected || stacked) {
+    if sliced && (!windowed || e4m3 || selected || stacked) {
         return Err(EmitError::BadOperand(
-            "a slice form is built over an f16 pool under a window, one row a block, without a selection",
+            "a slice form is built over an f16 pool or plain codes under a window, one row a block, without a selection",
         ));
     }
-    if codes
-        && (target != Target::Sm121a
-            || e4m3
-            || !windowed
-            || selected
-            || accumulate != AttentionAccumulate::F32)
-    {
+    if codes && (e4m3 || !windowed || selected) {
         return Err(EmitError::BadOperand(
-            "the plain E4M3 pool is read under a window with f32 accumulators on sm_121a",
+            "the plain E4M3 pool is read under a window, without a selection",
         ));
     }
     // a pool element's bytes: a half, or a plain E4M3 code
@@ -617,9 +657,9 @@ fn decode_split_built(
             "heads of 512 are built over an f16 pool",
         ));
     }
-    if selected && (e4m3 || windowed || wide_head) {
+    if selected && (windowed || wide_head) {
         return Err(EmitError::BadOperand(
-            "a selection is read over an f16 pool without a window, below heads of 512",
+            "a selection is read over an f16 or E4M3 pool without a window, below heads of 512",
         ));
     }
     let d = head_dim;
@@ -732,20 +772,14 @@ fn decode_split_built(
         k.ld_param("first_split")?,
     );
     let scale = k.ld_param("scale")?;
-    // **the layer's static scales** (ADR-0050 amendment of 2026-12-16): a staged element is its code's value times its
-    // layer's scale, the keys' `k_scale` and the values' `v_scale` ([`super::paged_flash::emit_portable_code_pair`] off
-    // `sm_121a`)
-    let layer_scales = if e4m3 {
-        [k.reg(RegClass::F32), k.reg(RegClass::F32)]
+    // **the layer's folded scales** (decision A of 2026-12-17, [`super::paged_flash::ScaleFold`]): a staged element is
+    // its code's value times the power of two of its layer's scale, the keys' fold in the score scale and the values' in
+    // the record columns
+    let fold = if e4m3 {
+        Some(super::paged_flash::ScaleFold::load(&mut k, target)?)
     } else {
-        [scale, scale]
+        None
     };
-    if e4m3 {
-        for (reg, name) in layer_scales.iter().zip(["k_scale", "v_scale"]) {
-            let param = k.ld_param(name)?;
-            k.line(format!("mov.f32 {reg}, {param};"));
-        }
-    }
     let (tier_k, tier_v, tier_from) = (
         k.ld_param("tier_k")?,
         k.ld_param("tier_v")?,
@@ -1117,6 +1151,9 @@ fn decode_split_built(
     k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
     let scale2 = fr(&mut k);
     k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
+    if let Some(fold) = fold {
+        k.line(format!("mul.rn.f32 {scale2}, {scale2}, {};", fold.folds[0]));
+    }
     let s: Vec<[Reg; 4]> = (0..key_tile / 8)
         .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
         .collect();
@@ -1161,7 +1198,7 @@ fn decode_split_built(
     let (inside, wide) = (p(&mut k), rd(&mut k));
     let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
     let (deep, base) = (p(&mut k), rd(&mut k));
-    let (pair16, half2, lo16, hi16) = (
+    let (pair16, half2, _lo16, _hi16) = (
         k.reg(RegClass::B16),
         r(&mut k),
         k.reg(RegClass::B16),
@@ -1169,7 +1206,7 @@ fn decode_split_built(
     );
     // the register a row's scale took before the layer's scales (ADR-0050 amendment of 2026-12-16), declared and unread
     // so every build's register numbering, and a half pool's text and pins, stand
-    let (words, _row_scale, code, lo, hi, out4) = (
+    let (words, _row_scale, code, _lo, _hi, out4) = (
         [r(&mut k), r(&mut k)],
         fr(&mut k),
         r(&mut k),
@@ -1181,7 +1218,7 @@ fn decode_split_built(
     // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
     // Under a selection a position in a block the row leaves out (`bits`, the tile's attended blocks) is zero-filled too.
     // the plain E4M3 pool's widening (its copies are loads, widened in registers, and stores into the same places)
-    let code_piece = codes.then(|| CodePiece::new(&mut k));
+    let code_piece = codes.then(|| CodePiece::new(&mut k, target));
     let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool, bits: Option<Reg>| {
         for j in 0..per_thread {
             k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
@@ -1270,12 +1307,19 @@ fn decode_split_built(
     k.line(format!("setp.ge.u32 {more}, {ts}, {end};"));
     k.line(format!("@{more} bra FINISH;"));
     // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
-    if e4m3 {
+    if let Some(fold) = fold {
         for j in 0..per_thread {
             k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
             emit_piece_split(&mut k, key, part, piece, parts);
             k.line(format!("add.u32 {pos}, {ts}, {key};"));
             k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            if let Some(sel) = &selection {
+                // a position in a block the row leaves out is zero-filled, as the half copies do
+                super::paged_flash_split::emit_unattended_piece(
+                    &mut k,
+                    (key, sel.cur, tmp, inside),
+                );
+            }
             // the position the load names stays inside what the sequence holds
             k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
             k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
@@ -1293,9 +1337,9 @@ fn decode_split_built(
             k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
             // the row's byte offset: `head_dim` codes a row
             k.line(format!("mul.wide.u32 {wide}, {tmp}, {d};"));
-            for (pool, tier, base_dst, scale_v) in [
-                (kp, tier_k, 0u32, layer_scales[0]),
-                (vp, tier_v, tile_bytes, layer_scales[1]),
+            for (pool, tier, base_dst, power) in [
+                (kp, tier_k, 0u32, fold.powers[0]),
+                (vp, tier_v, tile_bytes, fold.powers[1]),
             ] {
                 k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
                 k.line(format!("add.u64 {src_k}, {wide}, {base};"));
@@ -1317,24 +1361,15 @@ fn decode_split_built(
                             k.line(format!("shr.u32 {code}, {word}, {};", 16 * half));
                             k.line(format!("cvt.u16.u32 {pair16}, {code};"));
                             k.line(format!("cvt.rn.f16x2.e4m3x2 {half2}, {pair16};"));
-                            k.line(format!("mov.b32 {{{lo16}, {hi16}}}, {half2};"));
-                            k.line(format!("cvt.f32.f16 {lo}, {lo16};"));
-                            k.line(format!("cvt.f32.f16 {hi}, {hi16};"));
-                            k.line(format!("mul.rn.f32 {lo}, {lo}, {scale_v};"));
-                            k.line(format!("mul.rn.f32 {hi}, {hi}, {scale_v};"));
                         } else {
-                            super::paged_flash::emit_portable_code_pair(
+                            super::paged_flash::emit_portable_code_halves(
                                 &mut k,
                                 (*word, half == 1),
-                                (code, half2),
-                                (lo16, hi16),
-                                (lo, hi),
+                                (half2, code),
                             );
-                            k.line(format!("mul.rn.f32 {lo}, {lo}, {scale_v};"));
-                            k.line(format!("mul.rn.f32 {hi}, {hi}, {scale_v};"));
                         }
                         k.line(format!(
-                            "cvt.rn.f16x2.f32 {}, {hi}, {lo};",
+                            "mul.rn.f16x2 {}, {half2}, {power};",
                             out4[2 * i + half]
                         ));
                     }
@@ -1502,6 +1537,10 @@ fn decode_split_built(
             false,
             selection.as_ref().map(|sel| sel.next),
         );
+    } else if let Some(sel) = &selection {
+        // an E4M3 tile is loaded at its turn: the walk finds the next tile the row attends a position of
+        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        advance(&mut k, sel, next_ts, sel.next, "SKIP_NEXT")?;
     }
     // ---- the mask: a key at or past the row's length, or below its first visible position, scores -inf; a visible
     // -inf score is NaN first (half accumulators without a window saturated it already), so a non-finite input reaches
@@ -1854,6 +1893,10 @@ fn decode_split_built(
                 emit_half_widen(&mut k, *h, *c);
             }
         }
+    }
+    // the values' fold, once a record ([`super::paged_flash::ScaleFold`])
+    if let Some(fold) = fold {
+        super::paged_flash_split::emit_record_fold(&mut k, record, (&o, &o16), fold.folds[1]);
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
     let column = record.bytes();

@@ -504,6 +504,8 @@ pub(crate) fn seal(
         .map_err(|e| invalid(e.to_string()))?;
     program.prompt_compute = prompt_compute;
     program.decode_compute = decode_compute;
+    // the words no row answers (ABI 85)
+    program.suppressed = snapshot.shape.suppressed.ids().to_vec();
     if program.widths != declared_widths
         || program.layers.len() != layers
         || program.attention_layers() != attention_layers
@@ -654,6 +656,7 @@ mod tests {
                 moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
                 stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
                 kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+                suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
             },
             pinned_model_hash: hash,
             pinned_processors_hash: hash,

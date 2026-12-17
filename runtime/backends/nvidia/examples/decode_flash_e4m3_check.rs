@@ -1,8 +1,9 @@
 // =============================================================================
 // File: decode_flash_e4m3_check.rs
 // Description: The one-row tensor-core decode attention over an E4M3 pool (`paged_flash_decode_split_e4m3`) against the
-//              same kernel over the f16 pool the codes mean (every code times its layer's static scale rounded to
-//              nearest-even f16): the outputs must agree bit for bit (the staging is the only difference), and the time of each
+//              same kernel over the f16 pool the codes mean (every code times its layer's static scale, exact): the
+//              scales are powers of two, so the folds of decision A of 2026-12-17 are one and the outputs must agree bit
+//              for bit (the staging is the only difference), and the time of each
 //              over one paged pool at several lengths. Diagnostic harness.
 // Example: cargo run --release -p tenta-backend-nvidia --example decode_flash_e4m3_check -- [--q-heads 24] [--kv-heads 4] [--head-dim 256] [--rows 1] [--split 256]
 // =============================================================================
@@ -16,9 +17,10 @@
 )]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Instant;
-    // the planes' static scales (a release's declared ones are of this order)
-    const K_SCALE: f32 = 0.004;
-    const V_SCALE: f32 = 0.003;
+    // the planes' static scales: powers of two of a release's declared order (0.004 and 0.003), so each is its own power
+    // of two and its fold is one
+    const K_SCALE: f32 = 1.0 / 256.0;
+    const V_SCALE: f32 = 1.0 / 128.0;
     use tenta_backend_nvidia::{
         driver::{Arg, Driver},
         emitter::kernels::{

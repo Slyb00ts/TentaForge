@@ -716,7 +716,18 @@ use std::fmt;
 /// `SpeculativeVerifyApi` grows 40 -> 48 and its wrapper 48 -> 56, so `PluginTables` grows 2448 -> 2456 and every group
 /// after 22 moves by 8; conformance check 66 `verify-call-rows-follow-declaration` (66 checks), 138 opcodes; ABI 83 is
 /// refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 84;
+///
+/// Version 85 (ADR-0013 amendment of 2026-12-17 on suppressed words) appends to `ModelShapeRepr` the block `suppressed`
+/// (`SuppressedTokensRepr`: a count, a reserved word and sixteen ids, 72 bytes at offset 448): the words no pick of the
+/// model ever answers, read from the file's own `tokenizer.ggml.suppress_tokens` (a release's `suppress_tokens`), none
+/// for a file without the key. Admitted on both sides before any effect: at most sixteen, the reserved word zero, every
+/// word past the count zero, the words ascending and distinct, each below the vocabulary. A device writes those elements
+/// of every row its head computes to negative infinity before any pick, cap or copy (a NaN kept on the Apple GPU and the
+/// CPU), so every greedy, chained, sampled and speculative pick, on the card or on the host over a row that crossed,
+/// reads the masked row, as llama.cpp's logit bias does. `ModelShapeRepr` grows 448 -> 520 and the load snapshot 1080 ->
+/// 1152; the bridge carries the block; conformance check 67 `shape-suppressed-tokens-are-admitted` (67 checks), 138
+/// opcodes; ABI 84 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 85;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

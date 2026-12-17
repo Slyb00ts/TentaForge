@@ -636,6 +636,11 @@ fn expected_shape(bytes: &mut Vec<u8>, value: super::repr::ModelShapeRepr) {
     ] {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
+    bytes.extend_from_slice(&value.suppressed.count.to_le_bytes());
+    bytes.extend_from_slice(&value.suppressed.reserved.to_le_bytes());
+    for id in value.suppressed.ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
 }
 
 fn expected_snapshot(bytes: &mut Vec<u8>, value: ModelSnapshotRepr) {
@@ -768,7 +773,7 @@ fn abi9_model_operations_match_independent_wire_bytes_and_fixed_totals() {
                 expected_snapshot(bytes, snapshot);
                 expected_policy(bytes, policy);
             });
-            (actual.finish().expect("begin request"), expected, 1340)
+            (actual.finish().expect("begin request"), expected, 1412)
         },
         {
             let mut actual = Encoder::with_opcode(Opcode::WriteModelChunk);
@@ -953,10 +958,10 @@ fn abi9_model_operations_match_independent_wire_bytes_and_fixed_totals() {
             )
         },
     ];
-    let request_bodies = [264, 1340, 204, 128, 128, 112, 180, 112, 112];
+    let request_bodies = [264, 1412, 204, 128, 128, 112, 180, 112, 112];
     let reply_bodies = [292, 40, 0, 16, 0, 0, 16, 40, 0];
-    let payload_totals = [564, 1388, 212, 152, 136, 120, 204, 160, 120];
-    let framed_totals = [572, 1396, 220, 160, 144, 128, 212, 168, 128];
+    let payload_totals = [564, 1460, 212, 152, 136, 120, 204, 160, 120];
+    let framed_totals = [572, 1468, 220, 160, 144, 128, 212, 168, 128];
     for (
         index,
         (
@@ -3292,7 +3297,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(84),
+        supported: AbiVersion(85),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3467,7 +3472,9 @@ fn abi33_refuses_other_versions() {
         ("v77, 2416 bytes", with(77, 2416), mismatch(77)),
         ("v78, 2440 bytes", with(78, 2440), mismatch(78)),
         ("v83, 2448 bytes", with(83, 2448), mismatch(83)),
-        ("v84, 2448 bytes", with(84, 2448), size_mismatch(2448)),
+        ("v84, 2448 bytes", with(84, 2448), mismatch(84)),
+        ("v84, 2456 bytes", with(84, 2456), mismatch(84)),
+        ("v85, 2448 bytes", with(85, 2448), size_mismatch(2448)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3503,7 +3510,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(84, 2456).admit(), Ok(()));
+    assert_eq!(with(85, 2456).admit(), Ok(()));
 }
 
 #[test]
@@ -4900,8 +4907,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 84);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(84));
+    assert_eq!(PLUGIN_ABI_VERSION, 85);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(85));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -4942,8 +4949,8 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("ModelLoadHandle", 16, 8),
         ("ModelHandle", 16, 8),
         ("WorkspaceHandle", 16, 8),
-        ("ModelShapeRepr", 448, 8),
-        ("ModelSnapshotRepr", 1080, 8),
+        ("ModelShapeRepr", 520, 8),
+        ("ModelSnapshotRepr", 1152, 8),
         ("WorkspacePolicyRepr", 72, 8),
         ("ModelLoadWorkspacePairRepr", 40, 8),
         ("WorkspaceCapacityRepr", 40, 8),
@@ -28751,7 +28758,7 @@ fn seat_image_representations_round_trip_on_the_wire() {
 }
 
 /// **The key/value layout block crosses the worker bridge word for word** (ABI 75): a two-kind shape encodes into the
-/// shape's 448 bytes of words in their laid-out order, decodes to itself, and a load snapshot that carries it stays
+/// shape's 520 bytes of words in their laid-out order, decodes to itself, and a load snapshot that carries it stays
 /// far below the bridge's 64 MiB + 4 KiB payload cap.
 #[test]
 fn the_kv_layout_block_round_trips_on_the_wire() {

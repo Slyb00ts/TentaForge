@@ -40,7 +40,16 @@ const SCALES_AT: usize = HIGH_AT + 4 * 512;
 const D_AT: usize = SCALES_AT + 512;
 
 /// The most tokens [`gemma4_q6_k_gemv`] is built for.
-pub const HEAD_MOST_TOKENS: u32 = 8;
+pub const HEAD_MOST_TOKENS: u32 = 16;
+
+/// The most tokens [`gemma4_q6_k_gemv`] reads straight from the activations; past them a block stages each step's
+/// codes, sums and scales of every token in shared memory first (a lane holding a pointer a token runs out of
+/// registers).
+const HEAD_DIRECT_TOKENS: u32 = 8;
+/// Bytes of a staged step: 16 tokens' 256 codes, then their sixteen sums, then their scales.
+const STAGE_SUMS_AT: u32 = HEAD_MOST_TOKENS * 256;
+const STAGE_SCALES_AT: u32 = STAGE_SUMS_AT + HEAD_MOST_TOKENS * 64;
+const STAGE_BYTES: u32 = STAGE_SCALES_AT + HEAD_MOST_TOKENS * 4;
 
 /// Rows of a block of [`gemma4_q6_k_gemv`]: four warps of 32.
 const HEAD_BLOCK_ROWS: u32 = 128;
@@ -208,8 +217,11 @@ pub fn gemma4_norm_q6_f32(target: Target) -> Result<PtxKernel, EmitError> {
 ///
 /// A lane answers one row and walks its blocks in order, every token's total in a register. A block's four
 /// quarter-pieces of codes each serve four sub-blocks; each token's sixteen codes of a sub-block are one broadcast
-/// load. A token past `m` reads the last one and stores nothing; a row past `n` reads the zeros of its group and stores
-/// nothing. Block `(128, 1, 1)`, grid [`head_launch_config`]; `w` and `x_codes` 16-byte aligned.
+/// load: from the activations up to [`HEAD_DIRECT_TOKENS`] tokens, past them from the step's copy the block stages in
+/// shared memory (`cp.async`, the next step's while this one is computed), so one walk of the table serves sixteen
+/// tokens. A token past `m` reads the last one and stores nothing; a row past `n` reads the zeros of its group (a warp
+/// wholly past `n` the last group's, staged) and stores nothing. Block `(128, 1, 1)`, grid [`head_launch_config`]; `w`,
+/// `x_codes` and `x_sums` 16-byte aligned.
 ///
 /// # Errors
 /// A token count outside `1..=HEAD_MOST_TOKENS`, or a builder error.
@@ -217,11 +229,15 @@ pub fn gemma4_norm_q6_f32(target: Target) -> Result<PtxKernel, EmitError> {
 pub fn gemma4_q6_k_gemv(target: Target, tokens: u32) -> Result<PtxKernel, EmitError> {
     if !(1..=HEAD_MOST_TOKENS).contains(&tokens) {
         return Err(EmitError::BadOperand(
-            "a Q6_K matrix-vector product of 1 to 8 tokens",
+            "a Q6_K matrix-vector product of 1 to 16 tokens",
         ));
     }
+    let staged = tokens > HEAD_DIRECT_TOKENS;
     let mut k = KernelBuilder::new(target, &format!("gemma4_q6_k_gemv_t{tokens}"))?;
     k.exact_block([HEAD_BLOCK_ROWS, 1, 1])?;
+    if staged {
+        k.shared(2 * STAGE_BYTES, 0);
+    }
     for name in ["w", "x_codes", "x_scales", "x_sums", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -256,13 +272,20 @@ pub fn gemma4_q6_k_gemv(target: Target, tokens: u32) -> Result<PtxKernel, EmitEr
     k.line(format!(
         "mad.lo.u32 {row}, {row}, {HEAD_BLOCK_ROWS}, {tid};"
     ));
-    // a warp wholly past `n` has nothing to answer
-    k.line(format!("sub.u32 {tmp}, {row}, {lane};"));
-    k.line(format!("setp.ge.u32 {done}, {tmp}, {n};"));
-    k.line(format!("@{done} ret;"));
+    if !staged {
+        // a warp wholly past `n` has nothing to answer (a staging warp stays for the block's barriers)
+        k.line(format!("sub.u32 {tmp}, {row}, {lane};"));
+        k.line(format!("setp.ge.u32 {done}, {tmp}, {n};"));
+        k.line(format!("@{done} ret;"));
+    }
     k.line(format!("shr.u32 {steps}, {kk}, 8;"));
-    // this lane's first record: group `row / 32`, block 0, at the lane's 16 bytes
+    // this lane's first record: group `row / 32` (no further than the last group), block 0, at the lane's 16 bytes
     k.line(format!("shr.u32 {tmp}, {row}, 5;"));
+    if staged {
+        k.line(format!("sub.u32 {last}, {n}, 1;"));
+        k.line(format!("shr.u32 {last}, {last}, 5;"));
+        k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+    }
     k.line(format!("mul.lo.u32 {tmp}, {tmp}, {steps};"));
     k.line(format!(
         "mul.wide.u32 {record}, {tmp}, {GROUP_BLOCK_BYTES};"
@@ -275,7 +298,7 @@ pub fn gemma4_q6_k_gemv(target: Target, tokens: u32) -> Result<PtxKernel, EmitEr
     // each token's codes, scales and sums at block 0 (a token past `m` reads the last one)
     k.line(format!("sub.u32 {last}, {m}, 1;"));
     let mut token_rows = Vec::new();
-    for t in 0..tokens {
+    for t in 0..if staged { 0 } else { tokens } {
         let (xc, xs, xu) = (
             k.reg(RegClass::B64),
             k.reg(RegClass::B64),
@@ -316,10 +339,121 @@ pub fn gemma4_q6_k_gemv(target: Target, tokens: u32) -> Result<PtxKernel, EmitEr
             to[0], to[1], to[2], to[3]
         ));
     };
+    // staged: thread `i` copies the codes' pieces `i` and `i + 128` (tokens `i / 16` and `i / 16 + 8`, sixteen bytes
+    // `i % 16`), the sums' piece `i` below 64 (token `i / 4`) and the scale of token `i` below 16, a token past `m`
+    // reading the last one
+    let (stage_base, stage_at, stage_dst) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    let (has_sum, has_scale, ahead, both) = (
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    let scale_dst = k.reg(RegClass::B32);
+    let scale_at = k.reg(RegClass::B32);
+    let copies: Vec<Reg> = (0..if staged { 4 } else { 0 })
+        .map(|_| k.reg(RegClass::B64))
+        .collect();
+    // copies a step into the buffer whose codes' piece of this thread is at `at` and its scale at `at_scale`
+    let stage = |k: &mut KernelBuilder, (at, at_scale): (Reg, Reg), looped: bool| {
+        let guard = if looped {
+            format!("@{ahead} ")
+        } else {
+            String::new()
+        };
+        k.line(format!(
+            "{guard}cp.async.cg.shared.global [{at}], [{}], 16;",
+            copies[0]
+        ));
+        k.line(format!(
+            "{guard}cp.async.cg.shared.global [{at}+2048], [{}], 16;",
+            copies[1]
+        ));
+        let (sum_guard, scale_guard) = if looped {
+            k.line(format!("and.pred {both}, {ahead}, {has_sum};"));
+            (both, both)
+        } else {
+            (has_sum, has_scale)
+        };
+        k.line(format!(
+            "@{sum_guard} cp.async.cg.shared.global [{at}+{STAGE_SUMS_AT}], [{}], 16;",
+            copies[2]
+        ));
+        if looped {
+            k.line(format!("and.pred {both}, {ahead}, {has_scale};"));
+        }
+        k.line(format!(
+            "@{scale_guard} cp.async.ca.shared.global [{at_scale}+{STAGE_SCALES_AT}], [{}], 4;",
+            copies[3]
+        ));
+        k.line("cp.async.commit_group;");
+    };
+    if staged {
+        // the codes' pieces: token `tid / 16` and `tid / 16 + 8`, bytes `16 (tid % 16)`
+        let piece =
+            |k: &mut KernelBuilder, to: Reg, token_add: u32, shift: u32, stride: u32, base: Reg| {
+                k.line(format!("shr.u32 {tmp}, {tid}, {shift};"));
+                k.line(format!("add.u32 {tmp}, {tmp}, {token_add};"));
+                k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {steps};"));
+                k.line(format!("mul.wide.u32 {to}, {tmp}, {stride};"));
+                k.line(format!("add.u64 {to}, {to}, {base};"));
+            };
+        piece(&mut k, copies[0], 0, 4, 256, x_codes);
+        piece(&mut k, copies[1], 8, 4, 256, x_codes);
+        piece(&mut k, copies[2], 0, 2, 64, x_sums);
+        piece(&mut k, copies[3], 0, 0, 4, x_scales);
+        k.line(format!("and.b32 {tmp}, {tid}, 15;"));
+        k.line(format!("mul.wide.u32 {at}, {tmp}, 16;"));
+        k.line(format!("add.u64 {}, {}, {at};", copies[0], copies[0]));
+        k.line(format!("add.u64 {}, {}, {at};", copies[1], copies[1]));
+        k.line(format!("and.b32 {tmp}, {tid}, 3;"));
+        k.line(format!("mul.wide.u32 {at}, {tmp}, 16;"));
+        k.line(format!("add.u64 {}, {}, {at};", copies[2], copies[2]));
+        k.line(format!("setp.lt.u32 {has_sum}, {tid}, 64;"));
+        k.line(format!("setp.lt.u32 {has_scale}, {tid}, 16;"));
+        k.line(format!("mov.u32 {stage_base}, smem;"));
+        // the codes' destination `16 tid` (the second piece 2,048 on, the sums' piece past the codes), the scale's
+        // `4 tid` past the sums
+        k.line(format!("shl.b32 {stage_dst}, {tid}, 4;"));
+        k.line(format!("add.u32 {stage_dst}, {stage_dst}, {stage_base};"));
+        k.line(format!("shl.b32 {scale_dst}, {tid}, 2;"));
+        k.line(format!("add.u32 {scale_dst}, {scale_dst}, {stage_base};"));
+        stage(&mut k, (stage_dst, scale_dst), false);
+    }
     k.line(format!("mov.u32 {b}, 0;"));
     k.label("BLOCK")?;
     for s in &sums {
         k.line(format!("mov.u32 {s}, 0;"));
+    }
+    if staged {
+        k.line(format!("add.u32 {tmp}, {b}, 1;"));
+        k.line(format!("setp.lt.u32 {ahead}, {tmp}, {steps};"));
+        k.line(format!("add.u64 {}, {}, 256;", copies[0], copies[0]));
+        k.line(format!("add.u64 {}, {}, 256;", copies[1], copies[1]));
+        k.line(format!("add.u64 {}, {}, 64;", copies[2], copies[2]));
+        k.line(format!("add.u64 {}, {}, 4;", copies[3], copies[3]));
+        // the next step's copy into the other buffer, then wait for this step's
+        k.line(format!("and.b32 {tmp}, {b}, 1;"));
+        k.line(format!("xor.b32 {tmp}, {tmp}, 1;"));
+        k.line(format!(
+            "mad.lo.u32 {stage_at}, {tmp}, {STAGE_BYTES}, {stage_dst};"
+        ));
+        k.line(format!(
+            "mad.lo.u32 {scale_at}, {tmp}, {STAGE_BYTES}, {scale_dst};"
+        ));
+        stage(&mut k, (stage_at, scale_at), true);
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+        // this step's buffer
+        k.line(format!("and.b32 {tmp}, {b}, 1;"));
+        k.line(format!(
+            "mad.lo.u32 {stage_at}, {tmp}, {STAGE_BYTES}, {stage_base};"
+        ));
     }
     load4(&mut k, &sc_words, record, SCALES_AT);
     // the four quarter-pieces: half `h` of the block, sixteen bytes `p` of its 32-byte `ql` rows
@@ -358,9 +492,25 @@ pub fn gemma4_q6_k_gemv(target: Target, tokens: u32) -> Result<PtxKernel, EmitEr
                     sc_words[sub / 4],
                     8 * (sub % 4)
                 ));
-                for (t, (xc, _, xu)) in token_rows.iter().enumerate() {
-                    load4(&mut k, &xv, *xc, 16 * sub);
-                    k.line(format!("ld.global.nc.s32 {xsum}, [{xu}+{}];", 4 * sub));
+                for t in 0..tokens as usize {
+                    if staged {
+                        k.line(format!(
+                            "ld.shared.v4.u32 {{{},{},{},{}}}, [{stage_at}+{}];",
+                            xv[0],
+                            xv[1],
+                            xv[2],
+                            xv[3],
+                            256 * t + 16 * sub
+                        ));
+                        k.line(format!(
+                            "ld.shared.s32 {xsum}, [{stage_at}+{}];",
+                            STAGE_SUMS_AT as usize + 64 * t + 4 * sub
+                        ));
+                    } else {
+                        let (xc, _, xu) = token_rows[t];
+                        load4(&mut k, &xv, xc, 16 * sub);
+                        k.line(format!("ld.global.nc.s32 {xsum}, [{xu}+{}];", 4 * sub));
+                    }
                     k.line(format!("mul.lo.s32 {dot}, {xsum}, -32;"));
                     for word in 0..4 {
                         k.line(format!(
@@ -376,15 +526,28 @@ pub fn gemma4_q6_k_gemv(target: Target, tokens: u32) -> Result<PtxKernel, EmitEr
     // `total + x_scale * (d * f32(S))`, the blocks in order
     k.line(format!("ld.global.nc.u16 {half}, [{d_at}+{D_AT}];"));
     k.line(format!("cvt.f32.f16 {d}, {half};"));
-    for (t, (xc, xs_at, xu)) in token_rows.iter().enumerate() {
-        k.line(format!("ld.global.nc.f32 {xs}, [{xs_at}];"));
+    for t in 0..tokens as usize {
+        if staged {
+            k.line(format!(
+                "ld.shared.f32 {xs}, [{stage_at}+{}];",
+                STAGE_SCALES_AT as usize + 4 * t
+            ));
+        } else {
+            k.line(format!("ld.global.nc.f32 {xs}, [{}];", token_rows[t].1));
+        }
         k.line(format!("cvt.rn.f32.s32 {fs}, {};", sums[t]));
         k.line(format!("mul.rn.f32 {fs}, {d}, {fs};"));
         k.line(format!("mul.rn.f32 {step}, {xs}, {fs};"));
         k.line(format!("add.rn.f32 {0}, {0}, {step};", totals[t]));
+    }
+    for (xc, xs_at, xu) in &token_rows {
         k.line(format!("add.u64 {xc}, {xc}, 256;"));
         k.line(format!("add.u64 {xs_at}, {xs_at}, 4;"));
         k.line(format!("add.u64 {xu}, {xu}, 64;"));
+    }
+    if staged {
+        // every thread is past this buffer before the copy two steps on lands in it
+        k.line("bar.sync 0;");
     }
     k.line(format!("add.u64 {record}, {record}, {GROUP_BLOCK_BYTES};"));
     k.line(format!("add.u64 {d_at}, {d_at}, {GROUP_BLOCK_BYTES};"));
@@ -665,7 +828,7 @@ mod tests {
             let kernel = gemma4_q6_k_gemv(Target::Sm86, tokens).expect("head");
             assert!(!kernel.image.text().contains("fma."));
         }
-        assert!(gemma4_q6_k_gemv(Target::Sm86, 9).is_err());
+        assert!(gemma4_q6_k_gemv(Target::Sm86, 17).is_err());
         assert!(gemma4_norm_q6_f32(Target::Sm86).is_ok());
         let launch = head_launch_config(1536, 262_144, 3, 4).expect("the head");
         assert_eq!(launch.grid, [2048, 1, 1]);

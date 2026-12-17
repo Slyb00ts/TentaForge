@@ -24,10 +24,10 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 use super::gemma4_kernels::ActivationBlocks;
 use super::paged_flash::{
-    AttentionAccumulate, E4m3Stage, E4m3TileStage, PAGED_FLASH_ROWS, PAGED_FLASH_WIDE_HEAD,
-    RecordColumns, emit_half_rescale, emit_half_saturate, emit_half_to_f32, emit_half_widen,
-    emit_half_zero, emit_mma_half, emit_piece_split, half_output_saturates, key_tile,
-    paged_flash_split_supports, paged_flash_supports,
+    AttentionAccumulate, PAGED_FLASH_ROWS, PAGED_FLASH_WIDE_HEAD, RecordColumns, emit_half_rescale,
+    emit_half_saturate, emit_half_to_f32, emit_half_widen, emit_half_zero, emit_mma_half,
+    emit_piece_split, half_output_saturates, key_tile, paged_flash_split_supports,
+    paged_flash_supports,
 };
 use super::paged_flash_decode::flash_split_rule;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -98,7 +98,8 @@ const SPLIT_EXCHANGE_BYTES: u32 = 8 * 32 * 8 * 4;
 /// The dynamic shared memory of a block of `paged_flash_split_f16` at heads of `head_dim`: at heads of
 /// [`PAGED_FLASH_WIDE_HEAD`] a ring of two stages, each a key tile and a value tile of 16 positions (rows of 1,024 bytes),
 /// then the 8 KiB through which a warp pair exchanges its halves of the scores (72 KiB, past the 48 KiB a static array
-/// may take); zero below, where the tiles are a static array.
+/// may take); zero below, where the tiles are a static array, but for a pool of codes whose two tiles and staging pass
+/// those 48 KiB (heads of 144: rows of 304 bytes, 64 keys a tile), which takes them as dynamic memory.
 #[must_use]
 pub(crate) const fn split_ring_bytes(head_dim: u32, element_bytes: u32) -> u32 {
     if head_dim == PAGED_FLASH_WIDE_HEAD {
@@ -109,6 +110,33 @@ pub(crate) const fn split_ring_bytes(head_dim: u32, element_bytes: u32) -> u32 {
             0
         };
         4 * key_tile(head_dim) * head_dim * 2 + SPLIT_EXCHANGE_BYTES + staging
+    } else if element_bytes == 1 {
+        // the key and value tiles' rows (swizzled where a row is whole 128 bytes, else padded by 16) and the staging of
+        // their codes, a tile's bytes
+        let pitch = if (head_dim * 2).is_multiple_of(128) {
+            head_dim * 2
+        } else {
+            head_dim * 2 + 16
+        };
+        let codes = 3 * key_tile(head_dim) * pitch;
+        if codes > 48 * 1024 { codes } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// **The dynamic shared memory of a selected prompt tile** (heads below 512): over a half pool none (the two tiles and
+/// the rows' union are a static array), over codes the two tiles, the staging of their codes (a tile's bytes) and the
+/// rows' union past it, dynamic where they pass the 48 KiB a static array may take.
+pub(crate) const fn split_selected_bytes(head_dim: u32, element_bytes: u32) -> u32 {
+    if element_bytes == 1 && head_dim != PAGED_FLASH_WIDE_HEAD {
+        let pitch = if (head_dim * 2).is_multiple_of(128) {
+            head_dim * 2
+        } else {
+            head_dim * 2 + 16
+        };
+        let bytes = 3 * key_tile(head_dim) * pitch + 4 * SELECTION_UNION_WORDS;
+        if bytes > 48 * 1024 { bytes } else { 0 }
     } else {
         0
     }
@@ -142,6 +170,23 @@ impl PromptSplitLaunch {
     #[must_use]
     pub fn over_elements(mut self, head_dim: u32, element_bytes: u32) -> Self {
         self.config.dynamic_shared_bytes = split_ring_bytes(head_dim, element_bytes);
+        self
+    }
+
+    /// [`Self::over_elements`] for a build that reads a selection where `selected` ([`split_selected_bytes`]: a
+    /// selected tile over codes keeps its rows' union past their staging).
+    #[must_use]
+    pub fn over_elements_selected(
+        mut self,
+        head_dim: u32,
+        element_bytes: u32,
+        selected: bool,
+    ) -> Self {
+        self.config.dynamic_shared_bytes = if selected {
+            split_selected_bytes(head_dim, element_bytes)
+        } else {
+            split_ring_bytes(head_dim, element_bytes)
+        };
         self
     }
 
@@ -897,6 +942,8 @@ struct TileSelection {
     scratch: SelectionScratch,
     x: Reg,
     off: Reg,
+    /// Whether one of the lane's rows leaves out a block of the tile its block's union takes (the guard's `ragged`).
+    differs: Reg,
 }
 
 /// The registers [`emit_selection_union`] reads: the block's threads, its rows of the pass and thread, the lane's two rows
@@ -1022,6 +1069,7 @@ fn emit_selection_union(
         scratch: SelectionScratch::new(k),
         x: r(k),
         off: k.reg(RegClass::Pred),
+        differs: k.reg(RegClass::Pred),
     })
 }
 
@@ -1129,8 +1177,8 @@ pub fn paged_flash_prompt_split_windowed_f16(
 }
 
 /// Builds `paged_flash_split_e4m3_d{head_dim}`: [`paged_flash_prompt_split_f16`] over an E4M3 pool (a pool row is `head_dim` code
-/// bytes read under the layer's static `k_scale` and `v_scale`, the launch's last words, as `paged_flash_prompt_e4m3`
-/// reads it).
+/// bytes read under the layer's static `k_scale` and `v_scale`, the launch's last words, folded as every reader of the
+/// pool folds them, [`super::paged_flash::ScaleFold`]).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -1195,6 +1243,30 @@ pub(crate) fn paged_flash_prompt_split_selected_f16(
     )
 }
 
+/// Builds `paged_flash_split_e4m3_d{head_dim}{_acc16}{_hrec}_sel` (`_sel_fold` for [`PromptTile::Folded`]):
+/// [`paged_flash_prompt_split_selected_f16`] over the scaled E4M3 pool, its codes copied a tile ahead and widened as
+/// [`paged_flash_prompt_split_e4m3`] widens them, the layer's `k_scale` and `v_scale` its last parameters and folded out of
+/// the tile (decision A of 2026-12-17). The `Stream` engine's `--kv-cache fp8`.
+///
+/// # Errors
+/// As [`paged_flash_prompt_split_selected_f16`].
+pub(crate) fn paged_flash_prompt_split_selected_e4m3(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+    tile: PromptTile,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split(
+        target,
+        head_dim,
+        true,
+        accumulate,
+        false,
+        RecordColumns::of(accumulate),
+        Some(tile),
+    )
+}
+
 /// The split kernel whose records keep their output's columns as `columns` says: the builders pass the accumulation's
 /// own ([`RecordColumns::of`]); `f32` columns under half accumulators (the widened values, as the combine of half columns
 /// widens them) are built for the test that holds the two to the same bits alone. `selected` reads each row's selection
@@ -1223,21 +1295,22 @@ fn paged_flash_split(
 /// Builds `paged_flash_split_fp8_d{head_dim}_win`: [`paged_flash_prompt_split_windowed_f16`] over the plain E4M3 pool
 /// (`paged_flash::CodePiece`: a byte an element, no scale, a key stored as the code of 16 times it), its pitch, offsets
 /// and tier pitch in elements, which are bytes here. A row answers the half-precision kernel's bits over a cache holding
-/// the widened numbers. `sm_121a` alone, with `f32` accumulators.
+/// the widened numbers, under `accumulate` (its records the accumulation's own columns), on every target.
 ///
 /// # Errors
-/// [`EmitError::BadOperand`] off `sm_121a`, for a head width the kernel is not built for, or a builder error.
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
 pub fn paged_flash_prompt_split_windowed_fp8(
     target: Target,
     head_dim: u32,
+    accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
     paged_flash_split_built(
         target,
         head_dim,
         (false, true),
-        AttentionAccumulate::F32,
+        accumulate,
         (true, false),
-        RecordColumns::F32,
+        RecordColumns::of(accumulate),
         None,
     )
 }
@@ -1253,25 +1326,24 @@ fn paged_flash_split_built(
     record: RecordColumns,
     selected: Option<PromptTile>,
 ) -> Result<PtxKernel, EmitError> {
-    if codes
-        && (target != Target::Sm121a
-            || e4m3
-            || !windowed
-            || selected.is_some()
-            || accumulate != AttentionAccumulate::F32)
-    {
+    if codes && (e4m3 || !windowed || selected.is_some()) {
         return Err(EmitError::BadOperand(
-            "the plain E4M3 pool is read under a window with f32 accumulators on sm_121a",
+            "the plain E4M3 pool is read under a window, without a selection",
         ));
     }
-    // a pool element's bytes: a half, or a plain E4M3 code
+    // **the scaled pool** (`e4m3`, ADR-0050 amendment of 2026-12-16) is a pool of codes read under its layer's static
+    // scales: its copies, stagings and widening points are the plain pool's, a tile's codes copied a tile ahead of their
+    // widening, and only its widening differs ([`super::paged_flash::CodePiece::scaled`])
+    let scaled = e4m3;
+    let codes = codes || scaled;
+    // a pool element's bytes: a half, or an E4M3 code
     let element_bytes: u32 = if codes { 1 } else { 2 };
     let folded = selected == Some(PromptTile::Folded);
     let tile_rows = selected.map_or(PAGED_FLASH_ROWS, PromptTile::rows);
     let selected = selected.is_some();
-    if sliced && (!windowed || e4m3 || codes || selected) {
+    if sliced && (!windowed || e4m3 || selected) {
         return Err(EmitError::BadOperand(
-            "a slice form is built over an f16 pool under a window, without a selection",
+            "a slice form is built over an f16 pool or plain codes under a window, without a selection",
         ));
     }
     if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
@@ -1298,9 +1370,9 @@ fn paged_flash_split_built(
             "heads of 512 are built over an f16 pool",
         ));
     }
-    if selected && (e4m3 || windowed || wide_head) {
+    if selected && (windowed || wide_head) {
         return Err(EmitError::BadOperand(
-            "a selection is read over an f16 pool without a window, below heads of 512",
+            "a selection is read over an f16 or E4M3 pool without a window, below heads of 512",
         ));
     }
     let threads = paged_flash_split_threads(head_dim);
@@ -1312,14 +1384,13 @@ fn paged_flash_split_built(
     let columns = if wide_head { d / 2 } else { d };
     let ntiles_d = columns / 8;
     // unpadded rows with their 16-byte pieces swizzled by the row (piece ^ row % 8) where a row is a multiple of 128 bytes
-    // (the E4M3 stage keeps its padded rows)
-    let swizzled = (d * 2).is_multiple_of(128) && !e4m3;
+    let swizzled = (d * 2).is_multiple_of(128);
     let pitch = if swizzled { d * 2 } else { d * 2 + 16 };
     let tile_bytes = key_tile * pitch;
     // heads of 512 keep a ring of two stages, each a key tile then a value tile: the copies of a tile land in one stage
     // while the tile before it is read from the other ([`split_ring_bytes`])
     let ring = wide_head;
-    let parts = if e4m3 { d / 8 } else { d * 2 / 16 }; // pieces a key: 16 bytes of f16, or 8 E4M3 codes
+    let parts = d * 2 / 16; // pieces a key: 16 bytes of halves, eight elements
     let per_thread = key_tile * parts / threads;
     let mut k = KernelBuilder::new(
         target,
@@ -1368,16 +1439,31 @@ fn paged_flash_split_built(
             split_ring_bytes(d, element_bytes)
         );
         k.shared(0, split_ring_bytes(d, element_bytes));
+    } else if selected && codes {
+        // the key and value tiles, the staging of their codes, then the union of the rows' selections over the split
+        match split_selected_bytes(d, element_bytes) {
+            0 => {
+                k.shared(3 * tile_bytes + 4 * SELECTION_UNION_WORDS, 0);
+            }
+            dynamic => {
+                debug_assert_eq!(dynamic, 3 * tile_bytes + 4 * SELECTION_UNION_WORDS);
+                k.shared(0, dynamic);
+            }
+        }
     } else if selected {
         // the key and value tiles, then the union of the rows' selections over the split
         k.shared(2 * tile_bytes + 4 * SELECTION_UNION_WORDS, 0);
     } else if codes {
-        if 3 * tile_bytes > 48 * 1024 {
-            return Err(EmitError::BadOperand(
-                "a pool of codes stages its tiles past the 48 KiB a static array may take at this head width",
-            ));
+        // the two tiles and the staging of their codes, as dynamic memory past the 48 KiB a static array may take
+        match split_ring_bytes(d, element_bytes) {
+            0 => {
+                k.shared(3 * tile_bytes, 0);
+            }
+            dynamic => {
+                debug_assert_eq!(dynamic, 3 * tile_bytes);
+                k.shared(0, dynamic);
+            }
         }
-        k.shared(3 * tile_bytes, 0);
     } else {
         k.shared(2 * tile_bytes, 0);
     }
@@ -1433,7 +1519,7 @@ fn paged_flash_split_built(
         slice_params(&mut k)?;
     }
     if e4m3 {
-        // the layer's static scales ([`super::paged_flash::E4m3Stage`])
+        // the layer's static scales ([`super::paged_flash::CodePiece::scaled`])
         k.param("k_scale", ArgKind::F32)?;
         k.param("v_scale", ArgKind::F32)?;
     }
@@ -1824,6 +1910,15 @@ fn paged_flash_split_built(
     k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
     let scale2 = fr(&mut k);
     k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
+    // the scaled pool's folded scales ([`super::paged_flash::ScaleFold`]): the keys' in the score scale
+    let fold = if scaled {
+        Some(super::paged_flash::ScaleFold::load(&mut k, target)?)
+    } else {
+        None
+    };
+    if let Some(fold) = fold {
+        k.line(format!("mul.rn.f32 {scale2}, {scale2}, {};", fold.folds[0]));
+    }
     // a pool of codes under `f32` scores: a key is its code over 16, and the 16 is taken out of the scale instead of out
     // of every widened key. A power of two moves no bit: every product of the scores and every partial sum is the same
     // number over 16 (no `f32` sum of them comes near a subnormal or past the largest), and the scaled score is the same
@@ -1831,7 +1926,7 @@ fn paged_flash_split_built(
     // half's range). The fold holds only while `scale2 / 16` is a normal `f32`: the host refuses any other scale over a
     // pool of codes before a launch (`pass_attention::CODE_POOL_SCALE_BELOW_THE_FOLD`), and the 16-byte code copies
     // below take a pool whose offset and pitch are whole 16 bytes (`CODE_POOL_OFF_16_BYTES`).
-    let keys_folded = codes && accumulate != AttentionAccumulate::F16;
+    let keys_folded = codes && !scaled && accumulate != AttentionAccumulate::F16;
     if keys_folded {
         k.line(format!("mul.rn.f32 {scale2}, {scale2}, 0f3D800000;"));
     }
@@ -1963,7 +2058,15 @@ fn paged_flash_split_built(
                 tile_rows: (base_row, valid),
                 lens,
                 split_at: (start, end),
-                union_at: (sbase, 2 * tile_bytes),
+                // (past the staging of a pool of codes)
+                union_at: (
+                    sbase,
+                    if codes {
+                        3 * tile_bytes
+                    } else {
+                        2 * tile_bytes
+                    },
+                ),
             },
         )?)
     } else {
@@ -2017,11 +2120,10 @@ fn paged_flash_split_built(
     );
     let (inside, wide) = (p(&mut k), rd(&mut k));
     let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
-    let e = E4m3Stage::new(&mut k, e4m3)?;
     // The block table entries of a tile (its 16-position blocks; a block past the row's last is the last): loaded once a
     // tile, a tile ahead, and shared by the tile's key and value copies. Widths whose pieces a key divide 128 take this
     // road (a thread's pieces then fall in blocks known at build time); the others look the block up a piece.
-    let hoisted = !e4m3 && parts.is_power_of_two();
+    let hoisted = parts.is_power_of_two();
     let nblk = (key_tile / FLASH_BLOCK_POSITIONS) as usize;
     let cur: Vec<Reg> = (0..nblk).map(|_| r(&mut k)).collect();
     let nxt: Vec<Reg> = (0..nblk).map(|_| r(&mut k)).collect();
@@ -2053,8 +2155,12 @@ fn paged_flash_split_built(
     // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing), into the key
     // tile at `stage` (the value tile follows it).
     // Under a selection a position in a block no row of the block attends (`bits`, the tile's union) is zero-filled too.
-    // the plain E4M3 pool's widening (its copies are loads, widened in registers, and stores into the same places)
-    let code_piece = codes.then(|| super::paged_flash::CodePiece::new(&mut k));
+    // the E4M3 pool's widening (its copies are loads, widened in registers, and stores into the same places)
+    let code_piece = if let Some(fold) = fold {
+        Some(super::paged_flash::CodePiece::scaled(&mut k, target, fold))
+    } else {
+        codes.then(|| super::paged_flash::CodePiece::new(&mut k, target))
+    };
     let copy_f16 = |k: &mut KernelBuilder,
                     tile: Reg,
                     values: bool,
@@ -2232,9 +2338,16 @@ fn paged_flash_split_built(
                 };
                 k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
                 k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
-                k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
-                k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
+                // the row's bytes widened in the product (a store slot's row times a head's bytes passes 32 bits from
+                // slot 2^32 / (16 kv_heads d element_bytes) on), then the piece's in 64 bits, as the decode kernel reads
+                k.line(format!(
+                    "mul.wide.u32 {wide}, {tmp}, {};",
+                    d * element_bytes
+                ));
+                k.line(format!(
+                    "mad.wide.u32 {wide}, {part}, {}, {wide};",
+                    8 * element_bytes
+                ));
                 base
             };
             k.line(format!("add.u64 {src_k}, {wide}, {base};"));
@@ -2368,6 +2481,13 @@ fn paged_flash_split_built(
     } else {
         None
     };
+    // the portable profile's widening of a chunk (sm_86 and sm_89 have no E4M3 conversion): a code placed as its value
+    // over 2^8, then multiplied by 2^8 (exact), the conversion's halves
+    let chunk_portable = (code_chunks.is_some() && target != Target::Sm121a).then(|| {
+        let (whole, magnitude) = (r(&mut k), r(&mut k));
+        k.line(format!("mov.b32 {whole}, 0x5C005C00;"));
+        (whole, magnitude)
+    });
     // a tile's code copies: the keys `step j` on of a thread's chunk, each in the block that holds it
     let copy_codes = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg]| {
         let (Some((ckey0, slot, _, _, csrc, ..)), Some((_, row_pitch, block_bytes))) =
@@ -2436,9 +2556,21 @@ fn paged_flash_split_built(
                 ));
             }
             for (i, word) in words.into_iter().enumerate().skip(2 * h).take(2) {
-                k.line(format!("mov.b32 {{{lo}, {hi}}}, {word};"));
-                k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {lo};", halves[2 * i]));
-                k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {hi};", halves[2 * i + 1]));
+                if let Some((whole, magnitude)) = chunk_portable {
+                    for (j, high) in [false, true].into_iter().enumerate() {
+                        let half = halves[2 * i + j];
+                        super::paged_flash::emit_portable_code_halves(
+                            k,
+                            (word, high),
+                            (half, magnitude),
+                        );
+                        k.line(format!("mul.rn.f16x2 {half}, {half}, {whole};"));
+                    }
+                } else {
+                    k.line(format!("mov.b32 {{{lo}, {hi}}}, {word};"));
+                    k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {lo};", halves[2 * i]));
+                    k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {hi};", halves[2 * i + 1]));
+                }
             }
             for (half, four) in [half0, half1]
                 .into_iter()
@@ -2590,7 +2722,7 @@ fn paged_flash_split_built(
             k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
             k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
             k.line(format!("add.u32 {dst}, {dst}, {stage};"));
-            widen.widen_staged(k, (dst, tmp2), !values && !keys_folded);
+            widen.widen_staged(k, (dst, tmp2), (!values && !keys_folded, values));
         }
     };
     let widen_ring = |k: &mut KernelBuilder, values: bool, stage: Reg| {
@@ -2613,7 +2745,7 @@ fn paged_flash_split_built(
             k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
             k.line(format!("add.u32 {tmp2}, {tmp2}, {sbase};"));
             k.line(format!("add.u32 {tmp2}, {tmp2}, {staging_at};"));
-            widen.widen_staged(k, (dst, tmp2), !values && !keys_folded);
+            widen.widen_staged(k, (dst, tmp2), (!values && !keys_folded, values));
         }
     };
     let cur_bits = selection.as_ref().map(|sel| sel.cur);
@@ -2629,19 +2761,17 @@ fn paged_flash_split_built(
     // while its scores are formed, the next tile's keys while its probabilities meet the values. The ring (heads of
     // 512) copies a whole tile a tile ahead instead: the first tile's keys and values before the loop, the next tile's
     // into the other stage while this one is read.
-    if !e4m3 {
-        if hoisted {
-            load_blocks(&mut k, ts, &cur);
-        }
-        copy(&mut k, ts, false, &cur, sbase, cur_bits);
-        if codes && ring {
-            // the first keys widened at once: the next tile's keys stage into the same slots before the loop
-            k.line("cp.async.wait_group 0;");
-            widen_ring(&mut k, false, sbase);
-        } else if codes {
-            // a pool of codes stages a tile's keys and values together, a tile ahead
-            copy(&mut k, ts, true, &cur, sbase, cur_bits);
-        }
+    if hoisted {
+        load_blocks(&mut k, ts, &cur);
+    }
+    copy(&mut k, ts, false, &cur, sbase, cur_bits);
+    if codes && ring {
+        // the first keys widened at once: the next tile's keys stage into the same slots before the loop
+        k.line("cp.async.wait_group 0;");
+        widen_ring(&mut k, false, sbase);
+    } else if codes {
+        // a pool of codes stages a tile's keys and values together, a tile ahead
+        copy(&mut k, ts, true, &cur, sbase, cur_bits);
     }
     let next_ts = r(&mut k);
     // the ring's stages (the one read, the one filled), the warp pair's barrier (1 to 4, 64 threads) and the tile whose
@@ -2745,53 +2875,25 @@ fn paged_flash_split_built(
             "setp.ge.and.u32 {inner}, {ts}, {inner_low}, {inner};"
         ));
     }
-    k.line(format!("@{inner} bra TILES_INNER;"));
+    // under a selection every tile walks the guarded copy: a tile its rows see whole by their lengths may still hold a
+    // position one row's selection leaves out and another's takes
+    if !selected {
+        k.line(format!("@{inner} bra TILES_INNER;"));
+    }
     // the tile walk's two copies of a tile: the guarded one (a tile some row of the block leaves a position of) and the
     // inner one (a tile every row of the block sees whole), the same tiles in the same ascending order, so a row's bits
     // are those of one walk; the inner copy walks on by itself while its tiles stay inner, so its loop holds none of the
     // guard's registers
     for guarded in [true, false] {
+        if !guarded && selected {
+            break;
+        }
         let tag = if guarded { "" } else { "_INNER" };
         if !guarded {
             k.label("TILES_INNER")?;
         }
         // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
-        if e4m3 {
-            E4m3TileStage {
-                target,
-                d,
-                tile_bytes,
-                parts,
-                per_thread,
-                pitch,
-                tid,
-                piece,
-                key,
-                part,
-                pos,
-                inside,
-                size,
-                tmp,
-                tmp2,
-                ta,
-                tbase,
-                blk,
-                kv_heads,
-                kvh,
-                wide,
-                src_k,
-                src_v,
-                dst,
-                sbase,
-                kp,
-                vp,
-                ts,
-                kmax,
-                e,
-            }
-            .emit(&mut k);
-            k.line("bar.sync 0;");
-        } else if let Some((.., ahead)) = ring_regs {
+        if let Some((.., ahead)) = ring_regs {
             // the block of the tile after the next, for the next tile's copies (pipelined: the next tile's values and the keys
             // of the tile after it, so the block of the tile after that)
             k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
@@ -2959,7 +3061,7 @@ fn paged_flash_split_built(
                 k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
             }
         }
-        if !e4m3 && !ring {
+        if !ring {
             // every warp has read the keys: the next tile's go in their place (under a selection `next_ts` is the next
             // tile a row attends a position of, formed at the tile's start)
             k.line("bar.sync 0;");
@@ -3042,6 +3144,16 @@ fn paged_flash_split_built(
                     }
                     sel.lane_bits
                 };
+                // a row that leaves out a block the tile holds (the union's, `cur`) makes the tile ragged: its values
+                // product is guarded as a row past its length is ([`Self`]'s guard below)
+                k.line(format!(
+                    "setp.ne.u32 {}, {}, {};",
+                    sel.differs, lane_bits[0], sel.cur
+                ));
+                k.line(format!(
+                    "setp.ne.or.u32 {}, {}, {}, {};",
+                    sel.differs, lane_bits[1], sel.cur, sel.differs
+                ));
                 emit_selection_mask(&mut k, &s, (lane_bits, t), (sel.x, sel.off));
             }
         }
@@ -3148,7 +3260,7 @@ fn paged_flash_split_built(
                 frag[3], hi[3], hi[2]
             ));
         }
-        if !e4m3 && !ring && !codes {
+        if !ring && !codes {
             // the tile's values are in (the next keys may still be on their way)
             k.line("cp.async.wait_group 1;");
             k.line("bar.sync 0;");
@@ -3301,6 +3413,9 @@ fn paged_flash_split_built(
                 k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
                 k.line(format!("setp.gt.u32 {ragged}, {tmp}, {len0};"));
                 k.line(format!("setp.gt.or.u32 {ragged}, {tmp}, {len1}, {ragged};"));
+                if let Some(sel) = &selection {
+                    k.line(format!("or.pred {ragged}, {ragged}, {};", sel.differs));
+                }
                 if let Some((low0, low1, _)) = lows {
                     k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low0}, {ragged};"));
                     k.line(format!("setp.lt.or.u32 {ragged}, {ts}, {low1}, {ragged};"));
@@ -3373,6 +3488,27 @@ fn paged_flash_split_built(
                 k.line(format!("setp.eq.u32 {sel0}, {lr0}, {pass};"));
                 k.line(format!("setp.eq.u32 {sel1}, {lr1}, {pass};"));
                 k.line(format!("sub.u32 {pass}, {pass}, {lbase};"));
+                // under a selection the blocks of the tile this row attends (`own`, of length `ln`): a position of a block
+                // it leaves out is a zero of its values, as its own decode zero-fills it
+                if let Some(sel) = &selection {
+                    let row = SelectedRow {
+                        row: own,
+                        len: ln,
+                        ..sel.row0
+                    };
+                    emit_row_tile_bits(&mut k, row, sel.scratch, ts, sel.x, tile_blocks);
+                }
+                // a position is inside where the row's tile bits (`sel.x`) take its block
+                let attended = |k: &mut KernelBuilder, pos: Reg, inside: Reg| {
+                    if selection.is_some() {
+                        let x = selection.as_ref().map_or(e, |sel| sel.x);
+                        k.line(format!("sub.u32 {e}, {pos}, {ts};"));
+                        k.line(format!("shr.u32 {e}, {e}, 2;"));
+                        k.line(format!("shr.b32 {e}, {x}, {e};"));
+                        k.line(format!("and.b32 {e}, {e}, 1;"));
+                        k.line(format!("setp.ne.and.u32 {inside}, {e}, 0, {inside};"));
+                    }
+                };
                 for (kk, frag) in pfr.iter().enumerate() {
                     // the lane's two pairs of positions (`2t`, `2t + 1` and eight on), each half kept where the row sees it
                     for (past, mask) in [(0u32, mlo), (8, mhi)] {
@@ -3380,10 +3516,12 @@ fn paged_flash_split_built(
                         k.line(format!("add.u32 {pos}, {pos}, {};", kk as u32 * 16 + past));
                         k.line(format!("setp.ge.u32 {inside}, {pos}, {lw};"));
                         k.line(format!("setp.lt.and.u32 {inside}, {pos}, {ln}, {inside};"));
+                        attended(&mut k, pos, inside);
                         k.line(format!("selp.b32 {mask}, 0xFFFF, 0, {inside};"));
                         k.line(format!("add.u32 {pos}, {pos}, 1;"));
                         k.line(format!("setp.ge.u32 {inside}, {pos}, {lw};"));
                         k.line(format!("setp.lt.and.u32 {inside}, {pos}, {ln}, {inside};"));
+                        attended(&mut k, pos, inside);
                         k.line(format!("selp.b32 {part}, 0xFFFF0000, 0, {inside};"));
                         k.line(format!("or.b32 {mask}, {mask}, {part};"));
                     }
@@ -3492,7 +3630,7 @@ fn paged_flash_split_built(
 
     // ---- the split's sums over the quad, stored with its maximum and output for the rows the tile holds ----
     k.label("FINISH")?;
-    if !e4m3 && !walks {
+    if !walks {
         // the copy of the keys past the last tile, never read
         k.line("cp.async.wait_all;");
     }
@@ -3515,6 +3653,10 @@ fn paged_flash_split_built(
                 emit_half_widen(&mut k, *h, *c);
             }
         }
+    }
+    // the values' fold, once a record ([`super::paged_flash::ScaleFold`])
+    if let Some(fold) = fold {
+        emit_record_fold(&mut k, record, (&o, &o16), fold.folds[1]);
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
     // (heads of 512: the even warp of a pair alone stores m and l, each warp its half of the columns)
@@ -3590,6 +3732,40 @@ fn paged_flash_split_built(
     }
     k.line("ret;");
     k.finish()
+}
+
+/// **The values' fold** of a scaled pool ([`super::paged_flash::ScaleFold`]): a lane's output columns times the values'
+/// `s / 2^e` before they are stored, each product in `f32` rounded once (half columns widened, multiplied and rounded
+/// back to half), the same in every reader of the pool.
+pub(super) fn emit_record_fold(
+    k: &mut KernelBuilder,
+    record: RecordColumns,
+    (o, o16): (&[[Reg; 4]], &[[Reg; 2]]),
+    fold: Reg,
+) {
+    match record {
+        RecordColumns::F32 => {
+            for reg in o.iter().flatten() {
+                k.line(format!("mul.rn.f32 {reg}, {reg}, {fold};"));
+            }
+        }
+        RecordColumns::Half => {
+            let (lo16, hi16, lo, hi) = (
+                k.reg(RegClass::B16),
+                k.reg(RegClass::B16),
+                k.reg(RegClass::F32),
+                k.reg(RegClass::F32),
+            );
+            for reg in o16.iter().flatten() {
+                k.line(format!("mov.b32 {{{lo16}, {hi16}}}, {reg};"));
+                k.line(format!("cvt.f32.f16 {lo}, {lo16};"));
+                k.line(format!("cvt.f32.f16 {hi}, {hi16};"));
+                k.line(format!("mul.rn.f32 {lo}, {lo}, {fold};"));
+                k.line(format!("mul.rn.f32 {hi}, {hi}, {fold};"));
+                k.line(format!("cvt.rn.f16x2.f32 {reg}, {hi}, {lo};"));
+            }
+        }
+    }
 }
 
 /// Stores a lane's output columns of its two rows into their records (`o0`, `o1`, under `ok0`, `ok1`): an 8-column
@@ -4225,6 +4401,27 @@ pub fn paged_flash_prompt_split_windowed_sliced_f16(
         target,
         head_dim,
         (false, false),
+        accumulate,
+        (true, true),
+        RecordColumns::of(accumulate),
+        None,
+    )
+}
+
+/// Builds `paged_flash_split_fp8_d{head_dim}{_acc16}{_hrec}_win_slc`: [`paged_flash_prompt_split_windowed_sliced_f16`] over
+/// the plain E4M3 pool, as [`paged_flash_prompt_split_windowed_fp8`] reads it.
+///
+/// # Errors
+/// As [`paged_flash_prompt_split_windowed_fp8`].
+pub fn paged_flash_prompt_split_windowed_sliced_fp8(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split_built(
+        target,
+        head_dim,
+        (false, true),
         accumulate,
         (true, true),
         RecordColumns::of(accumulate),
@@ -5414,7 +5611,8 @@ mod tests {
     }
 
     /// The selection-reading builds are named apart from the kernels without a selection, take `select` and
-    /// `select_words` after those kernels' parameters, and are refused over an E4M3 pool, a window and heads of 512.
+    /// `select_words` after those kernels' parameters, are built over the scaled E4M3 pool (its scales the last
+    /// parameters), and are refused under a window and at heads of 512.
     #[test]
     fn the_selected_kernels_are_built_apart_and_refused_outside_their_reach() {
         use crate::emitter::kernels::paged_flash_decode;
@@ -5459,8 +5657,31 @@ mod tests {
                     }
                 }
             }
+            for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                let (acc, rec) = (accumulate.suffix(), RecordColumns::of(accumulate).suffix());
+                let decode = paged_flash_decode::paged_flash_decode_split_selected_e4m3(
+                    target, 256, accumulate,
+                )
+                .expect("the selected E4M3 decode builds");
+                assert_eq!(
+                    decode.descriptor.name,
+                    format!("paged_flash_decode_split_e4m3_d256{acc}{rec}_sel")
+                );
+                for tile in [PromptTile::Rows, PromptTile::Folded] {
+                    let tiles =
+                        paged_flash_prompt_split_selected_e4m3(target, 256, accumulate, tile)
+                            .expect("the selected E4M3 tiles build");
+                    for kernel in [&decode, &tiles] {
+                        let text = kernel.image.text();
+                        let at = |name: &str| text.find(&format!(" {name}")).expect(name);
+                        assert!(
+                            at("select_words") < at("k_scale,") && at("k_scale,") < at("v_scale\n")
+                        );
+                    }
+                }
+            }
             for (e4m3, windowed, record) in [
-                (true, false, RecordColumns::F32),
+                (true, true, RecordColumns::F32),
                 (false, true, RecordColumns::F32),
             ] {
                 assert!(
@@ -5522,15 +5743,21 @@ mod tests {
     /// the same places) moved them, and the tile walk in two copies, the guard only on the tiles some row of the block
     /// leaves a position of (the same day, the same tiles in the same order) moved them, and the E4M3 pool's builds reading
     /// codes under the layer's static scales (2026-12-16, ADR-0050 amendment of that day; every half pool's build's text
-    /// unchanged byte for byte) moved them last.
+    /// unchanged byte for byte) moved them, and the scaled pool's tiles copied a tile ahead as codes and widened at the
+    /// tile's start, the plain pool's road (the same day; the E4M3 outputs' bits unchanged, every half pool's build's text
+    /// its register names alone, its machine code the same) moved them, and the scaled pool's scales folded out of the
+    /// tile (decision A of 2026-12-17: a code staged as its value times the scale's power of two, the rest in the score
+    /// scale and the record columns; every half pool's build's text unchanged byte for byte) moved them, and a pool row's
+    /// byte offset widened in its product (2026-12-17: a store slot whose row's bytes pass 32 bits had wrapped onto
+    /// another; the sm_121a order digests unchanged) moved them last.
     #[test]
     fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
         assert_eq!(
             [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
             [
-                "6f49218de8fc259694b949d15fcc9c9814ee54fe2a7a3e6a05cbb07d7091b178",
-                "6f49218de8fc259694b949d15fcc9c9814ee54fe2a7a3e6a05cbb07d7091b178",
-                "bad23e8cca4e6cb1856353814383ffc112f98ad6735f180d5cc2d8e28cca4950",
+                "5c5eda91839cd898bbeeb2c8b00f04de77060173937d312dc54da5f3a0debd9b",
+                "5c5eda91839cd898bbeeb2c8b00f04de77060173937d312dc54da5f3a0debd9b",
+                "9d1279e19927363f6e1406d70ccd57ca28b1e8bf134aae9a95faf574ef3d9541",
             ]
             .map(str::to_owned)
         );
@@ -6121,210 +6348,210 @@ mod flash_order {
             64,
             2,
             true,
-            0x0c3f3cceebc856f0,
+            0x95e48c132b817438,
         ),
         (
             crate::kernel::Target::Sm121a,
             80,
             2,
             true,
-            0x3ad24e9b359ec22c,
+            0x8d6ae612f921a304,
         ),
         (
             crate::kernel::Target::Sm121a,
             96,
             2,
             true,
-            0x3e5638dc99060df5,
+            0x9fd7b53683ad5ede,
         ),
         (
             crate::kernel::Target::Sm121a,
             112,
             2,
             true,
-            0x371b9b153839bda6,
+            0x703cce3c837de21b,
         ),
         (
             crate::kernel::Target::Sm121a,
             128,
             2,
             true,
-            0x02a6ef270ba37ce7,
+            0xcf413a387a509038,
         ),
         (
             crate::kernel::Target::Sm121a,
             144,
             2,
             true,
-            0xd5b2712940de8e4e,
+            0x270c4c7749c1dcda,
         ),
         (
             crate::kernel::Target::Sm121a,
             160,
             2,
             true,
-            0x3b79378aec372df6,
+            0x7ca0df2220db4d18,
         ),
         (
             crate::kernel::Target::Sm121a,
             192,
             2,
             true,
-            0xb37eac7c0ed34e9d,
+            0x2c0c0563acad2bc8,
         ),
         (
             crate::kernel::Target::Sm121a,
             224,
             2,
             true,
-            0x6c6277792c3f66ee,
+            0x77ee8a677c519d67,
         ),
         (
             crate::kernel::Target::Sm121a,
             256,
             2,
             true,
-            0x824cbe1bcb125d8e,
+            0x32ae69f3af1f0dda,
         ),
         (
             crate::kernel::Target::Sm121a,
             64,
             4,
             true,
-            0xc2c17893b9017bc8,
+            0xb532a3a19a854c8b,
         ),
         (
             crate::kernel::Target::Sm121a,
             80,
             4,
             true,
-            0xf6eeca7a3ae0ba49,
+            0x1e2edd2299ef3e6f,
         ),
         (
             crate::kernel::Target::Sm121a,
             96,
             4,
             true,
-            0x2d627ca1afab35ff,
+            0xce27a8d46a15a5b8,
         ),
         (
             crate::kernel::Target::Sm121a,
             112,
             4,
             true,
-            0x60e77c9e17313cc5,
+            0x5fa603539bf18a0f,
         ),
         (
             crate::kernel::Target::Sm121a,
             128,
             4,
             true,
-            0x88943b4b20794c3d,
+            0xd8109165bfd1352a,
         ),
         (
             crate::kernel::Target::Sm121a,
             144,
             4,
             true,
-            0x7419c404499d49e3,
+            0xbb80b625b0fc8476,
         ),
         (
             crate::kernel::Target::Sm121a,
             160,
             4,
             true,
-            0xed85400ec17ea6dc,
+            0x76cb23e1b9e64498,
         ),
         (
             crate::kernel::Target::Sm121a,
             192,
             4,
             true,
-            0x50d1753b4ba07f52,
+            0x3397c6dddac1fc4b,
         ),
         (
             crate::kernel::Target::Sm121a,
             224,
             4,
             true,
-            0x59ed8e0ceef52689,
+            0xac3b85578fe2ca56,
         ),
         (
             crate::kernel::Target::Sm121a,
             256,
             4,
             true,
-            0x7248941c008dafe9,
+            0xcd57a3c962e2ed46,
         ),
         (
             crate::kernel::Target::Sm121a,
             64,
             8,
             true,
-            0xea2d2b091d7ed2c3,
+            0xceacedb40467783a,
         ),
         (
             crate::kernel::Target::Sm121a,
             80,
             8,
             true,
-            0x0f65d331c17f8969,
+            0xb2ab3539f1fbd8f2,
         ),
         (
             crate::kernel::Target::Sm121a,
             96,
             8,
             true,
-            0x0978e8273726d8d3,
+            0xaa4dab7d708257ec,
         ),
         (
             crate::kernel::Target::Sm121a,
             112,
             8,
             true,
-            0xff8150e488e9a652,
+            0x24d0a20faa0cd0c8,
         ),
         (
             crate::kernel::Target::Sm121a,
             128,
             8,
             true,
-            0xa1e68de602a42383,
+            0x59b9c56dd7c5db41,
         ),
         (
             crate::kernel::Target::Sm121a,
             144,
             8,
             true,
-            0xdc36029d42ba156b,
+            0x45fba3d9d8372e07,
         ),
         (
             crate::kernel::Target::Sm121a,
             160,
             8,
             true,
-            0x208d3cd6aa01b0f4,
+            0x41c054bf2a4cb04b,
         ),
         (
             crate::kernel::Target::Sm121a,
             192,
             8,
             true,
-            0xf33a3e45e16924cb,
+            0x4c4aa2ef09c1a3b4,
         ),
         (
             crate::kernel::Target::Sm121a,
             224,
             8,
             true,
-            0xb632ab7519b86195,
+            0x4c1139d63f480f70,
         ),
         (
             crate::kernel::Target::Sm121a,
             256,
             8,
             true,
-            0xfe730fc431f5b122,
+            0x1deedc741756501b,
         ),
         (
             crate::kernel::Target::Sm121a,
@@ -6623,7 +6850,9 @@ mod flash_order {
                         prompt_walk(t, head_dim),
                     )
                     .unwrap();
-                    let mut fc = launch.config;
+                    let mut fc = launch
+                        .over_elements(head_dim, if e4m3 { 1 } else { 2 })
+                        .config;
                     fc.grid[1] = count;
                     let group =
                         prompt_head_group(t, rows, splits, q_heads, head_dim, a, work_floats);
@@ -7046,12 +7275,32 @@ mod flash_order {
         poison: Poison,
         layout: Layout,
     ) -> Windowed {
+        windowed_at(
+            None,
+            (head_dim, q_heads, kv_heads, window),
+            accumulate,
+            e4m3,
+            poison,
+            layout,
+        )
+    }
+
+    /// [`windowed`] with kernels built for `target` (the card's own where `None`; a lower target's text is compiled by
+    /// the driver's JIT on the card).
+    fn windowed_at(
+        target: Option<Target>,
+        (head_dim, q_heads, kv_heads, window): (u32, u32, u32, Option<u32>),
+        accumulate: Option<AttentionAccumulate>,
+        e4m3: bool,
+        poison: Poison,
+        layout: Layout,
+    ) -> Windowed {
         assert!(
             !e4m3 || (window.is_none() && matches!(poison, Poison::Clean | Poison::PastTheSeats)),
             "an E4M3 pool is run without a window, clean or past the seats"
         );
         let card = Driver::load().expect("driver").open(0).expect("card 0");
-        let t = crate::engine::target_of(&card).expect("a served card");
+        let t = target.unwrap_or_else(|| crate::engine::target_of(&card).expect("a served card"));
         let bp = CUDA_POOL_BLOCK_POSITIONS;
         let (firsts, per_seat) = (layout.firsts, layout.per_seat);
         assert!(
@@ -7091,14 +7340,15 @@ mod flash_order {
                 || (windowed_pool
                     && !e4m3
                     && layout.store == Store::Pool
-                    && plan.accumulate == AttentionAccumulate::F32
-                    && columns == RecordColumns::F32),
-            "a pool of codes is a windowed pool under f32 accumulators and records"
+                    && columns == RecordColumns::of(plan.accumulate)),
+            "a pool of codes is a windowed pool, its records its accumulation's"
         );
         let (decode, tiles, combine) = (
             load(if codes {
                 crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_windowed_fp8(
-                    t, head_dim,
+                    t,
+                    head_dim,
+                    plan.accumulate,
                 )
             } else {
                 crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split(
@@ -7112,7 +7362,7 @@ mod flash_order {
                 )
             }),
             load(if codes {
-                super::paged_flash_prompt_split_windowed_fp8(t, head_dim)
+                super::paged_flash_prompt_split_windowed_fp8(t, head_dim, plan.accumulate)
             } else {
                 paged_flash_split(
                     t,
@@ -7627,7 +7877,9 @@ mod flash_order {
         {
             let stacked = load(if codes {
                 crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_stacked_fp8(
-                    t, head_dim,
+                    t,
+                    head_dim,
+                    plan.accumulate,
                 )
             } else {
                 crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_stacked_f16(
@@ -8282,35 +8534,45 @@ mod flash_order {
         assert_eq!(compared, 2 * 4 * 7);
     }
 
-    /// **The FP8 readers answer the half readers' bits** (sm_121a, Gemma 4's E4M3 pool, ADR-0050 amendment of
-    /// 2026-12-15): over a pool of E4M3 codes the windowed decode, its stacked form (held by the fixture to the row
+    /// **The FP8 readers answer the half readers' bits** (Gemma 4's E4M3 pool, ADR-0050 amendment of 2026-12-15; on
+    /// sm_121a by its conversion, and at sm_86 and sm_89 by the portable placement, each target the card runs, its own and
+    /// those below it through the JIT; under `f32` and half accumulators): over a pool of E4M3 codes the windowed decode, its stacked form (held by the fixture to the row
     /// alone) and the windowed prompt tiles answer, at heads of 256 and 512, Gemma 4 31B's groups and a window or none,
     /// the bits the half kernels answer over the halves the codes widen to (a key the code's value over 16); the NaN
     /// key code reaches the rows that see it, and the NaN blocks below the window reach none.
     #[test]
     #[ignore = "opens card 0"]
     fn the_fp8_readers_answer_the_half_readers_over_the_widened_codes() {
-        let target = {
+        let card_target = {
             let card = Driver::load().expect("driver").open(0).expect("card 0");
             crate::engine::target_of(&card).expect("a served card")
         };
-        if target != Target::Sm121a {
-            return;
-        }
-        for (head_dim, q_heads, kv_heads, window) in [
-            (256, 32, 16, 1_024),
-            (256, 2, 1, 100),
-            (PAGED_FLASH_WIDE_HEAD, 8, 1, 0),
-            (PAGED_FLASH_WIDE_HEAD, 16, 2, 512),
-        ] {
-            let what = format!("d{head_dim} q{q_heads} kv{kv_heads} window {window}");
+        let targets: &[Target] = match card_target {
+            Target::Sm121a => &[Target::Sm121a, Target::Sm89, Target::Sm86],
+            Target::Sm89 => &[Target::Sm89, Target::Sm86],
+            _ => &[Target::Sm86],
+        };
+        let cases = targets.iter().flat_map(|&target| {
+            [AttentionAccumulate::F32, AttentionAccumulate::F16]
+                .map(|accumulate| (target, accumulate))
+        });
+        for ((target, accumulate), (head_dim, q_heads, kv_heads, window)) in cases.flat_map(|at| {
+            [
+                (256, 32, 16, 1_024),
+                (256, 2, 1, 100),
+                (PAGED_FLASH_WIDE_HEAD, 8, 1, 0),
+                (PAGED_FLASH_WIDE_HEAD, 16, 2, 512),
+            ]
+            .map(|case| (at, case))
+        }) {
+            let what = format!(
+                "{target:?} {accumulate:?} d{head_dim} q{q_heads} kv{kv_heads} window {window}"
+            );
             let run = |poison| {
-                windowed(
-                    head_dim,
-                    q_heads,
-                    kv_heads,
-                    Some(window),
-                    Some(AttentionAccumulate::F32),
+                windowed_at(
+                    Some(target),
+                    (head_dim, q_heads, kv_heads, Some(window)),
+                    Some(accumulate),
                     false,
                     poison,
                     THREE_SEATS,
@@ -9709,6 +9971,15 @@ mod flash_order {
         len_d: crate::driver::DeviceBuffer,
         work: crate::driver::DeviceBuffer,
         work_floats: usize,
+        /// The pools of E4M3 codes beside the half pools ([`Self::over_codes`]) and the layer's `k_scale` and `v_scale`,
+        /// the last words of every launch that reads them (the fixture's keys and values the widened codes times them).
+        codes: Option<(
+            crate::driver::DeviceBuffer,
+            crate::driver::DeviceBuffer,
+            (f32, f32),
+        )>,
+        /// The host's copies of the pools of codes (the keys', the values'), which a store of codes lays out.
+        code_bytes: Option<(Vec<u8>, Vec<u8>)>,
     }
 
     /// The rows' outputs of one selection: the decode attention in batches and every row alone, the prompt pass as the
@@ -9736,8 +10007,20 @@ mod flash_order {
 
         /// Seats of `per_seat` rows whose chunks start at `firsts`.
         fn with(accumulate: Option<AttentionAccumulate>, firsts: &[u32], per_seat: u32) -> Self {
+            Self::with_at(None, accumulate, firsts, per_seat)
+        }
+
+        /// [`Self::with`] with kernels built for `target` (the card's own where `None`; a lower target's text is
+        /// compiled by the driver's JIT on the card).
+        fn with_at(
+            target: Option<crate::kernel::Target>,
+            accumulate: Option<AttentionAccumulate>,
+            firsts: &[u32],
+            per_seat: u32,
+        ) -> Self {
             let card = Driver::load().expect("driver").open(0).expect("card 0");
-            let t = crate::engine::target_of(&card).expect("a served card");
+            let t =
+                target.unwrap_or_else(|| crate::engine::target_of(&card).expect("a served card"));
             let (head_dim, q_heads, kv_heads) = (256u32, 16u32, 2u32);
             let bp = CUDA_POOL_BLOCK_POSITIONS;
             let firsts = firsts.to_vec();
@@ -9814,7 +10097,67 @@ mod flash_order {
                 values,
                 q_host,
                 work_floats,
+                codes: None,
+                code_bytes: None,
             }
+        }
+
+        /// **A fixture over one pool of E4M3 codes** under the layer's scales `(k_scale, v_scale)`: its half pools hold
+        /// each code's value times its scale (exact for powers of two), and its pools of codes the codes themselves, read
+        /// by [`Self::run_over_codes`] with the scales as the launches' last words.
+        fn over_codes(
+            target: crate::kernel::Target,
+            accumulate: Option<AttentionAccumulate>,
+            scales: (f32, f32),
+        ) -> Self {
+            use crate::emitter::kernels::kv_e4m3::{e4m3_decode_bits, e4m3_encode_bits};
+            let mut fx = Self::with_at(Some(target), accumulate, &[37, 2_900, 9_000], 128);
+            let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+            let mut draw = |n: usize, spread: f32, scale: f32| -> (Vec<u8>, Vec<u16>) {
+                let codes: Vec<u8> = (0..n)
+                    .map(|_| e4m3_encode_bits(rng.unit() * spread / scale))
+                    .collect();
+                let widened = codes
+                    .iter()
+                    .map(|&code| half(e4m3_decode_bits(code).expect("a finite code") * scale))
+                    .collect();
+                (codes, widened)
+            };
+            let n = fx.keys.len();
+            let ((key_codes, keys), (value_codes, values)) =
+                (draw(n, 2.0, scales.0), draw(n, 1.0, scales.1));
+            let up = |bytes: &[u8]| {
+                let b = fx.card.alloc(bytes.len().max(16)).expect("alloc");
+                b.write(bytes).expect("write");
+                b
+            };
+            let bytes = |h: &[u16]| h.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            let (k_pool, v_pool) = (up(&bytes(&keys)), up(&bytes(&values)));
+            let codes = Some((up(&key_codes), up(&value_codes), scales));
+            fx.k_pool = k_pool;
+            fx.v_pool = v_pool;
+            fx.keys = keys;
+            fx.values = values;
+            fx.codes = codes;
+            fx.code_bytes = Some((key_codes, value_codes));
+            fx
+        }
+
+        /// **NaN value codes planted** (`0x7f`) at position `at` of every seat, element 5 of key head 0 (its pool of codes
+        /// written again; the half pools keep their numbers): a row whose selection takes the position's block is NaN in
+        /// that head's queries, a row that leaves it out never reads it.
+        fn plant_value_nans(&mut self, at: u32) {
+            let (head_dim, kv_heads) = (self.head_dim as usize, self.kv_heads as usize);
+            let bp = CUDA_POOL_BLOCK_POSITIONS as usize;
+            let (max_blocks, seats) = (self.max_blocks, self.firsts.len());
+            let (_, values) = self.code_bytes.as_mut().expect("a fixture over codes");
+            for seat in 0..seats {
+                let block = seat * max_blocks + at as usize / bp;
+                let slot = at as usize % bp;
+                values[(block * kv_heads * bp + slot) * head_dim + 5] = 0x7f;
+            }
+            let (_, v_codes, _) = self.codes.as_ref().expect("a fixture over codes");
+            v_codes.write(values).expect("the planted codes");
         }
 
         /// The selection's words a row: a bit for each block of 4 positions the table reaches.
@@ -9854,14 +10197,39 @@ mod flash_order {
         /// [`Store::Staged`]: the prompt tiles read the store's slots out of a copy on the card, a launch the splits a
         /// staged pass launches together (`STAGED_PARTS_A_LAUNCH`), their records in the run's slots, while the decode
         /// attention reads the store in place.
-        #[allow(clippy::too_many_lines)]
         fn run(
             &self,
-            (decode, combine): (&Function, &Function),
+            kernels: (&Function, &Function),
             tiles: &[(&Function, PromptTile)],
             select: Option<&[u32]>,
             store: Store,
         ) -> SelectedRun {
+            self.run_with(kernels, tiles, select, (store, false, 0))
+        }
+
+        /// [`Self::run`] over the fixture's pools of codes ([`Self::over_codes`]), the E4M3 builds' scales their last
+        /// words.
+        fn run_over_codes(
+            &self,
+            kernels: (&Function, &Function),
+            tiles: &[(&Function, PromptTile)],
+            select: Option<&[u32]>,
+        ) -> SelectedRun {
+            assert!(self.codes.is_some(), "a fixture over codes");
+            self.run_with(kernels, tiles, select, (Store::Pool, true, 0))
+        }
+
+        /// [`Self::run_with`]'s last word: `over_codes` the fixture's pools of codes, and `slot_from` the first store slot
+        /// the table names (the store's base taken back by as many slots, so the same bytes are read at slots past it).
+        #[allow(clippy::too_many_lines)]
+        fn run_with(
+            &self,
+            (decode, combine): (&Function, &Function),
+            tiles: &[(&Function, PromptTile)],
+            select: Option<&[u32]>,
+            (store, over_codes, slot_from): (Store, bool, u32),
+        ) -> SelectedRun {
+            let codes = self.codes.as_ref().filter(|_| over_codes);
             let stored = store != Store::Pool;
             assert!(
                 !stored || select.is_some(),
@@ -9884,38 +10252,61 @@ mod flash_order {
             // the store of each side (and its copy on the card where staged), and the pool and the table the kernels read
             let mut stores = Vec::new();
             let mut staged_copies = Vec::new();
-            let mut pool_of = |side: &[u16]| {
+            // a side's bytes (`eb` an element: halves, or codes), its odd blocks moved to the store and its pool's copy of
+            // them NaN
+            let eb = if codes.is_some() { 1 } else { 2 };
+            let slot_bytes = block * eb;
+            let mut pool_of = |side: Vec<u8>| {
                 let (mut store_buffer, address) = self
                     .card
-                    .alloc_pinned_mapped(pool_blocks.div_ceil(2) * block * 2)
+                    .alloc_pinned_mapped(pool_blocks.div_ceil(2) * slot_bytes)
                     .expect("a mapped store");
-                let mut pool = side.to_vec();
-                let mut slots = vec![0u8; pool_blocks.div_ceil(2) * block * 2];
+                let mut pool = side.clone();
+                let mut slots = vec![0u8; pool_blocks.div_ceil(2) * slot_bytes];
                 for id in (1..pool_blocks).step_by(2) {
-                    slots[id / 2 * block * 2..(id / 2 + 1) * block * 2]
-                        .copy_from_slice(&halves(&side[id * block..(id + 1) * block]));
-                    pool[id * block..(id + 1) * block].fill(0x7e00);
+                    slots[id / 2 * slot_bytes..(id / 2 + 1) * slot_bytes]
+                        .copy_from_slice(&side[id * slot_bytes..(id + 1) * slot_bytes]);
+                    for (i, byte) in pool[id * slot_bytes..(id + 1) * slot_bytes]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *byte = match (eb, i % 2) {
+                            (1, _) => 0x7f,
+                            (_, 0) => 0x00,
+                            _ => 0x7e,
+                        };
+                    }
                 }
                 store_buffer.copy_in(0, &slots).expect("the store's slots");
                 stores.push(store_buffer);
+                let back = u64::from(slot_from) * slot_bytes as u64;
                 let staged_at = (store == Store::Staged).then(|| {
                     let copy = up(&slots);
-                    let at = copy.address();
+                    let at = copy.address().wrapping_sub(back);
                     staged_copies.push(copy);
                     at
                 });
-                (up(&halves(&pool)), address, staged_at)
+                (up(&pool), address.wrapping_sub(back), staged_at)
             };
             let stored_pools = stored.then(|| {
+                let (key_side, value_side) = match &self.code_bytes {
+                    Some((keys, values)) if codes.is_some() => (keys.clone(), values.clone()),
+                    _ => (halves(&self.keys), halves(&self.values)),
+                };
                 let ((k_pool, k_store, k_staged), (v_pool, v_store, v_staged)) =
-                    (pool_of(&self.keys), pool_of(&self.values));
+                    (pool_of(key_side), pool_of(value_side));
                 let entries = pool_blocks as u32;
                 let table: Vec<u8> = (0..m)
                     .flat_map(|r| {
                         let seat = r / per_seat;
                         (0..max_blocks as u32).flat_map(move |b| {
                             let id = seat * max_blocks as u32 + b;
-                            if id % 2 == 1 { entries + id / 2 } else { id }.to_le_bytes()
+                            if id % 2 == 1 {
+                                entries + slot_from + id / 2
+                            } else {
+                                id
+                            }
+                            .to_le_bytes()
                         })
                     })
                     .collect();
@@ -9933,8 +10324,8 @@ mod flash_order {
                     (k_pool, v_pool, table, *tier, *staged)
                 }
                 None => (
-                    &self.k_pool,
-                    &self.v_pool,
+                    codes.map_or(&self.k_pool, |(k, _, _)| k),
+                    codes.map_or(&self.v_pool, |(_, v, _)| v),
                     &self.table,
                     (0, 0, u32::MAX),
                     None,
@@ -9987,6 +10378,9 @@ mod flash_order {
                         ];
                         if let Some(v_select) = &v_select {
                             args.extend([Arg::View(v_select), Arg::U32(words)]);
+                        }
+                        if let Some((_, _, (k_scale, v_scale))) = codes {
+                            args.extend([Arg::U32(k_scale.to_bits()), Arg::U32(v_scale.to_bits())]);
                         }
                         decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
                         let cc =
@@ -10100,6 +10494,11 @@ mod flash_order {
                                         prompt_walk(self.t, head_dim),
                                     )
                                     .unwrap()
+                                    .over_elements_selected(
+                                        head_dim,
+                                        if codes.is_some() { 1 } else { 2 },
+                                        select.is_some(),
+                                    )
                                     .spread(
                                         heads / tile.heads(),
                                         count,
@@ -10134,6 +10533,12 @@ mod flash_order {
                                             Arg::U64(tile_tier.0),
                                             Arg::U64(tile_tier.1),
                                             Arg::U32(tile_tier.2),
+                                        ]);
+                                    }
+                                    if let Some((_, _, (k_scale, v_scale))) = codes {
+                                        args.extend([
+                                            Arg::U32(k_scale.to_bits()),
+                                            Arg::U32(v_scale.to_bits()),
                                         ]);
                                     }
                                     tiles_fn
@@ -10271,7 +10676,7 @@ mod flash_order {
     ) -> (crate::engine::FlashDecode, [Function; 2]) {
         let selected = crate::engine::pass_attention::selected_flash_decode(
             &fx.card,
-            fx.head_dim,
+            (fx.head_dim, false),
             fx.plan,
             keep,
         )
@@ -10285,6 +10690,250 @@ mod flash_order {
             load(paged_flash_prompt_split_f16(fx.t, fx.head_dim, a)),
         ];
         (selected, plain)
+    }
+
+    /// **The selected E4M3 kernels answer the selected half kernels over the widened codes, bit for bit** (ignored: a
+    /// card; the `Stream` engine's `--kv-cache fp8`, decision A of 2026-12-17): over a pool of codes under the layer's
+    /// scales 0.5 and 2.0 (powers of two, so the folds are one), Qwen4-35B-A3B's attention shape over three seats inside
+    /// and past the budget, a selection that leaves blocks out: the decode attention in batches and alone and both
+    /// prompt tiles as the engine cuts the pass answer what the half kernels answer over the codes' values, at the
+    /// architecture's accumulation, in single and in half precision, and each prompt-tile row the decode row's bits; on
+    /// every target the card runs (its own, and those below it through the JIT).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_selected_e4m3_kernels_answer_the_half_kernels_over_the_widened_codes() {
+        use crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_selected_e4m3;
+        let card_target = {
+            let card = Driver::load().expect("driver").open(0).expect("card 0");
+            crate::engine::target_of(&card).expect("a served card")
+        };
+        let targets: &[Target] = match card_target {
+            Target::Sm121a => &[Target::Sm121a, Target::Sm89, Target::Sm86],
+            Target::Sm89 => &[Target::Sm89, Target::Sm86],
+            _ => &[Target::Sm86],
+        };
+        let accumulations = [
+            None,
+            Some(AttentionAccumulate::F32),
+            Some(AttentionAccumulate::F16),
+        ];
+        for (&target, accumulate) in targets
+            .iter()
+            .flat_map(|target| accumulations.map(|accumulate| (target, accumulate)))
+        {
+            let fx = Selected::over_codes(target, accumulate, (0.5, 2.0));
+            let (halves, codes) = (&fx, &fx);
+            let what = format!("{:?} {:?} E4M3", codes.t, codes.plan.accumulate);
+            let mut keep = Vec::new();
+            let (selected, _) = selected_and_plain(halves, &mut keep);
+            let [folded, rows] = selected_tiles(halves, &mut keep);
+            let half_tiles = [(&folded, PromptTile::Folded), (&rows, PromptTile::Rows)];
+            let a = codes.plan.accumulate;
+            let mut load = |k: Result<PtxKernel, EmitError>| {
+                load_kernel(&codes.card, k.expect("builds"), &mut keep).expect("loads")
+            };
+            let code_decode = load(paged_flash_decode_split_selected_e4m3(
+                codes.t,
+                codes.head_dim,
+                a,
+            ));
+            let code_combine = load(paged_flash_combine_f32(codes.t, codes.head_dim, a));
+            let code_folded = load(paged_flash_prompt_split_selected_e4m3(
+                codes.t,
+                codes.head_dim,
+                a,
+                PromptTile::Folded,
+            ));
+            let code_rows = load(paged_flash_prompt_split_selected_e4m3(
+                codes.t,
+                codes.head_dim,
+                a,
+                PromptTile::Rows,
+            ));
+            let code_tiles = [
+                (&code_folded, PromptTile::Folded),
+                (&code_rows, PromptTile::Rows),
+            ];
+            let lens = halves.lens.clone();
+            let select = halves.selection(|row, block| {
+                block + 1 == lens[row] / SELECTION_BLOCK_POSITIONS
+                    || !(row as u32 + block).is_multiple_of(3)
+            });
+            let want = halves.run(
+                (&selected.decode, &selected.combine),
+                &half_tiles,
+                Some(&select),
+                Store::Pool,
+            );
+            let got =
+                codes.run_over_codes((&code_decode, &code_combine), &code_tiles, Some(&select));
+            assert!(got.tiled > 0, "{what}: no row ran through the tile kernel");
+            same_bits(
+                &got.batch,
+                &want.batch,
+                &format!("{what}: the decode batch"),
+            );
+            same_bits(
+                &got.solo,
+                &want.solo,
+                &format!("{what}: the decode rows alone"),
+            );
+            for (index, (_, tile)) in code_tiles.iter().enumerate() {
+                same_bits(
+                    &got.tiles[index],
+                    &want.tiles[index],
+                    &format!("{what}: the {tile:?} prompt tiles"),
+                );
+                same_bits(
+                    &got.tiles[index],
+                    &got.batch,
+                    &format!("{what}: a {tile:?} prompt-tile row against the decode row"),
+                );
+            }
+            eprintln!("{what}: the selected E4M3 kernels answer the half kernels' bits");
+        }
+    }
+
+    /// **The selected kernels read a store slot whose bytes pass 32 bits, keep a value a row leaves out out of it, and
+    /// read a pool of codes under scales that are not powers of two** (ignored: a card). The store's odd blocks are read
+    /// at slots on both sides of `2^32 / slot bytes` (the store's base taken back by as many slots): every output is the
+    /// pool's run's, half pools and codes alike. Over codes under scales 0.37 and 1.3 a prompt-tile row and a row alone
+    /// answer the decode batch's bits from the pool, the store in place and the far slots. With a NaN value code planted
+    /// in a block some rows of a tile take and others leave out, a row that leaves it out stays finite and every road
+    /// answers the batch's bits (a zero weight times the NaN had reached the rows that leave it out).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_selected_kernels_read_far_slots_and_keep_a_left_out_nan_out() {
+        use crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_selected_e4m3;
+        let chosen = |lens: Vec<u32>| {
+            move |row: usize, block: u32| {
+                block + 1 == lens[row] / SELECTION_BLOCK_POSITIONS
+                    || !(row as u32 + block).is_multiple_of(3)
+            }
+        };
+        let same_run = |got: &SelectedRun, want: &SelectedRun, what: &str| {
+            same_bits(
+                &got.batch,
+                &want.batch,
+                &format!("{what}: the decode batch"),
+            );
+            same_bits(
+                &got.solo,
+                &want.solo,
+                &format!("{what}: the decode rows alone"),
+            );
+            for (index, tile) in got.tiles.iter().enumerate() {
+                same_bits(
+                    tile,
+                    &want.tiles[index],
+                    &format!("{what}: prompt tile {index}"),
+                );
+            }
+        };
+        let one_order = |run: &SelectedRun, what: &str| {
+            same_bits(&run.solo, &run.batch, &format!("{what}: a row alone"));
+            for (index, tile) in run.tiles.iter().enumerate() {
+                same_bits(tile, &run.batch, &format!("{what}: prompt tile {index}"));
+            }
+        };
+        // the first far slot: the store's slots straddle the one whose bytes reach 2^32
+        let far_from = |fx: &Selected, element_bytes: u64| {
+            let slot_bytes =
+                u64::from(fx.kv_heads * CUDA_POOL_BLOCK_POSITIONS * fx.head_dim) * element_bytes;
+            let stored = (fx.firsts.len() * fx.max_blocks / 2) as u64;
+            ((1u64 << 32) / slot_bytes - stored / 2) as u32
+        };
+        // the half pools
+        {
+            let fx = Selected::new(None);
+            let mut keep = Vec::new();
+            let (selected, _) = selected_and_plain(&fx, &mut keep);
+            let [folded, rows] = selected_tiles(&fx, &mut keep);
+            let tiles = [(&folded, PromptTile::Folded), (&rows, PromptTile::Rows)];
+            let select = fx.selection(chosen(fx.lens.clone()));
+            let kernels = (&selected.decode, &selected.combine);
+            let pool = fx.run(kernels, &tiles, Some(&select), Store::Pool);
+            let far = fx.run_with(
+                kernels,
+                &tiles,
+                Some(&select),
+                (Store::InPlace, false, far_from(&fx, 2)),
+            );
+            assert!(far.tiled > 0, "no row ran through the tile kernel");
+            same_run(&far, &pool, "half pools, far slots");
+            eprintln!("the half pools' far slots answer the pool's bits");
+        }
+        // the pools of codes (the card's target read by an opener closed before the fixture's)
+        let target = {
+            let card = Driver::load().expect("driver").open(0).expect("card 0");
+            crate::engine::target_of(&card).expect("a served card")
+        };
+        let mut fx = Selected::over_codes(target, None, (0.37, 1.3));
+        let mut keep = Vec::new();
+        let a = fx.plan.accumulate;
+        let mut load = |k: Result<PtxKernel, EmitError>| {
+            load_kernel(&fx.card, k.expect("builds"), &mut keep).expect("loads")
+        };
+        let decode = load(paged_flash_decode_split_selected_e4m3(fx.t, fx.head_dim, a));
+        let combine = load(paged_flash_combine_f32(fx.t, fx.head_dim, a));
+        let folded = load(paged_flash_prompt_split_selected_e4m3(
+            fx.t,
+            fx.head_dim,
+            a,
+            PromptTile::Folded,
+        ));
+        let rows = load(paged_flash_prompt_split_selected_e4m3(
+            fx.t,
+            fx.head_dim,
+            a,
+            PromptTile::Rows,
+        ));
+        let tiles = [(&folded, PromptTile::Folded), (&rows, PromptTile::Rows)];
+        let select = fx.selection(chosen(fx.lens.clone()));
+        let kernels = (&decode, &combine);
+        let pool = fx.run_with(kernels, &tiles, Some(&select), (Store::Pool, true, 0));
+        assert!(pool.tiled > 0, "no row ran through the tile kernel");
+        assert!(
+            pool.batch.iter().all(|x| x.is_finite()),
+            "finite codes answer finite rows"
+        );
+        one_order(&pool, "codes under 0.37 and 1.3");
+        let in_place = fx.run_with(kernels, &tiles, Some(&select), (Store::InPlace, true, 0));
+        same_run(&in_place, &pool, "codes, the store in place");
+        let far = fx.run_with(
+            kernels,
+            &tiles,
+            Some(&select),
+            (Store::InPlace, true, far_from(&fx, 1)),
+        );
+        same_run(&far, &pool, "codes, far slots");
+        eprintln!(
+            "the codes under scales of no power of two answer one order from the pool, the store and far slots"
+        );
+        // a NaN value code at position 21 (selection block 5) of every seat
+        fx.plant_value_nans(21);
+        let nan = fx.run_with(kernels, &tiles, Some(&select), (Store::Pool, true, 0));
+        one_order(&nan, "a planted NaN");
+        let width = (fx.q_heads * fx.head_dim) as usize;
+        let (mut finite, mut poisoned) = (0, 0);
+        for (row, out) in nan.batch.chunks(width).enumerate() {
+            if (row as u32 + 5).is_multiple_of(3) {
+                assert!(
+                    out.iter().all(|x| x.is_finite()),
+                    "row {row} leaves the NaN's block out and must stay finite"
+                );
+                finite += 1;
+            } else if out.iter().any(|x| x.is_nan()) {
+                poisoned += 1;
+            }
+        }
+        assert!(
+            finite > 0 && poisoned > 0,
+            "the planted NaN splits the rows ({finite} finite, {poisoned} NaN)"
+        );
+        eprintln!(
+            "a NaN one row leaves out reaches no row that leaves it out ({finite} finite, {poisoned} NaN)"
+        );
     }
 
     /// **A selection of every complete block answers the attention without a selection, bit for bit** (ignored: a

@@ -473,6 +473,8 @@ pub(crate) fn seal(
     let mut program = DenseProgram::new(metadata, constants).map_err(|e| invalid(e.to_string()))?;
     // the plan's one product for the whole program: a Gemma 4 program's `Q4_0` planes read the exact one as `Quant::Q40`
     program.compute = compute;
+    // the words no row answers (ABI 85)
+    program.set_suppressed(snapshot.shape.suppressed.ids());
     if program.layers() as u64 != widths.layers
         || program.hidden as u64 != widths.hidden
         || program.vocabulary as u64 != widths.vocabulary
@@ -571,6 +573,7 @@ mod tests {
             moe: tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         };
         shape.layers = known.layers as u64;
         shape.hidden = known.hidden as u64;

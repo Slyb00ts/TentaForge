@@ -373,11 +373,17 @@ pub enum ConformanceCheck {
     /// word), `verify_call_rows` refuses a seat context naming no workspace, never fencing; with any undeclared the host
     /// refuses it as an undeclared capability.
     VerifyCallRowsFollowDeclaration,
+    /// **Check 67 (ABI 85): a shape's suppressed words are admitted by their rule.** The host's admission of a model
+    /// shape refuses, before anything crosses, a suppressed-words block that names more than sixteen words, carries a
+    /// reserved word, sets a word past its count, names its words out of ascending order or twice, or names one past
+    /// the vocabulary, and admits the well-formed list; and `get_kv_block_bytes` asked for a hostile block is refused
+    /// without an answer and without a fence, in both hosting modes. That refusal is the adapter's, as check 62's is.
+    ShapeSuppressedTokensAreAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 67] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -491,6 +497,8 @@ impl ConformanceCheck {
         Self::SideRowsBehindFollowDeclaration,
         // Check 66, appended in its turn (ABI 84).
         Self::VerifyCallRowsFollowDeclaration,
+        // Check 67, appended in its turn (ABI 85).
+        Self::ShapeSuppressedTokensAreAdmitted,
     ];
 
     #[must_use]
@@ -578,6 +586,7 @@ impl ConformanceCheck {
             Self::StepSideRowsFollowDeclaration => "step-side-rows-follow-declaration",
             Self::SideRowsBehindFollowDeclaration => "side-rows-behind-follow-declaration",
             Self::VerifyCallRowsFollowDeclaration => "verify-call-rows-follow-declaration",
+            Self::ShapeSuppressedTokensAreAdmitted => "shape-suppressed-tokens-are-admitted",
         }
     }
 
@@ -953,6 +962,13 @@ impl ConformanceCheck {
                  follows the declaration, that the bridge carries it, and that nothing fences. Each backend that answers \
                  past the default keeps a card test of its widest verify call against its plain steps (ADR-0013 amendment \
                  of 2026-12-15 on a verify call's rows).",
+            ),
+            Self::ShapeSuppressedTokensAreAdmitted => Some(
+                "that a backend's picks never answer a suppressed word. The suite loads no model; what IS checked is the \
+                 host's admission of hostile suppressed-words blocks and that a sizing word asked for one is refused \
+                 without a fence, which is the hosting mode's admission, never the backend's. Each backend masks the \
+                 words out of its head's rows behind the product, and the Apple GPU holds a served text of a file that \
+                 names them to llama.cpp's (ADR-0013 amendment of 2026-12-17 on suppressed words).",
             ),
             Self::ShapeLayerKindsAreAdmitted => Some(
                 "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
@@ -7765,6 +7781,7 @@ pub const fn conformance_shape() -> crate::plugin::repr::ModelShapeRepr {
         moe: crate::plugin::repr::MoeShapeRepr::NONE,
         stream: crate::plugin::repr::StreamShapeRepr::NONE,
         kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
+        suppressed: crate::plugin::repr::SuppressedTokensRepr::NONE,
     }
 }
 
@@ -7843,6 +7860,42 @@ pub fn shape_layer_kinds_host_rules_hold() -> bool {
             .kv_layout
             .layout(layered.layers)
             .is_some_and(|layout| KvLayoutRepr::of(Some(&layout)) == layered.kv_layout)
+}
+
+/// **The host's rules for a shape's suppressed words, asked with hostile blocks (check 67, ABI 85)**: every block the
+/// list holds must be refused by the shape's admission, the well-formed list admitted and read back. Answers whether every
+/// one held.
+pub fn shape_suppressed_tokens_host_rules_hold() -> bool {
+    use crate::plugin::repr::SuppressedTokensRepr;
+    let mut listed = conformance_shape();
+    let last = u32::try_from(listed.vocabulary - 1).unwrap_or(0);
+    let Some(words) = SuppressedTokensRepr::of(&[last, 1]) else {
+        return false;
+    };
+    listed.suppressed = words;
+    let refused = |change: fn(&mut crate::plugin::repr::ModelShapeRepr)| {
+        let mut hostile = listed;
+        change(&mut hostile);
+        hostile.admit().is_err()
+    };
+    let hostile = [
+        // More words than the block holds, and a reserved word set.
+        refused(|shape| shape.suppressed.count = 17),
+        refused(|shape| shape.suppressed.reserved = 1),
+        // A word set past the count.
+        refused(|shape| shape.suppressed.ids[2] = 3),
+        // Words out of ascending order, and one named twice.
+        refused(|shape| shape.suppressed.ids.swap(0, 1)),
+        refused(|shape| shape.suppressed.ids[1] = shape.suppressed.ids[0]),
+        // A word past the vocabulary.
+        refused(|shape| {
+            shape.suppressed.ids[1] = u32::try_from(shape.vocabulary).unwrap_or(u32::MAX)
+        }),
+    ];
+    hostile.iter().all(|held| *held)
+        && listed.admit().is_ok()
+        && listed.suppressed.ids() == [1, last]
+        && conformance_shape().admit().is_ok()
 }
 
 /// **Check 62's outcome**: the host's rules held, the sizing word asked for a hostile block answered nothing, and
@@ -9983,6 +10036,33 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::VerifyCallRowsFollowDeclaration,
         outcome: verify_rows_outcome,
+        not_applicable: None,
+    });
+    // **Check 67 (ABI 85)**: the host's rules for a shape's suppressed words, then a sizing word asked for a hostile
+    // block.
+    let suppressed_outcome = {
+        let mut hostile = conformance_shape();
+        hostile.suppressed = crate::plugin::repr::SuppressedTokensRepr {
+            count: 1,
+            reserved: 0,
+            ids: [0; crate::plugin::repr::SuppressedTokensRepr::MOST],
+        };
+        hostile.suppressed.ids[0] = u32::try_from(hostile.vocabulary).unwrap_or(u32::MAX);
+        let answer = adapter.kv_block_bytes(
+            device,
+            &hostile,
+            crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16,
+            crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16,
+        );
+        shape_layer_kinds_follow_their_rule(
+            shape_suppressed_tokens_host_rules_hold(),
+            answer.is_ok(),
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::ShapeSuppressedTokensAreAdmitted,
+        outcome: suppressed_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

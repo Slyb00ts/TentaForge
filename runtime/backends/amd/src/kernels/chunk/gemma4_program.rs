@@ -442,6 +442,7 @@ impl NativePrefillEngine {
             pass_mode: None,
             // (the Bielik plan's figures: a Gemma 4 program reads none of them)
             rms_epsilon_bits: 0,
+            suppressed: None,
             feed_forward: 0,
             query_heads: 0,
             heads: DenseHeads::WHOLE,

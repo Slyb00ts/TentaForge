@@ -635,6 +635,7 @@ pub mod test_support {
             vocabulary: 0,
             tensors: Vec::new(),
             lineage: crate::Lineage::default(),
+            suppressed: Vec::new(),
         });
         FrozenGgufConstruction {
             read: None,
@@ -877,6 +878,7 @@ mod tests {
                 base_models: Vec::new(),
                 names: Vec::new(),
             },
+            suppressed: Vec::new(),
         };
         FrozenPayloadSource {
             file: WeightFiles::File(file),

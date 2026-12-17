@@ -1021,6 +1021,7 @@ pub(crate) fn image_load(
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         },
         pinned_model_hash: repr(&source)?,
         pinned_processors_hash: repr(&source)?,

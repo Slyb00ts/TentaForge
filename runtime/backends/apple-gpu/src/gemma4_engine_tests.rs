@@ -1335,6 +1335,233 @@ fn a_drafted_gemma4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
     prompt_pass_cut_answers_the_uncut_bits(true);
 }
 
+/// **A drafted prompt taken on the pipelined road gives its drafter the context one pass at a time gives it**
+/// (2026-12-17): the follows go behind the passes, committed after each one and waited for only before the drafter's
+/// buffers are touched again (`DflashDrive::dflash_follow_behind`), and the drafter's proposals after the prompt, the
+/// context it holds (its length and its live keys and values, the prompt past the ring's 4,096 rows so the ring slides,
+/// then a short tail of decode steps whose follows the stash plans) and the prompt's last row are the bits of the same
+/// prompt stepped a pass a call.
+///
+/// **Mutation.** Forget a pipelined round's capture (`forget_contexts` for a prompt round), or let the next pass's
+/// capture overwrite a follow's rows before it reads them: the context or a proposal differs, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_drafted_gemma4_prompt_on_the_pipelined_road_follows_as_pass_by_pass() {
+    use crate::hybrid::DflashDrive as _;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let length = 9 * PASS + 77;
+    let tokens = prompt(95, length);
+    let tail = prompt(101, 4)[1..].to_vec();
+    let anchor = prompt(96, 2)[1];
+    let window = (length + 64).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    assert!(
+        length > crate::dspine::DFLASH_RING,
+        "the prompt slides the ring"
+    );
+    let road = |pipelined: bool| {
+        let (mut engine, weights) = load(device, image, 1, window);
+        let arena = arena(&weights);
+        engine
+            .attach_dflash_image(
+                device,
+                crate::hybrid::DflashImage::Bytes(&drafter_image),
+                &drafter_shape,
+            )
+            .expect("the drafter attached");
+        let last = if pipelined {
+            assert!(
+                engine.prompt_pipelines(0, tokens.len()),
+                "a drafted prompt would not take the pipelined road"
+            );
+            prompt_from(
+                &mut engine,
+                device,
+                &arena,
+                0,
+                0,
+                &tokens,
+                PASS,
+                Pick::Logits,
+            )
+            .expect("the prompt in one call")
+        } else {
+            let pieces: Vec<&[u32]> = tokens.chunks(PASS).collect();
+            let mut answers = None;
+            for (index, piece) in pieces.iter().enumerate() {
+                let pick = if index + 1 == pieces.len() {
+                    Pick::Logits
+                } else {
+                    Pick::Nothing
+                };
+                answers = Some(
+                    prompt_from(
+                        &mut engine,
+                        device,
+                        &arena,
+                        0,
+                        index * PASS,
+                        piece,
+                        PASS,
+                        pick,
+                    )
+                    .expect("a pass of the prompt"),
+                );
+            }
+            answers.expect("a pass")
+        };
+        let held = engine
+            .dflash_slot()
+            .as_ref()
+            .and_then(|state| state.held_at(0));
+        let prompt_context = engine.dflash_context_of(device, 0);
+        // a short tail of decode steps, their follows planned in the stash and run before the context is read
+        for &token in &tail {
+            engine
+                .step(device, &arena, 0, &[token], Pick::Logits)
+                .expect("a decode step");
+        }
+        let tail_context = engine.dflash_context_of(device, 0);
+        let proposals = engine
+            .dflash_draft(
+                device,
+                &arena,
+                &[crate::hybrid::DflashRequest { seat: 0, anchor }],
+                7,
+            )
+            .expect("the drafter's proposals");
+        (
+            bits(&last.rows),
+            held,
+            proposals,
+            prompt_context,
+            tail_context,
+        )
+    };
+    let (step_rows, step_held, step_proposals, step_prompt, step_tail) = road(false);
+    let (piped_rows, piped_held, piped_proposals, piped_prompt, piped_tail) = road(true);
+    assert!(
+        step_prompt.is_some() && step_tail.is_some(),
+        "the context is not held"
+    );
+    assert!(
+        piped_prompt == step_prompt,
+        "the keys and values after the prompt differ"
+    );
+    assert!(
+        piped_tail == step_tail,
+        "the keys and values after the decode tail differ"
+    );
+    assert_eq!(
+        step_held,
+        Some(length),
+        "pass by pass, the context stops short"
+    );
+    assert_eq!(piped_held, step_held, "the pipelined road's context");
+    assert!(piped_rows == step_rows, "the prompt's last row differs");
+    assert!(
+        !step_proposals[0].is_empty(),
+        "the drafter proposes nothing"
+    );
+    assert_eq!(
+        piped_proposals, step_proposals,
+        "the drafter's proposals differ"
+    );
+}
+
+/// **A seat let go by the idle rule and restarted in place from position zero is fed again** (the review of 9869e6691,
+/// its second High): its feed note starts over with its run from zero, so the restarted prompt's second pass captures,
+/// the context reaches the prompt's end and the drafter drafts for it.
+///
+/// **Mutation.** Keep the expired idle count over a run from zero (`dflash_note_pass`): the second pass captures
+/// nothing, the context is dropped, and the draft is refused.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_drafted_seat_let_go_and_restarted_in_place_is_fed_again() {
+    use crate::hybrid::DflashDrive as _;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let idle = tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize;
+    let length = PASS + 40;
+    let window =
+        (length + idle + 64).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, 1, window);
+    let arena = arena(&weights);
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter_image),
+            &drafter_shape,
+        )
+        .expect("the drafter attached");
+    let held = |engine: &DenseEngine| {
+        engine
+            .dflash_slot()
+            .as_ref()
+            .and_then(|state| state.held_at(0))
+    };
+    // the prompt pass by pass, then decode steps that ask no draft until the seat is let go
+    let prompt_pass_by_pass = |engine: &mut DenseEngine, tokens: &[u32]| {
+        let pieces: Vec<&[u32]> = tokens.chunks(PASS).collect();
+        for (index, piece) in pieces.iter().enumerate() {
+            let pick = if index + 1 == pieces.len() {
+                Pick::Logits
+            } else {
+                Pick::Nothing
+            };
+            prompt_from(engine, device, &arena, 0, index * PASS, piece, PASS, pick)
+                .expect("a pass of the prompt");
+        }
+    };
+    prompt_pass_by_pass(&mut engine, &prompt(97, length));
+    assert_eq!(held(&engine), Some(length), "the first prompt's context");
+    for token in prompt(98, idle + 1) {
+        engine
+            .step(device, &arena, 0, &[token], Pick::Logits)
+            .expect("a decode step");
+    }
+    assert_eq!(
+        held(&engine),
+        None,
+        "a seat held plain its idle passes is let go"
+    );
+    // the same seat restarted in place from position zero
+    let restart = prompt(99, length);
+    prompt_pass_by_pass(&mut engine, &restart);
+    assert_eq!(
+        held(&engine),
+        Some(length),
+        "the restarted prompt's context"
+    );
+    let proposals = engine
+        .dflash_draft(
+            device,
+            &arena,
+            &[crate::hybrid::DflashRequest {
+                seat: 0,
+                anchor: prompt(100, 2)[1],
+            }],
+            7,
+        )
+        .expect("the restarted seat drafts");
+    assert!(
+        !proposals[0].is_empty(),
+        "the restarted seat proposes nothing"
+    );
+}
+
 fn prompt_pass_cut_answers_the_uncut_bits(drafted: bool) {
     use crate::hybrid::DflashDrive as _;
     const CUT: usize = 0;
@@ -3026,13 +3253,28 @@ fn a_31b_4bit_release_long_prompt_by_family() {
 /// a prompt of three passes and a deciding one in one call, a device fault injected at the completion of each pass in
 /// turn (`fault_at_prompt_pass`; the first with the second on the device, the second with the third, the third with the
 /// deciding pass behind it). The call fails, the seat holds the passes before the fault and no position past them, and
-/// the prompt resumed from there answers the last row of the whole prompt run unhurt, bit for bit.
+/// the prompt resumed from there answers the last row of the whole prompt run unhurt, bit for bit. With a drafter
+/// attached (its follows behind the passes) its context holds no position past the seat's either, and the prompt resumed
+/// leaves it the unhurt run's keys and values, bit for bit.
 ///
-/// **Mutation.** Commit a pass's positions at its enqueue and keep them past a fault, or answer the deciding pass where a
-/// pass before it failed: the held positions or the call's answer are wrong, and this fails.
+/// **Mutation.** Commit a pass's positions at its enqueue and keep them past a fault, answer the deciding pass where a
+/// pass before it failed, or keep the drafter's context past the seat's (`dflash_hold_at_most`): the held positions,
+/// the call's answer or the drafter's context are wrong, and this fails.
 #[test]
 #[ignore = "opens the Metal device"]
 fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
+    failed_prompt_pass_leaves_its_seat(false);
+}
+
+/// [`a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it`] with a drafter attached.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_failed_drafted_prompt_pass_leaves_its_seat_and_drafter_at_the_passes_before_it() {
+    failed_prompt_pass_leaves_its_seat(true);
+}
+
+fn failed_prompt_pass_leaves_its_seat(drafted: bool) {
+    use crate::hybrid::DflashDrive as _;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
     let tokens = prompt(73, 3 * PASS + 37);
@@ -3041,12 +3283,35 @@ fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
         .next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
     let (mut engine, weights) = load(device, image, 1, window);
     let arena = arena(&weights);
+    if drafted {
+        let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+        let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+            image.vocabulary(),
+            crate::real_model_tests::SyntheticHead::Finite,
+            hidden,
+        );
+        engine
+            .attach_dflash_image(
+                device,
+                crate::hybrid::DflashImage::Bytes(&drafter_image),
+                &drafter_shape,
+            )
+            .expect("the drafter attached");
+    }
+    let drafter_held = |engine: &DenseEngine| {
+        engine
+            .dflash_slot()
+            .as_ref()
+            .and_then(|state| state.held_at(0))
+    };
     let want = bits(
         &engine
             .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits)
             .expect("the prompt")
             .rows,
     );
+    let want_context = engine.dflash_context_of(device, 0);
+    assert_eq!(drafted, want_context.is_some(), "the drafter's context");
     for fault in 0..3 {
         engine.fault_at_prompt_pass = Some(fault);
         let refused = engine.step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits);
@@ -3059,6 +3324,10 @@ fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
             engine.seats().held(0),
             fault * PASS,
             "a fault at pass {fault}: the seat holds positions no completed pass wrote"
+        );
+        assert!(
+            drafter_held(&engine).is_none_or(|held| held <= fault * PASS),
+            "a fault at pass {fault}: the drafter's context reaches past the seat's"
         );
         let resumed = engine
             .step_from(
@@ -3075,6 +3344,12 @@ fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
             bits(&resumed.rows) == want,
             "a fault at pass {fault}: the resumed prompt's last row differs from the prompt run unhurt"
         );
+        if drafted {
+            assert!(
+                engine.dflash_context_of(device, 0) == want_context,
+                "a fault at pass {fault}: the drafter's keys and values differ from the prompt run unhurt"
+            );
+        }
         println!(
             "a fault at prompt pass {fault}: refused, the seat held {} positions, the resumed prompt bit for bit",
             fault * PASS

@@ -1192,6 +1192,9 @@ pub struct DenseEngine {
     /// it too.
     ledger: Option<Arc<tenta_cache::device_ledger::Account>>,
     card: Arc<Card>,
+    /// **The tokens no pick of the model's rows answers** (ABI 85): masked out of the head's rows right after the head
+    /// (the Llama program's and Gemma 4's, [`Self::set_suppressed`]); `None` for a model that names none.
+    pub(crate) suppressed: Option<crate::suppressed::SuppressedMask>,
     limits: EngineLimits,
     program: DenseProgram,
     /// **The key and value pools, one pair a key/value row** (Gemma 4's: a lane's slot, `KvRows::lanes`), in
@@ -1369,6 +1372,16 @@ impl DenseRank {
 }
 
 impl DenseEngine {
+    /// **Masks the model's suppressed tokens out of every row the head answers** (ABI 85), over the whole vocabulary
+    /// (every rank of a dense tensor group computes the whole head).
+    ///
+    /// # Errors
+    /// The mask kernel's load or its list's upload.
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32], vocabulary: u32) -> R<()> {
+        self.suppressed =
+            crate::suppressed::SuppressedMask::load(&self.card, ids, (0, vocabulary))?;
+        Ok(())
+    }
     /// Loads the llama model of `file` onto `card` with `limits`: [`Self::from_source`] over the file's shape and
     /// its tensors.
     ///
@@ -1931,6 +1944,7 @@ impl DenseEngine {
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
         let lanes = program.lanes();
         Ok(Self {
+            suppressed: None,
             transfer: crate::engine::transfer::TransferJobs::new(card, true)
                 .map_err(|e| EngineError(format!("the card's transfer side: {e}")))?,
             kv: KvStreamSide::default(),
@@ -4397,7 +4411,12 @@ impl DenseEngine {
             }
             m
         };
-        product(&llama.head, &io.logits, head_m)
+        product(&llama.head, &io.logits, head_m)?;
+        // the model's suppressed tokens out of every row the head answered, before any pick reads one (ABI 85)
+        if let Some(mask) = self.suppressed.as_ref() {
+            mask.apply(&io.logits, head_m, stream)?;
+        }
+        Ok(())
     }
 }
 

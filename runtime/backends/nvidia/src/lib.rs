@@ -111,6 +111,10 @@ mod weight_fill;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod sampled_picker;
 
+// a model's suppressed tokens on the card (ABI 85)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod suppressed;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod plugin;
 

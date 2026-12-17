@@ -473,6 +473,7 @@ struct DflashKernels {
     q8: Function,
     /// The product for up to [`SMALL_PRODUCT_ROWS`] rows (a draft pass): the contraction split over the block's warps.
     q8_small: Function,
+    q8_small_paired: Function,
     conv: Function,
     append: Function,
     append_many: Function,
@@ -763,7 +764,11 @@ impl DraftState {
         let (view, n, k) = self.matrix(kind, index)?;
         let (kernel, c) = if small {
             (
-                &self.kernels.q8_small,
+                if dk::q8_small_paired(n) {
+                    &self.kernels.q8_small_paired
+                } else {
+                    &self.kernels.q8_small
+                },
                 dk::q8_small_launch_config(k, n, rows).ok_or("q8 launch")?,
             )
         } else {
@@ -1138,7 +1143,12 @@ impl Engine {
             q8: super::load_kernel(&self.card, super::e(dk::q8_step_gemm(t))?, &mut modules)?,
             q8_small: super::load_kernel(
                 &self.card,
-                super::e(dk::q8_step_gemm_small(t))?,
+                super::e(dk::q8_step_gemm_small(t, false))?,
+                &mut modules,
+            )?,
+            q8_small_paired: super::load_kernel(
+                &self.card,
+                super::e(dk::q8_step_gemm_small(t, true))?,
                 &mut modules,
             )?,
             conv: super::load_kernel(&self.card, super::e(dk::dflash_conv_f32(t))?, &mut modules)?,

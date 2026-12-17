@@ -83,7 +83,7 @@ use tenta_quant::Q6_K_BLOCK_BYTES;
 pub(crate) const GEMMA4_STAGED_PASS_REFUSED: &str = "a Gemma 4 pass over a seat staged from the key/value disk tier \
      is not run yet: the program reads no stage window";
 
-/// The most rows a launch of the per-layer projection's matrix-vector product or of the head carries.
+/// The most rows a launch of the per-layer projection's matrix-vector product carries (the head's: `gemma4_head::HEAD_MOST_TOKENS`).
 const ROWS_A_LAUNCH: u32 = 8;
 /// **The rows a window of the head starts at a multiple of** ([`Gemma4Part::head_rows`]): the `Q6_K` table's interleave
 /// groups (`gemma4_head`'s 32 rows), a whole number of the `Q8_0` copy's 16-row tiles and of every product's row tiles.
@@ -236,7 +236,8 @@ struct Gemma4Kernels {
     bf16_activations: bool,
     /// **The pool holds E4M3 codes** (ADR-0050 amendment of 2026-12-15, AMD's layout of 2026-12-07): a byte an element,
     /// a key the code of `16 k`, a value its own code; the owning head preparation writes them and the windowed
-    /// attention widens them to the half kernels' numbers (sm_121a's builds alone).
+    /// attention widens them to the half kernels' numbers (sm_121a in one conversion, sm_86 and sm_89 by the portable
+    /// placement, the same halves).
     codes: bool,
     quantize: Function,
     /// The block-scaled W4A4 products of an MXFP4 program, one for each [`BlockScaledKernel`].
@@ -1373,8 +1374,8 @@ impl Gemma4Part {
                         table,
                         gemma4_head::interleaved_bytes(from as usize, hidden as usize),
                     )?;
-                    for at in (0..m).step_by(ROWS_A_LAUNCH as usize) {
-                        let count = (m - at).min(ROWS_A_LAUNCH);
+                    for at in (0..m).step_by(gemma4_head::HEAD_MOST_TOKENS as usize) {
+                        let count = (m - at).min(gemma4_head::HEAD_MOST_TOKENS);
                         let (codes, scales, sums, logits) = (
                             rows_view(&b.head_codes, hidden, at, count)?,
                             rows_view(&b.head_scales, hidden / 256 * 4, at, count)?,
@@ -2876,11 +2877,6 @@ impl DenseEngine {
         copy: u64,
         (bf16_activations, codes): (bool, bool),
     ) -> R<EngineCut<Self>> {
-        if codes && place.is_some() {
-            return Err(EngineError(
-                "a Gemma 4 rank's pools hold half precision: the E4M3 pool is one card's".into(),
-            ));
-        }
         if place.as_ref().is_some_and(|place| {
             one_budget || scratch_floor.is_some() || place.whole_attention.is_some()
         }) {
@@ -3784,6 +3780,10 @@ impl DenseEngine {
             stream,
             |_, _| Ok(()),
         )?;
+        // the model's suppressed tokens out of every row the head answered, before any pick reads one (ABI 85)
+        if let Some(mask) = self.suppressed.as_ref() {
+            mask.apply(&io.logits, rows.m, stream)?;
+        }
         Ok(())
     }
 
@@ -5043,15 +5043,17 @@ impl Gemma4Kernels {
         }
         let sliced_width =
             |width: u32| (width == sliding_width && kinds[0]) || (width == full_width && kinds[1]);
-        if sliced && (codes || bf16_activations) {
+        if sliced && bf16_activations {
             return Err(EngineError(
-                "a rank cut in sequence slices writes a half pool from f32 rows".into(),
+                "a rank cut in sequence slices writes its pool from f32 rows".into(),
             ));
         }
         let mut head_prep = BTreeMap::new();
         for head in [sliding_width, full_width] {
             for owning in [false, true] {
-                let kernel = e(if sliced_width(head) && owning {
+                let kernel = e(if sliced_width(head) && owning && codes {
+                    gemma4_kernels::gemma4_head_prep_sliced_fp8(t, head)
+                } else if sliced_width(head) && owning {
                     gemma4_kernels::gemma4_head_prep_sliced_f32(t, head)
                 } else if codes && owning {
                     gemma4_kernels::gemma4_head_prep_fp8(t, head, bf16_activations)
@@ -5128,18 +5130,27 @@ impl Gemma4Kernels {
             let (q_heads, kv_heads) = layers_heads(layers, width);
             let plan = flash_decode_plan(t, width, q_heads, kv_heads, limits)
                 .ok_or_else(|| unserved_attention(width, q_heads, kv_heads))?;
-            if codes
-                && (!windowed
-                    || plan.accumulate
-                        != crate::emitter::kernels::paged_flash::AttentionAccumulate::F32)
-            {
+            if codes && !windowed {
                 return Err(EngineError(format!(
-                    "Gemma 4's E4M3 pool is read by the windowed builds under f32 accumulators, not heads of {width} \
-                     under {:?}",
-                    plan.accumulate
+                    "Gemma 4's E4M3 pool is read by the windowed builds, not heads of {width}"
                 )));
             }
-            let (decode, combine, tiles) = if windowed && sliced {
+            let (decode, combine, tiles) = if windowed && sliced && codes {
+                // a sliced rank's forms over its pool of codes
+                (
+                    paged_flash_decode::paged_flash_decode_split_windowed_sliced_fp8(
+                        t,
+                        width,
+                        plan.accumulate,
+                    ),
+                    paged_flash_split::paged_flash_combine_records_f32(t, width, plan.accumulate),
+                    paged_flash_split::paged_flash_prompt_split_windowed_sliced_fp8(
+                        t,
+                        width,
+                        plan.accumulate,
+                    ),
+                )
+            } else if windowed && sliced {
                 // a sliced rank's forms: every length counted in its own rows, each (row, head)'s splits left as a
                 // record of its slice
                 (
@@ -5157,9 +5168,17 @@ impl Gemma4Kernels {
                 )
             } else if codes {
                 (
-                    paged_flash_decode::paged_flash_decode_split_windowed_fp8(t, width),
+                    paged_flash_decode::paged_flash_decode_split_windowed_fp8(
+                        t,
+                        width,
+                        plan.accumulate,
+                    ),
                     paged_flash_split::paged_flash_combine_windowed_f32(t, width, plan.accumulate),
-                    paged_flash_split::paged_flash_prompt_split_windowed_fp8(t, width),
+                    paged_flash_split::paged_flash_prompt_split_windowed_fp8(
+                        t,
+                        width,
+                        plan.accumulate,
+                    ),
                 )
             } else if windowed {
                 (
@@ -5214,7 +5233,11 @@ impl Gemma4Kernels {
                     Some(load_kernel(
                         card,
                         e(if codes {
-                            paged_flash_decode::paged_flash_decode_split_stacked_fp8(t, width)
+                            paged_flash_decode::paged_flash_decode_split_stacked_fp8(
+                                t,
+                                width,
+                                plan.accumulate,
+                            )
                         } else {
                             paged_flash_decode::paged_flash_decode_split_stacked_f16(
                                 t,
@@ -6764,8 +6787,8 @@ mod tests {
 
     /// **Every Gemma 4 program that reads or writes the pool places a block in 64 bits** ([`GEMMA4_BLOCK_OFFSET`]): the
     /// windowed decode and prompt tile builds at the sliding and full heads' widths (256 and 512), at both accumulations
-    /// on every target, the owning head preparation at both widths, and the E4M3 pool's readers and writer (sm_121a's
-    /// alone, refused elsewhere) take each table entry's bytes as a `mul.wide` and never put an entry
+    /// on every target, the owning head preparation at both widths, and the E4M3 pool's readers and writer (on every
+    /// target) take each table entry's bytes as a `mul.wide` and never put an entry
     /// through a 32-bit product, so a pool of the table's every block is reached whatever its pitch.
     ///
     /// **Mutation caught:** an entry multiplied in 32 bits before its widening (the write's `shl.b32` of the block, the
@@ -6792,22 +6815,27 @@ mod tests {
             }
             for head in [256, 512] {
                 kernels.push(gemma4_kernels::gemma4_head_prep_f32(target, head, true));
-                // the E4M3 pool's programs: sm_121a's alone, refused by name elsewhere
-                let codes = [
-                    paged_flash_decode::paged_flash_decode_split_windowed_fp8(target, head),
-                    paged_flash_decode::paged_flash_decode_split_stacked_fp8(target, head),
-                    paged_flash_split::paged_flash_prompt_split_windowed_fp8(target, head),
+                // the E4M3 pool's programs, on every target
+                for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                    kernels.extend([
+                        paged_flash_decode::paged_flash_decode_split_windowed_fp8(
+                            target, head, accumulate,
+                        ),
+                        paged_flash_split::paged_flash_prompt_split_windowed_fp8(
+                            target, head, accumulate,
+                        ),
+                    ]);
+                }
+                kernels.extend([
+                    // a stack of rows is built under `f32` accumulators alone, as over a half pool
+                    paged_flash_decode::paged_flash_decode_split_stacked_fp8(
+                        target,
+                        head,
+                        AttentionAccumulate::F32,
+                    ),
                     gemma4_kernels::gemma4_head_prep_fp8(target, head, false),
                     gemma4_kernels::gemma4_head_prep_fp8(target, head, true),
-                ];
-                if target == Target::Sm121a {
-                    kernels.extend(codes);
-                } else {
-                    assert!(
-                        codes.iter().all(Result::is_err),
-                        "an E4M3 pool's program builds off sm_121a"
-                    );
-                }
+                ]);
             }
         }
         for kernel in kernels {

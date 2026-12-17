@@ -92,7 +92,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         order.swap(i, j);
     }
     let rows_total = max_blocks * kv_heads * bp;
-    let scales = [0.7f32, 1.3f32];
+    // powers of two: each scale is its own power of two and its fold is one (decision A of 2026-12-17)
+    let scales = [0.5f32, 2.0f32];
     let mut pools_e4m3 = [Vec::new(), Vec::new()];
     let mut pools_f16 = [Vec::new(), Vec::new()];
     for which in 0..2 {

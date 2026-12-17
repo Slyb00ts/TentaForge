@@ -2443,6 +2443,7 @@ mod tests {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         };
         let weights = 16_810_714_336;
         let roomy = super::SystemMemory::for_a_test(Some(55 * gib));
@@ -2557,6 +2558,7 @@ mod tests {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         };
         let weights = 4_499_484_672;
         let roomy = super::SystemMemory::for_a_test(Some(55 * gib));

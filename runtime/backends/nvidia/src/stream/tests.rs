@@ -454,6 +454,7 @@ fn the_cut_reads_neither_the_word_table_nor_the_drafter() {
     assert!(!read_by_the_cut("blk.40.nextn.eh_proj.weight"));
     assert!(read_by_the_cut("blk.3.attn_q.weight"));
     assert!(read_by_the_cut("output.weight"));
+    assert!(!read_by_the_cut("blk.3.attn_k.cache_scale"));
 }
 
 /// **A wide pass is no wider than the shape's group kernel orders**: Qwen4-35B-A3B's 256 experts at top-k 8 join 2,048

@@ -1157,6 +1157,7 @@ pub fn canonical_fixture_snapshot() -> ModelSnapshotRepr {
             moe: crate::plugin::repr::MoeShapeRepr::NONE,
             stream: crate::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: crate::plugin::repr::SuppressedTokensRepr::NONE,
         },
         pinned_model_hash: fixture_hash(b"model", b"model-hash"),
         pinned_processors_hash: fixture_hash(b"processors", b"processors-hash"),

@@ -477,14 +477,14 @@ pub(crate) fn speech_extra_bytes(shape: &ModelShapeRepr, limits: &EngineLimits) 
 
 /// **Why a road Gemma 4's program does not take on this backend is refused** (ADR-0016 amendment of 2026-12-02,
 /// slice 6): a group placed without its manifest (its ranks are the residency rule's layered cut of it), an E4M3
-/// key/value cache (half precision alone), and the key/value disk tier below the card (role 21: the coordinator's ruling
+/// key/value cache on a card of no target the backend builds (or keys and values in two encodings), and the key/value disk tier below the card (role 21: the coordinator's ruling
 /// of 2026-12-03, until the program runs a staged pass). The host store (role 19) is taken on one whole card under the
 /// one byte budget since 2026-12-08: a seat past the card spills its full lanes' blocks into it and the attention reads
 /// them where they lie (ADR-0069 amendment of 2026-12-08).
 pub(crate) const GEMMA4_GROUP_BY_MANIFEST: &str = "a Gemma 4 text model's tensor group (profile kind 16) is placed by \
      the residency rule's layered cut of its manifest: the hybrid engine's group placement does not price it";
-pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds E4M3 keys and values on one sm_121a card alone: \
-     another architecture and a tensor group hold half precision";
+pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds its keys and values in one encoding, half precision or \
+     E4M3, and E4M3 on a card of a target the backend builds (sm_86, sm_89, sm_121a)";
 pub(crate) const GEMMA4_NO_DISK_TIER: &str = "a Gemma 4 pool takes no key/value disk tier below the NVIDIA card \
      (role 21): its program runs no pass staged from the disk";
 pub(crate) const GEMMA4_NO_PROJECTION_BUILD: &str = "a Gemma 4 text model (profile kind 16) runs on an NVIDIA card whose \
@@ -528,7 +528,7 @@ pub(crate) fn gemma4_card_refusal(compute_capability: (u32, u32)) -> Option<&'st
 
 /// **The entry of a precision plan Gemma 4's program does not take**, by its sentence: a key/value disk store (role 21),
 /// [`GEMMA4_NO_DISK_TIER`], or a required E4M3 key/value cache where the card does not build its pool of codes
-/// (`codes_built`: one sm_121a card, [`gemma4_codes_built`]), [`GEMMA4_HALF_POOL`]; `None` for a plan it runs (a host
+/// (`codes_built`: a card of a known target, [`gemma4_codes_built`]), [`GEMMA4_HALF_POOL`]; `None` for a plan it runs (a host
 /// store, role 19, and a preferred E4M3 cache, which [`gemma4_cache_falls_back`] answers half precision there, among
 /// them).
 pub(crate) fn gemma4_plan_refusal(
@@ -575,10 +575,11 @@ pub(crate) fn gemma4_cache_falls_back(
 }
 
 /// **Whether a card of `compute_capability` builds Gemma 4's pool of E4M3 codes** (ADR-0050 amendment of 2026-12-15):
-/// sm_121a's alone, whose readers widen a pair of codes in one instruction.
+/// every target the backend builds: sm_121a's readers widen a pair of codes in one conversion, sm_86's and sm_89's place
+/// them by integer operations into the same halves.
 pub(crate) fn gemma4_codes_built(compute_capability: Option<(u32, u32)>) -> bool {
-    compute_capability.and_then(|capability| crate::engine::target_of_capability(capability).ok())
-        == Some(crate::kernel::Target::Sm121a)
+    compute_capability
+        .is_some_and(|capability| crate::engine::target_of_capability(capability).is_ok())
 }
 
 /// **The engine shape of a closed Gemma 4 text shape, priced by its rows** (ADR-0016 amendment of 2026-12-02): the
@@ -719,7 +720,7 @@ pub(crate) fn kv_block_bytes(
             || value_encoding != KvBlockBytesRepr::ENCODING_FP16)
     {
         return Err(NvidiaRefusal::PlacementUnanswered(
-            "the engine's cache holds f16 keys beside f16 values, or E4M3 beside E4M3 for a dense model, and no other pair",
+            "the engine's cache holds f16 keys beside f16 values, or E4M3 beside E4M3, and no other pair",
         ));
     }
     // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
@@ -811,7 +812,7 @@ pub(crate) fn kv_block_bytes(
     .ok_or(NvidiaRefusal::PlacementUnanswered(
         "a block past 64 bits or of no bytes",
     ))?;
-    let key_bytes_per_block = per_block.saturating_add(index_lane_bytes(shape, e4m3)?);
+    let key_bytes_per_block = per_block.saturating_add(index_lane_bytes(shape)?);
     Ok(KvBlockBytesRepr {
         struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
         key_encoding,
@@ -838,17 +839,12 @@ pub(crate) fn kv_block_bytes(
 }
 
 /// **A `qwen4-exp` block's indexer lane, a layer** (`stream::StreamEngineShape::index_lane_bytes`: the pooled `f16` key of
-/// each of the block's indexer blocks), priced as part of the block's key half; zero for every other shape. The stream
-/// engine's cache is `f16`: E4M3 is refused there.
-fn index_lane_bytes(shape: &ModelShapeRepr, e4m3: bool) -> NvidiaResult<u64> {
+/// each of the block's indexer blocks), priced as part of the block's key half; zero for every other shape. The lane is
+/// `f16` over a pool of codes too (`stream::StreamEngineShape::kv_e4m3`): only the keys and values are codes.
+fn index_lane_bytes(shape: &ModelShapeRepr) -> NvidiaResult<u64> {
     let stream = &shape.stream;
     if stream.stream_present == 0 {
         return Ok(0);
-    }
-    if e4m3 {
-        return Err(NvidiaRefusal::PlacementUnanswered(
-            "the qwen4-exp stream engine's cache holds f16 keys and values",
-        ));
     }
     if stream.index_block == 0
         || !u64::from(CUDA_POOL_BLOCK_POSITIONS).is_multiple_of(stream.index_block)
@@ -1371,7 +1367,7 @@ pub(crate) fn planned_streamed_cut(
     )
     .ok()?;
     let block_bytes = crate::engine::pool_block_bytes_of(&engine, kv_e4m3);
-    let lane_bytes = index_lane_bytes(shape, kv_e4m3).ok()?;
+    let lane_bytes = index_lane_bytes(shape).ok()?;
     let (store_bytes, stage_slots) = tier_bytes.map_or((granted, 0), |tier_bytes| {
         store_cut_beside_stage_sets(
             granted,
@@ -2367,6 +2363,7 @@ pub(crate) fn shape_repr_of(engine: &EngineShape) -> ModelShapeRepr {
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+        suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
     }
 }
 
@@ -2501,6 +2498,7 @@ mod tests {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         }
     }
 
@@ -3089,6 +3087,7 @@ mod tests {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         }
     }
 
@@ -3168,6 +3167,7 @@ mod tests {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         }
     }
 
@@ -4397,7 +4397,8 @@ mod tests {
         assert!(honoured(true));
         assert!(!honoured(false));
         assert!(gemma4_codes_built(Some((12, 1))));
-        assert!(!gemma4_codes_built(Some((8, 6))) && !gemma4_codes_built(Some((8, 9))));
+        assert!(gemma4_codes_built(Some((8, 6))) && gemma4_codes_built(Some((8, 9))));
+        assert!(!gemma4_codes_built(Some((7, 5))));
         assert!(!gemma4_codes_built(None));
         assert_eq!(gemma4_card_refusal((8, 6)), None);
         assert_eq!(gemma4_card_refusal((8, 9)), None);

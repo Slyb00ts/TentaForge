@@ -1948,7 +1948,18 @@ fn pair_of(
     image: &Image,
     cards: &[Arc<Card>],
     wire: ExchangeWire,
+    shape: (usize, usize, usize),
+) -> TensorGroup<DenseEngine> {
+    pair_of_cache(image, cards, wire, shape, false)
+}
+
+/// [`pair_of`], every rank's pools holding E4M3 codes where `codes` (the plan's `--kv-cache fp8`).
+fn pair_of_cache(
+    image: &Image,
+    cards: &[Arc<Card>],
+    wire: ExchangeWire,
     (seats, blocks, rows): (usize, usize, usize),
+    codes: bool,
 ) -> TensorGroup<DenseEngine> {
     let model_lanes = image.lanes();
     let mut group = TensorGroup::<DenseEngine>::from_gemma4_image(
@@ -1965,6 +1976,7 @@ fn pair_of(
             attention_accumulate: None,
         },
         Some(wire),
+        codes,
     )
     .expect("the pair");
     let lanes = group.kv_lanes().map_or(1, |of| of.lanes().len());
@@ -2014,7 +2026,8 @@ fn pair_run(
 /// **A pair's rows do not depend on their batch or on where a prompt's passes are cut** (ignored: two cards and the
 /// 31B file): under the BF16 and the `f32` wire, each of [`PAIR_SEATS`] seats' decode sequence (a
 /// prompt of 3 to 10 tokens, then six forced tokens) stepped alone on seat 0, then every batch of [`PAIR_BATCHES`] (2 to
-/// 32 rows, a seat a row) stepped together: every seat's every row the bits it answered alone. A prompt of
+/// 32 rows, a seat a row) stepped together, and under the BF16 wire over a pool of E4M3 codes too (the plan's
+/// `--kv-cache fp8`, every rank's pools codes): every seat's every row the bits it answered alone. A prompt of
 /// [`PAIR_PROMPT`] tokens whole, in chunks of 16 and in chunks of 48 (each chunk before the last reading no row): the
 /// same last row and the same two decode steps after it; two seats' prompts of 40 in one pass: each seat's last row
 /// its bits alone.
@@ -2024,9 +2037,18 @@ fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
     let cards = pair_cards();
     for model in present(&PAIR_MODELS) {
         let image = Image::of(model);
-        for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
-            let label = format!("{} pair {}", tag(model), wire.name());
-            let mut group = pair_of(&image, &cards, wire, PAIR_SHAPE);
+        for (wire, codes) in [
+            (ExchangeWire::Bf16, false),
+            (ExchangeWire::F32, false),
+            (ExchangeWire::Bf16, true),
+        ] {
+            let label = format!(
+                "{} pair {}{}",
+                tag(model),
+                wire.name(),
+                if codes { " e4m3" } else { "" }
+            );
+            let mut group = pair_of_cache(&image, &cards, wire, PAIR_SHAPE, codes);
             let sequences: Vec<Vec<u32>> = (0..PAIR_SEATS as u32)
                 .map(|seat| prompt(100 + seat, 3 + seat as usize % 8 + 6))
                 .collect();

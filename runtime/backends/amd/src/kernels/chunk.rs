@@ -2612,6 +2612,9 @@ pub struct NativePrefillEngine {
     /// Bound as bits at construction, because that is the form every kernel argument takes it in and
     /// converting once is one conversion to check rather than five.
     rms_epsilon_bits: u32,
+    /// **The words no pick answers** (ABI 85): masked out of the head's rows right behind its product, `None` for a
+    /// model that suppresses nothing (Gemma 4's program holds its own).
+    suppressed: Option<super::suppressed::SuppressedWords>,
     /// **The feed-forward width this engine's buffers are cut for, read from the model file.**
     ///
     /// It was `FEED_FORWARD = 14_336` — the 11B's width — used to size the activation buffer and the
@@ -4144,6 +4147,7 @@ impl NativePrefillEngine {
             pipeline: None,
             pass_mode: None,
             rms_epsilon_bits,
+            suppressed: None,
             feed_forward,
             query_heads,
             heads,
@@ -4722,6 +4726,17 @@ impl NativePrefillEngine {
     /// points deliberately run whatever plans a caller carries. Those are for the differential
     /// examples, which own no model; a caller that hands a resident engine somebody else's plans
     /// gets what it asked for, and this refusal was never the thing standing in its way.
+    /// **The words no pick of this model answers** (ABI 85): their list on this engine's card, read by Bielik's head
+    /// or handed to Gemma 4's program (made resident before).
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) -> io::Result<()> {
+        let words = super::suppressed::SuppressedWords::allocate(self.runner.context(), ids)?;
+        match self.gemma4_program_mut() {
+            Some(program) => program.set_suppressed(words),
+            None => self.suppressed = words,
+        }
+        Ok(())
+    }
+
     pub fn make_resident(&mut self, resident: ResidentLayout) -> io::Result<()> {
         if self.program.bielik()?.resident.is_some() {
             return Err(io::Error::other(
@@ -5489,6 +5504,12 @@ impl NativePrefillEngine {
         let d = self.gemm_stage(head, logits, half, HEAD_TOKENS)?;
         plan.push(d);
         let row = ((position - first) * head.rows * 4) as u64;
+        // the suppressed words out of the one row read (ABI 85)
+        plan.extend(
+            self.suppressed
+                .as_ref()
+                .map(|words| words.mask(logits + row, 1, head.rows)),
+        );
         if !head.rows.is_multiple_of(32) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7897,6 +7918,12 @@ impl NativePrefillEngine {
             real,
         )?;
         plan.push(d);
+        // the suppressed words out of every row (ABI 85)
+        plan.extend(
+            self.suppressed
+                .as_ref()
+                .map(|words| words.mask(logits, count, head.rows)),
+        );
         if let Some(page) = chained {
             plan.extend(self.chained_scans(page, logits, head.rows, real)?);
             return Ok(plan);

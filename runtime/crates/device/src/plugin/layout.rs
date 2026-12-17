@@ -367,8 +367,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("ModelLoadHandle", 16, 8),
     pinned("ModelHandle", 16, 8),
     pinned("WorkspaceHandle", 16, 8),
-    pinned("ModelShapeRepr", 448, 8),
-    pinned("ModelSnapshotRepr", 1080, 8),
+    pinned("ModelShapeRepr", 520, 8),
+    pinned("ModelSnapshotRepr", 1152, 8),
     pinned("WorkspacePolicyRepr", 72, 8),
     pinned("ModelLoadWorkspacePairRepr", 40, 8),
     pinned("WorkspaceCapacityRepr", 40, 8),
@@ -574,6 +574,7 @@ mod tests {
             moe: crate::plugin::repr::MoeShapeRepr::NONE,
             stream: crate::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: crate::plugin::repr::SuppressedTokensRepr::NONE,
         }
     }
 
@@ -617,8 +618,8 @@ mod tests {
 
     #[test]
     fn abi9_representations_have_independent_c_layouts() {
-        // ABI 75 appends the key/value layout block: 336 -> 448 bytes.
-        assert_eq!(std::mem::size_of::<ModelShapeRepr>(), 448);
+        // ABI 75 appends the key/value layout block: 336 -> 448 bytes; ABI 85 the suppressed tokens: 448 -> 520.
+        assert_eq!(std::mem::size_of::<ModelShapeRepr>(), 520);
         assert_eq!(std::mem::align_of::<ModelShapeRepr>(), 8);
         assert_eq!(std::mem::offset_of!(ModelShapeRepr, struct_size), 0);
         assert_eq!(std::mem::offset_of!(ModelShapeRepr, layers), 8);
@@ -656,7 +657,7 @@ mod tests {
             136
         );
 
-        assert_eq!(std::mem::size_of::<ModelSnapshotRepr>(), 1080);
+        assert_eq!(std::mem::size_of::<ModelSnapshotRepr>(), 1152);
         assert_eq!(std::mem::align_of::<ModelSnapshotRepr>(), 8);
         assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, struct_size), 0);
         assert_eq!(
@@ -672,17 +673,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, shape), 344);
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_model_hash),
-            792
-        );
-        assert_eq!(
-            std::mem::offset_of!(ModelSnapshotRepr, pinned_processors_hash),
             864
         );
         assert_eq!(
-            std::mem::offset_of!(ModelSnapshotRepr, pinned_configuration_hash),
+            std::mem::offset_of!(ModelSnapshotRepr, pinned_processors_hash),
             936
         );
-        assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, snapshot_hash), 1008);
+        assert_eq!(
+            std::mem::offset_of!(ModelSnapshotRepr, pinned_configuration_hash),
+            1008
+        );
+        assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, snapshot_hash), 1080);
 
         assert_eq!(std::mem::size_of::<WorkspacePolicyRepr>(), 72);
         assert_eq!(std::mem::align_of::<WorkspacePolicyRepr>(), 8);
@@ -2624,6 +2625,39 @@ mod tests {
         shape.rotary_dim = 512;
         shape.kv_layout = crate::plugin::repr::KvLayoutRepr::of(Some(&layout));
         shape
+    }
+
+    /// **The suppressed tokens block is pinned and admitted by its rules** (ABI 85, ADR-0013 amendment of 2026-12-17):
+    /// two words and sixteen ids after the key/value layout block; all zero when the model names none; at most sixteen
+    /// ids, ascending, distinct, below the vocabulary, every word past the count zero. `of` sorts and deduplicates.
+    #[test]
+    fn the_suppressed_tokens_block_is_pinned_and_admitted_by_its_rules() {
+        use crate::plugin::repr::SuppressedTokensRepr;
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<SuppressedTokensRepr>(), 72);
+        assert_eq!(offset_of!(ModelShapeRepr, suppressed), 448);
+        assert_eq!(offset_of!(SuppressedTokensRepr, count), 0);
+        assert_eq!(offset_of!(SuppressedTokensRepr, reserved), 4);
+        assert_eq!(offset_of!(SuppressedTokensRepr, ids), 8);
+        let block = SuppressedTokensRepr::of(&[40, 7, 40]).expect("two ids");
+        assert_eq!(block.ids(), &[7, 40]);
+        assert!(SuppressedTokensRepr::of(&(0..17).collect::<Vec<_>>()).is_none());
+        let mut shape = dense_shape();
+        assert!(shape.admit().is_ok());
+        shape.suppressed = block;
+        assert!(shape.admit().is_ok());
+        for change in [
+            (|block: &mut SuppressedTokensRepr| block.count = 17) as fn(&mut SuppressedTokensRepr),
+            |block| block.reserved = 1,
+            |block| block.ids[5] = 9,
+            |block| block.ids.swap(0, 1),
+            |block| block.ids[1] = 7,
+            |block| block.ids[1] = 1 << 20,
+        ] {
+            let mut hostile = shape;
+            change(&mut hostile.suppressed);
+            assert!(hostile.admit().is_err(), "{:?}", hostile.suppressed);
+        }
     }
 
     /// **The key/value layout block is pinned and admitted by its rules** (ABI 75, ADR-0013 amendment of 2026-12-06):

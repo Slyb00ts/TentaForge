@@ -2322,6 +2322,9 @@ pub struct Engine {
     /// The card's transfer jobs (group 44), first so they drop (their stream waited) before any pool they name.
     transfer: transfer::TransferJobs,
     card: Arc<Card>,
+    /// **The tokens no pick of the model's rows answers** (ABI 85): masked out of the head's rows right after the head,
+    /// over this card's columns of the vocabulary ([`Self::set_suppressed`]); `None` for a model that names none.
+    suppressed: Option<crate::suppressed::SuppressedMask>,
     shape: EngineShape,
     limits: EngineLimits,
     kernels: Kernels,
@@ -4204,6 +4207,7 @@ impl Engine {
             has_q8: layers.iter().any(Layer::has_q8),
             has_fp8: layers.iter().any(Layer::has_fp8),
             skip_head: false,
+            suppressed: None,
             has_kq: layers.iter().any(Layer::has_kq) || matches!(head, Table::Q6K(_)),
             has_fp4: layers.iter().any(Layer::has_fp4),
             layers,
@@ -7287,6 +7291,17 @@ impl Engine {
     /// a launch takes depends on more than `m` and `per_seat` (the exchange's epoch lives on the card), so a
     /// recorded graph of them serves every step of that shape.
     #[allow(clippy::too_many_lines)]
+    /// **Masks the model's suppressed tokens out of every row the head answers** (ABI 85): `first` is this card's first
+    /// column of the vocabulary (zero on one card, the rank's base in a tensor group), its head rows the window.
+    ///
+    /// # Errors
+    /// The mask kernel's load or its list's upload.
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32], first: u32) -> R<()> {
+        self.suppressed =
+            crate::suppressed::SuppressedMask::load(&self.card, ids, (first, self.head_rows))?;
+        Ok(())
+    }
+
     fn launches(&mut self, m: u32, per_seat: usize) -> R<()> {
         let Self {
             shape,
@@ -7333,6 +7348,7 @@ impl Engine {
             state_format,
             overlap_probe,
             halved,
+            suppressed,
             ..
         } = self;
         let rope_mode = images.mode();
@@ -10211,6 +10227,10 @@ impl Engine {
                     Some(stream),
                 )?;
             }
+        }
+        // the model's suppressed tokens out of every row the head answered, before any pick reads one (ABI 85)
+        if let Some(mask) = suppressed.as_ref() {
+            mask.apply(logits, head_m, stream)?;
         }
         Ok(())
     }

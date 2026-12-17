@@ -381,6 +381,7 @@ const SLOT_GRANULE: usize = 2 << 20;
 struct DrafterKernels {
     _modules: Vec<Arc<LoadedModule>>,
     q8_small: Function,
+    q8_small_paired: Function,
     /// `q8_step_gemm_f16` and `f32_to_f16_rows`: the products past [`SMALL_PRODUCT_ROWS`] rows.
     q8_half: Function,
     /// `q8_step_gemm_f16_wide`: those of them whose grid fills the card ([`q8_gemm_f16::step_wide`]), the same bits.
@@ -423,7 +424,8 @@ impl DrafterKernels {
         Ok(Self {
             conv,
             top,
-            q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t))?, &mut keep)?,
+            q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t, false))?, &mut keep)?,
+            q8_small_paired: load_kernel(card, e(dk::q8_step_gemm_small(t, true))?, &mut keep)?,
             q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
             q8_half_wide: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16_wide(t))?, &mut keep)?,
             multiprocessors: card.info().multiprocessors,
@@ -1401,7 +1403,12 @@ impl Gemma4Drafter {
             return self.half_product(stream, (kind, index), Arg::Ptr(&self.work.half), out, rows);
         }
         let c = dk::q8_small_launch_config(k, n, rows).ok_or("the drafter's product launch")?;
-        self.kernels.q8_small.launch(
+        let kernel = if dk::q8_small_paired(n) {
+            &self.kernels.q8_small_paired
+        } else {
+            &self.kernels.q8_small
+        };
+        kernel.launch(
             c.grid,
             c.block,
             0,

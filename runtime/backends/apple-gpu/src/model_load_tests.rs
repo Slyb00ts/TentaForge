@@ -165,6 +165,7 @@ pub(crate) fn a_snapshot(manifest: &ExecutionManifest, profile: &str) -> ModelSn
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         },
         pinned_model_hash: hash(5),
         pinned_processors_hash: hash(6),
@@ -575,6 +576,7 @@ fn closed_encoder_loads_refuse_other_geometry_and_storage_before_arena_admission
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         };
         let row = capability_row(&snapshot.profile).expect("closed row");
         assert_eq!(

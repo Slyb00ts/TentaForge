@@ -232,6 +232,10 @@ pub struct RecognisedModel {
     pub tensors: Vec<RecognisedTensor>,
     /// The lineage its `general.*` keys name (descriptive, [`Lineage`]).
     pub lineage: Lineage,
+    /// **The tokens no pick of the model's rows answers** (ADR-0013 amendment of 2026-12-17): the file's
+    /// `tokenizer.ggml.suppress_tokens`, ascending and distinct, an id past the vocabulary dropped as llama.cpp drops
+    /// it; empty for a file that names none ([`suppressed_tokens`]).
+    pub suppressed: Vec<u32>,
 }
 
 impl RecognisedModel {
@@ -1069,6 +1073,37 @@ fn sliding_pattern(
         Some(_) => Err(key_error(key, "is not an array of booleans")),
         None => Err(key_error(key, "is missing")),
     }
+}
+
+/// The key a file names the tokens its picks never answer by (llama.cpp's `LLM_KV_TOKENIZER_SUPPRESS_TOKENS`).
+pub const SUPPRESS_TOKENS_KEY: &str = "tokenizer.ggml.suppress_tokens";
+
+/// **The tokens a file's picks never answer** (ADR-0013 amendment of 2026-12-17), as llama.cpp reads them: the file's
+/// [`SUPPRESS_TOKENS_KEY`], an array of 32-bit integers (signed as the converter writes it, or unsigned), each id at or
+/// past the `vocabulary` (or below zero) dropped; ascending and distinct; empty where the key is absent. A key of any
+/// other type is refused by name, as llama.cpp refuses it.
+pub fn suppressed_tokens(
+    document: &dyn GgufMetadata,
+    vocabulary: usize,
+) -> Result<Vec<u32>, RecognitionError> {
+    let mut ids: Vec<u32> = match document.array(SUPPRESS_TOKENS_KEY) {
+        None => return Ok(Vec::new()),
+        Some(MetadataArray::Int32(ids)) => ids
+            .iter()
+            .filter_map(|id| u32::try_from(*id).ok())
+            .collect(),
+        Some(MetadataArray::Uint32(ids)) => ids.clone(),
+        Some(_) => {
+            return Err(key_error(
+                SUPPRESS_TOKENS_KEY,
+                "is not an array of 32-bit integers",
+            ));
+        }
+    };
+    ids.retain(|id| usize::try_from(*id).is_ok_and(|id| id < vocabulary));
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// **The family `general.architecture` names** (`llama` split by its causal key).
@@ -1918,6 +1953,7 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
         vocabulary: geometry.vocabulary,
         tensors: recognised,
         lineage: Lineage::read(document),
+        suppressed: suppressed_tokens(document, geometry.vocabulary)?,
     })
 }
 
@@ -1967,6 +2003,7 @@ fn recognise_qwen4exp(document: &dyn GgufMetadata) -> Result<RecognisedModel, Re
         vocabulary,
         tensors,
         lineage: Lineage::read(document),
+        suppressed: suppressed_tokens(document, vocabulary)?,
     })
 }
 

@@ -127,6 +127,18 @@ impl DenseEngine {
         if reaches.len() > crate::hybrid::DRAFTER_STASH_PASS_ROWS {
             return Some("a chained round wider than the drafter's short pass");
         }
+        // **a round that feeds the drafter plans its follows with no wait** (the hybrid's admission, the review of
+        // 9869e6691, its first High): its taps go to the stash and each seat that feeds holds its ring and stands at its
+        // step, so no ring is grown (no record made room for, no cache cut) while the round is on the device
+        let steps: Vec<(usize, usize)> = reaches
+            .iter()
+            .map(|&(seat, reach)| (seat, reach.saturating_sub(1)))
+            .collect();
+        if self.dflash_pass_feeds(steps.iter().copied())
+            && !self.dflash_chain_follows_unwaited(&steps)
+        {
+            return Some("a round whose drafter follows would run first takes no chained step");
+        }
         reaches.iter().find_map(|&(seat, reach)| {
             let position = reach.checked_sub(1)?;
             let held = state.held_at(seat)?;
@@ -178,7 +190,37 @@ impl DenseEngine {
         &mut self,
         device: &MetalDevice,
         runs: &[(usize, usize, usize, usize)],
+        chained: bool,
     ) {
+        // each seat's feed note moves, and a seat the host's gate held plain its idle passes is let go (its ring given
+        // back), so a pass of seats every one of which is let go captures nothing (`dflash_pass_feeds`)
+        self.dflash_note_pass(runs);
+        if chained {
+            // **a chained decode round's follows take nothing** (the review of 9869e6691, its first High): planned with
+            // no wait, no ring grown or taken while the round is on the device; a seat that holds no ring or does not
+            // stand where its run begins is not followed, and a round that captured anywhere but the stash leaves its
+            // seats' contexts unknown
+            let follow: Vec<crate::hybrid::DflashRun> = runs
+                .iter()
+                .map(|&(seat, first, count, row)| crate::hybrid::DflashRun {
+                    seat,
+                    first,
+                    count,
+                    row,
+                })
+                .collect();
+            match self.capture_stash.take() {
+                Some(at) => self.dflash_follow_stashed_waiting(device, &follow, at, false),
+                None => {
+                    // (never dropped: the round on the device may still write it)
+                    if let Some(buffer) = self.capture.take() {
+                        self.drafter_keep_capture(buffer);
+                        self.forget_drafter_context(runs.iter().map(|run| run.0));
+                    }
+                }
+            }
+            return;
+        }
         if let Some(at) = self.capture_stash.take() {
             let follow: Vec<crate::hybrid::DflashRun> = runs
                 .iter()
@@ -258,6 +300,12 @@ impl DrafterHost for DenseEngine {
         self.capture_kept = buffer.byte_len() as u64;
         let role = self.capture_role();
         self.scratch.keep(role, buffer);
+    }
+
+    fn drafter_follows_behind(&self) -> bool {
+        // every follow goes behind its pass (2026-12-17): a follow waited for after each pass held the host off the next
+        // round, which cost Gemma 4 12B eight clients 3.6 % with its drafter attached
+        true
     }
 
     fn drafter_stashes(&self) -> bool {

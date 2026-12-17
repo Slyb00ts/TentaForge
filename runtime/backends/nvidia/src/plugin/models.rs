@@ -1780,7 +1780,7 @@ impl Models {
             }
             return Ok(ModelHandle::new(model_raw, generation));
         }
-        let sealed = session.seal()?;
+        let mut sealed = session.seal()?;
         if sealed.profile.name == crate::plugin::model_load::NVIDIA_VOICE_PROFILE {
             let (base, length) = sealed.constants_span;
             let mut constants =
@@ -1852,7 +1852,7 @@ impl Models {
         }
         let engine = if let Some(stages) = &span {
             // a span by layers (group 23): every stage cut for its range on its card and filled from the host arena
-            crate::plugin::span::seal_stream_span(stages, &sealed, limits, state_format)?
+            crate::plugin::span::seal_stream_span(stages, &sealed, (limits, kv_e4m3), state_format)?
         } else if streams {
             // the engine was cut at the first weights write and its weights placed as they arrived
             let Streamed { cut, placing, .. } = streamed.ok_or_else(|| {
@@ -1935,10 +1935,31 @@ impl Models {
             )));
         }
         let shape = sealed.shape;
+        let suppressed = std::mem::take(&mut sealed.suppressed);
         drop(sealed);
         let mut engine = engine;
+        // **the model's suppressed tokens** (ABI 85): every engine that answers rows of the model's vocabulary masks them
+        // out of each row its head answers, before any pick reads one
+        {
+            use crate::plugin::span::NvidiaResidentEngine as Resident;
+            let vocabulary = shape.vocabulary;
+            let set = match &mut engine {
+                Resident::Card(hybrid) => hybrid.set_suppressed(&suppressed, 0),
+                Resident::Dense(dense) => dense.set_suppressed(&suppressed, vocabulary),
+                Resident::Stream(stream) => stream.set_suppressed(&suppressed, vocabulary),
+                Resident::StreamSpan(span) => span.set_suppressed(&suppressed, vocabulary),
+                Resident::StreamGroup(group) => group.set_suppressed(&suppressed, vocabulary),
+                Resident::Group(group) => group.set_suppressed(&suppressed),
+                Resident::DenseGroup(group) => group.set_suppressed(&suppressed, vocabulary),
+                Resident::Encoder(_)
+                | Resident::PostNorm(_)
+                | Resident::Whisper(_)
+                | Resident::Vision(_) => Ok(()),
+            };
+            set.map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        }
         // The half-probability prompt attention is the default (owner decision of 2026-10-30); an engine without it
-        // (a head width, a span, an E4M3 cache off sm_121a or on a tensor rank) keeps the f32-probability one unless the plan
+        // (a head width, a span, an E4M3 cache on a tensor rank) keeps the f32-probability one unless the plan
         // required half precision. What runs is what the effective plan reports.
         let mut half_prompt = false;
         let always_half = match &engine {
@@ -1952,6 +1973,10 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) => {
                 group.half_prompt_attention()
             }
+            // the routed stream's QSA attention is the half-probability one at every length, on a card, a span and a group
+            crate::plugin::span::NvidiaResidentEngine::Stream(_)
+            | crate::plugin::span::NvidiaResidentEngine::StreamSpan(_)
+            | crate::plugin::span::NvidiaResidentEngine::StreamGroup(_) => true,
             _ => false,
         };
         if wanted == crate::plugin::precision::PromptAttention::F32 && always_half {
@@ -1980,6 +2005,9 @@ impl Models {
                 crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) => group
                     .set_half_prompt_attention(true)
                     .map_err(|error| error.0),
+                crate::plugin::span::NvidiaResidentEngine::Stream(_)
+                | crate::plugin::span::NvidiaResidentEngine::StreamSpan(_)
+                | crate::plugin::span::NvidiaResidentEngine::StreamGroup(_) => Ok(()),
                 crate::plugin::span::NvidiaResidentEngine::Encoder(encoder) => {
                     if encoder.attention() == crate::encoder::EncoderAttention::Half {
                         Ok(())
@@ -2010,6 +2038,11 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::Group(group) => group.split_accumulate(),
             crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) => {
                 group.split_accumulate()
+            }
+            crate::plugin::span::NvidiaResidentEngine::Stream(stream) => stream.split_accumulate(),
+            crate::plugin::span::NvidiaResidentEngine::StreamSpan(span) => span.split_accumulate(),
+            crate::plugin::span::NvidiaResidentEngine::StreamGroup(group) => {
+                group.stream_split_accumulate()
             }
             _ => None,
         };
@@ -2303,13 +2336,11 @@ impl Models {
         if record.chunked || !matches!(record.state, LoadState::Loading) {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
         }
-        // **Gemma 4's program takes no disk tier below the card, and an E4M3 cache on one sm_121a card alone** (ADR-0016
+        // **Gemma 4's program takes no disk tier below the card, and an E4M3 cache on a card the backend builds** (ADR-0016
         // amendment of 2026-12-02; the coordinator's ruling of 2026-12-03 on role 21; the host store, role 19, taken since
         // 2026-12-08; the E4M3 pool, ADR-0050 amendment of 2026-12-15): a plan naming another is refused by name, nothing
         // changed
-        let codes_built = record.tensor.is_none()
-            && crate::engine::target_of(&record.card)
-                .is_ok_and(|target| target == crate::kernel::Target::Sm121a);
+        let codes_built = crate::engine::target_of(&record.card).is_ok();
         if record
             .session
             .as_ref()

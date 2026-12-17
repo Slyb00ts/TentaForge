@@ -906,3 +906,34 @@ fn every_former_release_recognises_by_its_metadata() {
     eprintln!("{read} releases recognised");
     assert!(read > 0, "no release on this machine");
 }
+
+/// **A file's suppressed words are its own key's** (ABI 85, ADR-0013 amendment of 2026-12-17): absent, none; an array of
+/// 32-bit integers, its ids at or past the vocabulary or below zero dropped, ascending and distinct; any other type refused
+/// by name, as llama.cpp refuses it.
+///
+/// **Mutation.** Keep an id past the vocabulary, or read the key from an array of floats: this fails.
+#[test]
+fn a_files_suppressed_words_are_its_own_keys() {
+    let (mut metadata, tensors) = gemma4();
+    assert!(
+        recognised(&metadata, &tensors)
+            .expect("no key")
+            .suppressed
+            .is_empty()
+    );
+    set(
+        &mut metadata,
+        SUPPRESS_TOKENS_KEY,
+        WrittenValue::Int32Array(vec![63, 7, -1, 64, 7, 1_000]),
+    );
+    assert_eq!(
+        recognised(&metadata, &tensors).expect("the key").suppressed,
+        vec![7, 63]
+    );
+    set(
+        &mut metadata,
+        SUPPRESS_TOKENS_KEY,
+        WrittenValue::Float32Array(vec![7.0]),
+    );
+    assert!(recognised(&metadata, &tensors).is_err());
+}

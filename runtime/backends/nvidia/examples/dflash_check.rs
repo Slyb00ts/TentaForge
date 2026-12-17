@@ -17,7 +17,8 @@ mod real {
             dflash::{
                 dflash_append_f16, dflash_append_launch_config, dflash_attention_f16,
                 dflash_attention_launch_config, dflash_conv_f32, dflash_conv_launch_config,
-                q8_launch_config, q8_small_launch_config, q8_step_gemm, q8_step_gemm_small,
+                q8_launch_config, q8_small_launch_config, q8_small_paired, q8_step_gemm,
+                q8_step_gemm_small,
             },
         },
         kernel::Target,
@@ -69,7 +70,11 @@ mod real {
     pub fn main() -> R<()> {
         let driver = Driver::load()?;
         let card = driver.open(0)?;
-        let t = Target::Sm121a;
+        let t = if card.info().compute_capability.0 == 12 {
+            Target::Sm121a
+        } else {
+            Target::Sm86
+        };
         let load = |k: tenta_backend_nvidia::emitter::PtxKernel| -> R<_> {
             let module = card.load_ptx(k.image.text())?;
             let f = module.function(&k.descriptor.name)?;
@@ -216,12 +221,27 @@ mod real {
 
         // ---- q8_step_gemm_small ------------------------------------------------------------------------------------
         {
-            let (_m, f) = load(q8_step_gemm_small(t).map_err(e)?)?;
+            let (_m, single) = load(q8_step_gemm_small(t, false).map_err(e)?)?;
+            let (_mp, paired) = load(q8_step_gemm_small(t, true).map_err(e)?)?;
             for (n, k, m) in [
                 (96usize, 512usize, 8usize),
                 (32, 256, 1),
                 (64, 1024, 13),
                 (128, 5120, 56),
+                // the 12B drafter's products over a round's 15 and 16 rows: k and v, q, o, gate and up, down
+                (1024, 3840, 15),
+                (4096, 3840, 16),
+                (3840, 4096, 15),
+                (7680, 3840, 16),
+                (3840, 7680, 15),
+                // a hybrid drafter's of 5120 and 17408
+                (5120, 5120, 16),
+                (17408, 5120, 16),
+                (5120, 17408, 16),
+                // a round's few accepted rows: k and v, and the target taps' projection
+                (1024, 3840, 2),
+                (1024, 3840, 8),
+                (3840, 23040, 3),
             ] {
                 let steps = k / 256;
                 let mut image = vec![0u8; n / 32 * steps * 32 * 272];
@@ -270,21 +290,40 @@ mod real {
                 let out = card.alloc(m * n * 4)?;
                 let cfg = q8_small_launch_config(k as u32, n as u32, m as u32)
                     .ok_or("q8 small launch")?;
-                f.launch(
-                    cfg.grid,
-                    cfg.block,
-                    0,
-                    &[
-                        Arg::Ptr(&wd),
-                        Arg::Ptr(&xd),
-                        Arg::Ptr(&out),
-                        Arg::U32(k as u32),
-                        Arg::U32(n as u32),
-                        Arg::U32(m as u32),
-                    ],
-                    None,
-                )?;
+                let f = if q8_small_paired(n as u32) {
+                    &paired
+                } else {
+                    &single
+                };
+                let launch = || {
+                    f.launch(
+                        cfg.grid,
+                        cfg.block,
+                        cfg.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(&wd),
+                            Arg::Ptr(&xd),
+                            Arg::Ptr(&out),
+                            Arg::U32(k as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(m as u32),
+                        ],
+                        None,
+                    )
+                };
+                launch()?;
                 card.synchronize()?;
+                // diagnostic timing: the mean of 200 launches in a row
+                let started = std::time::Instant::now();
+                for _ in 0..200 {
+                    launch()?;
+                }
+                card.synchronize()?;
+                let micros = started.elapsed().as_secs_f64() * 1e6 / 200.0;
+                println!(
+                    "q8_step_gemm_small timing n={n} k={k} m={m}: {micros:.1} us ({:.0} GB/s of weights)",
+                    (n * k) as f64 * 272.0 / 256.0 / micros / 1e3
+                );
                 let got = down(&out, m * n * 4)?;
                 let differing = got
                     .iter()

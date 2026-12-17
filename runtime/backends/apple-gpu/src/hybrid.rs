@@ -438,6 +438,9 @@ enum Seat {
 /// **The seats of a hybrid model on the Metal device.**
 pub(crate) struct HybridEngine {
     kernels: KernelSet,
+    /// The tokens no pick of the model's rows answers (ABI 85), masked out of every row the head answers; `None` for
+    /// a model that names none.
+    pub(crate) suppressed: Option<crate::engine::picks::SuppressedList>,
     plan: MixedPlan,
     widths: Widths,
     /// The RMS norms' epsilon, which also floors the L2 norms' divisor.
@@ -660,6 +663,8 @@ pub(crate) use dflash::DFLASH_STASH_ROWS;
 pub(crate) use dflash::DflashCost;
 #[cfg(test)]
 pub(crate) use dflash::DflashRequest;
+#[cfg(test)]
+pub(crate) use dflash::proposals_of as dflash_proposals_of;
 pub(crate) use dflash::{
     DRAFTER_STASH_PASS_ROWS, DflashDrive, DflashImage, DflashRun, DflashState, DrafterHost,
     DrafterWidths,
@@ -1331,6 +1336,7 @@ impl HybridEngine {
         let dump = feature_dump_for(plan.layers.len(), widths.hidden);
         Ok(Self {
             kernels,
+            suppressed: None,
             epsilon: shape.epsilon,
             rope_base: shape.rope_base,
             plan,
@@ -5218,6 +5224,7 @@ impl HybridEngine {
                     widths.vocabulary,
                     pick_params,
                     (logits, pick_indices, pick_records),
+                    (answered, this.suppressed.as_ref()),
                 )?;
             }
             let (report, spans) = batch.finish_spans()?;

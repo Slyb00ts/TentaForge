@@ -477,6 +477,76 @@ pub struct ModelShapeRepr {
     /// The key/value layers stated one by one (ABI 75, ADR-0013 amendment of 2026-12-06): all zero when every layer
     /// owns keys and values of the shape's one width.
     pub kv_layout: KvLayoutRepr,
+    /// The tokens no pick of the model's own rows ever answers (ABI 85, ADR-0013 amendment of 2026-12-17): the file's
+    /// `tokenizer.ggml.suppress_tokens` or a release's `generation_config.json` `suppress_tokens`; none for a file that
+    /// names none.
+    pub suppressed: SuppressedTokensRepr,
+}
+
+/// **The tokens a model's picks never answer** as they cross the boundary (ABI 85, ADR-0013 amendment of 2026-12-17 on a
+/// model's suppressed tokens): the ids a release's generation configuration suppresses (Gemma 4's `<image|>` and
+/// `<audio|>`, whose embedding rows the instruction-tuned model still scores), `count` of them in ascending order at the
+/// front of `ids`, every later word zero. Every pick of a row of the model's own head, greedy, chained, sampled and
+/// verify alike, reads a suppressed id's logit as negative infinity, as llama.cpp's sampler biases them; a row whose
+/// every other logit is negative infinity or NaN picks no token. A model that names none carries [`Self::NONE`] and picks
+/// as before. Admitted with the shape on both sides before any effect: at most [`Self::MOST`] ids, ascending and distinct,
+/// each below the shape's vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SuppressedTokensRepr {
+    pub count: u32,
+    pub reserved: u32,
+    pub ids: [u32; 16],
+}
+
+impl SuppressedTokensRepr {
+    /// The most ids the block carries.
+    pub const MOST: usize = 16;
+
+    /// No suppressed token: the whole block zero.
+    pub const NONE: Self = Self {
+        count: 0,
+        reserved: 0,
+        ids: [0; 16],
+    };
+
+    /// **The block of `ids`**, sorted and deduplicated; `None` where more than [`Self::MOST`] distinct ids remain.
+    #[must_use]
+    pub fn of(ids: &[u32]) -> Option<Self> {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.len() > Self::MOST {
+            return None;
+        }
+        let mut block = Self::NONE;
+        block.count = u32::try_from(sorted.len()).ok()?;
+        for (slot, id) in block.ids.iter_mut().zip(sorted) {
+            *slot = id;
+        }
+        Some(block)
+    }
+
+    /// The ids the block names, in ascending order (empty for a malformed count, which admission refuses).
+    #[must_use]
+    pub fn ids(&self) -> &[u32] {
+        self.ids.get(..self.count as usize).unwrap_or(&[])
+    }
+
+    /// Whether the block is well formed for a vocabulary of `vocabulary` rows.
+    #[must_use]
+    pub fn admit(&self, vocabulary: u64) -> bool {
+        let count = self.count as usize;
+        let (Some(named), Some(past)) = (self.ids.get(..count), self.ids.get(count..)) else {
+            return false;
+        };
+        self.reserved == 0
+            && past.iter().all(|word| *word == 0)
+            && named
+                .windows(2)
+                .all(|pair| matches!(pair, [low, high] if low < high))
+            && named.iter().all(|id| u64::from(*id) < vocabulary)
+    }
 }
 
 /// **One attention kind's figures** of a [`KvLayoutRepr`] (ABI 75), `tenta_core_types::AttentionWidths` as it crosses
@@ -933,6 +1003,7 @@ impl ModelShapeRepr {
         }
         if !self.moe.admit(self.layers)
             || !self.stream.admit(self.layers)
+            || !self.suppressed.admit(self.vocabulary)
             || !self
                 .kv_layout
                 .admit(self.layers, self.kv_heads, self.head_dim)

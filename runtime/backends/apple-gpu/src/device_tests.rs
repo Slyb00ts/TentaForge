@@ -5748,11 +5748,12 @@ fn a_lone_rows_q40_product_is_its_definition_bit_for_bit() {
 #[test]
 #[ignore = "runs on the Apple GPU"]
 fn the_drafter_heads_mask_writes_out_only_the_never_proposed_words() {
+    let opened = &open!();
     let Opened {
         device, kernels, ..
-    } = &open!();
+    } = opened;
     let mut numbers = Numbers(0x6d61_736b);
-    let (rows, vocabulary) = (5_usize, 262_144_usize);
+    let (rows, vocabulary) = (7_usize, 262_144_usize);
     let list: Vec<u32> = (0..15_u32)
         .map(|i| match i {
             0 => 0,
@@ -5768,10 +5769,16 @@ fn the_drafter_heads_mask_writes_out_only_the_never_proposed_words() {
         logits[*word as usize] = 1e30;
     }
     logits[3 * vocabulary + 77] = f32::NAN;
-    // row 4 holds no number
-    for logit in &mut logits[4 * vocabulary..] {
+    // row 4 holds no number; rows 5 and 6 hold only the listed word 0 beside NaN (row 5) or `-inf` (row 6): once it
+    // is masked, nothing is above negative infinity
+    for logit in &mut logits[4 * vocabulary..6 * vocabulary] {
         *logit = f32::NAN;
     }
+    for logit in &mut logits[6 * vocabulary..] {
+        *logit = f32::NEG_INFINITY;
+    }
+    logits[5 * vocabulary] = 3.0;
+    logits[6 * vocabulary] = 3.0;
     let mut buffer = filled(device, &f32_bytes(&logits));
     let words: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
     let list_buffer = filled(device, &words);
@@ -5809,11 +5816,37 @@ fn the_drafter_heads_mask_writes_out_only_the_never_proposed_words() {
             .filter(|column| !answer[row * vocabulary + column].is_nan())
             .max_by(|a, b| answer[row * vocabulary + a].total_cmp(&answer[row * vocabulary + b]));
         match best {
-            Some(best) => assert!(
+            Some(best) if row < 5 => assert!(
                 !list.contains(&(best as u32)),
                 "row {row} picks listed word {best}"
             ),
-            None => assert_eq!(row, 4, "row {row} lost its numbers"),
+            Some(_) => {}
+            None => assert!(row == 4 || row == 5, "row {row} lost its numbers"),
+        }
+    }
+    // the draft's own pick over the masked rows (the whole record): rows 0 to 3 propose an unlisted word, and rows 4 to
+    // 6 (no number; the masked word 0 beside NaN; beside `-inf`) end a draft, proposing nothing
+    let masked: Vec<Vec<f32>> = answer
+        .chunks_exact(vocabulary)
+        .map(<[f32]>::to_vec)
+        .collect();
+    let order: Vec<u32> = (0..rows as u32).collect();
+    let records = device_picks(opened, &masked, &order, PickRecord::Whole);
+    for (row, record) in records.iter().enumerate() {
+        let proposed = crate::hybrid::dflash_proposals_of(record, 1, 1);
+        if row < 4 {
+            assert_eq!(proposed[0].len(), 1, "row {row} proposes nothing");
+            assert!(
+                !list.contains(&proposed[0][0]),
+                "row {row} proposes listed word {}",
+                proposed[0][0]
+            );
+        } else {
+            assert_eq!(
+                proposed,
+                vec![Vec::<u32>::new()],
+                "row {row} proposes a word"
+            );
         }
     }
 }

@@ -80,7 +80,8 @@ pub use qwen4exp::{
 };
 pub use recognise::{
     Lineage, MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor,
-    RecognitionError, TensorPart, family_of_metadata, layout_digest, recognise, vocabulary_digest,
+    RecognitionError, SUPPRESS_TOKENS_KEY, TensorPart, family_of_metadata, layout_digest,
+    recognise, suppressed_tokens, vocabulary_digest,
 };
 pub use release::{
     FileStretch, GEMMA_GLOBAL_NAMES, GEMMA_LAYER_NAMES, RELEASE_KV_CACHE_FP8, RELEASE_KV_CACHE_KEY,

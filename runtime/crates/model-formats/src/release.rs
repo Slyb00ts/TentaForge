@@ -737,6 +737,52 @@ fn read_file(directory: &Path, name: &str) -> Result<Vec<u8>, ReleaseError> {
     std::fs::read(&path).map_err(|error| ReleaseError::Io(path, error))
 }
 
+/// The release file whose `suppress_tokens` names the words its picks never answer.
+const GENERATION_CONFIG: &str = "generation_config.json";
+
+/// **The words a release's picks never answer** (ABI 85, ADR-0013 amendment of 2026-12-17): `generation_config.json`'s
+/// `suppress_tokens`, written under [`crate::recognise::SUPPRESS_TOKENS_KEY`] as `llama.cpp`'s converter writes the
+/// key, and the file answered as a source of the content identity where it names any. A release without the file, or
+/// whose file names no such list, suppresses nothing and keeps its identity; a list that is not of token ids is refused
+/// by name.
+fn release_suppressed_tokens(
+    directory: &Path,
+    metadata: &mut Metadata,
+) -> Result<Option<(&'static str, Vec<u8>)>, ReleaseError> {
+    if !directory.join(GENERATION_CONFIG).is_file() {
+        return Ok(None);
+    }
+    let bytes = read_file(directory, GENERATION_CONFIG)?;
+    let value = json_of(&bytes, GENERATION_CONFIG)?;
+    let listed = match member(object(&value, GENERATION_CONFIG)?, "suppress_tokens") {
+        None | Some(JsonValue::Null) => return Ok(None),
+        Some(listed) => listed
+            .as_array()
+            .ok_or_else(|| refused("generation_config.json's `suppress_tokens` is not an array"))?,
+    };
+    let ids = listed
+        .iter()
+        .map(|id| {
+            id.as_unsigned()
+                .ok()
+                .flatten()
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| {
+                    refused("generation_config.json's `suppress_tokens` holds a word that is no token id")
+                })
+        })
+        .collect::<Result<Vec<i32>, ReleaseError>>()?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    metadata.array(
+        crate::recognise::SUPPRESS_TOKENS_KEY,
+        ValueType::Int32,
+        MetadataArray::Int32(ids),
+    );
+    Ok(Some((GENERATION_CONFIG, bytes)))
+}
+
 fn json_of(bytes: &[u8], file: &'static str) -> Result<JsonValue, ReleaseError> {
     parse(bytes).map_err(|error| ReleaseError::Json(file, error))
 }
@@ -1511,6 +1557,7 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         chat_template,
         &mut metadata,
     )?;
+    let generation = release_suppressed_tokens(directory, &mut metadata)?;
 
     // the layers that read an earlier layer's keys and values: a release may still carry their own key and value
     // projections and key norm, which nothing reads (`convert_hf_to_gguf.py` leaves them out); set aside as a tower's
@@ -1678,6 +1725,7 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
     if let Some(bytes) = template_bytes {
         sources.push(("chat_template.jinja", bytes));
     }
+    sources.extend(generation);
     Ok(ReleaseParts {
         sources,
         metadata,
@@ -2116,6 +2164,52 @@ mod tiktoken;
 #[cfg(test)]
 mod gemma4_door_tests {
     use super::*;
+
+    /// **A release's suppressed words are its generation config's** (ABI 85, ADR-0013 amendment of 2026-12-17): no file
+    /// or no member names none and leaves the identity's sources alone; a list is written under llama.cpp's key and the
+    /// file joins the sources; a list of anything but token ids is refused by name.
+    ///
+    /// **Mutation.** Answer the file as a source where it names no list, or drop the key: this fails.
+    #[test]
+    fn a_releases_suppressed_words_are_its_generation_configs() {
+        let directory =
+            std::env::temp_dir().join(format!("tenta-release-suppressed-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let read = |body: Option<&str>| {
+            let path = directory.join(GENERATION_CONFIG);
+            match body {
+                Some(body) => std::fs::write(&path, body).expect("written"),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            let mut metadata = Metadata::default();
+            let source = release_suppressed_tokens(&directory, &mut metadata);
+            (source, metadata.arrays)
+        };
+        let (source, arrays) = read(None);
+        assert!(source.expect("no file").is_none() && arrays.is_empty());
+        let (source, arrays) = read(Some(r#"{"eos_token_id": [1, 106]}"#));
+        assert!(source.expect("no member").is_none() && arrays.is_empty());
+        let (source, arrays) = read(Some(r#"{"suppress_tokens": [258883, 258882]}"#));
+        assert_eq!(
+            source.expect("a list").map(|(file, _)| file),
+            Some(GENERATION_CONFIG)
+        );
+        assert_eq!(
+            arrays,
+            vec![(
+                crate::recognise::SUPPRESS_TOKENS_KEY.to_owned(),
+                MetadataArray::Int32(vec![258_883, 258_882])
+            )]
+        );
+        assert!(
+            read(Some(r#"{"suppress_tokens": ["<image|>"]}"#))
+                .0
+                .is_err()
+        );
+        std::fs::remove_dir_all(&directory).expect("removed");
+    }
 
     /// **A text tensor's GGUF name as the door reads it**: the prefix stripped, a four-bit release's code or scale
     /// tensor taken by [`four_bit_part_of`], and the name mapped by [`gemma4_gguf_name`] (a scale's stem a `.weight`).

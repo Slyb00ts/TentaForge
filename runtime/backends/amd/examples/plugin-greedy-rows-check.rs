@@ -127,6 +127,7 @@ fn snapshot_repr(snapshot: &AdmittedModelSnapshot) -> Result<ModelSnapshotRepr> 
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         },
         pinned_model_hash: ContentHashRepr::of(snapshot.model_pin())?,
         pinned_processors_hash: ContentHashRepr::of(snapshot.processors_pin())?,

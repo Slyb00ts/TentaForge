@@ -4500,6 +4500,7 @@ impl HybridEngine {
                     vocabulary,
                     pick_params,
                     (logits, pick_indices, pick_records),
+                    (answer_rows, this.suppressed.as_ref()),
                 )?;
             } else if !headless && !cutting {
                 let input = if all_rows {
@@ -4551,6 +4552,7 @@ impl HybridEngine {
                     vocabulary,
                     pick_params,
                     (logits, pick_indices, pick_records),
+                    (answer_rows, this.suppressed.as_ref()),
                 )?;
             }
             if chain.is_some() {

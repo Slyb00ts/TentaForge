@@ -784,6 +784,9 @@ pub(crate) struct NvidiaSealedModel<A: NvidiaArena> {
     /// destination offsets start.
     pub(crate) weights_span: (u64, u64),
     pub(crate) constants_span: (u64, u64),
+    /// **The tokens no pick of the model's rows answers** (ABI 85), the load snapshot's: every engine sealed from the
+    /// model masks them out of each row its head answers.
+    pub(crate) suppressed: Vec<u32>,
 }
 
 impl<A: NvidiaArena> NvidiaSealedModel<A> {
@@ -832,6 +835,7 @@ pub(crate) fn shape_repr(shape: &ModelShape) -> ModelShapeRepr {
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+        suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
     }
 }
 
@@ -1273,7 +1277,10 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             },
         )
         .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
-        if shape_repr(&metadata.shape) != self.snapshot.shape {
+        // the resident metadata states no suppressed tokens (ABI 85): they are the load snapshot's alone
+        let mut decoded = shape_repr(&metadata.shape);
+        decoded.suppressed = self.snapshot.shape.suppressed;
+        if decoded != self.snapshot.shape {
             return Err(NvidiaRefusal::ModelManifest(
                 "the decoded resident metadata shape differs from the load snapshot".to_owned(),
             ));
@@ -1361,6 +1368,7 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             profile: self.profile.ok_or_else(|| {
                 NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
             })?,
+            suppressed: self.snapshot.shape.suppressed.ids().to_vec(),
             shape,
             weights_span,
             constants_span,
@@ -1428,6 +1436,7 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             security,
             arena,
             profile,
+            snapshot,
             ..
         } = self;
         Ok(NvidiaSealedModel {
@@ -1438,6 +1447,7 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             profile: profile.ok_or_else(|| {
                 NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
             })?,
+            suppressed: snapshot.shape.suppressed.ids().to_vec(),
             shape,
             weights_span,
             constants_span,

@@ -12785,7 +12785,23 @@ impl PendingLoad {
     }
 
     /// Finishes the load: every declared extent covered, the rotary table built, the model resident.
-    pub fn seal(mut self) -> AmdPluginResult<LoadedModel> {
+    pub fn seal(self) -> AmdPluginResult<LoadedModel> {
+        // **the words no pick answers** (ABI 85): every engine of the model holds their list on its card, and the one
+        // that computes the head masks them out of its rows
+        let suppressed = self.snapshot.shape.suppressed;
+        let mut model = self.seal_engines()?;
+        for engine in std::iter::once(&mut model.engine).chain(model.stages.iter_mut()) {
+            match engine {
+                ResidentEngine::Dense(engine) => engine.set_suppressed(suppressed.ids()),
+                ResidentEngine::Mixed(engine) => engine.set_suppressed(suppressed.ids()),
+                _ => Ok(()),
+            }
+            .map_err(|error| load_refusal(&error))?;
+        }
+        Ok(model)
+    }
+
+    fn seal_engines(mut self) -> AmdPluginResult<LoadedModel> {
         // the move pool's promise goes with the model (whichever arm builds it)
         let mut move_pool_promise = self.move_pool_promise.take();
         if self.poisoned {
@@ -14474,6 +14490,7 @@ mod tests {
                 moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
                 stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
                 kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+                suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
             },
             pinned_model_hash: hash(5),
             pinned_processors_hash: hash(6),

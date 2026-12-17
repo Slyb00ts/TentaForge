@@ -33,7 +33,7 @@ pub(crate) const PIPELINED_PROMPT_PASSES: usize = chained::CHAIN_LANES + 1;
 pub(crate) use chained::{BehindWait, ChainLanes, ChainPass, ChainRound, PassOutcome};
 mod dflash;
 pub(crate) mod gemma4;
-mod picks;
+pub(crate) mod picks;
 mod seat_image;
 mod transfer;
 
@@ -201,6 +201,9 @@ pub(crate) enum EngineProgram {
 /// **One seat of a dense model on the Metal device.**
 pub(crate) struct DenseEngine {
     kernels: KernelSet,
+    /// The tokens no pick of the model's rows answers (ABI 85), masked out of every row the head answers; `None` for
+    /// a model that names none.
+    pub(crate) suppressed: Option<crate::engine::picks::SuppressedList>,
     program: EngineProgram,
     /// Where the weights span starts in the arena: every plane offset is relative to it.
     weights_base: usize,
@@ -584,6 +587,7 @@ impl DenseEngine {
         let picks = PickBuffers::new(device, seats_total)?;
         Ok(Self {
             kernels: KernelSet::compile(device)?,
+            suppressed: None,
             program,
             weights_base,
             attention_norms,
@@ -1606,8 +1610,7 @@ impl DenseEngine {
     pub(crate) fn prompt_pipelines(&self, seat: usize, count: usize) -> bool {
         matches!(self.program, EngineProgram::Gemma4(_))
             && self.stream.is_none()
-            // a drafter follows each prompt pass from its capture once it ran
-            && !(self.dflash.is_some() && self.dflash_follows())
+            // (a drafter's follows go behind the passes, `DflashDrive::dflash_follow_behind`)
             && !self.pool.jobs().has_store()
             // (a ring pool's passes may still grow it: each growth waits for the passes on the device,
             // `Self::prefill_pipelined`)
@@ -1654,6 +1657,11 @@ impl DenseEngine {
         };
         let held_before = self.scratch.holds_dropped();
         self.scratch.hold_dropped(true);
+        // **an attached drafter's follows go behind the passes** (2026-12-17): each pass's follow is committed after it
+        // and waited for only before the drafter's buffers are touched again, so the passes stay on the device back to
+        // back (a follow waited for after each pass cost Gemma 4 12B's prompt 2 % at 10K and 4 % at 1K); the seat's ring
+        // is made now, before any pass is on the device
+        self.dflash_follow_behind(device, seat, true);
         // the passes on the device, oldest first: each one's index and the positions the seat holds once it completed
         let mut flights: std::collections::VecDeque<(usize, MetalInFlight, usize)> =
             std::collections::VecDeque::with_capacity(chained::CHAIN_LANES);
@@ -1796,6 +1804,8 @@ impl DenseEngine {
             self.pool
                 .prompt_completed(failure.is_none() && matches!(answer, Some(Ok(_))));
         }
+        // the last follow completes while the scratch still keeps what it read
+        self.dflash_follow_behind(device, seat, false);
         if !held_before {
             self.scratch.hold_dropped(false);
         }
@@ -1807,8 +1817,10 @@ impl DenseEngine {
                 answer
             }
             (failure, answer) => {
-                // the seat holds the passes completed before the first failure, never a position a later pass wrote
+                // the seat holds the passes completed before the first failure, never a position a later pass wrote; so
+                // does its drafter context
                 self.pool.set_held(seat, completed);
+                self.dflash_hold_at_most(device, seat, completed);
                 Err(failure.unwrap_or_else(|| match answer {
                     Some(Err(refusal)) => refusal,
                     _ => AppleRefusal::NotComputed("a prompt pass answered nothing".to_owned()),
@@ -2217,7 +2229,10 @@ impl DenseEngine {
         let half_slot = slot(16);
         self.i8_slots.set((slot(17), slot(18), slot(19)));
         let capture_slot = slot(20);
-        let capture_layers = if self.dflash_follows() {
+        // (a pass none of whose seats feeds the drafter, every one let go by the idle rule, captures nothing)
+        let capture_layers = if self.dflash_follows()
+            && self.dflash_pass_feeds(infos.iter().map(|info| (info.seat, info.first)))
+        {
             self.dflash_capture_layers()
         } else {
             Vec::new()
@@ -2647,6 +2662,7 @@ impl DenseEngine {
                         vocabulary,
                         pick_params,
                         (logits, pick_indices, pick_records),
+                        (head_rows as usize, this.suppressed.as_ref()),
                     )?;
                 }
                 gpu_seconds += batch.finish()?.gpu_seconds;
@@ -2717,7 +2733,7 @@ impl DenseEngine {
                 .iter()
                 .map(|info| (info.seat, info.first, info.count, info.offset))
                 .collect();
-            self.follow_drafter(device, &counted);
+            self.follow_drafter(device, &counted, false);
         }
         Ok(answer)
     }

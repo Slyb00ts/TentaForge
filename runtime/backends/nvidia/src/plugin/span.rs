@@ -228,6 +228,15 @@ pub(crate) struct NvidiaTensorGroup<E: GroupRank = Engine> {
     kv_e4m3: bool,
 }
 
+impl NvidiaTensorGroup<crate::stream::NvidiaStreamEngine> {
+    /// **The width every rank's QSA attention accumulates in**, `None` where two ranks differ.
+    pub(crate) fn stream_split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        self.engine.stream_split_accumulate()
+    }
+}
+
 impl<E: GroupRank> NvidiaTensorGroup<E> {
     /// Runs a group call; the first call that fences the group says why on standard error (the refusal that crosses
     /// the ABI names only the call: the host sees a lost device and ends the model's requests).
@@ -247,6 +256,19 @@ impl<E: GroupRank> NvidiaTensorGroup<E> {
 }
 
 impl NvidiaTensorGroup<crate::stream::NvidiaStreamEngine> {
+    /// **The model's suppressed tokens on every rank** (ABI 85): rank zero alone runs the head, the others hold the
+    /// mask unread.
+    pub(crate) fn set_suppressed(
+        &mut self,
+        ids: &[u32],
+        vocabulary: u32,
+    ) -> Result<(), crate::engine::EngineError> {
+        for rank in self.engine.ranks_mut() {
+            rank.set_suppressed(ids, vocabulary)?;
+        }
+        Ok(())
+    }
+
     /// The group's rank engines, in rank order.
     pub(crate) fn stream_ranks(&self) -> &[crate::stream::NvidiaStreamEngine] {
         self.engine.rank_engines()
@@ -254,6 +276,18 @@ impl NvidiaTensorGroup<crate::stream::NvidiaStreamEngine> {
 }
 
 impl NvidiaTensorGroup<DenseEngine> {
+    /// **The model's suppressed tokens on every rank** (ABI 85): each rank computes the whole head.
+    pub(crate) fn set_suppressed(
+        &mut self,
+        ids: &[u32],
+        vocabulary: u32,
+    ) -> Result<(), crate::engine::EngineError> {
+        for rank in self.engine.ranks_mut() {
+            rank.set_suppressed(ids, vocabulary)?;
+        }
+        Ok(())
+    }
+
     /// Whether every rank takes the half-probability attention for every row.
     pub(crate) fn half_prompt_attention(&self) -> bool {
         self.engine.has_flash_decode()
@@ -273,6 +307,17 @@ impl NvidiaTensorGroup<DenseEngine> {
 }
 
 impl NvidiaTensorGroup<Engine> {
+    /// **The model's suppressed tokens on every rank** (ABI 85): each rank masks its own block of the vocabulary's
+    /// columns, from the first column it holds (the ranks' blocks in rank order, as their picks are joined).
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) -> Result<(), crate::engine::EngineError> {
+        let mut first = 0_u32;
+        for rank in self.engine.ranks_mut() {
+            rank.set_suppressed(ids, first)?;
+            first += rank.head_rows();
+        }
+        Ok(())
+    }
+
     /// A group as a test builds one from an engine loaded directly.
     #[cfg(test)]
     pub(crate) fn of_engine(
@@ -535,7 +580,7 @@ pub(crate) fn stream_past_the_pool(
             // a slot holds every QSA layer's keys and values and, past them, its indexer lane
             let layers = (
                 stream.shape.engine.attention_layers(),
-                stream.shape.engine.kv_block_bytes_per_layer() + stream.shape.index_lane_bytes(),
+                stream.shape.kv_block_bytes() + stream.shape.index_lane_bytes(),
             );
             let Some((total, cut)) = store_cut_of_grant(granted, layers, &limits, kv_e4m3)? else {
                 return Ok(None);
@@ -936,18 +981,13 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
     // **The `qwen4-exp` stream engine** (a llama.cpp `qwen4exp` GGUF): one card, a half-precision pool, its weights
     // named by their GGUF names and placed as they arrive
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_STREAM_PROFILE {
-        if kv_e4m3 {
-            return Err(NvidiaRefusal::NotComputed(
-                "the stream engine's key/value pool is half precision; an E4M3 cache is not built for it".to_owned(),
-            ));
-        }
         return crate::stream::NvidiaStreamEngine::cut(
             card,
             &sealed.metadata,
             &sealed.shape,
             limits,
             state_format,
-            one_budget,
+            (one_budget, kv_e4m3),
             None,
             None,
         )
@@ -1165,12 +1205,13 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     }
     // **The routed stream engine's group** (design A): whole experts a rank, its heads by the shared rule
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_STREAM_PROFILE {
-        if kv_e4m3 {
-            return Err(NvidiaRefusal::NotComputed(
-                "the stream engine's key/value pool is half precision; an E4M3 cache is not built for it".to_owned(),
-            ));
-        }
-        return seal_stream_group(cards, sealed, limits, state_format, exchange_wire);
+        return seal_stream_group(
+            cards,
+            sealed,
+            (limits, kv_e4m3),
+            state_format,
+            exchange_wire,
+        );
     }
     if sealed.shape.is_dense() {
         let model = dense_model.ok_or_else(|| {
@@ -1181,13 +1222,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         })?;
         // **Gemma 4's text program on the dense engine** (profile kind 16): its ranks cut by the layered rule
         if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
-            if kv_e4m3 {
-                return Err(NvidiaRefusal::NotComputed(
-                    "Gemma 4's E4M3 cache is built on one sm_121a card; its tensor group's pools are half precision"
-                        .to_owned(),
-                ));
-            }
-            return seal_gemma4_group(cards, sealed, model, limits, exchange_wire);
+            return seal_gemma4_group(cards, sealed, model, limits, exchange_wire, kv_e4m3);
         }
         return seal_dense_group(cards, sealed, model, limits, exchange_wire, kv_e4m3);
     }
@@ -1326,6 +1361,7 @@ fn seal_gemma4_group<A: NvidiaArena>(
     model: &tenta_tensor_parallel::residency::ShardModel,
     limits: EngineLimits,
     exchange_wire: Option<crate::tp::ExchangeWire>,
+    kv_e4m3: bool,
 ) -> NvidiaResult<NvidiaResidentEngine> {
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
     let ranks = cards.len();
@@ -1366,11 +1402,12 @@ fn seal_gemma4_group<A: NvidiaArena>(
         model,
         limits,
         exchange_wire,
+        kv_e4m3,
     )
     .map_err(not_computed)?;
     hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
     eprintln!(
-        "tenta-backend-nvidia gemma4_group ranks={ranks} attention={} weights_held={}",
+        "tenta-backend-nvidia gemma4_group ranks={ranks} attention={} cache={} weights_held={}",
         if engine.table_block_positions() > crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize {
             "sequence-slices"
         } else if engine.replicates_key_heads() {
@@ -1378,6 +1415,7 @@ fn seal_gemma4_group<A: NvidiaArena>(
         } else {
             "key-heads"
         },
+        if kv_e4m3 { "e4m3" } else { "f16" },
         engine
             .weights_on_cards()
             .iter()
@@ -1397,7 +1435,7 @@ fn seal_gemma4_group<A: NvidiaArena>(
             limits,
             links,
             fence_told: false,
-            kv_e4m3: false,
+            kv_e4m3,
         },
     )))
 }
@@ -1414,7 +1452,7 @@ fn seal_gemma4_group<A: NvidiaArena>(
 fn seal_stream_group<A: NvidiaArena>(
     cards: &[Arc<Card>],
     sealed: &NvidiaSealedModel<A>,
-    limits: EngineLimits,
+    (limits, kv_e4m3): (EngineLimits, bool),
     state_format: crate::emitter::kernels::recurrence::StateFormat,
     exchange_wire: Option<crate::tp::ExchangeWire>,
 ) -> NvidiaResult<NvidiaResidentEngine> {
@@ -1430,7 +1468,7 @@ fn seal_stream_group<A: NvidiaArena>(
         cards,
         &sealed.metadata,
         &sealed.shape,
-        (limits, state_format),
+        (limits, state_format, kv_e4m3),
         exchange_wire,
         &mut |cut, name, wanted| match cut.piece(name) {
             Some(piece) => weights
@@ -1483,7 +1521,7 @@ fn seal_stream_group<A: NvidiaArena>(
             limits,
             links,
             fence_told: false,
-            kv_e4m3: false,
+            kv_e4m3,
         },
     )))
 }
@@ -2872,6 +2910,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => engine.kv_e4m3(),
             Self::Group(group) => group.kv_e4m3,
             Self::DenseGroup(group) => group.kv_e4m3,
+            Self::Stream(engine) => engine.shape.kv_e4m3,
+            Self::StreamSpan(span) => span.kv_e4m3(),
+            Self::StreamGroup(group) => group.kv_e4m3,
             _ => false,
         }
     }
@@ -4262,11 +4303,12 @@ pub(crate) fn stream_tensor_placement(
              attention in sequence slices, not built yet)"
         ));
     }
-    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
-        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
+    let codes = query.key_encoding == KvBlockBytesRepr::ENCODING_FP8_E4M3;
+    if query.key_encoding != query.value_encoding
+        || !(codes || query.key_encoding == KvBlockBytesRepr::ENCODING_FP16)
     {
         return Err(
-            "the stream engine's tensor group holds f16 keys beside f16 values and no other pair"
+            "the stream engine's tensor group holds f16 or E4M3 keys beside values of the same encoding and no other pair"
                 .to_owned(),
         );
     }
@@ -4296,7 +4338,8 @@ pub(crate) fn stream_tensor_placement(
             let own = cut.engine_shape(&whole);
             let stream = crate::stream::StreamEngineShape::of_repr(&own, shape)
                 .map_err(|e| e.0)?
-                .in_group(cut.place, cut.share.shared_laid as u32);
+                .in_group(cut.place, cut.share.shared_laid as u32)
+                .with_codes(codes);
             let weight_bytes = cut.weight_bytes(&manifest.tensors).ok_or_else(|| {
                 "a qwen4-exp record the stream engine's cut does not price".to_owned()
             })?;
@@ -4321,7 +4364,7 @@ pub(crate) fn stream_tensor_placement(
                 key_groups: 1,
                 slices: 1,
                 // a layer's indexer lane (whole on every rank) beside its own key heads' rows
-                cache_bytes_per_block: own.kv_block_bytes_per_layer() + stream.index_lane_bytes(),
+                cache_bytes_per_block: stream.kv_block_bytes() + stream.index_lane_bytes(),
                 weight_bytes,
                 exchange_bytes: exchange,
                 working_allocations: working.allocations,
@@ -4372,7 +4415,8 @@ pub(crate) fn gemma4_group_registered(
 /// pools are cut from ([`crate::dense::POOL_ARENA_ROUNDING`]). **The layout the ranks' key heads add up to** (the host's
 /// rule, `admit_tensor_placement`): shares where they sum to the shape's, `whole` (`shape-has-no-split-program`) where
 /// every rank caches all of them (E2B's one key head a kind: its query heads are shared over it). The `Err` is the reason
-/// the group is not run, by name: a size other than 2 or 4, a cache other than f16, a pass past the engine's, a plan
+/// the group is not run, by name: a size other than 2 or 4, a cache other than f16 or E4M3 (a rank's pool of codes priced
+/// at a byte an element, as one card's), a pass past the engine's, a plan
 /// naming a road the program does not take, a card of no projection build, a cut the program does not run (a layer the
 /// rule keeps whole, an unaligned share, rows of other lanes), or ranks neither in shares nor whole.
 pub(crate) fn gemma4_tensor_placement(
@@ -4388,8 +4432,10 @@ pub(crate) fn gemma4_tensor_placement(
             "a tensor group of {ranks} ranks: the dense engine's group runs over 2 or 4 cards"
         ));
     }
-    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
-        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
+    let codes = query.key_encoding == KvBlockBytesRepr::ENCODING_FP8_E4M3;
+    if query.key_encoding != query.value_encoding
+        || !(codes || query.key_encoding == KvBlockBytesRepr::ENCODING_FP16)
+        || (codes && !placement::gemma4_codes_built(compute_capability))
     {
         return Err(placement::GEMMA4_HALF_POOL.to_owned());
     }
@@ -4402,7 +4448,9 @@ pub(crate) fn gemma4_tensor_placement(
     }
     if let Some(why) = compute_capability
         .and_then(placement::gemma4_card_refusal)
-        .or_else(|| placement::gemma4_plan_refusal(plan, false))
+        .or_else(|| {
+            placement::gemma4_plan_refusal(plan, placement::gemma4_codes_built(compute_capability))
+        })
     {
         return Err(why.to_owned());
     }
@@ -4445,8 +4493,11 @@ pub(crate) fn gemma4_tensor_placement(
     let rows_of = |shape: &tenta_core_types::ModelShape| {
         tenta_pool_runtime::KvRows::of(shape)
             .and_then(|rows| {
-                rows.block_bytes(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS), 2)
-                    .map(|side| (rows.rows() as u64, side))
+                rows.block_bytes(
+                    u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS),
+                    if codes { 1 } else { 2 },
+                )
+                .map(|side| (rows.rows() as u64, side))
             })
             .ok_or_else(|| "the Gemma 4 shape states no key/value rows".to_owned())
     };
@@ -4697,7 +4748,7 @@ pub(crate) fn admit_stages(
 pub(crate) fn seal_stream_span<A: NvidiaArena>(
     stages: &[(Arc<Card>, u32)],
     sealed: &NvidiaSealedModel<A>,
-    limits: EngineLimits,
+    (limits, kv_e4m3): (EngineLimits, bool),
     state_format: crate::emitter::kernels::recurrence::StateFormat,
 ) -> NvidiaResult<NvidiaResidentEngine> {
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
@@ -4717,7 +4768,7 @@ pub(crate) fn seal_stream_span<A: NvidiaArena>(
             &sealed.shape,
             limits,
             state_format,
-            false,
+            (false, kv_e4m3),
             Some(start..end),
             None,
         )
@@ -5350,6 +5401,7 @@ mod tests {
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         }
     }
 

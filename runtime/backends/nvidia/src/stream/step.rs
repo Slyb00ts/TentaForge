@@ -1785,6 +1785,8 @@ impl NvidiaStreamEngine {
         let (pos, lens) = (view(&b.pos, piece.at, rows, 4)?, alias(&b.lens, 4)?);
         let c = attention_prep::launch_config(rows, e.q_heads, e.kv_heads)
             .ok_or("attention prep launch")?;
+        // a pool of codes is written and read under the layers' static scales
+        let cache_scales = self.shape.kv_e4m3.then_some(qsa.cache_scales);
         let max_blocks = s.table_blocks;
         self.kernels.prep.launch(
             c.grid,
@@ -1810,7 +1812,10 @@ impl NvidiaStreamEngine {
                 Arg::U32(CUDA_POOL_BLOCK_POSITIONS),
                 Arg::U32(max_blocks),
                 f(e.eps),
-            ],
+            ]
+            .into_iter()
+            .chain(cache_scales.into_iter().flat_map(|(k, v)| [f(k), f(v)]))
+            .collect::<Vec<_>>(),
             Some(&self.stream),
         )?;
         // the staged lanes' base, or the store's lane region read in place (none: every entry over the lane)
@@ -1851,7 +1856,7 @@ impl NvidiaStreamEngine {
             prompt_tiles: piece.per > 1,
             quantized: None,
             scale: 1.0 / (e.head_dim as f32).sqrt(),
-            cache_scales: None,
+            cache_scales,
             place: None,
             select: Some((&b.select, select_words)),
             store: match staged {
@@ -2376,7 +2381,12 @@ impl NvidiaStreamEngine {
             [Arg::Ptr(&b.last_codes), Arg::Ptr(&b.last_scale)],
             Arg::Ptr(&b.logits),
             s.seats,
-        )
+        )?;
+        // the model's suppressed tokens out of every row the head answered, before any pick reads one (ABI 85)
+        if let Some(mask) = self.suppressed.as_ref() {
+            mask.apply(&b.logits, s.seats, &self.stream)?;
+        }
+        Ok(())
     }
 
     /// **The logits of row `row` of the last step**: a seat's last row (`row % per == per - 1`).

@@ -114,6 +114,23 @@ impl Drop for FailsUnlessDone<'_> {
 }
 
 impl NvidiaStreamSpan {
+    /// Whether the stages' pools hold E4M3 codes (one plan cuts them all).
+    pub(crate) fn kv_e4m3(&self) -> bool {
+        self.stages.iter().all(|stage| stage.shape.kv_e4m3)
+    }
+
+    /// **The width every stage's attention accumulates in**, `None` where two stages differ (a span's stages are cut
+    /// under one plan, so they never do).
+    pub(crate) fn split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        let first = self.stages.first()?.split_accumulate()?;
+        self.stages
+            .iter()
+            .all(|stage| stage.split_accumulate() == Some(first))
+            .then_some(first)
+    }
+
     /// **The span of `stages`** (in layer order, ranges that meet and cover the model): each stage's wide rows mapped for
     /// good (a span takes no pass scratch record), its inbox and its events made.
     ///
@@ -200,6 +217,15 @@ impl NvidiaStreamSpan {
 
     fn last(&self) -> &NvidiaStreamEngine {
         &self.stages[self.stages.len() - 1]
+    }
+
+    /// **The model's suppressed tokens on the last stage**, the one that runs the head (ABI 85).
+    pub(crate) fn set_suppressed(
+        &mut self,
+        ids: &[u32],
+        vocabulary: u32,
+    ) -> Result<(), crate::engine::EngineError> {
+        self.last_mut().set_suppressed(ids, vocabulary)
     }
 
     fn last_mut(&mut self) -> &mut NvidiaStreamEngine {

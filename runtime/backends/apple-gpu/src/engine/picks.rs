@@ -183,6 +183,36 @@ impl PickBuffers {
 /// in place between the two: a greedy row keeps the head's values, and a sampled row's values are
 /// read by its draw alone. Nothing is encoded for a pass with no picked row. `params_offset` is
 /// where the list buffer's parameters start ([`PickBuffers::params_offset`]).
+/// **The tokens no pick of a model's rows answers, on the device** (ABI 85): the list the never-proposed mask kernel
+/// reads, made once when the engine is cut ([`SuppressedList::of`]).
+pub(crate) struct SuppressedList {
+    words: MetalBuffer,
+    count: u32,
+}
+
+impl SuppressedList {
+    /// **The list of `ids`** in a buffer of its own, `None` for a model that names none.
+    pub(crate) fn of(device: &MetalDevice, ids: &[u32]) -> AppleResult<Option<Self>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let mut words = device.allocate(ids.len() * 4)?;
+        for (at, id) in words
+            .as_bytes_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(ids)
+        {
+            *at = id.to_le_bytes();
+        }
+        Ok(Some(Self {
+            words,
+            count: narrow(ids.len(), "suppressed tokens")?,
+        }))
+    }
+}
+
 pub(crate) fn encode_picks<'s>(
     batch: &mut MetalBatch<'s>,
     kernels: &'s KernelSet,
@@ -190,7 +220,24 @@ pub(crate) fn encode_picks<'s>(
     vocabulary: usize,
     params_offset: usize,
     (logits, indices, records): (usize, usize, usize),
+    (rows, suppressed): (usize, Option<&'s SuppressedList>),
 ) -> AppleResult<()> {
+    // **the model's suppressed tokens leave every row the head answered first** (ABI 85, ADR-0013 amendment of
+    // 2026-12-17): each listed logit becomes negative infinity (a NaN stays), so every pick below and every row the host
+    // reads sees them as llama.cpp's sampler does
+    if rows > 0
+        && let Some(list) = suppressed
+    {
+        let launch = (
+            narrow(rows, "masked rows")?,
+            narrow(vocabulary, "vocabulary")?,
+            list.count,
+        );
+        batch.encode(move |set| {
+            let ([], [logits]) = set.slots([], [logits])?;
+            kernels.dflash_mask_words_f32(launch, &list.words, logits)
+        })?;
+    }
     let (greedy, sampled) = (picks.greedy.len(), picks.sampled.len());
     let capped = picks
         .sampled

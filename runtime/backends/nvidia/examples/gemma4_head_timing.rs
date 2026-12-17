@@ -15,7 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::kernel::Target;
     use tenta_quant::Q6_K_BLOCK_BYTES;
 
-    let (n, k) = (262_144_u32, 1536_u32);
+    // rows and columns: E2B whole by default, `gemma4_head_timing <n> <k>` another shape
+    let mut shape = std::env::args().skip(1).map(|a| a.parse::<u32>());
+    let n = shape.next().transpose()?.unwrap_or(262_144);
+    let k = shape.next().transpose()?.unwrap_or(1536);
     let e = |error: tenta_backend_nvidia::emitter::EmitError| format!("{error:?}");
     let card = Driver::load()?.open(0)?;
     let target = Target::of_capability(card.info().compute_capability).ok_or("an unknown card")?;

@@ -120,6 +120,10 @@ pub(crate) struct StreamEngineShape {
     /// `None` on one card and on a span's stage. The heads above are the rank's own and `shared_width` its shared expert's
     /// laid width.
     pub(crate) group: Option<group::GroupPlace>,
+    /// **The pool holds E4M3 codes** (`--kv-cache fp8`, ADR-0050 amendment of 2026-12-15): a byte an element in the half
+    /// pool's layout ([`crate::emitter::kernels::kv_e4m3::block_bytes`]), written by `attention_prep_e4m3` and read by
+    /// the selected E4M3 kernels under the layers' static scales; the indexer lane stays `f16`.
+    pub(crate) kv_e4m3: bool,
 }
 
 impl StreamEngineShape {
@@ -241,6 +245,7 @@ impl StreamEngineShape {
             stage_start: 0,
             stage_end: engine.layers,
             group: None,
+            kv_e4m3: false,
         };
         shape.admit()?;
         Ok(shape)
@@ -347,6 +352,24 @@ impl StreamEngineShape {
             stage_end: layers.end,
             ..self
         })
+    }
+
+    /// **The same shape over a pool of E4M3 codes** (`codes`) or of half precision.
+    pub(crate) const fn with_codes(self, codes: bool) -> Self {
+        Self {
+            kv_e4m3: codes,
+            ..self
+        }
+    }
+
+    /// **Bytes of a key or a value pool's block, a layer**: half precision two bytes an element, codes one.
+    pub(crate) const fn kv_half_bytes(&self) -> u64 {
+        crate::engine::pool_block_bytes_of(&self.engine, self.kv_e4m3) / 2
+    }
+
+    /// **Bytes of one pool block of one cached layer**, keys and values together ([`Self::kv_half_bytes`] twice).
+    pub(crate) const fn kv_block_bytes(&self) -> u64 {
+        2 * self.kv_half_bytes()
     }
 
     /// **The shape of a group's rank**: the same model at `place`, its shared expert laid at `shared_laid` rows (the
@@ -530,6 +553,10 @@ pub(crate) struct Qsa {
     pub(crate) index_keys: DeviceBuffer,
     /// The seats' rings of raw indexer keys (`f32`, a page's [`StreamEngineShape::index_ring_bytes`]).
     pub(crate) index_ring: DeviceBuffer,
+    /// **The layer's static cache scales** (`k_scale`, `v_scale`) an E4M3 pool's codes are written and read under: the
+    /// file's `blk.<layer>.attn_k.cache_scale` and `attn_v.cache_scale` where it declares them (kept on the host,
+    /// [`Namer::cache_scales`]), else [`STREAM_CACHE_SCALES`]; a half pool reads neither.
+    pub(crate) cache_scales: (f32, f32),
 }
 
 pub(crate) enum StreamMixer {
@@ -1140,6 +1167,12 @@ pub(crate) fn side_row_bytes(shape: &StreamEngineShape) -> usize {
         .unwrap_or(0)
 }
 
+/// **The static scales an E4M3 pool's codes are read under where the file declares none** (`k_scale`, `v_scale`): 1,
+/// vLLM's default for a static FP8 cache without a checkpoint's scales, as `engine::layer_cache_scales` answers (a
+/// llama.cpp `qwen4exp` GGUF declares none). A file that declares a layer's scales is read under them
+/// ([`Qsa::cache_scales`], folded out of the readers as decision A defines).
+pub(crate) const STREAM_CACHE_SCALES: (f32, f32) = (1.0, 1.0);
+
 /// **The key/value pool's arenas, `(blocks, bytes a block)`**: a key and a value pool of `pool_blocks` blocks for every
 /// QSA layer, then every QSA layer's indexer lane (the pooled keys, [`StreamEngineShape::index_lane_bytes`] a block),
 /// which the host prices as part of a block's key half (`plugin::placement::kv_block_bytes`); the arena order of the pool
@@ -1149,8 +1182,7 @@ pub(crate) fn pool_allocations(
     shape: &StreamEngineShape,
     limits: &EngineLimits,
 ) -> Vec<(usize, usize)> {
-    let e = &shape.engine;
-    let half = (e.kv_block_bytes_per_layer() / 2) as usize;
+    let half = shape.kv_half_bytes() as usize;
     let blocks = limits.pool_blocks.max(1);
     let mut arenas = vec![(blocks, half); 2 * shape.stage_attention_layers()];
     arenas.extend(std::iter::repeat_n(
@@ -1308,6 +1340,39 @@ impl Namer<'_> {
         }
     }
 
+    /// **A QSA layer's declared cache scales, kept on the host** (`F32 [1]` each, the launch words of an E4M3 pool):
+    /// `None` where the file names neither (the layer reads [`STREAM_CACHE_SCALES`]), the two names where it names both.
+    ///
+    /// # Errors
+    /// One declared without the other, or a tensor of either name that is not one `f32`.
+    fn cache_scales(&mut self, layer: usize) -> R<Option<[String; 2]>> {
+        let names = [
+            format!("blk.{layer}.attn_k.cache_scale"),
+            format!("blk.{layer}.attn_v.cache_scale"),
+        ];
+        let named = names
+            .clone()
+            .map(|name| source(self.sources, &name).is_ok());
+        match named {
+            [false, false] => return Ok(None),
+            [true, true] => {}
+            _ => {
+                return Err(EngineError(format!(
+                    "blk.{layer} declares one of its two cache scales"
+                )));
+            }
+        }
+        for name in &names {
+            let (k, n, outer) = self.record(name, &[F32])?;
+            if u64::from(k) * u64::from(n) * u64::from(outer) != 1 {
+                return Err(EngineError(format!("{name} is not F32 [1]")));
+            }
+            self.fill
+                .name_host(name, 4, (WeightForm::Copy, Pull::F32s))?;
+        }
+        Ok(Some(names))
+    }
+
     /// An `f32` vector of `values` values.
     fn vector(&mut self, name: &str, values: u64) -> R<DeviceBuffer> {
         let (k, n, outer) = self.record(name, &[F32])?;
@@ -1411,6 +1476,10 @@ impl Namer<'_> {
 /// **NVIDIA's `Stream` engine** (see the module's doc).
 pub struct NvidiaStreamEngine {
     pub(crate) _card: Arc<Card>,
+    /// **The tokens no pick of the model's rows answers** (ABI 85): masked out of the head's rows right after the head
+    /// (on the engine that runs the head: one card's, a span's last stage's, a group's rank zero's); `None` for a model
+    /// that names none.
+    pub(crate) suppressed: Option<crate::suppressed::SuppressedMask>,
     pub(crate) stream: Stream,
     pub(crate) target: Target,
     pub(crate) shape: StreamEngineShape,
@@ -1519,6 +1588,31 @@ pub struct NvidiaStreamEngine {
 }
 
 impl NvidiaStreamEngine {
+    /// **The width its QSA attention accumulates in** (the plan's, else the architecture's rule): its decode and its
+    /// prompt tiles are built for it at the load. The prompt attention is the half-probability tensor-core one at every
+    /// length: there is no `f32`-probability road.
+    pub(crate) const fn split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        Some(self.kernels.flash.plan.accumulate)
+    }
+
+    /// **Masks the model's suppressed tokens out of every row the head answers** (ABI 85), over the whole vocabulary.
+    ///
+    /// # Errors
+    /// The mask kernel's load or its list's upload.
+    pub(crate) fn set_suppressed(
+        &mut self,
+        ids: &[u32],
+        vocabulary: u32,
+    ) -> Result<(), crate::engine::EngineError> {
+        self.suppressed =
+            crate::suppressed::SuppressedMask::load(&self._card, ids, (0, vocabulary))?;
+        Ok(())
+    }
+}
+
+impl NvidiaStreamEngine {
     /// **The engine of a `qwen4-exp` model, cut before its weights are read**: its shape checked, every weight's
     /// destination named by its GGUF name, its step buffers, its pages and its pool allocated (under `one_budget`
     /// reserved, mapped as the shared manager backs the pool and as seats take pages), its kernels loaded.
@@ -1533,7 +1627,7 @@ impl NvidiaStreamEngine {
         engine: &EngineShape,
         limits: EngineLimits,
         state_format: recurrence::StateFormat,
-        one_budget: bool,
+        (one_budget, kv_e4m3): (bool, bool),
         stage: Option<std::ops::Range<usize>>,
         rank_cut: Option<&group::RankCut>,
     ) -> R<EngineCut<Self>> {
@@ -1562,12 +1656,14 @@ impl NvidiaStreamEngine {
             }
             Some(layers) => shape.stage(layers)?,
             None => shape,
-        };
+        }
+        .with_codes(kv_e4m3);
         if state_format == recurrence::StateFormat::Bf16 {
             return Err(EngineError(
                 "the stream engine's prompt delta rule takes no BF16 state".into(),
             ));
         }
+
         if limits.seats == 0 || limits.max_rows == 0 || limits.max_blocks == 0 {
             return Err(EngineError(
                 "a stream engine of no seat, row or block".into(),
@@ -1661,6 +1757,7 @@ impl NvidiaStreamEngine {
                 .and_then(|tensors| tensors.admit(&metadata.sources).map(|()| tensors))
                 .map_err(|refusal| EngineError(refusal.to_string()))?;
         let mut layers = Vec::with_capacity(shape.stage_layers().len());
+        let mut declared_scales: Vec<(usize, [String; 2])> = Vec::new();
         for (l, named) in tensors
             .layers
             .iter()
@@ -1679,6 +1776,13 @@ impl NvidiaStreamEngine {
                 })
             };
             let attn = residual(&mut namer, &named.attn)?;
+            // a pool of codes reads the layer's declared scales, read back once the fill has landed them
+            if shape.kv_e4m3
+                && shape.is_attention(l)
+                && let Some(names) = namer.cache_scales(l)?
+            {
+                declared_scales.push((layers.len(), names));
+            }
             let mixer = match &named.mixer {
                 StreamMixerTensors::Qsa(t) if shape.is_attention(l) => {
                     let StreamPair::Split {
@@ -1722,6 +1826,7 @@ impl NvidiaStreamEngine {
                             one_budget,
                             &mut page_maps,
                         )?,
+                        cache_scales: STREAM_CACHE_SCALES,
                     }))
                 }
                 StreamMixerTensors::Gdn(t) if !shape.is_attention(l) => {
@@ -1876,6 +1981,29 @@ impl NvidiaStreamEngine {
         let card = Arc::clone(card);
         let group_rank = shape.group.is_some();
         Ok(EngineCut::new(fill, move |fill: &mut WeightFill| {
+            let mut layers = layers;
+            for (at, names) in &declared_scales {
+                let mut read = |name: &str| -> R<f32> {
+                    let bytes = fill
+                        .take_host(name)
+                        .ok_or_else(|| EngineError(format!("{name} was not placed")))?;
+                    let value = <[u8; 4]>::try_from(bytes.as_slice())
+                        .map(f32::from_le_bytes)
+                        .map_err(|_| EngineError(format!("{name} is not one f32")))?;
+                    if !(value.is_normal() && value > 0.0) {
+                        return Err(EngineError(format!(
+                            "{name} is {value}, not a positive normal scale"
+                        )));
+                    }
+                    Ok(value)
+                };
+                let scales = (read(&names[0])?, read(&names[1])?);
+                if let Some(StreamMixer::Qsa(qsa)) =
+                    layers.get_mut(*at).map(|layer| &mut layer.mixer)
+                {
+                    qsa.cache_scales = scales;
+                }
+            }
             let embedding = if shape.first_stage() {
                 fill.take_host("token_embd.weight")
                     .ok_or("the word table was not placed")?
@@ -1884,6 +2012,7 @@ impl NvidiaStreamEngine {
             };
             Ok(Self {
                 _card: card,
+                suppressed: None,
                 stream,
                 target: t,
                 shape,
@@ -2142,11 +2271,22 @@ impl NvidiaStreamEngine {
                 // the Stream engine's convolution keeps its own road
                 conv: None,
             },
-            prep: load_kernel(card, e_(attention_prep::attention_prep_f16(t))?, &mut keep)?,
+            prep: load_kernel(
+                card,
+                e_(if shape.kv_e4m3 {
+                    attention_prep::attention_prep_e4m3(t)
+                } else {
+                    attention_prep::attention_prep_f16(t)
+                })?,
+                &mut keep,
+            )?,
             // the QSA attention reads each row's selection (the indexer's mask), at every length: the same kernels for a row
             // alone and in any batch, decided at the load
             flash: crate::engine::pass_attention::selected_flash_decode(
-                card, e.head_dim, plan, &mut keep,
+                card,
+                (e.head_dim, shape.kv_e4m3),
+                plan,
+                &mut keep,
             )?,
             index_prep: load_kernel(card, e_(stream_qsa::qsa_index_prep(t))?, &mut keep)?,
             index_ring: load_kernel(card, e_(stream_qsa::qsa_index_ring(t))?, &mut keep)?,
@@ -2526,6 +2666,7 @@ pub(crate) fn weight_sizes(
 /// Whether the cut names tensor `name` on the card: every record but the word table (host) and the drafter's (F4).
 fn read_by_the_cut(name: &str) -> bool {
     name != "token_embd.weight"
+        && !name.ends_with(".cache_scale")
         && !name.contains(".nextn.")
         && !name.starts_with("per_layer_token_embd")
 }

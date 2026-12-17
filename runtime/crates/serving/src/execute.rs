@@ -19067,6 +19067,20 @@ impl ExecutorBackend {
             lone.open_run(dispatches);
         }
         if let Some(sample) = sample {
+            if gate_trace() {
+                eprintln!(
+                    "tenta lone_gate sample dispatch={} verify={} warm={} committed={} seconds_ms={:.2} chained={} fed={} \
+                     length={}",
+                    sample.dispatch,
+                    sample.verify,
+                    sample.warm,
+                    sample.committed,
+                    sample.seconds * 1e3,
+                    sample.chained,
+                    sample.fed,
+                    sample.length
+                );
+            }
             lone.note(sample);
         }
         // (a probe's first round judged in hand, before the next round is dispatched: the review of 1184782df, its

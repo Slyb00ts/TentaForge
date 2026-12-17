@@ -124,6 +124,7 @@ pub(super) fn tiny_program() -> (HybridProgram, Vec<u8>) {
     let output_norm = vector(&mut rng, w.hidden, 1.0, 0.2);
     let program = HybridProgram {
         parts: std::sync::Mutex::new(Vec::new()),
+        suppressed: Vec::new(),
         widths: w,
         layers,
         embedding,

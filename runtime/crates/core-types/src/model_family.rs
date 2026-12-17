@@ -154,28 +154,20 @@ impl ModelFamily {
         matches!(self, Self::OlmoeRouted)
     }
 
-    /// **The spelling the family's end-of-sequence token must have**, where the family's file declares an id whose
-    /// spelling the release fixes (ADR-0070, decision 1.5); `None` where the file's declaration stands as it is.
-    /// Gemma 4's release's `generation_config.json` ends on `<eos>`.
-    #[must_use]
-    pub const fn end_of_sequence_spelling(self) -> Option<&'static str> {
-        match self {
-            Self::Gemma4Text => Some("<eos>"),
-            _ => None,
-        }
-    }
-
-    /// **The tokens besides the end-of-sequence token that end a generated turn, by spelling** (ADR-0070, decision
-    /// 1.5): each is found in the file's own vocabulary, and a vocabulary that spells none of them is refused. Empty
-    /// for a family whose file declares its own (`tokenizer.ggml.eot_token_id`, `tokenizer.ggml.eom_token_id`) or ends a
-    /// run on its end-of-sequence token alone.
+    /// **The tokens that end a generated run beside the file's own end-of-sequence token, by spelling** (ADR-0070,
+    /// decision 1.5 and its amendment of 2026-12-17): each is found in the file's own vocabulary, and a vocabulary
+    /// that spells one of them nowhere is refused. The file's end-of-sequence token stands as the file declares it,
+    /// as llama.cpp takes it. Empty for a family whose file declares its own (`tokenizer.ggml.eot_token_id`,
+    /// `tokenizer.ggml.eom_token_id`) or ends a run on its end-of-sequence token alone.
     ///
-    /// Gemma 4's file declares neither key; its release ends a turn on `<turn|>`, which closes every turn of the chat
-    /// template, and on `<|tool_response>`, which the template writes after a model turn's tool call.
+    /// Gemma 4's release ends a run on `<eos>` (its `generation_config.json`), a turn on `<turn|>`, which closes every
+    /// turn of the chat template, and on `<|tool_response>`, which the template writes after a model turn's tool call.
+    /// Google's files declare `<eos>` their end-of-sequence token, a conversion may declare `<turn|>`: either ends a
+    /// run, and so does the other.
     #[must_use]
     pub const fn turn_stop_spellings(self) -> &'static [&'static str] {
         match self {
-            Self::Gemma4Text => &["<turn|>", "<|tool_response>"],
+            Self::Gemma4Text => &["<eos>", "<turn|>", "<|tool_response>"],
             _ => &[],
         }
     }

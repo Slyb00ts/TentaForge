@@ -909,6 +909,9 @@ pub(crate) struct SealedModel<A: tenta_pool_runtime::weights::ArenaBuffer> {
     /// **The directory group 46 set** (the key/value disk tier's file is made there at pool set-up), `None` where the
     /// host set none.
     pub(crate) disk_directory: Option<std::path::PathBuf>,
+    /// **The tokens no pick of the model's rows answers** (ABI 85), the load snapshot's: every engine cut from the model
+    /// writes their logits out of each row its head answers before any pick or read.
+    pub(crate) suppressed: Vec<u32>,
 }
 
 /// **The shape a drafter image declares**, by kind.
@@ -1574,7 +1577,10 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             },
         )
         .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-        if crate::placement::shape_repr(&metadata.shape) != self.snapshot.shape {
+        // the resident metadata states no suppressed tokens (ABI 85): they are the load snapshot's alone
+        let mut decoded = crate::placement::shape_repr(&metadata.shape);
+        decoded.suppressed = self.snapshot.shape.suppressed;
+        if decoded != self.snapshot.shape {
             return Err(AppleRefusal::ModelManifest(
                 "the decoded resident metadata shape differs from the load snapshot".to_owned(),
             ));
@@ -1670,8 +1676,10 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             arena,
             precision,
             disk_directory,
+            snapshot,
             ..
         } = self;
+        let suppressed = snapshot.shape.suppressed.ids().to_vec();
         let ArenaState::Ready(arena) = arena else {
             return Err(AppleRefusal::ModelLoadPoisoned);
         };
@@ -1684,6 +1692,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             constants_span,
             precision: precision.unwrap_or_default(),
             disk_directory,
+            suppressed,
         })
     }
 }
@@ -1711,8 +1720,10 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             arena,
             precision,
             disk_directory,
+            snapshot,
             ..
         } = self;
+        let suppressed = snapshot.shape.suppressed.ids().to_vec();
         let ArenaState::Program(weights) = arena else {
             return Err(AppleRefusal::ModelManifest(
                 "a routed-stream load sealed before its arena was reserved".to_owned(),
@@ -1729,6 +1740,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             constants_span,
             precision: precision.unwrap_or_default(),
             disk_directory,
+            suppressed,
         })
     }
 

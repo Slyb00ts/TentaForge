@@ -56,8 +56,8 @@ use crate::plugin::repr::{
     PlacementCapabilitiesRepr, PlacementLedgerRepr, PlacementReportRepr, PrefixContextRepr,
     ProfileRefRepr, QueueHandle, RecoveryDomainPositionRepr, SeatCapacityRepr, SeatContextRepr,
     SeatReservationRepr, SecurityEnvelope, SliceRepr, StateHandle,
-    StateRepresentationRequirementRepr, StoreHandle, StreamShapeRepr, WorkingSetRepr,
-    WorkspaceCapacityRepr, WorkspaceHandle, WorkspacePolicyRepr,
+    StateRepresentationRequirementRepr, StoreHandle, StreamShapeRepr, SuppressedTokensRepr,
+    WorkingSetRepr, WorkspaceCapacityRepr, WorkspaceHandle, WorkspacePolicyRepr,
 };
 use crate::plugin::repr::{
     DiskDirectoryRepr, EncodeInput, EncodeOutput, KvBlockBytesRepr, StreamingWindowRepr,
@@ -1632,6 +1632,11 @@ macro_rules! wire_struct {
             $encoder.u64(word);
         }
     };
+    (@put $encoder:ident, $value:expr, halfwords16) => {
+        for word in $value {
+            $encoder.u32(word);
+        }
+    };
     (@put $encoder:ident, $value:expr, halfwords8) => {
         for word in $value {
             $encoder.u32(word);
@@ -1673,6 +1678,15 @@ macro_rules! wire_struct {
             let mut words = [0_u64; 8];
             for word in &mut words {
                 *word = $decoder.u64()?;
+            }
+            Ok(words)
+        })()
+    };
+    (@get $decoder:ident, halfwords16) => {
+        (|| -> PluginResult<[u32; 16]> {
+            let mut words = [0_u32; 16];
+            for word in &mut words {
+                *word = $decoder.u32()?;
             }
             Ok(words)
         })()
@@ -2139,6 +2153,12 @@ wire_struct!(KvLayoutRepr {
     full: nested,
 });
 
+wire_struct!(SuppressedTokensRepr {
+    count: u32,
+    reserved: u32,
+    ids: halfwords16,
+});
+
 wire_struct!(ModelShapeRepr {
     struct_size: usize,
     layers: u64,
@@ -2163,6 +2183,7 @@ wire_struct!(ModelShapeRepr {
     moe: nested,
     stream: nested,
     kv_layout: nested,
+    suppressed: nested,
 });
 
 wire_struct!(ModelSnapshotRepr {

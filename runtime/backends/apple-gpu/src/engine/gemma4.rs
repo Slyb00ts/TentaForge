@@ -1116,7 +1116,10 @@ impl DenseEngine {
         // **the target layers whose residual an attached DFlash drafter reads** (its six taps), captured after each such
         // layer: a short pass's into the drafter's stash at its row (its follow planned, run with the others before a
         // draft), a wider pass's into the capture role (followed at once); a chained round's into the stash alone
-        let mut capture_layers = if self.dflash_follows() {
+        // (a pass none of whose seats feeds the drafter, every one let go by the idle rule, captures nothing)
+        let mut capture_layers = if self.dflash_follows()
+            && self.dflash_pass_feeds(infos.iter().map(|info| (info.seat, info.first)))
+        {
             self.dflash_capture_layers()
         } else {
             Vec::new()
@@ -1131,7 +1134,11 @@ impl DenseEngine {
         let stash_rows = stash_at;
         // a chained round's rows are read after it completes: with no stash its seats' contexts are left behind once
         // the round commits (a refused round leaves them as they were)
-        let forget_contexts = chain.is_some() && stash_rows.is_none() && !capture_layers.is_empty();
+        // (a pipelined prompt's round keeps its capture: its follow is committed behind it, so it reads the rows after the
+        // pass, `DflashDrive::dflash_follow_behind`)
+        let forget_contexts = chain.is_some_and(|round| !round.prompt)
+            && stash_rows.is_none()
+            && !capture_layers.is_empty();
         if forget_contexts {
             capture_layers.clear();
         }
@@ -2297,6 +2304,7 @@ impl DenseEngine {
                     vocabulary,
                     pick_params,
                     (logits, pick_indices, pick_records),
+                    (answered, this.suppressed.as_ref()),
                 )?;
             }
             if chain.is_some() {
@@ -2521,7 +2529,8 @@ impl DenseEngine {
         }
         if self.dflash.is_some() {
             let seats = infos.iter().map(|info| info.seat);
-            self.draft_gate.stepped(seats, chain.is_some());
+            self.draft_gate
+                .stepped(seats, chain.is_some_and(|round| !round.prompt));
             if let PassOutcome::Answered(answers) = &answer {
                 let chosen: Vec<(usize, usize, usize)> = infos
                     .iter()
@@ -2533,7 +2542,7 @@ impl DenseEngine {
                 .iter()
                 .map(|info| (info.seat, info.first, info.count, info.offset))
                 .collect();
-            self.follow_drafter(device, &counted);
+            self.follow_drafter(device, &counted, chain.is_some_and(|round| !round.prompt));
         }
         Ok(answer)
     }

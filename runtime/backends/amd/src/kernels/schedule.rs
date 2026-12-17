@@ -10355,6 +10355,9 @@ pub struct ScheduleEngine {
     one_kv_head: bool,
     /// Rows the selection kernel scans. The vocabulary unless a declared probe narrowed it.
     argmax_rows: usize,
+    /// **The words no pick answers** (ABI 85): masked out of every head row right behind its product, `None` for a
+    /// model that suppresses nothing.
+    suppressed: Option<super::suppressed::SuppressedWords>,
     /// Rows the row tables were cut for, which is the widest batched step the seats can ask for.
     fold_rows: usize,
     /// **The rows one pass is cut for** ([`pass_tokens`]): [`CHUNK_TOKENS`] for a causal model, and
@@ -12500,6 +12503,7 @@ impl ScheduleEngine {
             one_kv_head: false,
             slices: None,
             argmax_rows: vocabulary,
+            suppressed: None,
             fold_rows: slice_rows,
             pass,
             opened_with,
@@ -19949,6 +19953,21 @@ impl ScheduleEngine {
         }
     }
 
+    /// **The mask of the suppressed words over `rows` head rows at `logits`** (ABI 85), none for a model that
+    /// suppresses nothing.
+    fn suppress(&self, logits: u64, rows: usize) -> Option<Dispatch> {
+        self.suppressed
+            .as_ref()
+            .filter(|_| rows > 0)
+            .map(|words| words.mask(logits, rows, self.vocabulary))
+    }
+
+    /// **The words no pick of this model answers** (ABI 85), on this engine's card.
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) -> io::Result<()> {
+        self.suppressed = super::suppressed::SuppressedWords::allocate(self.runner.context(), ids)?;
+        Ok(())
+    }
+
     fn selection_plan(
         &self,
         rows: &[usize],
@@ -20074,6 +20093,8 @@ impl ScheduleEngine {
                     plan.extend(exchange(half, 0, true));
                 }
                 let at = plan.len();
+                // the suppressed words behind the exchange's cut, over the whole row (ABI 85)
+                plan.extend(self.suppress(head_out, 1));
                 // **A row answered as a pick** (ADR-0063) is scanned into its record and copied
                 // nowhere: only the sixteen bytes cross to the host.
                 plan.push(self.scan(0, head_out));
@@ -20100,6 +20121,7 @@ impl ScheduleEngine {
                 head_base,
                 STEP,
             ));
+            plan.extend(self.suppress(head_out, 1));
             plan.push(self.scan(0, head_out));
             return Ok((plan, None));
         }
@@ -20215,6 +20237,8 @@ impl ScheduleEngine {
         // at `TF-P02-065`, on a card that was otherwise idle.
         let quads = (vocabulary_bytes as usize).div_ceil(COPY_QUAD_BYTES);
         let last = rows.len().saturating_sub(1);
+        // the suppressed words out of every row up to the last one read (ABI 85), behind a split head's cut
+        plan.extend(self.suppress(head_out, rows.iter().max().map_or(0, |row| row + 1)));
         // **The card of a tensor-parallel group that does not answer the rows copies none out**
         // (TF-P02-095 S12): its scans still run, because its drafter reads what they chose, and
         // the last of them waits for the others so the completion covers them all.
@@ -37001,6 +37025,7 @@ mod seat_record_tests {
             moe: tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         };
         assert_eq!(
             super::one_budget_seat_record_bytes(&shape, false),

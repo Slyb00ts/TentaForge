@@ -1117,6 +1117,7 @@ pub(crate) fn shape_repr(shape: &tenta_core_types::ModelShape) -> ModelShapeRepr
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
+        suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
     }
 }
 
@@ -2155,6 +2156,7 @@ mod seat_record_tests {
             moe: tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: tenta_device::plugin::repr::StreamShapeRepr::NONE,
             kv_layout: tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            suppressed: tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
         }
     }
 
